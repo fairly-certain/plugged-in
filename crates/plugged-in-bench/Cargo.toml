@@ -4,5 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+plugged-in-protocol = { path = "../plugged-in-protocol" }
+plugged-in-transport = { path = "../plugged-in-transport" }
+rtrb.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
 [lints]
 workspace = true

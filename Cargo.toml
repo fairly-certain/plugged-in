@@ -16,7 +16,13 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
-repository = "https://github.com/fairly-certain/plugged-in"
+
+[workspace.dependencies]
+rtrb = "0.3"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+rand = "0.9"
+rand_chacha = "0.9"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

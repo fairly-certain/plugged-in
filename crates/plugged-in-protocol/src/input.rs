@@ -1,0 +1,241 @@
+//! Fixed-size, zero-allocation real-time input events.
+
+/// Exact wire byte length of a serialized [`InputEvent`].
+pub const INPUT_EVENT_WIRE_LEN: usize = 32;
+
+/// Input event discriminant on the wire.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputKind {
+    /// Relative mouse motion carrying cumulative `(acc_x, acc_y)` in `val_a`/`val_b`
+    /// so dropped unreliable datagrams self-heal on the very next packet.
+    MouseAccum = 1,
+    /// Absolute normalized pointer coordinate `(x, y)` scaled to `0..=65535`.
+    MouseAbs = 2,
+    /// Mouse button press/release: `code` = button index (0..15), `val_a` = 1 (down) | 0 (up).
+    MouseButton = 3,
+    /// Continuous trackpad scroll: `val_a` = dx (fixed-point 1/256 px), `val_b` = dy (1/256 px),
+    /// `code` packs `(scroll_phase | (momentum_phase << 8))`.
+    ScrollContinuous = 4,
+    /// Discrete notched wheel scroll in v120 units (`120` = 1 detent).
+    ScrollDiscrete = 5,
+    /// Physical key pressed: `code` = USB HID Usage Page 0x07 scancode.
+    KeyDown = 6,
+    /// Physical key released: `code` = USB HID Usage Page 0x07 scancode.
+    KeyUp = 7,
+    /// Emergency release-all signal (sent on timeout, focus loss, or panic hotkey).
+    ReleaseAll = 8,
+    /// Keepalive / latency probe ping.
+    Ping = 9,
+    /// Latency probe pong echoing sender's `ts_us`.
+    Pong = 10,
+}
+
+impl InputKind {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::MouseAccum),
+            2 => Some(Self::MouseAbs),
+            3 => Some(Self::MouseButton),
+            4 => Some(Self::ScrollContinuous),
+            5 => Some(Self::ScrollDiscrete),
+            6 => Some(Self::KeyDown),
+            7 => Some(Self::KeyUp),
+            8 => Some(Self::ReleaseAll),
+            9 => Some(Self::Ping),
+            10 => Some(Self::Pong),
+            _ => None,
+        }
+    }
+}
+
+/// Native trackpad scroll gesture phase (matches macOS/Wayland scroll phases).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScrollPhase {
+    #[default]
+    None = 0,
+    MayBegin = 1,
+    Began = 2,
+    Changed = 3,
+    Ended = 4,
+    Cancelled = 5,
+}
+
+/// 32-byte cache-line-friendly, zero-allocation input event.
+/// Two events fit in a single 64-byte CPU cache line.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputEvent {
+    /// Monotonic sequence number for reordering & loss detection.
+    pub seq: u64,
+    /// Capture monotonic timestamp in microseconds.
+    pub ts_us: u64,
+    /// Event kind.
+    pub kind: InputKind,
+    /// Reserved flags (must be 0 in v1).
+    pub flags: u8,
+    /// Compact 16-bit code (USB HID scancode, button index, or packed scroll phases).
+    pub code: u16,
+    /// Primary signed payload (acc_x / x / down / dx).
+    pub val_a: i32,
+    /// Secondary signed payload (acc_y / y / modifiers / dy).
+    pub val_b: i32,
+}
+
+const _: () = assert!(core::mem::size_of::<InputEvent>() == INPUT_EVENT_WIRE_LEN);
+
+impl InputEvent {
+    #[inline]
+    pub const fn new(
+        seq: u64,
+        ts_us: u64,
+        kind: InputKind,
+        code: u16,
+        val_a: i32,
+        val_b: i32,
+    ) -> Self {
+        Self {
+            seq,
+            ts_us,
+            kind,
+            flags: 0,
+            code,
+            val_a,
+            val_b,
+        }
+    }
+
+    /// Encode directly into a 32-byte little-endian stack buffer (zero allocations).
+    #[inline]
+    pub fn encode(&self, out: &mut [u8; INPUT_EVENT_WIRE_LEN]) {
+        out[0..8].copy_from_slice(&self.seq.to_le_bytes());
+        out[8..16].copy_from_slice(&self.ts_us.to_le_bytes());
+        out[16] = self.kind as u8;
+        out[17] = self.flags;
+        out[18..20].copy_from_slice(&self.code.to_le_bytes());
+        out[20..24].copy_from_slice(&self.val_a.to_le_bytes());
+        out[24..28].copy_from_slice(&self.val_b.to_le_bytes());
+        // Bytes 28..32 reserved padding for 32B alignment / future CRC or peer tag.
+        out[28..32].fill(0);
+    }
+
+    /// Decode from a 32-byte slice with zero heap allocations.
+    #[inline]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < INPUT_EVENT_WIRE_LEN {
+            return None;
+        }
+        let kind = InputKind::from_u8(bytes[16])?;
+        Some(Self {
+            seq: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
+            ts_us: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            kind,
+            flags: bytes[17],
+            code: u16::from_le_bytes(bytes[18..20].try_into().ok()?),
+            val_a: i32::from_le_bytes(bytes[20..24].try_into().ok()?),
+            val_b: i32::from_le_bytes(bytes[24..28].try_into().ok()?),
+        })
+    }
+}
+
+/// Cumulative virtual mouse accumulator so unreliable datagram loss self-heals
+/// on the very next packet with zero permanent cursor drift.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MouseAccumulator {
+    acc_x: i32,
+    acc_y: i32,
+    last_seq: u64,
+    initialized: bool,
+}
+
+impl MouseAccumulator {
+    pub const fn new() -> Self {
+        Self {
+            acc_x: 0,
+            acc_y: 0,
+            last_seq: 0,
+            initialized: false,
+        }
+    }
+
+    /// Sender-side: fold a relative `(dx, dy)` delta and return the new cumulative pair.
+    #[inline]
+    pub fn push_delta(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        self.acc_x = self.acc_x.wrapping_add(dx);
+        self.acc_y = self.acc_y.wrapping_add(dy);
+        (self.acc_x, self.acc_y)
+    }
+
+    /// Receiver-side: apply an incoming cumulative `(acc_x, acc_y)` with sequence `seq`.
+    /// Drops out-of-order stale packets and returns the exact `(dx, dy)` delta to inject
+    /// (automatically recovering any dropped intermediate packets).
+    #[inline]
+    pub fn apply_remote(&mut self, seq: u64, remote_acc_x: i32, remote_acc_y: i32) -> Option<(i32, i32)> {
+        if self.initialized && seq <= self.last_seq {
+            return None;
+        }
+        let (dx, dy) = if self.initialized {
+            (
+                remote_acc_x.wrapping_sub(self.acc_x),
+                remote_acc_y.wrapping_sub(self.acc_y),
+            )
+        } else {
+            (remote_acc_x, remote_acc_y)
+        };
+        self.acc_x = remote_acc_x;
+        self.acc_y = remote_acc_y;
+        self.last_seq = seq;
+        self.initialized = true;
+        Some((dx, dy))
+    }
+
+    /// Reset accumulator on focus exit / session restart.
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_encode_decode() {
+        let ev = InputEvent::new(42, 123_456, InputKind::KeyDown, 0x04, 1, 0);
+        let mut buf = [0u8; INPUT_EVENT_WIRE_LEN];
+        ev.encode(&mut buf);
+        assert_eq!(InputEvent::decode(&buf), Some(ev));
+    }
+
+    #[test]
+    fn mouse_accumulator_self_heals_dropped_and_reordered_datagrams() {
+        let mut sender = MouseAccumulator::new();
+        let mut receiver = MouseAccumulator::new();
+
+        // Packet 1: +10, -5
+        let (x1, y1) = sender.push_delta(10, -5);
+        // Packet 2 (DROPPED!): +20, +3
+        let (_x2, _y2) = sender.push_delta(20, 3);
+        // Packet 3: +5, +2
+        let (x3, y3) = sender.push_delta(5, 2);
+
+        // Receiver gets packet 1, misses packet 2, gets packet 3.
+        let mut total = (0i32, 0i32);
+        let d1 = receiver.apply_remote(1, x1, y1).unwrap();
+        total.0 += d1.0;
+        total.1 += d1.1;
+
+        let d3 = receiver.apply_remote(3, x3, y3).unwrap();
+        total.0 += d3.0;
+        total.1 += d3.1;
+
+        // Stale packet 2 arrives late -> ignored.
+        assert_eq!(receiver.apply_remote(2, 30, -2), None);
+
+        // Total injected motion matches exact sum (10+20+5, -5+3+2) = (35, 0)!
+        assert_eq!(total, (35, 0));
+    }
+}
