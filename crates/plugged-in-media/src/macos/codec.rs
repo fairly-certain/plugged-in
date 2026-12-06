@@ -180,11 +180,11 @@ impl MacPixelBuffer {
         Ok(Self { raw, width, height })
     }
 
-    /// Retain an existing non-null `CVPixelBufferRef` (used from VideoToolbox decode callback).
+    /// Retain an existing non-null `CVPixelBufferRef` (used from VideoToolbox / ScreenCaptureKit).
     ///
     /// # Safety
     /// `raw` must be a valid, non-null `CVPixelBufferRef`.
-    unsafe fn from_retained(raw: ffi::CVPixelBufferRef) -> Self {
+    pub(crate) unsafe fn from_retained(raw: ffi::CVPixelBufferRef) -> Self {
         // SAFETY: Caller guarantees `raw` is a valid `CVPixelBufferRef`.
         unsafe { ffi::CFRetain(raw.cast()) };
         // SAFETY: `raw` is now retained by `self`.

@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::net::UdpSocket;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -41,6 +42,7 @@ pub struct LinuxVaapiHevcDecoder {
     udp_dst: Option<std::net::SocketAddr>,
     reader_thread: Option<JoinHandle<()>>,
     rx: Option<mpsc::Receiver<Result<LinuxDecodedFrame, MediaError>>>,
+    pool_tx: Option<mpsc::Sender<Nv12Buffer>>,
     pending: Arc<Mutex<VecDeque<SubmittedMeta>>>,
     width: u32,
     height: u32,
@@ -62,6 +64,7 @@ impl LinuxVaapiHevcDecoder {
             udp_dst: None,
             reader_thread: None,
             rx: None,
+            pool_tx: None,
             pending: Arc::new(Mutex::new(VecDeque::new())),
             width,
             height,
@@ -71,6 +74,16 @@ impl LinuxVaapiHevcDecoder {
             use_vulkan: false,
             on_frame: None,
         })
+    }
+
+    /// Return a consumed [`VideoFrame`]'s `Nv12Buffer` back into the pre-faulted ring pool so
+    /// steady-state frames do **0** `mmap`/`munmap` allocations and **0** kernel page faults.
+    pub fn recycle_frame(&self, frame: VideoFrame) {
+        if let FrameBacking::CpuNv12(buf) = frame.backing
+            && let Some(ref tx) = self.pool_tx
+        {
+            let _ = tx.send(buf);
+        }
     }
 
     /// Select Vulkan Video (`vulkanh265dec`) instead of VA-API (`vah265dec`).
@@ -168,21 +181,38 @@ impl LinuxVaapiHevcDecoder {
             .take()
             .ok_or_else(|| MediaError::Unavailable("missing decoder stdout".into()))?;
 
+        // Enlarge Linux pipe buffer from 64 KB default to 1 MB (`/proc/sys/fs/pipe-max-size`)
+        // to cut pipe blocking syscalls per 1080p NV12 frame by 16x (48 -> 3).
+        // SAFETY: `stdout.as_raw_fd()` is a live pipe file descriptor owned by `stdout`.
+        unsafe {
+            let _ = libc::fcntl(stdout.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024);
+        }
+
+        // Pre-allocate & pre-fault 4 reusable `Nv12Buffer`s to eliminate ~760 Linux `mmap` page
+        // faults + 3.1 MB `memcpy` + `munmap` TLB shootdowns per 1080p frame.
+        let (pool_tx, pool_rx) = mpsc::channel::<Nv12Buffer>();
+        for _ in 0..4 {
+            let _ = pool_tx.send(Nv12Buffer::new(self.width, self.height, self.matrix));
+        }
+
         let (tx, rx) = mpsc::channel();
         let pending = Arc::clone(&self.pending);
         let on_frame = self.on_frame.clone();
         let width = self.width;
         let height = self.height;
         let matrix = self.matrix;
-        let y_len = width as usize * height as usize;
-        let frame_bytes = (y_len * 3) / 2;
 
         let reader_thread = thread::Builder::new()
             .name("plugged-in-linux-vaapi-rx".into())
             .spawn(move || {
-                let mut raw = vec![0u8; frame_bytes];
                 loop {
-                    if let Err(e) = stdout.read_exact(&mut raw) {
+                    let mut nv12 = pool_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Nv12Buffer::new(width, height, matrix));
+                    if let Err(e) = stdout
+                        .read_exact(&mut nv12.y_plane)
+                        .and_then(|_| stdout.read_exact(&mut nv12.uv_plane))
+                    {
                         if e.kind() != std::io::ErrorKind::UnexpectedEof {
                             let _ = tx.send(Err(MediaError::InvalidBitstream(format!(
                                 "VA-API stdout read: {e}"
@@ -201,9 +231,6 @@ impl LinuxVaapiHevcDecoder {
                             reasm_done_us: decode_done_us,
                             is_keyframe: false,
                         });
-                    let mut nv12 = Nv12Buffer::new(width, height, matrix);
-                    nv12.y_plane.copy_from_slice(&raw[..y_len]);
-                    nv12.uv_plane.copy_from_slice(&raw[y_len..frame_bytes]);
                     let vf = VideoFrame {
                         frame_id: meta.frame_id,
                         width,
@@ -236,6 +263,7 @@ impl LinuxVaapiHevcDecoder {
         self.udp_dst = Some(udp_dst);
         self.reader_thread = Some(reader_thread);
         self.rx = Some(rx);
+        self.pool_tx = Some(pool_tx);
         self.hw_accelerated = use_vaapi;
         Ok(())
     }

@@ -401,4 +401,6 @@ pub enum MediaError {
     InvalidDimensions { width: u32, height: u32 },
     #[error("decoder not initialized (waiting for keyframe with parameter sets)")]
     AwaitingKeyframe,
+    #[error("OS capture permission denied: {0}")]
+    PermissionDenied(String),
 }

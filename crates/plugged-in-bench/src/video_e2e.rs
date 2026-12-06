@@ -779,16 +779,13 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
     let mut wgpu_vals: Vec<u64> = Vec::new();
     let mut wgpu_sub_vals: Vec<u64> = Vec::new();
     let mut g2g_vals: Vec<u64> = Vec::new();
+    let mut rx_frame_log: Vec<(u32, u64, u64, u64, u64)> = Vec::new();
     let mut cold_frame1_ms: f64 = 0.0;
     let mut frames_rendered: u32 = 0;
-    let mut barcode_checked: u32 = 0;
-    let mut barcode_passed: u32 = 0;
-    let mut min_psnr_db: f64 = 99.9;
-    let mut max_colorbar_err: u8 = 0;
-    let mut last_dump: Option<(u32, Vec<u8>)> = None;
+    let mut deferred_verify: Vec<(u32, u32, u32, Vec<u8>)> = Vec::new();
 
     let mut process_decoded =
-        |vf: plugged_in_media::VideoFrame, reasm_done_us: u64, renderer: &mut HeadlessVideoRenderer| {
+        |vf: plugged_in_media::VideoFrame, reasm_done_us: u64, renderer: &mut HeadlessVideoRenderer| -> plugged_in_media::VideoFrame {
             let enc_net_signed =
                 (reasm_done_us as i64) - ((vf.capture_ts_us as i64) + clock_offset_us);
             let enc_net_us = enc_net_signed.max(0) as u64;
@@ -807,31 +804,16 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
                 wgpu_vals.push(gpu.gpu_done_us);
                 wgpu_sub_vals.push(gpu.upload_and_submit_us);
                 g2g_vals.push(g2g_us);
+                rx_frame_log.push((vf.frame_id, g2g_us, enc_net_us, decode_us, gpu.gpu_done_us));
             }
 
-            let should_verify = vf.frame_id == 1
-                || vf.frame_id == expected_frames / 2
-                || vf.frame_id >= expected_frames.saturating_sub(2);
-            if should_verify {
+            // Capture lightweight GPU readback only on frame #1 and final frame; defer CPU
+            // test-card generation & PSNR oracle until after DONE so zero CPU stalls hit live RX!
+            if vf.frame_id == 1 || vf.frame_id == expected_frames {
                 let rendered_rgba = renderer.readback_rgba().expect("readback RGBA");
-                let (_, ref_rgba) = generate_test_card_with_format(
-                    vf.width,
-                    vf.height,
-                    vf.frame_id,
-                    PixelFormat::Nv12,
-                );
-                let report =
-                    verify_rendered_rgba(&ref_rgba, &rendered_rgba, vf.width, vf.height, vf.frame_id);
-                barcode_checked += 1;
-                if report.barcode_ok {
-                    barcode_passed += 1;
-                }
-                min_psnr_db = min_psnr_db.min(report.psnr_db);
-                max_colorbar_err = max_colorbar_err.max(report.max_colorbar_err);
-                if vf.frame_id >= expected_frames.saturating_sub(2) {
-                    last_dump = Some((vf.frame_id, rendered_rgba));
-                }
+                deferred_verify.push((vf.frame_id, vf.width, vf.height, rendered_rgba));
             }
+            vf
         };
 
     let idle_cutoff = Duration::from_secs(10);
@@ -844,16 +826,18 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
             decoder.finish_input();
         }
 
-        // Drain any ready decoded Linux VA-API frames.
+        // Drain any ready decoded Linux VA-API frames and recycle pre-faulted NV12 buffers.
         #[cfg(target_os = "linux")]
         while let Some(Ok(dec)) = decoder.try_recv() {
-            process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+            let vf = process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+            decoder.recycle_frame(vf);
         }
 
         if done_signaled && dgram_rx.is_empty() {
             #[cfg(target_os = "linux")]
             while let Some(Ok(dec)) = decoder.recv_timeout(Duration::from_millis(250)) {
-                process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                let vf = process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                decoder.recycle_frame(vf);
             }
             break;
         }
@@ -868,7 +852,8 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
             tokio::select! {
                 _ = dec_notify.notified() => {
                     while let Some(Ok(dec)) = decoder.try_recv() {
-                        process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                        let vf = process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                        decoder.recycle_frame(vf);
                     }
                 }
                 res = tokio::time::timeout(wait_dur, dgram_rx.recv()) => {
@@ -883,7 +868,8 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
                                     eprintln!("  [warn] Linux decoder submit frame #{}: {e}", encoded.frame_id);
                                 }
                                 while let Some(Ok(dec)) = decoder.try_recv() {
-                                    process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                                    let vf = process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                                    decoder.recycle_frame(vf);
                                 }
                             }
                         }
@@ -891,7 +877,8 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
                         Err(_) => {
                             if done_signaled {
                                 while let Some(Ok(dec)) = decoder.recv_timeout(Duration::from_millis(250)) {
-                                    process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                                    let vf = process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                                    decoder.recycle_frame(vf);
                                 }
                                 break;
                             }
@@ -922,7 +909,9 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
                     #[cfg(target_os = "macos")]
                     {
                         match decoder.decode(&encoded) {
-                            Ok(vf) => process_decoded(vf, reasm_done_us, &mut renderer),
+                            Ok(vf) => {
+                                let _ = process_decoded(vf, reasm_done_us, &mut renderer);
+                            }
                             Err(e) => eprintln!("  [warn] macOS decode frame #{}: {e}", encoded.frame_id),
                         }
                     }
@@ -936,6 +925,26 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
                 eprintln!("  [warn] receiver idle timeout waiting for frames");
                 break;
             }
+        }
+    }
+
+    // Run deferred CPU pixel oracle & PNG dump strictly outside the live receive loop.
+    let mut barcode_checked: u32 = 0;
+    let mut barcode_passed: u32 = 0;
+    let mut min_psnr_db: f64 = 99.9;
+    let mut max_colorbar_err: u8 = 0;
+    let mut last_dump: Option<(u32, Vec<u8>)> = None;
+    for (fid, w, h, rendered_rgba) in deferred_verify {
+        let (_, ref_rgba) = generate_test_card_with_format(w, h, fid, PixelFormat::Nv12);
+        let report = verify_rendered_rgba(&ref_rgba, &rendered_rgba, w, h, fid);
+        barcode_checked += 1;
+        if report.barcode_ok {
+            barcode_passed += 1;
+        }
+        min_psnr_db = min_psnr_db.min(report.psnr_db);
+        max_colorbar_err = max_colorbar_err.max(report.max_colorbar_err);
+        if fid == expected_frames {
+            last_dump = Some((fid, rendered_rgba));
         }
     }
 
@@ -999,6 +1008,17 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
         percentile_us(&g2g_vals, 0.99),
         cold_frame1_ms
     );
+    rx_frame_log.sort_by_key(|t| std::cmp::Reverse(t.1));
+    println!("  Top 5 slowest steady-state RX frames:");
+    for &(fid, g2g, enc_net, dec, gpu) in rx_frame_log.iter().take(5) {
+        println!(
+            "    frame #{fid:03}: g2g={:.2}ms (enc+net={:.2}ms dec={:.2}ms gpu={:.2}ms)",
+            g2g as f64 / 1000.0,
+            enc_net as f64 / 1000.0,
+            dec as f64 / 1000.0,
+            gpu as f64 / 1000.0,
+        );
+    }
     println!(
         "  Pixel oracle: barcode={}/{}  min_PSNR={:.2} dB  max_colorbar_err={}/255",
         barcode_passed, barcode_checked, min_psnr_db, max_colorbar_err

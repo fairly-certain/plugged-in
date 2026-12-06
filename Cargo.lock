@@ -998,6 +998,7 @@ name = "plugged-in-media"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "libc",
  "thiserror",
 ]
 

@@ -1,8 +1,14 @@
-//! macOS hardware media backends (`VideoToolbox`, `CoreVideo`, `IOSurface`).
+//! macOS hardware media backends (`VideoToolbox`, `CoreVideo`, `IOSurface`, `CGVirtualDisplay`, `ScreenCaptureKit`).
 
+pub mod capture;
 pub mod codec;
 pub mod ffi;
 
+pub use capture::{
+    MacCaptureConfig, MacVirtualDisplay, ScFrameStatus, VirtualDisplayConfig,
+    extract_sc_pixel_buffer, has_screen_capture_permission, inspect_sc_frame_status,
+    online_display_ids, preflight_screen_capture,
+};
 pub use codec::{MacHevcDecoder, MacHevcEncoder, MacPixelBuffer};
 
 use std::ffi::{c_char, c_void};
