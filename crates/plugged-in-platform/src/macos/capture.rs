@@ -58,20 +58,20 @@ impl CaptureControl {
         // SAFETY: `CGMainDisplayID` is a pure read-only CoreGraphics query.
         let main_id = unsafe { CGMainDisplayID() };
         if active && !was_active {
-            // Suppress synthetic delta from our own `CGWarpMouseCursorPosition(center)`!
+            // Suppress synthetic delta from our own `CGWarpMouseCursorPosition`!
             self.warp_suppress_epoch_ms
                 .store(now_epoch_ms() + 60, Ordering::SeqCst);
-            // Park cursor at center of main display, disassociate hardware mouse, and hide cursor
-            // so the Mac cursor never visibly moves or triggers edges while controlling Linux.
+            // Tuck Mac cursor out of sight at the bottom-right outer corner, disassociate
+            // hardware mouse, and hide cursor so it never floats on the main display.
+            let b = main_display_bounds();
+            let park = CGPoint {
+                x: b.x + b.width - 1.0,
+                y: b.y + b.height - 1.0,
+            };
             // SAFETY: CoreGraphics display/cursor APIs taking value types.
             unsafe {
-                let rect = CGDisplayBounds(main_id);
-                let center = CGPoint {
-                    x: rect.origin.x + rect.size.width * 0.5,
-                    y: rect.origin.y + rect.size.height * 0.5,
-                };
                 CGAssociateMouseAndMouseCursorPosition(false);
-                CGWarpMouseCursorPosition(center);
+                CGWarpMouseCursorPosition(park);
                 CGDisplayHideCursor(main_id);
             }
         } else if !active && was_active {

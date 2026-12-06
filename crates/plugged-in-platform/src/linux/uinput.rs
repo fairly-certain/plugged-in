@@ -40,6 +40,8 @@ const BTN_EXTRA: u16 = 0x114;
 const BUS_VIRTUAL: u16 = 0x06;
 const ABS_MAX: i32 = 65_535;
 
+const INPUT_PROP_POINTER: libc::c_int = 0x00;
+
 // Linux `_IO` / `_IOW` ioctl request codes for `UINPUT_IOCTL_BASE = 'U'` (0x55)
 const UI_DEV_CREATE: libc::c_ulong = 0x5501;
 const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
@@ -49,6 +51,7 @@ const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564; // _IOW('U', 100, int)
 const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565; // _IOW('U', 101, int)
 const UI_SET_RELBIT: libc::c_ulong = 0x4004_5566; // _IOW('U', 102, int)
 const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567; // _IOW('U', 103, int)
+const UI_SET_PROPBIT: libc::c_ulong = 0x4004_556e; // _IOW('U', 110, int)
 
 #[repr(C)]
 struct InputId {
@@ -130,9 +133,9 @@ impl LinuxUinputInjector {
             for &btn in &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA] {
                 ioctl_int(UI_SET_KEYBIT, btn as i32)?;
             }
+            // Register scroll-only relative axes (do NOT mix REL_X/REL_Y with ABS_X/ABS_Y
+            // or libinput/GNOME Wayland misclassifies the device and hides the cursor!).
             for &rel in &[
-                REL_X,
-                REL_Y,
                 REL_WHEEL,
                 REL_HWHEEL,
                 REL_WHEEL_HI_RES,
@@ -140,6 +143,7 @@ impl LinuxUinputInjector {
             ] {
                 ioctl_int(UI_SET_RELBIT, rel as i32)?;
             }
+            ioctl_int(UI_SET_PROPBIT, INPUT_PROP_POINTER)?;
             for &abs in &[ABS_X, ABS_Y] {
                 ioctl_int(UI_SET_ABSBIT, abs as i32)?;
                 let abs_setup = UinputAbsSetup {
