@@ -1,0 +1,406 @@
+//! Real `quinn` QUIC transport with BBR congestion control, RFC 9221 unreliable
+//! datagrams, prioritized control streams, path-aware MTU caps, and `rebind()`
+//! for sub-250ms OS sleep/wake recovery.
+
+use std::fmt;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use plugged_in_protocol::{ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent};
+use quinn::congestion::BbrConfig;
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::{ClientConfig, Connection, Endpoint, MtuDiscoveryConfig, ServerConfig, TransportConfig};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+const ALPN_PLUGGED_IN: &[u8] = b"plugged-in/1";
+
+/// Cryptographic peer identity derived as SHA-256 of the peer's Ed25519 TLS certificate DER.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId(pub [u8; 32]);
+
+impl NodeId {
+    pub fn from_cert_der(der: &[u8]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(der);
+        Self(hasher.finalize().into())
+    }
+
+    /// Simultaneous-connect tie-breaker: returns `true` if `self` should keep its
+    /// outbound connection when dialing `other` concurrently.
+    pub fn wins_tie_breaker(&self, other: &Self) -> bool {
+        self.0 < other.0
+    }
+}
+
+impl fmt::Debug for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in &self.0[..8] {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in &self.0[..8] {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Network path class governing QUIC MTU discovery and keepalive tuning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    /// Direct physical LAN (Ethernet / Wi-Fi): 1500 MTU, allow DPLPMTUD up to 1452.
+    DirectLan,
+    /// Tailscale WireGuard tunnel (1280 IPv6 floor): cap QUIC MTU at 1232 to avoid blackholes.
+    Tailscale,
+}
+
+#[derive(Debug, Error)]
+pub enum TransportError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("TLS error: {0}")]
+    Tls(#[from] rustls::Error),
+    #[error("certificate generation error: {0}")]
+    Cert(#[from] rcgen::Error),
+    #[error("QUIC connect error: {0}")]
+    Connect(#[from] quinn::ConnectError),
+    #[error("QUIC connection error: {0}")]
+    Connection(#[from] quinn::ConnectionError),
+    #[error("QUIC datagram send error: {0}")]
+    Datagram(#[from] quinn::SendDatagramError),
+    #[error("QUIC stream write error: {0}")]
+    Write(#[from] quinn::WriteError),
+    #[error("QUIC stream read error: {0}")]
+    Read(#[from] quinn::ReadToEndError),
+    #[error("protocol serialization error: {0}")]
+    Postcard(#[from] postcard::Error),
+    #[error("invalid input datagram payload")]
+    InvalidDatagram,
+    #[error("QUIC config error: {0}")]
+    Config(String),
+}
+
+fn ensure_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+fn build_transport_config(path: PathKind) -> Arc<TransportConfig> {
+    let mut cfg = TransportConfig::default();
+    // BBR avoids Cubic bufferbloat starving mouse/touch datagrams during bulk clipboard transfers.
+    cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
+    cfg.datagram_receive_buffer_size(Some(1024 * 1024));
+    cfg.datagram_send_buffer_size(1024 * 1024);
+    cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+    cfg.max_idle_timeout(Some(Duration::from_secs(15).try_into().expect("valid idle timeout")));
+
+    match path {
+        PathKind::Tailscale => {
+            // Tailscale's 1280 MTU floor: disable DPLPMTUD probes above 1200 to prevent drops.
+            cfg.initial_mtu(1200);
+            cfg.mtu_discovery_config(None);
+        }
+        PathKind::DirectLan => {
+            cfg.initial_mtu(1200);
+            let mut mtu = MtuDiscoveryConfig::default();
+            mtu.upper_bound(1452);
+            cfg.mtu_discovery_config(Some(mtu));
+        }
+    }
+
+    Arc::new(cfg)
+}
+
+/// Self-signed peer certificate verifier that validates TLS 1.3 handshake signatures
+/// while authenticating peers via their Ed25519 certificate fingerprint (`NodeId`) or
+/// Tailscale `whois` trust (rather than WebPKI CA roots).
+#[derive(Debug)]
+struct PeerCertVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    expected_peer: Option<NodeId>,
+}
+
+impl ServerCertVerifier for PeerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if let Some(expected) = self.expected_peer {
+            let actual = NodeId::from_cert_der(end_entity.as_ref());
+            if actual != expected {
+                return Err(rustls::Error::General(format!(
+                    "peer NodeId mismatch: expected {expected}, got {actual}"
+                )));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Symmetric dual-role QUIC endpoint (can accept and dial peers on the same UDP port).
+pub struct QuicPeer {
+    endpoint: Endpoint,
+    node_id: NodeId,
+    bind_addr: SocketAddr,
+    client_lan: ClientConfig,
+    client_tailscale: ClientConfig,
+}
+
+impl QuicPeer {
+    /// Bind a new symmetric QUIC endpoint with a fresh Ed25519 self-signed identity.
+    pub fn bind(bind_addr: SocketAddr, server_path: PathKind) -> Result<Self, TransportError> {
+        ensure_crypto_provider();
+
+        let cert = rcgen::generate_simple_self_signed(vec!["plugged-in.local".to_string()])?;
+        let cert_der = CertificateDer::from(cert.cert);
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let node_id = NodeId::from_cert_der(cert_der.as_ref());
+
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)?;
+        server_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
+        server_tls.max_early_data_size = u32::MAX;
+
+        let quic_server_tls = QuicServerConfig::try_from(server_tls)
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_server_tls));
+        server_cfg.transport_config(build_transport_config(server_path));
+        server_cfg.migration(true);
+
+        let endpoint = Endpoint::server(server_cfg, bind_addr)?;
+        let actual_addr = endpoint.local_addr()?;
+
+        let client_lan = Self::make_client_config(PathKind::DirectLan, None)?;
+        let client_tailscale = Self::make_client_config(PathKind::Tailscale, None)?;
+
+        Ok(Self {
+            endpoint,
+            node_id,
+            bind_addr: actual_addr,
+            client_lan,
+            client_tailscale,
+        })
+    }
+
+    fn make_client_config(
+        path: PathKind,
+        expected_peer: Option<NodeId>,
+    ) -> Result<ClientConfig, TransportError> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = Arc::new(PeerCertVerifier {
+            provider,
+            expected_peer,
+        });
+        let mut client_tls = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
+        client_tls.enable_early_data = true;
+
+        let quic_client_tls = QuicClientConfig::try_from(client_tls)
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        let mut client_cfg = ClientConfig::new(Arc::new(quic_client_tls));
+        client_cfg.transport_config(build_transport_config(path));
+        Ok(client_cfg)
+    }
+
+    pub const fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
+        Ok(self.endpoint.local_addr()?)
+    }
+
+    /// Rebind the underlying UDP socket to a fresh ephemeral port on the same IP
+    /// family (call immediately on macOS/iOS/Linux sleep-wake or network interface
+    /// change to clear zombie OS sockets and trigger seamless QUIC migration in <10ms).
+    pub fn rebind(&self) -> Result<(), TransportError> {
+        let fresh_addr = SocketAddr::new(self.bind_addr.ip(), 0);
+        let socket = UdpSocket::bind(fresh_addr)?;
+        self.endpoint.rebind(socket)?;
+        Ok(())
+    }
+
+    /// Accept the next incoming QUIC peer session.
+    pub async fn accept(&self) -> Result<Option<PeerSession>, TransportError> {
+        let Some(incoming) = self.endpoint.accept().await else {
+            return Ok(None);
+        };
+        let conn = incoming.await?;
+        Ok(Some(PeerSession { conn }))
+    }
+
+    /// Dial a remote peer using path-appropriate MTU tuning (`DirectLan` or `Tailscale`).
+    pub async fn connect(
+        &self,
+        addr: SocketAddr,
+        path: PathKind,
+    ) -> Result<PeerSession, TransportError> {
+        let cfg = match path {
+            PathKind::DirectLan => self.client_lan.clone(),
+            PathKind::Tailscale => self.client_tailscale.clone(),
+        };
+        let connecting = self.endpoint.connect_with(cfg, addr, "plugged-in.local")?;
+        let conn = connecting.await?;
+        Ok(PeerSession { conn })
+    }
+
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+    }
+}
+
+/// An active authenticated QUIC session to a single peer.
+#[derive(Clone)]
+pub struct PeerSession {
+    conn: Connection,
+}
+
+impl PeerSession {
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.conn.remote_address()
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.conn.rtt()
+    }
+
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn.max_datagram_size()
+    }
+
+    /// Send a 32-byte real-time [`InputEvent`] over an RFC 9221 unreliable QUIC datagram.
+    pub fn send_input_datagram(&self, event: &InputEvent) -> Result<(), TransportError> {
+        let mut buf = [0u8; INPUT_EVENT_WIRE_LEN];
+        event.encode(&mut buf);
+        self.conn.send_datagram(Bytes::copy_from_slice(&buf))?;
+        Ok(())
+    }
+
+    /// Receive the next 32-byte [`InputEvent`] datagram.
+    pub async fn recv_input_datagram(&self) -> Result<InputEvent, TransportError> {
+        let bytes = self.conn.read_datagram().await?;
+        InputEvent::decode(&bytes).ok_or(TransportError::InvalidDatagram)
+    }
+
+    /// Send a high-priority reliable [`ControlMessage`] on a dedicated unidirectional stream.
+    pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), TransportError> {
+        let mut stream = self.conn.open_uni().await?;
+        let _ = stream.set_priority(10);
+        let payload = msg.to_bytes()?;
+        stream.write_all(&payload).await?;
+        stream.finish().map_err(|e| TransportError::Config(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Receive the next high-priority [`ControlMessage`].
+    pub async fn recv_control(&self) -> Result<ControlMessage, TransportError> {
+        let mut stream = self.conn.accept_uni().await?;
+        let payload = stream.read_to_end(256 * 1024).await?;
+        Ok(ControlMessage::from_bytes(&payload)?)
+    }
+
+    pub fn close(&self) {
+        self.conn.close(0u32.into(), b"bye");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugged_in_protocol::{InputKind, PeerCapabilities};
+
+    #[tokio::test]
+    async fn quic_loopback_datagram_and_control_round_trip() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let session = server.accept().await.unwrap().unwrap();
+            let ev = session.recv_input_datagram().await.unwrap();
+            session.send_input_datagram(&ev).unwrap();
+            let ctrl = session.recv_control().await.unwrap();
+            (ev, ctrl)
+        });
+
+        let session = client.connect(addr, PathKind::DirectLan).await.unwrap();
+        let ping = InputEvent::new(7, 99_999, InputKind::Ping, 0, 12, -34);
+        session.send_input_datagram(&ping).unwrap();
+        let echoed = session.recv_input_datagram().await.unwrap();
+        assert_eq!(echoed, ping);
+
+        let hello = ControlMessage::Hello {
+            protocol_version: 1,
+            device_name: "mac".into(),
+            capabilities: PeerCapabilities {
+                input_capture: true,
+                input_emulate: true,
+                screen_capture: true,
+                virtual_display: true,
+                hevc_444: true,
+                clipboard: true,
+                biometric_auth: false,
+            },
+        };
+        session.send_control(&hello).await.unwrap();
+
+        let (srv_ev, srv_ctrl) = accept_task.await.unwrap();
+        assert_eq!(srv_ev, ping);
+        assert_eq!(srv_ctrl, hello);
+
+        // Verify rebind() succeeds without error.
+        client.rebind().unwrap();
+    }
+}

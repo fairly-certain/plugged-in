@@ -1,0 +1,214 @@
+//! Tailscale peer discovery via LocalAPI (Unix socket) with automatic fallback
+//! to the signed `tailscale status --json` CLI (covering macOS App Store,
+//! macOS Standalone, macOS Homebrew, and Linux `tailscaled`).
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::Path;
+
+use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::process::Command;
+
+use crate::TransportError;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TailscalePath {
+    /// Direct WireGuard tunnel (LAN or hole-punched WAN), e.g. `192.168.0.50:41641`.
+    Direct(String),
+    /// Relayed through a DERP server (3-letter code, e.g. `"lhr"`, `"fra"`).
+    Relayed(String),
+    /// Peer is offline or has no active path yet.
+    Inactive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailscalePeer {
+    pub host_name: String,
+    pub dns_name: String,
+    pub os: String,
+    pub tailscale_ips: Vec<IpAddr>,
+    pub online: bool,
+    pub active: bool,
+    pub path: TailscalePath,
+}
+
+impl TailscalePeer {
+    pub fn ipv4(&self) -> Option<std::net::Ipv4Addr> {
+        self.tailscale_ips.iter().find_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(*v4),
+            IpAddr::V6(_) => None,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TailscaleStatus {
+    pub self_peer: TailscalePeer,
+    pub peers: Vec<TailscalePeer>,
+}
+
+#[derive(Deserialize)]
+struct RawStatus {
+    #[serde(rename = "Self")]
+    self_node: RawPeer,
+    #[serde(rename = "Peer", default)]
+    peers: BTreeMap<String, RawPeer>,
+}
+
+#[derive(Deserialize)]
+struct RawPeer {
+    #[serde(rename = "HostName", default)]
+    host_name: String,
+    #[serde(rename = "DNSName", default)]
+    dns_name: String,
+    #[serde(rename = "OS", default)]
+    os: String,
+    #[serde(rename = "TailscaleIPs", default)]
+    tailscale_ips: Vec<String>,
+    #[serde(rename = "Online", default)]
+    online: bool,
+    #[serde(rename = "Active", default)]
+    active: bool,
+    #[serde(rename = "CurAddr", default)]
+    cur_addr: String,
+    #[serde(rename = "Relay", default)]
+    relay: String,
+}
+
+impl RawPeer {
+    fn into_peer(self) -> TailscalePeer {
+        let ips = self
+            .tailscale_ips
+            .into_iter()
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .collect();
+        let path = if !self.cur_addr.is_empty() {
+            TailscalePath::Direct(self.cur_addr)
+        } else if !self.relay.is_empty() && self.online {
+            TailscalePath::Relayed(self.relay)
+        } else {
+            TailscalePath::Inactive
+        };
+        TailscalePeer {
+            host_name: self.host_name,
+            dns_name: self.dns_name.trim_end_matches('.').to_string(),
+            os: self.os,
+            tailscale_ips: ips,
+            online: self.online,
+            active: self.active,
+            path,
+        }
+    }
+}
+
+/// Query Tailscale status: tries LocalAPI Unix socket first (Linux / Homebrew),
+/// then falls back to `tailscale status --json` (macOS App Store / Standalone).
+pub async fn discover_tailscale() -> Result<TailscaleStatus, TransportError> {
+    for sock in ["/var/run/tailscaled.sock", "/var/run/tailscaled.socket"] {
+        if Path::new(sock).exists() {
+            if let Ok(json) = query_unix_localapi(sock).await {
+                if let Ok(parsed) = parse_status_json(&json) {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+
+    // Fallback: invoke the signed `tailscale` CLI (checks standard macOS app bundle path too).
+    for bin in [
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+    ] {
+        if let Ok(output) = Command::new(bin).args(["status", "--json"]).output().await {
+            if output.status.success() {
+                if let Ok(text) = String::from_utf8(output.stdout) {
+                    return parse_status_json(&text);
+                }
+            }
+        }
+    }
+
+    Err(TransportError::Config(
+        "Tailscale LocalAPI socket and CLI were both unavailable".into(),
+    ))
+}
+
+async fn query_unix_localapi(socket_path: &str) -> Result<String, TransportError> {
+    let mut stream = UnixStream::connect(socket_path).await?;
+    stream
+        .write_all(b"GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let text = String::from_utf8_lossy(&raw);
+    let (_, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| TransportError::Config("malformed HTTP response from LocalAPI".into()))?;
+    Ok(body.to_string())
+}
+
+pub fn parse_status_json(json: &str) -> Result<TailscaleStatus, TransportError> {
+    let raw: RawStatus =
+        serde_json::from_str(json).map_err(|e| TransportError::Config(e.to_string()))?;
+    let mut peers: Vec<TailscalePeer> = raw
+        .peers
+        .into_values()
+        .map(RawPeer::into_peer)
+        .collect();
+    peers.sort_by(|a, b| a.host_name.cmp(&b.host_name));
+    Ok(TailscaleStatus {
+        self_peer: raw.self_node.into_peer(),
+        peers,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_direct_and_relayed_peers() {
+        let sample = r#"{
+            "Self": {
+                "HostName": "mac",
+                "DNSName": "mac.tailnet.ts.net.",
+                "OS": "macOS",
+                "TailscaleIPs": ["100.64.0.1"],
+                "Online": true
+            },
+            "Peer": {
+                "k1": {
+                    "HostName": "maybe",
+                    "DNSName": "maybe.tailnet.ts.net.",
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.64.0.2"],
+                    "Online": true,
+                    "Active": true,
+                    "CurAddr": "192.168.0.50:41641",
+                    "Relay": "lhr"
+                },
+                "k2": {
+                    "HostName": "iphone",
+                    "DNSName": "iphone.tailnet.ts.net.",
+                    "OS": "iOS",
+                    "TailscaleIPs": ["100.64.0.3"],
+                    "Online": true,
+                    "Active": false,
+                    "CurAddr": "",
+                    "Relay": "fra"
+                }
+            }
+        }"#;
+        let status = parse_status_json(sample).unwrap();
+        assert_eq!(status.self_peer.host_name, "mac");
+        assert_eq!(status.peers.len(), 2);
+        assert_eq!(
+            status.peers[1].path,
+            TailscalePath::Direct("192.168.0.50:41641".into())
+        );
+        assert_eq!(status.peers[0].path, TailscalePath::Relayed("fra".into()));
+    }
+}

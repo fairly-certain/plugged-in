@@ -1,21 +1,23 @@
-//! Tier-1 deterministic hill-climbing benchmark & fault-injection suite for `plugged-in`.
+//! Tier-1 deterministic sim + Tier-2 real QUIC hardware benchmark harness for `plugged-in`.
 //!
-//! Verifies:
-//! 1. `bench_hot_path_allocs`: 100,000 InputEvents through rtrb SPSC -> encode -> InMemoryLink
-//!    -> decode -> ReceiverKeyState / MouseAccumulator with **0** heap allocations.
-//! 2. `bench_netem_soak`: LAN clean, Tailscale direct, noisy Wi-Fi (3% burst loss + reorder),
-//!    measuring simulated P50/P99 latency, cumulative mouse drift (must be 0), and throughput.
-//! 3. `oracle_zero_stuck_keys`: 10,000 randomized fault scenarios (chords, focus switches,
-//!    burst drops, blackholes, deadman timeouts) asserting **0** stuck keys.
+//! Subcommands:
+//!   plugged-in-bench sim                                  # Tier-1 zero-alloc, netem soak, 10k stuck-keys
+//!   plugged-in-bench tailscale                            # Discover Tailscale peers & direct-vs-DERP paths
+//!   plugged-in-bench loopback [count]                     # Real quinn QUIC loopback RTT + rebind bench
+//!   plugged-in-bench serve [bind_addr]                    # Run QUIC datagram echo server (default 0.0.0.0:24900)
+//!   plugged-in-bench client <addr> [lan|tailscale] [n]    # Benchmark live peer over LAN or Tailscale
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use plugged_in_protocol::{
     INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, PressedKeys, ReceiverKeyState,
 };
-use plugged_in_transport::{InMemoryLink, NetProfile};
+use plugged_in_transport::{
+    InMemoryLink, NetProfile, PathKind, QuicPeer, TailscalePath, discover_tailscale,
+};
 use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -54,7 +56,6 @@ fn bench_hot_path_allocs() -> (usize, f64) {
     let mut recv_acc = MouseAccumulator::new();
     let mut key_state = ReceiverKeyState::new();
 
-    // Warm up caches before turning on strict allocation counting.
     let mut wire = [0u8; INPUT_EVENT_WIRE_LEN];
     let mut sink: i64 = 0;
 
@@ -99,10 +100,8 @@ fn bench_hot_path_allocs() -> (usize, f64) {
     COUNTING.store(false, Ordering::SeqCst);
     let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
 
-    // Prevent dead-code elimination of the hot loop.
     std::hint::black_box(sink);
-    let ns_per_event = elapsed.as_nanos() as f64 / N as f64;
-    (allocs, ns_per_event)
+    (allocs, elapsed.as_nanos() as f64 / N as f64)
 }
 
 struct SoakReport {
@@ -127,7 +126,7 @@ fn bench_netem_soak(profile: NetProfile) -> SoakReport {
     let mut wire = [0u8; INPUT_EVENT_WIRE_LEN];
 
     for seq in 1..=N {
-        let now_us = seq * 1_000; // 1000 Hz mouse polling
+        let now_us = seq * 1_000;
         let dx = ((seq % 7) as i32) - 3;
         let dy = ((seq % 5) as i32) - 2;
         expected_total.0 += dx;
@@ -150,14 +149,10 @@ fn bench_netem_soak(profile: NetProfile) -> SoakReport {
         }
     }
 
-    // Flush final in-flight packet + send one clean final sentinel so we verify exact
-    // self-healing convergence after burst loss.
     let final_seq = N + 1;
     let final_ts = final_seq * 1_000 + 50_000;
     let (ax, ay) = sender_acc.push_delta(0, 0);
     let sentinel = InputEvent::new(final_seq, final_ts, InputKind::MouseAccum, 0, ax, ay);
-    sentinel.encode(&mut wire);
-    // Deliver sentinel cleanly after draining.
     while let Some(pkt) = link.poll_next() {
         if let Some(decoded) = InputEvent::decode(&pkt.payload) {
             latencies.push(pkt.deliver_at_us.saturating_sub(decoded.ts_us));
@@ -174,18 +169,15 @@ fn bench_netem_soak(profile: NetProfile) -> SoakReport {
     }
 
     latencies.sort_unstable();
-    let p50_us = latencies[latencies.len() / 2];
-    let p99_us = latencies[(latencies.len() * 99) / 100];
     let stats = link.stats();
-
     SoakReport {
         profile: profile.name,
         sent: stats.sent,
         delivered: stats.delivered,
         dropped: stats.dropped,
         reordered: stats.reordered,
-        p50_us,
-        p99_us,
+        p50_us: latencies[latencies.len() / 2],
+        p99_us: latencies[(latencies.len() * 99) / 100],
         mouse_drift: (
             expected_total.0 - injected_total.0,
             expected_total.1 - injected_total.1,
@@ -207,7 +199,7 @@ fn oracle_zero_stuck_keys(scenarios: usize) -> usize {
         for _ in 0..steps {
             now_us += rng.random_range(1_000..40_000);
             let op: u8 = rng.random_range(0..10);
-            let dropped = rng.random::<f64>() < 0.15; // brutal 15% random drop rate
+            let dropped = rng.random::<f64>() < 0.15;
 
             match op {
                 0..=3 => {
@@ -237,11 +229,9 @@ fn oracle_zero_stuck_keys(scenarios: usize) -> usize {
                     }
                 }
                 8 => {
-                    // Periodic KeyStateSync reconciliation.
                     receiver.reconcile(sender_keys, sender_buttons, now_us, |_| {});
                 }
                 _ => {
-                    // Focus switch or disconnect -> release all.
                     sender_keys.clear();
                     sender_buttons = 0;
                     receiver.release_all(|_| {});
@@ -249,7 +239,6 @@ fn oracle_zero_stuck_keys(scenarios: usize) -> usize {
             }
         }
 
-        // End of scenario: either reconcile cleanly OR simulate blackhole deadman timeout.
         if rng.random_bool(0.5) {
             receiver.reconcile(sender_keys, sender_buttons, now_us + 1_000, |_| {});
             if receiver.pressed_keys() != sender_keys || receiver.pressed_buttons() != sender_buttons
@@ -257,7 +246,6 @@ fn oracle_zero_stuck_keys(scenarios: usize) -> usize {
                 total_stuck += 1;
             }
         } else {
-            // Simulate silent disconnect / sleep blackhole -> deadman must release everything.
             let _ = receiver.check_deadman(now_us + 500_000, 350_000, |_| {});
             if receiver.has_held_inputs() {
                 total_stuck += 1;
@@ -268,7 +256,7 @@ fn oracle_zero_stuck_keys(scenarios: usize) -> usize {
     total_stuck
 }
 
-fn main() {
+fn run_sim() {
     println!("=== plugged-in Tier-1 Hill-Climbing Benchmark Harness ===\n");
 
     let (hot_allocs, ns_per_event) = bench_hot_path_allocs();
@@ -276,10 +264,7 @@ fn main() {
         "[1] Hot-path 100k InputEvents (rtrb -> encode -> sim -> decode): {:.1} ns/event, heap_allocs = {}",
         ns_per_event, hot_allocs
     );
-    assert_eq!(
-        hot_allocs, 0,
-        "FAIL: hot path must perform 0 heap allocations!"
-    );
+    assert_eq!(hot_allocs, 0, "FAIL: hot path must perform 0 heap allocations!");
 
     println!("\n[2] Network Fault-Injection Soak (10,000 events @ 1000Hz):");
     for profile in [
@@ -299,12 +284,7 @@ fn main() {
             r.p99_us as f64 / 1000.0,
             r.mouse_drift
         );
-        assert_eq!(
-            r.mouse_drift,
-            (0, 0),
-            "FAIL: cumulative mouse accumulator had non-zero drift under {}",
-            r.profile
-        );
+        assert_eq!(r.mouse_drift, (0, 0));
     }
 
     let stuck = oracle_zero_stuck_keys(10_000);
@@ -312,7 +292,211 @@ fn main() {
         "\n[3] Zero-Stuck-Keys Oracle (10,000 fuzzed fault scenarios @ 15% drop): stuck_keys = {}",
         stuck
     );
-    assert_eq!(stuck, 0, "FAIL: stuck keys detected!");
+    assert_eq!(stuck, 0);
 
-    println!("\nALL PHASE 0 INVARIANTS PASSED.");
+    println!("\nALL TIER-1 INVARIANTS PASSED.");
+}
+
+async fn run_tailscale_discovery() {
+    match discover_tailscale().await {
+        Ok(status) => {
+            println!(
+                "Self: {} ({}, OS={}) IPs={:?}",
+                status.self_peer.host_name,
+                status.self_peer.dns_name,
+                status.self_peer.os,
+                status.self_peer.tailscale_ips
+            );
+            println!("Peers ({}):", status.peers.len());
+            for peer in status.peers {
+                let path_str = match &peer.path {
+                    TailscalePath::Direct(addr) => format!("DIRECT({addr})"),
+                    TailscalePath::Relayed(code) => format!("DERP({code})"),
+                    TailscalePath::Inactive => "OFFLINE/IDLE".to_string(),
+                };
+                println!(
+                    "  - {:22} | {:7} | online={:<5} | ip={:<15} | {}",
+                    peer.host_name,
+                    peer.os,
+                    peer.online,
+                    peer.ipv4().map(|ip| ip.to_string()).unwrap_or_default(),
+                    path_str
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!("Tailscale discovery failed: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_serve(bind_addr: SocketAddr) {
+    let server = QuicPeer::bind(bind_addr, PathKind::DirectLan).expect("bind QUIC server");
+    println!(
+        "plugged-in QUIC echo server listening on {} (NodeId={})",
+        server.local_addr().unwrap(),
+        server.node_id()
+    );
+    while let Ok(Some(session)) = server.accept().await {
+        println!("Accepted peer from {}", session.remote_addr());
+        tokio::spawn(async move {
+            loop {
+                match session.recv_input_datagram().await {
+                    Ok(ev) => {
+                        let reply = InputEvent::new(
+                            ev.seq,
+                            ev.ts_us,
+                            InputKind::Pong,
+                            ev.code,
+                            ev.val_a,
+                            ev.val_b,
+                        );
+                        if session.send_input_datagram(&reply).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+}
+
+async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64) {
+    let bind: SocketAddr = if target.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let client = QuicPeer::bind(bind, path).expect("bind QUIC client");
+    let t0 = Instant::now();
+    let session = client.connect(target, path).await.expect("connect QUIC peer");
+    let handshake_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut rtts_us = Vec::with_capacity(count as usize);
+    let origin = Instant::now();
+    let mut dropped = 0u64;
+
+    for seq in 1..=count {
+        let send_us = origin.elapsed().as_micros() as u64;
+        let ping = InputEvent::new(seq, send_us, InputKind::Ping, 0, 0, 0);
+        session.send_input_datagram(&ping).expect("send datagram");
+        match tokio::time::timeout(Duration::from_millis(250), session.recv_input_datagram()).await
+        {
+            Ok(Ok(pong)) if pong.seq == seq => {
+                let now_us = origin.elapsed().as_micros() as u64;
+                rtts_us.push(now_us.saturating_sub(pong.ts_us));
+            }
+            _ => dropped += 1,
+        }
+    }
+
+    // Measure sleep/wake rebind + first post-rebind datagram RTT.
+    let rebind_t0 = Instant::now();
+    client.rebind().expect("rebind UDP socket");
+    let wake_ping = InputEvent::new(count + 1, origin.elapsed().as_micros() as u64, InputKind::Ping, 0, 0, 0);
+    session.send_input_datagram(&wake_ping).expect("send wake ping");
+    let wake_ok = tokio::time::timeout(Duration::from_millis(500), session.recv_input_datagram())
+        .await
+        .is_ok();
+    let rebind_ms = rebind_t0.elapsed().as_secs_f64() * 1000.0;
+
+    rtts_us.sort_unstable();
+    let len = rtts_us.len().max(1);
+    let p50 = rtts_us[len / 2] as f64 / 1000.0;
+    let p95 = rtts_us[(len * 95) / 100] as f64 / 1000.0;
+    let p99 = rtts_us[(len * 99) / 100] as f64 / 1000.0;
+
+    println!("=== plugged-in QUIC Hardware Benchmark ===");
+    println!(
+        "Target: {} ({:?}) | max_datagram={:?}B | handshake={:.2}ms",
+        target,
+        path,
+        session.max_datagram_size(),
+        handshake_ms
+    );
+    println!(
+        "Samples: {}/{} (dropped={}) | RTT P50={:.3}ms P95={:.3}ms P99={:.3}ms | Est. 1-way P50={:.3}ms P99={:.3}ms",
+        rtts_us.len(),
+        count,
+        dropped,
+        p50,
+        p95,
+        p99,
+        p50 / 2.0,
+        p99 / 2.0
+    );
+    println!(
+        "Wake rebind() + first acked datagram: {:.2}ms (ok={})",
+        rebind_ms, wake_ok
+    );
+
+    session.close();
+    client.close();
+}
+
+async fn run_loopback(count: u64) {
+    let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan)
+        .expect("bind loopback server");
+    let addr = server.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        if let Ok(Some(session)) = server.accept().await {
+            while let Ok(ev) = session.recv_input_datagram().await {
+                let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
+                if session.send_input_datagram(&reply).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    run_client_bench(addr, PathKind::DirectLan, count).await;
+    srv_handle.abort();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("sim");
+
+    match cmd {
+        "sim" => run_sim(),
+        "tailscale" => {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(run_tailscale_discovery());
+        }
+        "loopback" => {
+            let count = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2_000);
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(run_loopback(count));
+        }
+        "serve" => {
+            let bind: SocketAddr = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("0.0.0.0:24900")
+                .parse()
+                .expect("valid bind SocketAddr");
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(run_serve(bind));
+        }
+        "client" => {
+            let target: SocketAddr = args
+                .get(2)
+                .expect("usage: plugged-in-bench client <ip:port> [lan|tailscale] [count]")
+                .parse()
+                .expect("valid target SocketAddr");
+            let path = match args.get(3).map(String::as_str).unwrap_or("lan") {
+                "tailscale" | "ts" => PathKind::Tailscale,
+                _ => PathKind::DirectLan,
+            };
+            let count = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1_000);
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(run_client_bench(target, path, count));
+        }
+        other => {
+            eprintln!("Unknown subcommand: {other}");
+            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|serve|client]");
+            std::process::exit(2);
+        }
+    }
 }

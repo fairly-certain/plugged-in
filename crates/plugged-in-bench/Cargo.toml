@@ -10,6 +10,7 @@ plugged-in-transport = { path = "../plugged-in-transport" }
 rtrb.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

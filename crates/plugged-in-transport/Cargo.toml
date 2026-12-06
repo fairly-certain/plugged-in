@@ -8,6 +8,16 @@ license.workspace = true
 plugged-in-protocol = { path = "../plugged-in-protocol" }
 rand.workspace = true
 rand_chacha.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+sha2.workspace = true
+bytes.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
