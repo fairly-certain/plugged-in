@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use plugged_in_platform::{TrafficClass, apply_udp_qos};
+use plugged_in_platform::{BufferProfile, GrantedBuffers, TrafficClass, apply_udp_qos, tune_udp_buffers};
 use plugged_in_protocol::{ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent};
 use quinn::congestion::BbrConfig;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -208,19 +208,22 @@ impl ServerCertVerifier for PeerCertVerifier {
     }
 }
 
-fn bind_udp_socket(addr: SocketAddr, traffic_class: TrafficClass) -> Result<UdpSocket, TransportError> {
+fn bind_udp_socket(
+    addr: SocketAddr,
+    traffic_class: TrafficClass,
+    profile: BufferProfile,
+) -> Result<(UdpSocket, GrantedBuffers), TransportError> {
     let domain = if addr.is_ipv6() {
         Domain::IPV6
     } else {
         Domain::IPV4
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
     sock.bind(&addr.into())?;
     let std_sock: UdpSocket = sock.into();
+    let granted = tune_udp_buffers(&std_sock, profile);
     let _ = apply_udp_qos(&std_sock, traffic_class);
-    Ok(std_sock)
+    Ok((std_sock, granted))
 }
 
 /// Symmetric dual-role QUIC endpoint (can accept and dial peers on the same UDP port).
@@ -229,6 +232,8 @@ pub struct QuicPeer {
     node_id: NodeId,
     bind_addr: SocketAddr,
     traffic_class: TrafficClass,
+    buffer_profile: BufferProfile,
+    granted_buffers: GrantedBuffers,
     client_lan_input: ClientConfig,
     client_lan_media: ClientConfig,
     client_ts_input: ClientConfig,
@@ -247,6 +252,20 @@ impl QuicPeer {
         bind_addr: SocketAddr,
         server_path: PathKind,
         traffic_class: TrafficClass,
+    ) -> Result<Self, TransportError> {
+        let profile = match traffic_class {
+            TrafficClass::InteractiveVideo => BufferProfile::Media,
+            TrafficClass::BestEffort | TrafficClass::InteractiveVoice => BufferProfile::Input,
+        };
+        Self::bind_with_options(bind_addr, server_path, traffic_class, profile)
+    }
+
+    /// Bind with explicit `TrafficClass` and kernel `BufferProfile` (`Input` vs `Media`).
+    pub fn bind_with_options(
+        bind_addr: SocketAddr,
+        server_path: PathKind,
+        traffic_class: TrafficClass,
+        buffer_profile: BufferProfile,
     ) -> Result<Self, TransportError> {
         ensure_crypto_provider();
 
@@ -267,7 +286,7 @@ impl QuicPeer {
         server_cfg.transport_config(build_transport_config(server_path, SessionRole::Input));
         server_cfg.migration(true);
 
-        let std_sock = bind_udp_socket(bind_addr, traffic_class)?;
+        let (std_sock, granted_buffers) = bind_udp_socket(bind_addr, traffic_class, buffer_profile)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TransportError::Config("no async runtime found".into()))?;
         let endpoint = Endpoint::new(
@@ -288,11 +307,17 @@ impl QuicPeer {
             node_id,
             bind_addr: actual_addr,
             traffic_class,
+            buffer_profile,
+            granted_buffers,
             client_lan_input,
             client_lan_media,
             client_ts_input,
             client_ts_media,
         })
+    }
+
+    pub const fn granted_buffers(&self) -> GrantedBuffers {
+        self.granted_buffers
     }
 
     fn make_client_config(
@@ -332,7 +357,7 @@ impl QuicPeer {
     /// change to clear zombie OS sockets and trigger seamless QUIC migration in <10ms).
     pub fn rebind(&self) -> Result<(), TransportError> {
         let fresh_addr = SocketAddr::new(self.bind_addr.ip(), 0);
-        let socket = bind_udp_socket(fresh_addr, self.traffic_class)?;
+        let (socket, _) = bind_udp_socket(fresh_addr, self.traffic_class, self.buffer_profile)?;
         self.endpoint.rebind(socket)?;
         Ok(())
     }

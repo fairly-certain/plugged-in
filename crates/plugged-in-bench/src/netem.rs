@@ -24,6 +24,11 @@ pub struct LinkCondition {
     pub loss_prob: f64,
     pub burst_stay: f64,
     pub bandwidth_mbps: f64,
+    /// Shared-channel wireless contention: probability per packet of hitting a CSMA/CA
+    /// TXOP steal or periodic AWDL off-channel scan pause (0.0 = none).
+    pub contention_pause_prob: f64,
+    /// Duration of a shared-channel contention/AWDL airtime pause in milliseconds.
+    pub contention_pause_ms: f64,
 }
 
 impl LinkCondition {
@@ -33,6 +38,20 @@ impl LinkCondition {
         loss_prob: 0.02,
         burst_stay: 0.30,
         bandwidth_mbps: 25.0,
+        contention_pause_prob: 0.0,
+        contention_pause_ms: 0.0,
+    };
+
+    /// Models two+ devices / neighbor APs sharing one 5GHz Wi-Fi channel + macOS AWDL scans:
+    /// periodic 6-10ms airtime freezes (CSMA/CA TXOP steals) + collision burst loss.
+    pub const SHARED_CHANNEL_AWDL: Self = Self {
+        one_way_ms: 4.0,
+        jitter_ms: 3.0,
+        loss_prob: 0.015,
+        burst_stay: 0.30,
+        bandwidth_mbps: 35.0,
+        contention_pause_prob: 0.02,
+        contention_pause_ms: 8.0,
     };
 
     pub const MOBILE_5G: Self = Self {
@@ -41,6 +60,8 @@ impl LinkCondition {
         loss_prob: 0.005,
         burst_stay: 0.20,
         bandwidth_mbps: 50.0,
+        contention_pause_prob: 0.0,
+        contention_pause_ms: 0.0,
     };
 
     pub const LTE_4G: Self = Self {
@@ -49,6 +70,8 @@ impl LinkCondition {
         loss_prob: 0.015,
         burst_stay: 0.25,
         bandwidth_mbps: 12.0,
+        contention_pause_prob: 0.0,
+        contention_pause_ms: 0.0,
     };
 
     pub const DERP_RELAY: Self = Self {
@@ -57,6 +80,8 @@ impl LinkCondition {
         loss_prob: 0.002,
         burst_stay: 0.10,
         bandwidth_mbps: 40.0,
+        contention_pause_prob: 0.0,
+        contention_pause_ms: 0.0,
     };
 
     pub const POOR_ELEVATOR: Self = Self {
@@ -65,6 +90,8 @@ impl LinkCondition {
         loss_prob: 0.045,
         burst_stay: 0.35,
         bandwidth_mbps: 3.0,
+        contention_pause_prob: 0.03,
+        contention_pause_ms: 12.0,
     };
 }
 
@@ -168,8 +195,18 @@ pub async fn spawn_udp_netem(upstream: SocketAddr, initial: LinkCondition) -> Ne
                 continue;
             }
 
-            // Shared physical bottleneck token-bucket + finite 120ms router/cell queue.
+            // Shared-channel CSMA/CA TXOP steal / AWDL off-channel freeze: advances
+            // `next_free_tx` so ALL flows on this wireless channel pause together!
             let now = Instant::now();
+            if cond.contention_pause_prob > 0.0
+                && rng.random::<f64>() < cond.contention_pause_prob
+                && next_free_tx <= now
+            {
+                let pause_us = (cond.contention_pause_ms * 1000.0) as u64;
+                next_free_tx = now + Duration::from_micros(pause_us);
+            }
+
+            // Shared physical bottleneck token-bucket + finite 120ms router/cell queue.
             let queue_delay = if cond.bandwidth_mbps > 0.0 {
                 let tx_us = ((n as f64 * 8.0) / cond.bandwidth_mbps).max(1.0);
                 let start = next_free_tx.max(now);

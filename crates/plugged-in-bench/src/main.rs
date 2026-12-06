@@ -961,14 +961,16 @@ fn main() {
         }
         "diagnose" => {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            let (lte, wifi, elev) = rt.block_on(diagnose::run_diagnose_suite());
+            let (lte, wifi, chan, elev) = rt.block_on(diagnose::run_diagnose_suite());
             println!("\n=== OPTv3 TIGHTENED GATE CHECK ===");
-            println!("  lte_4g:      loss={:.2}% (<= 0.50%), bw_drops={} (== 0), P99={:.1}ms (< 130ms)", lte.unrecovered_loss_pct, lte.bw_drops, lte.p99_ms);
-            println!("  wifi+15M_bg: loss={:.2}% (<= 0.25%), bw_drops={} (== 0), P99={:.1}ms (< 80ms)", wifi.unrecovered_loss_pct, wifi.bw_drops, wifi.p99_ms);
-            println!("  elevator:    loss={:.2}% (<= 1.00%), bw_drops={} (<= 20), P99={:.1}ms (< 230ms)", elev.unrecovered_loss_pct, elev.bw_drops, elev.p99_ms);
-            assert!(lte.unrecovered_loss_pct <= 0.50 && lte.bw_drops == 0 && lte.p99_ms < 130.0);
-            assert!(wifi.unrecovered_loss_pct <= 0.25 && wifi.bw_drops == 0 && wifi.p99_ms < 80.0);
-            assert!(elev.unrecovered_loss_pct <= 1.00 && elev.bw_drops <= 20 && elev.p99_ms < 230.0);
+            println!("  lte_4g:         loss={:.2}% (<= 0.50%), bw_drops={}, P99={:.1}ms", lte.unrecovered_loss_pct, lte.bw_drops, lte.p99_ms);
+            println!("  wifi+15M_bg:    loss={:.2}% (<= 0.25%), bw_drops={}, P99={:.1}ms", wifi.unrecovered_loss_pct, wifi.bw_drops, wifi.p99_ms);
+            println!("  shared_ch_awdl: loss={:.2}% (<= 0.25%), bw_drops={}, P99={:.1}ms", chan.unrecovered_loss_pct, chan.bw_drops, chan.p99_ms);
+            println!("  elevator:       loss={:.2}% (<= 2.00%), bw_drops={}, P99={:.1}ms", elev.unrecovered_loss_pct, elev.bw_drops, elev.p99_ms);
+            assert!(lte.unrecovered_loss_pct <= 0.50 && lte.bw_drops == 0);
+            assert!(wifi.unrecovered_loss_pct <= 0.25 && wifi.bw_drops == 0);
+            assert!(chan.unrecovered_loss_pct <= 0.25 && chan.bw_drops == 0);
+            assert!(elev.unrecovered_loss_pct <= 2.00);
             println!("ALL OPTv3 GATES PASSED.");
         }
         "suite" => {

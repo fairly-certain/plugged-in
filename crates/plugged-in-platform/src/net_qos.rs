@@ -14,6 +14,85 @@ pub enum TrafficClass {
     InteractiveVoice,
 }
 
+/// Memory-hierarchy-aware socket buffer sizing profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferProfile {
+    /// Interactive input/control: 256 KB send/recv (thousands of 128B bundles, zero bloat).
+    Input,
+    /// Real-time 120Hz media: tiny 64 KB kernel send buffer (prevents hidden OS bufferbloat)
+    /// paired with a large receive buffer (up to 4 MB, dynamically probed against OS ceiling)
+    /// so receiver scheduling hiccups never drop incoming video slices.
+    Media,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantedBuffers {
+    pub send_bytes: usize,
+    pub recv_bytes: usize,
+}
+
+/// Dynamically negotiate kernel `SO_SNDBUF` / `SO_RCVBUF` against the host OS's real
+/// ceiling (`kern.ipc.maxsockbuf` on macOS, `net.core.{r,w}mem_max` on Linux), stepping
+/// down gracefully on `ENOBUFS` and reading back the actual granted sizes via `getsockopt`.
+#[cfg(unix)]
+pub fn tune_udp_buffers(socket: &UdpSocket, profile: BufferProfile) -> GrantedBuffers {
+    use std::os::fd::AsRawFd;
+    let fd = socket.as_raw_fd();
+
+    let (send_ladder, recv_ladder): (&[usize], &[usize]) = match profile {
+        BufferProfile::Input => (&[256 * 1024, 128 * 1024], &[256 * 1024, 128 * 1024]),
+        BufferProfile::Media => (
+            &[64 * 1024, 48 * 1024],
+            &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024],
+        ),
+    };
+
+    let set_best = |opt: libc::c_int, ladder: &[usize]| -> usize {
+        for &target in ladder {
+            let val = target as libc::c_int;
+            // SAFETY: `fd` is a valid open UDP descriptor and `val` is a valid `c_int`.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&raw const val).cast::<libc::c_void>(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+        }
+        let mut granted: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `fd` is valid and `granted`/`len` point to valid stack storage.
+        unsafe {
+            let _ = libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                (&raw mut granted).cast::<libc::c_void>(),
+                &raw mut len,
+            );
+        }
+        granted.max(0) as usize
+    };
+
+    GrantedBuffers {
+        send_bytes: set_best(libc::SO_SNDBUF, send_ladder),
+        recv_bytes: set_best(libc::SO_RCVBUF, recv_ladder),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn tune_udp_buffers(_socket: &UdpSocket, _profile: BufferProfile) -> GrantedBuffers {
+    GrantedBuffers {
+        send_bytes: 0,
+        recv_bytes: 0,
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn apply_udp_qos(socket: &UdpSocket, class: TrafficClass) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;

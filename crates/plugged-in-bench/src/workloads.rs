@@ -296,6 +296,8 @@ async fn bench_roam_recovery() -> f64 {
         loss_prob: 0.0,
         burst_stay: 0.0,
         bandwidth_mbps: 0.0,
+        contention_pause_prob: 0.0,
+        contention_pause_ms: 0.0,
     };
     let proxy = spawn_udp_netem(srv_addr, lan_cond).await;
     let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();

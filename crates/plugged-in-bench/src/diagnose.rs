@@ -77,7 +77,11 @@ impl VideoAbrV3 {
             let q = (rtt - min_rtt).max(0.0);
             self.ema_queue_ms = 0.70 * self.ema_queue_ms + 0.30 * q;
 
-            if self.ema_queue_ms > 22.0 || delta_ce > 0 {
+            // Wireless-aware congestion detection: on Wi-Fi/LTE, random 1-2% radio loss
+            // triggers QUIC `congestion_events` even with 0ms queue! Only cut on `delta_ce`
+            // when accompanied by actual queue buildup (`ema_queue_ms > 8ms`), or when
+            // queue delay itself exceeds 22ms.
+            if self.ema_queue_ms > 22.0 || (delta_ce > 0 && self.ema_queue_ms > 8.0) {
                 self.in_startup = false;
                 self.clean_ticks = 0;
                 let beta = if self.ema_queue_ms > 40.0 { 0.55 } else { 0.78 };
@@ -103,10 +107,10 @@ impl VideoAbrV3 {
             self.hold_until = now + Duration::from_millis(300);
         }
 
-        // SCReAM-style self-clocking cap from QUIC's live cwnd/RTT.
-        if cwnd_mbps > 0.5 {
-            self.current_mbps = self.current_mbps.min(0.85 * cwnd_mbps).max(self.min_mbps);
-        }
+        // Note: Do NOT cap by `quinn` stream `cwnd` for RFC 9221 unreliable datagrams
+        // (quinn's stream cwnd stays near 12 KB when no reliable streams carry bulk data,
+        // which would artificially choke video to ~1 Mbps on a 12-35 Mbps link!).
+        let _ = cwnd_mbps;
         self.current_mbps
     }
 }
@@ -431,8 +435,25 @@ async fn run_diagnosed_case(
     }
 }
 
-pub async fn run_diagnose_suite() -> (DiagnoseResult, DiagnoseResult, DiagnoseResult) {
-    println!("=== plugged-in Drop-Decomposition, Cross-Traffic Interference & Hill-Climb A/B (v3) ===\n");
+pub async fn run_diagnose_suite() -> (DiagnoseResult, DiagnoseResult, DiagnoseResult, DiagnoseResult) {
+    println!("=== plugged-in Drop-Decomposition, Shared-Channel Contention & Hill-Climb A/B (v3) ===\n");
+
+    let probe_in = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+    let probe_vid = QuicPeer::bind_with_traffic_class(
+        "127.0.0.1:0".parse().unwrap(),
+        PathKind::DirectLan,
+        plugged_in_transport::TrafficClass::InteractiveVideo,
+    )
+    .unwrap();
+    println!(
+        "  OS Kernel Buffer Probe -> Input: snd={}KB rcv={}KB | Media: snd={}KB rcv={}KB\n",
+        probe_in.granted_buffers().send_bytes / 1024,
+        probe_in.granted_buffers().recv_bytes / 1024,
+        probe_vid.granted_buffers().send_bytes / 1024,
+        probe_vid.granted_buffers().recv_bytes / 1024,
+    );
+    probe_in.close();
+    probe_vid.close();
 
     let _ = run_diagnosed_case("lte_4g       | BASE (32B + ABRv1)", LinkCondition::LTE_4G, false, 0.0, false, 5).await;
     let lte_opt = run_diagnosed_case("lte_4g       | OPTv3(4xStr+ABRv3)", LinkCondition::LTE_4G, false, 0.0, true, 5).await;
@@ -440,8 +461,11 @@ pub async fn run_diagnose_suite() -> (DiagnoseResult, DiagnoseResult, DiagnoseRe
     let _ = run_diagnosed_case("wifi+15M_bg  | BASE (32B + ABRv1)", LinkCondition::CAFE_WIFI, false, 15.0, false, 5).await;
     let wifi_opt = run_diagnosed_case("wifi+15M_bg  | OPTv3(4xStr+ABRv3)", LinkCondition::CAFE_WIFI, false, 15.0, true, 5).await;
 
+    let _ = run_diagnosed_case("shared_ch_awdl| BASE (32B + ABRv1)", LinkCondition::SHARED_CHANNEL_AWDL, false, 8.0, false, 5).await;
+    let chan_opt = run_diagnosed_case("shared_ch_awdl| OPTv3(4xStr+ABRv3)", LinkCondition::SHARED_CHANNEL_AWDL, false, 8.0, true, 5).await;
+
     let _ = run_diagnosed_case("elevator     | BASE (32B + ABRv1)", LinkCondition::MOBILE_5G, true, 0.0, false, 5).await;
     let elev_opt = run_diagnosed_case("elevator     | OPTv3(4xStr+ABRv3)", LinkCondition::MOBILE_5G, true, 0.0, true, 5).await;
 
-    (lte_opt, wifi_opt, elev_opt)
+    (lte_opt, wifi_opt, chan_opt, elev_opt)
 }
