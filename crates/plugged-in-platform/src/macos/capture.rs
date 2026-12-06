@@ -61,15 +61,33 @@ impl CaptureControl {
             // Suppress synthetic delta from our own `CGWarpMouseCursorPosition`!
             self.warp_suppress_epoch_ms
                 .store(now_epoch_ms() + 60, Ordering::SeqCst);
-            // Tuck Mac cursor out of sight at the bottom-right outer corner, disassociate
-            // hardware mouse, and hide cursor so it never floats on the main display.
-            let b = main_display_bounds();
-            let park = CGPoint {
-                x: b.x + b.width - 1.0,
-                y: b.y + b.height - 1.0,
-            };
+            // Tuck Mac cursor cleanly into the bottom-right corner of the rightmost online
+            // display (guaranteed valid coordinates inside a real display, never void space!).
             // SAFETY: CoreGraphics display/cursor APIs taking value types.
             unsafe {
+                let mut ids = [0u32; 16];
+                let mut count = 0u32;
+                let mut park = {
+                    let r = CGDisplayBounds(main_id);
+                    CGPoint {
+                        x: r.origin.x + r.size.width - 1.0,
+                        y: r.origin.y + r.size.height - 1.0,
+                    }
+                };
+                if CGGetOnlineDisplayList(16, ids.as_mut_ptr(), &mut count) == 0 && count > 0 {
+                    let mut best_right = f64::NEG_INFINITY;
+                    for &id in &ids[..(count as usize).min(16)] {
+                        let r = CGDisplayBounds(id);
+                        let right = r.origin.x + r.size.width;
+                        if right > best_right {
+                            best_right = right;
+                            park = CGPoint {
+                                x: right - 1.0,
+                                y: r.origin.y + r.size.height - 1.0,
+                            };
+                        }
+                    }
+                }
                 CGAssociateMouseAndMouseCursorPosition(false);
                 CGWarpMouseCursorPosition(park);
                 CGDisplayHideCursor(main_id);
