@@ -436,7 +436,7 @@ async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64) {
     client.close();
 }
 
-async fn run_loopback(count: u64) {
+async fn run_loopback_on_current_rt(count: u64, label: &str) {
     let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan)
         .expect("bind loopback server");
     let addr = server.local_addr().unwrap();
@@ -450,8 +450,63 @@ async fn run_loopback(count: u64) {
             }
         }
     });
+    println!("--- {label} ---");
     run_client_bench(addr, PathKind::DirectLan, count).await;
     srv_handle.abort();
+}
+
+fn run_raw_udp_loopback(count: u64) {
+    use std::net::UdpSocket;
+    let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = srv.local_addr().unwrap();
+    let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli.connect(addr).unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut buf = [0u8; INPUT_EVENT_WIRE_LEN];
+        for _ in 0..count {
+            let (_, peer) = srv.recv_from(&mut buf).unwrap();
+            srv.send_to(&buf, peer).unwrap();
+        }
+    });
+    let mut rtts_us = Vec::with_capacity(count as usize);
+    let mut buf = [0u8; INPUT_EVENT_WIRE_LEN];
+    let mut recv = [0u8; INPUT_EVENT_WIRE_LEN];
+    for seq in 1..=count {
+        let t0 = Instant::now();
+        InputEvent::new(seq, 0, InputKind::Ping, 0, 0, 0).encode(&mut buf);
+        cli.send(&buf).unwrap();
+        cli.recv(&mut recv).unwrap();
+        rtts_us.push(t0.elapsed().as_micros() as u64);
+    }
+    let _ = handle.join();
+    rtts_us.sort_unstable();
+    let len = rtts_us.len();
+    println!("--- Raw UDP loopback (macOS kernel floor, 2 threads) ---");
+    println!(
+        "Samples: {len}/{count} | RTT P50={:.3}ms P95={:.3}ms P99={:.3}ms | Est. 1-way P50={:.3}ms P99={:.3}ms",
+        rtts_us[len / 2] as f64 / 1000.0,
+        rtts_us[(len * 95) / 100] as f64 / 1000.0,
+        rtts_us[(len * 99) / 100] as f64 / 1000.0,
+        rtts_us[len / 2] as f64 / 2000.0,
+        rtts_us[(len * 99) / 100] as f64 / 2000.0,
+    );
+}
+
+fn run_breakdown(count: u64) {
+    run_raw_udp_loopback(count);
+    let rt_single = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt_single.block_on(run_loopback_on_current_rt(
+        count,
+        "QUIC loopback (single-thread Tokio, zero cross-core hops)",
+    ));
+    let rt_multi = tokio::runtime::Runtime::new().unwrap();
+    rt_multi.block_on(run_loopback_on_current_rt(
+        count,
+        "QUIC loopback (multi-thread Tokio, 12 workers)",
+    ));
 }
 
 fn main() {
@@ -466,8 +521,15 @@ fn main() {
         }
         "loopback" => {
             let count = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2_000);
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(run_loopback(count));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(run_loopback_on_current_rt(count, "QUIC loopback (current_thread)"));
+        }
+        "breakdown" => {
+            let count = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2_000);
+            run_breakdown(count);
         }
         "serve" => {
             let bind: SocketAddr = args
