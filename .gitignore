@@ -1,1 +1,33 @@
-/target
+# Rust / Cargo build outputs
+/target/
+target/
+**/*.rs.bk
+*.pdb
+*.dSYM/
+
+# Profiling, logs & temporary artifacts
+*.log
+*.profraw
+*.profdata
+perf.data*
+flamegraph.svg
+/tmp/
+
+# Local secrets & environment overrides
+.env
+.env.*
+!.env.example
+
+# OS & editor junk
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json

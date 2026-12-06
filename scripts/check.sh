@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+echo "==> [1/6] Architecture, clean-room & safety invariants"
+grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-protocol/src/lib.rs
+grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-core/src/lib.rs
+if cargo tree -p plugged-in-core --edges normal | grep -Eq '\b(wgpu|winit|rune)\b'; then
+  echo "FAIL: plugged-in-core must not depend on wgpu/winit/rune" >&2
+  exit 1
+fi
+# Ensure no non-test code in crates/ uses `seq = 0` for ReleaseAll or skips epoch fencing
+if grep -rn 'InputEvent::new(0, 0, InputKind::ReleaseAll' crates/; then
+  echo "FAIL: ReleaseAll must never use seq=0" >&2
+  exit 1
+fi
+echo "    OK: forbid(unsafe_code), zero UI/GPU deps in core, clean ReleaseAll seq"
+
+echo "==> [2/6] License hygiene (cargo-deny)"
+if command -v cargo-deny >/dev/null 2>&1; then
+  cargo deny check licenses
+else
+  echo "    (skip: cargo-deny not installed on this host)"
+fi
+
+echo "==> [3/6] Clippy (all targets, all features, -D warnings)"
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+echo "==> [4/6] Unit & integration tests (all features)"
+cargo test --workspace --all-features
+
+if [[ "${1:-}" == "--fast" ]]; then
+  echo "Fast check complete."
+  exit 0
+fi
+
+echo "==> [5/6] Tier-1 + Realistic Workload Regression Suite"
+cargo run --release -p plugged-in-bench -- suite
+
+echo "==> [6/6] OPTv4 Network Diagnosis Gate"
+cargo run --release -p plugged-in-bench -- diagnose
+
+echo "ALL CHECKS PASSED."

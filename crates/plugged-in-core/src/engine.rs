@@ -1,26 +1,34 @@
-//! Safe (`#![forbid(unsafe_code)]`) embeddable KVM `Engine` with symmetric focus handoff,
-//! zero-poll `Notify` wakeups (~15us), off-thread clipboard polling, lock-free receiver hot path,
-//! `MouseAccum` coalescing, 4x stride-interleaved input bundles, Zero-Stuck-Keys, and `-10` lazy
-//! clipboard pull.
+//! Safe (`#![forbid(unsafe_code)]`) embeddable KVM `Engine` with:
+//! - Lifecycle-managed [`Engine`] handle + wait-free [`ArcSwap<EngineSnapshot>`]
+//! - Split full-duplex `ControlSender` / `ControlReceiver` (zero 25ms mutex stalls, 0 idle wakeups)
+//! - Event-driven `Notify` wakeups (~15us on both macOS and Linux)
+//! - Lock-free receiver hot path + zero-alloc `LatencyRing<256>` stage profiling
+//! - Closed-loop `TelemetryRequest`/`TelemetryReport` and live `Ping`/`Pong` probing
+//! - Symmetric `FocusEnter`/`FocusLeave { edge_normalized }` handoff + Zero-Stuck-Keys
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use plugged_in_platform::{
-    ModifierPolicy, PlatformError, TrafficClass, native_clipboard, native_injector,
+    InputInjector, ModifierPolicy, NoopInjector, PlatformError, TrafficClass, native_clipboard,
+    native_display_topology, native_injector, now_monotonic_us,
 };
 use plugged_in_protocol::{
-    ControlMessage, Edge, EdgeBarrierConfig, INPUT_EVENT_WIRE_LEN, InputEvent, InputKind,
-    KeyTransition, MouseAccumulator, ReceiverKeyState, SeqWindow,
+    ControlMessage, DisplayRect, DisplayTopology, Edge, EdgeBarrierConfig, INPUT_EVENT_WIRE_LEN,
+    InputEvent, InputKind, KeyTransition, ReceiverKeyState, ReceiverTelemetry, SeqWindow,
 };
 use plugged_in_transport::{PathKind, PeerSession, QuicPeer, SessionRole, TransportError};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
 
-use crate::focus::{FocusOwner, RemoteCursorTracker, opposite_edge};
+use crate::focus::{FocusOwner, FocusStateMachine, opposite_edge};
 use crate::host::{EngineHost, EngineSnapshot};
+use crate::packer::TwoLanePacker;
+use crate::telemetry::LatencyRing;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -38,6 +46,31 @@ pub struct ReceiverConfig {
     pub return_edge: Edge,
     pub screen_width: f64,
     pub screen_height: f64,
+    /// When `true` (default), injects into the local OS (`CGEventPost` / `/dev/uinput`).
+    /// Set to `false` for single-machine loopback tests so the receiver does not fight the
+    /// local cursor while still running the full QUIC + `RemoteCursorTracker` + key-state loop.
+    pub inject_to_os: bool,
+    pub barrier_config: EdgeBarrierConfig,
+}
+
+impl ReceiverConfig {
+    pub fn new(
+        bind_addr: SocketAddr,
+        policy: ModifierPolicy,
+        return_edge: Edge,
+        screen_width: f64,
+        screen_height: f64,
+    ) -> Self {
+        Self {
+            bind_addr,
+            policy,
+            return_edge,
+            screen_width,
+            screen_height,
+            inject_to_os: true,
+            barrier_config: EdgeBarrierConfig::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -46,50 +79,569 @@ pub struct SenderConfig {
     pub path: PathKind,
     /// Outer edge on THIS sender that hands focus to the remote receiver (e.g., `Edge::Left`).
     pub trigger_edge: Edge,
+    /// When `true` (default), starts native OS capture (`CGEventTap` / Wayland `InputCapture`).
+    /// Set to `false` for programmatic / virtual-only `EngineCommand::InjectEvent` driving.
+    pub capture_os: bool,
+    /// When `true` (default), runs the off-thread lazy clipboard poller.
+    pub enable_clipboard: bool,
+    /// When `true`, keeps local capture alive and automatically reconnects whenever the
+    /// remote peer disconnects or restarts (restoring local focus immediately on disconnect).
+    pub auto_reconnect: bool,
+    /// When `true` (default), the physical seat integrates remote coordinates locally and
+    /// streams `InputKind::MouseAbs`, delivering 0 ms network RTT on Linux -> Mac return and
+    /// bypassing receiver-side `EV_REL` pointer acceleration.
+    pub source_owned_trajectory: bool,
+    pub barrier_config: EdgeBarrierConfig,
 }
 
-enum FocusSignal {
-    Enter(f32),
-    Leave,
+impl SenderConfig {
+    pub fn new(target_addr: SocketAddr, path: PathKind, trigger_edge: Edge) -> Self {
+        Self {
+            target_addr,
+            path,
+            trigger_edge,
+            capture_os: true,
+            enable_clipboard: true,
+            auto_reconnect: false,
+            source_owned_trajectory: true,
+            barrier_config: EdgeBarrierConfig::default(),
+        }
+    }
 }
 
-/// Runs the symmetric KVM receiver engine with a **zero-lock hot path** (`RemoteCursorTracker`
-/// owned directly by the datagram receive loop; control signals arrive over an unbounded channel).
+/// Control commands sent from host UIs, CLI tools, or test harnesses into a running [`Engine`].
+pub enum EngineCommand {
+    /// Programmatically hand focus to the remote peer at normalized edge coordinate `[0.0, 1.0]`.
+    FocusToRemote { edge_normalized: f32 },
+    /// Programmatically pull focus back to local at normalized edge coordinate `[0.0, 1.0]`.
+    ReturnFocus { edge_normalized: f32 },
+    /// Inject a canonical [`InputEvent`] directly into the sender pipeline (virtual driving).
+    InjectEvent(InputEvent),
+    /// Query receiver ground-truth cursor/drift/inject-latency state over `+10` ControlChannel.
+    RequestTelemetry(oneshot::Sender<Option<ReceiverTelemetry>>),
+    /// Send a live `Ping` datagram through the active KVM session and return RTT in microseconds.
+    MeasurePing(oneshot::Sender<Option<u64>>),
+    /// Gracefully stop the engine, release held keys, and restore local cursor state.
+    Shutdown,
+}
+
+/// Lifecycle-managed, safe embeddable KVM engine handle.
+pub struct Engine {
+    snapshot: Arc<ArcSwap<EngineSnapshot>>,
+    cmd_tx: mpsc::UnboundedSender<EngineCommand>,
+    local_addr: Option<SocketAddr>,
+    task: Option<JoinHandle<Result<(), EngineError>>>,
+    #[cfg(target_os = "macos")]
+    mac_capture_control: Option<Arc<plugged_in_platform::macos::CaptureControl>>,
+}
+
+impl Engine {
+    /// Spawn a receiver engine, binding its QUIC socket immediately so [`Engine::local_addr`]
+    /// is available as soon as this future resolves.
+    pub async fn spawn_receiver(
+        cfg: ReceiverConfig,
+        host: Arc<dyn EngineHost>,
+    ) -> Result<Self, EngineError> {
+        let injector: Box<dyn InputInjector> = if cfg.inject_to_os {
+            native_injector(cfg.policy)?
+        } else {
+            Box::new(NoopInjector)
+        };
+        let server = QuicPeer::bind_with_traffic_class(
+            cfg.bind_addr,
+            PathKind::DirectLan,
+            TrafficClass::InteractiveVoice,
+        )?;
+        let local_addr = server.local_addr()?;
+
+        let initial = EngineSnapshot {
+            running: true,
+            local_addr: Some(local_addr),
+            ..EngineSnapshot::default()
+        };
+        let snapshot = Arc::new(ArcSwap::from_pointee(initial.clone()));
+        host.on_snapshot(initial);
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let snap_task = snapshot.clone();
+        let task = tokio::spawn(async move {
+            run_receiver_loop(cfg, server, injector, host, snap_task, cmd_rx).await
+        });
+
+        Ok(Self {
+            snapshot,
+            cmd_tx,
+            local_addr: Some(local_addr),
+            task: Some(task),
+            #[cfg(target_os = "macos")]
+            mac_capture_control: None,
+        })
+    }
+
+    /// Spawn a sender engine, connecting its QUIC session (with 0-RTT when cached) and
+    /// starting native OS capture (if `cfg.capture_os == true`) before returning.
+    /// When `cfg.auto_reconnect == true`, tolerates an initially offline receiver and
+    /// automatically reconnects on disconnect while immediately restoring local focus.
+    pub async fn spawn_sender(
+        cfg: SenderConfig,
+        host: Arc<dyn EngineHost>,
+    ) -> Result<Self, EngineError> {
+        let peer = QuicPeer::bind_with_traffic_class(
+            "0.0.0.0:0".parse().unwrap(),
+            cfg.path,
+            TrafficClass::InteractiveVoice,
+        )?;
+        let local_addr = peer.local_addr()?;
+
+        let initial_session = if cfg.auto_reconnect {
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                peer.connect_with_role(cfg.target_addr, cfg.path, SessionRole::Input),
+            )
+            .await
+            {
+                Ok(Ok(session)) => {
+                    host.on_log(&format!(
+                        "plugged-in-core sender connected to {} (trigger_edge={:?}, remote_return_edge={:?}, capture_os={}, auto_reconnect=true)",
+                        cfg.target_addr,
+                        cfg.trigger_edge,
+                        opposite_edge(cfg.trigger_edge),
+                        cfg.capture_os
+                    ));
+                    Some(session)
+                }
+                Ok(Err(e)) => {
+                    host.on_log(&format!(
+                        "receiver {} not ready yet ({e}); waiting to auto-reconnect (local focus stays unlocked)",
+                        cfg.target_addr
+                    ));
+                    None
+                }
+                Err(_) => {
+                    host.on_log(&format!(
+                        "receiver {} timed out on initial connect; waiting to auto-reconnect (local focus stays unlocked)",
+                        cfg.target_addr
+                    ));
+                    None
+                }
+            }
+        } else {
+            let session = peer
+                .connect_with_role(cfg.target_addr, cfg.path, SessionRole::Input)
+                .await?;
+            host.on_log(&format!(
+                "plugged-in-core sender connected to {} (trigger_edge={:?}, remote_return_edge={:?}, capture_os={})",
+                cfg.target_addr,
+                cfg.trigger_edge,
+                opposite_edge(cfg.trigger_edge),
+                cfg.capture_os
+            ));
+            Some(session)
+        };
+
+        let connected_now = initial_session.is_some();
+        let initial = EngineSnapshot {
+            running: true,
+            peer_connected: connected_now,
+            local_addr: Some(local_addr),
+            peer_addr: connected_now.then_some(cfg.target_addr),
+            ..EngineSnapshot::default()
+        };
+        let snapshot = Arc::new(ArcSwap::from_pointee(initial.clone()));
+        host.on_snapshot(initial);
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (prod, mut cons) = rtrb::RingBuffer::<InputEvent>::new(4096);
+        let wake = Arc::new(Notify::new());
+
+        #[cfg(target_os = "macos")]
+        let (mac_capture, mac_capture_control) = if cfg.capture_os {
+            use plugged_in_platform::macos::MacInputCapture;
+            let wake_cb = wake.clone();
+            let on_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_cb.notify_one());
+            let cap = MacInputCapture::start(
+                prod,
+                cfg.trigger_edge,
+                cfg.barrier_config,
+                Some(on_wake),
+            )?;
+            cap.control.set_peer_connected(connected_now);
+            cap.control
+                .set_source_owned_trajectory(cfg.source_owned_trajectory);
+            let ctrl = cap.control.clone();
+            (Some(cap), Some(ctrl))
+        } else {
+            (None, None)
+        };
+
+        let snap_task = snapshot.clone();
+        let task = tokio::spawn(async move {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(capture) = mac_capture {
+                    let cap_ctrl = capture.control.clone();
+                    let cap_conn = capture.control.clone();
+                    let cap_dims = capture.control.clone();
+                    let cap_epoch = capture.control.clone();
+                    let cap_read = capture.control.clone();
+                    let edge = cfg.trigger_edge;
+                    let set_remote_dims: Arc<dyn Fn(u32, u32) + Send + Sync> =
+                        Arc::new(move |w, h| cap_dims.set_remote_dimensions(w, h));
+                    let cbs = CaptureCallbacks {
+                        set_peer_connected: &move |connected| cap_conn.set_peer_connected(connected),
+                        set_streaming: &move |active, norm, carry_dx, carry_dy| {
+                            if active {
+                                cap_ctrl
+                                    .edge_crossed_norm_bits
+                                    .store(norm.to_bits(), Ordering::SeqCst);
+                                cap_ctrl.set_streaming_remote(true);
+                            } else {
+                                cap_ctrl
+                                    .return_to_local_with_carry(edge, norm, carry_dx, carry_dy);
+                            }
+                        },
+                        set_remote_dims,
+                        next_epoch: &move || cap_epoch.next_epoch(),
+                        read_state: &move || CaptureStateSample {
+                            streaming: cap_read.streaming_remote.load(Ordering::Relaxed),
+                            focus_epoch: cap_read.current_epoch(),
+                            edge_bits: cap_read.edge_crossed_norm_bits.load(Ordering::Relaxed),
+                            tap_timeout: cap_read.tap_timeout_triggered.swap(false, Ordering::SeqCst),
+                            last_tap_overhead_us: cap_read
+                                .last_tap_overhead_us
+                                .load(Ordering::Relaxed),
+                            last_return_dead_us: cap_read
+                                .last_return_dead_us
+                                .load(Ordering::Relaxed),
+                            last_return_actor_us: cap_read
+                                .last_return_actor_us
+                                .load(Ordering::Relaxed),
+                            last_cursor_cg_error: cap_read
+                                .last_cursor_cg_error
+                                .load(Ordering::Relaxed),
+                            warp_spikes_suppressed: cap_read
+                                .warp_spikes_suppressed
+                                .load(Ordering::Relaxed),
+                            human_override: cap_read.human_override.load(Ordering::Relaxed),
+                        },
+                    };
+                    run_sender_supervisor(
+                        &peer,
+                        &cfg,
+                        initial_session,
+                        &mut cons,
+                        &host,
+                        &snap_task,
+                        &wake,
+                        &mut cmd_rx,
+                        &cbs,
+                    )
+                    .await;
+                    drop(capture);
+                } else {
+                    run_sender_virtual_supervisor(
+                        &peer,
+                        &cfg,
+                        initial_session,
+                        &mut cons,
+                        &host,
+                        &snap_task,
+                        &wake,
+                        &mut cmd_rx,
+                    )
+                    .await;
+                }
+                drop(peer);
+                Ok(())
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                if cfg.capture_os {
+                    use plugged_in_platform::linux::{LinuxCaptureControl, run_wayland_capture};
+                    let wake_cb = wake.clone();
+                    let on_wake: Arc<dyn Fn() + Send + Sync> =
+                        Arc::new(move || wake_cb.notify_one());
+                    let cap_ctrl = LinuxCaptureControl::new(Some(on_wake));
+                    let ctrl_thread = cap_ctrl.clone();
+                    let edge = cfg.trigger_edge;
+                    let _t = std::thread::Builder::new()
+                        .name("plugged-in-core-linux-eis".into())
+                        .spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("current_thread rt");
+                            let _ = rt.block_on(run_wayland_capture(prod, ctrl_thread, edge));
+                        });
+                    let ctrl_set = cap_ctrl.clone();
+                    let ctrl_conn = cap_ctrl.clone();
+                    let ctrl_read = cap_ctrl.clone();
+                    let linux_epoch = Arc::new(AtomicU32::new(0));
+                    let le_next = linux_epoch.clone();
+                    let le_read = linux_epoch.clone();
+                    let cbs = CaptureCallbacks {
+                        set_peer_connected: &move |connected| {
+                            if !connected {
+                                ctrl_conn.request_release();
+                            }
+                        },
+                        set_streaming: &move |active, _norm, _carry_dx, _carry_dy| {
+                            if active {
+                                ctrl_set.streaming_remote.store(true, Ordering::SeqCst);
+                            } else {
+                                ctrl_set.request_release();
+                            }
+                        },
+                        set_remote_dims: Arc::new(|_w, _h| {}),
+                        next_epoch: &move || {
+                            le_next.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1)
+                        },
+                        read_state: &move || CaptureStateSample {
+                            streaming: ctrl_read.streaming_remote.load(Ordering::Relaxed),
+                            focus_epoch: le_read.load(Ordering::Acquire),
+                            edge_bits: ctrl_read.edge_crossed_norm_bits.load(Ordering::Relaxed),
+                            ..CaptureStateSample::default()
+                        },
+                    };
+                    run_sender_supervisor(
+                        &peer,
+                        &cfg,
+                        initial_session,
+                        &mut cons,
+                        &host,
+                        &snap_task,
+                        &wake,
+                        &mut cmd_rx,
+                        &cbs,
+                    )
+                    .await;
+                } else {
+                    drop(prod);
+                    run_sender_virtual_supervisor(
+                        &peer,
+                        &cfg,
+                        initial_session,
+                        &mut cons,
+                        &host,
+                        &snap_task,
+                        &wake,
+                        &mut cmd_rx,
+                    )
+                    .await;
+                }
+                drop(peer);
+                Ok(())
+            }
+
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                drop(prod);
+                run_sender_virtual_supervisor(
+                    &peer,
+                    &cfg,
+                    initial_session,
+                    &mut cons,
+                    &host,
+                    &snap_task,
+                    &wake,
+                    &mut cmd_rx,
+                )
+                .await;
+                drop(peer);
+                Ok(())
+            }
+        });
+
+        Ok(Self {
+            snapshot,
+            cmd_tx,
+            local_addr: Some(local_addr),
+            task: Some(task),
+            #[cfg(target_os = "macos")]
+            mac_capture_control,
+        })
+    }
+
+    /// Wait-free read of the latest [`EngineSnapshot`].
+    pub fn snapshot(&self) -> Arc<EngineSnapshot> {
+        self.snapshot.load_full()
+    }
+
+    /// Bound local UDP socket address of the underlying QUIC endpoint.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
+    }
+
+    /// Access the macOS [`CaptureControl`] (when running a macOS sender with `capture_os = true`)
+    /// so [`plugged_in_platform::macos::MacSyntheticDriver`] can attach for tap timing & human override.
+    #[cfg(target_os = "macos")]
+    pub fn mac_capture_control(&self) -> Option<Arc<plugged_in_platform::macos::CaptureControl>> {
+        self.mac_capture_control.clone()
+    }
+
+    /// Send an asynchronous [`EngineCommand`] to the running engine.
+    pub fn send_command(&self, cmd: EngineCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Query closed-loop receiver telemetry over the split `+10` `ControlChannel`.
+    pub async fn request_telemetry(&self, timeout: Duration) -> Option<ReceiverTelemetry> {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(EngineCommand::RequestTelemetry(tx)).is_err() {
+            return None;
+        }
+        tokio::time::timeout(timeout, rx).await.ok().and_then(Result::ok).flatten()
+    }
+
+    /// Measure a live KVM datagram ping/pong round-trip in microseconds through the receiver hot loop.
+    pub async fn measure_ping_us(&self, timeout: Duration) -> Option<u64> {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(EngineCommand::MeasurePing(tx)).is_err() {
+            return None;
+        }
+        tokio::time::timeout(timeout, rx).await.ok().and_then(Result::ok).flatten()
+    }
+
+    /// Wait for the engine task to run to completion.
+    pub async fn wait(mut self) -> Result<(), EngineError> {
+        if let Some(handle) = self.task.take() {
+            match handle.await {
+                Ok(res) => return res,
+                Err(_) => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Gracefully shut down the engine, release held keys, and restore local cursor state.
+    pub async fn shutdown(mut self) -> Result<(), EngineError> {
+        let _ = self.cmd_tx.send(EngineCommand::Shutdown);
+        if let Some(handle) = self.task.take() {
+            match tokio::time::timeout(Duration::from_secs(2), handle).await {
+                Ok(Ok(res)) => return res,
+                Ok(Err(_)) | Err(_) => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(EngineCommand::Shutdown);
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Convenience foreground runner for CLI/daemon receiver processes.
 pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Result<(), EngineError> {
-    let mut injector = native_injector(cfg.policy)?;
-    let server = QuicPeer::bind_with_traffic_class(
-        cfg.bind_addr,
-        PathKind::DirectLan,
-        TrafficClass::InteractiveVoice,
-    )?;
+    Engine::spawn_receiver(cfg, host).await?.wait().await
+}
+
+/// Convenience foreground runner for CLI/daemon sender processes.
+pub async fn run_sender(cfg: SenderConfig, host: Arc<dyn EngineHost>) -> Result<(), EngineError> {
+    Engine::spawn_sender(cfg, host).await?.wait().await
+}
+
+enum ReceiverSignal {
+    Enter { epoch: u32, edge_normalized: f32 },
+    Leave { epoch: u32 },
+    TelemetryQuery,
+}
+
+fn publish_snapshot(
+    slot: &Arc<ArcSwap<EngineSnapshot>>,
+    host: &Arc<dyn EngineHost>,
+    snap: EngineSnapshot,
+) {
+    slot.store(Arc::new(snap.clone()));
+    host.on_snapshot(snap);
+}
+
+fn resolve_receiver_topology(cfg: &ReceiverConfig) -> (DisplayTopology, f64, f64) {
+    if cfg.inject_to_os && (cfg.screen_width <= 0.0 || cfg.screen_height <= 0.0) {
+        let topo = native_display_topology();
+        let (w, h) = topo.bounding_size();
+        return (topo, w as f64, h as f64);
+    }
+    let w = if cfg.screen_width > 0.0 {
+        cfg.screen_width
+    } else {
+        1920.0
+    };
+    let h = if cfg.screen_height > 0.0 {
+        cfg.screen_height
+    } else {
+        1080.0
+    };
+    let topo = DisplayTopology {
+        generation: 1,
+        displays: vec![DisplayRect {
+            x: 0,
+            y: 0,
+            width: w.round().max(1.0) as u32,
+            height: h.round().max(1.0) as u32,
+            scale_milli: 1000,
+        }],
+    };
+    (topo, w, h)
+}
+
+async fn run_receiver_loop(
+    cfg: ReceiverConfig,
+    server: QuicPeer,
+    mut injector: Box<dyn InputInjector>,
+    host: Arc<dyn EngineHost>,
+    snapshot: Arc<ArcSwap<EngineSnapshot>>,
+    mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
+) -> Result<(), EngineError> {
+    let local_addr = server.local_addr()?;
+    let (topology, screen_w, screen_h) = resolve_receiver_topology(&cfg);
     host.on_log(&format!(
-        "plugged-in-core receiver listening on {} (NodeId={}, return_edge={:?}, screen={}x{}, policy={:?})",
-        server.local_addr()?,
+        "plugged-in-core receiver listening on {} (NodeId={}, return_edge={:?}, screen={}x{}, displays={}, policy={:?}, inject_to_os={})",
+        local_addr,
         server.node_id(),
         cfg.return_edge,
-        cfg.screen_width as u32,
-        cfg.screen_height as u32,
-        cfg.policy
+        screen_w as u32,
+        screen_h as u32,
+        topology.displays.len(),
+        cfg.policy,
+        cfg.inject_to_os
     ));
 
     loop {
-        let session = match server.accept().await {
-            Ok(Some(s)) => s,
-            Ok(None) => break,
-            Err(e) => {
-                host.on_log(&format!("accept error: {e}"));
+        let session = tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                if matches!(cmd, None | Some(EngineCommand::Shutdown)) {
+                    break;
+                }
                 continue;
             }
+            accepted = server.accept() => match accepted {
+                Ok(Some(s)) => s,
+                Ok(None) => break,
+                Err(e) => {
+                    host.on_log(&format!("accept error: {e}"));
+                    continue;
+                }
+            }
         };
+
         let peer_addr = session.remote_addr();
         host.on_log(&format!("peer connected from {peer_addr}"));
-        host.on_snapshot(EngineSnapshot {
+        let mut snap = EngineSnapshot {
+            running: true,
             peer_connected: true,
+            local_addr: Some(local_addr),
             peer_addr: Some(peer_addr),
             focus: FocusOwner::Local,
-            events_forwarded: 0,
-            clipboard_offers: 0,
-        });
+            ..EngineSnapshot::default()
+        };
+        publish_snapshot(&snapshot, &host, snap.clone());
 
         // Background `-10` lazy bulk clipboard receiver (never blocks input hot path).
         let bulk_sess = session.clone();
@@ -99,108 +651,201 @@ pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Res
             while let Ok((offer_id, mime, data)) = bulk_sess.recv_clipboard_bulk().await {
                 let len = data.len();
                 match cb.write_bytes(&mime, &data) {
-                    Ok(()) => {
-                        bulk_host.on_log(&format!("  [clipboard] applied #{offer_id} ({mime}, {len}B)"))
-                    }
+                    Ok(()) => bulk_host
+                        .on_log(&format!("  [clipboard] applied #{offer_id} ({mime}, {len}B)")),
                     Err(e) => bulk_host.on_log(&format!("  [clipboard] write failed: {e}")),
                 }
             }
         });
 
-        let ctrl_ch = match session.accept_control_channel().await {
-            Ok(ch) => Arc::new(Mutex::new(ch)),
+        let (ctrl_tx_raw, mut ctrl_rx) = match session.accept_control_channel().await {
+            Ok(ch) => ch.split(),
             Err(e) => {
                 host.on_log(&format!("control channel failed: {e}"));
                 bulk_task.abort();
                 continue;
             }
         };
+        let ctrl_tx = Arc::new(Mutex::new(ctrl_tx_raw));
 
-        let (focus_tx, mut focus_rx) = mpsc::unbounded_channel::<FocusSignal>();
+        // Publish our live display topology immediately so the sender's unified desktop
+        // trajectory matches our exact logical dimensions (Stage 3).
+        let _ = ctrl_tx
+            .lock()
+            .await
+            .send(&ControlMessage::TopologyUpdate(topology.clone()))
+            .await;
+
+        let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<ReceiverSignal>();
         let pending_offer: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
-        let ctrl_reader = ctrl_ch.clone();
+        let ctrl_tx_reader = ctrl_tx.clone();
         let host_ctrl = host.clone();
         let ctrl_task = tokio::spawn(async move {
-            loop {
-                let msg = {
-                    let mut guard = ctrl_reader.lock().await;
-                    match tokio::time::timeout(Duration::from_millis(25), guard.recv()).await {
-                        Ok(Ok(m)) => Some(m),
-                        Ok(Err(_)) => break,
-                        Err(_) => None,
+            while let Ok(msg) = ctrl_rx.recv().await {
+                match msg {
+                    ControlMessage::FocusEnter {
+                        epoch,
+                        edge_normalized,
+                    } => {
+                        let _ = sig_tx.send(ReceiverSignal::Enter {
+                            epoch,
+                            edge_normalized,
+                        });
+                        if let Some((offer_id, mime_type)) = pending_offer.lock().await.take() {
+                            let _ = ctrl_tx_reader
+                                .lock()
+                                .await
+                                .send(&ControlMessage::ClipboardRequest {
+                                    offer_id,
+                                    mime_type,
+                                })
+                                .await;
+                        }
                     }
-                };
-                if let Some(m) = msg {
-                    match m {
-                        ControlMessage::FocusEnter { edge_normalized } => {
-                            let _ = focus_tx.send(FocusSignal::Enter(edge_normalized));
-                            if let Some((offer_id, mime_type)) = pending_offer.lock().await.take() {
-                                let _ = ctrl_reader
-                                    .lock()
-                                    .await
-                                    .send(&ControlMessage::ClipboardRequest {
-                                        offer_id,
-                                        mime_type,
-                                    })
-                                    .await;
-                            }
-                        }
-                        ControlMessage::FocusLeave => {
-                            let _ = focus_tx.send(FocusSignal::Leave);
-                        }
-                        ControlMessage::ClipboardOffer {
-                            offer_id,
-                            mime_type,
-                            size_bytes,
-                        } => {
-                            host_ctrl.on_log(&format!(
-                                "  [clipboard] lazy offer #{offer_id}: {mime_type} ({size_bytes}B)"
-                            ));
-                            *pending_offer.lock().await = Some((offer_id, mime_type));
-                        }
-                        _ => {}
+                    ControlMessage::FocusLeave { epoch, .. } => {
+                        let _ = sig_tx.send(ReceiverSignal::Leave { epoch });
                     }
+                    ControlMessage::ClipboardOffer {
+                        offer_id,
+                        mime_type,
+                        size_bytes,
+                    } => {
+                        host_ctrl.on_log(&format!(
+                            "  [clipboard] lazy offer #{offer_id}: {mime_type} ({size_bytes}B)"
+                        ));
+                        *pending_offer.lock().await = Some((offer_id, mime_type));
+                    }
+                    ControlMessage::TelemetryRequest => {
+                        let _ = sig_tx.send(ReceiverSignal::TelemetryQuery);
+                    }
+                    _ => {}
                 }
             }
         });
 
-        // Owned exclusively by the hot receive loop — ZERO locks per mouse packet!
-        let mut tracker = RemoteCursorTracker::new(
-            cfg.screen_width,
-            cfg.screen_height,
-            cfg.return_edge,
-            EdgeBarrierConfig::default(),
-        );
+        // Owned exclusively by the hot receive loop — ZERO locks & ZERO allocs per mouse packet!
+        let mut fsm =
+            FocusStateMachine::new(screen_w, screen_h, cfg.return_edge, cfg.barrier_config);
         let mut seen = SeqWindow::default();
         let mut key_state = ReceiverKeyState::new();
-        let mut mouse_acc = MouseAccumulator::new();
+        let mut inject_ring = LatencyRing::<256>::new();
         let origin = Instant::now();
         let mut injected = 0u64;
+        let mut mouse_events = 0u64;
+        let mut abs_events = 0u64;
+        let mut acc_dx = 0i64;
+        let mut acc_dy = 0i64;
+        let mut edge_returns = 0u64;
+        let mut rev_seq = 1u64;
+        let mut shutdown_requested = false;
 
         loop {
-            // Drain any pending focus transitions non-blockingly before processing datagrams.
-            while let Ok(sig) = focus_rx.try_recv() {
-                match sig {
-                    FocusSignal::Enter(edge_norm) => {
-                        tracker.enter(edge_norm);
-                        let (nx, ny) = tracker.normalized_pos();
-                        let _ = injector.warp_normalized(nx, ny);
-                        host.on_log(&format!(
-                            "  [focus] ENTERED receiver (norm={edge_norm:.2}, warp=({nx:.3},{ny:.3}))"
-                        ));
-                    }
-                    FocusSignal::Leave => {
-                        tracker.leave();
+            let deadman = async {
+                if key_state.has_held_inputs() {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    if matches!(cmd, None | Some(EngineCommand::Shutdown)) {
                         let _ = injector.release_all(&mut key_state);
-                        host.on_log("  [focus] LEFT receiver");
+                        shutdown_requested = true;
+                        break;
                     }
                 }
-            }
-
-            match tokio::time::timeout(Duration::from_millis(300), session.recv_raw_datagram())
-                .await
-            {
-                Ok(Ok(bytes)) => {
+                sig = sig_rx.recv() => {
+                    match sig {
+                        Some(ReceiverSignal::Enter { epoch, edge_normalized }) => {
+                            // Pure epoch-fenced enter: deduplicates against fast-path datagram
+                            // AND rejects delayed stream Enter for an already-closed epoch!
+                            if fsm.commit_enter(epoch, edge_normalized) {
+                                injector.reset_mouse_accumulator();
+                                let (nx, ny) = fsm.tracker().normalized_pos();
+                                let _ = injector.warp_normalized(nx, ny);
+                                snap.focus = FocusOwner::Remote { edge_normalized };
+                                snap.edge_crossings += 1;
+                                publish_snapshot(&snapshot, &host, snap.clone());
+                                host.on_log(&format!(
+                                    "  [focus] ENTERED receiver (epoch={epoch}, norm={edge_normalized:.2}, warp=({nx:.3},{ny:.3}))"
+                                ));
+                                rev_seq = rev_seq.wrapping_add(1).max(1);
+                                let ack = InputEvent::new_in_epoch(
+                                    rev_seq,
+                                    origin.elapsed().as_micros() as u64,
+                                    epoch,
+                                    InputKind::FocusAck,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                let _ = session.send_input_datagram(&ack);
+                                let _ = ctrl_tx
+                                    .lock()
+                                    .await
+                                    .send(&ControlMessage::FocusAck { epoch })
+                                    .await;
+                            }
+                        }
+                        Some(ReceiverSignal::Leave { epoch }) => {
+                            let was_active = fsm.commit_leave(epoch);
+                            injector.reset_mouse_accumulator();
+                            let _ = injector.release_all(&mut key_state);
+                            if was_active {
+                                snap.focus = FocusOwner::Local;
+                                publish_snapshot(&snapshot, &host, snap.clone());
+                                host.on_log(&format!("  [focus] LEFT receiver (epoch={epoch})"));
+                            }
+                            let _ = ctrl_tx
+                                .lock()
+                                .await
+                                .send(&ControlMessage::FocusAck { epoch })
+                                .await;
+                        }
+                        Some(ReceiverSignal::TelemetryQuery) => {
+                            let (px, py) = fsm.tracker().pos();
+                            let (nx, ny) = fsm.tracker().normalized_pos();
+                            let (p50, p99) = inject_ring.percentiles();
+                            let report = ReceiverTelemetry {
+                                focus_active: fsm.is_active(),
+                                active_epoch: fsm.active_epoch(),
+                                cursor_x: px,
+                                cursor_y: py,
+                                cursor_norm_x: nx,
+                                cursor_norm_y: ny,
+                                injected_events: injected,
+                                mouse_events,
+                                abs_events,
+                                stale_epoch_dropped: fsm.stale_dropped(),
+                                acc_dx,
+                                acc_dy,
+                                held_keys: key_state.pressed_keys().count(),
+                                held_buttons: key_state.pressed_buttons(),
+                                inject_p50_us: p50,
+                                inject_p99_us: p99,
+                                edge_returns,
+                            };
+                            snap.events_injected = injected;
+                            snap.return_crossings = edge_returns;
+                            snap.remote_telemetry = Some(report);
+                            publish_snapshot(&snapshot, &host, snap.clone());
+                            let _ = ctrl_tx
+                                .lock()
+                                .await
+                                .send(&ControlMessage::TelemetryReport(report))
+                                .await;
+                        }
+                        None => break,
+                    }
+                }
+                dgram = session.recv_raw_datagram() => {
+                    let Ok(bytes) = dgram else {
+                        let _ = injector.release_all(&mut key_state);
+                        break;
+                    };
                     let len = bytes.len();
                     if !(INPUT_EVENT_WIRE_LEN..=INPUT_EVENT_WIRE_LEN * 4).contains(&len)
                         || !len.is_multiple_of(INPUT_EVENT_WIRE_LEN)
@@ -208,96 +853,241 @@ pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Res
                         continue;
                     }
                     let now_us = origin.elapsed().as_micros() as u64;
+                    // Defer snapshot cloning and stdout logging until AFTER every chunk in this
+                    // datagram (e.g. `[FocusEnter | MouseAbs]`) has been injected into the OS!
+                    let mut deferred_enter: Option<(u32, f32, f64, f64)> = None;
+                    let mut deferred_leave: Option<u32> = None;
                     for chunk in bytes.as_chunks::<INPUT_EVENT_WIRE_LEN>().0.iter().rev() {
                         let Some(ev) = InputEvent::decode(chunk) else {
                             continue;
                         };
                         if ev.kind == InputKind::Ping {
-                            let pong = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
+                            let pong = InputEvent::new_in_epoch(
+                                ev.seq,
+                                ev.ts_us,
+                                ev.epoch,
+                                InputKind::Pong,
+                                0,
+                                0,
+                                0,
+                            );
                             let _ = session.send_input_datagram(&pong);
                             continue;
+                        }
+                        if ev.kind == InputKind::PreWarm || ev.kind == InputKind::FocusAck {
+                            continue;
+                        }
+                        match ev.kind {
+                            InputKind::ReleaseAll => {
+                                // Idempotent safety primitive: never gate on SeqWindow so
+                                // zero-stuck-keys is guaranteed even across seq namespaces.
+                                let _ = injector.release_all(&mut key_state);
+                                continue;
+                            }
+                            InputKind::FocusEnter => {
+                                // Epoch-fenced & idempotent in FocusStateMachine (independent of
+                                // data-plane SeqWindow so control-synthesized FocusEnter never
+                                // shifts SeqWindow.max_seq).
+                                let edge_norm = (ev.val_a as f32 / 1_000_000.0).clamp(0.0, 1.0);
+                                if fsm.commit_enter(ev.epoch, edge_norm) {
+                                    injector.reset_mouse_accumulator();
+                                    let (nx, ny) = fsm.tracker().normalized_pos();
+                                    let _ = injector.warp_normalized(nx, ny);
+                                    snap.focus = FocusOwner::Remote {
+                                        edge_normalized: edge_norm,
+                                    };
+                                    snap.edge_crossings += 1;
+                                    deferred_enter = Some((ev.epoch, edge_norm, nx, ny));
+                                    rev_seq = rev_seq.wrapping_add(1).max(1);
+                                    let ack = InputEvent::new_in_epoch(
+                                        rev_seq,
+                                        now_us,
+                                        ev.epoch,
+                                        InputKind::FocusAck,
+                                        0,
+                                        0,
+                                        0,
+                                    );
+                                    let _ = session.send_input_datagram(&ack);
+                                }
+                                continue;
+                            }
+                            InputKind::FocusLeave => {
+                                // Epoch-fenced & idempotent in FocusStateMachine.
+                                let was_active = fsm.commit_leave(ev.epoch);
+                                injector.reset_mouse_accumulator();
+                                let _ = injector.release_all(&mut key_state);
+                                if was_active {
+                                    snap.focus = FocusOwner::Local;
+                                    deferred_leave = Some(ev.epoch);
+                                }
+                                rev_seq = rev_seq.wrapping_add(1).max(1);
+                                let ack = InputEvent::new_in_epoch(
+                                    rev_seq,
+                                    now_us,
+                                    ev.epoch,
+                                    InputKind::FocusAck,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                let _ = session.send_input_datagram(&ack);
+                                continue;
+                            }
+                            _ => {}
                         }
                         if !seen.mark_seen(ev.seq) {
                             continue;
                         }
                         match ev.kind {
-                            InputKind::MouseAccum => {
-                                if let Some((dx, dy)) =
-                                    mouse_acc.apply_remote(ev.seq, ev.val_a, ev.val_b)
+                            InputKind::MouseAbs => {
+                                if fsm
+                                    .apply_mouse_abs(ev.epoch, ev.seq, ev.val_a, ev.val_b)
+                                    .is_some()
                                 {
-                                    if let Some(norm) = tracker.apply_delta(dx, dy, now_us) {
-                                        let (px, py) = tracker.pos();
+                                    mouse_events += 1;
+                                    abs_events += 1;
+                                    let t0 = now_monotonic_us();
+                                    let _ = injector.inject(&ev);
+                                    inject_ring.record(now_monotonic_us().saturating_sub(t0));
+                                    injected += 1;
+                                }
+                            }
+                            InputKind::MouseAccum => {
+                                if let Some((dx, dy, ret_opt)) =
+                                    fsm.apply_mouse_accum(ev.epoch, ev.seq, ev.val_a, ev.val_b, now_us)
+                                {
+                                    acc_dx += dx as i64;
+                                    acc_dy += dy as i64;
+                                    mouse_events += 1;
+                                    if let Some(norm) = ret_opt {
+                                        let epoch = fsm.active_epoch();
+                                        let (applied_x, applied_y) = fsm.last_applied_acc();
+                                        let (px, py) = fsm.tracker().pos();
                                         let _ = injector.release_all(&mut key_state);
+                                        injector.reset_mouse_accumulator();
+                                        edge_returns += 1;
+                                        snap.focus = FocusOwner::Local;
+                                        snap.return_crossings = edge_returns;
+                                        snap.events_injected = injected;
+                                        publish_snapshot(&snapshot, &host, snap.clone());
                                         host.on_log(&format!(
-                                            "  [focus] RETURN-EDGE crossed at ({px:.0},{py:.0}) -> handing back (norm={norm:.2})"
+                                            "  [focus] RETURN-EDGE crossed at ({px:.0},{py:.0}) -> handing back [0-RTT dgram+stream] (epoch={epoch}, norm={norm:.2})"
                                         ));
-                                        let _ = ctrl_ch
+                                        // Symmetric fast-path FocusLeave datagram FIRST (zero stream HOL delay!)
+                                        rev_seq = rev_seq.wrapping_add(1).max(1);
+                                        let norm_u16 =
+                                            (norm.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+                                        let leave_ev = InputEvent::new_in_epoch(
+                                            rev_seq,
+                                            now_us,
+                                            epoch,
+                                            InputKind::FocusLeave,
+                                            norm_u16,
+                                            applied_x,
+                                            applied_y,
+                                        );
+                                        let _ = session.send_input_datagram(&leave_ev);
+                                        let _ = session.send_input_datagram(&leave_ev);
+                                        let _ = ctrl_tx
                                             .lock()
                                             .await
-                                            .send(&ControlMessage::FocusLeave)
+                                            .send(&ControlMessage::FocusLeave {
+                                                epoch,
+                                                edge_normalized: norm,
+                                                applied_acc_x: applied_x,
+                                                applied_acc_y: applied_y,
+                                            })
                                             .await;
                                         continue;
                                     }
+                                    let t0 = now_monotonic_us();
                                     let _ = injector.inject(&ev);
+                                    inject_ring.record(now_monotonic_us().saturating_sub(t0));
                                     injected += 1;
                                 }
                             }
                             InputKind::KeyDown => {
+                                if !fsm.accepts_event(ev.epoch) {
+                                    continue;
+                                }
                                 if let Some(KeyTransition::KeyDown(hid)) =
                                     key_state.on_key_down(ev.code as u8, now_us)
                                 {
-                                    let out = InputEvent::new(
+                                    let out = InputEvent::new_in_epoch(
                                         ev.seq,
                                         ev.ts_us,
+                                        ev.epoch,
                                         InputKind::KeyDown,
                                         hid as u16,
                                         0,
                                         0,
                                     );
+                                    let t0 = now_monotonic_us();
                                     let _ = injector.inject(&out);
+                                    inject_ring.record(now_monotonic_us().saturating_sub(t0));
                                     injected += 1;
                                 }
                             }
                             InputKind::KeyUp => {
+                                if !fsm.accepts_event(ev.epoch) {
+                                    continue;
+                                }
                                 if let Some(KeyTransition::KeyUp(hid)) =
                                     key_state.on_key_up(ev.code as u8, now_us)
                                 {
-                                    let out = InputEvent::new(
+                                    let out = InputEvent::new_in_epoch(
                                         ev.seq,
                                         ev.ts_us,
+                                        ev.epoch,
                                         InputKind::KeyUp,
                                         hid as u16,
                                         0,
                                         0,
                                     );
+                                    let t0 = now_monotonic_us();
                                     let _ = injector.inject(&out);
+                                    inject_ring.record(now_monotonic_us().saturating_sub(t0));
                                     injected += 1;
                                 }
                             }
                             InputKind::MouseButton => {
+                                if !fsm.accepts_event(ev.epoch) {
+                                    continue;
+                                }
                                 let down = ev.val_a != 0;
                                 let _ = key_state.on_button(ev.code as u8, down, now_us);
+                                let t0 = now_monotonic_us();
                                 let _ = injector.inject(&ev);
+                                inject_ring.record(now_monotonic_us().saturating_sub(t0));
                                 injected += 1;
                             }
-                            InputKind::ReleaseAll => {
-                                let _ = injector.release_all(&mut key_state);
-                            }
                             _ => {
+                                if !fsm.accepts_event(ev.epoch) {
+                                    continue;
+                                }
+                                let t0 = now_monotonic_us();
                                 let _ = injector.inject(&ev);
+                                inject_ring.record(now_monotonic_us().saturating_sub(t0));
                                 injected += 1;
                             }
                         }
                     }
-                }
-                Ok(Err(_)) => {
-                    let _ = injector.release_all(&mut key_state);
-                    break;
-                }
-                Err(_) => {
-                    if key_state.has_held_inputs() {
-                        let _ = injector.release_all(&mut key_state);
+                    if let Some((epoch, edge_norm, nx, ny)) = deferred_enter {
+                        publish_snapshot(&snapshot, &host, snap.clone());
+                        host.on_log(&format!(
+                            "  [focus] ENTERED receiver [0-RTT dgram] (epoch={epoch}, norm={edge_norm:.2}, warp=({nx:.3},{ny:.3}))"
+                        ));
                     }
+                    if let Some(epoch) = deferred_leave {
+                        publish_snapshot(&snapshot, &host, snap.clone());
+                        host.on_log(&format!(
+                            "  [focus] LEFT receiver [0-RTT dgram] (epoch={epoch})"
+                        ));
+                    }
+                }
+                _ = deadman => {
+                    let _ = injector.release_all(&mut key_state);
                 }
             }
         }
@@ -305,163 +1095,352 @@ pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Res
         ctrl_task.abort();
         bulk_task.abort();
         host.on_log(&format!(
-            "peer {peer_addr} disconnected (injected {injected} events, 0 stuck keys)"
+            "peer {peer_addr} disconnected (injected {injected} events, abs={abs_events}, stale_dropped={}, 0 stuck keys)",
+            fsm.stale_dropped()
         ));
+        if shutdown_requested {
+            break;
+        }
+        snap.peer_connected = false;
+        snap.peer_addr = None;
+        snap.focus = FocusOwner::Local;
+        publish_snapshot(&snapshot, &host, snap);
     }
+
+    let mut final_snap = (*snapshot.load_full()).clone();
+    final_snap.running = false;
+    final_snap.peer_connected = false;
+    final_snap.focus = FocusOwner::Local;
+    publish_snapshot(&snapshot, &host, final_snap);
+    server.close();
     Ok(())
 }
 
-/// Runs the symmetric KVM sender engine with event-driven `Notify` wakeups (~15us),
-/// off-thread clipboard polling (zero `pbpaste` stalls), and `MouseAccum` ring coalescing.
-pub async fn run_sender(cfg: SenderConfig, host: Arc<dyn EngineHost>) -> Result<(), EngineError> {
-    let peer = QuicPeer::bind_with_traffic_class(
-        "0.0.0.0:0".parse().unwrap(),
-        cfg.path,
-        TrafficClass::InteractiveVoice,
-    )?;
-    let (session, used_0rtt) = peer
-        .connect_0rtt_with_role(cfg.target_addr, cfg.path, SessionRole::Input)
-        .await?;
-    host.on_log(&format!(
-        "plugged-in-core sender connected to {} (0rtt={used_0rtt}, trigger_edge={:?}, remote_return_edge={:?})",
-        cfg.target_addr,
-        cfg.trigger_edge,
-        opposite_edge(cfg.trigger_edge)
-    ));
-    host.on_log(
-        "Push cursor through edge (or press Ctrl+Opt+Shift+S) to control remote; push back off remote edge (or Ctrl+Opt+Shift+Esc) to return.",
-    );
+#[derive(Clone, Copy, Default)]
+struct CaptureStateSample {
+    streaming: bool,
+    focus_epoch: u32,
+    edge_bits: u64,
+    tap_timeout: bool,
+    last_tap_overhead_us: u64,
+    last_return_dead_us: u64,
+    last_return_actor_us: u64,
+    last_cursor_cg_error: i32,
+    warp_spikes_suppressed: u64,
+    human_override: bool,
+}
 
-    let (prod, cons) = rtrb::RingBuffer::<InputEvent>::new(4096);
-    let wake = Arc::new(Notify::new());
+struct CaptureCallbacks<'a> {
+    set_peer_connected: &'a (dyn Fn(bool) + Send + Sync),
+    set_streaming: &'a (dyn Fn(bool, f64, f64, f64) + Send + Sync),
+    set_remote_dims: Arc<dyn Fn(u32, u32) + Send + Sync>,
+    next_epoch: &'a (dyn Fn() -> u32 + Send + Sync),
+    read_state: &'a (dyn Fn() -> CaptureStateSample + Send + Sync),
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        use plugged_in_platform::macos::MacInputCapture;
-        let wake_cb = wake.clone();
-        let on_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_cb.notify_one());
-        let capture = MacInputCapture::start(
-            prod,
-            cfg.trigger_edge,
-            EdgeBarrierConfig::default(),
-            Some(on_wake),
-        )?;
-        let cap_ctrl = capture.control.clone();
-        let cap_read = capture.control.clone();
-        let edge = cfg.trigger_edge;
-        run_sender_pump_core(
-            session,
-            cons,
-            host,
-            wake,
-            Box::new(move |active| {
-                if active {
-                    cap_ctrl.set_streaming_remote(true);
-                } else {
-                    let norm =
-                        f64::from_bits(cap_ctrl.edge_crossed_norm_bits.load(Ordering::Relaxed));
-                    cap_ctrl.return_to_local(edge, norm);
-                }
-            }),
-            Box::new(move || {
-                (
-                    cap_read.streaming_remote.load(Ordering::Relaxed),
-                    cap_read.edge_crossed_norm_bits.load(Ordering::Relaxed),
-                    cap_read.tap_timeout_triggered.swap(false, Ordering::SeqCst),
-                )
-            }),
-        )
-        .await;
-        drop(capture);
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PumpExit {
+    Disconnected,
+    Shutdown,
+}
 
-    #[cfg(target_os = "linux")]
-    {
-        use plugged_in_platform::linux::{LinuxCaptureControl, run_wayland_capture};
-        let cap_ctrl = LinuxCaptureControl::new();
-        let ctrl_thread = cap_ctrl.clone();
-        let edge = cfg.trigger_edge;
-        let _t = std::thread::Builder::new()
-            .name("plugged-in-core-linux-eis".into())
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("current_thread rt");
-                let _ = rt.block_on(run_wayland_capture(prod, ctrl_thread, edge));
-            });
-        let ctrl_set = cap_ctrl.clone();
-        let ctrl_read = cap_ctrl.clone();
-        let wake_tick = wake.clone();
-        let _waker = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                wake_tick.notify_one();
+struct RemoteReturnSignal {
+    epoch: u32,
+    edge_normalized: f64,
+    applied_acc_x: i32,
+    applied_acc_y: i32,
+    from_datagram: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sender_virtual_supervisor(
+    peer: &QuicPeer,
+    cfg: &SenderConfig,
+    initial_session: Option<PeerSession>,
+    cons: &mut rtrb::Consumer<InputEvent>,
+    host: &Arc<dyn EngineHost>,
+    snapshot: &Arc<ArcSwap<EngineSnapshot>>,
+    wake: &Arc<Notify>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<EngineCommand>,
+) {
+    let streaming = Arc::new(AtomicBool::new(false));
+    let edge_bits = Arc::new(AtomicU64::new(0.5f64.to_bits()));
+    let epoch = Arc::new(AtomicU32::new(0));
+    let s_set = streaming.clone();
+    let e_set = edge_bits.clone();
+    let s_conn = streaming.clone();
+    let s_read = streaming.clone();
+    let e_read = edge_bits.clone();
+    let ep_next = epoch.clone();
+    let ep_read = epoch.clone();
+    let cbs = CaptureCallbacks {
+        set_peer_connected: &move |connected| {
+            if !connected {
+                s_conn.store(false, Ordering::SeqCst);
             }
-        });
-        run_sender_pump_core(
-            session,
-            cons,
-            host,
-            wake,
-            Box::new(move |active| ctrl_set.streaming_remote.store(active, Ordering::SeqCst)),
-            Box::new(move || {
-                (
-                    ctrl_read.streaming_remote.load(Ordering::Relaxed),
-                    ctrl_read.edge_crossed_norm_bits.load(Ordering::Relaxed),
-                    false,
-                )
-            }),
-        )
-        .await;
-    }
-
-    Ok(())
+        },
+        set_streaming: &move |active, norm, _carry_dx, _carry_dy| {
+            e_set.store(norm.to_bits(), Ordering::SeqCst);
+            s_set.store(active, Ordering::SeqCst);
+        },
+        set_remote_dims: Arc::new(|_w, _h| {}),
+        next_epoch: &move || {
+            ep_next.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1)
+        },
+        read_state: &move || CaptureStateSample {
+            streaming: s_read.load(Ordering::Relaxed),
+            focus_epoch: ep_read.load(Ordering::Acquire),
+            edge_bits: e_read.load(Ordering::Relaxed),
+            ..CaptureStateSample::default()
+        },
+    };
+    run_sender_supervisor(
+        peer,
+        cfg,
+        initial_session,
+        cons,
+        host,
+        snapshot,
+        wake,
+        cmd_rx,
+        &cbs,
+    )
+    .await;
 }
 
-type ReadCaptureState = Box<dyn Fn() -> (bool, u64, bool) + Send + Sync>;
+#[allow(clippy::too_many_arguments)]
+async fn run_sender_supervisor(
+    peer: &QuicPeer,
+    cfg: &SenderConfig,
+    mut current_session: Option<PeerSession>,
+    cons: &mut rtrb::Consumer<InputEvent>,
+    host: &Arc<dyn EngineHost>,
+    snapshot: &Arc<ArcSwap<EngineSnapshot>>,
+    wake: &Arc<Notify>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<EngineCommand>,
+    cbs: &CaptureCallbacks<'_>,
+) {
+    loop {
+        let session = match current_session.take() {
+            Some(s) => s,
+            None => {
+                (cbs.set_peer_connected)(false);
+                if !cfg.auto_reconnect {
+                    break;
+                }
+                // Wait 500ms between reconnect attempts while responding immediately to Shutdown.
+                let mut should_shutdown = false;
+                let retry_sleep = tokio::time::sleep(Duration::from_millis(500));
+                tokio::pin!(retry_sleep);
+                loop {
+                    tokio::select! {
+                        biased;
+                        cmd = cmd_rx.recv() => {
+                            match cmd {
+                                Some(EngineCommand::Shutdown) | None => {
+                                    should_shutdown = true;
+                                    break;
+                                }
+                                Some(EngineCommand::RequestTelemetry(tx)) => {
+                                    let _ = tx.send(None);
+                                }
+                                Some(EngineCommand::MeasurePing(tx)) => {
+                                    let _ = tx.send(None);
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ = &mut retry_sleep => break,
+                    }
+                }
+                if should_shutdown {
+                    break;
+                }
+                match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    peer.connect_with_role(cfg.target_addr, cfg.path, SessionRole::Input),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => {
+                        host.on_log(&format!("  [net] reconnected to {}", cfg.target_addr));
+                        s
+                    }
+                    Ok(Err(_)) | Err(_) => continue,
+                }
+            }
+        };
 
+        // Drain any stale events from before this connection came up.
+        while cons.pop().is_ok() {}
+
+        let exit = run_sender_pump_core(
+            session,
+            cfg.target_addr,
+            cons,
+            host,
+            snapshot,
+            wake,
+            cmd_rx,
+            cfg.enable_clipboard,
+            cbs,
+        )
+        .await;
+
+        if exit == PumpExit::Shutdown || !cfg.auto_reconnect {
+            break;
+        }
+    }
+
+    (cbs.set_peer_connected)(false);
+    let mut final_snap = (*snapshot.load_full()).clone();
+    final_snap.running = false;
+    final_snap.peer_connected = false;
+    final_snap.focus = FocusOwner::Local;
+    publish_snapshot(snapshot, host, final_snap);
+}
+
+struct PendingPing {
+    seq: u64,
+    sent_us: u64,
+    reply: oneshot::Sender<Option<u64>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_sender_pump_core(
     session: PeerSession,
-    mut cons: rtrb::Consumer<InputEvent>,
-    host: Arc<dyn EngineHost>,
-    wake: Arc<Notify>,
-    set_streaming: Box<dyn Fn(bool) + Send + Sync>,
-    read_state: ReadCaptureState,
-) {
+    target_addr: SocketAddr,
+    cons: &mut rtrb::Consumer<InputEvent>,
+    host: &Arc<dyn EngineHost>,
+    snapshot: &Arc<ArcSwap<EngineSnapshot>>,
+    wake: &Arc<Notify>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<EngineCommand>,
+    enable_clipboard: bool,
+    cbs: &CaptureCallbacks<'_>,
+) -> PumpExit {
     let Ok(ctrl_raw) = session.open_control_channel().await else {
-        host.on_log("failed to open control channel");
-        return;
+        host.on_log("  [net] failed to open control channel -> restoring local focus");
+        (cbs.set_peer_connected)(false);
+        return PumpExit::Disconnected;
     };
-    let ctrl = Arc::new(Mutex::new(ctrl_raw));
-    let remote_returned = Arc::new(AtomicBool::new(false));
+    (cbs.set_peer_connected)(true);
+    let mut conn_snap = (*snapshot.load_full()).clone();
+    conn_snap.running = true;
+    conn_snap.peer_connected = true;
+    conn_snap.peer_addr = Some(target_addr);
+    conn_snap.focus = FocusOwner::Local;
+    publish_snapshot(snapshot, host, conn_snap);
+    let (mut ctrl_tx_raw, mut ctrl_rx) = ctrl_raw.split();
+    let (ctrl_send_tx, mut ctrl_send_rx) = mpsc::unbounded_channel::<ControlMessage>();
 
-    // Control reader: handles lazy `ClipboardRequest` AND symmetric `FocusLeave` from receiver.
+    let (ret_tx, mut ret_rx) = mpsc::unbounded_channel::<RemoteReturnSignal>();
+    let peer_disconnected = Arc::new(AtomicBool::new(false));
+    let telemetry_waiters: Arc<Mutex<Vec<oneshot::Sender<Option<ReceiverTelemetry>>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let ping_waiter: Arc<Mutex<Option<PendingPing>>> = Arc::new(Mutex::new(None));
+
+    // Dedicated non-blocking control-stream writer task so the real-time input pump NEVER
+    // awaits a Mutex or QUIC stream write on FocusEnter / FocusLeave / TelemetryRequest!
+    let writer_disc = peer_disconnected.clone();
+    let writer_wake = wake.clone();
+    let ctrl_writer_task = tokio::spawn(async move {
+        while let Some(msg) = ctrl_send_rx.recv().await {
+            if ctrl_tx_raw.send(&msg).await.is_err() {
+                writer_disc.store(true, Ordering::SeqCst);
+                writer_wake.notify_one();
+                break;
+            }
+        }
+    });
+
+    // Dedicated event-driven reverse datagram listener: handles `Pong`, symmetric 0-RTT
+    // `FocusLeave` datagrams (zero stream HOL delay), and `FocusAck`.
+    let rev_sess = session.clone();
+    let pong_waiter = ping_waiter.clone();
+    let rev_ret_tx = ret_tx.clone();
+    let rev_wake = wake.clone();
+    let reverse_dgram_task = tokio::spawn(async move {
+        while let Ok(ev) = rev_sess.recv_input_datagram().await {
+            match ev.kind {
+                InputKind::Pong => {
+                    let mut guard = pong_waiter.lock().await;
+                    if let Some(pending) = guard.as_ref()
+                        && ev.seq == pending.seq
+                    {
+                        let rtt_us = now_monotonic_us().saturating_sub(pending.sent_us);
+                        if let Some(done) = guard.take() {
+                            let _ = done.reply.send(Some(rtt_us));
+                        }
+                    }
+                }
+                InputKind::FocusLeave => {
+                    let norm = (ev.code as f64 / 65_535.0).clamp(0.0, 1.0);
+                    let _ = rev_ret_tx.send(RemoteReturnSignal {
+                        epoch: ev.epoch,
+                        edge_normalized: norm,
+                        applied_acc_x: ev.val_a,
+                        applied_acc_y: ev.val_b,
+                        from_datagram: true,
+                    });
+                    rev_wake.notify_one();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Event-driven control receiver: handles TopologyUpdate, stream FocusLeave backup,
+    // TelemetryReport, ClipboardRequest, and instant disconnect wakeup!
     let req_sess = session.clone();
-    let req_ctrl = ctrl.clone();
-    let returned_w = remote_returned.clone();
+    let stream_ret_tx = ret_tx;
+    let disc_flag = peer_disconnected.clone();
     let wake_ret = wake.clone();
     let host_r = host.clone();
-    let _reader_task = tokio::spawn(async move {
-        loop {
-            let msg = {
-                let mut guard = req_ctrl.lock().await;
-                match tokio::time::timeout(Duration::from_millis(20), guard.recv()).await {
-                    Ok(Ok(m)) => Some(m),
-                    Ok(Err(_)) => break,
-                    Err(_) => None,
-                }
-            };
+    let waiters_r = telemetry_waiters.clone();
+    let snap_r = snapshot.clone();
+    let dims_cb = cbs.set_remote_dims.clone();
+    let reader_task = tokio::spawn(async move {
+        while let Ok(msg) = ctrl_rx.recv().await {
             match msg {
-                Some(ControlMessage::FocusLeave) => {
-                    host_r.on_log("  [focus] <- REMOTE RETURNED FOCUS TO LOCAL");
-                    returned_w.store(true, Ordering::SeqCst);
+                ControlMessage::TopologyUpdate(topo) => {
+                    let (w, h) = topo.bounding_size();
+                    dims_cb(w, h);
+                    host_r.on_log(&format!(
+                        "  [topology] remote display bounding={}x{} ({} displays, gen={})",
+                        w,
+                        h,
+                        topo.displays.len(),
+                        topo.generation
+                    ));
+                }
+                ControlMessage::FocusLeave {
+                    epoch,
+                    edge_normalized,
+                    applied_acc_x,
+                    applied_acc_y,
+                } => {
+                    let _ = stream_ret_tx.send(RemoteReturnSignal {
+                        epoch,
+                        edge_normalized: edge_normalized as f64,
+                        applied_acc_x,
+                        applied_acc_y,
+                        from_datagram: false,
+                    });
                     wake_ret.notify_one();
                 }
-                Some(ControlMessage::ClipboardRequest {
+                ControlMessage::TelemetryReport(report) => {
+                    let mut next = (*snap_r.load_full()).clone();
+                    next.remote_telemetry = Some(report);
+                    snap_r.store(Arc::new(next));
+                    let waiters = std::mem::take(&mut *waiters_r.lock().await);
+                    for tx in waiters {
+                        let _ = tx.send(Some(report));
+                    }
+                }
+                ControlMessage::ClipboardRequest {
                     offer_id,
                     mime_type,
-                }) => {
+                } => {
                     let mime_clone = mime_type.clone();
                     if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || {
                         let mut cb = native_clipboard();
@@ -477,108 +1456,872 @@ async fn run_sender_pump_core(
                 _ => {}
             }
         }
+        // Control stream closed -> signal disconnect and wake pump immediately!
+        disc_flag.store(true, Ordering::SeqCst);
+        wake_ret.notify_one();
     });
 
     // Dedicated off-thread clipboard poller: NEVER blocks the real-time mouse/keyboard loop!
-    let cb_ctrl = ctrl.clone();
-    let _cb_task = tokio::spawn(async move {
-        let mut cb = native_clipboard();
-        loop {
-            tokio::time::sleep(Duration::from_millis(750)).await;
-            let res = tokio::task::spawn_blocking(move || {
-                let meta = cb.poll_change();
-                (cb, meta)
-            })
-            .await;
-            let Ok((returned_cb, meta)) = res else {
-                break;
-            };
-            cb = returned_cb;
-            if let Some(m) = meta {
-                let _ = cb_ctrl
-                    .lock()
-                    .await
-                    .send(&ControlMessage::ClipboardOffer {
+    let cb_task = if enable_clipboard {
+        let cb_ctrl = ctrl_send_tx.clone();
+        let snap_cb = snapshot.clone();
+        Some(tokio::spawn(async move {
+            let mut cb = native_clipboard();
+            loop {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                let res = tokio::task::spawn_blocking(move || {
+                    let meta = cb.poll_change();
+                    (cb, meta)
+                })
+                .await;
+                let Ok((returned_cb, meta)) = res else {
+                    break;
+                };
+                cb = returned_cb;
+                if let Some(m) = meta {
+                    let mut next = (*snap_cb.load_full()).clone();
+                    next.clipboard_offers += 1;
+                    snap_cb.store(Arc::new(next));
+                    let _ = cb_ctrl.send(ControlMessage::ClipboardOffer {
                         offer_id: m.change_id,
                         mime_type: m.mime_type,
                         size_bytes: m.size_bytes,
-                    })
-                    .await;
-            }
-        }
-    });
-
-    let mut sender = session.input_sender();
-    let mut history: [Option<InputEvent>; 7] = [None; 7];
-    let mut was_streaming = false;
-
-    loop {
-        // Event-driven wait: wakes in ~15us when CGEventTap pushes an event or remote returns!
-        let _ = tokio::time::timeout(Duration::from_millis(50), wake.notified()).await;
-
-        if remote_returned.swap(false, Ordering::SeqCst) {
-            set_streaming(false);
-            was_streaming = false;
-        }
-
-        let (streaming, edge_bits, tap_timeout) = read_state();
-        if streaming && !was_streaming {
-            let norm = f64::from_bits(edge_bits) as f32;
-            host.on_log(&format!("  [focus] -> STREAMING TO REMOTE (norm={norm:.2})"));
-            let _ = ctrl
-                .lock()
-                .await
-                .send(&ControlMessage::FocusEnter {
-                    edge_normalized: norm,
-                })
-                .await;
-            was_streaming = true;
-        } else if !streaming && was_streaming {
-            host.on_log("  [focus] <- RETURNED LOCALLY");
-            let rel = InputEvent::new(0, 0, InputKind::ReleaseAll, 0, 0, 0);
-            let _ = sender.send_bundle(&[rel]);
-            let _ = ctrl.lock().await.send(&ControlMessage::FocusLeave).await;
-            was_streaming = false;
-        }
-
-        if tap_timeout {
-            let rel = InputEvent::new(0, 0, InputKind::ReleaseAll, 0, 0, 0);
-            let _ = sender.send_bundle(&[rel]);
-        }
-
-        // Drain the wait-free ring, coalescing consecutive `MouseAccum` events while preserving
-        // strict ordering around clicks, keys, and scrolls.
-        let mut pending_mouse: Option<InputEvent> = None;
-        let flush_event = |ev: InputEvent,
-                           hist: &mut [Option<InputEvent>; 7],
-                           snd: &mut plugged_in_transport::InputSender| {
-            for i in (1..7).rev() {
-                hist[i] = hist[i - 1];
-            }
-            hist[0] = Some(ev);
-            let mut bundle = [ev; 4];
-            let mut n = 0usize;
-            for offset in [0, 1, 3, 6] {
-                if let Some(item) = hist[offset] {
-                    bundle[n] = item;
-                    n += 1;
+                    });
                 }
             }
-            let _ = snd.send_bundle(&bundle[..n]);
-        };
+        }))
+    } else {
+        None
+    };
 
+    let mut sender = session.input_sender();
+    let mut packer = TwoLanePacker::default();
+    let mut was_streaming = false;
+    let mut current_epoch = 0u32;
+    let mut last_returned_epoch = 0u32;
+    let mut last_sent_acc = (0i32, 0i32);
+    let mut forwarded = 0u64;
+    let mut edge_crossings = 0u64;
+    let mut return_crossings = 0u64;
+    let mut wakeup_ring = LatencyRing::<256>::new();
+    let mut tap_ring = LatencyRing::<256>::new();
+    let mut return_dead_ring = LatencyRing::<256>::new();
+    let mut return_actor_ring = LatencyRing::<256>::new();
+    let mut last_recorded_tap_us = 0u64;
+    let mut last_recorded_return_dead_us = 0u64;
+    let mut last_recorded_return_actor_us = 0u64;
+    let mut last_wakeup_us = 0u64;
+    // Separate monotonic sequence spaces so control/release datagrams NEVER collide with
+    // `TapContext` sequences and NEVER emit `seq == 0`!
+    let mut control_seq = 0x4000_0000_0000_0000u64;
+    let mut ping_seq = 0x8000_0000_0000_0000u64;
+    let mut last_snap_publish = Instant::now();
+
+    let flush_event = |ev: InputEvent,
+                       packer: &mut TwoLanePacker,
+                       snd: &mut plugged_in_transport::InputSender,
+                       forwarded: &mut u64,
+                       wakeup_ring: &mut LatencyRing<256>,
+                       last_wakeup_us: &mut u64| {
+        let now_us = now_monotonic_us();
+        if ev.ts_us != 0 {
+            let w = now_us.saturating_sub(ev.ts_us);
+            *last_wakeup_us = w;
+            wakeup_ring.record(w);
+        }
+        let mut bundle = [ev; 4];
+        let n = packer.pack(ev, now_us, &mut bundle);
+        let _ = snd.send_bundle(&bundle[..n]);
+        *forwarded += 1;
+    };
+
+    let exit_reason;
+
+    loop {
+        let mut shutdown = false;
+        let mut state_changed = false;
+        let mut disconnected = peer_disconnected.load(Ordering::Relaxed) || session.is_closed();
+
+        if !disconnected {
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(EngineCommand::Shutdown) | None => {
+                            shutdown = true;
+                        }
+                        Some(EngineCommand::FocusToRemote { edge_normalized }) => {
+                            if !was_streaming {
+                                let epoch = (cbs.next_epoch)();
+                                current_epoch = epoch;
+                                last_sent_acc = (0, 0);
+                                (cbs.set_streaming)(true, edge_normalized as f64, 0.0, 0.0);
+                                was_streaming = true;
+                                edge_crossings += 1;
+                                state_changed = true;
+                                packer.reset();
+                                control_seq = control_seq.wrapping_add(1);
+                                let norm_micros =
+                                    (edge_normalized.clamp(0.0, 1.0) * 1_000_000.0).round() as i32;
+                                let enter_ev = InputEvent::new_in_epoch(
+                                    control_seq,
+                                    now_monotonic_us(),
+                                    epoch,
+                                    InputKind::FocusEnter,
+                                    0,
+                                    norm_micros,
+                                    0,
+                                );
+                                flush_event(
+                                    enter_ev,
+                                    &mut packer,
+                                    &mut sender,
+                                    &mut forwarded,
+                                    &mut wakeup_ring,
+                                    &mut last_wakeup_us,
+                                );
+                                if ctrl_send_tx
+                                    .send(ControlMessage::FocusEnter {
+                                        epoch,
+                                        edge_normalized,
+                                    })
+                                    .is_err()
+                                {
+                                    disconnected = true;
+                                }
+                            }
+                        }
+                        Some(EngineCommand::ReturnFocus { edge_normalized }) => {
+                            (cbs.set_streaming)(false, edge_normalized as f64, 0.0, 0.0);
+                            if was_streaming {
+                                let epoch = current_epoch;
+                                last_returned_epoch = last_returned_epoch.max(epoch);
+                                was_streaming = false;
+                                return_crossings += 1;
+                                state_changed = true;
+                                control_seq = control_seq.wrapping_add(1);
+                                let rel = InputEvent::new_in_epoch(
+                                    control_seq,
+                                    now_monotonic_us(),
+                                    epoch,
+                                    InputKind::ReleaseAll,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                control_seq = control_seq.wrapping_add(1);
+                                let leave = InputEvent::new_in_epoch(
+                                    control_seq,
+                                    now_monotonic_us(),
+                                    epoch,
+                                    InputKind::FocusLeave,
+                                    (edge_normalized.clamp(0.0, 1.0) * 65_535.0).round() as u16,
+                                    0,
+                                    0,
+                                );
+                                // Bundle [FocusLeave | ReleaseAll] in a single 64B datagram!
+                                let _ = sender.send_bundle(&[leave, rel]);
+                                let _ = ctrl_send_tx.send(ControlMessage::FocusLeave {
+                                    epoch,
+                                    edge_normalized,
+                                    applied_acc_x: 0,
+                                    applied_acc_y: 0,
+                                });
+                            }
+                        }
+                        Some(EngineCommand::InjectEvent(mut ev)) => {
+                            if ev.epoch == 0 && current_epoch != 0 {
+                                ev.epoch = current_epoch;
+                            }
+                            if ev.kind == InputKind::MouseAccum {
+                                last_sent_acc = (ev.val_a, ev.val_b);
+                            }
+                            flush_event(
+                                ev,
+                                &mut packer,
+                                &mut sender,
+                                &mut forwarded,
+                                &mut wakeup_ring,
+                                &mut last_wakeup_us,
+                            );
+                        }
+                        Some(EngineCommand::RequestTelemetry(reply)) => {
+                            telemetry_waiters.lock().await.push(reply);
+                            if ctrl_send_tx.send(ControlMessage::TelemetryRequest).is_err() {
+                                disconnected = true;
+                            }
+                        }
+                        Some(EngineCommand::MeasurePing(reply)) => {
+                            ping_seq = ping_seq.wrapping_add(1);
+                            let now = now_monotonic_us();
+                            *ping_waiter.lock().await = Some(PendingPing {
+                                seq: ping_seq,
+                                sent_us: now,
+                                reply,
+                            });
+                            let ping = InputEvent::new_in_epoch(
+                                ping_seq,
+                                now,
+                                current_epoch,
+                                InputKind::Ping,
+                                0,
+                                0,
+                                0,
+                            );
+                            if session.send_input_datagram(&ping).is_err() {
+                                disconnected = true;
+                            }
+                        }
+                    }
+                }
+                _ = session.closed() => {
+                    disconnected = true;
+                }
+                _ = wake.notified() => {
+                    if peer_disconnected.load(Ordering::Relaxed) || session.is_closed() {
+                        disconnected = true;
+                    }
+                }
+            }
+        }
+
+        if shutdown {
+            exit_reason = PumpExit::Shutdown;
+            if was_streaming {
+                let epoch = current_epoch;
+                (cbs.set_streaming)(false, 0.5, 0.0, 0.0);
+                control_seq = control_seq.wrapping_add(1);
+                let rel = InputEvent::new_in_epoch(
+                    control_seq,
+                    now_monotonic_us(),
+                    epoch,
+                    InputKind::ReleaseAll,
+                    0,
+                    0,
+                    0,
+                );
+                let _ = sender.send_bundle(&[rel]);
+                let _ = ctrl_send_tx.send(ControlMessage::FocusLeave {
+                    epoch,
+                    edge_normalized: 0.5,
+                    applied_acc_x: 0,
+                    applied_acc_y: 0,
+                });
+            }
+            break;
+        }
+
+        if disconnected {
+            exit_reason = PumpExit::Disconnected;
+            host.on_log("  [net] peer disconnected -> restoring local mouse & keyboard control");
+            (cbs.set_peer_connected)(false);
+            if was_streaming {
+                (cbs.set_streaming)(false, 0.5, 0.0, 0.0);
+            }
+            break;
+        }
+
+        // Process remote-initiated FocusLeave signals (0-RTT datagram + stream backup),
+        // deduplicated strictly by epoch so the first arrival wins and carry is lossless!
+        while let Ok(sig) = ret_rx.try_recv() {
+            if sig.epoch != 0 && sig.epoch <= last_returned_epoch {
+                continue;
+            }
+            if sig.epoch != 0 && current_epoch != 0 && sig.epoch < current_epoch {
+                continue;
+            }
+            if was_streaming {
+                last_returned_epoch = last_returned_epoch.max(sig.epoch.max(current_epoch));
+                let (carry_dx, carry_dy) = if last_sent_acc != (0, 0) {
+                    (
+                        last_sent_acc
+                            .0
+                            .saturating_sub(sig.applied_acc_x)
+                            .clamp(-120, 120) as f64,
+                        last_sent_acc
+                            .1
+                            .saturating_sub(sig.applied_acc_y)
+                            .clamp(-120, 120) as f64,
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                host.on_log(&format!(
+                    "  [focus] <- REMOTE RETURNED FOCUS [{}] (epoch={}, norm={:.2}, carry=({:.0},{:.0}))",
+                    if sig.from_datagram { "0-RTT dgram" } else { "stream" },
+                    sig.epoch,
+                    sig.edge_normalized,
+                    carry_dx,
+                    carry_dy
+                ));
+                (cbs.set_streaming)(false, sig.edge_normalized, carry_dx, carry_dy);
+                was_streaming = false;
+                return_crossings += 1;
+                state_changed = true;
+            }
+        }
+
+        let sample = (cbs.read_state)();
+        if sample.last_tap_overhead_us != 0 && sample.last_tap_overhead_us != last_recorded_tap_us {
+            last_recorded_tap_us = sample.last_tap_overhead_us;
+            tap_ring.record(sample.last_tap_overhead_us);
+        }
+        if sample.last_return_dead_us != 0
+            && sample.last_return_dead_us != last_recorded_return_dead_us
+        {
+            last_recorded_return_dead_us = sample.last_return_dead_us;
+            return_dead_ring.record(sample.last_return_dead_us);
+        }
+        if sample.last_return_actor_us != 0
+            && sample.last_return_actor_us != last_recorded_return_actor_us
+        {
+            last_recorded_return_actor_us = sample.last_return_actor_us;
+            return_actor_ring.record(sample.last_return_actor_us);
+        }
+
+        // Drain the wait-free ring FIRST so fast-path `FocusEnter`/`FocusLeave` + motion
+        // hit the wire in <15us before any control logging!
+        let mut pending_mouse: Option<InputEvent> = None;
+        let mut local_return_event: Option<(u32, f32)> = None;
         while let Ok(ev) = cons.pop() {
-            if ev.kind == InputKind::MouseAccum {
+            if ev.kind == InputKind::PreWarm {
+                let _ = session.send_input_datagram(&ev);
+                continue;
+            }
+            if ev.kind == InputKind::FocusEnter {
+                if let Some(m) = pending_mouse.take() {
+                    flush_event(
+                        m,
+                        &mut packer,
+                        &mut sender,
+                        &mut forwarded,
+                        &mut wakeup_ring,
+                        &mut last_wakeup_us,
+                    );
+                }
+                current_epoch = ev.epoch.max(current_epoch);
+                last_sent_acc = (0, 0);
+                packer.reset();
+                flush_event(
+                    ev,
+                    &mut packer,
+                    &mut sender,
+                    &mut forwarded,
+                    &mut wakeup_ring,
+                    &mut last_wakeup_us,
+                );
+                continue;
+            }
+            if ev.kind == InputKind::FocusLeave {
+                if let Some(m) = pending_mouse.take() {
+                    flush_event(
+                        m,
+                        &mut packer,
+                        &mut sender,
+                        &mut forwarded,
+                        &mut wakeup_ring,
+                        &mut last_wakeup_us,
+                    );
+                }
+                control_seq = control_seq.wrapping_add(1);
+                let rel = InputEvent::new_in_epoch(
+                    control_seq,
+                    now_monotonic_us(),
+                    ev.epoch,
+                    InputKind::ReleaseAll,
+                    0,
+                    0,
+                    0,
+                );
+                // Pack FocusLeave + ReleaseAll together into the discrete FEC lane so a single
+                // 64B datagram atomically closes the epoch and releases all held keys!
+                let mut tmp = [ev; 4];
+                let now_us = now_monotonic_us();
+                let _ = packer.pack(ev, now_us, &mut tmp);
+                let n = packer.pack(rel, now_us, &mut tmp);
+                let _ = sender.send_bundle(&tmp[..n]);
+                forwarded += 1;
+                let norm = (ev.val_a as f32 / 1_000_000.0).clamp(0.0, 1.0);
+                local_return_event = Some((ev.epoch, norm));
+                continue;
+            }
+            if ev.kind == InputKind::MouseAccum || ev.kind == InputKind::MouseAbs {
+                if ev.kind == InputKind::MouseAccum {
+                    last_sent_acc = (ev.val_a, ev.val_b);
+                }
                 pending_mouse = Some(ev);
             } else {
                 if let Some(m) = pending_mouse.take() {
-                    flush_event(m, &mut history, &mut sender);
+                    flush_event(
+                        m,
+                        &mut packer,
+                        &mut sender,
+                        &mut forwarded,
+                        &mut wakeup_ring,
+                        &mut last_wakeup_us,
+                    );
                 }
-                flush_event(ev, &mut history, &mut sender);
+                flush_event(
+                    ev,
+                    &mut packer,
+                    &mut sender,
+                    &mut forwarded,
+                    &mut wakeup_ring,
+                    &mut last_wakeup_us,
+                );
             }
         }
         if let Some(m) = pending_mouse.take() {
-            flush_event(m, &mut history, &mut sender);
+            flush_event(
+                m,
+                &mut packer,
+                &mut sender,
+                &mut forwarded,
+                &mut wakeup_ring,
+                &mut last_wakeup_us,
+            );
         }
+
+        // Complete reliable ControlChannel backup for 0-RTT local returns detected in TapContext.
+        if let Some((epoch, norm)) = local_return_event {
+            last_returned_epoch = last_returned_epoch.max(epoch);
+            if was_streaming {
+                was_streaming = false;
+                return_crossings += 1;
+                state_changed = true;
+            }
+            let _ = ctrl_send_tx.send(ControlMessage::FocusLeave {
+                epoch,
+                edge_normalized: norm,
+                applied_acc_x: 0,
+                applied_acc_y: 0,
+            });
+            host.on_log(&format!(
+                "  [focus] <- 0-RTT LOCAL RETURN (epoch={epoch}, norm={norm:.2})"
+            ));
+        }
+
+        // Only treat `sample.streaming && !was_streaming` as a fresh entry when the capture's
+        // focus epoch is strictly newer than `last_returned_epoch` (prevents false re-entry
+        // during the <1ms window while CursorActor completes `warp -> associate(1) -> show`).
+        let fresh_capture_entry = sample.streaming
+            && !was_streaming
+            && (sample.focus_epoch == 0 || sample.focus_epoch > last_returned_epoch);
+
+        if fresh_capture_entry {
+            let norm = f64::from_bits(sample.edge_bits) as f32;
+            let epoch = sample.focus_epoch.max(current_epoch);
+            current_epoch = epoch;
+            edge_crossings += 1;
+            let _ = ctrl_send_tx.send(ControlMessage::FocusEnter {
+                epoch,
+                edge_normalized: norm,
+            });
+            host.on_log(&format!(
+                "  [focus] -> STREAMING TO REMOTE (epoch={epoch}, norm={norm:.2})"
+            ));
+            was_streaming = true;
+            state_changed = true;
+        } else if !sample.streaming && was_streaming {
+            let epoch = current_epoch;
+            last_returned_epoch = last_returned_epoch.max(epoch);
+            control_seq = control_seq.wrapping_add(1);
+            let rel = InputEvent::new_in_epoch(
+                control_seq,
+                now_monotonic_us(),
+                epoch,
+                InputKind::ReleaseAll,
+                0,
+                0,
+                0,
+            );
+            let _ = sender.send_bundle(&[rel]);
+            let _ = ctrl_send_tx.send(ControlMessage::FocusLeave {
+                epoch,
+                edge_normalized: 0.5,
+                applied_acc_x: 0,
+                applied_acc_y: 0,
+            });
+            host.on_log(&format!("  [focus] <- RETURNED LOCALLY (epoch={epoch})"));
+            was_streaming = false;
+            return_crossings += 1;
+            state_changed = true;
+        }
+
+        if sample.tap_timeout {
+            control_seq = control_seq.wrapping_add(1);
+            let rel = InputEvent::new_in_epoch(
+                control_seq,
+                now_monotonic_us(),
+                current_epoch,
+                InputKind::ReleaseAll,
+                0,
+                0,
+                0,
+            );
+            let _ = sender.send_bundle(&[rel]);
+        }
+
+        if state_changed || last_snap_publish.elapsed() >= Duration::from_millis(50) {
+            let (wp50, wp99) = wakeup_ring.percentiles();
+            let (tp50, tp99) = tap_ring.percentiles();
+            let (rd50, rd99) = return_dead_ring.percentiles();
+            let (ra50, ra99) = return_actor_ring.percentiles();
+            let mut next = (*snapshot.load_full()).clone();
+            next.focus = if was_streaming {
+                FocusOwner::Remote {
+                    edge_normalized: f64::from_bits(sample.edge_bits) as f32,
+                }
+            } else {
+                FocusOwner::Local
+            };
+            next.events_forwarded = forwarded;
+            next.edge_crossings = edge_crossings;
+            next.return_crossings = return_crossings;
+            next.last_tap_overhead_us = sample.last_tap_overhead_us;
+            next.last_wakeup_send_us = last_wakeup_us;
+            next.wakeup_send_p50_us = wp50;
+            next.wakeup_send_p99_us = wp99;
+            next.tap_overhead_p50_us = tp50;
+            next.tap_overhead_p99_us = tp99;
+            next.last_return_dead_us = sample.last_return_dead_us;
+            next.return_dead_p50_us = rd50;
+            next.return_dead_p99_us = rd99;
+            next.return_actor_p50_us = ra50;
+            next.return_actor_p99_us = ra99;
+            next.last_cursor_cg_error = sample.last_cursor_cg_error;
+            next.warp_spikes_suppressed = sample.warp_spikes_suppressed;
+            next.human_override = sample.human_override;
+            publish_snapshot(snapshot, host, next);
+            last_snap_publish = Instant::now();
+        }
+    }
+
+    reader_task.abort();
+    reverse_dgram_task.abort();
+    ctrl_writer_task.abort();
+    if let Some(t) = cb_task {
+        t.abort();
+    }
+    // Fail any in-flight telemetry/ping waiters immediately rather than hanging until timeout.
+    for tx in std::mem::take(&mut *telemetry_waiters.lock().await) {
+        let _ = tx.send(None);
+    }
+    if let Some(pending) = ping_waiter.lock().await.take() {
+        let _ = pending.reply.send(None);
+    }
+    let mut disc_snap = (*snapshot.load_full()).clone();
+    disc_snap.peer_connected = false;
+    disc_snap.focus = FocusOwner::Local;
+    publish_snapshot(snapshot, host, disc_snap);
+    session.close();
+    exit_reason
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::SilentHost;
+    use plugged_in_protocol::{MouseAccumulator, hid};
+
+    #[tokio::test]
+    async fn engine_loopback_virtual_precision_and_zero_stuck_keys() {
+        let host = Arc::new(SilentHost);
+        let mut rcfg = ReceiverConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ModifierPolicy::Physical,
+            Edge::Left,
+            1920.0,
+            1080.0,
+        );
+        rcfg.inject_to_os = false;
+        let receiver = Engine::spawn_receiver(rcfg, host.clone()).await.unwrap();
+        let addr = receiver.local_addr().unwrap();
+
+        let mut scfg = SenderConfig::new(addr, PathKind::DirectLan, Edge::Right);
+        scfg.capture_os = false;
+        scfg.enable_clipboard = false;
+        let sender = Engine::spawn_sender(scfg, host).await.unwrap();
+
+        // Enter remote at Y = 0.5, press Shift+A, trace a closed 100x100 box, then return!
+        sender.send_command(EngineCommand::FocusToRemote {
+            edge_normalized: 0.5,
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut acc = MouseAccumulator::new();
+        let mut seq = 1u64;
+
+        // Hold Shift + A while moving in a closed loop
+        sender.send_command(EngineCommand::InjectEvent(InputEvent::new(
+            seq,
+            now_monotonic_us(),
+            InputKind::KeyDown,
+            hid::KEY_LEFT_SHIFT as u16,
+            0,
+            0,
+        )));
+        seq += 1;
+        sender.send_command(EngineCommand::InjectEvent(InputEvent::new(
+            seq,
+            now_monotonic_us(),
+            InputKind::KeyDown,
+            hid::KEY_A as u16,
+            0,
+            0,
+        )));
+        seq += 1;
+
+        let mut send_delta = |dx: i32, dy: i32| {
+            let (ax, ay) = acc.push_delta(dx, dy);
+            let ev = InputEvent::new(seq, now_monotonic_us(), InputKind::MouseAccum, 0, ax, ay);
+            seq += 1;
+            sender.send_command(EngineCommand::InjectEvent(ev));
+        };
+
+        for _ in 0..10 {
+            send_delta(10, 0);
+        }
+        for _ in 0..10 {
+            send_delta(0, 10);
+        }
+        for _ in 0..10 {
+            send_delta(-10, 0);
+        }
+        for _ in 0..10 {
+            send_delta(0, -10);
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Verify live ping and closed-loop telemetry before returning focus
+        let ping_us = sender
+            .measure_ping_us(Duration::from_millis(500))
+            .await
+            .expect("live ping should succeed");
+        assert!(ping_us < 50_000, "loopback ping too high: {ping_us}us");
+
+        let tel = sender
+            .request_telemetry(Duration::from_millis(500))
+            .await
+            .expect("telemetry RPC should succeed");
+        assert!(tel.focus_active);
+        assert_eq!((tel.acc_dx, tel.acc_dy), (0, 0), "closed box must have 0 drift");
+        assert_eq!(tel.held_keys, 2);
+
+        // Return focus mid-chord -> must auto-release all held keys (0 stuck keys!)
+        sender.send_command(EngineCommand::ReturnFocus {
+            edge_normalized: 0.5,
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let tel_after = sender
+            .request_telemetry(Duration::from_millis(500))
+            .await
+            .expect("telemetry RPC after return should succeed");
+        assert!(!tel_after.focus_active);
+        assert_eq!(tel_after.held_keys, 0, "zero stuck keys invariant failed");
+        assert_eq!(tel_after.held_buttons, 0);
+
+        sender.shutdown().await.unwrap();
+        receiver.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn engine_disconnect_restores_local_focus_and_auto_reconnects() {
+        let host = Arc::new(SilentHost);
+        let mut rcfg = ReceiverConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ModifierPolicy::Physical,
+            Edge::Right,
+            1920.0,
+            1080.0,
+        );
+        rcfg.inject_to_os = false;
+        let receiver1 = Engine::spawn_receiver(rcfg.clone(), host.clone())
+            .await
+            .unwrap();
+        let addr = receiver1.local_addr().unwrap();
+
+        let mut scfg = SenderConfig::new(addr, PathKind::DirectLan, Edge::Left);
+        scfg.capture_os = false;
+        scfg.enable_clipboard = false;
+        scfg.auto_reconnect = true;
+        let sender = Engine::spawn_sender(scfg, host.clone()).await.unwrap();
+
+        // Focus onto remote peer.
+        sender.send_command(EngineCommand::FocusToRemote {
+            edge_normalized: 0.5,
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(matches!(
+            sender.snapshot().focus,
+            FocusOwner::Remote { .. }
+        ));
+        assert!(sender.snapshot().peer_connected);
+
+        // Kill receiver mid-session -> sender MUST immediately restore Local focus!
+        receiver1.shutdown().await.unwrap();
+        let mut restored = false;
+        for _ in 0..40 {
+            let s = sender.snapshot();
+            if !s.peer_connected && matches!(s.focus, FocusOwner::Local) {
+                restored = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            restored,
+            "sender must restore Local focus immediately on receiver disconnect"
+        );
+
+        // Restart receiver on the exact same port -> sender MUST auto-reconnect cleanly!
+        // (Allow brief macOS UDP socket teardown before rebinding the exact same ephemeral port.)
+        rcfg.bind_addr = addr;
+        let mut receiver2_opt = None;
+        for _ in 0..20 {
+            match Engine::spawn_receiver(rcfg.clone(), host.clone()).await {
+                Ok(r) => {
+                    receiver2_opt = Some(r);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(15)).await,
+            }
+        }
+        let receiver2 = receiver2_opt.expect("rebind receiver on same port after teardown");
+        let mut reconnected = false;
+        for _ in 0..60 {
+            if sender.snapshot().peer_connected {
+                reconnected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(reconnected, "sender must auto-reconnect when receiver returns");
+
+        // Verify live focus + telemetry work again after reconnect!
+        sender.send_command(EngineCommand::FocusToRemote {
+            edge_normalized: 0.4,
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let tel = sender
+            .request_telemetry(Duration::from_millis(500))
+            .await
+            .expect("telemetry must succeed after auto-reconnect");
+        assert!(tel.focus_active);
+        assert_eq!(tel.held_keys, 0);
+
+        sender.shutdown().await.unwrap();
+        receiver2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn engine_epoch_fencing_and_mouse_abs_loopback() {
+        let host = Arc::new(SilentHost);
+        let mut rcfg = ReceiverConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ModifierPolicy::Physical,
+            Edge::Right,
+            1920.0,
+            1080.0,
+        );
+        rcfg.inject_to_os = false;
+        let receiver = Engine::spawn_receiver(rcfg, host.clone()).await.unwrap();
+        let addr = receiver.local_addr().unwrap();
+
+        let mut scfg = SenderConfig::new(addr, PathKind::DirectLan, Edge::Left);
+        scfg.capture_os = false;
+        scfg.enable_clipboard = false;
+        let sender = Engine::spawn_sender(scfg, host).await.unwrap();
+
+        // Epoch 1: enter remote, send MouseAbs to exact center (32768, 32768)
+        sender.send_command(EngineCommand::FocusToRemote {
+            edge_normalized: 0.5,
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        sender.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+            10,
+            now_monotonic_us(),
+            1,
+            InputKind::MouseAbs,
+            0,
+            32_768,
+            32_768,
+        )));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let tel1 = sender
+            .request_telemetry(Duration::from_millis(500))
+            .await
+            .expect("telemetry epoch 1");
+        assert!(tel1.focus_active);
+        assert_eq!(tel1.active_epoch, 1);
+        assert!(tel1.abs_events >= 1);
+        assert!((tel1.cursor_x - 959.5).abs() < 2.0);
+        assert!((tel1.cursor_y - 539.5).abs() < 2.0);
+
+        // Return focus -> closes epoch 1
+        sender.send_command(EngineCommand::ReturnFocus {
+            edge_normalized: 0.5,
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Inject late stale epoch-1 MouseAccum + KeyDown AFTER leave -> MUST be dropped!
+        sender.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+            11,
+            now_monotonic_us(),
+            1,
+            InputKind::MouseAccum,
+            0,
+            -900,
+            700,
+        )));
+        sender.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+            12,
+            now_monotonic_us(),
+            1,
+            InputKind::KeyDown,
+            hid::KEY_A as u16,
+            0,
+            0,
+        )));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let tel_closed = sender
+            .request_telemetry(Duration::from_millis(500))
+            .await
+            .expect("telemetry closed");
+        assert!(!tel_closed.focus_active);
+        assert_eq!(tel_closed.held_keys, 0, "stale epoch KeyDown must be dropped");
+        assert_eq!((tel_closed.acc_dx, tel_closed.acc_dy), (0, 0));
+        assert!(tel_closed.stale_epoch_dropped >= 2);
+
+        // Epoch 2: enter again, send stale epoch-1 event -> MUST still be dropped!
+        sender.send_command(EngineCommand::FocusToRemote {
+            edge_normalized: 0.25,
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        sender.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+            13,
+            now_monotonic_us(),
+            1,
+            InputKind::KeyDown,
+            hid::KEY_LEFT_SHIFT as u16,
+            0,
+            0,
+        )));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let tel2 = sender
+            .request_telemetry(Duration::from_millis(500))
+            .await
+            .expect("telemetry epoch 2");
+        assert!(tel2.focus_active);
+        assert_eq!(tel2.active_epoch, 2);
+        assert_eq!(tel2.held_keys, 0, "epoch-1 key must be fenced out of epoch 2");
+
+        sender.shutdown().await.unwrap();
+        receiver.shutdown().await.unwrap();
     }
 }

@@ -3,10 +3,26 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use plugged_in_core::{ReceiverConfig, SenderConfig, StdoutHost, run_receiver, run_sender};
-use plugged_in_platform::{ModifierPolicy, native_clipboard};
+use plugged_in_core::{Engine, ReceiverConfig, SenderConfig, StdoutHost};
+use plugged_in_platform::{ModifierPolicy, native_clipboard, native_display_topology};
 use plugged_in_protocol::Edge;
 use plugged_in_transport::PathKind;
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
 
 /// Non-destructive OS capability probe for macOS (TCC + DisplayBounds) and Linux (`/dev/uinput`).
 pub fn run_kvm_probe() {
@@ -37,6 +53,15 @@ pub fn run_kvm_probe() {
         let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "(unset)".into());
         println!("OS: Linux | Wayland InputCapture (ashpd + reis) ready | WAYLAND_DISPLAY={wayland}");
     }
+    let topo = native_display_topology();
+    let (tw, th) = topo.bounding_size();
+    println!(
+        "Display topology: {} displays, bounding={}x{} (gen={})",
+        topo.displays.len(),
+        tw,
+        th,
+        topo.generation
+    );
     let mut cb = native_clipboard();
     let changed = cb.poll_change();
     println!(
@@ -55,25 +80,36 @@ pub async fn run_kvm_recv(
     screen_width: f64,
     screen_height: f64,
 ) {
-    let cfg = ReceiverConfig {
-        bind_addr,
-        policy,
-        return_edge,
-        screen_width,
-        screen_height,
-    };
-    run_receiver(cfg, Arc::new(StdoutHost))
+    let cfg = ReceiverConfig::new(bind_addr, policy, return_edge, screen_width, screen_height);
+    let engine = Engine::spawn_receiver(cfg, Arc::new(StdoutHost))
         .await
         .expect("plugged-in-core receiver failed");
+    wait_for_shutdown_signal().await;
+    println!("shutting down plugged-in-core receiver cleanly...");
+    let _ = engine.shutdown().await;
 }
 
-pub async fn run_kvm_send(target_addr: SocketAddr, path: PathKind, trigger_edge: Edge) {
-    let cfg = SenderConfig {
-        target_addr,
-        path,
-        trigger_edge,
-    };
-    run_sender(cfg, Arc::new(StdoutHost))
+pub async fn run_kvm_send(
+    target_addr: SocketAddr,
+    path: PathKind,
+    trigger_edge: Edge,
+    source_owned_trajectory: bool,
+) {
+    let mut cfg = SenderConfig::new(target_addr, path, trigger_edge);
+    cfg.auto_reconnect = true;
+    cfg.source_owned_trajectory = source_owned_trajectory;
+    let engine = Engine::spawn_sender(cfg, Arc::new(StdoutHost))
         .await
         .expect("plugged-in-core sender failed");
+    println!(
+        "Trajectory mode: {} | Hotkeys: Ctrl+Opt+Shift+S = remote | Ctrl+Opt+Shift+Esc = emergency local",
+        if source_owned_trajectory {
+            "source-owned 0-RTT (MouseAbs)"
+        } else {
+            "relative receiver-tracker (MouseAccum)"
+        }
+    );
+    wait_for_shutdown_signal().await;
+    println!("shutting down plugged-in-core sender cleanly (restoring local cursor)...");
+    let _ = engine.shutdown().await;
 }

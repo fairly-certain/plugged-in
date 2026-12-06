@@ -7,7 +7,6 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
 
 use ashpd::desktop::input_capture::{
     Barrier, BarrierPosition, Capabilities, CreateSessionOptions, DisableOptions, EnableOptions,
@@ -18,22 +17,42 @@ use plugged_in_protocol::{Edge, InputEvent, InputKind, MouseAccumulator};
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent};
 use rtrb::Producer;
+use tokio::sync::Notify;
 
 use crate::keymap::evdev_to_hid;
+use crate::now_monotonic_us;
 use crate::traits::PlatformError;
 
 /// Shared control state between the engine and the Wayland `InputCapture` portal task.
 pub struct LinuxCaptureControl {
     pub streaming_remote: AtomicBool,
     pub edge_crossed_norm_bits: AtomicU64,
+    on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    release_notify: Notify,
 }
 
 impl LinuxCaptureControl {
-    pub fn new() -> Arc<Self> {
+    pub fn new(on_wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         Arc::new(Self {
             streaming_remote: AtomicBool::new(false),
             edge_crossed_norm_bits: AtomicU64::new(0),
+            on_wake,
+            release_notify: Notify::new(),
         })
+    }
+
+    #[inline]
+    pub fn wake(&self) {
+        if let Some(ref f) = self.on_wake {
+            f();
+        }
+    }
+
+    /// Ask the Wayland `InputCapture` portal to release pointer/keyboard grab back to local.
+    pub fn request_release(&self) {
+        self.streaming_remote.store(false, Ordering::SeqCst);
+        self.release_notify.notify_one();
+        self.wake();
     }
 }
 
@@ -171,26 +190,42 @@ pub async fn run_wayland_capture(
         .await
         .map_err(|e| PlatformError::Unavailable(format!("receive_zones_changed: {e}")))?;
 
-    let origin = Instant::now();
     let mut seq = 0u64;
     let mut mouse_acc = MouseAccumulator::new();
+    let mut rem_x = 0.0f64;
+    let mut rem_y = 0.0f64;
     let mut active_id: Option<u32> = None;
     let mut mods_held: u8 = 0; // bit0=ctrl, bit1=alt, bit2=shift
 
     let push_ev = |prod: &mut Producer<InputEvent>,
                    seq: &mut u64,
+                   ctrl: &LinuxCaptureControl,
                    kind: InputKind,
                    code: u16,
                    val_a: i32,
                    val_b: i32| {
         *seq = seq.wrapping_add(1);
-        let ts_us = origin.elapsed().as_micros() as u64;
+        let ts_us = now_monotonic_us();
         let _ = prod.push(InputEvent::new(*seq, ts_us, kind, code, val_a, val_b));
+        ctrl.wake();
     };
 
     loop {
         tokio::select! {
+            _ = control.release_notify.notified() => {
+                if let Some(id) = active_id.take() {
+                    let _ = portal
+                        .release(
+                            &session,
+                            ReleaseOptions::default().set_activation_id(Some(id)),
+                        )
+                        .await;
+                }
+            }
             Some(act) = activated_stream.next() => {
+                mouse_acc.reset();
+                rem_x = 0.0;
+                rem_y = 0.0;
                 active_id = act.activation_id();
                 if let Some((cx, cy)) = act.cursor_position() {
                     let pos = match edge {
@@ -201,11 +236,12 @@ pub async fn run_wayland_capture(
                     control.edge_crossed_norm_bits.store(norm.to_bits(), Ordering::SeqCst);
                 }
                 control.streaming_remote.store(true, Ordering::SeqCst);
+                control.wake();
             }
             Some(_deact) = deactivated_stream.next() => {
                 active_id = None;
                 control.streaming_remote.store(false, Ordering::SeqCst);
-                push_ev(&mut producer, &mut seq, InputKind::ReleaseAll, 0, 0, 0);
+                push_ev(&mut producer, &mut seq, &control, InputKind::ReleaseAll, 0, 0, 0);
             }
             Some(_zc) = zones_changed_stream.next() => {
                 if let Ok(req) = portal.zones(&session, GetZonesOptions::default()).await
@@ -238,18 +274,24 @@ pub async fn run_wayland_capture(
                         );
                     }
                     EiEvent::PointerMotion(m) => {
-                        let dx = m.dx.round() as i32;
-                        let dy = m.dy.round() as i32;
+                        // Preserve fractional sub-pixel remainder so slow glides (<0.5px/tick)
+                        // are never dropped by per-event rounding.
+                        rem_x += m.dx as f64;
+                        rem_y += m.dy as f64;
+                        let dx = rem_x.trunc() as i32;
+                        let dy = rem_y.trunc() as i32;
+                        rem_x -= dx as f64;
+                        rem_y -= dy as f64;
                         if dx != 0 || dy != 0 {
                             let (ax, ay) = mouse_acc.push_delta(dx, dy);
-                            push_ev(&mut producer, &mut seq, InputKind::MouseAccum, 0, ax, ay);
+                            push_ev(&mut producer, &mut seq, &control, InputKind::MouseAccum, 0, ax, ay);
                         }
                     }
                     EiEvent::Button(b) => {
                         let pressed = i32::from(b.state == ei::button::ButtonState::Press);
                         // Linux evdev BTN_LEFT=0x110 (272) -> wire button 0, RIGHT=273 -> 1, MIDDLE=274 -> 2
                         let wire_btn = b.button.saturating_sub(0x110) as u16;
-                        push_ev(&mut producer, &mut seq, InputKind::MouseButton, wire_btn, pressed, 0);
+                        push_ev(&mut producer, &mut seq, &control, InputKind::MouseButton, wire_btn, pressed, 0);
                     }
                     EiEvent::KeyboardKey(k) => {
                         let down = k.state == ei::keyboard::KeyState::Press;
@@ -261,11 +303,11 @@ pub async fn run_wayland_capture(
                             42 | 54 => if down { mods_held |= 4 } else { mods_held &= !4 },
                             1 if down && mods_held == 7 => {
                                 control.streaming_remote.store(false, Ordering::SeqCst);
-                                push_ev(&mut producer, &mut seq, InputKind::ReleaseAll, 0, 0, 0);
+                                push_ev(&mut producer, &mut seq, &control, InputKind::ReleaseAll, 0, 0, 0);
                                 let _ = portal
                                     .release(
                                         &session,
-                                        ReleaseOptions::default().set_activation_id(active_id),
+                                        ReleaseOptions::default().set_activation_id(active_id.take()),
                                     )
                                     .await;
                                 continue;
@@ -274,21 +316,21 @@ pub async fn run_wayland_capture(
                         }
                         if let Some(hid_key) = evdev_to_hid(evdev) {
                             let kind = if down { InputKind::KeyDown } else { InputKind::KeyUp };
-                            push_ev(&mut producer, &mut seq, kind, hid_key as u16, 0, 0);
+                            push_ev(&mut producer, &mut seq, &control, kind, hid_key as u16, 0, 0);
                         }
                     }
                     EiEvent::ScrollDelta(s) => {
                         let dx = (s.dx * 256.0).round() as i32;
                         let dy = (-s.dy * 256.0).round() as i32;
                         if dx != 0 || dy != 0 {
-                            push_ev(&mut producer, &mut seq, InputKind::ScrollContinuous, 0, dx, dy);
+                            push_ev(&mut producer, &mut seq, &control, InputKind::ScrollContinuous, 0, dx, dy);
                         }
                     }
                     EiEvent::ScrollDiscrete(s) => {
                         let dx = s.discrete_dx;
                         let dy = -s.discrete_dy;
                         if dx != 0 || dy != 0 {
-                            push_ev(&mut producer, &mut seq, InputKind::ScrollDiscrete, 0, dx, dy);
+                            push_ev(&mut producer, &mut seq, &control, InputKind::ScrollDiscrete, 0, dx, dy);
                         }
                     }
                     EiEvent::Disconnected(_) => break,

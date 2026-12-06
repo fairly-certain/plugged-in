@@ -1,0 +1,4 @@
+# Match `somewhere/.cargo/config.toml`: link x86_64 Linux builds with `mold`
+# for ~2x faster incremental links while keeping cache keys clean for `kache`/`sccache`.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]

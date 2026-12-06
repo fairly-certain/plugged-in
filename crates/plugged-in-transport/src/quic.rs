@@ -149,8 +149,25 @@ fn build_transport_config(path: PathKind, role: SessionRole) -> Arc<TransportCon
     }
 
     cfg.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-    cfg.keep_alive_interval(Some(Duration::from_secs(5)));
-    cfg.max_idle_timeout(Some(Duration::from_secs(15).try_into().expect("valid idle timeout")));
+    match role {
+        SessionRole::Input => {
+            // Fast dead-peer detection (<=4s even on hard crash/SIGKILL) while costing <100 B/s.
+            cfg.keep_alive_interval(Some(Duration::from_secs(1)));
+            cfg.max_idle_timeout(Some(
+                Duration::from_secs(4)
+                    .try_into()
+                    .expect("valid idle timeout"),
+            ));
+        }
+        SessionRole::Media => {
+            cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+            cfg.max_idle_timeout(Some(
+                Duration::from_secs(15)
+                    .try_into()
+                    .expect("valid idle timeout"),
+            ));
+        }
+    }
 
     match path {
         PathKind::Tailscale => {
@@ -691,6 +708,16 @@ impl PeerSession {
     pub fn close(&self) {
         self.conn.close(0u32.into(), b"bye");
     }
+
+    /// Resolves as soon as the underlying QUIC connection closes (graceful close or idle timeout).
+    pub async fn closed(&self) {
+        let _ = self.conn.closed().await;
+    }
+
+    /// Returns `true` if the underlying QUIC connection has already closed.
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
 }
 
 /// Amortized zero-allocation input datagram sender backed by a reusable 64 KB `BytesMut` slab
@@ -719,6 +746,51 @@ impl InputSender {
     }
 }
 
+/// Send half of a split [`ControlChannel`], allowing lock-free full-duplex control RPCs
+/// without blocking on concurrent `recv().await` calls.
+pub struct ControlSender {
+    send: SendStream,
+    buf: Vec<u8>,
+}
+
+impl ControlSender {
+    pub async fn send(&mut self, msg: &ControlMessage) -> Result<(), TransportError> {
+        let payload = msg.to_bytes()?;
+        let len_bytes = (payload.len() as u32).to_le_bytes();
+        self.buf.clear();
+        self.buf.extend_from_slice(&len_bytes);
+        self.buf.extend_from_slice(&payload);
+        self.send.write_all(&self.buf).await?;
+        Ok(())
+    }
+}
+
+/// Receive half of a split [`ControlChannel`] (pure event-driven `read_exact`, zero polling).
+pub struct ControlReceiver {
+    recv: RecvStream,
+    buf: Vec<u8>,
+}
+
+impl ControlReceiver {
+    pub async fn recv(&mut self) -> Result<ControlMessage, TransportError> {
+        let mut len_buf = [0u8; 4];
+        self.recv
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len > 256 * 1024 {
+            return Err(TransportError::Config("control frame exceeds 256KB".into()));
+        }
+        self.buf.resize(len, 0);
+        self.recv
+            .read_exact(&mut self.buf)
+            .await
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        Ok(ControlMessage::from_bytes(&self.buf)?)
+    }
+}
+
 /// Persistent length-prefixed (`[u32 len_le][postcard]`) high-priority bidirectional control stream.
 pub struct ControlChannel {
     send: SendStream,
@@ -727,6 +799,20 @@ pub struct ControlChannel {
 }
 
 impl ControlChannel {
+    /// Split into independent send and receive halves for zero-contention full-duplex control.
+    pub fn split(self) -> (ControlSender, ControlReceiver) {
+        (
+            ControlSender {
+                send: self.send,
+                buf: Vec::with_capacity(256),
+            },
+            ControlReceiver {
+                recv: self.recv,
+                buf: self.buf,
+            },
+        )
+    }
+
     pub async fn send(&mut self, msg: &ControlMessage) -> Result<(), TransportError> {
         let payload = msg.to_bytes()?;
         let len_bytes = (payload.len() as u32).to_le_bytes();

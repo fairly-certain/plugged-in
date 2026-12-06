@@ -18,13 +18,14 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [workspace.dependencies]
+arc-swap = "1"
 rtrb = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 postcard = { version = "1", features = ["alloc"] }
 rand = "0.9"
 rand_chacha = "0.9"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "process", "signal"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
 rcgen = "0.13"
@@ -35,9 +36,22 @@ socket2 = "0.6"
 thiserror = "2"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
+large_stack_arrays = "deny"
+needless_collect = "deny"
+manual_memcpy = "deny"
+inefficient_to_string = "deny"
+unnecessary_mut_passed = "deny"
+trivially_copy_pass_by_ref = "deny"
+mutex_atomic = "warn"
 
 [profile.dev]
 debug = "line-tables-only"
@@ -48,4 +62,9 @@ debug = false
 [profile.release]
 strip = true
 lto = "thin"
+codegen-units = 16
+
+[profile.fast]
+inherits = "release"
+lto = false
 codegen-units = 16

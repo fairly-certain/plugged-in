@@ -5,15 +5,45 @@
 //! 4. `roam_recovery`: 1.5s blackhole + `rebind()` wake-to-first-event recovery
 //! 5. `phone_hybrid`: 120Hz mobile touch + high-priority Biometric Auth challenge over 4G LTE
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use plugged_in_core::{
+    Engine, EngineCommand, FocusStateMachine, ReceiverConfig, SenderConfig, SilentHost,
+    TwoLanePacker,
+};
+use plugged_in_platform::{ModifierPolicy, now_monotonic_us};
 use plugged_in_protocol::{
-    ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, PeerCapabilities,
+    ControlMessage, Edge, EdgeBarrier, EdgeBarrierConfig, INPUT_EVENT_WIRE_LEN, InputEvent,
+    InputKind, MouseAccumulator, PeerCapabilities, ReceiverKeyState,
 };
 use plugged_in_transport::{PathKind, QuicPeer};
+use rand::Rng;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
 
 use crate::netem::{LinkCondition, spawn_udp_netem};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EpochOracleReport {
+    pub transitions_tested: u64,
+    pub stale_injected: u64,
+    pub phantom_jumps: u64,
+    pub double_warps: u64,
+    pub release_all_missed: u64,
+    pub stale_dropped: u64,
+    pub fast_return_ms: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackingOracleReport {
+    pub avg_mouse_wire_bytes: f64,
+    pub pure_mouse_32b_pct: f64,
+    pub discrete_fec_evictions: u64,
+    pub abs_backward_snaps: u64,
+    pub reordered_dropped: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct WorkloadResults {
@@ -24,6 +54,11 @@ pub struct WorkloadResults {
     pub idle_wake_ms: f64,
     pub roam_rebind_ms: f64,
     pub phone_auth_rtt_ms: f64,
+    pub border_slow_300_ms: f64,
+    pub border_norm_600_ms: f64,
+    pub border_fast_enter_ms: f64,
+    pub epoch_oracle: EpochOracleReport,
+    pub packing_oracle: PackingOracleReport,
 }
 
 async fn bench_clipboard_storm_mode(split: bool) -> (f64, f64, f64) {
@@ -410,6 +445,333 @@ async fn bench_phone_hybrid() -> f64 {
     auth_rtt_ms
 }
 
+/// Scenario 6: Connected-Screen Border Crossing & Fast-Path `FocusEnter` Regression Gate.
+/// Asserts slow 300px/s glides never stall (< 30ms), normal 600px/s glides cross on frame 0 (< 8ms),
+/// dead corners stay rejected, and 0-RTT `InputKind::FocusEnter` + overflow delta arrive cleanly.
+async fn bench_border_crossing() -> (f64, f64, f64) {
+    let cfg = EdgeBarrierConfig::default();
+    // Dead corner must stay blocked.
+    let mut corner = EdgeBarrier::new(cfg);
+    assert_eq!(corner.push(100.0, 10.0, 1440.0, 1_000), None);
+
+    // Simulate slow 300 px/s glide (3 px every 10 ms).
+    let mut slow = EdgeBarrier::new(cfg);
+    let mut slow_ms = 999.0;
+    for i in 0..100u64 {
+        if slow.push(3.0, 720.0, 1440.0, i * 10_000).is_some() {
+            slow_ms = (i * 10) as f64;
+            break;
+        }
+    }
+
+    // Simulate normal 600 px/s glide (5 px every 8 ms).
+    let mut norm = EdgeBarrier::new(cfg);
+    let mut norm_ms = 999.0;
+    for i in 0..100u64 {
+        if norm.push(5.0, 720.0, 1440.0, i * 8_000).is_some() {
+            norm_ms = (i * 8) as f64;
+            break;
+        }
+    }
+
+    // Real Engine loopback: send PreWarm -> 0-RTT FocusEnter datagram + overflow MouseAccum.
+    let host = Arc::new(SilentHost);
+    let mut rcfg = ReceiverConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ModifierPolicy::Physical,
+        Edge::Right,
+        1920.0,
+        1080.0,
+    );
+    rcfg.inject_to_os = false;
+    let rx = Engine::spawn_receiver(rcfg, host.clone()).await.unwrap();
+    let addr = rx.local_addr().unwrap();
+
+    let mut scfg = SenderConfig::new(addr, PathKind::DirectLan, Edge::Left);
+    scfg.capture_os = false;
+    scfg.enable_clipboard = false;
+    let tx = Engine::spawn_sender(scfg, host).await.unwrap();
+
+    // Send PreWarm first (must NOT activate focus on receiver).
+    tx.send_command(EngineCommand::InjectEvent(InputEvent::new(
+        1,
+        now_monotonic_us(),
+        InputKind::PreWarm,
+        0,
+        500_000,
+        0,
+    )));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let pre = tx
+        .request_telemetry(Duration::from_millis(200))
+        .await
+        .expect("prewarm telemetry");
+    assert!(!pre.focus_active, "PreWarm must not prematurely move focus");
+
+    // Fast-path FocusEnter + crossing overflow delta (-12, 0) in epoch 1.
+    let t0 = Instant::now();
+    tx.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+        2,
+        now_monotonic_us(),
+        1,
+        InputKind::FocusEnter,
+        0,
+        500_000,
+        0,
+    )));
+    tx.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+        3,
+        now_monotonic_us(),
+        1,
+        InputKind::MouseAccum,
+        0,
+        -12,
+        0,
+    )));
+    let mut fast_enter_ms = 999.0;
+    for _ in 0..50 {
+        if let Some(tel) = tx.request_telemetry(Duration::from_millis(100)).await
+            && tel.focus_active
+            && tel.acc_dx == -12
+        {
+            fast_enter_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let _ = tx.shutdown().await;
+    let _ = rx.shutdown().await;
+    (slow_ms, norm_ms, fast_enter_ms)
+}
+
+/// Scenario 7: Epoch Fencing, Transition Fault-Fuzzing & `ReleaseAll` Oracle.
+/// Fuzzes 5,000 rapid transitions with reordered/duplicated stream+datagram `FocusEnter`,
+/// delayed `FocusEnter` arriving after `FocusLeave`, late epoch `E-1` `MouseAccum` packets
+/// carrying large cumulative totals, and real loopback 0-RTT `FocusLeave` return timing.
+async fn bench_epoch_transition_oracle() -> EpochOracleReport {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xE90C_F001);
+    let mut fsm = FocusStateMachine::new(1920.0, 1080.0, Edge::Right, EdgeBarrierConfig::default());
+    let mut key_state = ReceiverKeyState::new();
+    let mut report = EpochOracleReport::default();
+
+    let mut seq = 1u64;
+    let mut now_us = 1_000u64;
+    let mut prev_epoch_tail: Option<(u32, i32, i32)> = None;
+
+    for epoch in 1..=5_000u32 {
+        report.transitions_tested += 1;
+        let norm = rng.random_range(0.15f32..0.85f32);
+        let mut sender_acc = MouseAccumulator::new();
+        let mut enter_commits_this_epoch = 0u32;
+
+        // 1. Fast-path datagram Enter(epoch) arrives first (or stream arrives first).
+        if fsm.commit_enter(epoch, norm) {
+            enter_commits_this_epoch += 1;
+        }
+        // Duplicate Enter(epoch) from the other channel MUST NOT double-warp!
+        if rng.random_bool(0.8) && fsm.commit_enter(epoch, norm) {
+            enter_commits_this_epoch += 1;
+        }
+
+        // 2. Late in-flight packet from epoch-1 arrives inside epoch -> MUST be fenced!
+        if let Some((old_ep, old_ax, old_ay)) = prev_epoch_tail {
+            seq += 1;
+            now_us += 500;
+            if fsm
+                .apply_mouse_accum(old_ep, seq, old_ax + 800, old_ay - 600, now_us)
+                .is_some()
+            {
+                report.stale_injected += 1;
+                report.phantom_jumps += 1;
+            }
+            if fsm.accepts_event(old_ep) {
+                report.stale_injected += 1;
+            }
+        }
+
+        // 3. Normal motion (bounded [-20, 20] per step) + key hold in active epoch.
+        let steps = rng.random_range(4..18);
+        let mut last_acc = (0i32, 0i32);
+        let mut held_any = false;
+        for step in 0..steps {
+            seq += 1;
+            now_us += 1_000;
+            let dx = rng.random_range(-20..=20);
+            let dy = rng.random_range(-20..=20);
+            last_acc = sender_acc.push_delta(dx, dy);
+            if let Some((adx, ady, _)) =
+                fsm.apply_mouse_accum(epoch, seq, last_acc.0, last_acc.1, now_us)
+                && (adx.abs() > 40 || ady.abs() > 40)
+            {
+                report.phantom_jumps += 1;
+            }
+            if step == 1 && fsm.accepts_event(epoch) {
+                let _ = key_state.on_key_down(0x04, now_us);
+                held_any = true;
+            }
+        }
+
+        // 4. Leave(epoch) + ReleaseAll -> MUST close epoch and clear all held keys!
+        let _ = fsm.commit_leave(epoch);
+        key_state.release_all(|_| {});
+        if held_any && key_state.has_held_inputs() {
+            report.release_all_missed += 1;
+        }
+
+        // 5. Delayed stream Enter(epoch) arriving AFTER Leave(epoch) -> MUST NOT resurrect!
+        if fsm.commit_enter(epoch, norm) {
+            enter_commits_this_epoch += 1;
+        }
+        // Late packet from just-closed epoch arriving while Local -> MUST be rejected!
+        seq += 1;
+        now_us += 500;
+        if fsm
+            .apply_mouse_accum(epoch, seq, last_acc.0 - 500, last_acc.1 + 500, now_us)
+            .is_some()
+        {
+            report.stale_injected += 1;
+            report.phantom_jumps += 1;
+        }
+
+        if enter_commits_this_epoch > 1 {
+            report.double_warps += 1;
+        }
+        prev_epoch_tail = Some((epoch, last_acc.0, last_acc.1));
+    }
+    report.stale_dropped = fsm.stale_dropped();
+
+    // 6. Real QUIC loopback timing for 0-RTT MouseAbs + FocusLeave return.
+    let host = Arc::new(SilentHost);
+    let mut rcfg = ReceiverConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ModifierPolicy::Physical,
+        Edge::Right,
+        1920.0,
+        1080.0,
+    );
+    rcfg.inject_to_os = false;
+    let rx = Engine::spawn_receiver(rcfg, host.clone()).await.unwrap();
+    let addr = rx.local_addr().unwrap();
+
+    let mut scfg = SenderConfig::new(addr, PathKind::DirectLan, Edge::Left);
+    scfg.capture_os = false;
+    scfg.enable_clipboard = false;
+    let tx = Engine::spawn_sender(scfg, host).await.unwrap();
+
+    tx.send_command(EngineCommand::FocusToRemote {
+        edge_normalized: 0.5,
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    tx.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+        10,
+        now_monotonic_us(),
+        1,
+        InputKind::MouseAbs,
+        0,
+        32_768,
+        32_768,
+    )));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let t_ret = Instant::now();
+    tx.send_command(EngineCommand::ReturnFocus {
+        edge_normalized: 0.5,
+    });
+    let mut fast_return_ms = 999.0;
+    for _ in 0..50 {
+        if let Some(tel) = tx.request_telemetry(Duration::from_millis(100)).await
+            && !tel.focus_active
+            && tel.held_keys == 0
+        {
+            fast_return_ms = t_ret.elapsed().as_secs_f64() * 1000.0;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    report.fast_return_ms = fast_return_ms;
+
+    let _ = tx.shutdown().await;
+    let _ = rx.shutdown().await;
+    report
+}
+
+/// Scenario 8: Two-Lane Packing, Discrete FEC Preservation & Out-of-Order `MouseAbs` Oracle.
+/// Verifies:
+/// 1. Pure continuous pointer streams pack at 32B/packet (4x smaller than naive 4x bundling).
+/// 2. 500-event continuous mouse bursts NEVER evict discrete `KeyDown`/`MouseButton` FEC history.
+/// 3. 2,000 Wi-Fi-reordered `MouseAbs` packets cause ZERO backward cursor snaps.
+fn bench_two_lane_packing_oracle() -> PackingOracleReport {
+    let mut packer = TwoLanePacker::default();
+    let mut out = [InputEvent::new(0, 0, InputKind::Ping, 0, 0, 0); 4];
+
+    // Seed discrete lane with KeyDown + MouseButton at t=1ms.
+    let key_ev = InputEvent::new_in_epoch(1, 1_000, 1, InputKind::KeyDown, 0x04, 0, 0);
+    let btn_ev = InputEvent::new_in_epoch(2, 2_000, 1, InputKind::MouseButton, 0, 1, 0);
+    let _ = packer.pack(key_ev, 1_000, &mut out);
+    let _ = packer.pack(btn_ev, 2_000, &mut out);
+
+    // Stream 500 continuous MouseAbs ticks at 250Hz (4ms spacing -> 2.0 seconds total).
+    let mut total_bytes = 0u64;
+    let mut pure_32b = 0u64;
+    let mut evictions = 0u64;
+    for i in 0..500u64 {
+        let seq = 3 + i;
+        let ts = 6_000 + i * 4_000;
+        let ev = InputEvent::new_in_epoch(seq, ts, 1, InputKind::MouseAbs, 0, 10_000 + (i as i32 * 50), 32_768);
+        let n = packer.pack(ev, ts, &mut out);
+        total_bytes += (n * INPUT_EVENT_WIRE_LEN) as u64;
+        if n == 1 {
+            pure_32b += 1;
+        }
+        // Discrete history slot 0 & 1 MUST still hold btn_ev (seq 2) and key_ev (seq 1)!
+        if packer.discrete_history()[0].map(|e| e.seq) != Some(2)
+            || packer.discrete_history()[1].map(|e| e.seq) != Some(1)
+        {
+            evictions += 1;
+        }
+    }
+
+    // Fuzz 2,000 monotonically advancing MouseAbs events with random 1..=6 packet Wi-Fi reordering.
+    let mut rng = ChaCha8Rng::seed_from_u64(0x9AC4_2026);
+    let mut fsm = FocusStateMachine::new(1920.0, 1080.0, Edge::Right, EdgeBarrierConfig::default());
+    assert!(fsm.commit_enter(1, 0.5));
+    let mut max_applied_x = -1.0f64;
+    let mut backward_snaps = 0u64;
+
+    let mut queue: Vec<(u64, i32)> = Vec::with_capacity(8);
+    for seq in 1..=2_000u64 {
+        let abs_x = (1_000 + seq * 30).min(65_535) as i32;
+        queue.push((seq, abs_x));
+        if queue.len() >= 6 {
+            let idx = rng.random_range(0..queue.len());
+            let (s, ax) = queue.swap_remove(idx);
+            if let Some((px, _)) = fsm.apply_mouse_abs(1, s, ax, 32_768) {
+                if px + 1e-6 < max_applied_x {
+                    backward_snaps += 1;
+                }
+                max_applied_x = max_applied_x.max(px);
+            }
+        }
+    }
+    while let Some((s, ax)) = queue.pop() {
+        if let Some((px, _)) = fsm.apply_mouse_abs(1, s, ax, 32_768) {
+            if px + 1e-6 < max_applied_x {
+                backward_snaps += 1;
+            }
+            max_applied_x = max_applied_x.max(px);
+        }
+    }
+
+    PackingOracleReport {
+        avg_mouse_wire_bytes: total_bytes as f64 / 500.0,
+        pure_mouse_32b_pct: (pure_32b as f64 / 500.0) * 100.0,
+        discrete_fec_evictions: evictions,
+        abs_backward_snaps: backward_snaps,
+        reordered_dropped: fsm.stale_dropped(),
+    }
+}
+
 pub async fn run_all_workloads() -> WorkloadResults {
     println!("=== plugged-in Realistic Workload Benchmarks ===\n");
 
@@ -441,6 +803,41 @@ pub async fn run_all_workloads() -> WorkloadResults {
         "[5] Phone 120Hz Touch + Biometric Auth RPC over 4G LTE: auth_rtt={phone_auth_rtt_ms:.2}ms (budget < 250ms)"
     );
 
+    let (border_slow_300_ms, border_norm_600_ms, border_fast_enter_ms) =
+        bench_border_crossing().await;
+    println!(
+        "[6] Connected-Screen Border Crossing: slow(300px/s)={border_slow_300_ms:.1}ms, norm(600px/s)={border_norm_600_ms:.1}ms, 0-RTT enter+overflow={border_fast_enter_ms:.2}ms"
+    );
+
+    let epoch_oracle = bench_epoch_transition_oracle().await;
+    println!(
+        "[7] Epoch Fencing & Transition Fuzz Oracle ({} cycles): stale_injected={} phantom_jumps={} double_warps={} release_missed={} (fenced={}) | 0-RTT return={:.2}ms",
+        epoch_oracle.transitions_tested,
+        epoch_oracle.stale_injected,
+        epoch_oracle.phantom_jumps,
+        epoch_oracle.double_warps,
+        epoch_oracle.release_all_missed,
+        epoch_oracle.stale_dropped,
+        epoch_oracle.fast_return_ms
+    );
+    assert_eq!(epoch_oracle.stale_injected, 0);
+    assert_eq!(epoch_oracle.phantom_jumps, 0);
+    assert_eq!(epoch_oracle.double_warps, 0);
+    assert_eq!(epoch_oracle.release_all_missed, 0);
+
+    let packing_oracle = bench_two_lane_packing_oracle();
+    println!(
+        "[8] Two-Lane Packing & Out-of-Order MouseAbs Oracle: avg_mouse={:.1}B ({:.1}% pure 32B), discrete_evictions={}, backward_snaps={} (reordered_dropped={})",
+        packing_oracle.avg_mouse_wire_bytes,
+        packing_oracle.pure_mouse_32b_pct,
+        packing_oracle.discrete_fec_evictions,
+        packing_oracle.abs_backward_snaps,
+        packing_oracle.reordered_dropped
+    );
+    assert!(packing_oracle.avg_mouse_wire_bytes <= 36.0);
+    assert_eq!(packing_oracle.discrete_fec_evictions, 0);
+    assert_eq!(packing_oracle.abs_backward_snaps, 0);
+
     WorkloadResults {
         clipboard_split_p99_ms: sp_p99,
         coalesce_reduction_x: reduction_x,
@@ -449,5 +846,10 @@ pub async fn run_all_workloads() -> WorkloadResults {
         idle_wake_ms: wake_ms,
         roam_rebind_ms,
         phone_auth_rtt_ms,
+        border_slow_300_ms,
+        border_norm_600_ms,
+        border_fast_enter_ms,
+        epoch_oracle,
+        packing_oracle,
     }
 }

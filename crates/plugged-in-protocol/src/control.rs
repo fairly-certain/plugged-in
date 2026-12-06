@@ -15,6 +15,72 @@ pub struct PeerCapabilities {
     pub biometric_auth: bool,
 }
 
+/// Logical display rectangle advertised in [`DisplayTopology`] for unified multi-host
+/// trajectory routing and exact seam mapping (without hardcoded screen dimensions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Scale factor in thousandths (`1000` = 1.0x, `2000` = 2.0x Retina).
+    pub scale_milli: u32,
+}
+
+/// Logical display topology snapshot exchanged over `+10` ControlChannel on connect and
+/// whenever displays reconfigure (`CGDisplayRegisterReconfigurationCallback` / `ZonesChanged`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayTopology {
+    pub generation: u32,
+    pub displays: Vec<DisplayRect>,
+}
+
+impl DisplayTopology {
+    /// Returns the `(width, height)` bounding box across all logical displays in this
+    /// topology, falling back to `(1920, 1080)` if empty.
+    pub fn bounding_size(&self) -> (u32, u32) {
+        if self.displays.is_empty() {
+            return (1920, 1080);
+        }
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for d in &self.displays {
+            min_x = min_x.min(d.x);
+            min_y = min_y.min(d.y);
+            max_x = max_x.max(d.x.saturating_add(d.width as i32));
+            max_y = max_y.max(d.y.saturating_add(d.height as i32));
+        }
+        (
+            max_x.saturating_sub(min_x).max(1) as u32,
+            max_y.saturating_sub(min_y).max(1) as u32,
+        )
+    }
+}
+
+/// Closed-loop telemetry snapshot reported by a receiver on request over `+10` ControlChannel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReceiverTelemetry {
+    pub focus_active: bool,
+    pub active_epoch: u32,
+    pub cursor_x: f64,
+    pub cursor_y: f64,
+    pub cursor_norm_x: f64,
+    pub cursor_norm_y: f64,
+    pub injected_events: u64,
+    pub mouse_events: u64,
+    pub abs_events: u64,
+    pub stale_epoch_dropped: u64,
+    pub acc_dx: i64,
+    pub acc_dy: i64,
+    pub held_keys: u32,
+    pub held_buttons: u16,
+    pub inject_p50_us: u32,
+    pub inject_p99_us: u32,
+    pub edge_returns: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -27,9 +93,22 @@ pub enum ControlMessage {
         buttons: u16,
     },
     FocusEnter {
+        epoch: u32,
         edge_normalized: f32,
     },
-    FocusLeave,
+    FocusLeave {
+        epoch: u32,
+        edge_normalized: f32,
+        applied_acc_x: i32,
+        applied_acc_y: i32,
+    },
+    /// Confirms the peer committed `epoch` (stops transition datagram pinning).
+    FocusAck {
+        epoch: u32,
+    },
+    /// Advertises actual logical display geometry so the physical seat can route
+    /// cursor trajectories across both hosts with 0ms return RTT.
+    TopologyUpdate(DisplayTopology),
     ClipboardOffer {
         offer_id: u64,
         mime_type: String,
@@ -44,6 +123,10 @@ pub enum ControlMessage {
     LanCandidates {
         addrs: Vec<String>,
     },
+    /// Closed-loop test/hill-climbing query requesting receiver state & latency stats.
+    TelemetryRequest,
+    /// Receiver ground-truth state & latency report for closed-loop oracles.
+    TelemetryReport(ReceiverTelemetry),
 }
 
 impl ControlMessage {
@@ -62,7 +145,10 @@ mod tests {
 
     #[test]
     fn control_message_postcard_round_trip() {
-        let msg = ControlMessage::FocusEnter { edge_normalized: 0.42 };
+        let msg = ControlMessage::FocusEnter {
+            epoch: 7,
+            edge_normalized: 0.42,
+        };
         let encoded = msg.to_bytes().unwrap();
         assert_eq!(ControlMessage::from_bytes(&encoded).unwrap(), msg);
     }

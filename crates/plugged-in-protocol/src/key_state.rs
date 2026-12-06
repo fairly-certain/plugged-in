@@ -17,6 +17,14 @@ impl PressedKeys {
     }
 
     #[inline]
+    pub const fn count(&self) -> u32 {
+        self.0[0].count_ones()
+            + self.0[1].count_ones()
+            + self.0[2].count_ones()
+            + self.0[3].count_ones()
+    }
+
+    #[inline]
     pub const fn contains(&self, key: HidKey) -> bool {
         let word = (key >> 6) as usize;
         let bit = key & 63;
