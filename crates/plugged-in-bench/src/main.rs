@@ -10,6 +10,7 @@
 mod diagnose;
 mod kvm;
 mod netem;
+mod video_e2e;
 mod workloads;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -1192,6 +1193,26 @@ fn main() {
             assert!(chan.vid_mbps >= 12.0 && chan.unrecovered_loss_pct <= 0.25);
             assert!(elev.unrecovered_loss_pct <= 1.00);
             println!("ALL OPTv4 GATES PASSED.");
+        }
+        "video-e2e" => {
+            let cfg = video_e2e::parse_args(&args[2..]);
+            #[cfg(target_os = "macos")]
+            {
+                plugged_in_media::macos::elevate_media_thread_qos();
+                plugged_in_media::macos::elevate_media_thread_realtime();
+            }
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .on_thread_start(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        plugged_in_media::macos::elevate_media_thread_qos();
+                        plugged_in_media::macos::elevate_media_thread_realtime();
+                    }
+                })
+                .build()
+                .unwrap();
+            rt.block_on(video_e2e::run_video_e2e(cfg));
         }
         "suite" => {
             run_sim();

@@ -1,1 +1,36 @@
-//! plugged-in-media — part of the plugged-in personal device fabric.
+//! `plugged-in-media` — clean-room, zero-copy hardware video capture/encode/decode,
+//! MTU-clamped QUIC datagram slicing + proactive FEC, `0.0 Mbps` idle detection, and
+//! deterministic barcode/color-bar test oracle.
+
+use std::sync::OnceLock;
+use std::time::Instant;
+
+pub mod idle;
+pub mod pattern;
+pub mod types;
+pub mod wire;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+/// Process-global monotonic microsecond clock for zero-alloc pipeline stage timing.
+#[inline]
+pub fn now_monotonic_us() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+pub use idle::{IdleDecision, IdleDetector};
+pub use pattern::{
+    BARCODE_HEIGHT, COLOR_BARS, OracleReport, amplified_diff_rgba, decode_barcode_rgba,
+    generate_test_card, nv12_to_rgba_bt709_full, rgb_to_yuv_bt709_full, rgba_to_nv12_bt709_full,
+    verify_rendered_rgba, yuv_to_rgb_bt709_full,
+};
+pub use types::{
+    ColorMatrix, EncodedFrame, EncoderConfig, FrameBacking, HevcParamSets, MediaError, Nv12Buffer,
+    Nv12PlanesRef, PixelFormat, VideoCodec, VideoFrame,
+};
+pub use wire::{
+    FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT, FLAG_KEYFRAME, FrameReassembler, ReassemblerStats,
+    SliceConfig, VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC, VideoSliceHeader, slice_encoded_frame,
+};

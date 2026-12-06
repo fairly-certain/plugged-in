@@ -6,10 +6,13 @@ license.workspace = true
 
 [dependencies]
 plugged-in-core = { path = "../plugged-in-core" }
+plugged-in-media = { path = "../plugged-in-media" }
 plugged-in-protocol = { path = "../plugged-in-protocol" }
 plugged-in-platform = { path = "../plugged-in-platform" }
 plugged-in-transport = { path = "../plugged-in-transport" }
+plugged-in-wgpu = { path = "../plugged-in-wgpu" }
 bytes.workspace = true
+png = "0.17.16"
 rtrb.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
