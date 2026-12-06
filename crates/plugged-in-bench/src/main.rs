@@ -388,10 +388,14 @@ async fn run_serve(bind_addr: SocketAddr, tc: TrafficClass) {
 }
 
 async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, tc: TrafficClass) {
+    let bind_port: u16 = std::env::var("PLUGGED_IN_BIND_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let bind: SocketAddr = if target.is_ipv6() {
-        "[::]:0".parse().unwrap()
+        SocketAddr::from(([0u16; 8], bind_port))
     } else {
-        "0.0.0.0:0".parse().unwrap()
+        SocketAddr::from(([0, 0, 0, 0], bind_port))
     };
     let client = QuicPeer::bind_with_traffic_class(bind, path, tc).expect("bind QUIC client");
     let t0 = Instant::now();
@@ -493,16 +497,28 @@ async fn run_load_bench(
     video_tc: TrafficClass,
     paced: bool,
 ) {
-    let bind: SocketAddr = if target.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
+    let input_port: u16 = std::env::var("PLUGGED_IN_BIND_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let video_port: u16 = std::env::var("PLUGGED_IN_VIDEO_BIND_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mk_bind = |port: u16| -> SocketAddr {
+        if target.is_ipv6() {
+            SocketAddr::from(([0u16; 8], port))
+        } else {
+            SocketAddr::from(([0, 0, 0, 0], port))
+        }
     };
-    let input_peer = QuicPeer::bind_with_traffic_class(bind, path, input_tc).expect("bind input");
+    let input_peer =
+        QuicPeer::bind_with_traffic_class(mk_bind(input_port), path, input_tc).expect("bind input");
     let input_sess = input_peer.connect(target, path).await.expect("connect input");
 
     let (video_peer_opt, video_sess) = if split_conns {
-        let vp = QuicPeer::bind_with_traffic_class(bind, path, video_tc).expect("bind video");
+        let vp = QuicPeer::bind_with_traffic_class(mk_bind(video_port), path, video_tc)
+            .expect("bind video");
         let vs = vp.connect(target, path).await.expect("connect video");
         (Some(vp), vs)
     } else {
