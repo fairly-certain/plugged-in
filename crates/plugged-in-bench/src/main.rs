@@ -1149,8 +1149,16 @@ fn main() {
                 "swap-cmd-ctrl" | "swap" => plugged_in_platform::ModifierPolicy::SwapGuiCtrl,
                 _ => plugged_in_platform::ModifierPolicy::Physical,
             };
+            let return_edge = match args.get(4).map(String::as_str).unwrap_or("left") {
+                "right" => plugged_in_protocol::Edge::Right,
+                "top" => plugged_in_protocol::Edge::Top,
+                "bottom" => plugged_in_protocol::Edge::Bottom,
+                _ => plugged_in_protocol::Edge::Left,
+            };
+            let w: f64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1920.0);
+            let h: f64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(1080.0);
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(kvm::run_kvm_recv(bind, policy));
+            rt.block_on(kvm::run_kvm_recv(bind, policy, return_edge, w, h));
         }
         "kvm-send" => {
             let target: SocketAddr = args

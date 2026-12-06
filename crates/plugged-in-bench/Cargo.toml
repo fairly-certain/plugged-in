@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+plugged-in-core = { path = "../plugged-in-core" }
 plugged-in-protocol = { path = "../plugged-in-protocol" }
 plugged-in-platform = { path = "../plugged-in-platform" }
 plugged-in-transport = { path = "../plugged-in-transport" }

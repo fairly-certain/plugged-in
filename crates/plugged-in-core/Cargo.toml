@@ -4,5 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+fake-engine = []
+
+[dependencies]
+plugged-in-platform = { path = "../plugged-in-platform" }
+plugged-in-protocol = { path = "../plugged-in-protocol" }
+plugged-in-transport = { path = "../plugged-in-transport" }
+rtrb.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
 [lints]
 workspace = true
