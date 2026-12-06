@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use plugged_in_platform::{TrafficClass, apply_udp_qos};
 use plugged_in_protocol::{ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent};
 use quinn::congestion::BbrConfig;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -189,24 +190,19 @@ impl ServerCertVerifier for PeerCertVerifier {
     }
 }
 
-/// DSCP Expedited Forwarding (EF = 46 -> TOS 0xB8), mapped by 802.11e WMM to the
-/// highest-priority Voice hardware queue (`AC_VO`: shortest AIFS, CWmin=3, no A-MPDU delay).
-const DSCP_EF_TOS: u32 = 0xB8;
-
-fn bind_udp_socket(addr: SocketAddr, qos_ac_vo: bool) -> Result<UdpSocket, TransportError> {
+fn bind_udp_socket(addr: SocketAddr, traffic_class: TrafficClass) -> Result<UdpSocket, TransportError> {
     let domain = if addr.is_ipv6() {
         Domain::IPV6
     } else {
         Domain::IPV4
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    if qos_ac_vo && addr.is_ipv4() {
-        let _ = sock.set_tos_v4(DSCP_EF_TOS);
-    }
-    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
     sock.bind(&addr.into())?;
-    Ok(sock.into())
+    let std_sock: UdpSocket = sock.into();
+    let _ = apply_udp_qos(&std_sock, traffic_class);
+    Ok(std_sock)
 }
 
 /// Symmetric dual-role QUIC endpoint (can accept and dial peers on the same UDP port).
@@ -214,23 +210,23 @@ pub struct QuicPeer {
     endpoint: Endpoint,
     node_id: NodeId,
     bind_addr: SocketAddr,
-    qos_ac_vo: bool,
+    traffic_class: TrafficClass,
     client_lan: ClientConfig,
     client_tailscale: ClientConfig,
 }
 
 impl QuicPeer {
     /// Bind a new symmetric QUIC endpoint with a fresh Ed25519 self-signed identity.
-    /// Defaults to standard Best-Effort QoS (`qos_ac_vo = false`) per empirical Wi-Fi 6 A/B benchmarks.
     pub fn bind(bind_addr: SocketAddr, server_path: PathKind) -> Result<Self, TransportError> {
-        Self::bind_with_qos(bind_addr, server_path, false)
+        Self::bind_with_traffic_class(bind_addr, server_path, TrafficClass::BestEffort)
     }
 
-    /// Bind a new symmetric QUIC endpoint with explicit WMM `AC_VO` (DSCP EF) toggle.
-    pub fn bind_with_qos(
+    /// Bind a new symmetric QUIC endpoint with an explicit OS `TrafficClass`
+    /// (`SO_NET_SERVICE_TYPE` on macOS, `IP_TOS`/`SO_PRIORITY` on Linux).
+    pub fn bind_with_traffic_class(
         bind_addr: SocketAddr,
         server_path: PathKind,
-        qos_ac_vo: bool,
+        traffic_class: TrafficClass,
     ) -> Result<Self, TransportError> {
         ensure_crypto_provider();
 
@@ -251,7 +247,7 @@ impl QuicPeer {
         server_cfg.transport_config(build_transport_config(server_path));
         server_cfg.migration(true);
 
-        let std_sock = bind_udp_socket(bind_addr, qos_ac_vo)?;
+        let std_sock = bind_udp_socket(bind_addr, traffic_class)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TransportError::Config("no async runtime found".into()))?;
         let endpoint = Endpoint::new(
@@ -269,7 +265,7 @@ impl QuicPeer {
             endpoint,
             node_id,
             bind_addr: actual_addr,
-            qos_ac_vo,
+            traffic_class,
             client_lan,
             client_tailscale,
         })
@@ -311,7 +307,7 @@ impl QuicPeer {
     /// change to clear zombie OS sockets and trigger seamless QUIC migration in <10ms).
     pub fn rebind(&self) -> Result<(), TransportError> {
         let fresh_addr = SocketAddr::new(self.bind_addr.ip(), 0);
-        let socket = bind_udp_socket(fresh_addr, self.qos_ac_vo)?;
+        let socket = bind_udp_socket(fresh_addr, self.traffic_class)?;
         self.endpoint.rebind(socket)?;
         Ok(())
     }
@@ -376,6 +372,17 @@ impl PeerSession {
     pub async fn recv_input_datagram(&self) -> Result<InputEvent, TransportError> {
         let bytes = self.conn.read_datagram().await?;
         InputEvent::decode(&bytes).ok_or(TransportError::InvalidDatagram)
+    }
+
+    /// Send a raw unreliable QUIC datagram (used for MTU-sliced video frames / FEC).
+    pub fn send_raw_datagram(&self, payload: Bytes) -> Result<(), TransportError> {
+        self.conn.send_datagram(payload)?;
+        Ok(())
+    }
+
+    /// Receive the next raw unreliable QUIC datagram.
+    pub async fn recv_raw_datagram(&self) -> Result<Bytes, TransportError> {
+        Ok(self.conn.read_datagram().await?)
     }
 
     /// Send a high-priority reliable [`ControlMessage`] on a dedicated unidirectional stream.

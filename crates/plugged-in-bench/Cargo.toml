@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 plugged-in-protocol = { path = "../plugged-in-protocol" }
 plugged-in-transport = { path = "../plugged-in-transport" }
+bytes.workspace = true
 rtrb.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true

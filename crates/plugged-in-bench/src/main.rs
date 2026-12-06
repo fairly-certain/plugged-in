@@ -12,11 +12,12 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use plugged_in_protocol::{
     INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, PressedKeys, ReceiverKeyState,
 };
 use plugged_in_transport::{
-    InMemoryLink, NetProfile, PathKind, QuicPeer, TailscalePath, discover_tailscale,
+    InMemoryLink, NetProfile, PathKind, QuicPeer, TailscalePath, TrafficClass, discover_tailscale,
 };
 use rand::Rng;
 use rand::SeedableRng;
@@ -331,31 +332,45 @@ async fn run_tailscale_discovery() {
     }
 }
 
-async fn run_serve(bind_addr: SocketAddr, qos: bool) {
-    let server = QuicPeer::bind_with_qos(bind_addr, PathKind::DirectLan, qos).expect("bind QUIC server");
+async fn run_serve(bind_addr: SocketAddr, tc: TrafficClass) {
+    let server = QuicPeer::bind_with_traffic_class(bind_addr, PathKind::DirectLan, tc)
+        .expect("bind QUIC server");
     println!(
-        "plugged-in QUIC echo server listening on {} (NodeId={}, qos_ac_vo={})",
+        "plugged-in QUIC echo+video sink listening on {} (NodeId={}, traffic_class={:?})",
         server.local_addr().unwrap(),
         server.node_id(),
-        qos
+        tc
     );
-    while let Ok(Some(session)) = server.accept().await {
+    loop {
+        let session = match server.accept().await {
+            Ok(Some(s)) => s,
+            Ok(None) => break,
+            Err(e) => {
+                eprintln!("Accept error (continuing): {e}");
+                continue;
+            }
+        };
         println!("Accepted peer from {}", session.remote_addr());
         tokio::spawn(async move {
             loop {
-                match session.recv_input_datagram().await {
-                    Ok(ev) => {
-                        let reply = InputEvent::new(
-                            ev.seq,
-                            ev.ts_us,
-                            InputKind::Pong,
-                            ev.code,
-                            ev.val_a,
-                            ev.val_b,
-                        );
-                        if session.send_input_datagram(&reply).is_err() {
-                            break;
+                match session.recv_raw_datagram().await {
+                    Ok(bytes) => {
+                        if bytes.len() == INPUT_EVENT_WIRE_LEN {
+                            if let Some(ev) = InputEvent::decode(&bytes) {
+                                let reply = InputEvent::new(
+                                    ev.seq,
+                                    ev.ts_us,
+                                    InputKind::Pong,
+                                    ev.code,
+                                    ev.val_a,
+                                    ev.val_b,
+                                );
+                                if session.send_input_datagram(&reply).is_err() {
+                                    break;
+                                }
+                            }
                         }
+                        // Video slice datagrams (>32B) are absorbed at wire speed without echo.
                     }
                     Err(_) => break,
                 }
@@ -364,13 +379,13 @@ async fn run_serve(bind_addr: SocketAddr, qos: bool) {
     }
 }
 
-async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, qos: bool) {
+async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, tc: TrafficClass) {
     let bind: SocketAddr = if target.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let client = QuicPeer::bind_with_qos(bind, path, qos).expect("bind QUIC client");
+    let client = QuicPeer::bind_with_traffic_class(bind, path, tc).expect("bind QUIC client");
     let t0 = Instant::now();
     let session = client.connect(target, path).await.expect("connect QUIC peer");
     let handshake_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -452,8 +467,152 @@ async fn run_loopback_on_current_rt(count: u64, label: &str) {
         }
     });
     println!("--- {label} ---");
-    run_client_bench(addr, PathKind::DirectLan, count, true).await;
+    run_client_bench(addr, PathKind::DirectLan, count, TrafficClass::BestEffort).await;
     srv_handle.abort();
+}
+
+/// Realistic 120Hz screen-share + concurrent interactive input benchmark.
+/// Sends `mbps` of simulated 120Hz video slices (1120B datagrams every 8.333ms)
+/// while simultaneously probing input latency at ~200Hz.
+#[allow(clippy::too_many_arguments)]
+async fn run_load_bench(
+    target: SocketAddr,
+    path: PathKind,
+    mbps: f64,
+    duration_secs: u64,
+    split_conns: bool,
+    input_tc: TrafficClass,
+    video_tc: TrafficClass,
+    paced: bool,
+) {
+    let bind: SocketAddr = if target.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let input_peer = QuicPeer::bind_with_traffic_class(bind, path, input_tc).expect("bind input");
+    let input_sess = input_peer.connect(target, path).await.expect("connect input");
+
+    let (video_peer_opt, video_sess) = if split_conns {
+        let vp = QuicPeer::bind_with_traffic_class(bind, path, video_tc).expect("bind video");
+        let vs = vp.connect(target, path).await.expect("connect video");
+        (Some(vp), vs)
+    } else {
+        (None, input_sess.clone())
+    };
+
+    const SLICE_BYTES: usize = 1120; // fits cleanly inside both Tailscale (1162B) and LAN (1414B)
+    let bytes_per_frame = ((mbps * 1_000_000.0 / 8.0) / 120.0).round() as usize;
+    let slices_per_frame = (bytes_per_frame / SLICE_BYTES).max(1);
+    let total_frames = duration_secs * 120;
+    let slice_payload = Bytes::from(vec![0xABu8; SLICE_BYTES]);
+
+    // Spawn 120Hz video producer task.
+    let video_handle = tokio::spawn(async move {
+        let mut sent_slices = 0u64;
+        let mut send_errs = 0u64;
+        let start = Instant::now();
+        let frame_us: u64 = 8_333; // 120 Hz
+
+        for frame_idx in 0..total_frames {
+            let frame_target = Duration::from_micros(frame_idx * frame_us);
+            if let Some(wait) = frame_target.checked_sub(start.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+            if paced && slices_per_frame > 1 {
+                let slice_step_us = (frame_us / slices_per_frame as u64).max(50);
+                for s in 0..slices_per_frame {
+                    if video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
+                        sent_slices += 1;
+                    } else {
+                        send_errs += 1;
+                    }
+                    if s + 1 < slices_per_frame {
+                        let sub_target =
+                            Duration::from_micros(frame_idx * frame_us + (s as u64 + 1) * slice_step_us);
+                        if let Some(wait) = sub_target.checked_sub(start.elapsed()) {
+                            tokio::time::sleep(wait).await;
+                        }
+                    }
+                }
+            } else {
+                for _ in 0..slices_per_frame {
+                    if video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
+                        sent_slices += 1;
+                    } else {
+                        send_errs += 1;
+                    }
+                }
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        (sent_slices, send_errs, elapsed)
+    });
+
+    // Concurrently probe interactive input RTT while 120Hz video is flowing.
+    let origin = Instant::now();
+    let deadline = Duration::from_secs(duration_secs);
+    let mut rtts_us = Vec::with_capacity((duration_secs * 250) as usize);
+    let mut dropped = 0u64;
+    let mut seq = 0u64;
+
+    while origin.elapsed() < deadline {
+        seq += 1;
+        let send_us = origin.elapsed().as_micros() as u64;
+        let ping = InputEvent::new(seq, send_us, InputKind::Ping, 0, 0, 0);
+        if input_sess.send_input_datagram(&ping).is_err() {
+            dropped += 1;
+            continue;
+        }
+        match tokio::time::timeout(Duration::from_millis(250), input_sess.recv_input_datagram())
+            .await
+        {
+            Ok(Ok(pong)) if pong.seq == seq => {
+                let now_us = origin.elapsed().as_micros() as u64;
+                rtts_us.push(now_us.saturating_sub(pong.ts_us));
+            }
+            _ => dropped += 1,
+        }
+    }
+
+    let (sent_slices, send_errs, vid_secs) = video_handle.await.unwrap();
+    let actual_mbps = (sent_slices as f64 * SLICE_BYTES as f64 * 8.0) / (vid_secs * 1_000_000.0);
+
+    rtts_us.sort_unstable();
+    let len = rtts_us.len().max(1);
+    let p50 = rtts_us[len / 2] as f64 / 1000.0;
+    let p95 = rtts_us[(len * 95) / 100] as f64 / 1000.0;
+    let p99 = rtts_us[(len * 99) / 100] as f64 / 1000.0;
+    let max_ms = *rtts_us.last().unwrap_or(&0) as f64 / 1000.0;
+
+    println!(
+        "120Hz Load ({:.1} Mbps target -> {:.1} Mbps sent, {} slices/frame, errs={}) | mode={} qos={:?}/{:?} pacing={}",
+        mbps,
+        actual_mbps,
+        slices_per_frame,
+        send_errs,
+        if split_conns { "split" } else { "shared" },
+        input_tc,
+        video_tc,
+        if paced { "paced" } else { "burst" }
+    );
+    println!(
+        "  Input RTT ({} samples, dropped={}): P50={:.3}ms P95={:.3}ms P99={:.3}ms Max={:.3}ms | Est. 1-way P50={:.3}ms P99={:.3}ms",
+        rtts_us.len(),
+        dropped,
+        p50,
+        p95,
+        p99,
+        max_ms,
+        p50 / 2.0,
+        p99 / 2.0
+    );
+
+    input_sess.close();
+    input_peer.close();
+    if let Some(vp) = video_peer_opt {
+        vp.close();
+    }
 }
 
 fn run_raw_udp_loopback(count: u64) {
@@ -539,14 +698,18 @@ fn main() {
                 .unwrap_or("0.0.0.0:24900")
                 .parse()
                 .expect("valid bind SocketAddr");
-            let qos = args.get(3).map(String::as_str) != Some("no-qos");
+            let tc = match args.get(3).map(String::as_str).unwrap_or("be") {
+                "vo" => TrafficClass::InteractiveVoice,
+                "vi" => TrafficClass::InteractiveVideo,
+                _ => TrafficClass::BestEffort,
+            };
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(run_serve(bind, qos));
+            rt.block_on(run_serve(bind, tc));
         }
         "client" => {
             let target: SocketAddr = args
                 .get(2)
-                .expect("usage: plugged-in-bench client <ip:port> [lan|tailscale] [count] [qos|no-qos]")
+                .expect("usage: plugged-in-bench client <ip:port> [lan|tailscale] [count] [be|vi|vo]")
                 .parse()
                 .expect("valid target SocketAddr");
             let path = match args.get(3).map(String::as_str).unwrap_or("lan") {
@@ -554,9 +717,34 @@ fn main() {
                 _ => PathKind::DirectLan,
             };
             let count = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1_000);
-            let qos = args.get(5).map(String::as_str) != Some("no-qos");
+            let tc = match args.get(5).map(String::as_str).unwrap_or("be") {
+                "vo" => TrafficClass::InteractiveVoice,
+                "vi" => TrafficClass::InteractiveVideo,
+                _ => TrafficClass::BestEffort,
+            };
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(run_client_bench(target, path, count, qos));
+            rt.block_on(run_client_bench(target, path, count, tc));
+        }
+        "load" => {
+            let target: SocketAddr = args
+                .get(2)
+                .expect("usage: plugged-in-bench load <ip:port> [lan|ts] [mbps] [secs] [shared|split] [be|vo] [burst|paced]")
+                .parse()
+                .expect("valid target SocketAddr");
+            let path = match args.get(3).map(String::as_str).unwrap_or("lan") {
+                "tailscale" | "ts" => PathKind::Tailscale,
+                _ => PathKind::DirectLan,
+            };
+            let mbps: f64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(30.0);
+            let secs: u64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let split = args.get(6).map(String::as_str) == Some("split");
+            let (input_tc, video_tc) = match args.get(7).map(String::as_str).unwrap_or("be") {
+                "vo" => (TrafficClass::InteractiveVoice, TrafficClass::InteractiveVideo),
+                _ => (TrafficClass::BestEffort, TrafficClass::BestEffort),
+            };
+            let paced = args.get(8).map(String::as_str) == Some("paced");
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(run_load_bench(target, path, mbps, secs, split, input_tc, video_tc, paced));
         }
         other => {
             eprintln!("Unknown subcommand: {other}");

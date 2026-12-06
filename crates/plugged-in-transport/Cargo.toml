@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 plugged-in-protocol = { path = "../plugged-in-protocol" }
+plugged-in-platform = { path = "../plugged-in-platform" }
 rand.workspace = true
 rand_chacha.workspace = true
 tokio.workspace = true

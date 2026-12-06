@@ -8,6 +8,7 @@ pub mod quic;
 pub mod sim;
 pub mod tailscale;
 
+pub use plugged_in_platform::TrafficClass;
 pub use quic::{NodeId, PathKind, PeerSession, QuicPeer, TransportError};
 pub use sim::{InMemoryLink, NetProfile, PacketDelivery, SimStats};
 pub use tailscale::{TailscalePath, TailscalePeer, TailscaleStatus, discover_tailscale};

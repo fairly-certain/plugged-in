@@ -409,6 +409,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "plugged-in-bench"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "plugged-in-protocol",
  "plugged-in-transport",
  "rand 0.9.5",
@@ -432,6 +433,9 @@ version = "0.1.0"
 [[package]]
 name = "plugged-in-platform"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "plugged-in-protocol"
@@ -446,6 +450,7 @@ name = "plugged-in-transport"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "plugged-in-platform",
  "plugged-in-protocol",
  "postcard",
  "quinn",
