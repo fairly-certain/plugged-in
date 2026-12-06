@@ -624,6 +624,70 @@ impl PeerSession {
         Ok(ControlMessage::from_bytes(&payload)?)
     }
 
+    /// Send a lazy clipboard payload over a dedicated low-priority (`-10`) unidirectional
+    /// QUIC stream so large copies never block `+10` control messages or real-time input.
+    pub async fn send_clipboard_bulk(
+        &self,
+        offer_id: u64,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<(), TransportError> {
+        let mut stream = self.conn.open_uni().await?;
+        let _ = stream.set_priority(-10);
+        let mime_bytes = mime_type.as_bytes();
+        let mut header = Vec::with_capacity(16 + mime_bytes.len());
+        header.extend_from_slice(&offer_id.to_le_bytes());
+        header.extend_from_slice(&(mime_bytes.len() as u32).to_le_bytes());
+        header.extend_from_slice(mime_bytes);
+        header.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        stream.write_all(&header).await?;
+        stream.write_all(data).await?;
+        stream
+            .finish()
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Receive a lazy clipboard payload from a low-priority (`-10`) unidirectional QUIC stream.
+    pub async fn recv_clipboard_bulk(&self) -> Result<(u64, String, Vec<u8>), TransportError> {
+        const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
+        let mut stream = self.conn.accept_uni().await?;
+        let mut head = [0u8; 12];
+        stream
+            .read_exact(&mut head)
+            .await
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        let offer_id = u64::from_le_bytes(head[0..8].try_into().unwrap());
+        let mime_len = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+        if mime_len > 256 {
+            return Err(TransportError::Config("clipboard mime_type > 256B".into()));
+        }
+        let mut mime_buf = vec![0u8; mime_len];
+        stream
+            .read_exact(&mut mime_buf)
+            .await
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        let mime = String::from_utf8(mime_buf)
+            .map_err(|e| TransportError::Config(format!("invalid clipboard mime utf8: {e}")))?;
+        let mut len_buf = [0u8; 4];
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        let data_len = u32::from_le_bytes(len_buf) as usize;
+        if data_len > MAX_CLIPBOARD_BYTES {
+            return Err(TransportError::Config(
+                "clipboard payload exceeds 32 MiB cap".into(),
+            ));
+        }
+        let mut data = vec![0u8; data_len];
+        stream
+            .read_exact(&mut data)
+            .await
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        Ok((offer_id, mime, data))
+    }
+
     pub fn close(&self) {
         self.conn.close(0u32.into(), b"bye");
     }
@@ -794,5 +858,29 @@ mod tests {
         s2.close();
         client.close();
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn lazy_clipboard_bulk_stream_round_trip() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let sess = server.accept().await.unwrap().unwrap();
+            sess.recv_clipboard_bulk().await.unwrap()
+        });
+
+        let sess = client.connect(addr, PathKind::DirectLan).await.unwrap();
+        let payload = vec![0x5Au8; 128 * 1024];
+        sess.send_clipboard_bulk(42, "text/plain;charset=utf-8", &payload)
+            .await
+            .unwrap();
+        let (offer_id, mime, got) = srv.await.unwrap();
+        assert_eq!(offer_id, 42);
+        assert_eq!(mime, "text/plain;charset=utf-8");
+        assert_eq!(got, payload);
+        sess.close();
+        client.close();
     }
 }

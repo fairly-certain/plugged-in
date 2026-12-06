@@ -35,6 +35,12 @@ pub enum ControlMessage {
         mime_type: String,
         size_bytes: u64,
     },
+    /// Lazy pull request sent over `+10` ControlChannel only when the peer actually needs
+    /// the clipboard payload (which is then streamed on a `-10` bulk QUIC uni-stream).
+    ClipboardRequest {
+        offer_id: u64,
+        mime_type: String,
+    },
     LanCandidates {
         addrs: Vec<String>,
     },

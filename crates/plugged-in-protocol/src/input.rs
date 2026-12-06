@@ -255,12 +255,12 @@ impl SeqWindow {
         let word_shift = shift >> 6;
         let bit_shift = shift & 63;
         let mut next = [0u64; 4];
-        for i in 0..4 {
+        for (i, slot) in next.iter_mut().enumerate() {
             if i >= word_shift {
                 let src = i - word_shift;
-                next[i] = self.bits[src] << bit_shift;
+                *slot = self.bits[src] << bit_shift;
                 if bit_shift > 0 && src > 0 {
-                    next[i] |= self.bits[src - 1] >> (64 - bit_shift);
+                    *slot |= self.bits[src - 1] >> (64 - bit_shift);
                 }
             }
         }

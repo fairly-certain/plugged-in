@@ -37,14 +37,13 @@ async fn bench_clipboard_storm_mode(split: bool) -> (f64, f64, f64) {
             let s_dgram = session.clone();
             tokio::spawn(async move {
                 while let Ok(bytes) = s_dgram.recv_raw_datagram().await {
-                    if bytes.len() == INPUT_EVENT_WIRE_LEN {
-                        if let Some(ev) = InputEvent::decode(&bytes) {
+                    if bytes.len() == INPUT_EVENT_WIRE_LEN
+                        && let Some(ev) = InputEvent::decode(&bytes) {
                             let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
                             if s_dgram.send_input_datagram(&reply).is_err() {
                                 break;
                             }
                         }
-                    }
                 }
             });
             tokio::spawn(async move {
@@ -101,11 +100,9 @@ async fn bench_clipboard_storm_mode(split: bool) -> (f64, f64, f64) {
         let _ = input_sess.send_input_datagram(&ping);
         if let Ok(Ok(pong)) =
             tokio::time::timeout(Duration::from_millis(100), input_sess.recv_input_datagram()).await
-        {
-            if pong.seq == seq {
+            && pong.seq == seq {
                 rtts_us.push((origin.elapsed().as_micros() as u64).saturating_sub(pong.ts_us));
             }
-        }
     }
 
     let mbps = bulk_task.await.unwrap_or(0.0);
@@ -219,12 +216,11 @@ async fn bench_idle_vrr() -> (f64, f64) {
     let srv = tokio::spawn(async move {
         if let Ok(Some(session)) = server.accept().await {
             while let Ok(bytes) = session.recv_raw_datagram().await {
-                if bytes.len() == INPUT_EVENT_WIRE_LEN {
-                    if let Some(ev) = InputEvent::decode(&bytes) {
+                if bytes.len() == INPUT_EVENT_WIRE_LEN
+                    && let Some(ev) = InputEvent::decode(&bytes) {
                         let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
                         let _ = session.send_input_datagram(&reply);
                     }
-                }
             }
         }
     });
@@ -306,13 +302,21 @@ async fn bench_roam_recovery() -> f64 {
         .expect("roam connect timed out")
         .unwrap();
 
-    // Verify healthy pre-blackhole.
-    sess.send_input_datagram(&InputEvent::new(1, 0, InputKind::Ping, 0, 0, 0))
-        .unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(2), sess.recv_input_datagram())
-        .await
-        .expect("roam pre-blackhole ping timed out")
-        .unwrap();
+    // Verify healthy pre-blackhole (probe up to 5 times in case the very first 1-RTT
+    // datagram overtakes the client's Finished packet under netem jitter).
+    let mut pre_ok = false;
+    for attempt in 0..5u64 {
+        sess.send_input_datagram(&InputEvent::new(1 + attempt, 0, InputKind::Ping, 0, 0, 0))
+            .unwrap();
+        if tokio::time::timeout(Duration::from_millis(100), sess.recv_input_datagram())
+            .await
+            .is_ok()
+        {
+            pre_ok = true;
+            break;
+        }
+    }
+    assert!(pre_ok, "roam pre-blackhole ping timed out");
 
     // Simulate 500ms total blackhole (sleep / Wi-Fi roam).
     proxy
@@ -354,11 +358,10 @@ async fn bench_phone_hybrid() -> f64 {
             tokio::spawn(async move {
                 while s_dgram.recv_raw_datagram().await.is_ok() {}
             });
-            if let Ok(mut ctrl) = session.accept_control_channel().await {
-                if let Ok(msg) = ctrl.recv().await {
+            if let Ok(mut ctrl) = session.accept_control_channel().await
+                && let Ok(msg) = ctrl.recv().await {
                     let _ = ctrl.send(&msg).await;
                 }
-            }
         }
     });
 

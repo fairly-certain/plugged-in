@@ -7,10 +7,14 @@ license.workspace = true
 [dependencies]
 libc.workspace = true
 plugged-in-protocol = { path = "../plugged-in-protocol" }
+rtrb.workspace = true
 thiserror.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
-rtrb.workspace = true
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "input_capture"] }
+futures-util = "0.3"
+reis = { version = "0.7", features = ["tokio"] }
+tokio.workspace = true
 
 [lints]
 workspace = true

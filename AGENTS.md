@@ -15,6 +15,7 @@ Before modifying transport, protocol, or media code, read `../plugged-in-interna
 
 ## Required Verification Before Committing
 ```sh
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --release -p plugged-in-bench -- suite
 cargo run --release -p plugged-in-bench -- diagnose

@@ -107,12 +107,11 @@ impl RawPeer {
 /// then falls back to `tailscale status --json` (macOS App Store / Standalone).
 pub async fn discover_tailscale() -> Result<TailscaleStatus, TransportError> {
     for sock in ["/var/run/tailscaled.sock", "/var/run/tailscaled.socket"] {
-        if Path::new(sock).exists() {
-            if let Ok(json) = query_unix_localapi(sock).await {
-                if let Ok(parsed) = parse_status_json(&json) {
-                    return Ok(parsed);
-                }
-            }
+        if Path::new(sock).exists()
+            && let Ok(json) = query_unix_localapi(sock).await
+            && let Ok(parsed) = parse_status_json(&json)
+        {
+            return Ok(parsed);
         }
     }
 
@@ -122,12 +121,11 @@ pub async fn discover_tailscale() -> Result<TailscaleStatus, TransportError> {
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
         "/opt/homebrew/bin/tailscale",
     ] {
-        if let Ok(output) = Command::new(bin).args(["status", "--json"]).output().await {
-            if output.status.success() {
-                if let Ok(text) = String::from_utf8(output.stdout) {
-                    return parse_status_json(&text);
-                }
-            }
+        if let Ok(output) = Command::new(bin).args(["status", "--json"]).output().await
+            && output.status.success()
+            && let Ok(text) = String::from_utf8(output.stdout)
+        {
+            return parse_status_json(&text);
         }
     }
 

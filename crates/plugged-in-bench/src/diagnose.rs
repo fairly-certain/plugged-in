@@ -4,7 +4,7 @@
 //! - OPT (v4): 4x stride-interleaved `[t, t-1, t-3, t-6]` via amortized zero-alloc `InputSender`
 //!   + `SeqWindow` + 48KB `SessionRole::Media` send buffer + `datagram_send_buffer_space()` backpressure
 //!   + `VideoAbrV4` (jitter-floor-aware `excess_q`, silence grace window, 10ms fast cliff detector
-//!   with BDP/RTT-ratio cut + `drain_until_us` pause, path-handoff `min_rtt` re-anchoring, 120/60/30 fps).
+//!     with BDP/RTT-ratio cut + `drain_until_us` pause, path-handoff `min_rtt` re-anchoring, 120/60/30 fps).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -243,20 +243,18 @@ async fn run_diagnosed_case(
                     let len = bytes.len();
                     if (INPUT_EVENT_WIRE_LEN..=INPUT_EVENT_WIRE_LEN * 4).contains(&len)
                         && len % INPUT_EVENT_WIRE_LEN == 0
-                    {
-                        if let Some(primary) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
+                        && let Some(primary) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
                             {
                                 let mut st = stats.lock().await;
                                 if opt_v4 && len > INPUT_EVENT_WIRE_LEN {
                                     for chunk in bytes[INPUT_EVENT_WIRE_LEN..]
-                                        .chunks_exact(INPUT_EVENT_WIRE_LEN)
+                                        .as_chunks::<INPUT_EVENT_WIRE_LEN>().0.iter()
                                         .rev()
                                     {
-                                        if let Some(prev) = InputEvent::decode(chunk) {
-                                            if st.seen.mark_seen(prev.seq) {
+                                        if let Some(prev) = InputEvent::decode(chunk)
+                                            && st.seen.mark_seen(prev.seq) {
                                                 st.recovered_hits += 1;
                                             }
-                                        }
                                     }
                                 }
                                 if st.seen.mark_seen(primary.seq) {
@@ -273,7 +271,6 @@ async fn run_diagnosed_case(
                             );
                             let _ = session.send_input_datagram(&reply);
                         }
-                    }
                 }
             });
         }
@@ -370,11 +367,10 @@ async fn run_diagnosed_case(
                     let paused = opt_v4 && now_us < vid_drain_reader.load(Ordering::Relaxed);
                     let backpressured =
                         opt_v4 && video_sess.datagram_send_buffer_space() < 24 * 1024;
-                    if !paused && !backpressured {
-                        if video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
+                    if !paused && !backpressured
+                        && video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
                             sent_slices += 1;
                         }
-                    }
                     sent_in_frame += 1;
                 }
                 if tick + 1 < sub_ticks {

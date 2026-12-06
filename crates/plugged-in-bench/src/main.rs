@@ -363,46 +363,41 @@ async fn run_serve(bind_addr: SocketAddr, tc: TrafficClass) {
             let mut rx_video_slices = 0u64;
             let mut rx_video_bytes = 0u64;
             let mut last_vack = Instant::now();
-            loop {
-                match session.recv_raw_datagram().await {
-                    Ok(bytes) => {
-                        let len = bytes.len();
-                        if len == 16 && &bytes[..4] == b"VFIN" {
-                            let mut ack = [0u8; 20];
-                            ack[..4].copy_from_slice(b"VACK");
-                            ack[4..12].copy_from_slice(&rx_video_slices.to_le_bytes());
-                            ack[12..20].copy_from_slice(&rx_video_bytes.to_le_bytes());
-                            let _ = session.send_raw_datagram(Bytes::copy_from_slice(&ack));
-                        } else if (INPUT_EVENT_WIRE_LEN..=INPUT_EVENT_WIRE_LEN * 4).contains(&len)
-                            && len % INPUT_EVENT_WIRE_LEN == 0
-                        {
-                            if let Some(ev) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
-                                let reply = InputEvent::new(
-                                    ev.seq,
-                                    ev.ts_us,
-                                    InputKind::Pong,
-                                    ev.code,
-                                    ev.val_a,
-                                    ev.val_b,
-                                );
-                                if session.send_input_datagram(&reply).is_err() {
-                                    break;
-                                }
-                            }
-                        } else if len > INPUT_EVENT_WIRE_LEN * 4 {
-                            rx_video_slices += 1;
-                            rx_video_bytes += len as u64;
-                            if last_vack.elapsed() >= Duration::from_millis(100) {
-                                last_vack = Instant::now();
-                                let mut ack = [0u8; 20];
-                                ack[..4].copy_from_slice(b"VACK");
-                                ack[4..12].copy_from_slice(&rx_video_slices.to_le_bytes());
-                                ack[12..20].copy_from_slice(&rx_video_bytes.to_le_bytes());
-                                let _ = session.send_raw_datagram(Bytes::copy_from_slice(&ack));
-                            }
+            while let Ok(bytes) = session.recv_raw_datagram().await {
+                let len = bytes.len();
+                if len == 16 && &bytes[..4] == b"VFIN" {
+                    let mut ack = [0u8; 20];
+                    ack[..4].copy_from_slice(b"VACK");
+                    ack[4..12].copy_from_slice(&rx_video_slices.to_le_bytes());
+                    ack[12..20].copy_from_slice(&rx_video_bytes.to_le_bytes());
+                    let _ = session.send_raw_datagram(Bytes::copy_from_slice(&ack));
+                } else if (INPUT_EVENT_WIRE_LEN..=INPUT_EVENT_WIRE_LEN * 4).contains(&len)
+                    && len.is_multiple_of(INPUT_EVENT_WIRE_LEN)
+                {
+                    if let Some(ev) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
+                        let reply = InputEvent::new(
+                            ev.seq,
+                            ev.ts_us,
+                            InputKind::Pong,
+                            ev.code,
+                            ev.val_a,
+                            ev.val_b,
+                        );
+                        if session.send_input_datagram(&reply).is_err() {
+                            break;
                         }
                     }
-                    Err(_) => break,
+                } else if len > INPUT_EVENT_WIRE_LEN * 4 {
+                    rx_video_slices += 1;
+                    rx_video_bytes += len as u64;
+                    if last_vack.elapsed() >= Duration::from_millis(100) {
+                        last_vack = Instant::now();
+                        let mut ack = [0u8; 20];
+                        ack[..4].copy_from_slice(b"VACK");
+                        ack[4..12].copy_from_slice(&rx_video_slices.to_le_bytes());
+                        ack[12..20].copy_from_slice(&rx_video_bytes.to_le_bytes());
+                        let _ = session.send_raw_datagram(Bytes::copy_from_slice(&ack));
+                    }
                 }
             }
         });
@@ -836,16 +831,14 @@ async fn run_degrade_scenario(
             };
             tokio::spawn(async move {
                 while let Ok(bytes) = session.recv_raw_datagram().await {
-                    if bytes.len() == INPUT_EVENT_WIRE_LEN
-                        || bytes.len() == INPUT_EVENT_WIRE_LEN * 2
-                    {
-                        if let Some(ev) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
+                    if (bytes.len() == INPUT_EVENT_WIRE_LEN
+                        || bytes.len() == INPUT_EVENT_WIRE_LEN * 2)
+                        && let Some(ev) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
                             let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
                             if session.send_input_datagram(&reply).is_err() {
                                 break;
                             }
                         }
-                    }
                 }
             });
         }
