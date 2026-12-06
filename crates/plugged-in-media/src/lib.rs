@@ -13,6 +13,9 @@ pub mod wire;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 /// Process-global monotonic microsecond clock for zero-alloc pipeline stage timing.
 #[inline]
 pub fn now_monotonic_us() -> u64 {
@@ -23,7 +26,8 @@ pub fn now_monotonic_us() -> u64 {
 pub use idle::{IdleDecision, IdleDetector};
 pub use pattern::{
     BARCODE_HEIGHT, COLOR_BARS, OracleReport, amplified_diff_rgba, decode_barcode_rgba,
-    generate_test_card, nv12_to_rgba_bt709_full, rgb_to_yuv_bt709_full, rgba_to_nv12_bt709_full,
+    generate_test_card, generate_test_card_with_format, nv12_to_rgba_bt709_full,
+    rgb_to_yuv_bt709_full, rgba_to_nv12_bt709_full, rgba_to_p422_10_bt709_full,
     verify_rendered_rgba, yuv_to_rgb_bt709_full,
 };
 pub use types::{

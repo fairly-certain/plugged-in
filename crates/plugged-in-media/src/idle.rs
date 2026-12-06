@@ -57,17 +57,19 @@ impl IdleDetector {
 /// Fast 64-bit FNV-1a over 8-byte chunks of Y and UV planes (~150us at 1080p in release mode).
 fn hash_nv12(planes: Nv12PlanesRef<'_>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let w = planes.width as usize;
+    let bpc = planes.pixel_format.bytes_per_component();
+    let row_bytes = planes.width as usize * bpc;
     let h_px = planes.height as usize;
+    let uv_rows = h_px / planes.pixel_format.chroma_height_div() as usize;
 
     for row in 0..h_px {
         let start = row * planes.y_stride;
-        let slice = &planes.y_plane[start..start + w];
+        let slice = &planes.y_plane[start..start + row_bytes];
         h = hash_bytes(h, slice);
     }
-    for row in 0..(h_px / 2) {
+    for row in 0..uv_rows {
         let start = row * planes.uv_stride;
-        let slice = &planes.uv_plane[start..start + w];
+        let slice = &planes.uv_plane[start..start + row_bytes];
         h = hash_bytes(h, slice);
     }
     h

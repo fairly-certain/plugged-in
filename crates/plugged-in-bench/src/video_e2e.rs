@@ -15,18 +15,26 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
+#[cfg(target_os = "macos")]
 use plugged_in_media::{
-    ColorMatrix, EncoderConfig, FrameReassembler, IdleDecision, IdleDetector, SliceConfig,
-    VideoCodec, amplified_diff_rgba, generate_test_card, now_monotonic_us, slice_encoded_frame,
-    verify_rendered_rgba,
+    EncoderConfig, IdleDecision, IdleDetector, SliceConfig, VideoCodec, slice_encoded_frame,
+};
+use plugged_in_media::{
+    ColorMatrix, FrameReassembler, PixelFormat, amplified_diff_rgba,
+    generate_test_card_with_format, now_monotonic_us, verify_rendered_rgba,
 };
 use plugged_in_platform::BufferProfile;
-use plugged_in_transport::{PathKind, QuicPeer, SessionRole, TrafficClass};
+use plugged_in_transport::{PathKind, QuicPeer, TrafficClass};
+#[cfg(target_os = "macos")]
+use plugged_in_transport::SessionRole;
 use plugged_in_wgpu::HeadlessVideoRenderer;
-use rand::Rng;
-use rand::SeedableRng;
+#[cfg(target_os = "macos")]
+use rand::{Rng, SeedableRng};
+#[cfg(target_os = "macos")]
 use rand_chacha::ChaCha8Rng;
 
 #[derive(Clone, Debug)]
@@ -39,6 +47,8 @@ pub struct VideoE2eConfig {
     pub idle_frames: u32,
     pub fec_group_size: usize,
     pub simulated_drop_pct: f64,
+    pub pixel_format: PixelFormat,
+    pub use_vulkan_dec: bool,
     pub dump_dir: Option<PathBuf>,
 }
 
@@ -53,11 +63,14 @@ impl Default for VideoE2eConfig {
             idle_frames: 30,
             fec_group_size: 8,
             simulated_drop_pct: 0.0,
+            pixel_format: PixelFormat::Nv12,
+            use_vulkan_dec: false,
             dump_dir: None,
         }
     }
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug)]
 struct FrameMetric {
     frame_id: u32,
@@ -136,6 +149,17 @@ pub fn parse_args(args: &[String]) -> VideoE2eConfig {
                 cfg.simulated_drop_pct = args[i + 1].parse().unwrap_or(cfg.simulated_drop_pct);
                 i += 2;
             }
+            "--chroma" if i + 1 < args.len() => {
+                cfg.pixel_format = match args[i + 1].as_str() {
+                    "422" | "422-10" | "p422" | "10bit" => PixelFormat::P422_10,
+                    _ => PixelFormat::Nv12,
+                };
+                i += 2;
+            }
+            "--decoder" if i + 1 < args.len() => {
+                cfg.use_vulkan_dec = matches!(args[i + 1].as_str(), "vulkan" | "vk");
+                i += 2;
+            }
             "--dump-dir" if i + 1 < args.len() => {
                 cfg.dump_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -158,10 +182,11 @@ pub async fn run_video_e2e(cfg: VideoE2eConfig) {
 
     println!("=== PHASE 4.1 HEADLESS VIDEO E2E BENCHMARK (macOS VideoToolbox -> QUIC Media -> Headless wgpu) ===");
     println!(
-        "  Config: {}x{} @ {}fps, target={} Mbps, active={} frames, static_idle={} frames, fec_group={}, drop={:.2}%",
+        "  Config: {}x{} @ {}fps, chroma={:?}, target={} Mbps, active={} frames, static_idle={} frames, fec_group={}, drop={:.2}%",
         cfg.width,
         cfg.height,
         cfg.fps,
+        cfg.pixel_format,
         cfg.bitrate_mbps,
         cfg.active_frames,
         cfg.idle_frames,
@@ -213,15 +238,21 @@ pub async fn run_video_e2e(cfg: VideoE2eConfig) {
     let max_dgram = tx_session.max_datagram_size().unwrap_or(1200);
     println!("  QUIC:   SessionRole::Media negotiated max_datagram_size={max_dgram}B");
 
-    // Pre-generate synthetic NV12 test cards + IOSurface CVPixelBuffers so test-card CPU raster
+    // Pre-generate synthetic biplanar test cards + IOSurface CVPixelBuffers so test-card CPU raster
     // does not pollute the hardware capture->encode->wire->decode->wgpu latency measurement.
     let total_active = cfg.active_frames;
     let mut source_cards = Vec::with_capacity(total_active as usize);
     let mut source_pbs = Vec::with_capacity(total_active as usize);
     for frame_id in 1..=total_active {
-        let (nv12, ref_rgba) = generate_test_card(cfg.width, cfg.height, frame_id);
-        let mut pb = MacPixelBuffer::new_nv12(cfg.width, cfg.height, ColorMatrix::Bt709Full)
-            .expect("alloc IOSurface CVPixelBuffer");
+        let (nv12, ref_rgba) =
+            generate_test_card_with_format(cfg.width, cfg.height, frame_id, cfg.pixel_format);
+        let mut pb = MacPixelBuffer::new_with_format(
+            cfg.width,
+            cfg.height,
+            cfg.pixel_format,
+            ColorMatrix::Bt709Full,
+        )
+        .expect("alloc IOSurface CVPixelBuffer");
         pb.copy_from_nv12(nv12.planes())
             .expect("fill IOSurface CVPixelBuffer");
         source_cards.push((frame_id, nv12, ref_rgba));
@@ -234,13 +265,17 @@ pub async fn run_video_e2e(cfg: VideoE2eConfig) {
         fps: cfg.fps,
         target_bitrate_bps: cfg.bitrate_mbps * 1_000_000,
         codec: VideoCodec::Hevc,
+        pixel_format: cfg.pixel_format,
         matrix: ColorMatrix::Bt709Full,
     };
     let mut encoder = MacHevcEncoder::new(enc_cfg).expect("create MacHevcEncoder");
     let hw_accel = encoder.is_hardware_accelerated();
-    println!("  Codec:  VideoToolbox HEVC (hw_accelerated={hw_accel})");
+    println!(
+        "  Codec:  VideoToolbox HEVC ({:?}, hw_accelerated={hw_accel})",
+        cfg.pixel_format
+    );
     assert!(hw_accel, "Apple Silicon VideoToolbox must use hardware acceleration");
-    let mut decoder = MacHevcDecoder::new(ColorMatrix::Bt709Full);
+    let mut decoder = MacHevcDecoder::with_format(cfg.pixel_format, ColorMatrix::Bt709Full);
     let mut reassembler = FrameReassembler::new(4);
     let mut idle_detector = IdleDetector::new();
     let mut rng = ChaCha8Rng::seed_from_u64(0x5049_5644);
@@ -609,6 +644,569 @@ pub async fn run_video_e2e(cfg: VideoE2eConfig) {
 
 #[cfg(not(target_os = "macos"))]
 pub async fn run_video_e2e(_cfg: VideoE2eConfig) {
-    eprintln!("video-e2e hardware codec backend is currently implemented for macOS VideoToolbox; Linux VA-API/NVENC backend is next.");
+    eprintln!("video-e2e loopback requires macOS VideoToolbox encoder; on Linux use `video-serve` to receive from Mac `video-send`.");
+    std::process::exit(1);
+}
+
+// ============================================================================
+// 2-Machine LAN Video Benchmark (`video-serve` on Linux/macOS + `video-send` on macOS)
+// ============================================================================
+
+const MAGIC_CLKP: [u8; 4] = *b"CLKP";
+const MAGIC_CLKR: [u8; 4] = *b"CLKR";
+const MAGIC_SYNC: [u8; 4] = *b"SYNC";
+const MAGIC_DONE: [u8; 4] = *b"DONE";
+
+/// Receiver for real 2-machine LAN video streaming (`Mac VideoToolbox -> Wi-Fi/LAN QUIC Media
+/// -> Linux VA-API + AMD Radeon Vulkan Headless wgpu`).
+pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
+    let media_addr = SocketAddr::new(bind_addr.ip(), bind_addr.port() + 1);
+    println!("=== PHASE 4.2 VIDEO RECEIVER (`video-serve`) ===");
+    println!("  Control QUIC: {bind_addr} | Media QUIC: {media_addr}");
+
+    let mut renderer = HeadlessVideoRenderer::new()
+        .await
+        .expect("init headless wgpu renderer");
+    println!(
+        "  GPU:          {} ({})",
+        renderer.adapter_name(),
+        renderer.backend_name()
+    );
+
+    let ctrl_peer = QuicPeer::bind_with_options(
+        bind_addr,
+        PathKind::DirectLan,
+        TrafficClass::InteractiveVoice,
+        BufferProfile::Input,
+    )
+    .expect("bind Control QUIC");
+    let media_peer = QuicPeer::bind_with_options(
+        media_addr,
+        PathKind::DirectLan,
+        TrafficClass::InteractiveVideo,
+        BufferProfile::Media,
+    )
+    .expect("bind Media QUIC");
+
+    println!("  Ready — waiting for `video-send` peer...");
+
+    let ctrl_session = ctrl_peer
+        .accept()
+        .await
+        .expect("accept control")
+        .expect("control session");
+    let media_session = media_peer
+        .accept()
+        .await
+        .expect("accept media")
+        .expect("media session");
+    println!(
+        "  Connected:    {} (max_dgram={:?}B)",
+        media_session.remote_addr(),
+        media_session.max_datagram_size()
+    );
+
+    // 1. Clock calibration phase (answer CLKP probes until SYNC arrives).
+    let (clock_offset_us, expected_frames) = loop {
+        let dgram = ctrl_session
+            .recv_raw_datagram()
+            .await
+            .expect("recv control datagram");
+        if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
+            let t_rx = now_monotonic_us();
+            let mut reply = [0u8; 20];
+            reply[0..4].copy_from_slice(&MAGIC_CLKR);
+            reply[4..12].copy_from_slice(&dgram[4..12]);
+            reply[12..20].copy_from_slice(&t_rx.to_le_bytes());
+            let _ = ctrl_session.send_raw_datagram(bytes::Bytes::copy_from_slice(&reply));
+        } else if dgram.len() >= 16 && dgram[0..4] == MAGIC_SYNC {
+            let offset = i64::from_le_bytes(dgram[4..12].try_into().unwrap());
+            let expected = u32::from_le_bytes(dgram[12..16].try_into().unwrap());
+            let mut ack = [0u8; 4];
+            ack.copy_from_slice(&MAGIC_SYNC);
+            let _ = ctrl_session.send_raw_datagram(bytes::Bytes::copy_from_slice(&ack));
+            println!(
+                "  Clock sync:   offset={offset}us, expecting {expected} active frames"
+            );
+            break (offset, expected);
+        }
+    };
+
+    // 2. Spawn control watcher for DONE signal + Media datagram pump.
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let ctrl_watch = ctrl_session.clone();
+    tokio::spawn(async move {
+        while let Ok(d) = ctrl_watch.recv_raw_datagram().await {
+            if d.len() >= 4 && d[0..4] == MAGIC_DONE {
+                let _ = done_tx.send(());
+                break;
+            }
+        }
+    });
+
+    let (dgram_tx, mut dgram_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8192);
+    let rx_pump = tokio::spawn(async move {
+        while let Ok(d) = media_session.recv_raw_datagram().await {
+            if dgram_tx.send(d).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut reassembler = FrameReassembler::new(6);
+    #[cfg(target_os = "linux")]
+    let dec_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    #[cfg(target_os = "linux")]
+    let mut decoder = {
+        let notify_cb = std::sync::Arc::clone(&dec_notify);
+        let mut dec = plugged_in_media::linux::LinuxVaapiHevcDecoder::new(
+            cfg.width,
+            cfg.height,
+            ColorMatrix::Bt709Full,
+        )
+        .expect("create LinuxVaapiHevcDecoder")
+        .with_vulkan(cfg.use_vulkan_dec)
+        .with_on_frame(std::sync::Arc::new(move || notify_cb.notify_one()));
+        dec.prewarm().expect("prewarm Linux VA-API pipeline");
+        dec
+    };
+    #[cfg(target_os = "macos")]
+    let mut decoder =
+        plugged_in_media::macos::MacHevcDecoder::with_format(cfg.pixel_format, ColorMatrix::Bt709Full);
+
+    let mut enc_net_vals: Vec<u64> = Vec::new();
+    let mut decode_vals: Vec<u64> = Vec::new();
+    let mut wgpu_vals: Vec<u64> = Vec::new();
+    let mut wgpu_sub_vals: Vec<u64> = Vec::new();
+    let mut g2g_vals: Vec<u64> = Vec::new();
+    let mut cold_frame1_ms: f64 = 0.0;
+    let mut frames_rendered: u32 = 0;
+    let mut barcode_checked: u32 = 0;
+    let mut barcode_passed: u32 = 0;
+    let mut min_psnr_db: f64 = 99.9;
+    let mut max_colorbar_err: u8 = 0;
+    let mut last_dump: Option<(u32, Vec<u8>)> = None;
+
+    let mut process_decoded =
+        |vf: plugged_in_media::VideoFrame, reasm_done_us: u64, renderer: &mut HeadlessVideoRenderer| {
+            let enc_net_signed =
+                (reasm_done_us as i64) - ((vf.capture_ts_us as i64) + clock_offset_us);
+            let enc_net_us = enc_net_signed.max(0) as u64;
+            let decode_us = vf.decode_done_us.saturating_sub(reasm_done_us);
+            let gpu = renderer.render_frame(&vf).expect("render on headless wgpu");
+            let g2g_signed =
+                (gpu.present_ts_us as i64) - ((vf.capture_ts_us as i64) + clock_offset_us);
+            let g2g_us = g2g_signed.max(0) as u64;
+            frames_rendered += 1;
+
+            if vf.frame_id == 1 {
+                cold_frame1_ms = g2g_us as f64 / 1000.0;
+            } else {
+                enc_net_vals.push(enc_net_us);
+                decode_vals.push(decode_us);
+                wgpu_vals.push(gpu.gpu_done_us);
+                wgpu_sub_vals.push(gpu.upload_and_submit_us);
+                g2g_vals.push(g2g_us);
+            }
+
+            let should_verify = vf.frame_id == 1
+                || vf.frame_id == expected_frames / 2
+                || vf.frame_id >= expected_frames.saturating_sub(2);
+            if should_verify {
+                let rendered_rgba = renderer.readback_rgba().expect("readback RGBA");
+                let (_, ref_rgba) = generate_test_card_with_format(
+                    vf.width,
+                    vf.height,
+                    vf.frame_id,
+                    PixelFormat::Nv12,
+                );
+                let report =
+                    verify_rendered_rgba(&ref_rgba, &rendered_rgba, vf.width, vf.height, vf.frame_id);
+                barcode_checked += 1;
+                if report.barcode_ok {
+                    barcode_passed += 1;
+                }
+                min_psnr_db = min_psnr_db.min(report.psnr_db);
+                max_colorbar_err = max_colorbar_err.max(report.max_colorbar_err);
+                if vf.frame_id >= expected_frames.saturating_sub(2) {
+                    last_dump = Some((vf.frame_id, rendered_rgba));
+                }
+            }
+        };
+
+    let idle_cutoff = Duration::from_secs(10);
+    let mut done_signaled = false;
+
+    loop {
+        if !done_signaled && done_rx.try_recv().is_ok() {
+            done_signaled = true;
+            #[cfg(target_os = "linux")]
+            decoder.finish_input();
+        }
+
+        // Drain any ready decoded Linux VA-API frames.
+        #[cfg(target_os = "linux")]
+        while let Some(Ok(dec)) = decoder.try_recv() {
+            process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+        }
+
+        if done_signaled && dgram_rx.is_empty() {
+            #[cfg(target_os = "linux")]
+            while let Some(Ok(dec)) = decoder.recv_timeout(Duration::from_millis(250)) {
+                process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+            }
+            break;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let wait_dur = if done_signaled {
+                Duration::from_millis(50)
+            } else {
+                idle_cutoff
+            };
+            tokio::select! {
+                _ = dec_notify.notified() => {
+                    while let Some(Ok(dec)) = decoder.try_recv() {
+                        process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                    }
+                }
+                res = tokio::time::timeout(wait_dur, dgram_rx.recv()) => {
+                    match res {
+                        Ok(Some(dgram)) => {
+                            if let Some(encoded) = reassembler
+                                .push_datagram(&dgram)
+                                .expect("reassemble video frame")
+                            {
+                                let reasm_done_us = now_monotonic_us();
+                                if let Err(e) = decoder.submit(&encoded, reasm_done_us) {
+                                    eprintln!("  [warn] Linux decoder submit frame #{}: {e}", encoded.frame_id);
+                                }
+                                while let Some(Ok(dec)) = decoder.try_recv() {
+                                    process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            if done_signaled {
+                                while let Some(Ok(dec)) = decoder.recv_timeout(Duration::from_millis(250)) {
+                                    process_decoded(dec.frame, dec.reasm_done_us, &mut renderer);
+                                }
+                                break;
+                            }
+                            eprintln!("  [warn] receiver idle timeout waiting for frames");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        match tokio::time::timeout(
+            if done_signaled {
+                Duration::from_millis(50)
+            } else {
+                idle_cutoff
+            },
+            dgram_rx.recv(),
+        )
+        .await
+        {
+            Ok(Some(dgram)) => {
+                if let Some(encoded) = reassembler
+                    .push_datagram(&dgram)
+                    .expect("reassemble video frame")
+                {
+                    let reasm_done_us = now_monotonic_us();
+                    #[cfg(target_os = "macos")]
+                    {
+                        match decoder.decode(&encoded) {
+                            Ok(vf) => process_decoded(vf, reasm_done_us, &mut renderer),
+                            Err(e) => eprintln!("  [warn] macOS decode frame #{}: {e}", encoded.frame_id),
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                if done_signaled {
+                    break;
+                }
+                eprintln!("  [warn] receiver idle timeout waiting for frames");
+                break;
+            }
+        }
+    }
+
+    if let (Some(dump_dir), Some((fid, rendered_rgba))) = (&cfg.dump_dir, &last_dump) {
+        let (_, ref_rgba) =
+            generate_test_card_with_format(cfg.width, cfg.height, *fid, PixelFormat::Nv12);
+        let src_path = dump_dir.join(format!("rx_frame_{fid:04}_source.png"));
+        let dst_path = dump_dir.join(format!("rx_frame_{fid:04}_decoded_wgpu.png"));
+        let diff_path = dump_dir.join(format!("rx_frame_{fid:04}_diff_8x.png"));
+        let diff_rgba = amplified_diff_rgba(&ref_rgba, rendered_rgba);
+        write_rgba_png(&src_path, cfg.width, cfg.height, &ref_rgba).expect("write source.png");
+        write_rgba_png(&dst_path, cfg.width, cfg.height, rendered_rgba)
+            .expect("write decoded_wgpu.png");
+        write_rgba_png(&diff_path, cfg.width, cfg.height, &diff_rgba).expect("write diff_8x.png");
+        println!("  PNGs:         {}", dst_path.display());
+        println!("                {}", diff_path.display());
+    }
+
+    let stats = reassembler.stats();
+    #[cfg(target_os = "linux")]
+    let hw_dec = decoder.is_hardware_accelerated();
+    #[cfg(target_os = "macos")]
+    let hw_dec = true;
+
+    println!("\n=== 2-MACHINE LAN RECEIVER SUMMARY ===");
+    println!(
+        "  Decoder:      hw_accelerated={hw_dec} | GPU={} ({})",
+        renderer.adapter_name(),
+        renderer.backend_name()
+    );
+    println!(
+        "  Frames:       completed={}/{}, rendered={}, FEC_recovered={}, dropped_incomplete={}",
+        stats.frames_completed,
+        expected_frames,
+        frames_rendered,
+        stats.frames_fec_recovered,
+        stats.frames_dropped_incomplete
+    );
+    println!(
+        "  Enc+LAN+Reasm: P50={:.2}ms  P95={:.2}ms  P99={:.2}ms",
+        percentile_us(&enc_net_vals, 0.50),
+        percentile_us(&enc_net_vals, 0.95),
+        percentile_us(&enc_net_vals, 0.99),
+    );
+    println!(
+        "  Decode:       P50={:.2}ms  P95={:.2}ms  P99={:.2}ms",
+        percentile_us(&decode_vals, 0.50),
+        percentile_us(&decode_vals, 0.95),
+        percentile_us(&decode_vals, 0.99),
+    );
+    println!(
+        "  Headless GPU: P50={:.2}ms  P95={:.2}ms  (upload+submit P50={:.2}ms)",
+        percentile_us(&wgpu_vals, 0.50),
+        percentile_us(&wgpu_vals, 0.95),
+        percentile_us(&wgpu_sub_vals, 0.50),
+    );
+    println!(
+        "  GLASS-TO-GLASS (clock-synced): P50={:.2}ms  P95={:.2}ms  P99={:.2}ms  (cold #1={:.2}ms)",
+        percentile_us(&g2g_vals, 0.50),
+        percentile_us(&g2g_vals, 0.95),
+        percentile_us(&g2g_vals, 0.99),
+        cold_frame1_ms
+    );
+    println!(
+        "  Pixel oracle: barcode={}/{}  min_PSNR={:.2} dB  max_colorbar_err={}/255",
+        barcode_passed, barcode_checked, min_psnr_db, max_colorbar_err
+    );
+
+    rx_pump.abort();
+    ctrl_peer.close();
+    media_peer.close();
+}
+
+/// Sender for real 2-machine LAN video streaming (`video-send <target_ip:port>`).
+#[cfg(target_os = "macos")]
+pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
+    use plugged_in_media::macos::{
+        LatencyCriticalGuard, MacHevcEncoder, MacPixelBuffer,
+    };
+
+    let _latency_guard = LatencyCriticalGuard::acquire();
+    let target_media = SocketAddr::new(target_ctrl.ip(), target_ctrl.port() + 1);
+    println!("=== PHASE 4.2 VIDEO SENDER (`video-send`) ===");
+    println!(
+        "  Target:  ctrl={target_ctrl} media={target_media} | {}x{}@{}fps {:?} {}Mbps",
+        cfg.width, cfg.height, cfg.fps, cfg.pixel_format, cfg.bitrate_mbps
+    );
+
+    let bind_any: SocketAddr = "0.0.0.0:0".parse().unwrap();
+    let ctrl_peer = QuicPeer::bind_with_options(
+        bind_any,
+        PathKind::DirectLan,
+        TrafficClass::InteractiveVoice,
+        BufferProfile::Input,
+    )
+    .expect("bind sender control QUIC");
+    let media_peer = QuicPeer::bind_with_options(
+        bind_any,
+        PathKind::DirectLan,
+        TrafficClass::InteractiveVideo,
+        BufferProfile::Media,
+    )
+    .expect("bind sender media QUIC");
+
+    let ctrl_session = ctrl_peer
+        .connect_with_role(target_ctrl, PathKind::DirectLan, SessionRole::Input)
+        .await
+        .expect("connect control QUIC");
+    let media_session = media_peer
+        .connect_with_role(target_media, PathKind::DirectLan, SessionRole::Media)
+        .await
+        .expect("connect media QUIC");
+    let max_dgram = media_session.max_datagram_size().unwrap_or(1200);
+    println!("  QUIC:    connected (Media max_dgram={max_dgram}B)");
+
+    // 1. Calibrate clock offset across 50 min-RTT probes.
+    let mut best_rtt_us = u64::MAX;
+    let mut best_offset_us: i64 = 0;
+    for _ in 0..50 {
+        let t1 = now_monotonic_us();
+        let mut pkt = [0u8; 12];
+        pkt[0..4].copy_from_slice(&MAGIC_CLKP);
+        pkt[4..12].copy_from_slice(&t1.to_le_bytes());
+        ctrl_session
+            .send_raw_datagram(bytes::Bytes::copy_from_slice(&pkt))
+            .expect("send CLKP");
+        if let Ok(Ok(rep)) =
+            tokio::time::timeout(Duration::from_millis(100), ctrl_session.recv_raw_datagram()).await
+            && rep.len() >= 20
+            && rep[0..4] == MAGIC_CLKR
+        {
+            let t3 = now_monotonic_us();
+            let t_rx = u64::from_le_bytes(rep[12..20].try_into().unwrap());
+            let rtt = t3.saturating_sub(t1);
+            if rtt < best_rtt_us {
+                best_rtt_us = rtt;
+                let mid = t1 + rtt / 2;
+                best_offset_us = (t_rx as i64) - (mid as i64);
+            }
+        }
+    }
+    println!(
+        "  Clock:   min_rtt={:.2}ms (1-way ~{:.2}ms) | offset={best_offset_us}us",
+        best_rtt_us as f64 / 1000.0,
+        best_rtt_us as f64 / 2000.0
+    );
+
+    let mut sync_pkt = [0u8; 16];
+    sync_pkt[0..4].copy_from_slice(&MAGIC_SYNC);
+    sync_pkt[4..12].copy_from_slice(&best_offset_us.to_le_bytes());
+    sync_pkt[12..16].copy_from_slice(&cfg.active_frames.to_le_bytes());
+    ctrl_session
+        .send_raw_datagram(bytes::Bytes::copy_from_slice(&sync_pkt))
+        .expect("send SYNC");
+    let _ = tokio::time::timeout(Duration::from_millis(500), ctrl_session.recv_raw_datagram()).await;
+
+    // 2. Pre-generate test cards + IOSurface pixel buffers.
+    let mut source_cards = Vec::with_capacity(cfg.active_frames as usize);
+    let mut source_pbs = Vec::with_capacity(cfg.active_frames as usize);
+    for frame_id in 1..=cfg.active_frames {
+        let (yuv, _) =
+            generate_test_card_with_format(cfg.width, cfg.height, frame_id, cfg.pixel_format);
+        let mut pb = MacPixelBuffer::new_with_format(
+            cfg.width,
+            cfg.height,
+            cfg.pixel_format,
+            ColorMatrix::Bt709Full,
+        )
+        .expect("alloc IOSurface");
+        pb.copy_from_nv12(yuv.planes()).expect("copy planes");
+        source_cards.push((frame_id, yuv));
+        source_pbs.push(pb);
+    }
+
+    let enc_cfg = EncoderConfig {
+        width: cfg.width,
+        height: cfg.height,
+        fps: cfg.fps,
+        target_bitrate_bps: cfg.bitrate_mbps * 1_000_000,
+        codec: VideoCodec::Hevc,
+        pixel_format: cfg.pixel_format,
+        matrix: ColorMatrix::Bt709Full,
+    };
+    let mut encoder = MacHevcEncoder::new(enc_cfg).expect("create MacHevcEncoder");
+    assert!(encoder.is_hardware_accelerated(), "must use Apple Silicon HW HEVC");
+
+    let mut idle_detector = IdleDetector::new();
+    let slice_cfg = SliceConfig {
+        fec_group_size: cfg.fec_group_size,
+    };
+    let frame_period = Duration::from_secs_f64(1.0 / cfg.fps as f64);
+    let start = Instant::now();
+    let mut enc_vals = Vec::with_capacity(cfg.active_frames as usize);
+    let mut total_bytes: u64 = 0;
+    let mut total_slices: u64 = 0;
+
+    for idx in 0..(cfg.active_frames as usize) {
+        let (frame_id, ref yuv) = source_cards[idx];
+        let pb = &source_pbs[idx];
+        assert_eq!(
+            idle_detector.inspect_nv12(yuv.planes(), idx == 0),
+            IdleDecision::Encode
+        );
+
+        let capture_ts_us = now_monotonic_us();
+        let encoded = encoder
+            .encode_pixel_buffer(pb, frame_id, capture_ts_us, idx == 0)
+            .expect("encode HEVC");
+        let encode_us = encoded.encode_done_us.saturating_sub(capture_ts_us);
+        if idx > 0 {
+            enc_vals.push(encode_us);
+        }
+
+        let slices = slice_encoded_frame(&encoded, max_dgram, slice_cfg);
+        for (s_idx, slice) in slices.into_iter().enumerate() {
+            total_bytes += slice.len() as u64;
+            while media_session.datagram_send_buffer_space() < slice.len() + 8192 {
+                tokio::time::sleep(Duration::from_micros(150)).await;
+            }
+            media_session
+                .send_raw_datagram(slice)
+                .expect("send video slice");
+            total_slices += 1;
+            if s_idx > 0 && s_idx % 8 == 0 {
+                tokio::time::sleep(Duration::from_micros(250)).await;
+            }
+        }
+
+        let expected = frame_period * (idx as u32 + 1);
+        if let Some(rem) = expected.checked_sub(start.elapsed()) {
+            tokio::time::sleep(rem).await;
+        }
+    }
+
+    let elapsed_s = start.elapsed().as_secs_f64().max(1e-6);
+    let active_mbps = (total_bytes as f64 * 8.0) / (elapsed_s * 1_000_000.0);
+
+    // Static idle phase (`0.00 Mbps`).
+    let last_yuv = &source_cards.last().unwrap().1;
+    let mut idle_skipped = 0u32;
+    for _ in 0..cfg.idle_frames {
+        if idle_detector.inspect_nv12(last_yuv.planes(), false) == IdleDecision::SkipIdle {
+            idle_skipped += 1;
+        }
+    }
+
+    // Allow in-flight datagrams to land, then send DONE on Control.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for _ in 0..3 {
+        let _ = ctrl_session.send_raw_datagram(bytes::Bytes::copy_from_slice(&MAGIC_DONE));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    println!("\n=== 2-MACHINE LAN SENDER SUMMARY ===");
+    println!(
+        "  HW Encode:    P50={:.2}ms  P95={:.2}ms  P99={:.2}ms",
+        percentile_us(&enc_vals, 0.50),
+        percentile_us(&enc_vals, 0.95),
+        percentile_us(&enc_vals, 0.99),
+    );
+    println!(
+        "  Wire traffic: {:.2} Mbps active ({total_slices} slices, {total_bytes}B) | idle skipped={idle_skipped}/{} (0.00 Mbps)",
+        active_mbps, cfg.idle_frames
+    );
+
+    ctrl_peer.close();
+    media_peer.close();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn run_video_send(_target_ctrl: SocketAddr, _cfg: VideoE2eConfig) {
+    eprintln!("video-send currently uses macOS VideoToolbox encoder.");
     std::process::exit(1);
 }

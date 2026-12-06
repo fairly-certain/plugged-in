@@ -48,10 +48,20 @@ fn cf_number_i32(val: i32) -> ffi::CFNumberRef {
     }
 }
 
-fn cv_pixel_format_for(matrix: ColorMatrix) -> ffi::OSType {
-    match matrix {
-        ColorMatrix::Bt709Full => ffi::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-        ColorMatrix::Bt709Video => ffi::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+fn cv_pixel_format_for(pixel_format: PixelFormat, matrix: ColorMatrix) -> ffi::OSType {
+    match (pixel_format, matrix) {
+        (PixelFormat::Nv12, ColorMatrix::Bt709Full) => {
+            ffi::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        }
+        (PixelFormat::Nv12, ColorMatrix::Bt709Video) => {
+            ffi::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
+        (PixelFormat::P422_10, ColorMatrix::Bt709Full) => {
+            ffi::kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+        }
+        (PixelFormat::P422_10, ColorMatrix::Bt709Video) => {
+            ffi::kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+        }
     }
 }
 
@@ -92,6 +102,16 @@ impl Drop for MacPixelBuffer {
 impl MacPixelBuffer {
     /// Allocate a new Metal-compatible, `IOSurface`-backed NV12 `CVPixelBuffer` tagged BT.709.
     pub fn new_nv12(width: u32, height: u32, matrix: ColorMatrix) -> Result<Self, MediaError> {
+        Self::new_with_format(width, height, PixelFormat::Nv12, matrix)
+    }
+
+    /// Allocate a new Metal-compatible, `IOSurface`-backed `CVPixelBuffer` (`Nv12` or `P422_10`).
+    pub fn new_with_format(
+        width: u32,
+        height: u32,
+        pixel_format: PixelFormat,
+        matrix: ColorMatrix,
+    ) -> Result<Self, MediaError> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(MediaError::InvalidDimensions { width, height });
         }
@@ -122,7 +142,7 @@ impl MacPixelBuffer {
                 ptr::null(),
                 width as usize,
                 height as usize,
-                cv_pixel_format_for(matrix),
+                cv_pixel_format_for(pixel_format, matrix),
                 attrs.cast(),
                 &mut raw,
             )
@@ -192,28 +212,29 @@ impl MacPixelBuffer {
             });
         }
 
-        // SAFETY: Buffer is locked; plane 0 is Y (`height` rows), plane 1 is UV (`height/2` rows).
+        // SAFETY: Buffer is locked; plane 0 is Y (`height` rows), plane 1 is UV (`height/div` rows).
         unsafe {
             let y_dst = ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 0).cast::<u8>();
             let y_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 0);
             let uv_dst = ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 1).cast::<u8>();
             let uv_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 1);
 
-            let w = self.width as usize;
+            let row_bytes = self.width as usize * src.pixel_format.bytes_per_component();
             let h = self.height as usize;
+            let uv_rows = h / src.pixel_format.chroma_height_div() as usize;
 
             for row in 0..h {
                 ptr::copy_nonoverlapping(
                     src.y_plane.as_ptr().add(row * src.y_stride),
                     y_dst.add(row * y_bpr),
-                    w,
+                    row_bytes,
                 );
             }
-            for row in 0..(h / 2) {
+            for row in 0..uv_rows {
                 ptr::copy_nonoverlapping(
                     src.uv_plane.as_ptr().add(row * src.uv_stride),
                     uv_dst.add(row * uv_bpr),
-                    w,
+                    row_bytes,
                 );
             }
 
@@ -226,6 +247,7 @@ impl MacPixelBuffer {
     /// Read-only access to the Y and UV planes inside a scoped `CVPixelBufferLockBaseAddress`.
     pub fn with_nv12_read<R>(
         &self,
+        pixel_format: PixelFormat,
         matrix: ColorMatrix,
         f: impl FnOnce(Nv12PlanesRef<'_>) -> R,
     ) -> Result<R, MediaError> {
@@ -246,9 +268,10 @@ impl MacPixelBuffer {
             let y_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 0);
             let uv_ptr = ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 1).cast::<u8>();
             let uv_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 1);
+            let uv_rows = self.height as usize / pixel_format.chroma_height_div() as usize;
 
             let y_slice = std::slice::from_raw_parts(y_ptr, y_bpr * self.height as usize);
-            let uv_slice = std::slice::from_raw_parts(uv_ptr, uv_bpr * (self.height as usize / 2));
+            let uv_slice = std::slice::from_raw_parts(uv_ptr, uv_bpr * uv_rows);
 
             let res = f(Nv12PlanesRef {
                 width: self.width,
@@ -257,6 +280,7 @@ impl MacPixelBuffer {
                 y_stride: y_bpr,
                 uv_plane: uv_slice,
                 uv_stride: uv_bpr,
+                pixel_format,
                 matrix,
             });
             ffi::CVPixelBufferUnlockBaseAddress(self.raw, ffi::kCVPixelBufferLock_ReadOnly);
@@ -511,7 +535,7 @@ impl MacHevcEncoder {
         let _src_attrs_guard = CfGuard(src_attrs.cast());
         let src_ios_props = new_cf_dict(0);
         let _src_ios_guard = CfGuard(src_ios_props.cast());
-        let src_pix_fmt = cf_number_i32(cv_pixel_format_for(config.matrix) as i32);
+        let src_pix_fmt = cf_number_i32(cv_pixel_format_for(config.pixel_format, config.matrix) as i32);
         let _src_pix_guard = CfGuard(src_pix_fmt.cast());
         // SAFETY: Setting standard CoreVideo dictionary keys with valid CF values.
         unsafe {
@@ -588,10 +612,14 @@ impl MacHevcEncoder {
                 ffi::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
                 ffi::kCFBooleanTrue,
             );
+            let profile_level = match config.pixel_format {
+                PixelFormat::Nv12 => ffi::kVTProfileLevel_HEVC_Main_AutoLevel,
+                PixelFormat::P422_10 => ffi::kVTProfileLevel_HEVC_Main42210_AutoLevel,
+            };
             let _ = ffi::VTSessionSetProperty(
                 session.cast(),
                 ffi::kVTCompressionPropertyKey_ProfileLevel,
-                ffi::kVTProfileLevel_HEVC_Main_AutoLevel,
+                profile_level,
             );
             let _ = ffi::VTSessionSetProperty(
                 session.cast(),
@@ -762,11 +790,16 @@ pub struct MacHevcDecoder {
     format_desc: Option<ffi::CMFormatDescriptionRef>,
     last_param_sets: Option<HevcParamSets>,
     ctx: Box<DecodeContext>,
+    pixel_format: PixelFormat,
     matrix: ColorMatrix,
 }
 
 impl MacHevcDecoder {
     pub fn new(matrix: ColorMatrix) -> Self {
+        Self::with_format(PixelFormat::Nv12, matrix)
+    }
+
+    pub fn with_format(pixel_format: PixelFormat, matrix: ColorMatrix) -> Self {
         Self {
             session: None,
             format_desc: None,
@@ -774,6 +807,7 @@ impl MacHevcDecoder {
             ctx: Box::new(DecodeContext {
                 last_frame: std::sync::Mutex::new(None),
             }),
+            pixel_format,
             matrix,
         }
     }
@@ -830,7 +864,7 @@ impl MacHevcDecoder {
         let _dst_guard = CfGuard(dst_attrs.cast());
         let iosurface_props = new_cf_dict(0);
         let _ios_guard = CfGuard(iosurface_props.cast());
-        let pix_fmt = cf_number_i32(cv_pixel_format_for(self.matrix) as i32);
+        let pix_fmt = cf_number_i32(cv_pixel_format_for(self.pixel_format, self.matrix) as i32);
         let _pix_guard = CfGuard(pix_fmt.cast());
 
         // SAFETY: Setting standard CoreVideo destination buffer keys.
@@ -1017,7 +1051,7 @@ impl MacHevcDecoder {
             frame_id: frame.frame_id,
             width: pb.width(),
             height: pb.height(),
-            pixel_format: PixelFormat::Nv12,
+            pixel_format: self.pixel_format,
             matrix: self.matrix,
             is_keyframe: frame.is_keyframe,
             capture_ts_us: frame.capture_ts_us,
@@ -1036,7 +1070,10 @@ impl Drop for MacHevcDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pattern::{generate_test_card, nv12_to_rgba_bt709_full, verify_rendered_rgba};
+    use crate::pattern::{
+        generate_test_card, generate_test_card_with_format, nv12_to_rgba_bt709_full,
+        verify_rendered_rgba,
+    };
 
     #[test]
     fn macos_videotoolbox_hevc_roundtrip_passes_barcode_and_color_oracle() {
@@ -1048,6 +1085,7 @@ mod tests {
             fps: 60,
             target_bitrate_bps: 20_000_000,
             codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
         };
         let mut enc = MacHevcEncoder::new(cfg).expect("create VT HEVC encoder");
@@ -1087,6 +1125,63 @@ mod tests {
             assert!(
                 report.max_colorbar_err <= 20,
                 "frame {frame_id} color bar err too high: {}",
+                report.max_colorbar_err
+            );
+        }
+    }
+
+    #[test]
+    fn macos_videotoolbox_hevc_422_10bit_roundtrip_passes_oracle() {
+        let width = 1280;
+        let height = 720;
+        let cfg = EncoderConfig {
+            width,
+            height,
+            fps: 60,
+            target_bitrate_bps: 25_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::P422_10,
+            matrix: ColorMatrix::Bt709Full,
+        };
+        let mut enc = MacHevcEncoder::new(cfg).expect("create VT HEVC Main42210 encoder");
+        assert!(
+            enc.is_hardware_accelerated(),
+            "HEVC Main42210 must run on Apple Silicon Media Engine hardware"
+        );
+        let mut dec = MacHevcDecoder::with_format(PixelFormat::P422_10, ColorMatrix::Bt709Full);
+        let mut src_pb = MacPixelBuffer::new_with_format(
+            width,
+            height,
+            PixelFormat::P422_10,
+            ColorMatrix::Bt709Full,
+        )
+        .expect("create xf22 IOSurface CVPixelBuffer");
+
+        for frame_id in 1..=3u32 {
+            let (yuv, ref_rgba) =
+                generate_test_card_with_format(width, height, frame_id, PixelFormat::P422_10);
+            src_pb.copy_from_nv12(yuv.planes()).unwrap();
+            let encoded = enc
+                .encode_pixel_buffer(&src_pb, frame_id, frame_id as u64 * 16_666, frame_id == 1)
+                .expect("encode HEVC Main42210 frame");
+            let decoded = dec.decode(&encoded).expect("decode HEVC Main42210 frame");
+            assert!(decoded.is_gpu_backed());
+            let decoded_rgba = decoded
+                .with_nv12_planes(nv12_to_rgba_bt709_full)
+                .expect("read decoded P422_10 planes");
+            let report = verify_rendered_rgba(&ref_rgba, &decoded_rgba, width, height, frame_id);
+            assert!(
+                report.barcode_ok,
+                "422-10b frame {frame_id} barcode failed: {report:?}"
+            );
+            assert!(
+                report.psnr_db >= 35.0,
+                "422-10b frame {frame_id} PSNR too low: {:.2} dB",
+                report.psnr_db
+            );
+            assert!(
+                report.max_colorbar_err <= 8,
+                "422-10b frame {frame_id} color bar err too high: {}",
                 report.max_colorbar_err
             );
         }

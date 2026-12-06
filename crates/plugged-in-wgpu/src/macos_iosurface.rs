@@ -9,20 +9,39 @@ use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
     MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
+use plugged_in_media::PixelFormat;
 
-/// Import a planar NV12 `IOSurfaceRef` as two zero-copy `wgpu::Texture`s `(y_tex, uv_tex)`.
+/// Import a planar biplanar `IOSurfaceRef` (`Nv12` 8-bit 4:2:0 or `P422_10` 10-bit 4:2:2 `'xf22'`)
+/// as two zero-copy `wgpu::Texture`s `(y_tex, uv_tex)`.
 ///
 /// The caller MUST keep the owning `MacPixelBuffer` / `IOSurface` retained for at least as long
 /// as any submitted GPU command buffer references the returned textures.
-pub fn import_iosurface_nv12(
+pub fn import_iosurface_biplanar(
     device: &wgpu::Device,
     iosurface_ptr: *mut c_void,
     width: u32,
     height: u32,
+    pixel_format: PixelFormat,
 ) -> Option<(wgpu::Texture, wgpu::Texture)> {
     if iosurface_ptr.is_null() || width == 0 || height == 0 {
         return None;
     }
+
+    let uv_height = height / pixel_format.chroma_height_div();
+    let (mtl_y_fmt, mtl_uv_fmt, wgpu_y_fmt, wgpu_uv_fmt) = match pixel_format {
+        PixelFormat::Nv12 => (
+            MTLPixelFormat::R8Unorm,
+            MTLPixelFormat::RG8Unorm,
+            wgpu::TextureFormat::R8Unorm,
+            wgpu::TextureFormat::Rg8Unorm,
+        ),
+        PixelFormat::P422_10 => (
+            MTLPixelFormat::R16Unorm,
+            MTLPixelFormat::RG16Unorm,
+            wgpu::TextureFormat::R16Unorm,
+            wgpu::TextureFormat::Rg16Unorm,
+        ),
+    };
 
     // SAFETY: `device.as_hal` accesses the underlying Metal HAL device for this `wgpu::Device`.
     let (y_hal, uv_hal) = unsafe {
@@ -31,7 +50,7 @@ pub fn import_iosurface_nv12(
         let iosurface_ref: &IOSurfaceRef = &*iosurface_ptr.cast::<IOSurfaceRef>();
 
         let y_desc = MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            MTLPixelFormat::R8Unorm,
+            mtl_y_fmt,
             width as usize,
             height as usize,
             false,
@@ -41,9 +60,9 @@ pub fn import_iosurface_nv12(
 
         let uv_desc =
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::RG8Unorm,
+                mtl_uv_fmt,
                 (width / 2) as usize,
-                (height / 2) as usize,
+                uv_height as usize,
                 false,
             );
         uv_desc.setUsage(MTLTextureUsage::ShaderRead);
@@ -52,7 +71,7 @@ pub fn import_iosurface_nv12(
 
         let y_hal = wgpu::hal::metal::Device::texture_from_raw(
             y_mtl,
-            wgpu::TextureFormat::R8Unorm,
+            wgpu_y_fmt,
             MTLTextureType::Type2D,
             1,
             1,
@@ -66,13 +85,13 @@ pub fn import_iosurface_nv12(
 
         let uv_hal = wgpu::hal::metal::Device::texture_from_raw(
             uv_mtl,
-            wgpu::TextureFormat::Rg8Unorm,
+            wgpu_uv_fmt,
             MTLTextureType::Type2D,
             1,
             1,
             wgpu::hal::CopyExtent {
                 width: width / 2,
-                height: height / 2,
+                height: uv_height,
                 depth: 1,
             },
             None,
@@ -91,7 +110,7 @@ pub fn import_iosurface_nv12(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
+        format: wgpu_y_fmt,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     };
@@ -100,13 +119,13 @@ pub fn import_iosurface_nv12(
         label: Some("plugged-in-iosurface-uv"),
         size: wgpu::Extent3d {
             width: width / 2,
-            height: height / 2,
+            height: uv_height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rg8Unorm,
+        format: wgpu_uv_fmt,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     };

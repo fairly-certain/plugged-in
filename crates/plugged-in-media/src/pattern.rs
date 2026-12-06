@@ -10,7 +10,7 @@
 //! 4. **Moving motion-sweep bar** driven by `frame_id` — exercises real P-frame motion
 //!    vectors when active, and freezes cleanly during static-idle `0.0 Mbps` checks.
 
-use crate::types::{ColorMatrix, Nv12Buffer, Nv12PlanesRef};
+use crate::types::{ColorMatrix, Nv12Buffer, Nv12PlanesRef, PixelFormat};
 
 /// Height of the top barcode band in pixels.
 pub const BARCODE_HEIGHT: u32 = 48;
@@ -62,6 +62,17 @@ pub const COLOR_BARS: [(&str, u8, u8, u8); 8] = [
 /// Generate a deterministic RGBA8 test card and convert it cleanly to NV12 (`Bt709Full`).
 /// Returns `(nv12_buffer, reference_rgba8)`.
 pub fn generate_test_card(width: u32, height: u32, frame_id: u32) -> (Nv12Buffer, Vec<u8>) {
+    generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12)
+}
+
+/// Generate a deterministic RGBA8 test card and convert it to the requested biplanar format
+/// (`PixelFormat::Nv12` 8-bit 4:2:0 or `PixelFormat::P422_10` 10-bit 4:2:2 `'xf22'`).
+pub fn generate_test_card_with_format(
+    width: u32,
+    height: u32,
+    frame_id: u32,
+    pixel_format: PixelFormat,
+) -> (Nv12Buffer, Vec<u8>) {
     assert!(width >= 320 && height >= 240 && width.is_multiple_of(2) && height.is_multiple_of(2));
     let mut rgba = vec![0u8; (width * height * 4) as usize];
 
@@ -161,9 +172,55 @@ pub fn generate_test_card(width: u32, height: u32, frame_id: u32) -> (Nv12Buffer
         }
     }
 
-    // Convert RGBA → NV12 (`Bt709Full`) with 2×2 box-averaged chroma (clean 4:2:0 downsampling).
-    let nv12 = rgba_to_nv12_bt709_full(&rgba, width, height);
-    (nv12, rgba)
+    // Convert RGBA → requested biplanar YUV format (`Bt709Full`).
+    let yuv = match pixel_format {
+        PixelFormat::Nv12 => rgba_to_nv12_bt709_full(&rgba, width, height),
+        PixelFormat::P422_10 => rgba_to_p422_10_bt709_full(&rgba, width, height),
+    };
+    (yuv, rgba)
+}
+
+/// Convert RGBA8 → 10-bit 4:2:2 biplanar (`'xf22'` / `P210`, full-range BT.709, 10 bits in MSBs
+/// of each native-endian `u16`). Preserves 100% vertical chroma resolution for sharp code glyphs.
+pub fn rgba_to_p422_10_bt709_full(rgba: &[u8], width: u32, height: u32) -> Nv12Buffer {
+    let mut buf = Nv12Buffer::with_format(width, height, PixelFormat::P422_10, ColorMatrix::Bt709Full);
+    let w = width as usize;
+    let h = height as usize;
+
+    let to_u16_msb10 = |val_0_to_1: f32| -> u16 {
+        let q10 = (val_0_to_1 * 1023.0).round().clamp(0.0, 1023.0) as u16;
+        q10 << 6
+    };
+
+    for y in 0..h {
+        let y_row = y * buf.y_stride;
+        let uv_row = y * buf.uv_stride;
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            let r = rgba[off] as f32 / 255.0;
+            let g = rgba[off + 1] as f32 / 255.0;
+            let b = rgba[off + 2] as f32 / 255.0;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let y16 = to_u16_msb10(luma);
+            buf.y_plane[y_row + x * 2..y_row + x * 2 + 2].copy_from_slice(&y16.to_ne_bytes());
+        }
+        for cx in 0..(w / 2) {
+            let p0 = (y * w + cx * 2) * 4;
+            let p1 = (y * w + cx * 2 + 1) * 4;
+            let r = (rgba[p0] as f32 + rgba[p1] as f32) / 510.0;
+            let g = (rgba[p0 + 1] as f32 + rgba[p1 + 1] as f32) / 510.0;
+            let b = (rgba[p0 + 2] as f32 + rgba[p1 + 2] as f32) / 510.0;
+            let u = -0.1146 * r - 0.3854 * g + 0.5000 * b + 0.5;
+            let v = 0.5000 * r - 0.4542 * g - 0.0458 * b + 0.5;
+            let u16_val = to_u16_msb10(u);
+            let v16_val = to_u16_msb10(v);
+            let dst = uv_row + cx * 4;
+            buf.uv_plane[dst..dst + 2].copy_from_slice(&u16_val.to_ne_bytes());
+            buf.uv_plane[dst + 2..dst + 4].copy_from_slice(&v16_val.to_ne_bytes());
+        }
+    }
+
+    buf
 }
 
 /// Convert RGBA8 → NV12 (`Bt709Full`) using 2×2 averaged chroma samples.
@@ -213,25 +270,59 @@ pub fn rgba_to_nv12_bt709_full(rgba: &[u8], width: u32, height: u32) -> Nv12Buff
     nv12
 }
 
-/// Convert NV12 (`Bt709Full`) planes back to RGBA8 on CPU (for reference comparison & diffing).
+/// Convert biplanar NV12 or P422_10 (`Bt709Full`) planes back to RGBA8 on CPU (for reference comparison & diffing).
 pub fn nv12_to_rgba_bt709_full(planes: Nv12PlanesRef<'_>) -> Vec<u8> {
     let w = planes.width as usize;
     let h = planes.height as usize;
     let mut out = vec![0u8; w * h * 4];
-    for y in 0..h {
-        let y_row = y * planes.y_stride;
-        let uv_row = (y / 2) * planes.uv_stride;
-        for x in 0..w {
-            let yy = planes.y_plane[y_row + x];
-            let uv_idx = uv_row + (x / 2) * 2;
-            let u = planes.uv_plane[uv_idx];
-            let v = planes.uv_plane[uv_idx + 1];
-            let (r, g, b) = yuv_to_rgb_bt709_full(yy, u, v);
-            let off = (y * w + x) * 4;
-            out[off] = r;
-            out[off + 1] = g;
-            out[off + 2] = b;
-            out[off + 3] = 255;
+    match planes.pixel_format {
+        PixelFormat::Nv12 => {
+            for y in 0..h {
+                let y_row = y * planes.y_stride;
+                let uv_row = (y / 2) * planes.uv_stride;
+                for x in 0..w {
+                    let yy = planes.y_plane[y_row + x];
+                    let uv_idx = uv_row + (x / 2) * 2;
+                    let u = planes.uv_plane[uv_idx];
+                    let v = planes.uv_plane[uv_idx + 1];
+                    let (r, g, b) = yuv_to_rgb_bt709_full(yy, u, v);
+                    let off = (y * w + x) * 4;
+                    out[off] = r;
+                    out[off + 1] = g;
+                    out[off + 2] = b;
+                    out[off + 3] = 255;
+                }
+            }
+        }
+        PixelFormat::P422_10 => {
+            for y in 0..h {
+                let y_row = y * planes.y_stride;
+                let uv_row = y * planes.uv_stride;
+                for x in 0..w {
+                    let y16 = u16::from_ne_bytes([
+                        planes.y_plane[y_row + x * 2],
+                        planes.y_plane[y_row + x * 2 + 1],
+                    ]);
+                    let uv_idx = uv_row + (x / 2) * 4;
+                    let u16_val =
+                        u16::from_ne_bytes([planes.uv_plane[uv_idx], planes.uv_plane[uv_idx + 1]]);
+                    let v16_val = u16::from_ne_bytes([
+                        planes.uv_plane[uv_idx + 2],
+                        planes.uv_plane[uv_idx + 3],
+                    ]);
+                    let yf = y16 as f32 / 65535.0;
+                    let uf = u16_val as f32 / 65535.0 - 0.5;
+                    let vf = v16_val as f32 / 65535.0 - 0.5;
+                    let r = ((yf + 1.5748 * vf).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let g = ((yf - 0.1873 * uf - 0.4681 * vf).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let b = ((yf + 1.8556 * uf).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let off = (y * w + x) * 4;
+                    out[off] = r;
+                    out[off + 1] = g;
+                    out[off + 2] = b;
+                    out[off + 3] = 255;
+                }
+            }
         }
     }
     out

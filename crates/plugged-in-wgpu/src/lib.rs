@@ -10,9 +10,9 @@ mod macos_iosurface;
 
 use std::sync::mpsc;
 
-use plugged_in_media::{
-    ColorMatrix, FrameBacking, MediaError, Nv12PlanesRef, VideoFrame, now_monotonic_us,
-};
+#[cfg(target_os = "macos")]
+use plugged_in_media::FrameBacking;
+use plugged_in_media::{ColorMatrix, MediaError, Nv12PlanesRef, PixelFormat, VideoFrame, now_monotonic_us};
 use thiserror::Error;
 
 const NV12_WGSL: &str = r#"
@@ -82,7 +82,7 @@ pub struct Nv12Renderer {
     sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
     last_matrix: Option<ColorMatrix>,
-    dims: (u32, u32),
+    dims: (u32, u32, PixelFormat),
     y_tex: Option<wgpu::Texture>,
     uv_tex: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
@@ -191,7 +191,7 @@ impl Nv12Renderer {
             sampler,
             uniform_buf,
             last_matrix: None,
-            dims: (0, 0),
+            dims: (0, 0, PixelFormat::Nv12),
             y_tex: None,
             uv_tex: None,
             bind_group: None,
@@ -249,10 +249,24 @@ impl Nv12Renderer {
         })
     }
 
-    fn ensure_textures(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        if self.dims == (width, height) && self.bind_group.is_some() {
+    fn ensure_textures(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        pixel_format: PixelFormat,
+    ) {
+        if self.dims == (width, height, pixel_format) && self.bind_group.is_some() {
             return;
         }
+        let uv_height = height / pixel_format.chroma_height_div();
+        let (y_fmt, uv_fmt) = match pixel_format {
+            PixelFormat::Nv12 => (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm),
+            PixelFormat::P422_10 => (
+                wgpu::TextureFormat::R16Unorm,
+                wgpu::TextureFormat::Rg16Unorm,
+            ),
+        };
         let y_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("plugged-in-nv12-y"),
             size: wgpu::Extent3d {
@@ -263,7 +277,7 @@ impl Nv12Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: y_fmt,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -272,20 +286,20 @@ impl Nv12Renderer {
             label: Some("plugged-in-nv12-uv"),
             size: wgpu::Extent3d {
                 width: width / 2,
-                height: height / 2,
+                height: uv_height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg8Unorm,
+            format: uv_fmt,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
 
         let bind_group = self.make_bind_group(device, &y_tex, &uv_tex);
 
-        self.dims = (width, height);
+        self.dims = (width, height, pixel_format);
         self.y_tex = Some(y_tex);
         self.uv_tex = Some(uv_tex);
         self.bind_group = Some(bind_group);
@@ -305,15 +319,16 @@ impl Nv12Renderer {
         #[cfg(target_os = "macos")]
         if let FrameBacking::MacPixelBuffer(pb) = &frame.backing
             && pb.has_iosurface()
-            && let Some((y_tex, uv_tex)) = macos_iosurface::import_iosurface_nv12(
+            && let Some((y_tex, uv_tex)) = macos_iosurface::import_iosurface_biplanar(
                 device,
                 pb.iosurface_ptr(),
                 frame.width,
                 frame.height,
+                frame.pixel_format,
             )
         {
             let bg = self.make_bind_group(device, &y_tex, &uv_tex);
-            self.dims = (frame.width, frame.height);
+            self.dims = (frame.width, frame.height, frame.pixel_format);
             self.y_tex = Some(y_tex);
             self.uv_tex = Some(uv_tex);
             self.bind_group = Some(bg);
@@ -327,15 +342,16 @@ impl Nv12Renderer {
         Ok(false)
     }
 
-    /// Upload NV12 Y & UV planes directly into GPU textures (preserving arbitrary row stride).
+    /// Upload biplanar Y & UV planes directly into GPU textures (preserving arbitrary row stride).
     pub fn upload_nv12(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         planes: Nv12PlanesRef<'_>,
     ) {
-        self.ensure_textures(device, planes.width, planes.height);
+        self.ensure_textures(device, planes.width, planes.height, planes.pixel_format);
         self.write_color_matrix(queue, planes.matrix);
+        let uv_height = planes.height / planes.pixel_format.chroma_height_div();
 
         let y_tex = self.y_tex.as_ref().expect("allocated");
         queue.write_texture(
@@ -360,11 +376,11 @@ impl Nv12Renderer {
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(planes.uv_stride as u32),
-                rows_per_image: Some(planes.height / 2),
+                rows_per_image: Some(uv_height),
             },
             wgpu::Extent3d {
                 width: planes.width / 2,
-                height: planes.height / 2,
+                height: uv_height,
                 depth_or_array_layers: 1,
             },
         );
@@ -439,9 +455,17 @@ impl HeadlessVideoRenderer {
             .map_err(|_| WgpuMediaError::NoAdapter)?;
 
         let info = adapter.get_info();
+        let mut required_features = wgpu::Features::empty();
+        if adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("plugged-in-headless-video"),
+                required_features,
                 ..Default::default()
             })
             .await
@@ -602,7 +626,10 @@ impl HeadlessVideoRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plugged_in_media::{FrameBacking, PixelFormat, generate_test_card, verify_rendered_rgba};
+    use plugged_in_media::{
+        FrameBacking, PixelFormat, generate_test_card, generate_test_card_with_format,
+        verify_rendered_rgba,
+    };
 
     #[test]
     fn headless_wgpu_nv12_shader_matches_bt709_oracle() {
@@ -639,6 +666,46 @@ mod tests {
         assert!(
             report.max_colorbar_err <= 4,
             "GPU shader color bar err too high: {}",
+            report.max_colorbar_err
+        );
+    }
+
+    #[test]
+    fn headless_wgpu_p422_10bit_shader_matches_bt709_oracle() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new())
+            .expect("init headless wgpu Metal/Vulkan renderer");
+
+        let (yuv, ref_rgba) =
+            generate_test_card_with_format(640, 360, 0x2468, PixelFormat::P422_10);
+        let frame = VideoFrame {
+            frame_id: 0x2468,
+            width: 640,
+            height: 360,
+            pixel_format: PixelFormat::P422_10,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(yuv),
+        };
+
+        let timing = renderer.render_frame(&frame).expect("render P422_10 on GPU");
+        let rendered_rgba = renderer.readback_rgba().expect("readback RGBA");
+        let report = verify_rendered_rgba(&ref_rgba, &rendered_rgba, 640, 360, 0x2468);
+        assert!(report.barcode_ok, "GPU P422_10 barcode mismatch: {report:?}");
+        assert!(
+            report.psnr_db > 39.0,
+            "GPU P422_10 PSNR should beat 4:2:0: {:.2} dB (timing={timing:?})",
+            report.psnr_db
+        );
+        assert!(
+            report.max_colorbar_err <= 4,
+            "GPU P422_10 color bar err too high: {}",
             report.max_colorbar_err
         );
     }

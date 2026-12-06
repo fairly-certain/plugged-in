@@ -1214,6 +1214,49 @@ fn main() {
                 .unwrap();
             rt.block_on(video_e2e::run_video_e2e(cfg));
         }
+        "video-serve" => {
+            let bind_str = args
+                .get(2)
+                .filter(|s| !s.starts_with("--"))
+                .map(String::as_str)
+                .unwrap_or("0.0.0.0:24920");
+            let bind_addr: SocketAddr = bind_str.parse().expect("valid bind addr");
+            let flag_start = if args.get(2).is_some_and(|s| !s.starts_with("--")) {
+                3
+            } else {
+                2
+            };
+            let cfg = video_e2e::parse_args(&args[flag_start..]);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(video_e2e::run_video_serve(bind_addr, cfg));
+        }
+        "video-send" => {
+            let target_str = args
+                .get(2)
+                .expect("Usage: plugged-in-bench video-send <target_ip:port> [flags]");
+            let target_addr: SocketAddr = target_str.parse().expect("valid target addr");
+            let cfg = video_e2e::parse_args(&args[3..]);
+            #[cfg(target_os = "macos")]
+            {
+                plugged_in_media::macos::elevate_media_thread_qos();
+                plugged_in_media::macos::elevate_media_thread_realtime();
+            }
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .on_thread_start(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        plugged_in_media::macos::elevate_media_thread_qos();
+                        plugged_in_media::macos::elevate_media_thread_realtime();
+                    }
+                })
+                .build()
+                .unwrap();
+            rt.block_on(video_e2e::run_video_send(target_addr, cfg));
+        }
         "suite" => {
             run_sim();
             println!();

@@ -12,11 +12,36 @@ pub enum VideoCodec {
 }
 
 /// Pixel memory layout for uncompressed video frames.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum PixelFormat {
-    /// 8-bit 4:2:0 biplanar (Y plane `R8Unorm`, interleaved UV plane `Rg8Unorm`).
+    /// 8-bit 4:2:0 biplanar (`NV12`: Y plane `R8Unorm`, interleaved UV plane `Rg8Unorm`).
+    #[default]
     Nv12 = 1,
+    /// 10-bit 4:2:2 biplanar (`'xf22'` / `P210`: Y plane `R16Unorm` MSBs, interleaved UV plane
+    /// `Rg16Unorm` MSBs at full vertical resolution — doubles chroma resolution & 10-bit precision
+    /// for razor-sharp colored terminal text on Apple Silicon `HEVC Main42210`).
+    P422_10 = 2,
+}
+
+impl PixelFormat {
+    /// Vertical chroma subsampling divisor (`2` for 4:2:0 NV12, `1` for 4:2:2 P422_10).
+    #[inline]
+    pub const fn chroma_height_div(self) -> u32 {
+        match self {
+            Self::Nv12 => 2,
+            Self::P422_10 => 1,
+        }
+    }
+
+    /// Bytes per Y sample (`1` for 8-bit NV12, `2` for 10-bit-in-16-bit P422_10).
+    #[inline]
+    pub const fn bytes_per_component(self) -> usize {
+        match self {
+            Self::Nv12 => 1,
+            Self::P422_10 => 2,
+        }
+    }
 }
 
 /// YUV-to-RGB color matrix & range.
@@ -30,7 +55,7 @@ pub enum ColorMatrix {
     Bt709Video = 2,
 }
 
-/// Owned CPU NV12 biplanar frame buffer.
+/// Owned CPU biplanar YUV frame buffer (supports both 8-bit 4:2:0 `Nv12` and 10-bit 4:2:2 `P422_10`).
 #[derive(Clone, Debug)]
 pub struct Nv12Buffer {
     pub width: u32,
@@ -39,17 +64,38 @@ pub struct Nv12Buffer {
     pub uv_stride: usize,
     pub y_plane: Vec<u8>,
     pub uv_plane: Vec<u8>,
+    pub pixel_format: PixelFormat,
     pub matrix: ColorMatrix,
 }
 
 impl Nv12Buffer {
-    /// Allocate a zeroed NV12 buffer with tightly packed row strides (even dimensions).
+    /// Allocate a zeroed 8-bit NV12 buffer with tightly packed row strides (even dimensions).
     pub fn new(width: u32, height: u32, matrix: ColorMatrix) -> Self {
+        Self::with_format(width, height, PixelFormat::Nv12, matrix)
+    }
+
+    /// Allocate a biplanar buffer for either `Nv12` (8-bit 4:2:0) or `P422_10` (10-bit 4:2:2).
+    pub fn with_format(
+        width: u32,
+        height: u32,
+        pixel_format: PixelFormat,
+        matrix: ColorMatrix,
+    ) -> Self {
         assert!(width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2));
-        let y_stride = width as usize;
-        let uv_stride = width as usize;
+        let bpc = pixel_format.bytes_per_component();
+        let y_stride = width as usize * bpc;
+        let uv_stride = width as usize * bpc; // (width/2) pairs * 2 channels * bpc
+        let uv_rows = height as usize / pixel_format.chroma_height_div() as usize;
         let y_plane = vec![0u8; y_stride * height as usize];
-        let uv_plane = vec![128u8; uv_stride * (height as usize / 2)];
+        let mut uv_plane = vec![0u8; uv_stride * uv_rows];
+        match pixel_format {
+            PixelFormat::Nv12 => uv_plane.fill(128),
+            PixelFormat::P422_10 => {
+                for chunk in uv_plane.as_chunks_mut::<2>().0 {
+                    *chunk = 0x8000u16.to_ne_bytes();
+                }
+            }
+        }
         Self {
             width,
             height,
@@ -57,6 +103,7 @@ impl Nv12Buffer {
             uv_stride,
             y_plane,
             uv_plane,
+            pixel_format,
             matrix,
         }
     }
@@ -70,12 +117,13 @@ impl Nv12Buffer {
             y_stride: self.y_stride,
             uv_plane: &self.uv_plane,
             uv_stride: self.uv_stride,
+            pixel_format: self.pixel_format,
             matrix: self.matrix,
         }
     }
 }
 
-/// Borrowed view of an NV12 frame's Y and interleaved UV planes.
+/// Borrowed view of a biplanar YUV frame's Y and interleaved UV planes (`Nv12` or `P422_10`).
 #[derive(Clone, Copy, Debug)]
 pub struct Nv12PlanesRef<'a> {
     pub width: u32,
@@ -84,6 +132,7 @@ pub struct Nv12PlanesRef<'a> {
     pub y_stride: usize,
     pub uv_plane: &'a [u8],
     pub uv_stride: usize,
+    pub pixel_format: PixelFormat,
     pub matrix: ColorMatrix,
 }
 
@@ -131,13 +180,13 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
-    /// Execute a closure with read-only access to the NV12 planes (locks the `CVPixelBuffer`
-    /// only for the duration of the closure on macOS).
+    /// Execute a closure with read-only access to the biplanar Y/UV planes (locks the
+    /// `CVPixelBuffer` only for the duration of the closure on macOS).
     pub fn with_nv12_planes<R>(&self, f: impl FnOnce(Nv12PlanesRef<'_>) -> R) -> Result<R, MediaError> {
         match &self.backing {
             FrameBacking::CpuNv12(buf) => Ok(f(buf.planes())),
             #[cfg(target_os = "macos")]
-            FrameBacking::MacPixelBuffer(pb) => pb.with_nv12_read(self.matrix, f),
+            FrameBacking::MacPixelBuffer(pb) => pb.with_nv12_read(self.pixel_format, self.matrix, f),
         }
     }
 
@@ -257,6 +306,61 @@ impl EncodedFrame {
             hvcc_payload: wire[payload_offset..].to_vec(),
         })
     }
+
+    /// Convert this HVCC (4-byte big-endian length-prefixed) HEVC frame into an Annex-B
+    /// (`00 00 00 01` start-code) byte stream.
+    ///
+    /// When `trailing_aud_flush` is `true` (for streaming `h265parse` pipelines), a trailing
+    /// HEVC Access Unit Delimiter (`00 00 00 01 46 01 50`) is appended after the frame's NALUs
+    /// so the parser closes and flushes this access unit at `t = 0 ms` instead of waiting an
+    /// entire frame period (`16.67 ms`) for the next frame's start code. Pass `leading_aud = true`
+    /// only on the first frame of the stream (subsequent frames inherit the previous trailing AUD).
+    pub fn to_annex_b_streaming(
+        &self,
+        out: &mut Vec<u8>,
+        leading_aud: bool,
+        trailing_aud_flush: bool,
+    ) -> Result<(), MediaError> {
+        const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
+        // HEVC AUD NALU: nal_unit_type = 35 (`0x46 = 35 << 1`), nuh_temporal_id_plus1 = 1, pic_type = I/P/B (`0x50`).
+        const HEVC_AUD: [u8; 7] = [0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50];
+
+        out.clear();
+        if leading_aud {
+            out.extend_from_slice(&HEVC_AUD);
+        }
+        if let Some(ps) = &self.param_sets
+            && !ps.is_empty()
+        {
+            out.extend_from_slice(&START_CODE);
+            out.extend_from_slice(&ps.vps);
+            out.extend_from_slice(&START_CODE);
+            out.extend_from_slice(&ps.sps);
+            out.extend_from_slice(&START_CODE);
+            out.extend_from_slice(&ps.pps);
+        }
+
+        let mut off = 0usize;
+        let buf = &self.hvcc_payload;
+        while off + 4 <= buf.len() {
+            let nalu_len =
+                u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+            off += 4;
+            if nalu_len == 0 || off + nalu_len > buf.len() {
+                return Err(MediaError::InvalidBitstream(format!(
+                    "truncated HVCC NALU (len={nalu_len}, rem={})",
+                    buf.len().saturating_sub(off)
+                )));
+            }
+            out.extend_from_slice(&START_CODE);
+            out.extend_from_slice(&buf[off..off + nalu_len]);
+            off += nalu_len;
+        }
+        if trailing_aud_flush {
+            out.extend_from_slice(&HEVC_AUD);
+        }
+        Ok(())
+    }
 }
 
 /// Low-latency hardware encoder configuration.
@@ -267,6 +371,7 @@ pub struct EncoderConfig {
     pub fps: u32,
     pub target_bitrate_bps: u32,
     pub codec: VideoCodec,
+    pub pixel_format: PixelFormat,
     pub matrix: ColorMatrix,
 }
 
@@ -278,6 +383,7 @@ impl EncoderConfig {
             fps,
             target_bitrate_bps: bitrate_mbps * 1_000_000,
             codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
         }
     }

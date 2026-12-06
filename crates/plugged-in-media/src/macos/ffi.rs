@@ -45,6 +45,8 @@ pub const kCVReturnSuccess: CVReturn = 0;
 pub const kCVPixelBufferLock_ReadOnly: u64 = 1;
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: OSType = 0x3432_3066; // '420f'
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: OSType = 0x3432_3076; // '420v'
+pub const kCVPixelFormatType_422YpCbCr10BiPlanarFullRange: OSType = 0x7866_3232; // 'xf22'
+pub const kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange: OSType = 0x7834_3232; // 'x422'
 pub const kCVAttachmentMode_ShouldPropagate: u32 = 1;
 
 pub const kCMVideoCodecType_H264: CMVideoCodecType = 0x6176_6331; // 'avc1'
@@ -289,6 +291,7 @@ unsafe extern "C" {
     pub static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
     pub static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
     pub static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
+    pub static kVTProfileLevel_HEVC_Main42210_AutoLevel: CFStringRef;
     pub static kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: CFStringRef;
     pub static kVTCompressionPropertyKey_SupportedPresetDictionaries: CFStringRef;
     pub static kVTCompressionPreset_VideoConferencing: CFStringRef;
