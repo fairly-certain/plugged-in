@@ -211,17 +211,17 @@ pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Res
                         }
                         match ev.kind {
                             InputKind::MouseAccum => {
-                                // Track exact virtual cursor position and drive OS pointer via
-                                // normalized `EV_ABS` warp so visible cursor & tracker never drift!
+                                // Track virtual cursor position for symmetric return-edge handoff
+                                // while injecting native relative deltas so GNOME Mutter renders
+                                // the visible hardware cursor smoothly!
                                 if let Some((dx, dy)) =
                                     mouse_acc.apply_remote(ev.seq, ev.val_a, ev.val_b)
                                 {
-                                    let (returned, nx, ny, px, py) = {
+                                    let (returned, px, py) = {
                                         let mut tr = tracker.lock().await;
                                         let r = tr.apply_delta(dx, dy, now_us);
-                                        let (nx, ny) = tr.normalized_pos();
                                         let (px, py) = tr.pos();
-                                        (r, nx, ny, px, py)
+                                        (r, px, py)
                                     };
                                     if let Some(norm) = returned {
                                         let _ = injector.release_all(&mut key_state);
@@ -235,7 +235,7 @@ pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Res
                                             .await;
                                         continue;
                                     }
-                                    let _ = injector.warp_normalized(nx, ny);
+                                    let _ = injector.inject(&ev);
                                     injected += 1;
                                 }
                             }
