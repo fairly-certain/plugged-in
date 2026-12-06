@@ -301,12 +301,18 @@ async fn bench_roam_recovery() -> f64 {
     };
     let proxy = spawn_udp_netem(srv_addr, lan_cond).await;
     let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
-    let sess = client.connect(proxy.listen_addr, PathKind::DirectLan).await.unwrap();
+    let sess = tokio::time::timeout(Duration::from_secs(2), client.connect(proxy.listen_addr, PathKind::DirectLan))
+        .await
+        .expect("roam connect timed out")
+        .unwrap();
 
     // Verify healthy pre-blackhole.
     sess.send_input_datagram(&InputEvent::new(1, 0, InputKind::Ping, 0, 0, 0))
         .unwrap();
-    let _ = sess.recv_input_datagram().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), sess.recv_input_datagram())
+        .await
+        .expect("roam pre-blackhole ping timed out")
+        .unwrap();
 
     // Simulate 500ms total blackhole (sleep / Wi-Fi roam).
     proxy
@@ -337,7 +343,8 @@ async fn bench_roam_recovery() -> f64 {
     rebind_ms
 }
 
-/// Scenario 5: Phone 120Hz touch + Biometric Auth challenge over 4G LTE.
+/// Scenario 5: Phone 120Hz touch + Biometric Auth challenge over 4G LTE
+/// using persistent high-priority bidirectional `ControlChannel` + 2ms ACK delay.
 async fn bench_phone_hybrid() -> f64 {
     let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
     let srv_addr = server.local_addr().unwrap();
@@ -347,8 +354,10 @@ async fn bench_phone_hybrid() -> f64 {
             tokio::spawn(async move {
                 while s_dgram.recv_raw_datagram().await.is_ok() {}
             });
-            if let Ok(msg) = session.recv_control().await {
-                let _ = session.send_control(&msg).await;
+            if let Ok(mut ctrl) = session.accept_control_channel().await {
+                if let Ok(msg) = ctrl.recv().await {
+                    let _ = ctrl.send(&msg).await;
+                }
             }
         }
     });
@@ -356,19 +365,15 @@ async fn bench_phone_hybrid() -> f64 {
     let proxy = spawn_udp_netem(srv_addr, LinkCondition::LTE_4G).await;
     let phone = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
     let sess = phone.connect(proxy.listen_addr, PathKind::Tailscale).await.unwrap();
+    let mut ctrl = sess.open_control_channel().await.unwrap();
 
     // Stream 120Hz phone touch deltas in background while executing high-priority auth RPC.
     let touch_sess = sess.clone();
     let touch_task = tokio::spawn(async move {
+        let mut sender = touch_sess.input_sender();
         for seq in 1..=60u64 {
-            let _ = touch_sess.send_input_datagram(&InputEvent::new(
-                seq,
-                0,
-                InputKind::MouseAccum,
-                0,
-                seq as i32 * 2,
-                0,
-            ));
+            let ev = InputEvent::new(seq, 0, InputKind::MouseAccum, 0, seq as i32 * 2, 0);
+            let _ = sender.send_bundle(&[ev]);
             tokio::time::sleep(Duration::from_micros(8_333)).await;
         }
     });
@@ -387,8 +392,11 @@ async fn bench_phone_hybrid() -> f64 {
             biometric_auth: true,
         },
     };
-    sess.send_control(&challenge).await.unwrap();
-    let _reply = sess.recv_control().await.unwrap();
+    ctrl.send(&challenge).await.unwrap();
+    let _reply = tokio::time::timeout(Duration::from_secs(2), ctrl.recv())
+        .await
+        .expect("phone auth RPC timed out")
+        .expect("phone auth RPC recv error");
     let auth_rtt_ms = auth_t0.elapsed().as_secs_f64() * 1000.0;
 
     touch_task.abort();

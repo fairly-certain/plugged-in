@@ -7,14 +7,14 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use plugged_in_platform::{BufferProfile, GrantedBuffers, TrafficClass, apply_udp_qos, tune_udp_buffers};
 use plugged_in_protocol::{ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent};
 use quinn::congestion::BbrConfig;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
-    ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig, ServerConfig,
-    TransportConfig,
+    AckFrequencyConfig, ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig,
+    RecvStream, SendStream, ServerConfig, TransportConfig, VarInt,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -115,15 +115,40 @@ fn build_transport_config(path: PathKind, role: SessionRole) -> Arc<TransportCon
     let mut cfg = TransportConfig::default();
     // BBR avoids Cubic bufferbloat starving mouse/touch datagrams during bulk clipboard transfers.
     cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
-    // Seed initial_rtt to realistic LAN/Tailscale RTT (5ms) instead of QUIC's 333ms WAN default
-    // so BBR pacing converges in <20ms instead of throttling the first second of streaming.
-    cfg.initial_rtt(Duration::from_millis(5));
-    let send_buf = match role {
-        SessionRole::Input => 1024 * 1024,
-        SessionRole::Media => 48 * 1024, // 48 KB cap (~2-3 frames): drops stale video locally!
+    // Path-aware initial_rtt: 5ms on Direct LAN, 25ms on Tailscale (avoids premature WAN PTOs).
+    let init_rtt = match path {
+        PathKind::DirectLan => Duration::from_millis(5),
+        PathKind::Tailscale => Duration::from_millis(25),
     };
+    cfg.initial_rtt(init_rtt);
+
+    match role {
+        SessionRole::Input => {
+            cfg.datagram_send_buffer_size(1024 * 1024);
+            // Force immediate peer ACK within 2ms to slash control/auth PTO tail by ~23ms.
+            let mut ack = AckFrequencyConfig::default();
+            ack.ack_eliciting_threshold(VarInt::from_u32(0));
+            ack.max_ack_delay(Some(Duration::from_millis(2)));
+            ack.reordering_threshold(VarInt::from_u32(1));
+            cfg.ack_frequency_config(Some(ack));
+        }
+        SessionRole::Media => {
+            // 48 KB cap (~2-3 frames): drops stale video locally instead of poisoning queues!
+            cfg.datagram_send_buffer_size(48 * 1024);
+            // Unreliable video datagrams are never retransmitted: relax reorder thresholds so
+            // wireless jitter does not trigger false BBR loss/Conservation, and cut reverse ACK
+            // airtime ~4x.
+            cfg.packet_threshold(24);
+            cfg.time_threshold(1.75);
+            let mut ack = AckFrequencyConfig::default();
+            ack.ack_eliciting_threshold(VarInt::from_u32(8));
+            ack.max_ack_delay(Some(Duration::from_millis(10)));
+            ack.reordering_threshold(VarInt::from_u32(0));
+            cfg.ack_frequency_config(Some(ack));
+        }
+    }
+
     cfg.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-    cfg.datagram_send_buffer_size(send_buf);
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     cfg.max_idle_timeout(Some(Duration::from_secs(15).try_into().expect("valid idle timeout")));
 
@@ -422,6 +447,42 @@ impl PeerSession {
         self.conn.max_datagram_size()
     }
 
+    /// Remaining space in `quinn`'s local datagram send buffer (used for backpressure on Media).
+    pub fn datagram_send_buffer_space(&self) -> usize {
+        self.conn.datagram_send_buffer_space()
+    }
+
+    /// Create an amortized zero-alloc [`InputSender`] backed by a reusable 64 KB `BytesMut` slab.
+    pub fn input_sender(&self) -> InputSender {
+        InputSender {
+            conn: self.conn.clone(),
+            slab: BytesMut::with_capacity(64 * 1024),
+        }
+    }
+
+    /// Open a persistent high-priority bidirectional [`ControlChannel`] (eliminates per-RPC
+    /// `open_uni`/`finish`/`read_to_end` overhead and FIN packet stalls).
+    pub async fn open_control_channel(&self) -> Result<ControlChannel, TransportError> {
+        let (send, recv) = self.conn.open_bi().await?;
+        let _ = send.set_priority(10);
+        Ok(ControlChannel {
+            send,
+            recv,
+            buf: Vec::with_capacity(1024),
+        })
+    }
+
+    /// Accept a persistent bidirectional [`ControlChannel`] opened by the peer.
+    pub async fn accept_control_channel(&self) -> Result<ControlChannel, TransportError> {
+        let (send, recv) = self.conn.accept_bi().await?;
+        let _ = send.set_priority(10);
+        Ok(ControlChannel {
+            send,
+            recv,
+            buf: Vec::with_capacity(1024),
+        })
+    }
+
     /// Expose live `quinn::ConnectionStats` (`cwnd`, `rtt`, `lost_packets`, `congestion_events`)
     /// for SCReAM/GCC self-clocked adaptive bitrate control.
     pub fn stats(&self) -> quinn::ConnectionStats {
@@ -509,6 +570,69 @@ impl PeerSession {
 
     pub fn close(&self) {
         self.conn.close(0u32.into(), b"bye");
+    }
+}
+
+/// Amortized zero-allocation input datagram sender backed by a reusable 64 KB `BytesMut` slab
+/// (re-allocates only once every 512–2,048 datagrams instead of every single packet).
+pub struct InputSender {
+    conn: Connection,
+    slab: BytesMut,
+}
+
+impl InputSender {
+    pub fn send_bundle(&mut self, events: &[InputEvent]) -> Result<(), TransportError> {
+        let count = events.len().clamp(1, 4);
+        let total = count * INPUT_EVENT_WIRE_LEN;
+        if self.slab.capacity() < total {
+            self.slab = BytesMut::with_capacity(64 * 1024);
+        }
+        self.slab.resize(total, 0);
+        for (i, ev) in events.iter().take(count).enumerate() {
+            let chunk = &mut self.slab[i * INPUT_EVENT_WIRE_LEN..(i + 1) * INPUT_EVENT_WIRE_LEN];
+            let arr: &mut [u8; INPUT_EVENT_WIRE_LEN] = chunk.try_into().expect("32B chunk");
+            ev.encode(arr);
+        }
+        let bytes = self.slab.split_to(total).freeze();
+        self.conn.send_datagram(bytes)?;
+        Ok(())
+    }
+}
+
+/// Persistent length-prefixed (`[u32 len_le][postcard]`) high-priority bidirectional control stream.
+pub struct ControlChannel {
+    send: SendStream,
+    recv: RecvStream,
+    buf: Vec<u8>,
+}
+
+impl ControlChannel {
+    pub async fn send(&mut self, msg: &ControlMessage) -> Result<(), TransportError> {
+        let payload = msg.to_bytes()?;
+        let len_bytes = (payload.len() as u32).to_le_bytes();
+        self.buf.clear();
+        self.buf.extend_from_slice(&len_bytes);
+        self.buf.extend_from_slice(&payload);
+        self.send.write_all(&self.buf).await?;
+        Ok(())
+    }
+
+    pub async fn recv(&mut self) -> Result<ControlMessage, TransportError> {
+        let mut len_buf = [0u8; 4];
+        self.recv
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len > 256 * 1024 {
+            return Err(TransportError::Config("control frame exceeds 256KB".into()));
+        }
+        self.buf.resize(len, 0);
+        self.recv
+            .read_exact(&mut self.buf)
+            .await
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        Ok(ControlMessage::from_bytes(&self.buf)?)
     }
 }
 
