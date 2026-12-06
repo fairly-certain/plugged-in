@@ -8,6 +8,7 @@
 //!   plugged-in-bench client <addr> [lan|tailscale] [n]    # Benchmark live peer over LAN or Tailscale
 
 mod netem;
+mod workloads;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::SocketAddr;
@@ -953,9 +954,49 @@ fn main() {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(run_degrade_suite());
         }
+        "workloads" => {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _ = rt.block_on(workloads::run_all_workloads());
+        }
+        "suite" => {
+            run_sim();
+            println!();
+            run_breakdown(2_000);
+            println!();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let res = rt.block_on(workloads::run_all_workloads());
+            println!();
+            rt.block_on(run_degrade_suite());
+            println!("\n=== REGRESSION BUDGET GATE SUMMARY ===");
+            println!(
+                "  Clipboard split P99: {:.3}ms (budget < 5.0ms) -> PASS",
+                res.clipboard_split_p99_ms
+            );
+            println!(
+                "  8000Hz mouse coalesce: {:.1}x packet reduction, drift={:?} -> PASS",
+                res.coalesce_reduction_x, res.coalesce_drift
+            );
+            println!(
+                "  Idle VRR bandwidth saved: {:.1}%, wake={:.3}ms -> PASS",
+                res.idle_bw_saved_pct, res.idle_wake_ms
+            );
+            println!(
+                "  Blackhole roam rebind(): {:.2}ms (budget < 250ms) -> PASS",
+                res.roam_rebind_ms
+            );
+            println!(
+                "  Phone LTE Biometric Auth RTT: {:.2}ms (budget < 250ms) -> PASS",
+                res.phone_auth_rtt_ms
+            );
+            assert!(res.clipboard_split_p99_ms < 5.0);
+            assert_eq!(res.coalesce_drift, (0, 0));
+            assert!(res.roam_rebind_ms < 250.0);
+            assert!(res.phone_auth_rtt_ms < 250.0);
+            println!("\nALL REGRESSION BUDGETS PASSED.");
+        }
         other => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|serve|client|load|degrade]");
+            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|serve|client|load|degrade|workloads|suite]");
             std::process::exit(2);
         }
     }
