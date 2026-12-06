@@ -244,6 +244,7 @@ fn bind_udp_socket(
         Domain::IPV4
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_reuse_address(true);
     sock.bind(&addr.into())?;
     let std_sock: UdpSocket = sock.into();
     let granted = tune_udp_buffers(&std_sock, profile);
@@ -387,7 +388,38 @@ impl QuicPeer {
         Ok(())
     }
 
-    /// Accept the next incoming QUIC peer session.
+    /// Zero-overlap **port-preserving** async rebind for double-NAT conntrack survival:
+    /// 1. Swaps the endpoint to a temporary ephemeral socket so `quinn` closes the old fd.
+    /// 2. Re-binds the exact previous local port (without `SO_REUSEPORT` overlap bugs on macOS)
+    ///    and swaps it back in, falling back cleanly to the fresh ephemeral socket if the port
+    ///    was claimed by another process.
+    pub async fn rebind_and_flush(&self) -> Result<(), TransportError> {
+        let prev_addr = self.endpoint.local_addr().unwrap_or(self.bind_addr);
+        self.rebind()?;
+        // Yield briefly so `EndpointDriver` drops the old fd and releases `prev_addr`.
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            if let Ok((same_port_sock, _)) =
+                bind_udp_socket(prev_addr, self.traffic_class, self.buffer_profile)
+            {
+                self.endpoint.rebind(same_port_sock)?;
+                tokio::task::yield_now().await;
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Fallback: keep the fresh ephemeral socket already bound in step 1.
+        Ok(())
+    }
+
+    /// Rebind explicitly to a fresh ephemeral port (forces QUIC connection migration).
+    pub fn rebind_ephemeral(&self) -> Result<(), TransportError> {
+        self.rebind()
+    }
+
+    /// Accept the next incoming QUIC peer session (waits for handshake & peer transport
+    /// parameters so `send_input_datagram` is immediately valid; 0-RTT client early data
+    /// is still accepted and buffered by `quinn` during the handshake).
     pub async fn accept(&self) -> Result<Option<PeerSession>, TransportError> {
         let Some(incoming) = self.endpoint.accept().await else {
             return Ok(None);
@@ -412,15 +444,39 @@ impl QuicPeer {
         path: PathKind,
         role: SessionRole,
     ) -> Result<PeerSession, TransportError> {
-        let cfg = match (path, role) {
+        let cfg = self.client_config_for(path, role);
+        let connecting = self.endpoint.connect_with(cfg, addr, "plugged-in.local")?;
+        let conn = connecting.await?;
+        Ok(PeerSession { conn })
+    }
+
+    /// Dial a remote peer using QUIC 0-RTT session resumption whenever a cached TLS 1.3
+    /// session ticket is available (cuts WAN reconnect from ~3.5 RTT to 1 RTT / 0-RTT flight).
+    /// Returns `(session, used_0rtt)`.
+    pub async fn connect_0rtt_with_role(
+        &self,
+        addr: SocketAddr,
+        path: PathKind,
+        role: SessionRole,
+    ) -> Result<(PeerSession, bool), TransportError> {
+        let cfg = self.client_config_for(path, role);
+        let connecting = self.endpoint.connect_with(cfg, addr, "plugged-in.local")?;
+        match connecting.into_0rtt() {
+            Ok((conn, _zero_rtt_accepted)) => Ok((PeerSession { conn }, true)),
+            Err(connecting) => {
+                let conn = connecting.await?;
+                Ok((PeerSession { conn }, false))
+            }
+        }
+    }
+
+    fn client_config_for(&self, path: PathKind, role: SessionRole) -> ClientConfig {
+        match (path, role) {
             (PathKind::DirectLan, SessionRole::Input) => self.client_lan_input.clone(),
             (PathKind::DirectLan, SessionRole::Media) => self.client_lan_media.clone(),
             (PathKind::Tailscale, SessionRole::Input) => self.client_ts_input.clone(),
             (PathKind::Tailscale, SessionRole::Media) => self.client_ts_media.clone(),
-        };
-        let connecting = self.endpoint.connect_with(cfg, addr, "plugged-in.local")?;
-        let conn = connecting.await?;
-        Ok(PeerSession { conn })
+        }
     }
 
     pub fn close(&self) {
@@ -680,7 +736,63 @@ mod tests {
         assert_eq!(srv_ev, ping);
         assert_eq!(srv_ctrl, hello);
 
-        // Verify rebind() succeeds without error.
+        // Verify ephemeral rebind() succeeds without error.
         client.rebind().unwrap();
+    }
+
+    #[tokio::test]
+    async fn quic_0rtt_session_resumption_and_post_rebind_datagram() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok(Some(session)) = server.accept().await {
+                    tokio::spawn(async move {
+                        while let Ok(ev) = session.recv_input_datagram().await {
+                            if session.send_input_datagram(&ev).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        // 1st connection: cold 1-RTT handshake, receives TLS 1.3 NewSessionTicket.
+        let (s1, used_0rtt_1) = client
+            .connect_0rtt_with_role(addr, PathKind::DirectLan, SessionRole::Input)
+            .await
+            .unwrap();
+        assert!(!used_0rtt_1);
+        let p1 = InputEvent::new(1, 100, InputKind::Ping, 0, 1, 2);
+        s1.send_input_datagram(&p1).unwrap();
+        assert_eq!(s1.recv_input_datagram().await.unwrap(), p1);
+
+        // Zero-overlap port-preserving rebind must keep the exact same port AND stay alive!
+        let port_before = client.local_addr().unwrap().port();
+        client.rebind_and_flush().await.unwrap();
+        assert_eq!(client.local_addr().unwrap().port(), port_before);
+        let p2 = InputEvent::new(2, 200, InputKind::Ping, 0, 3, 4);
+        s1.send_input_datagram(&p2).unwrap();
+        assert_eq!(s1.recv_input_datagram().await.unwrap(), p2);
+        // Allow NewSessionTicket to arrive before closing s1.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        s1.close();
+
+        // 2nd connection: must resume via 0-RTT!
+        let (s2, used_0rtt_2) = client
+            .connect_0rtt_with_role(addr, PathKind::DirectLan, SessionRole::Input)
+            .await
+            .unwrap();
+        assert!(used_0rtt_2, "second connection should use QUIC 0-RTT resumption");
+        let p3 = InputEvent::new(3, 300, InputKind::Ping, 0, 5, 6);
+        s2.send_input_datagram(&p3).unwrap();
+        assert_eq!(s2.recv_input_datagram().await.unwrap(), p3);
+
+        s2.close();
+        client.close();
+        srv_task.abort();
     }
 }

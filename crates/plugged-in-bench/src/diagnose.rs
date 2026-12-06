@@ -32,6 +32,7 @@ pub struct VideoAbrV4 {
     prev_ce: u64,
     elevated_since: Option<Instant>,
     last_cliff_cut: Instant,
+    stress_until: Instant,
 }
 
 impl VideoAbrV4 {
@@ -50,7 +51,14 @@ impl VideoAbrV4 {
             prev_ce: 0,
             elevated_since: None,
             last_cliff_cut: now - Duration::from_secs(1),
+            stress_until: now,
         }
+    }
+
+    /// True while link is experiencing queue spikes, cliff collapse, or radio fades;
+    /// signals the input sender to widen its 4-slot redundancy stride (`[0,2,6,14]`).
+    pub fn is_stressed(&self, now: Instant) -> bool {
+        now < self.stress_until
     }
 
     fn min_rtt(&self) -> f64 {
@@ -80,12 +88,22 @@ impl VideoAbrV4 {
             self.in_startup = false;
             self.clean_ticks = 0;
             self.last_cliff_cut = now;
+            self.stress_until = now + Duration::from_millis(1500);
             let eff_q = q_inst.max(silence_ms - min_rtt).max(35.0);
-            let ratio = (min_rtt / (min_rtt + eff_q)).clamp(0.18, 0.50);
+            let severe = q_inst > cliff_q * 1.4 || silence_ms > cliff_silence;
+            let ratio = if severe {
+                (min_rtt / (min_rtt + eff_q * 1.6)).clamp(0.12, 0.35)
+            } else {
+                (min_rtt / (min_rtt + eff_q)).clamp(0.18, 0.48)
+            };
             self.current_mbps = (self.current_mbps * ratio).max(self.min_mbps);
             let hold_ms = (2.0 * min_rtt).clamp(200.0, 450.0) as u64;
             self.hold_until = now + Duration::from_millis(hold_ms);
-            let drain_ms = (eff_q * 0.75).clamp(25.0, 75.0) as u64;
+            let drain_ms = if severe {
+                (eff_q * 0.90).clamp(40.0, 100.0) as u64
+            } else {
+                (eff_q * 0.75).clamp(25.0, 75.0) as u64
+            };
             return Some(drain_ms);
         }
         None
@@ -148,7 +166,8 @@ impl VideoAbrV4 {
             if excess_q > 22.0 || (delta_ce > 0 && excess_q > 12.0) {
                 self.in_startup = false;
                 self.clean_ticks = 0;
-                let beta = if excess_q > 40.0 { 0.55 } else { 0.78 };
+                self.stress_until = now + Duration::from_millis(1200);
+                let beta = if excess_q > 40.0 { 0.50 } else { 0.78 };
                 self.current_mbps = (self.current_mbps * beta).max(self.min_mbps);
                 let hold_ms = (2.0 * min_rtt).clamp(180.0, 400.0) as u64;
                 self.hold_until = now + Duration::from_millis(hold_ms);
@@ -174,7 +193,8 @@ impl VideoAbrV4 {
             if silence_ms > grace_ms {
                 self.in_startup = false;
                 self.clean_ticks = 0;
-                self.current_mbps = (self.current_mbps * 0.55).max(self.min_mbps);
+                self.stress_until = now + Duration::from_millis(1500);
+                self.current_mbps = (self.current_mbps * 0.50).max(self.min_mbps);
                 self.hold_until = now + Duration::from_millis(250);
             }
         }
@@ -396,7 +416,7 @@ async fn run_diagnosed_case(
     let mut abr_v4 = VideoAbrV4::new(0.75, max_mbps);
     let mut input_sender = input_sess.input_sender();
     let total_input_pkts = duration_secs * 100;
-    let mut history: [Option<InputEvent>; 7] = [None; 7];
+    let mut history: [Option<InputEvent>; 16] = [None; 16];
     let mut phase = 0u8;
 
     for seq in 1..=total_input_pkts {
@@ -418,14 +438,19 @@ async fn run_diagnosed_case(
         let now_us = origin.elapsed().as_micros() as u64;
         let ev = InputEvent::new(seq, now_us, InputKind::Ping, 0, 0, 0);
 
-        for i in (1..7).rev() {
+        for i in (1..16).rev() {
             history[i] = history[i - 1];
         }
         history[0] = Some(ev);
 
         if opt_v4 {
+            let offsets = if abr_v4.is_stressed(Instant::now()) {
+                [0, 2, 6, 14]
+            } else {
+                [0, 1, 3, 6]
+            };
             let mut bundle = Vec::with_capacity(4);
-            for offset in [0, 1, 3, 6] {
+            for offset in offsets {
                 if let Some(item) = history[offset] {
                     bundle.push(item);
                 }

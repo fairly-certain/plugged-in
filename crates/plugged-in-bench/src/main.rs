@@ -23,7 +23,8 @@ use plugged_in_protocol::{
     INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, PressedKeys, ReceiverKeyState,
 };
 use plugged_in_transport::{
-    InMemoryLink, NetProfile, PathKind, QuicPeer, TailscalePath, TrafficClass, discover_tailscale,
+    InMemoryLink, NetProfile, PathKind, QuicPeer, SessionRole, TailscalePath, TrafficClass,
+    discover_tailscale,
 };
 use rand::Rng;
 use rand::SeedableRng;
@@ -358,11 +359,21 @@ async fn run_serve(bind_addr: SocketAddr, tc: TrafficClass) {
         };
         println!("Accepted peer from {}", session.remote_addr());
         tokio::spawn(async move {
+            let mut rx_video_slices = 0u64;
+            let mut rx_video_bytes = 0u64;
+            let mut last_vack = Instant::now();
             loop {
                 match session.recv_raw_datagram().await {
                     Ok(bytes) => {
-                        if bytes.len() == INPUT_EVENT_WIRE_LEN
-                            || bytes.len() == INPUT_EVENT_WIRE_LEN * 2
+                        let len = bytes.len();
+                        if len == 16 && &bytes[..4] == b"VFIN" {
+                            let mut ack = [0u8; 20];
+                            ack[..4].copy_from_slice(b"VACK");
+                            ack[4..12].copy_from_slice(&rx_video_slices.to_le_bytes());
+                            ack[12..20].copy_from_slice(&rx_video_bytes.to_le_bytes());
+                            let _ = session.send_raw_datagram(Bytes::copy_from_slice(&ack));
+                        } else if (INPUT_EVENT_WIRE_LEN..=INPUT_EVENT_WIRE_LEN * 4).contains(&len)
+                            && len % INPUT_EVENT_WIRE_LEN == 0
                         {
                             if let Some(ev) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
                                 let reply = InputEvent::new(
@@ -377,8 +388,18 @@ async fn run_serve(bind_addr: SocketAddr, tc: TrafficClass) {
                                     break;
                                 }
                             }
+                        } else if len > INPUT_EVENT_WIRE_LEN * 4 {
+                            rx_video_slices += 1;
+                            rx_video_bytes += len as u64;
+                            if last_vack.elapsed() >= Duration::from_millis(100) {
+                                last_vack = Instant::now();
+                                let mut ack = [0u8; 20];
+                                ack[..4].copy_from_slice(b"VACK");
+                                ack[4..12].copy_from_slice(&rx_video_slices.to_le_bytes());
+                                ack[12..20].copy_from_slice(&rx_video_bytes.to_le_bytes());
+                                let _ = session.send_raw_datagram(Bytes::copy_from_slice(&ack));
+                            }
                         }
-                        // Video slice datagrams (>32B) are absorbed at wire speed without echo.
                     }
                     Err(_) => break,
                 }
@@ -401,6 +422,7 @@ async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, tc: Tr
     let t0 = Instant::now();
     let session = client.connect(target, path).await.expect("connect QUIC peer");
     let handshake_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let max_dgram = session.max_datagram_size();
 
     let mut rtts_us = Vec::with_capacity(count as usize);
     let origin = Instant::now();
@@ -420,15 +442,64 @@ async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, tc: Tr
         }
     }
 
-    // Measure sleep/wake rebind + first post-rebind datagram RTT.
+    // Measure sleep/wake port-preserving rebind + first post-rebind datagram RTT
+    // (probing at 10ms cadence like real 100Hz input so a single swap-window drop doesn't stall 500ms).
     let rebind_t0 = Instant::now();
-    client.rebind().expect("rebind UDP socket");
-    let wake_ping = InputEvent::new(count + 1, origin.elapsed().as_micros() as u64, InputKind::Ping, 0, 0, 0);
-    session.send_input_datagram(&wake_ping).expect("send wake ping");
-    let wake_ok = tokio::time::timeout(Duration::from_millis(500), session.recv_input_datagram())
-        .await
-        .is_ok();
+    client.rebind_and_flush().await.expect("rebind UDP socket");
+    let mut wake_ok = false;
+    for attempt in 0..50u64 {
+        let wake_ping = InputEvent::new(
+            count + 1 + attempt,
+            origin.elapsed().as_micros() as u64,
+            InputKind::Ping,
+            0,
+            0,
+            0,
+        );
+        let _ = session.send_input_datagram(&wake_ping);
+        if tokio::time::timeout(Duration::from_millis(10), session.recv_input_datagram())
+            .await
+            .is_ok()
+        {
+            wake_ok = true;
+            break;
+        }
+    }
     let rebind_ms = rebind_t0.elapsed().as_secs_f64() * 1000.0;
+
+    // Measure QUIC 0-RTT session resumption reconnect + first pong (10ms probe cadence).
+    session.close();
+    let z_t0 = Instant::now();
+    let (z_ms, used_0rtt, z_ok) = match client
+        .connect_0rtt_with_role(target, path, SessionRole::Input)
+        .await
+    {
+        Ok((s2, used_0rtt)) => {
+            let mut ok = false;
+            for attempt in 0..50u64 {
+                let zp = InputEvent::new(
+                    count + 100 + attempt,
+                    origin.elapsed().as_micros() as u64,
+                    InputKind::Ping,
+                    0,
+                    0,
+                    0,
+                );
+                let _ = s2.send_input_datagram(&zp);
+                if tokio::time::timeout(Duration::from_millis(10), s2.recv_input_datagram())
+                    .await
+                    .is_ok()
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            let ms = z_t0.elapsed().as_secs_f64() * 1000.0;
+            s2.close();
+            (ms, used_0rtt, ok)
+        }
+        Err(_) => (z_t0.elapsed().as_secs_f64() * 1000.0, false, false),
+    };
 
     rtts_us.sort_unstable();
     let len = rtts_us.len().max(1);
@@ -441,7 +512,7 @@ async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, tc: Tr
         "Target: {} ({:?}) | max_datagram={:?}B | handshake={:.2}ms",
         target,
         path,
-        session.max_datagram_size(),
+        max_dgram,
         handshake_ms
     );
     println!(
@@ -456,11 +527,10 @@ async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, tc: Tr
         p99 / 2.0
     );
     println!(
-        "Wake rebind() + first acked datagram: {:.2}ms (ok={})",
-        rebind_ms, wake_ok
+        "Wake rebind() + first acked datagram: {:.2}ms (ok={}) | 0-RTT reconnect+pong: {:.2}ms (0rtt={} ok={})",
+        rebind_ms, wake_ok, z_ms, used_0rtt, z_ok
     );
 
-    session.close();
     client.close();
 }
 
@@ -469,13 +539,15 @@ async fn run_loopback_on_current_rt(count: u64, label: &str) {
         .expect("bind loopback server");
     let addr = server.local_addr().unwrap();
     let srv_handle = tokio::spawn(async move {
-        if let Ok(Some(session)) = server.accept().await {
-            while let Ok(ev) = session.recv_input_datagram().await {
-                let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
-                if session.send_input_datagram(&reply).is_err() {
-                    break;
+        while let Ok(Some(session)) = server.accept().await {
+            tokio::spawn(async move {
+                while let Ok(ev) = session.recv_input_datagram().await {
+                    let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
+                    if session.send_input_datagram(&reply).is_err() {
+                        break;
+                    }
                 }
-            }
+            });
         }
     });
     println!("--- {label} ---");
@@ -496,6 +568,7 @@ async fn run_load_bench(
     input_tc: TrafficClass,
     video_tc: TrafficClass,
     paced: bool,
+    use_abr: bool,
 ) {
     let input_port: u16 = std::env::var("PLUGGED_IN_BIND_PORT")
         .ok()
@@ -519,7 +592,8 @@ async fn run_load_bench(
     let (video_peer_opt, video_sess) = if split_conns {
         let vp = QuicPeer::bind_with_traffic_class(mk_bind(video_port), path, video_tc)
             .expect("bind video");
-        let vs = vp.connect(target, path).await.expect("connect video");
+        let role = if use_abr { SessionRole::Media } else { SessionRole::Input };
+        let vs = vp.connect_with_role(target, path, role).await.expect("connect video");
         (Some(vp), vs)
     } else {
         (None, input_sess.clone())
@@ -534,8 +608,38 @@ async fn run_load_bench(
     let total_frames = duration_secs * 120;
     let slice_payload = Bytes::from(vec![0xABu8; slice_bytes]);
 
+    let live_mbps_bits = Arc::new(AtomicU64::new(
+        if use_abr { 6.0f64.min(mbps) } else { mbps }.to_bits(),
+    ));
+    let drain_until_us = Arc::new(AtomicU64::new(0));
+    let vid_mbps_reader = live_mbps_bits.clone();
+    let vid_drain_reader = drain_until_us.clone();
+    let video_sess_rx = video_sess.clone();
+    let video_sess_stats = video_sess.clone();
+
+    // Background listener for server `VACK` video-receiver telemetry (only on split video socket
+    // so we don't contend with input `Pong` reads on shared socket).
+    let rx_video_slices = Arc::new(AtomicU64::new(0));
+    let rx_video_bytes = Arc::new(AtomicU64::new(0));
+    let rx_slices_w = rx_video_slices.clone();
+    let rx_bytes_w = rx_video_bytes.clone();
+    let vack_handle = if split_conns {
+        Some(tokio::spawn(async move {
+            while let Ok(dgram) = video_sess_rx.recv_raw_datagram().await {
+                if dgram.len() == 20 && &dgram[..4] == b"VACK" {
+                    let s = u64::from_le_bytes(dgram[4..12].try_into().unwrap());
+                    let b = u64::from_le_bytes(dgram[12..20].try_into().unwrap());
+                    rx_slices_w.store(s, Ordering::Relaxed);
+                    rx_bytes_w.store(b, Ordering::Relaxed);
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     // Spawn 120Hz video producer task with micro-batch pacing (~1ms cadence, 8 ticks/frame)
-    // to avoid sub-millisecond macOS timer coalescing jitter.
+    // and optional live VideoAbrV4 rate + local send-buffer backpressure.
     let video_handle = tokio::spawn(async move {
         let mut sent_slices = 0u64;
         let mut send_errs = 0u64;
@@ -548,15 +652,23 @@ async fn run_load_bench(
             if let Some(wait) = frame_target.checked_sub(start.elapsed()) {
                 tokio::time::sleep(wait).await;
             }
-            if paced && slices_per_frame > 1 {
+            let cur_mbps = f64::from_bits(vid_mbps_reader.load(Ordering::Relaxed));
+            let cur_slices = (((cur_mbps * 1_000_000.0 / 8.0) / 120.0).round() as usize / slice_bytes).max(1);
+            if (paced || use_abr) && cur_slices > 1 {
                 let mut sent_in_frame = 0usize;
                 for tick in 0..SUB_TICKS {
-                    let target_sent = ((tick + 1) * slices_per_frame) / SUB_TICKS;
+                    let target_sent = ((tick + 1) * cur_slices) / SUB_TICKS;
                     while sent_in_frame < target_sent {
-                        if video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
-                            sent_slices += 1;
-                        } else {
-                            send_errs += 1;
+                        let now_us = start.elapsed().as_micros() as u64;
+                        let paused = use_abr && now_us < vid_drain_reader.load(Ordering::Relaxed);
+                        let backpressured =
+                            use_abr && video_sess.datagram_send_buffer_space() < 24 * 1024;
+                        if !paused && !backpressured {
+                            if video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
+                                sent_slices += 1;
+                            } else {
+                                send_errs += 1;
+                            }
                         }
                         sent_in_frame += 1;
                     }
@@ -570,7 +682,7 @@ async fn run_load_bench(
                     }
                 }
             } else {
-                for _ in 0..slices_per_frame {
+                for _ in 0..cur_slices {
                     if video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
                         sent_slices += 1;
                     } else {
@@ -580,6 +692,11 @@ async fn run_load_bench(
             }
         }
         let elapsed = start.elapsed().as_secs_f64();
+        // Request final VACK telemetry from server.
+        let mut vfin = [0u8; 16];
+        vfin[..4].copy_from_slice(b"VFIN");
+        let _ = video_sess.send_raw_datagram(Bytes::copy_from_slice(&vfin));
+        tokio::time::sleep(Duration::from_millis(120)).await;
         (sent_slices, send_errs, elapsed)
     });
 
@@ -591,6 +708,10 @@ async fn run_load_bench(
     let mut dropped = 0u64;
     let mut seq = 0u64;
     let mut prev_ev: Option<InputEvent> = None;
+    let mut abr = diagnose::VideoAbrV4::new(1.0, mbps);
+    let mut abr_batch: Vec<f64> = Vec::with_capacity(32);
+    let mut last_abr_tick = Instant::now();
+    let mut last_pong_at = Instant::now();
 
     while origin.elapsed() < deadline {
         seq += 1;
@@ -609,14 +730,43 @@ async fn run_load_bench(
         {
             Ok(Ok(pong)) if pong.seq == seq => {
                 let now_us = origin.elapsed().as_micros() as u64;
-                rtts_us.push(now_us.saturating_sub(pong.ts_us));
+                let rtt_us = now_us.saturating_sub(pong.ts_us);
+                rtts_us.push(rtt_us);
+                last_pong_at = Instant::now();
+                if use_abr {
+                    let rtt_ms = rtt_us as f64 / 1000.0;
+                    abr_batch.push(rtt_ms);
+                    if let Some(drain_ms) = abr.check_fast_cliff(last_pong_at, Some(rtt_ms), 0.0) {
+                        live_mbps_bits.store(abr.current_mbps.to_bits(), Ordering::Relaxed);
+                        drain_until_us.store(now_us + drain_ms * 1000, Ordering::Relaxed);
+                    }
+                }
             }
             _ => dropped += 1,
+        }
+        if use_abr && last_abr_tick.elapsed() >= Duration::from_millis(50) {
+            last_abr_tick = Instant::now();
+            let silence_ms = last_pong_at.elapsed().as_secs_f64() * 1000.0;
+            let ce = video_sess_stats.stats().path.congestion_events;
+            let next = abr.on_tick(last_abr_tick, &abr_batch, silence_ms, ce);
+            abr_batch.clear();
+            live_mbps_bits.store(next.to_bits(), Ordering::Relaxed);
         }
     }
 
     let (sent_slices, send_errs, vid_secs) = video_handle.await.unwrap();
+    if let Some(vh) = vack_handle {
+        vh.abort();
+    }
     let actual_mbps = (sent_slices as f64 * slice_bytes as f64 * 8.0) / (vid_secs * 1_000_000.0);
+    let rx_s = rx_video_slices.load(Ordering::Relaxed);
+    let rx_b = rx_video_bytes.load(Ordering::Relaxed);
+    let rx_mbps = (rx_b as f64 * 8.0) / (vid_secs * 1_000_000.0);
+    let vid_loss_pct = if sent_slices > 0 && rx_s > 0 {
+        (sent_slices.saturating_sub(rx_s) as f64 / sent_slices as f64) * 100.0
+    } else {
+        0.0
+    };
 
     rtts_us.sort_unstable();
     let len = rtts_us.len().max(1);
@@ -634,8 +784,20 @@ async fn run_load_bench(
         if split_conns { "split" } else { "shared" },
         input_tc,
         video_tc,
-        if paced { "paced" } else { "burst" }
+        if use_abr {
+            "abr"
+        } else if paced {
+            "paced"
+        } else {
+            "burst"
+        }
     );
+    if split_conns && rx_s > 0 {
+        println!(
+            "  Video RX Telemetry: {:.1} Mbps delivered ({}/{} slices, loss={:.2}%)",
+            rx_mbps, rx_s, sent_slices, vid_loss_pct
+        );
+    }
     println!(
         "  Input RTT ({} samples, dropped={}): P50={:.3}ms P95={:.3}ms P99={:.3}ms Max={:.3}ms | Est. 1-way P50={:.3}ms P99={:.3}ms",
         rtts_us.len(),
@@ -963,9 +1125,13 @@ fn main() {
                 "vo" => (TrafficClass::InteractiveVoice, TrafficClass::InteractiveVideo),
                 _ => (TrafficClass::BestEffort, TrafficClass::BestEffort),
             };
-            let paced = args.get(8).map(String::as_str) == Some("paced");
+            let pacing_arg = args.get(8).map(String::as_str).unwrap_or("burst");
+            let paced = pacing_arg == "paced";
+            let use_abr = pacing_arg == "abr";
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(run_load_bench(target, path, mbps, secs, split, input_tc, video_tc, paced));
+            rt.block_on(run_load_bench(
+                target, path, mbps, secs, split, input_tc, video_tc, paced, use_abr,
+            ));
         }
         "degrade" => {
             let rt = tokio::runtime::Runtime::new().unwrap();
