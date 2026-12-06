@@ -14,8 +14,33 @@ pub fn has_accessibility_permission() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
-/// Returns the logical desktop bounds of the primary macOS display.
+/// Returns the union logical desktop bounds across all online macOS displays
+/// (so multi-monitor setups detect the true outer Left/Right/Top/Bottom edges).
 pub fn main_display_bounds() -> DisplayBounds {
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    // SAFETY: `ids` has capacity 16 and `count` is a valid out-pointer.
+    let err = unsafe { CGGetOnlineDisplayList(16, ids.as_mut_ptr(), &mut count) };
+    if err == 0 && count > 0 {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &id in &ids[..(count as usize).min(16)] {
+            // SAFETY: `id` is a valid online `CGDirectDisplayID`.
+            let r = unsafe { CGDisplayBounds(id) };
+            min_x = min_x.min(r.origin.x);
+            min_y = min_y.min(r.origin.y);
+            max_x = max_x.max(r.origin.x + r.size.width);
+            max_y = max_y.max(r.origin.y + r.size.height);
+        }
+        return DisplayBounds {
+            x: min_x,
+            y: min_y,
+            width: (max_x - min_x).max(1.0),
+            height: (max_y - min_y).max(1.0),
+        };
+    }
     // SAFETY: `CGMainDisplayID` and `CGDisplayBounds` take value types and return a POD `CGRect`.
     let rect = unsafe { CGDisplayBounds(CGMainDisplayID()) };
     DisplayBounds {

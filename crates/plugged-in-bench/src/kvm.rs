@@ -292,6 +292,7 @@ async fn run_sender_pump(
         let streaming = streaming_flag.load(Ordering::Relaxed);
         if streaming && !was_streaming {
             let norm = f64::from_bits(edge_norm_bits.load(Ordering::Relaxed)) as f32;
+            println!("  [focus] -> STREAMING TO REMOTE (edge_norm={norm:.2})");
             let _ = ctrl
                 .lock()
                 .await
@@ -301,6 +302,7 @@ async fn run_sender_pump(
                 .await;
             was_streaming = true;
         } else if !streaming && was_streaming {
+            println!("  [focus] <- RETURNED LOCALLY");
             let rel = InputEvent::new(0, 0, InputKind::ReleaseAll, 0, 0, 0);
             let _ = sender.send_bundle(&[rel]);
             let _ = ctrl.lock().await.send(&ControlMessage::FocusLeave).await;

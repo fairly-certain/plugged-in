@@ -116,6 +116,11 @@ pub const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     pub fn CGMainDisplayID() -> CGDirectDisplayID;
+    pub fn CGGetOnlineDisplayList(
+        max_displays: u32,
+        online_displays: *mut CGDirectDisplayID,
+        display_count: *mut u32,
+    ) -> CGError;
     pub fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     pub fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> CGError;
     pub fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> CGError;

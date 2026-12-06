@@ -134,6 +134,27 @@ unsafe extern "C" fn event_tap_callback(
     let streaming = ctx.control.streaming_remote.load(Ordering::Relaxed);
 
     if !streaming {
+        // Hotkey toggle: Ctrl+Opt+Shift+S (kVK_ANSI_S = 0x01) immediately starts streaming to remote.
+        if event_type == kCGEventKeyDown {
+            // SAFETY: `event` is valid.
+            let (vk, flags) = unsafe {
+                (
+                    CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) as u16,
+                    CGEventGetFlags(event),
+                )
+            };
+            if vk == 0x01
+                && (flags & kCGEventFlagMaskControl) != 0
+                && (flags & kCGEventFlagMaskAlternate) != 0
+                && (flags & kCGEventFlagMaskShift) != 0
+            {
+                ctx.control
+                    .edge_crossed_norm_bits
+                    .store(0.5f64.to_bits(), Ordering::SeqCst);
+                ctx.control.set_streaming_remote(true);
+                return ptr::null_mut();
+            }
+        }
         // Watch only for edge-barrier breakouts when cursor is local.
         if event_type == kCGEventMouseMoved
             || event_type == kCGEventLeftMouseDragged
