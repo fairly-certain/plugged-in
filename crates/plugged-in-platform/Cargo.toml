@@ -6,6 +6,11 @@ license.workspace = true
 
 [dependencies]
 libc.workspace = true
+plugged-in-protocol = { path = "../plugged-in-protocol" }
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rtrb.workspace = true
 
 [lints]
 workspace = true

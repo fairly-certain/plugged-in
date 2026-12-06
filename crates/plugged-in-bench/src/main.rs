@@ -8,6 +8,7 @@
 //!   plugged-in-bench client <addr> [lan|tailscale] [n]    # Benchmark live peer over LAN or Tailscale
 
 mod diagnose;
+mod kvm;
 mod netem;
 mod workloads;
 
@@ -1140,6 +1141,42 @@ fn main() {
         "workloads" => {
             let rt = tokio::runtime::Runtime::new().unwrap();
             let _ = rt.block_on(workloads::run_all_workloads());
+        }
+        "kvm-probe" => {
+            kvm::run_kvm_probe();
+        }
+        "kvm-recv" => {
+            let bind: SocketAddr = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("0.0.0.0:24910")
+                .parse()
+                .expect("valid bind SocketAddr");
+            let policy = match args.get(3).map(String::as_str).unwrap_or("physical") {
+                "swap-cmd-ctrl" | "swap" => plugged_in_platform::ModifierPolicy::SwapGuiCtrl,
+                _ => plugged_in_platform::ModifierPolicy::Physical,
+            };
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(kvm::run_kvm_recv(bind, policy));
+        }
+        "kvm-send" => {
+            let target: SocketAddr = args
+                .get(2)
+                .expect("usage: plugged-in-bench kvm-send <ip:port> [lan|ts] [right|left|top|bottom]")
+                .parse()
+                .expect("valid target SocketAddr");
+            let path = match args.get(3).map(String::as_str).unwrap_or("lan") {
+                "tailscale" | "ts" => PathKind::Tailscale,
+                _ => PathKind::DirectLan,
+            };
+            let edge = match args.get(4).map(String::as_str).unwrap_or("right") {
+                "left" => plugged_in_protocol::Edge::Left,
+                "top" => plugged_in_protocol::Edge::Top,
+                "bottom" => plugged_in_protocol::Edge::Bottom,
+                _ => plugged_in_protocol::Edge::Right,
+            };
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(kvm::run_kvm_send(target, path, edge));
         }
         "diagnose" => {
             let rt = tokio::runtime::Runtime::new().unwrap();
