@@ -7,11 +7,17 @@ license.workspace = true
 [dependencies]
 plugged-in-media = { path = "../plugged-in-media" }
 thiserror.workspace = true
-wgpu = { version = "30.0.2", default-features = false, features = ["metal", "vulkan", "wgsl"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["wgsl"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-io-surface = "0.3.2"
 objc2-metal = { version = "0.3.2", features = ["MTLDevice", "MTLTexture", "MTLPixelFormat", "MTLResource", "MTLAllocation", "objc2-io-surface"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["metal", "wgsl"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
+libc.workspace = true
+wgpu = { version = "30.0.2", default-features = false, features = ["vulkan", "wgsl"] }
 
 [dev-dependencies]
 tokio.workspace = true

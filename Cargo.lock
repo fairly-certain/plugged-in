@@ -1009,8 +1009,11 @@ version = "0.1.0"
 name = "plugged-in-media"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "bytes",
  "libc",
+ "libloading",
+ "objc2",
  "thiserror",
 ]
 
@@ -1065,6 +1068,8 @@ version = "0.1.0"
 name = "plugged-in-wgpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
+ "libc",
  "objc2-io-surface",
  "objc2-metal",
  "plugged-in-media",

@@ -775,8 +775,24 @@ unsafe extern "C" fn vt_decode_callback(
             status,
         })
     } else {
-        // SAFETY: `image_buffer` is a valid non-null `CVPixelBufferRef` for the callback's duration.
-        Ok(unsafe { MacPixelBuffer::from_retained(image_buffer) })
+        // SAFETY: `image_buffer` is a valid non-null `CVPixelBufferRef` for the callback's duration;
+        // explicitly tag BT.709 matrix & transfer so downstream viewers (e.g. Rune `NativeSurface`)
+        // never guess BT.601 on <=576p resolutions.
+        unsafe {
+            ffi::CVBufferSetAttachment(
+                image_buffer,
+                ffi::kCVImageBufferYCbCrMatrixKey,
+                ffi::kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                ffi::kCVAttachmentMode_ShouldPropagate,
+            );
+            ffi::CVBufferSetAttachment(
+                image_buffer,
+                ffi::kCVImageBufferTransferFunctionKey,
+                ffi::kCVImageBufferTransferFunction_ITU_R_709_2,
+                ffi::kCVAttachmentMode_ShouldPropagate,
+            );
+            Ok(MacPixelBuffer::from_retained(image_buffer))
+        }
     };
     if let Ok(mut guard) = ctx.last_frame.lock() {
         *guard = Some(res);

@@ -3,9 +3,16 @@
 
 use std::ffi::{CString, c_char, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+use block2::RcBlock;
+use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 
 use crate::macos::codec::MacPixelBuffer;
 use crate::macos::ffi;
+use crate::now_monotonic_us;
 use crate::types::{ColorMatrix, MediaError, PixelFormat};
 
 #[repr(C)]
@@ -341,7 +348,7 @@ impl Default for MacCaptureConfig {
             height: 1080,
             fps: 60,
             shows_cursor: false, // Hardware cursor separation (Parsec model)
-            queue_depth: 3,
+            queue_depth: 5,      // 5 surfaces prevents SCK pool starvation while retaining last-complete frame
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
             display_id: None,
@@ -458,6 +465,700 @@ pub fn preflight_screen_capture(cfg: MacCaptureConfig) -> Result<MacCaptureConfi
     Ok(cfg)
 }
 
+/// Captured live frame delivered by [`MacScreenCapturer`] (`ScreenCaptureKit` zero-copy `IOSurface`).
+pub struct CapturedMacFrame {
+    pub pixel_buffer: MacPixelBuffer,
+    pub capture_ts_us: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Live capture telemetry counters for [`MacScreenCapturer`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MacCaptureStats {
+    pub frames_captured: u64,
+    pub idle_frames_skipped: u64,
+    pub frames_overwritten: u64,
+    pub stopped: bool,
+}
+
+struct ScStreamSharedState {
+    stopping: AtomicBool,
+    stopped: AtomicBool,
+    frames_captured: AtomicU64,
+    idle_frames_skipped: AtomicU64,
+    frames_overwritten: AtomicU64,
+    latest: Mutex<Option<CapturedMacFrame>>,
+    last_complete: Mutex<Option<MacPixelBuffer>>,
+    notify_cv: Condvar,
+    stop_error: Mutex<Option<String>>,
+    on_frame: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl ScStreamSharedState {
+    fn new(on_frame: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self {
+            stopping: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            frames_captured: AtomicU64::new(0),
+            idle_frames_skipped: AtomicU64::new(0),
+            frames_overwritten: AtomicU64::new(0),
+            latest: Mutex::new(None),
+            last_complete: Mutex::new(None),
+            notify_cv: Condvar::new(),
+            stop_error: Mutex::new(None),
+            on_frame: Mutex::new(on_frame),
+        }
+    }
+}
+
+unsafe extern "C" fn sc_output_did_output_sample(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _stream: *mut c_void,
+    sample_buffer: ffi::CMSampleBufferRef,
+    output_type: isize,
+) {
+    // SCStreamOutputTypeScreen == 0; ignore audio callbacks.
+    if output_type != 0 || this.is_null() || sample_buffer.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a live `PluggedInScStreamOutput` whose `_state` ivar points to the
+    // live `Arc<ScStreamSharedState>` until after `dispatch_sync_f` in Drop.
+    let state_ptr = unsafe {
+        let obj = &*this;
+        let ivar = obj
+            .class()
+            .instance_variable(c"_state")
+            .expect("_state ivar exists");
+        *ivar.load::<*mut c_void>(obj)
+    };
+    if state_ptr.is_null() {
+        return;
+    }
+    // SAFETY: Borrowed reference to live `ScStreamSharedState` owned by `MacScreenCapturer`.
+    let state = unsafe { &*(state_ptr as *const ScStreamSharedState) };
+    if state.stopping.load(Ordering::Relaxed) {
+        return;
+    }
+
+    // SAFETY: `sample_buffer` is a valid `CMSampleBufferRef` for the duration of this callback.
+    match unsafe { extract_sc_pixel_buffer(sample_buffer) } {
+        Ok(Some(pb)) => {
+            let ts = now_monotonic_us();
+            let frame = CapturedMacFrame {
+                width: pb.width(),
+                height: pb.height(),
+                pixel_buffer: pb.clone(),
+                capture_ts_us: ts,
+            };
+            if let Ok(mut lc) = state.last_complete.lock() {
+                *lc = Some(pb);
+            }
+            if let Ok(mut slot) = state.latest.lock() {
+                if slot.is_some() {
+                    state.frames_overwritten.fetch_add(1, Ordering::Relaxed);
+                }
+                *slot = Some(frame);
+                state.frames_captured.fetch_add(1, Ordering::Relaxed);
+                state.notify_cv.notify_one();
+            }
+            let wake = state
+                .on_frame
+                .lock()
+                .ok()
+                .and_then(|cb_guard| cb_guard.clone());
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+        Ok(None) => {
+            state.idle_frames_skipped.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) => {
+            state.stopped.store(true, Ordering::Release);
+            if let Ok(mut err) = state.stop_error.lock() {
+                *err = Some(e.to_string());
+            }
+            state.notify_cv.notify_all();
+        }
+    }
+}
+
+unsafe extern "C" fn sc_delegate_did_stop(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _stream: *mut c_void,
+    error: *mut c_void,
+) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a live `PluggedInScStreamOutput` whose `_state` ivar points to `ScStreamSharedState`.
+    let state_ptr = unsafe {
+        let obj = &*this;
+        let ivar = obj
+            .class()
+            .instance_variable(c"_state")
+            .expect("_state ivar exists");
+        *ivar.load::<*mut c_void>(obj)
+    };
+    if state_ptr.is_null() {
+        return;
+    }
+    // SAFETY: Borrowed reference to live `ScStreamSharedState`.
+    let state = unsafe { &*(state_ptr as *const ScStreamSharedState) };
+    state.stopped.store(true, Ordering::Release);
+    if !error.is_null()
+        && let Ok(mut err) = state.stop_error.lock()
+    {
+        *err = Some("ScreenCaptureKit stream stopped by macOS".into());
+    }
+    state.notify_cv.notify_all();
+}
+
+unsafe extern "C" fn sc_output_dealloc(this: *mut AnyObject, _cmd: Sel) {
+    if this.is_null() {
+        return;
+    }
+    #[repr(C)]
+    struct ObjcSuper {
+        receiver: *mut c_void,
+        super_class: *const c_void,
+    }
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSendSuper();
+    }
+    // SAFETY: Reclaims the `Arc<ScStreamSharedState>` owned by this Obj-C instance exactly once
+    // when Obj-C refcount hits 0 (after every GCD/SCK callback finishes), then invokes `[super dealloc]`.
+    unsafe {
+        let obj = &mut *this;
+        let ivar = obj
+            .class()
+            .instance_variable(c"_state")
+            .expect("_state ivar exists");
+        let slot = ivar.load_mut::<*mut c_void>(obj);
+        let state_ptr = *slot;
+        *slot = ptr::null_mut();
+        if !state_ptr.is_null() {
+            drop(Arc::from_raw(state_ptr as *const ScStreamSharedState));
+        }
+        let super_cls = AnyClass::get(c"NSObject").expect("NSObject class");
+        let mut sup = ObjcSuper {
+            receiver: this.cast(),
+            super_class: (super_cls as *const AnyClass).cast(),
+        };
+        let msg_super: unsafe extern "C" fn(*mut ObjcSuper, *mut c_void) =
+            std::mem::transmute(objc_msgSendSuper as *const c_void);
+        msg_super(&mut sup, sel_registerName(c"dealloc".as_ptr()));
+    }
+}
+
+fn sc_output_class() -> &'static AnyClass {
+    static CLS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLS.get_or_init(|| {
+        let super_cls = AnyClass::get(c"NSObject").expect("NSObject class");
+        let mut builder =
+            ClassBuilder::new(c"PluggedInScStreamOutput", super_cls).expect("unique Obj-C class");
+        builder.add_ivar::<*mut c_void>(c"_state");
+        // SAFETY: Method signatures match `SCStreamOutput`, `SCStreamDelegate`, and `NSObject::dealloc`.
+        unsafe {
+            builder.add_method(
+                Sel::register(c"stream:didOutputSampleBuffer:ofType:"),
+                sc_output_did_output_sample
+                    as unsafe extern "C" fn(
+                        *mut AnyObject,
+                        Sel,
+                        *mut c_void,
+                        ffi::CMSampleBufferRef,
+                        isize,
+                    ),
+            );
+            builder.add_method(
+                Sel::register(c"stream:didStopWithError:"),
+                sc_delegate_did_stop
+                    as unsafe extern "C" fn(*mut AnyObject, Sel, *mut c_void, *mut c_void),
+            );
+            builder.add_method(
+                Sel::register(c"dealloc"),
+                sc_output_dealloc as unsafe extern "C" fn(*mut AnyObject, Sel),
+            );
+        }
+        builder.register()
+    })
+}
+
+/// Full live macOS `ScreenCaptureKit` (`SCStream`) zero-copy `IOSurface` capturer.
+///
+/// Delivers latest-wins `420f`/`420v` `MacPixelBuffer`s directly from WindowServer while
+/// skipping `SCFrameStatus::Idle` frames (`0.00 Mbps` on static screens). The Obj-C delegate
+/// owns its own `Arc<ScStreamSharedState>` reclaimed in `dealloc`, preventing use-after-free
+/// even if macOS delivers a late callback or `stopCapture` times out.
+pub struct MacScreenCapturer {
+    stream: *mut c_void,
+    output_obj: *mut c_void,
+    queue: *mut c_void,
+    state: Arc<ScStreamSharedState>,
+    cfg: MacCaptureConfig,
+}
+
+// SAFETY: Owns retained Obj-C `SCStream` + delegate + serial GCD queue; callbacks synchronize
+// exclusively through `Arc<ScStreamSharedState>` and drain via `dispatch_sync_f` in `Drop`.
+unsafe impl Send for MacScreenCapturer {}
+
+impl MacScreenCapturer {
+    /// Start a live `ScreenCaptureKit` `SCStream` targeting `cfg.display_id` (or main display).
+    pub fn start(
+        cfg: MacCaptureConfig,
+        on_frame: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, MediaError> {
+        objc2::rc::autoreleasepool(|_| Self::start_inner(cfg, on_frame))
+    }
+
+    fn start_inner(
+        cfg: MacCaptureConfig,
+        on_frame: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, MediaError> {
+        let cfg = preflight_screen_capture(cfg)?;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGMainDisplayID() -> u32;
+            static kCGColorSpaceSRGB: ffi::CFStringRef;
+        }
+        #[link(name = "ScreenCaptureKit", kind = "framework")]
+        unsafe extern "C" {}
+        #[link(name = "Foundation", kind = "framework")]
+        unsafe extern "C" {}
+        #[link(name = "objc", kind = "dylib")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        unsafe extern "C" {
+            fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+            fn dispatch_release(obj: *mut c_void);
+        }
+
+        // Ensure headless/CLI processes initialize a CoreGraphics connection before `SCShareableContent`.
+        // SAFETY: Read-only CoreGraphics display ID query.
+        let main_display_id = unsafe { CGMainDisplayID() };
+        let target_display_id = cfg.display_id.unwrap_or(main_display_id);
+
+        // SAFETY: Official ScreenCaptureKit + Foundation + libdispatch runtime calls with exact
+        // arm64 integer widths (`usize` for width/height, `isize` for queueDepth/outputType, `u32`
+        // for OSType pixelFormat, `bool` for showsCursor, `CMTime` by value).
+        unsafe {
+            let sel_alloc = sel_registerName(c"alloc".as_ptr());
+            let sel_init = sel_registerName(c"init".as_ptr());
+            let sel_retain = sel_registerName(c"retain".as_ptr());
+            let sel_release = sel_registerName(c"release".as_ptr());
+
+            let msg_0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_u32: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32 =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_usize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_idx: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_set_usize: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_set_isize: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_set_u32: unsafe extern "C" fn(*mut c_void, *mut c_void, u32) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_set_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, bool) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_set_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_set_cmtime: unsafe extern "C" fn(*mut c_void, *mut c_void, ffi::CMTime) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+
+            let cls_content = objc_getClass(c"SCShareableContent".as_ptr());
+            let cls_filter = objc_getClass(c"SCContentFilter".as_ptr());
+            let cls_sc_cfg = objc_getClass(c"SCStreamConfiguration".as_ptr());
+            let cls_stream = objc_getClass(c"SCStream".as_ptr());
+            let cls_array = objc_getClass(c"NSArray".as_ptr());
+            if cls_content.is_null()
+                || cls_filter.is_null()
+                || cls_sc_cfg.is_null()
+                || cls_stream.is_null()
+                || cls_array.is_null()
+            {
+                return Err(MediaError::Unavailable(
+                    "ScreenCaptureKit runtime classes unavailable".into(),
+                ));
+            }
+
+            // Retry up to ~1s so a freshly attached `MacVirtualDisplay` appears in `SCShareableContent`.
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            let sc_display: *mut c_void = loop {
+                let (tx, rx) = mpsc::sync_channel::<Result<usize, String>>(1);
+                let block = RcBlock::new(move |content: *mut c_void, error: *mut c_void| {
+                    if !error.is_null() || content.is_null() {
+                        let _ = tx.send(Err("SCShareableContent returned error or nil".into()));
+                        return;
+                    }
+                    let displays = msg_0(content, sel_registerName(c"displays".as_ptr()));
+                    let count = if displays.is_null() {
+                        0
+                    } else {
+                        msg_usize(displays, sel_registerName(c"count".as_ptr()))
+                    };
+                    let mut chosen: *mut c_void = ptr::null_mut();
+                    for idx in 0..count {
+                        let d = msg_idx(displays, sel_registerName(c"objectAtIndex:".as_ptr()), idx);
+                        if d.is_null() {
+                            continue;
+                        }
+                        let did = msg_u32(d, sel_registerName(c"displayID".as_ptr()));
+                        if did == target_display_id {
+                            chosen = d;
+                            break;
+                        }
+                        if chosen.is_null() && cfg.display_id.is_none() {
+                            chosen = d;
+                        }
+                    }
+                    if !chosen.is_null() {
+                        let _ = msg_0(chosen, sel_retain);
+                    }
+                    if tx.send(Ok(chosen as usize)).is_err() && !chosen.is_null() {
+                        msg_void(chosen, sel_release);
+                    }
+                });
+
+                let msg_get_content: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    bool,
+                    bool,
+                    *const c_void,
+                ) = std::mem::transmute(objc_msgSend as *const c_void);
+                msg_get_content(
+                    cls_content,
+                    sel_registerName(
+                        c"getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"
+                            .as_ptr(),
+                    ),
+                    false,
+                    true,
+                    (&*block as *const block2::Block<_>).cast::<c_void>(),
+                );
+
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(ptr_val)) if ptr_val != 0 => {
+                        break ptr_val as *mut c_void;
+                    }
+                    Ok(Ok(_)) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    Ok(Ok(_)) => {
+                        return Err(MediaError::Unavailable(format!(
+                            "SCDisplay not found for display_id={target_display_id}"
+                        )));
+                    }
+                    Ok(Err(e)) => return Err(MediaError::PermissionDenied(e)),
+                    Err(_) => {
+                        return Err(MediaError::Unavailable(
+                            "SCShareableContent timed out after 5s".into(),
+                        ));
+                    }
+                }
+            };
+
+            let empty_arr = msg_0(cls_array, sel_registerName(c"array".as_ptr()));
+            let msg_init_filter: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+            let filter = msg_init_filter(
+                msg_0(cls_filter, sel_alloc),
+                sel_registerName(c"initWithDisplay:excludingWindows:".as_ptr()),
+                sc_display,
+                empty_arr,
+            );
+            msg_void(sc_display, sel_release);
+            if filter.is_null() {
+                return Err(MediaError::Unavailable(
+                    "SCContentFilter initWithDisplay failed".into(),
+                ));
+            }
+
+            let sc_cfg = msg_0(msg_0(cls_sc_cfg, sel_alloc), sel_init);
+            let pix_fmt = match cfg.matrix {
+                ColorMatrix::Bt709Full => ffi::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                ColorMatrix::Bt709Video => ffi::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            };
+            msg_set_usize(sc_cfg, sel_registerName(c"setWidth:".as_ptr()), cfg.width as usize);
+            msg_set_usize(sc_cfg, sel_registerName(c"setHeight:".as_ptr()), cfg.height as usize);
+            msg_set_u32(sc_cfg, sel_registerName(c"setPixelFormat:".as_ptr()), pix_fmt);
+            msg_set_bool(
+                sc_cfg,
+                sel_registerName(c"setShowsCursor:".as_ptr()),
+                cfg.shows_cursor,
+            );
+            msg_set_isize(
+                sc_cfg,
+                sel_registerName(c"setQueueDepth:".as_ptr()),
+                cfg.queue_depth.clamp(3, 8) as isize,
+            );
+            msg_set_cmtime(
+                sc_cfg,
+                sel_registerName(c"setMinimumFrameInterval:".as_ptr()),
+                ffi::CMTime::new(1, cfg.fps.max(1) as i32),
+            );
+            msg_set_ptr(
+                sc_cfg,
+                sel_registerName(c"setColorMatrix:".as_ptr()),
+                ffi::kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            );
+            msg_set_ptr(
+                sc_cfg,
+                sel_registerName(c"setColorSpaceName:".as_ptr()),
+                kCGColorSpaceSRGB,
+            );
+
+            let state = Arc::new(ScStreamSharedState::new(on_frame));
+            let state_raw = Arc::into_raw(Arc::clone(&state));
+
+            let out_cls = sc_output_class();
+            let output_obj = msg_0(
+                msg_0((out_cls as *const AnyClass).cast_mut().cast(), sel_alloc),
+                sel_init,
+            );
+            let ivar = out_cls
+                .instance_variable(c"_state")
+                .expect("_state ivar exists");
+            *ivar.load_mut::<*mut c_void>(&mut *output_obj.cast::<AnyObject>()) =
+                state_raw as *mut c_void;
+
+            let msg_init_stream: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+            let stream = msg_init_stream(
+                msg_0(cls_stream, sel_alloc),
+                sel_registerName(c"initWithFilter:configuration:delegate:".as_ptr()),
+                filter,
+                sc_cfg,
+                output_obj,
+            );
+            msg_void(filter, sel_release);
+            msg_void(sc_cfg, sel_release);
+            if stream.is_null() {
+                msg_void(output_obj, sel_release);
+                return Err(MediaError::Unavailable("SCStream init failed".into()));
+            }
+
+            let queue = dispatch_queue_create(
+                c"com.fairlycertain.pluggedin.sck".as_ptr(),
+                ptr::null(),
+            );
+            let mut ns_err: *mut c_void = ptr::null_mut();
+            let msg_add_out: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                isize,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> bool = std::mem::transmute(objc_msgSend as *const c_void);
+            let added = msg_add_out(
+                stream,
+                sel_registerName(c"addStreamOutput:type:sampleHandlerQueue:error:".as_ptr()),
+                output_obj,
+                0, // SCStreamOutputTypeScreen
+                queue,
+                &mut ns_err,
+            );
+            if !added {
+                dispatch_release(queue);
+                msg_void(stream, sel_release);
+                msg_void(output_obj, sel_release);
+                return Err(MediaError::Unavailable(
+                    "SCStream addStreamOutput failed".into(),
+                ));
+            }
+
+            let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let start_block = RcBlock::new(move |err: *mut c_void| {
+                if err.is_null() {
+                    let _ = start_tx.send(Ok(()));
+                } else {
+                    let _ = start_tx.send(Err("SCStream startCapture failed".into()));
+                }
+            });
+            let msg_start: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            msg_start(
+                stream,
+                sel_registerName(c"startCaptureWithCompletionHandler:".as_ptr()),
+                (&*start_block as *const block2::Block<_>).cast::<c_void>(),
+            );
+
+            match start_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(Self {
+                    stream,
+                    output_obj,
+                    queue,
+                    state,
+                    cfg,
+                }),
+                Ok(Err(e)) => {
+                    // `output_obj`'s `dealloc` owns `state_raw`; releasing `stream` + `output_obj`
+                    // after setting `stopping` guarantees zero UAF even if a late callback fires.
+                    let capturer = Self {
+                        stream,
+                        output_obj,
+                        queue,
+                        state,
+                        cfg,
+                    };
+                    drop(capturer);
+                    Err(MediaError::PermissionDenied(e))
+                }
+                Err(_) => {
+                    let capturer = Self {
+                        stream,
+                        output_obj,
+                        queue,
+                        state,
+                        cfg,
+                    };
+                    drop(capturer);
+                    Err(MediaError::Unavailable(
+                        "SCStream startCapture timed out after 5s".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Take the latest captured zero-copy `IOSurface` frame (non-blocking, latest-wins).
+    pub fn try_recv(&self) -> Option<CapturedMacFrame> {
+        self.state.latest.lock().ok()?.take()
+    }
+
+    /// Wait up to `timeout` for the next non-idle captured frame (spurious-wakeup safe).
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<CapturedMacFrame> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.latest.lock().ok()?;
+        loop {
+            if let Some(frame) = guard.take() {
+                return Some(frame);
+            }
+            if self.state.stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            let rem = deadline.checked_duration_since(Instant::now())?;
+            let (next_guard, res) = self.state.notify_cv.wait_timeout(guard, rem).ok()?;
+            guard = next_guard;
+            if res.timed_out() {
+                return guard.take();
+            }
+        }
+    }
+
+    /// Clone the last complete `MacPixelBuffer` so a late joiner or IDR request can re-encode
+    /// immediately even while the screen is static (`SCFrameStatus::Idle`).
+    pub fn last_complete_frame(&self) -> Option<MacPixelBuffer> {
+        self.state.last_complete.lock().ok()?.clone()
+    }
+
+    pub fn stats(&self) -> MacCaptureStats {
+        MacCaptureStats {
+            frames_captured: self.state.frames_captured.load(Ordering::Relaxed),
+            idle_frames_skipped: self.state.idle_frames_skipped.load(Ordering::Relaxed),
+            frames_overwritten: self.state.frames_overwritten.load(Ordering::Relaxed),
+            stopped: self.state.stopped.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn config(&self) -> MacCaptureConfig {
+        self.cfg
+    }
+}
+
+impl Drop for MacScreenCapturer {
+    fn drop(&mut self) {
+        self.state.stopping.store(true, Ordering::SeqCst);
+
+        #[link(name = "objc", kind = "dylib")]
+        unsafe extern "C" {
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        unsafe extern "C" {
+            fn dispatch_release(obj: *mut c_void);
+        }
+
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: Stop the stream, remove output, and release our retained Obj-C + dispatch
+            // handles. `output_obj`'s `dealloc` reclaims the `Arc<ScStreamSharedState>` only once
+            // SCK/GCD drop their final reference — zero UAF and zero deadlock even if dropped from
+            // inside `on_frame`.
+            unsafe {
+                let sel_release = sel_registerName(c"release".as_ptr());
+                let msg_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+
+                if !self.stream.is_null() {
+                    let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+                    let stop_block = RcBlock::new(move |_err: *mut c_void| {
+                        let _ = stop_tx.send(());
+                    });
+                    let msg_stop: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    msg_stop(
+                        self.stream,
+                        sel_registerName(c"stopCaptureWithCompletionHandler:".as_ptr()),
+                        (&*stop_block as *const block2::Block<_>).cast::<c_void>(),
+                    );
+                    let _ = stop_rx.recv_timeout(Duration::from_secs(2));
+
+                    let mut ns_err: *mut c_void = ptr::null_mut();
+                    let msg_rem: unsafe extern "C" fn(
+                        *mut c_void,
+                        *mut c_void,
+                        *mut c_void,
+                        isize,
+                        *mut *mut c_void,
+                    ) -> bool = std::mem::transmute(objc_msgSend as *const c_void);
+                    let _ = msg_rem(
+                        self.stream,
+                        sel_registerName(c"removeStreamOutput:type:error:".as_ptr()),
+                        self.output_obj,
+                        0,
+                        &mut ns_err,
+                    );
+                }
+
+                if !self.queue.is_null() {
+                    dispatch_release(self.queue);
+                }
+                if !self.stream.is_null() {
+                    msg_void(self.stream, sel_release);
+                }
+                if !self.output_obj.is_null() {
+                    msg_void(self.output_obj, sel_release);
+                }
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,6 +1200,18 @@ mod tests {
         let res = preflight_screen_capture(MacCaptureConfig::default());
         if has_screen_capture_permission() {
             assert!(res.is_ok());
+        } else {
+            assert!(matches!(res, Err(MediaError::PermissionDenied(_))));
+        }
+    }
+
+    #[test]
+    fn sc_capturer_respects_tcc_or_captures_cleanly() {
+        let res = MacScreenCapturer::start(MacCaptureConfig::default(), None);
+        if has_screen_capture_permission() {
+            let cap = res.expect("start SCStream when Screen Recording TCC is granted");
+            let _ = cap.recv_timeout(Duration::from_millis(500));
+            drop(cap);
         } else {
             assert!(matches!(res, Err(MediaError::PermissionDenied(_))));
         }

@@ -7,10 +7,12 @@
 
 #[cfg(target_os = "macos")]
 mod macos_iosurface;
+#[cfg(target_os = "linux")]
+mod linux_dmabuf;
 
 use std::sync::mpsc;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::FrameBacking;
 use plugged_in_media::{ColorMatrix, MediaError, Nv12PlanesRef, PixelFormat, VideoFrame, now_monotonic_us};
 use thiserror::Error;
@@ -88,6 +90,12 @@ pub struct Nv12Renderer {
     bind_group: Option<wgpu::BindGroup>,
     #[cfg(target_os = "macos")]
     retained_pb: Option<plugged_in_media::macos::MacPixelBuffer>,
+    #[cfg(target_os = "linux")]
+    dmabuf_cache: linux_dmabuf::DmabufImportCache,
+    #[cfg(target_os = "linux")]
+    retained_dmabuf: Option<plugged_in_media::linux::LinuxDmabufFrame>,
+    #[cfg(target_os = "linux")]
+    active_dmabuf_bg: Option<wgpu::BindGroup>,
 }
 
 impl Nv12Renderer {
@@ -197,6 +205,12 @@ impl Nv12Renderer {
             bind_group: None,
             #[cfg(target_os = "macos")]
             retained_pb: None,
+            #[cfg(target_os = "linux")]
+            dmabuf_cache: linux_dmabuf::DmabufImportCache::default(),
+            #[cfg(target_os = "linux")]
+            retained_dmabuf: None,
+            #[cfg(target_os = "linux")]
+            active_dmabuf_bg: None,
         }
     }
 
@@ -217,25 +231,23 @@ impl Nv12Renderer {
         self.last_matrix = Some(matrix);
     }
 
-    fn make_bind_group(
+    fn make_bind_group_from_views(
         &self,
         device: &wgpu::Device,
-        y_tex: &wgpu::Texture,
-        uv_tex: &wgpu::Texture,
+        y_view: &wgpu::TextureView,
+        uv_view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("plugged-in-nv12-bg"),
             layout: &self.bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&y_view),
+                    resource: wgpu::BindingResource::TextureView(y_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                    resource: wgpu::BindingResource::TextureView(uv_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -247,6 +259,17 @@ impl Nv12Renderer {
                 },
             ],
         })
+    }
+
+    fn make_bind_group(
+        &self,
+        device: &wgpu::Device,
+        y_tex: &wgpu::Texture,
+        uv_tex: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.make_bind_group_from_views(device, &y_view, &uv_view)
     }
 
     fn ensure_textures(
@@ -336,6 +359,51 @@ impl Nv12Renderer {
             return Ok(true);
         }
 
+        #[cfg(target_os = "linux")]
+        if let FrameBacking::LinuxDmabuf(dmabuf) = &frame.backing {
+            let bgl = &self.bind_group_layout;
+            let sampler = &self.sampler;
+            let uniform_buf = &self.uniform_buf;
+            let (bg, _cache_hit) = self
+                .dmabuf_cache
+                .get_or_import(device, dmabuf, |y_view, uv_view| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("plugged-in-dmabuf-nv12-bg"),
+                        layout: bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(y_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(uv_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: uniform_buf.as_entire_binding(),
+                            },
+                        ],
+                    })
+                })
+                .map_err(MediaError::Unavailable)?;
+            let bg = bg.clone();
+            self.dims = (frame.width, frame.height, frame.pixel_format);
+            self.active_dmabuf_bg = Some(bg);
+            self.retained_dmabuf = Some(dmabuf.clone());
+            return Ok(true);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.active_dmabuf_bg = None;
+            self.retained_dmabuf = None;
+        }
+
         frame.with_nv12_planes(|planes| {
             self.upload_nv12(device, queue, planes);
         })?;
@@ -386,13 +454,31 @@ impl Nv12Renderer {
         );
     }
 
+    /// Release any GPU-pinned backing frame (`IOSurface` / `DMA-BUF`) after GPU submission completes
+    /// so upstream hardware decoder buffer pools never starve.
+    pub fn release_retained_frame(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.retained_pb = None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.retained_dmabuf = None;
+        }
+    }
+
     /// Encode the NV12 → RGB fullscreen render pass into `target_view`.
     pub fn encode_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
     ) {
-        let Some(bg) = self.bind_group.as_ref() else {
+        #[cfg(target_os = "linux")]
+        let bg_opt = self.active_dmabuf_bg.as_ref().or(self.bind_group.as_ref());
+        #[cfg(not(target_os = "linux"))]
+        let bg_opt = self.bind_group.as_ref();
+
+        let Some(bg) = bg_opt else {
             return;
         };
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -456,11 +542,14 @@ impl HeadlessVideoRenderer {
 
         let info = adapter.get_info();
         let mut required_features = wgpu::Features::empty();
-        if adapter
-            .features()
-            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
-        {
-            required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        for optional_feat in [
+            wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+            wgpu::Features::TEXTURE_FORMAT_NV12,
+            wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
+        ] {
+            if adapter.features().contains(optional_feat) {
+                required_features |= optional_feat;
+            }
         }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -556,6 +645,7 @@ impl HeadlessVideoRenderer {
             timeout: None,
         });
         let t_done = now_monotonic_us();
+        self.nv12.release_retained_frame();
 
         Ok(GpuRenderTiming {
             upload_and_submit_us: t_sub.saturating_sub(t0),

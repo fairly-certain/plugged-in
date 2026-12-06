@@ -143,6 +143,9 @@ pub enum FrameBacking {
     /// macOS GPU-resident, Metal-compatible `IOSurface`-backed `CVPixelBuffer`.
     #[cfg(target_os = "macos")]
     MacPixelBuffer(crate::macos::MacPixelBuffer),
+    /// Linux GPU-resident `DMA-BUF` surface exported by VA-API hardware decode.
+    #[cfg(target_os = "linux")]
+    LinuxDmabuf(crate::linux::LinuxDmabufFrame),
 }
 
 impl std::fmt::Debug for FrameBacking {
@@ -160,6 +163,14 @@ impl std::fmt::Debug for FrameBacking {
                 .field("width", &pb.width())
                 .field("height", &pb.height())
                 .field("has_iosurface", &pb.has_iosurface())
+                .finish(),
+            #[cfg(target_os = "linux")]
+            Self::LinuxDmabuf(dma) => f
+                .debug_struct("LinuxDmabuf")
+                .field("width", &dma.width)
+                .field("height", &dma.height)
+                .field("modifier", &format_args!("{:#x}", dma.drm_modifier))
+                .field("planes", &dma.num_planes)
                 .finish(),
         }
     }
@@ -187,6 +198,10 @@ impl VideoFrame {
             FrameBacking::CpuNv12(buf) => Ok(f(buf.planes())),
             #[cfg(target_os = "macos")]
             FrameBacking::MacPixelBuffer(pb) => pb.with_nv12_read(self.pixel_format, self.matrix, f),
+            #[cfg(target_os = "linux")]
+            FrameBacking::LinuxDmabuf(_) => Err(MediaError::Unavailable(
+                "LinuxDmabuf is GPU-resident; import via Vulkan DMA-BUF".into(),
+            )),
         }
     }
 
@@ -196,6 +211,8 @@ impl VideoFrame {
             FrameBacking::CpuNv12(_) => false,
             #[cfg(target_os = "macos")]
             FrameBacking::MacPixelBuffer(pb) => pb.has_iosurface(),
+            #[cfg(target_os = "linux")]
+            FrameBacking::LinuxDmabuf(_) => true,
         }
     }
 }
@@ -361,6 +378,103 @@ impl EncodedFrame {
         }
         Ok(())
     }
+
+    /// Parse an Annex-B (`00 00 00 01` or `00 00 01`) HEVC Access Unit (e.g. from Linux VA-API
+    /// `vah265enc ! h265parse`) into an [`EncodedFrame`] with extracted `HevcParamSets` (VPS/SPS/PPS)
+    /// and 4-byte big-endian HVCC length-prefixed NALUs (stripping AUD NALUs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_annex_b(
+        annex_b: &[u8],
+        frame_id: u32,
+        capture_ts_us: u64,
+        encode_done_us: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, MediaError> {
+        let mut vps = Vec::new();
+        let mut sps = Vec::new();
+        let mut pps = Vec::new();
+        let mut hvcc_payload = Vec::with_capacity(annex_b.len() + 32);
+        let mut is_keyframe = false;
+
+        let mut i = 0usize;
+        let len = annex_b.len();
+        let find_start_code = |data: &[u8], mut pos: usize| -> Option<(usize, usize)> {
+            while pos + 3 <= data.len() {
+                if data[pos] == 0 && data[pos + 1] == 0 {
+                    if pos + 3 < data.len() && data[pos + 2] == 0 && data[pos + 3] == 1 {
+                        return Some((pos, 4));
+                    }
+                    if data[pos + 2] == 1 {
+                        return Some((pos, 3));
+                    }
+                }
+                pos += 1;
+            }
+            None
+        };
+
+        while let Some((sc_pos, sc_len)) = find_start_code(annex_b, i) {
+            let nalu_start = sc_pos + sc_len;
+            let nalu_end = find_start_code(annex_b, nalu_start)
+                .map(|(next_pos, _)| next_pos)
+                .unwrap_or(len);
+            if nalu_start < nalu_end {
+                let nalu = &annex_b[nalu_start..nalu_end];
+                let nal_type = (nalu[0] >> 1) & 0x3F;
+                match nal_type {
+                    32 => {
+                        vps.clear();
+                        vps.extend_from_slice(nalu);
+                    }
+                    33 => {
+                        sps.clear();
+                        sps.extend_from_slice(nalu);
+                    }
+                    34 => {
+                        pps.clear();
+                        pps.extend_from_slice(nalu);
+                    }
+                    35 => {
+                        // Strip Access Unit Delimiter (AUD) for HVCC wire format.
+                    }
+                    _ => {
+                        // HEVC IRAP (BLA/IDR/CRA) NAL unit types are 16..=21.
+                        if (16..=21).contains(&nal_type) {
+                            is_keyframe = true;
+                        }
+                        hvcc_payload.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+                        hvcc_payload.extend_from_slice(nalu);
+                    }
+                }
+            }
+            i = nalu_end;
+        }
+
+        if hvcc_payload.is_empty() {
+            return Err(MediaError::InvalidBitstream(
+                "Annex-B HEVC access unit contained no slice NALUs".into(),
+            ));
+        }
+
+        let param_sets = if !vps.is_empty() && !sps.is_empty() && !pps.is_empty() {
+            Some(HevcParamSets { vps, sps, pps })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            frame_id,
+            capture_ts_us,
+            encode_done_us,
+            width,
+            height,
+            codec: VideoCodec::Hevc,
+            is_keyframe,
+            param_sets,
+            hvcc_payload,
+        })
+    }
 }
 
 /// Low-latency hardware encoder configuration.
@@ -403,4 +517,39 @@ pub enum MediaError {
     AwaitingKeyframe,
     #[error("OS capture permission denied: {0}")]
     PermissionDenied(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annex_b_to_hvcc_roundtrip_extracts_param_sets_and_keyframe() {
+        let orig = EncodedFrame {
+            frame_id: 42,
+            capture_ts_us: 123_456,
+            encode_done_us: 124_000,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            is_keyframe: true,
+            param_sets: Some(HevcParamSets {
+                vps: vec![0x40, 0x01, 0x0c, 0x01],
+                sps: vec![0x42, 0x01, 0x01, 0x01, 0x60],
+                pps: vec![0x44, 0x01, 0xc1, 0x72],
+            }),
+            // IDR_W_RADL (type 19 -> 0x26) NALU with 4-byte BE length prefix.
+            hvcc_payload: vec![0, 0, 0, 5, 0x26, 0x01, 0xAA, 0xBB, 0xCC],
+        };
+
+        let mut annex_b = Vec::new();
+        orig.to_annex_b_streaming(&mut annex_b, true, true)
+            .expect("convert HVCC to Annex-B");
+
+        let parsed = EncodedFrame::from_annex_b(&annex_b, 42, 123_456, 124_000, 1920, 1080)
+            .expect("parse Annex-B back to HVCC");
+        assert!(parsed.is_keyframe);
+        assert_eq!(parsed.param_sets, orig.param_sets);
+        assert_eq!(parsed.hvcc_payload, orig.hvcc_payload);
+    }
 }
