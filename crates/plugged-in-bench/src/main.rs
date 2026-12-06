@@ -7,6 +7,7 @@
 //!   plugged-in-bench serve [bind_addr]                    # Run QUIC datagram echo server (default 0.0.0.0:24900)
 //!   plugged-in-bench client <addr> [lan|tailscale] [n]    # Benchmark live peer over LAN or Tailscale
 
+mod diagnose;
 mod netem;
 mod workloads;
 
@@ -957,6 +958,10 @@ fn main() {
         "workloads" => {
             let rt = tokio::runtime::Runtime::new().unwrap();
             let _ = rt.block_on(workloads::run_all_workloads());
+        }
+        "diagnose" => {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(diagnose::run_diagnose_suite());
         }
         "suite" => {
             run_sim();

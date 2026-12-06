@@ -73,6 +73,7 @@ pub struct NetemHandle {
     condition: Arc<Mutex<LinkCondition>>,
     pub dropped_bw: Arc<AtomicU64>,
     pub dropped_loss: Arc<AtomicU64>,
+    pub dropped_loss_s2c: Arc<AtomicU64>,
     tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -96,11 +97,13 @@ pub async fn spawn_udp_netem(upstream: SocketAddr, initial: LinkCondition) -> Ne
     let condition = Arc::new(Mutex::new(initial));
     let dropped_bw = Arc::new(AtomicU64::new(0));
     let dropped_loss = Arc::new(AtomicU64::new(0));
+    let dropped_loss_s2c = Arc::new(AtomicU64::new(0));
     let tasks = Arc::new(Mutex::new(Vec::new()));
 
     let cond_c2s = condition.clone();
     let drop_bw_c2s = dropped_bw.clone();
     let drop_loss_c2s = dropped_loss.clone();
+    let drop_loss_s2c_ref = dropped_loss_s2c.clone();
     let tasks_c2s = tasks.clone();
 
     let main_task = tokio::spawn(async move {
@@ -119,12 +122,14 @@ pub async fn spawn_udp_netem(upstream: SocketAddr, initial: LinkCondition) -> Ne
                 let back_r = sock.clone();
                 let front_r = front.clone();
                 let cond_r = cond_c2s.clone();
+                let drop_s2c = drop_loss_s2c_ref.clone();
                 let rev_task = tokio::spawn(async move {
                     let mut r_rng = ChaCha8Rng::seed_from_u64(0xCAFEBABE ^ peer.port() as u64);
                     let mut rbuf = vec![0u8; 2048];
                     while let Ok(rn) = back_r.recv(&mut rbuf).await {
                         let cond = *cond_r.lock().await;
                         if cond.loss_prob > 0.0 && r_rng.random::<f64>() < cond.loss_prob * 0.5 {
+                            drop_s2c.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         let jitter_us = if cond.jitter_ms > 0.0 {
@@ -203,6 +208,7 @@ pub async fn spawn_udp_netem(upstream: SocketAddr, initial: LinkCondition) -> Ne
         condition,
         dropped_bw,
         dropped_loss,
+        dropped_loss_s2c,
         tasks,
     }
 }
