@@ -1,73 +1,111 @@
 //! Deep drop-cause decomposition, cross-traffic interference simulation, and
-//! A/B hill-climbing for redundant 64B input recovery + `VideoAbrV2`.
+//! A/B hill-climbing comparing:
+//! - BASE: 32B input + 2MB video send buffer + 30M cold start + ABRv1
+//! - OPT (v3): 4x stride-interleaved `[t, t-1, t-3, t-6]` (128B) + zero-alloc `SeqWindow`
+//!   + 48KB `SessionRole::Media` send buffer + `VideoAbrV3` (min-of-5 RTT, 10s windowed
+//!   `min_rtt`, `0.85 * cwnd_mbps` self-clocking, `Hold` timer, 120/60/30 fps step-down).
 
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use plugged_in_protocol::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind};
-use plugged_in_transport::{PathKind, QuicPeer};
+use plugged_in_protocol::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, SeqWindow};
+use plugged_in_transport::{PathKind, QuicPeer, SessionRole};
 use tokio::sync::Mutex;
 
 use crate::netem::{LinkCondition, VideoAbr, spawn_udp_netem};
 
-/// Upgraded AIMD + Queue-Gradient Adaptive Bitrate controller (`VideoAbrV2`):
-/// - Reacts on tighter queue-inflation threshold (>10ms instead of >18ms)
-/// - Emergency 50% multiplicative cut on severe inflation (>30ms) or packet drop
-/// - Consecutive-drop fast-floor to protect interactive input during sudden link collapse
-pub struct VideoAbrV2 {
+/// GCC + SCReAM-inspired Adaptive Bitrate controller (`VideoAbrV3`):
+/// - Conservative 6 Mbps startup with 1.20x/RTT ramp (never overflows LTE at t=0)
+/// - Min-of-5 pong RTT filtering (eliminates radio jitter aliasing)
+/// - 10s sliding-window `min_rtt` (zero upward drift)
+/// - `0.85 * cwnd_mbps` hard cap from `quinn::Connection::stats()`
+/// - `Hold` timer after decrease + proportional-capped additive ramp
+pub struct VideoAbrV3 {
     pub current_mbps: f64,
     pub min_mbps: f64,
     pub max_mbps: f64,
-    baseline_rtt_ms: f64,
-    clean_streak: u32,
-    consec_drops: u32,
+    in_startup: bool,
+    min_rtt_window: VecDeque<(Instant, f64)>,
+    ema_queue_ms: f64,
+    hold_until: Instant,
+    clean_ticks: u32,
+    prev_ce: u64,
 }
 
-impl VideoAbrV2 {
-    pub fn new(initial_mbps: f64, min_mbps: f64, max_mbps: f64) -> Self {
+impl VideoAbrV3 {
+    pub fn new(min_mbps: f64, max_mbps: f64) -> Self {
         Self {
-            current_mbps: initial_mbps.clamp(min_mbps, max_mbps),
+            current_mbps: 6.0f64.clamp(min_mbps, max_mbps),
             min_mbps,
             max_mbps,
-            baseline_rtt_ms: f64::INFINITY,
-            clean_streak: 0,
-            consec_drops: 0,
+            in_startup: true,
+            min_rtt_window: VecDeque::with_capacity(64),
+            ema_queue_ms: 0.0,
+            hold_until: Instant::now(),
+            clean_ticks: 0,
+            prev_ce: 0,
         }
     }
 
-    pub fn on_sample(&mut self, rtt_ms: Option<f64>) -> f64 {
-        match rtt_ms {
-            None => {
-                self.clean_streak = 0;
-                self.consec_drops += 1;
-                let factor = if self.consec_drops >= 2 { 0.35 } else { 0.50 };
-                self.current_mbps = (self.current_mbps * factor).max(self.min_mbps);
-            }
-            Some(rtt) => {
-                self.consec_drops = 0;
-                if rtt < self.baseline_rtt_ms {
-                    self.baseline_rtt_ms = rtt;
+    pub fn on_tick(
+        &mut self,
+        now: Instant,
+        rtt_min_of_batch_ms: Option<f64>,
+        cwnd_mbps: f64,
+        congestion_events: u64,
+    ) -> f64 {
+        let delta_ce = congestion_events.saturating_sub(self.prev_ce);
+        self.prev_ce = congestion_events;
+
+        if let Some(rtt) = rtt_min_of_batch_ms {
+            self.min_rtt_window.push_back((now, rtt));
+            while let Some(&(ts, _)) = self.min_rtt_window.front() {
+                if now.duration_since(ts) > Duration::from_secs(10) {
+                    self.min_rtt_window.pop_front();
                 } else {
-                    self.baseline_rtt_ms = self.baseline_rtt_ms * 0.995 + rtt * 0.005;
-                }
-                let inflation = rtt - self.baseline_rtt_ms;
-                if inflation > 30.0 {
-                    self.clean_streak = 0;
-                    self.current_mbps = (self.current_mbps * 0.50).max(self.min_mbps);
-                } else if inflation > 10.0 {
-                    self.clean_streak = 0;
-                    self.current_mbps = (self.current_mbps * 0.72).max(self.min_mbps);
-                } else if inflation < 6.0 {
-                    self.clean_streak += 1;
-                    if self.clean_streak >= 8 {
-                        self.clean_streak = 0;
-                        self.current_mbps = (self.current_mbps + 2.5).min(self.max_mbps);
-                    }
+                    break;
                 }
             }
+            let min_rtt = self
+                .min_rtt_window
+                .iter()
+                .map(|&(_, v)| v)
+                .fold(f64::INFINITY, f64::min);
+            let q = (rtt - min_rtt).max(0.0);
+            self.ema_queue_ms = 0.70 * self.ema_queue_ms + 0.30 * q;
+
+            if self.ema_queue_ms > 22.0 || delta_ce > 0 {
+                self.in_startup = false;
+                self.clean_ticks = 0;
+                let beta = if self.ema_queue_ms > 40.0 { 0.55 } else { 0.78 };
+                self.current_mbps = (self.current_mbps * beta).max(self.min_mbps);
+                let hold_ms = (2.0 * min_rtt).clamp(200.0, 500.0) as u64;
+                self.hold_until = now + Duration::from_millis(hold_ms);
+            } else if now >= self.hold_until && self.ema_queue_ms < 10.0 {
+                self.clean_ticks += 1;
+                if self.in_startup && self.clean_ticks >= 2 {
+                    self.clean_ticks = 0;
+                    self.current_mbps = (self.current_mbps * 1.20).min(self.max_mbps);
+                } else if !self.in_startup && self.clean_ticks >= 5 {
+                    self.clean_ticks = 0;
+                    let step = (0.05 * self.current_mbps).clamp(0.3, 1.0);
+                    self.current_mbps = (self.current_mbps + step).min(self.max_mbps);
+                }
+            }
+        } else {
+            // No pongs received in window -> fast protective cut.
+            self.in_startup = false;
+            self.clean_ticks = 0;
+            self.current_mbps = (self.current_mbps * 0.55).max(self.min_mbps);
+            self.hold_until = now + Duration::from_millis(300);
+        }
+
+        // SCReAM-style self-clocking cap from QUIC's live cwnd/RTT.
+        if cwnd_mbps > 0.5 {
+            self.current_mbps = self.current_mbps.min(0.85 * cwnd_mbps).max(self.min_mbps);
         }
         self.current_mbps
     }
@@ -75,9 +113,16 @@ impl VideoAbrV2 {
 
 #[derive(Default)]
 struct ServerInputStats {
-    seen_seqs: HashSet<u64>,
+    seen: SeqWindow,
     direct_hits: u64,
     recovered_hits: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiagnoseResult {
+    pub bw_drops: u64,
+    pub unrecovered_loss_pct: f64,
+    pub p99_ms: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -86,10 +131,9 @@ async fn run_diagnosed_case(
     initial: LinkCondition,
     dynamic_collapse: bool,
     interference_mbps: f64,
-    redundant_recovery: bool,
-    use_abr_v2: bool,
+    opt_v3: bool,
     duration_secs: u64,
-) {
+) -> DiagnoseResult {
     let srv_stats = Arc::new(Mutex::new(ServerInputStats::default()));
     let srv_stats_clone = srv_stats.clone();
 
@@ -103,28 +147,39 @@ async fn run_diagnosed_case(
             let stats = srv_stats_clone.clone();
             tokio::spawn(async move {
                 while let Ok(bytes) = session.recv_raw_datagram().await {
-                    if bytes.len() == INPUT_EVENT_WIRE_LEN
-                        || bytes.len() == INPUT_EVENT_WIRE_LEN * 2
+                    let len = bytes.len();
+                    if (INPUT_EVENT_WIRE_LEN..=INPUT_EVENT_WIRE_LEN * 4).contains(&len)
+                        && len % INPUT_EVENT_WIRE_LEN == 0
                     {
-                        if let Some(ev) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
+                        if let Some(primary) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
                             {
                                 let mut st = stats.lock().await;
-                                if st.seen_seqs.insert(ev.seq) {
-                                    st.direct_hits += 1;
-                                }
-                                // Decode redundant backup slot `[32..64]` if enabled!
-                                if redundant_recovery && bytes.len() == INPUT_EVENT_WIRE_LEN * 2 {
-                                    if let Some(prev) =
-                                        InputEvent::decode(&bytes[INPUT_EVENT_WIRE_LEN..])
+                                // Decode backup slots oldest -> newest so recovered events
+                                // apply in causal order before primary.
+                                if opt_v3 && len > INPUT_EVENT_WIRE_LEN {
+                                    for chunk in bytes[INPUT_EVENT_WIRE_LEN..]
+                                        .chunks_exact(INPUT_EVENT_WIRE_LEN)
+                                        .rev()
                                     {
-                                        if st.seen_seqs.insert(prev.seq) {
-                                            st.recovered_hits += 1;
+                                        if let Some(prev) = InputEvent::decode(chunk) {
+                                            if st.seen.mark_seen(prev.seq) {
+                                                st.recovered_hits += 1;
+                                            }
                                         }
                                     }
                                 }
+                                if st.seen.mark_seen(primary.seq) {
+                                    st.direct_hits += 1;
+                                }
                             }
-                            let reply =
-                                InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
+                            let reply = InputEvent::new(
+                                primary.seq,
+                                primary.ts_us,
+                                InputKind::Pong,
+                                0,
+                                0,
+                                0,
+                            );
                             let _ = session.send_input_datagram(&reply);
                         }
                     }
@@ -138,10 +193,21 @@ async fn run_diagnosed_case(
 
     let input_peer = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
     let video_peer = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
-    let input_sess = input_peer.connect(proxy_addr, PathKind::Tailscale).await.unwrap();
-    let video_sess = video_peer.connect(proxy_addr, PathKind::Tailscale).await.unwrap();
+    let input_sess = input_peer
+        .connect_with_role(proxy_addr, PathKind::Tailscale, SessionRole::Input)
+        .await
+        .unwrap();
+    let video_role = if opt_v3 {
+        SessionRole::Media // 48 KB local send buffer!
+    } else {
+        SessionRole::Input // legacy 1 MB buffer
+    };
+    let video_sess = video_peer
+        .connect_with_role(proxy_addr, PathKind::Tailscale, video_role)
+        .await
+        .unwrap();
 
-    // Optional competing household cross-traffic flow sharing the EXACT same bottleneck!
+    // Optional competing household cross-traffic sharing the exact same bottleneck.
     let cross_peer_opt = if interference_mbps > 0.0 {
         let cp = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
         let cs = cp.connect(proxy_addr, PathKind::Tailscale).await.unwrap();
@@ -165,8 +231,9 @@ async fn run_diagnosed_case(
         None
     };
 
-    let target_mbps = 30.0f64;
-    let live_mbps_bits = Arc::new(AtomicU64::new(target_mbps.to_bits()));
+    let max_mbps = 30.0f64;
+    let init_mbps = if opt_v3 { 6.0 } else { max_mbps };
+    let live_mbps_bits = Arc::new(AtomicU64::new(init_mbps.to_bits()));
     let vid_mbps_reader = live_mbps_bits.clone();
     let slice_bytes = video_sess
         .max_datagram_size()
@@ -174,70 +241,79 @@ async fn run_diagnosed_case(
         .saturating_sub(16)
         .min(1120);
     let slice_payload = Bytes::from(vec![0xCDu8; slice_bytes]);
+    let video_sess_stats = video_sess.clone();
 
     let video_task = tokio::spawn(async move {
         let mut sent_slices = 0u64;
         let start = Instant::now();
-        let frame_us: u64 = 8_333;
-        let total_frames = duration_secs * 120;
-        const SUB_TICKS: usize = 8;
+        let end_at = Duration::from_secs(duration_secs);
+        let mut next_frame = Duration::ZERO;
 
-        for frame_idx in 0..total_frames {
-            let frame_target = Duration::from_micros(frame_idx * frame_us);
-            if let Some(wait) = frame_target.checked_sub(start.elapsed()) {
+        while start.elapsed() < end_at {
+            if let Some(wait) = next_frame.checked_sub(start.elapsed()) {
                 tokio::time::sleep(wait).await;
             }
             let mbps = f64::from_bits(vid_mbps_reader.load(Ordering::Relaxed));
-            let bytes_per_frame = ((mbps * 1_000_000.0 / 8.0) / 120.0).round() as usize;
+            // Joint bitrate + FPS step-down (120 / 60 / 30 fps) in opt_v3!
+            let (fps, sub_ticks) = if opt_v3 {
+                if mbps >= 10.0 {
+                    (120.0, 8usize)
+                } else if mbps >= 4.0 {
+                    (60.0, 4usize)
+                } else {
+                    (30.0, 2usize)
+                }
+            } else {
+                (120.0, 8usize)
+            };
+            let frame_us = (1_000_000.0 / fps) as u64;
+            let bytes_per_frame = ((mbps * 1_000_000.0 / 8.0) / fps).round() as usize;
             let slices = (bytes_per_frame / slice_bytes).max(1);
+
             let mut sent_in_frame = 0usize;
-            for tick in 0..SUB_TICKS {
-                let target_sent = ((tick + 1) * slices) / SUB_TICKS;
+            for tick in 0..sub_ticks {
+                let target_sent = ((tick + 1) * slices) / sub_ticks;
                 while sent_in_frame < target_sent {
                     if video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
                         sent_slices += 1;
                     }
                     sent_in_frame += 1;
                 }
-                if tick + 1 < SUB_TICKS {
-                    let sub_target = Duration::from_micros(
-                        frame_idx * frame_us + ((tick as u64 + 1) * frame_us) / SUB_TICKS as u64,
-                    );
+                if tick + 1 < sub_ticks {
+                    let sub_target = next_frame
+                        + Duration::from_micros(((tick as u64 + 1) * frame_us) / sub_ticks as u64);
                     if let Some(wait) = sub_target.checked_sub(start.elapsed()) {
                         tokio::time::sleep(wait).await;
                     }
                 }
             }
+            next_frame += Duration::from_micros(frame_us);
         }
         (sent_slices, start.elapsed().as_secs_f64())
     });
 
-    // Dedicated async pong receiver so late pongs NEVER desync the sender!
+    // Dedicated async pong receiver storing all RTT samples (and recent batch for min-of-5).
     let origin = Instant::now();
     let rtts_us = Arc::new(Mutex::new(Vec::<u64>::new()));
-    let latest_rtt_bits = Arc::new(AtomicU64::new(0));
-    let pong_count = Arc::new(AtomicU64::new(0));
+    let recent_batch = Arc::new(Mutex::new(Vec::<f64>::new()));
 
     let recv_sess = input_sess.clone();
     let rtts_writer = rtts_us.clone();
-    let latest_rtt_writer = latest_rtt_bits.clone();
-    let pong_counter = pong_count.clone();
+    let batch_writer = recent_batch.clone();
     let pong_task = tokio::spawn(async move {
         while let Ok(pong) = recv_sess.recv_input_datagram().await {
             let now_us = origin.elapsed().as_micros() as u64;
             let rtt_us = now_us.saturating_sub(pong.ts_us);
             rtts_writer.lock().await.push(rtt_us);
-            latest_rtt_writer.store((rtt_us as f64 / 1000.0).to_bits(), Ordering::Relaxed);
-            pong_counter.fetch_add(1, Ordering::Relaxed);
+            batch_writer.lock().await.push(rtt_us as f64 / 1000.0);
         }
     });
 
-    // Realistic 100 Hz fire-and-forget input stream (does not stall on RTT!).
-    let mut abr_v1 = VideoAbr::new(target_mbps, 1.5, target_mbps);
-    let mut abr_v2 = VideoAbrV2::new(target_mbps, 1.5, target_mbps);
+    // 100 Hz input stream with 7-slot stride-interleaved history `[t, t-1, t-3, t-6]`.
+    let mut abr_v1 = VideoAbr::new(max_mbps, 1.5, max_mbps);
+    let mut abr_v3 = VideoAbrV3::new(0.75, max_mbps);
     let total_input_pkts = duration_secs * 100;
-    let mut prev_ev: Option<InputEvent> = None;
-    let mut last_pong_seen = 0u64;
+    let mut history: [Option<InputEvent>; 7] = [None; 7];
     let mut phase = 0u8;
 
     for seq in 1..=total_input_pkts {
@@ -258,34 +334,49 @@ async fn run_diagnosed_case(
 
         let send_us = origin.elapsed().as_micros() as u64;
         let ev = InputEvent::new(seq, send_us, InputKind::Ping, 0, 0, 0);
-        if redundant_recovery {
-            let _ = input_sess.send_redundant_input_datagram(&ev, prev_ev.as_ref());
+
+        // Shift 7-slot history ring.
+        for i in (1..7).rev() {
+            history[i] = history[i - 1];
+        }
+        history[0] = Some(ev);
+
+        if opt_v3 {
+            // 4x stride-interleaved `[t, t-1, t-3, t-6]` (128B) -> survives 60ms bursts!
+            let mut bundle = Vec::with_capacity(4);
+            for offset in [0, 1, 3, 6] {
+                if let Some(item) = history[offset] {
+                    bundle.push(item);
+                }
+            }
+            let _ = input_sess.send_input_bundle(&bundle);
         } else {
             let _ = input_sess.send_input_datagram(&ev);
         }
-        prev_ev = Some(ev);
 
         // Update ABR every 50ms (every 5th input tick).
         if seq % 5 == 0 {
-            let cur_pongs = pong_count.load(Ordering::Relaxed);
-            let sample = if cur_pongs > last_pong_seen {
-                last_pong_seen = cur_pongs;
-                Some(f64::from_bits(latest_rtt_bits.load(Ordering::Relaxed)))
-            } else if seq > 15 {
-                None
-            } else {
-                continue;
+            let batch: Vec<f64> = {
+                let mut guard = recent_batch.lock().await;
+                std::mem::take(&mut *guard)
             };
-            let next_mbps = if use_abr_v2 {
-                abr_v2.on_sample(sample)
+            let min_batch = batch.iter().copied().reduce(f64::min);
+            let last_batch = batch.last().copied();
+            if min_batch.is_none() && seq <= 15 {
+                continue;
+            }
+            let next_mbps = if opt_v3 {
+                let st = video_sess_stats.stats();
+                let rtt_s = st.path.rtt.as_secs_f64().max(0.005);
+                let cwnd_mbps = (st.path.cwnd as f64 * 8.0) / (rtt_s * 1_000_000.0);
+                abr_v3.on_tick(Instant::now(), min_batch, cwnd_mbps, st.path.congestion_events)
             } else {
-                abr_v1.on_sample(sample)
+                abr_v1.on_sample(last_batch)
             };
             live_mbps_bits.store(next_mbps.to_bits(), Ordering::Relaxed);
         }
     }
 
-    // Drain in-flight pongs for 250ms.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let (sent_slices, elapsed) = video_task.await.unwrap();
     let avg_mbps = (sent_slices as f64 * slice_bytes as f64 * 8.0) / (elapsed * 1_000_000.0);
@@ -332,20 +423,25 @@ async fn run_diagnosed_case(
     video_peer.close();
     proxy.abort().await;
     srv_task.abort();
+
+    DiagnoseResult {
+        bw_drops,
+        unrecovered_loss_pct: loss_pct,
+        p99_ms: p99,
+    }
 }
 
-pub async fn run_diagnose_suite() {
-    println!("=== plugged-in Drop-Decomposition, Cross-Traffic Interference & Hill-Climb A/B ===\n");
+pub async fn run_diagnose_suite() -> (DiagnoseResult, DiagnoseResult, DiagnoseResult) {
+    println!("=== plugged-in Drop-Decomposition, Cross-Traffic Interference & Hill-Climb A/B (v3) ===\n");
 
-    // 1. 4G LTE (12 Mbps, 32ms 1-way, 1.5% burst loss)
-    run_diagnosed_case("lte_4g       | BASE (32B + ABRv1)", LinkCondition::LTE_4G, false, 0.0, false, false, 5).await;
-    run_diagnosed_case("lte_4g       | OPT  (64B + ABRv2)", LinkCondition::LTE_4G, false, 0.0, true, true, 5).await;
+    let _ = run_diagnosed_case("lte_4g       | BASE (32B + ABRv1)", LinkCondition::LTE_4G, false, 0.0, false, 5).await;
+    let lte_opt = run_diagnosed_case("lte_4g       | OPTv3(4xStr+ABRv3)", LinkCondition::LTE_4G, false, 0.0, true, 5).await;
 
-    // 2. Café Wi-Fi + 15 Mbps Competing Household Download Interference (25M link!)
-    run_diagnosed_case("wifi+15M_bg  | BASE (32B + ABRv1)", LinkCondition::CAFE_WIFI, false, 15.0, false, false, 5).await;
-    run_diagnosed_case("wifi+15M_bg  | OPT  (64B + ABRv2)", LinkCondition::CAFE_WIFI, false, 15.0, true, true, 5).await;
+    let _ = run_diagnosed_case("wifi+15M_bg  | BASE (32B + ABRv1)", LinkCondition::CAFE_WIFI, false, 15.0, false, 5).await;
+    let wifi_opt = run_diagnosed_case("wifi+15M_bg  | OPTv3(4xStr+ABRv3)", LinkCondition::CAFE_WIFI, false, 15.0, true, 5).await;
 
-    // 3. Elevator Collapse (50M -> 3M @ 4.5% burst loss -> 50M)
-    run_diagnosed_case("elevator     | BASE (32B + ABRv1)", LinkCondition::MOBILE_5G, true, 0.0, false, false, 5).await;
-    run_diagnosed_case("elevator     | OPT  (64B + ABRv2)", LinkCondition::MOBILE_5G, true, 0.0, true, true, 5).await;
+    let _ = run_diagnosed_case("elevator     | BASE (32B + ABRv1)", LinkCondition::MOBILE_5G, true, 0.0, false, 5).await;
+    let elev_opt = run_diagnosed_case("elevator     | OPTv3(4xStr+ABRv3)", LinkCondition::MOBILE_5G, true, 0.0, true, 5).await;
+
+    (lte_opt, wifi_opt, elev_opt)
 }

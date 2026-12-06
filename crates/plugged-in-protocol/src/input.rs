@@ -198,6 +198,76 @@ impl MouseAccumulator {
     }
 }
 
+/// Zero-allocation 256-sequence sliding deduplication window (32 bytes on stack).
+/// Returns `true` from [`mark_seen`](Self::mark_seen) iff `seq` has not been processed yet.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SeqWindow {
+    max_seq: u64,
+    bits: [u64; 4],
+    initialized: bool,
+}
+
+impl SeqWindow {
+    pub const fn new() -> Self {
+        Self {
+            max_seq: 0,
+            bits: [0; 4],
+            initialized: false,
+        }
+    }
+
+    #[inline]
+    pub fn mark_seen(&mut self, seq: u64) -> bool {
+        if !self.initialized {
+            self.max_seq = seq;
+            self.bits = [1, 0, 0, 0];
+            self.initialized = true;
+            return true;
+        }
+        if seq > self.max_seq {
+            let shift = (seq - self.max_seq) as usize;
+            if shift >= 256 {
+                self.bits = [1, 0, 0, 0];
+            } else {
+                self.shift_left(shift);
+                self.bits[0] |= 1;
+            }
+            self.max_seq = seq;
+            return true;
+        }
+        let age = (self.max_seq - seq) as usize;
+        if age >= 256 {
+            return false; // too old, treat as already seen / expired
+        }
+        let word = age >> 6;
+        let bit = age & 63;
+        let mask = 1u64 << bit;
+        if (self.bits[word] & mask) != 0 {
+            false
+        } else {
+            self.bits[word] |= mask;
+            true
+        }
+    }
+
+    #[inline]
+    fn shift_left(&mut self, shift: usize) {
+        let word_shift = shift >> 6;
+        let bit_shift = shift & 63;
+        let mut next = [0u64; 4];
+        for i in 0..4 {
+            if i >= word_shift {
+                let src = i - word_shift;
+                next[i] = self.bits[src] << bit_shift;
+                if bit_shift > 0 && src > 0 {
+                    next[i] |= self.bits[src - 1] >> (64 - bit_shift);
+                }
+            }
+        }
+        self.bits = next;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

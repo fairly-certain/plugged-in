@@ -961,7 +961,15 @@ fn main() {
         }
         "diagnose" => {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(diagnose::run_diagnose_suite());
+            let (lte, wifi, elev) = rt.block_on(diagnose::run_diagnose_suite());
+            println!("\n=== OPTv3 TIGHTENED GATE CHECK ===");
+            println!("  lte_4g:      loss={:.2}% (<= 0.50%), bw_drops={} (== 0), P99={:.1}ms (< 130ms)", lte.unrecovered_loss_pct, lte.bw_drops, lte.p99_ms);
+            println!("  wifi+15M_bg: loss={:.2}% (<= 0.25%), bw_drops={} (== 0), P99={:.1}ms (< 80ms)", wifi.unrecovered_loss_pct, wifi.bw_drops, wifi.p99_ms);
+            println!("  elevator:    loss={:.2}% (<= 1.00%), bw_drops={} (<= 20), P99={:.1}ms (< 230ms)", elev.unrecovered_loss_pct, elev.bw_drops, elev.p99_ms);
+            assert!(lte.unrecovered_loss_pct <= 0.50 && lte.bw_drops == 0 && lte.p99_ms < 130.0);
+            assert!(wifi.unrecovered_loss_pct <= 0.25 && wifi.bw_drops == 0 && wifi.p99_ms < 80.0);
+            assert!(elev.unrecovered_loss_pct <= 1.00 && elev.bw_drops <= 20 && elev.p99_ms < 230.0);
+            println!("ALL OPTv3 GATES PASSED.");
         }
         "suite" => {
             run_sim();
