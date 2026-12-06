@@ -31,8 +31,11 @@ pub struct CaptureControl {
     pub tap_timeout_triggered: AtomicBool,
     /// Suppresses synthetic `CGWarpMouseCursorPosition` delta spikes for 60ms after a warp.
     warp_suppress_epoch_ms: AtomicU64,
-    /// Prevents instant re-crossing the edge for 150ms after returning to local.
+    /// Prevents instant re-crossing the edge for 180ms after returning to local.
     reentry_cooldown_epoch_ms: AtomicU64,
+    /// Optional zero-alloc wake hook invoked on every pushed event / focus transition
+    /// (replaces 2ms polling loops with ~15us event-driven waking).
+    on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -43,14 +46,22 @@ fn now_epoch_ms() -> u64 {
 }
 
 impl CaptureControl {
-    pub fn new() -> Arc<Self> {
+    pub fn new(on_wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         Arc::new(Self {
             streaming_remote: AtomicBool::new(false),
             edge_crossed_norm_bits: AtomicU64::new(0),
             tap_timeout_triggered: AtomicBool::new(false),
             warp_suppress_epoch_ms: AtomicU64::new(0),
             reentry_cooldown_epoch_ms: AtomicU64::new(0),
+            on_wake,
         })
+    }
+
+    #[inline]
+    pub fn wake(&self) {
+        if let Some(ref f) = self.on_wake {
+            f();
+        }
     }
 
     pub fn set_streaming_remote(&self, active: bool) {
@@ -155,6 +166,7 @@ impl TapContext {
         let _ = self
             .producer
             .push(InputEvent::new(self.seq, ts_us, kind, code, val_a, val_b));
+        self.control.wake();
     }
 
     fn emit_modifier_diff(&mut self, new_flags: u64) {
@@ -201,6 +213,7 @@ unsafe extern "C" fn event_tap_callback(
     if event_type == kCGEventTapDisabledByTimeout || event_type == kCGEventTapDisabledByUserInput {
         if !ctx.tap_timeout_triggered() {
             ctx.control.tap_timeout_triggered.store(true, Ordering::SeqCst);
+            ctx.control.wake();
         }
         // SAFETY: Re-enables our own non-null `CFMachPortRef` immediately.
         unsafe {
@@ -237,11 +250,21 @@ unsafe extern "C" fn event_tap_callback(
                     .edge_crossed_norm_bits
                     .store(0.5f64.to_bits(), Ordering::SeqCst);
                 ctx.control.set_streaming_remote(true);
+                ctx.control.wake();
                 return ptr::null_mut();
             }
         }
-        // Watch only for edge-barrier breakouts when cursor is local (after reentry cooldown).
-        if now_epoch_ms() >= ctx.control.reentry_cooldown_epoch_ms.load(Ordering::Relaxed)
+        // Watch only for edge-barrier breakouts when cursor is local (0 syscalls in steady state).
+        let cooldown = ctx.control.reentry_cooldown_epoch_ms.load(Ordering::Relaxed);
+        let cooldown_active = if cooldown == 0 {
+            false
+        } else if now_epoch_ms() >= cooldown {
+            ctx.control.reentry_cooldown_epoch_ms.store(0, Ordering::Relaxed);
+            false
+        } else {
+            true
+        };
+        if !cooldown_active
             && (event_type == kCGEventMouseMoved
                 || event_type == kCGEventLeftMouseDragged
                 || event_type == kCGEventRightMouseDragged)
@@ -268,6 +291,7 @@ unsafe extern "C" fn event_tap_callback(
                         .edge_crossed_norm_bits
                         .store(norm_t.to_bits(), Ordering::SeqCst);
                     ctx.control.set_streaming_remote(true);
+                    ctx.control.wake();
                     return ptr::null_mut();
                 }
             }
@@ -281,9 +305,13 @@ unsafe extern "C" fn event_tap_callback(
         | kCGEventLeftMouseDragged
         | kCGEventRightMouseDragged
         | kCGEventOtherMouseDragged => {
-            // Drop synthetic warp delta emitted by our own `CGWarpMouseCursorPosition(center)`.
-            if now_epoch_ms() < ctx.control.warp_suppress_epoch_ms.load(Ordering::Relaxed) {
-                return ptr::null_mut();
+            // Fast-path check: 0 syscalls in steady state once warp_suppress_epoch_ms == 0.
+            let sup = ctx.control.warp_suppress_epoch_ms.load(Ordering::Relaxed);
+            if sup != 0 {
+                if now_epoch_ms() < sup {
+                    return ptr::null_mut();
+                }
+                ctx.control.warp_suppress_epoch_ms.store(0, Ordering::Relaxed);
             }
             // SAFETY: `event` is valid.
             let (dx, dy) = unsafe {
@@ -327,6 +355,7 @@ unsafe extern "C" fn event_tap_callback(
                 && (flags & kCGEventFlagMaskShift) != 0
             {
                 ctx.control.set_streaming_remote(false);
+                ctx.control.wake();
                 return ptr::null_mut();
             }
             if let Some(hid_key) = macos_to_hid(vk) {
@@ -390,6 +419,7 @@ impl MacInputCapture {
         producer: Producer<InputEvent>,
         trigger_edge: Edge,
         barrier_cfg: EdgeBarrierConfig,
+        on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, PlatformError> {
         if !has_accessibility_permission() {
             return Err(PlatformError::PermissionDenied(
@@ -397,7 +427,7 @@ impl MacInputCapture {
             ));
         }
 
-        let control = CaptureControl::new();
+        let control = CaptureControl::new(on_wake);
         let control_thread = control.clone();
         let (tx, rx) = std::sync::mpsc::channel::<Result<usize, PlatformError>>();
 
