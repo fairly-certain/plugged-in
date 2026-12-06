@@ -7,12 +7,16 @@
 //!   plugged-in-bench serve [bind_addr]                    # Run QUIC datagram echo server (default 0.0.0.0:24900)
 //!   plugged-in-bench client <addr> [lan|tailscale] [n]    # Benchmark live peer over LAN or Tailscale
 
+mod netem;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use netem::{LinkCondition, VideoAbr, spawn_udp_netem};
 use plugged_in_protocol::{
     INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, PressedKeys, ReceiverKeyState,
 };
@@ -633,6 +637,187 @@ async fn run_load_bench(
     }
 }
 
+async fn run_degrade_scenario(
+    label: &str,
+    initial: LinkCondition,
+    dynamic_collapse: bool,
+    use_abr: bool,
+    target_mbps: f64,
+    duration_secs: u64,
+) {
+    let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale)
+        .expect("bind degrade server");
+    let srv_addr = server.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok(Some(session)) = server.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                while let Ok(bytes) = session.recv_raw_datagram().await {
+                    if bytes.len() == INPUT_EVENT_WIRE_LEN
+                        || bytes.len() == INPUT_EVENT_WIRE_LEN * 2
+                    {
+                        if let Some(ev) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
+                            let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
+                            if session.send_input_datagram(&reply).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Separate netem pipes for input & video? No — in real life BOTH share the SAME physical
+    // mobile/Wi-Fi bottleneck pipe! Putting both connections through ONE netem pipe tests
+    // true bufferbloat & ABR protection.
+    let proxy = spawn_udp_netem(srv_addr, initial).await;
+    let proxy_addr = proxy.listen_addr;
+
+    let input_peer = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
+    let video_peer = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
+    let input_sess = input_peer.connect(proxy_addr, PathKind::Tailscale).await.unwrap();
+    let video_sess = video_peer.connect(proxy_addr, PathKind::Tailscale).await.unwrap();
+
+    let live_mbps_bits = Arc::new(AtomicU64::new(target_mbps.to_bits()));
+    let vid_mbps_reader = live_mbps_bits.clone();
+    let slice_bytes = video_sess.max_datagram_size().unwrap_or(1120).saturating_sub(16).min(1120);
+    let slice_payload = Bytes::from(vec![0xCDu8; slice_bytes]);
+
+    let video_task = tokio::spawn(async move {
+        let mut sent_slices = 0u64;
+        let start = Instant::now();
+        let frame_us: u64 = 8_333;
+        let total_frames = duration_secs * 120;
+        const SUB_TICKS: usize = 8;
+
+        for frame_idx in 0..total_frames {
+            let frame_target = Duration::from_micros(frame_idx * frame_us);
+            if let Some(wait) = frame_target.checked_sub(start.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+            let mbps = f64::from_bits(vid_mbps_reader.load(Ordering::Relaxed));
+            let bytes_per_frame = ((mbps * 1_000_000.0 / 8.0) / 120.0).round() as usize;
+            let slices = (bytes_per_frame / slice_bytes).max(1);
+            let mut sent_in_frame = 0usize;
+            for tick in 0..SUB_TICKS {
+                let target_sent = ((tick + 1) * slices) / SUB_TICKS;
+                while sent_in_frame < target_sent {
+                    if video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
+                        sent_slices += 1;
+                    }
+                    sent_in_frame += 1;
+                }
+                if tick + 1 < SUB_TICKS {
+                    let sub_target = Duration::from_micros(
+                        frame_idx * frame_us + ((tick as u64 + 1) * frame_us) / SUB_TICKS as u64,
+                    );
+                    if let Some(wait) = sub_target.checked_sub(start.elapsed()) {
+                        tokio::time::sleep(wait).await;
+                    }
+                }
+            }
+        }
+        (sent_slices, start.elapsed().as_secs_f64())
+    });
+
+    // Optional mid-session link collapse & recovery (simulating elevator / cell handoff).
+    let proxy_cond_ref = if dynamic_collapse {
+        Some((proxy.dropped_bw.clone(), proxy.dropped_loss.clone()))
+    } else {
+        None
+    };
+    let _ = proxy_cond_ref;
+
+    let origin = Instant::now();
+    let deadline = Duration::from_secs(duration_secs);
+    let mut abr = VideoAbr::new(target_mbps, 1.5, target_mbps);
+    let mut rtts_us = Vec::new();
+    let mut dropped = 0u64;
+    let mut seq = 0u64;
+    let mut prev_ev: Option<InputEvent> = None;
+    let mut phase = 0u8;
+
+    while origin.elapsed() < deadline {
+        if dynamic_collapse {
+            let secs = origin.elapsed().as_secs_f64();
+            if phase == 0 && secs >= 2.0 {
+                proxy.set_condition(LinkCondition::POOR_ELEVATOR).await;
+                phase = 1;
+            } else if phase == 1 && secs >= 4.5 {
+                proxy.set_condition(LinkCondition::MOBILE_5G).await;
+                phase = 2;
+            }
+        }
+
+        seq += 1;
+        let send_us = origin.elapsed().as_micros() as u64;
+        let ping = InputEvent::new(seq, send_us, InputKind::Ping, 0, 0, 0);
+        let _ = input_sess.send_redundant_input_datagram(&ping, prev_ev.as_ref());
+        prev_ev = Some(ping);
+
+        match tokio::time::timeout(Duration::from_millis(250), input_sess.recv_input_datagram()).await {
+            Ok(Ok(pong)) if pong.seq == seq => {
+                let rtt_us = (origin.elapsed().as_micros() as u64).saturating_sub(pong.ts_us);
+                rtts_us.push(rtt_us);
+                if use_abr {
+                    let next = abr.on_sample(Some(rtt_us as f64 / 1000.0));
+                    live_mbps_bits.store(next.to_bits(), Ordering::Relaxed);
+                }
+            }
+            _ => {
+                dropped += 1;
+                if use_abr {
+                    let next = abr.on_sample(None);
+                    live_mbps_bits.store(next.to_bits(), Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    let (sent_slices, elapsed) = video_task.await.unwrap();
+    let avg_mbps = (sent_slices as f64 * slice_bytes as f64 * 8.0) / (elapsed * 1_000_000.0);
+    let final_mbps = f64::from_bits(live_mbps_bits.load(Ordering::Relaxed));
+    let bw_drops = proxy.dropped_bw.load(Ordering::Relaxed);
+
+    rtts_us.sort_unstable();
+    let len = rtts_us.len().max(1);
+    let p50 = rtts_us.get(len / 2).copied().unwrap_or(0) as f64 / 1000.0;
+    let p99 = rtts_us.get((len * 99) / 100).copied().unwrap_or(0) as f64 / 1000.0;
+
+    println!(
+        "  {:28} | ABR={:<3} | vid_avg={:4.1}Mbps (end={:4.1}) bw_drops={:<5} | input ok={:<3} drop={:<2} | RTT P50={:5.1}ms P99={:5.1}ms",
+        label,
+        if use_abr { "ON" } else { "OFF" },
+        avg_mbps,
+        final_mbps,
+        bw_drops,
+        rtts_us.len(),
+        dropped,
+        p50,
+        p99,
+    );
+
+    input_sess.close();
+    input_peer.close();
+    video_peer.close();
+    proxy.abort().await;
+    srv_task.abort();
+}
+
+async fn run_degrade_suite() {
+    println!("=== plugged-in Degraded / Mobile Link & Adaptive Bitrate (ABR) Suite ===\n");
+    run_degrade_scenario("cafe_wifi (25M, 2% loss)", LinkCondition::CAFE_WIFI, false, false, 30.0, 4).await;
+    run_degrade_scenario("cafe_wifi (25M, 2% loss)", LinkCondition::CAFE_WIFI, false, true, 30.0, 4).await;
+    run_degrade_scenario("lte_4g (12M, 32ms, 1.5%)", LinkCondition::LTE_4G, false, false, 30.0, 4).await;
+    run_degrade_scenario("lte_4g (12M, 32ms, 1.5%)", LinkCondition::LTE_4G, false, true, 30.0, 4).await;
+    run_degrade_scenario("derp_relay (40M, 42ms)", LinkCondition::DERP_RELAY, false, true, 30.0, 4).await;
+    run_degrade_scenario("elevator (50M->3M->50M)", LinkCondition::MOBILE_5G, true, false, 30.0, 6).await;
+    run_degrade_scenario("elevator (50M->3M->50M)", LinkCondition::MOBILE_5G, true, true, 30.0, 6).await;
+}
+
 fn run_raw_udp_loopback(count: u64) {
     use std::net::UdpSocket;
     let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -764,9 +949,13 @@ fn main() {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(run_load_bench(target, path, mbps, secs, split, input_tc, video_tc, paced));
         }
+        "degrade" => {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(run_degrade_suite());
+        }
         other => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|serve|client]");
+            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|serve|client|load|degrade]");
             std::process::exit(2);
         }
     }
