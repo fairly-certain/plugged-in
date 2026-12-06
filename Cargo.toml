@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/plugged-in-protocol",
+    "crates/plugged-in-transport",
+    "crates/plugged-in-platform",
+    "crates/plugged-in-media",
+    "crates/plugged-in-core",
+    "crates/plugged-in-wgpu",
+    "crates/plugged-in-ffi",
+    "crates/plugged-in-uniffi",
+    "crates/plugged-in-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/fairly-certain/plugged-in"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 16
