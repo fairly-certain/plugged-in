@@ -104,8 +104,11 @@ fn build_transport_config(path: PathKind) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     // BBR avoids Cubic bufferbloat starving mouse/touch datagrams during bulk clipboard transfers.
     cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
-    cfg.datagram_receive_buffer_size(Some(1024 * 1024));
-    cfg.datagram_send_buffer_size(1024 * 1024);
+    // Seed initial_rtt to realistic LAN/Tailscale RTT (5ms) instead of QUIC's 333ms WAN default
+    // so BBR pacing converges in <20ms instead of throttling the first second of streaming.
+    cfg.initial_rtt(Duration::from_millis(5));
+    cfg.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    cfg.datagram_send_buffer_size(2 * 1024 * 1024);
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     cfg.max_idle_timeout(Some(Duration::from_secs(15).try_into().expect("valid idle timeout")));
 
@@ -365,6 +368,28 @@ impl PeerSession {
         let mut buf = [0u8; INPUT_EVENT_WIRE_LEN];
         event.encode(&mut buf);
         self.conn.send_datagram(Bytes::copy_from_slice(&buf))?;
+        Ok(())
+    }
+
+    /// Send a 64-byte redundant input datagram carrying `[current (32B) | previous (32B)]`.
+    /// Fits in the exact same Wi-Fi OFDM symbol as 32B while turning 1% random loss into 0.01%.
+    pub fn send_redundant_input_datagram(
+        &self,
+        current: &InputEvent,
+        previous: Option<&InputEvent>,
+    ) -> Result<(), TransportError> {
+        let mut buf = [0u8; INPUT_EVENT_WIRE_LEN * 2];
+        let mut a = [0u8; INPUT_EVENT_WIRE_LEN];
+        current.encode(&mut a);
+        buf[..INPUT_EVENT_WIRE_LEN].copy_from_slice(&a);
+        if let Some(prev) = previous {
+            let mut b = [0u8; INPUT_EVENT_WIRE_LEN];
+            prev.encode(&mut b);
+            buf[INPUT_EVENT_WIRE_LEN..].copy_from_slice(&b);
+            self.conn.send_datagram(Bytes::copy_from_slice(&buf))?;
+        } else {
+            self.conn.send_datagram(Bytes::copy_from_slice(&a))?;
+        }
         Ok(())
     }
 

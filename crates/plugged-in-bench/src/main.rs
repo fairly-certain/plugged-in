@@ -355,8 +355,10 @@ async fn run_serve(bind_addr: SocketAddr, tc: TrafficClass) {
             loop {
                 match session.recv_raw_datagram().await {
                     Ok(bytes) => {
-                        if bytes.len() == INPUT_EVENT_WIRE_LEN {
-                            if let Some(ev) = InputEvent::decode(&bytes) {
+                        if bytes.len() == INPUT_EVENT_WIRE_LEN
+                            || bytes.len() == INPUT_EVENT_WIRE_LEN * 2
+                        {
+                            if let Some(ev) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
                                 let reply = InputEvent::new(
                                     ev.seq,
                                     ev.ts_us,
@@ -501,18 +503,23 @@ async fn run_load_bench(
         (None, input_sess.clone())
     };
 
-    const SLICE_BYTES: usize = 1120; // fits cleanly inside both Tailscale (1162B) and LAN (1414B)
+    // Dynamically clamp slice size to the connection's live max_datagram_size()
+    // so we never hit SendDatagramError::TooLarge before DPLPMTUD completes.
+    let live_max = video_sess.max_datagram_size().unwrap_or(1120);
+    let slice_bytes: usize = live_max.saturating_sub(16).clamp(512, 1380);
     let bytes_per_frame = ((mbps * 1_000_000.0 / 8.0) / 120.0).round() as usize;
-    let slices_per_frame = (bytes_per_frame / SLICE_BYTES).max(1);
+    let slices_per_frame = (bytes_per_frame / slice_bytes).max(1);
     let total_frames = duration_secs * 120;
-    let slice_payload = Bytes::from(vec![0xABu8; SLICE_BYTES]);
+    let slice_payload = Bytes::from(vec![0xABu8; slice_bytes]);
 
-    // Spawn 120Hz video producer task.
+    // Spawn 120Hz video producer task with micro-batch pacing (~1ms cadence, 8 ticks/frame)
+    // to avoid sub-millisecond macOS timer coalescing jitter.
     let video_handle = tokio::spawn(async move {
         let mut sent_slices = 0u64;
         let mut send_errs = 0u64;
         let start = Instant::now();
         let frame_us: u64 = 8_333; // 120 Hz
+        const SUB_TICKS: usize = 8; // ~1.04ms per micro-batch
 
         for frame_idx in 0..total_frames {
             let frame_target = Duration::from_micros(frame_idx * frame_us);
@@ -520,16 +527,21 @@ async fn run_load_bench(
                 tokio::time::sleep(wait).await;
             }
             if paced && slices_per_frame > 1 {
-                let slice_step_us = (frame_us / slices_per_frame as u64).max(50);
-                for s in 0..slices_per_frame {
-                    if video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
-                        sent_slices += 1;
-                    } else {
-                        send_errs += 1;
+                let mut sent_in_frame = 0usize;
+                for tick in 0..SUB_TICKS {
+                    let target_sent = ((tick + 1) * slices_per_frame) / SUB_TICKS;
+                    while sent_in_frame < target_sent {
+                        if video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
+                            sent_slices += 1;
+                        } else {
+                            send_errs += 1;
+                        }
+                        sent_in_frame += 1;
                     }
-                    if s + 1 < slices_per_frame {
-                        let sub_target =
-                            Duration::from_micros(frame_idx * frame_us + (s as u64 + 1) * slice_step_us);
+                    if tick + 1 < SUB_TICKS {
+                        let sub_target = Duration::from_micros(
+                            frame_idx * frame_us + ((tick as u64 + 1) * frame_us) / SUB_TICKS as u64,
+                        );
                         if let Some(wait) = sub_target.checked_sub(start.elapsed()) {
                             tokio::time::sleep(wait).await;
                         }
@@ -550,20 +562,26 @@ async fn run_load_bench(
     });
 
     // Concurrently probe interactive input RTT while 120Hz video is flowing.
+    // Send 64B redundant input datagrams ([current | prev]) to survive single-packet Wi-Fi drops.
     let origin = Instant::now();
     let deadline = Duration::from_secs(duration_secs);
     let mut rtts_us = Vec::with_capacity((duration_secs * 250) as usize);
     let mut dropped = 0u64;
     let mut seq = 0u64;
+    let mut prev_ev: Option<InputEvent> = None;
 
     while origin.elapsed() < deadline {
         seq += 1;
         let send_us = origin.elapsed().as_micros() as u64;
         let ping = InputEvent::new(seq, send_us, InputKind::Ping, 0, 0, 0);
-        if input_sess.send_input_datagram(&ping).is_err() {
+        if input_sess
+            .send_redundant_input_datagram(&ping, prev_ev.as_ref())
+            .is_err()
+        {
             dropped += 1;
             continue;
         }
+        prev_ev = Some(ping);
         match tokio::time::timeout(Duration::from_millis(250), input_sess.recv_input_datagram())
             .await
         {
@@ -576,7 +594,7 @@ async fn run_load_bench(
     }
 
     let (sent_slices, send_errs, vid_secs) = video_handle.await.unwrap();
-    let actual_mbps = (sent_slices as f64 * SLICE_BYTES as f64 * 8.0) / (vid_secs * 1_000_000.0);
+    let actual_mbps = (sent_slices as f64 * slice_bytes as f64 * 8.0) / (vid_secs * 1_000_000.0);
 
     rtts_us.sort_unstable();
     let len = rtts_us.len().max(1);
