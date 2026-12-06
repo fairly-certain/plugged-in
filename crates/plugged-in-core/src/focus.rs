@@ -46,25 +46,25 @@ impl RemoteCursorTracker {
     }
 
     /// Enter the receiver screen at `edge_normalized` (`[0.0, 1.0]`) along `return_edge`,
-    /// nudged 8px inside so the initial entry never immediately bounces back.
+    /// nudged 24px inside so the initial entry never immediately bounces back.
     pub fn enter(&mut self, edge_normalized: f32) {
         let t = (edge_normalized as f64).clamp(0.05, 0.95);
         match self.return_edge {
             Edge::Left => {
-                self.x = 8.0;
+                self.x = 24.0;
                 self.y = t * (self.height - 1.0);
             }
             Edge::Right => {
-                self.x = (self.width - 9.0).max(0.0);
+                self.x = (self.width - 25.0).max(0.0);
                 self.y = t * (self.height - 1.0);
             }
             Edge::Top => {
                 self.x = t * (self.width - 1.0);
-                self.y = 8.0;
+                self.y = 24.0;
             }
             Edge::Bottom => {
                 self.x = t * (self.width - 1.0);
-                self.y = (self.height - 9.0).max(0.0);
+                self.y = (self.height - 25.0).max(0.0);
             }
         }
         self.barrier.reset();

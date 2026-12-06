@@ -29,6 +29,17 @@ pub struct CaptureControl {
     pub edge_crossed_norm_bits: AtomicU64,
     /// Set to `true` if `CGEventTapDisabledByTimeout` occurred (signals `ReleaseAll`).
     pub tap_timeout_triggered: AtomicBool,
+    /// Suppresses synthetic `CGWarpMouseCursorPosition` delta spikes for 60ms after a warp.
+    warp_suppress_epoch_ms: AtomicU64,
+    /// Prevents instant re-crossing the edge for 150ms after returning to local.
+    reentry_cooldown_epoch_ms: AtomicU64,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl CaptureControl {
@@ -37,6 +48,8 @@ impl CaptureControl {
             streaming_remote: AtomicBool::new(false),
             edge_crossed_norm_bits: AtomicU64::new(0),
             tap_timeout_triggered: AtomicBool::new(false),
+            warp_suppress_epoch_ms: AtomicU64::new(0),
+            reentry_cooldown_epoch_ms: AtomicU64::new(0),
         })
     }
 
@@ -45,6 +58,9 @@ impl CaptureControl {
         // SAFETY: `CGMainDisplayID` is a pure read-only CoreGraphics query.
         let main_id = unsafe { CGMainDisplayID() };
         if active && !was_active {
+            // Suppress synthetic delta from our own `CGWarpMouseCursorPosition(center)`!
+            self.warp_suppress_epoch_ms
+                .store(now_epoch_ms() + 60, Ordering::SeqCst);
             // Park cursor at center of main display, disassociate hardware mouse, and hide cursor
             // so the Mac cursor never visibly moves or triggers edges while controlling Linux.
             // SAFETY: CoreGraphics display/cursor APIs taking value types.
@@ -59,6 +75,8 @@ impl CaptureControl {
                 CGDisplayHideCursor(main_id);
             }
         } else if !active && was_active {
+            self.reentry_cooldown_epoch_ms
+                .store(now_epoch_ms() + 180, Ordering::SeqCst);
             // Restore cursor association and visibility when returning to Mac.
             // SAFETY: CoreGraphics display/cursor APIs taking value types.
             unsafe {
@@ -74,20 +92,20 @@ impl CaptureControl {
         let t = norm.clamp(0.05, 0.95);
         let pt = match edge {
             Edge::Left => CGPoint {
-                x: b.x + 8.0,
+                x: b.x + 24.0,
                 y: b.y + t * (b.height - 1.0),
             },
             Edge::Right => CGPoint {
-                x: b.x + b.width - 9.0,
+                x: b.x + b.width - 25.0,
                 y: b.y + t * (b.height - 1.0),
             },
             Edge::Top => CGPoint {
                 x: b.x + t * (b.width - 1.0),
-                y: b.y + 8.0,
+                y: b.y + 24.0,
             },
             Edge::Bottom => CGPoint {
                 x: b.x + t * (b.width - 1.0),
-                y: b.y + b.height - 9.0,
+                y: b.y + b.height - 25.0,
             },
         };
         self.set_streaming_remote(false);
@@ -204,10 +222,11 @@ unsafe extern "C" fn event_tap_callback(
                 return ptr::null_mut();
             }
         }
-        // Watch only for edge-barrier breakouts when cursor is local.
-        if event_type == kCGEventMouseMoved
-            || event_type == kCGEventLeftMouseDragged
-            || event_type == kCGEventRightMouseDragged
+        // Watch only for edge-barrier breakouts when cursor is local (after reentry cooldown).
+        if now_epoch_ms() >= ctx.control.reentry_cooldown_epoch_ms.load(Ordering::Relaxed)
+            && (event_type == kCGEventMouseMoved
+                || event_type == kCGEventLeftMouseDragged
+                || event_type == kCGEventRightMouseDragged)
         {
             // SAFETY: `event` is valid; reads pointer location and delta.
             let (loc, dx, dy) = unsafe {
@@ -244,6 +263,10 @@ unsafe extern "C" fn event_tap_callback(
         | kCGEventLeftMouseDragged
         | kCGEventRightMouseDragged
         | kCGEventOtherMouseDragged => {
+            // Drop synthetic warp delta emitted by our own `CGWarpMouseCursorPosition(center)`.
+            if now_epoch_ms() < ctx.control.warp_suppress_epoch_ms.load(Ordering::Relaxed) {
+                return ptr::null_mut();
+            }
             // SAFETY: `event` is valid.
             let (dx, dy) = unsafe {
                 (
@@ -251,6 +274,10 @@ unsafe extern "C" fn event_tap_callback(
                     CGEventGetIntegerValueField(event, kCGMouseEventDeltaY) as i32,
                 )
             };
+            // Sanity guard against any huge synthetic OS warp delta (>400px in a single event).
+            if dx.abs() > 400 || dy.abs() > 400 {
+                return ptr::null_mut();
+            }
             if dx != 0 || dy != 0 {
                 let (ax, ay) = ctx.mouse_acc.push_delta(dx, dy);
                 ctx.push(InputKind::MouseAccum, 0, ax, ay);
