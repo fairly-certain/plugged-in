@@ -29,6 +29,17 @@ pub enum InputKind {
     Ping = 9,
     /// Latency probe pong echoing sender's `ts_us`.
     Pong = 10,
+    /// Fast-path 0-RTT border crossing datagram carrying `val_a = (edge_norm * 1_000_000.0) as i32`
+    /// so focus handoff rides in the same packet as the crossing overflow `MouseAccum` delta.
+    FocusEnter = 11,
+    /// Proximity pre-warm datagram sent when approaching within 240px of the trigger edge
+    /// to wake radios, CPU C-states, and QUIC pacing before crossing (zero UI side effects).
+    PreWarm = 12,
+    /// Fast-path symmetric focus-leave datagram carrying `val_a = (edge_norm * 1_000_000.0) as i32`
+    /// and `val_b = applied_acc` (or packed carry hint), fenced by `epoch`.
+    FocusLeave = 13,
+    /// Fast-path acknowledgment confirming peer committed `epoch` (stops bundle pinning).
+    FocusAck = 14,
 }
 
 impl InputKind {
@@ -45,6 +56,10 @@ impl InputKind {
             8 => Some(Self::ReleaseAll),
             9 => Some(Self::Ping),
             10 => Some(Self::Pong),
+            11 => Some(Self::FocusEnter),
+            12 => Some(Self::PreWarm),
+            13 => Some(Self::FocusLeave),
+            14 => Some(Self::FocusAck),
             _ => None,
         }
     }
@@ -78,10 +93,13 @@ pub struct InputEvent {
     pub flags: u8,
     /// Compact 16-bit code (USB HID scancode, button index, or packed scroll phases).
     pub code: u16,
-    /// Primary signed payload (acc_x / x / down / dx).
+    /// Primary signed payload (acc_x / abs_x / down / dx / norm_micros).
     pub val_a: i32,
-    /// Secondary signed payload (acc_y / y / modifiers / dy).
+    /// Secondary signed payload (acc_y / abs_y / modifiers / dy).
     pub val_b: i32,
+    /// Monotonic focus epoch fencing all motion/key/button events to their owning transition
+    /// (occupies bytes 28..32 so wire size stays exactly 32B with zero heap allocations).
+    pub epoch: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<InputEvent>() == INPUT_EVENT_WIRE_LEN);
@@ -104,7 +122,36 @@ impl InputEvent {
             code,
             val_a,
             val_b,
+            epoch: 0,
         }
+    }
+
+    #[inline]
+    pub const fn new_in_epoch(
+        seq: u64,
+        ts_us: u64,
+        epoch: u32,
+        kind: InputKind,
+        code: u16,
+        val_a: i32,
+        val_b: i32,
+    ) -> Self {
+        Self {
+            seq,
+            ts_us,
+            kind,
+            flags: 0,
+            code,
+            val_a,
+            val_b,
+            epoch,
+        }
+    }
+
+    #[inline]
+    pub const fn with_epoch(mut self, epoch: u32) -> Self {
+        self.epoch = epoch;
+        self
     }
 
     /// Encode directly into a 32-byte little-endian stack buffer (zero allocations).
@@ -117,8 +164,7 @@ impl InputEvent {
         out[18..20].copy_from_slice(&self.code.to_le_bytes());
         out[20..24].copy_from_slice(&self.val_a.to_le_bytes());
         out[24..28].copy_from_slice(&self.val_b.to_le_bytes());
-        // Bytes 28..32 reserved padding for 32B alignment / future CRC or peer tag.
-        out[28..32].fill(0);
+        out[28..32].copy_from_slice(&self.epoch.to_le_bytes());
     }
 
     /// Decode from a 32-byte slice with zero heap allocations.
@@ -136,6 +182,7 @@ impl InputEvent {
             code: u16::from_le_bytes(bytes[18..20].try_into().ok()?),
             val_a: i32::from_le_bytes(bytes[20..24].try_into().ok()?),
             val_b: i32::from_le_bytes(bytes[24..28].try_into().ok()?),
+            epoch: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
         })
     }
 }

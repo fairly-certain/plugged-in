@@ -14,6 +14,22 @@ pub fn has_accessibility_permission() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+/// Queries the real OS cursor location in logical desktop points via CoreGraphics.
+pub fn current_cursor_pos() -> Option<(f64, f64)> {
+    // SAFETY: `CGEventCreate` with null source returns a fresh event containing current cursor pos.
+    let ev = unsafe { CGEventCreate(ptr::null_mut()) };
+    if ev.is_null() {
+        return None;
+    }
+    // SAFETY: `ev` is non-null; release immediately after reading location.
+    let pt = unsafe {
+        let p = CGEventGetLocation(ev);
+        CFRelease(ev.cast());
+        p
+    };
+    Some((pt.x, pt.y))
+}
+
 /// Returns the union logical desktop bounds across all online macOS displays
 /// (so multi-monitor setups detect the true outer Left/Right/Top/Bottom edges).
 pub fn main_display_bounds() -> DisplayBounds {
@@ -88,6 +104,10 @@ impl MacInputInjector {
                 "CGEventSourceCreate returned null".into(),
             ));
         }
+        // SAFETY: Disables Apple's default 0.25s post-event local suppression interval on our source.
+        unsafe {
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+        }
         let bounds = main_display_bounds();
         // Query current cursor location via an empty `CGEventCreate`.
         let cursor = {
@@ -157,6 +177,40 @@ impl MacInputInjector {
 impl InputInjector for MacInputInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<(), PlatformError> {
         match event.kind {
+            InputKind::MouseAbs => {
+                let nx = (event.val_a as f64 / 65_535.0).clamp(0.0, 1.0);
+                let ny = (event.val_b as f64 / 65_535.0).clamp(0.0, 1.0);
+                let next_x = self.bounds.x + nx * (self.bounds.width - 1.0);
+                let next_y = self.bounds.y + ny * (self.bounds.height - 1.0);
+                let dx = (next_x - self.cursor.x).round() as i64;
+                let dy = (next_y - self.cursor.y).round() as i64;
+                self.cursor.x = next_x;
+                self.cursor.y = next_y;
+
+                let ev_type = if (self.buttons_down & 1) != 0 {
+                    kCGEventLeftMouseDragged
+                } else if (self.buttons_down & 2) != 0 {
+                    kCGEventRightMouseDragged
+                } else if self.buttons_down != 0 {
+                    kCGEventOtherMouseDragged
+                } else {
+                    kCGEventMouseMoved
+                };
+                // SAFETY: `self.source` is valid; creates and posts a tagged absolute mouse move.
+                unsafe {
+                    let ev = CGEventCreateMouseEvent(
+                        self.source,
+                        ev_type,
+                        self.cursor,
+                        kCGMouseButtonLeft,
+                    );
+                    if !ev.is_null() {
+                        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, dx);
+                        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, dy);
+                        self.post_tagged(ev);
+                    }
+                }
+            }
             InputKind::MouseAccum => {
                 let Some((dx, dy)) = self.mouse_acc.apply_remote(event.seq, event.val_a, event.val_b) else {
                     return Ok(());
@@ -279,5 +333,9 @@ impl InputInjector for MacInputInjector {
             CGWarpMouseCursorPosition(self.cursor);
         }
         Ok(())
+    }
+
+    fn reset_mouse_accumulator(&mut self) {
+        self.mouse_acc.reset();
     }
 }

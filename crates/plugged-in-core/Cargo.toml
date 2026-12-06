@@ -9,6 +9,7 @@ default = []
 fake-engine = []
 
 [dependencies]
+arc-swap.workspace = true
 plugged-in-platform = { path = "../plugged-in-platform" }
 plugged-in-protocol = { path = "../plugged-in-protocol" }
 plugged-in-transport = { path = "../plugged-in-transport" }

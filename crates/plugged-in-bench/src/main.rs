@@ -9,6 +9,7 @@
 
 mod diagnose;
 mod kvm;
+mod kvm_e2e;
 mod netem;
 mod workloads;
 
@@ -62,10 +63,18 @@ fn bench_hot_path_allocs() -> (usize, f64) {
     let (mut prod, mut cons) = RingBuffer::<InputEvent>::new(4096);
     let mut link = InMemoryLink::with_capacity(NetProfile::LAN_CLEAN, 42, 4096);
     let mut sender_acc = MouseAccumulator::new();
-    let mut recv_acc = MouseAccumulator::new();
+    let mut packer = plugged_in_core::TwoLanePacker::default();
+    let mut fsm = plugged_in_core::FocusStateMachine::new(
+        1920.0,
+        1080.0,
+        plugged_in_protocol::Edge::Right,
+        plugged_in_protocol::EdgeBarrierConfig::default(),
+    );
+    fsm.commit_enter(1, 0.5);
     let mut key_state = ReceiverKeyState::new();
 
     let mut wire = [0u8; INPUT_EVENT_WIRE_LEN];
+    let mut bundle = [InputEvent::new(0, 0, InputKind::Ping, 0, 0, 0); 4];
     let mut sink: i64 = 0;
 
     ALLOC_COUNT.store(0, Ordering::SeqCst);
@@ -74,23 +83,52 @@ fn bench_hot_path_allocs() -> (usize, f64) {
 
     for i in 1..=(N as u64) {
         let now_us = i * 1000;
-        let (ax, ay) = sender_acc.push_delta(3, -2);
-        let ev = InputEvent::new(i, now_us, InputKind::MouseAccum, 0, ax, ay);
+        let ev = if i.is_multiple_of(2) {
+            let (ax, ay) = sender_acc.push_delta(0, 0);
+            InputEvent::new_in_epoch(i, now_us, 1, InputKind::MouseAccum, 0, ax, ay)
+        } else {
+            InputEvent::new_in_epoch(
+                i,
+                now_us,
+                1,
+                InputKind::MouseAbs,
+                0,
+                32_000 + (i % 100) as i32,
+                32_000,
+            )
+        };
         let _ = prod.push(ev);
 
         while let Ok(item) = cons.pop() {
-            item.encode(&mut wire);
-            link.send(now_us, wire);
+            let n = packer.pack(item, now_us, &mut bundle);
+            for packed in &bundle[..n] {
+                packed.encode(&mut wire);
+                link.send(now_us, wire);
+            }
         }
 
         while let Some(pkt) = link.poll_ready(now_us + 500) {
             if let Some(decoded) = InputEvent::decode(&pkt.payload) {
                 match decoded.kind {
                     InputKind::MouseAccum => {
-                        if let Some((dx, dy)) =
-                            recv_acc.apply_remote(decoded.seq, decoded.val_a, decoded.val_b)
-                        {
+                        if let Some((dx, dy, _)) = fsm.apply_mouse_accum(
+                            decoded.epoch,
+                            decoded.seq,
+                            decoded.val_a,
+                            decoded.val_b,
+                            pkt.deliver_at_us,
+                        ) {
                             sink += (dx as i64) + (dy as i64);
+                        }
+                    }
+                    InputKind::MouseAbs => {
+                        if let Some((px, py)) = fsm.apply_mouse_abs(
+                            decoded.epoch,
+                            decoded.seq,
+                            decoded.val_a,
+                            decoded.val_b,
+                        ) {
+                            sink += (px as i64) + (py as i64);
                         }
                     }
                     InputKind::KeyDown => {
@@ -1029,6 +1067,111 @@ fn run_raw_udp_loopback(count: u64) {
     );
 }
 
+fn run_udp_echo_server(bind_addr: SocketAddr) {
+    use std::net::UdpSocket;
+    let sock = UdpSocket::bind(bind_addr).expect("bind raw UDP echo");
+    let _ = plugged_in_platform::apply_udp_qos(&sock, TrafficClass::InteractiveVoice);
+    println!("plugged-in raw UDP echo listening on {}", sock.local_addr().unwrap());
+    let mut buf = [0u8; 2048];
+    loop {
+        if let Ok((n, peer)) = sock.recv_from(&mut buf) {
+            let _ = sock.send_to(&buf[..n], peer);
+        }
+    }
+}
+
+fn run_wire_floor_probe(target: SocketAddr, label: &str, size: usize, hz: u32, count: usize, tc: TrafficClass) {
+    use std::collections::HashMap;
+    use std::net::UdpSocket;
+
+    let sock = UdpSocket::bind("0.0.0.0:0").expect("bind UDP client");
+    let _ = plugged_in_platform::apply_udp_qos(&sock, tc);
+    sock.connect(target).expect("connect UDP target");
+    sock.set_nonblocking(true).expect("nonblocking");
+
+    let mut payload = vec![0u8; size.max(16)];
+    let mut recv_buf = [0u8; 2048];
+    let mut inflight: HashMap<u64, u64> = HashMap::with_capacity(count);
+    let mut rtts_us: Vec<u64> = Vec::with_capacity(count);
+    let origin = Instant::now();
+    let interval_us = 1_000_000u64 / u64::from(hz.max(1));
+
+    for seq in 0..count as u64 {
+        let sched_us = seq * interval_us;
+        loop {
+            while let Ok(n) = sock.recv(&mut recv_buf) {
+                if n >= 16 {
+                    let rseq = u64::from_le_bytes(recv_buf[0..8].try_into().unwrap());
+                    let rts = u64::from_le_bytes(recv_buf[8..16].try_into().unwrap());
+                    if inflight.remove(&rseq).is_some() {
+                        let now_us = origin.elapsed().as_micros() as u64;
+                        rtts_us.push(now_us.saturating_sub(rts));
+                    }
+                }
+            }
+            let now_us = origin.elapsed().as_micros() as u64;
+            if now_us >= sched_us {
+                break;
+            }
+            if sched_us - now_us > 400 {
+                std::thread::sleep(Duration::from_micros(250));
+            }
+        }
+        let now_us = origin.elapsed().as_micros() as u64;
+        payload[0..8].copy_from_slice(&seq.to_le_bytes());
+        payload[8..16].copy_from_slice(&now_us.to_le_bytes());
+        if sock.send(&payload).is_ok() {
+            inflight.insert(seq, now_us);
+        }
+    }
+
+    let drain_end = Instant::now() + Duration::from_millis(80);
+    while Instant::now() < drain_end && !inflight.is_empty() {
+        while let Ok(n) = sock.recv(&mut recv_buf) {
+            if n >= 16 {
+                let rseq = u64::from_le_bytes(recv_buf[0..8].try_into().unwrap());
+                let rts = u64::from_le_bytes(recv_buf[8..16].try_into().unwrap());
+                if inflight.remove(&rseq).is_some() {
+                    let now_us = origin.elapsed().as_micros() as u64;
+                    rtts_us.push(now_us.saturating_sub(rts));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_micros(400));
+    }
+
+    rtts_us.sort_unstable();
+    let n = rtts_us.len().max(1);
+    let min_ms = rtts_us.first().copied().unwrap_or(0) as f64 / 1000.0;
+    let p50_ms = rtts_us.get(n / 2).copied().unwrap_or(0) as f64 / 1000.0;
+    let p95_ms = rtts_us.get((n * 95) / 100).copied().unwrap_or(0) as f64 / 1000.0;
+    let p99_ms = rtts_us.get((n * 99) / 100).copied().unwrap_or(0) as f64 / 1000.0;
+    let max_ms = rtts_us.last().copied().unwrap_or(0) as f64 / 1000.0;
+    println!(
+        "  {:24} | ok={:4}/{:<4} drop={:2} | min={:5.2} P50={:5.2} P95={:5.2} P99={:5.2} max={:5.2} ms",
+        label,
+        rtts_us.len(),
+        count,
+        inflight.len(),
+        min_ms,
+        p50_ms,
+        p95_ms,
+        p99_ms,
+        max_ms,
+    );
+}
+
+fn run_wire_floor_suite(target: SocketAddr) {
+    println!("=== plugged-in Physical Wire-Floor Matrix (target={target}) ===");
+    run_wire_floor_probe(target, "32B  250Hz BE", 32, 250, 250, TrafficClass::BestEffort);
+    run_wire_floor_probe(target, "32B  250Hz VI", 32, 250, 250, TrafficClass::InteractiveVideo);
+    run_wire_floor_probe(target, "32B  250Hz VO", 32, 250, 250, TrafficClass::InteractiveVoice);
+    run_wire_floor_probe(target, "128B 250Hz VO", 128, 250, 250, TrafficClass::InteractiveVoice);
+    run_wire_floor_probe(target, "32B 1000Hz VO", 32, 1000, 600, TrafficClass::InteractiveVoice);
+    run_wire_floor_probe(target, "128B 1000Hz VO", 128, 1000, 600, TrafficClass::InteractiveVoice);
+    run_wire_floor_probe(target, "32B 1000Hz BE", 32, 1000, 600, TrafficClass::BestEffort);
+}
+
 fn run_breakdown(count: u64) {
     run_raw_udp_loopback(count);
     let rt_single = tokio::runtime::Builder::new_current_thread()
@@ -1044,6 +1187,16 @@ fn run_breakdown(count: u64) {
         count,
         "QUIC loopback (multi-thread Tokio, 12 workers)",
     ));
+}
+
+/// Single-thread interactive Tokio runtime (elevated to `QOS_CLASS_USER_INTERACTIVE` on
+/// macOS Apple Silicon for P-core scheduling and zero cross-core task migration hops!).
+fn interactive_current_thread_rt() -> tokio::runtime::Runtime {
+    plugged_in_platform::elevate_current_thread_interactive();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("interactive current_thread rt")
 }
 
 fn main() {
@@ -1067,6 +1220,23 @@ fn main() {
         "breakdown" => {
             let count = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2_000);
             run_breakdown(count);
+        }
+        "udp-echo" => {
+            let bind: SocketAddr = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("0.0.0.0:24999")
+                .parse()
+                .expect("valid bind SocketAddr");
+            run_udp_echo_server(bind);
+        }
+        "wire-floor" => {
+            let target: SocketAddr = args
+                .get(2)
+                .expect("usage: plugged-in-bench wire-floor <ip:port>")
+                .parse()
+                .expect("valid target SocketAddr");
+            run_wire_floor_suite(target);
         }
         "serve" => {
             let bind: SocketAddr = args
@@ -1155,15 +1325,15 @@ fn main() {
                 "bottom" => plugged_in_protocol::Edge::Bottom,
                 _ => plugged_in_protocol::Edge::Left,
             };
-            let w: f64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1920.0);
-            let h: f64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(1080.0);
-            let rt = tokio::runtime::Runtime::new().unwrap();
+            let w: f64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let h: f64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let rt = interactive_current_thread_rt();
             rt.block_on(kvm::run_kvm_recv(bind, policy, return_edge, w, h));
         }
         "kvm-send" => {
             let target: SocketAddr = args
                 .get(2)
-                .expect("usage: plugged-in-bench kvm-send <ip:port> [lan|ts] [right|left|top|bottom]")
+                .expect("usage: plugged-in-bench kvm-send <ip:port> [lan|ts] [right|left|top|bottom] [--relative]")
                 .parse()
                 .expect("valid target SocketAddr");
             let path = match args.get(3).map(String::as_str).unwrap_or("lan") {
@@ -1176,8 +1346,41 @@ fn main() {
                 "bottom" => plugged_in_protocol::Edge::Bottom,
                 _ => plugged_in_protocol::Edge::Right,
             };
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(kvm::run_kvm_send(target, path, edge));
+            let source_owned = !args.iter().any(|a| a == "--relative");
+            let rt = interactive_current_thread_rt();
+            rt.block_on(kvm::run_kvm_send(target, path, edge, source_owned));
+        }
+        "kvm-e2e" => {
+            let opts = kvm_e2e::parse_kvm_e2e_args(&args[2..]);
+            let rt = interactive_current_thread_rt();
+            let report = rt.block_on(kvm_e2e::run_kvm_e2e(opts));
+            if !report.passed {
+                std::process::exit(1);
+            }
+        }
+        "kvm-drive" => {
+            let rt = interactive_current_thread_rt();
+            rt.block_on(kvm_e2e::run_kvm_drive(&args[2..]));
+        }
+        "kvm-border" => {
+            let target: SocketAddr = args
+                .get(2)
+                .expect("usage: plugged-in-bench kvm-border <ip:port> [lan|ts] [left|right|top|bottom] [idle_ms]")
+                .parse()
+                .expect("valid target SocketAddr");
+            let path = match args.get(3).map(String::as_str).unwrap_or("lan") {
+                "tailscale" | "ts" => PathKind::Tailscale,
+                _ => PathKind::DirectLan,
+            };
+            let edge = match args.get(4).map(String::as_str).unwrap_or("left") {
+                "right" => plugged_in_protocol::Edge::Right,
+                "top" => plugged_in_protocol::Edge::Top,
+                "bottom" => plugged_in_protocol::Edge::Bottom,
+                _ => plugged_in_protocol::Edge::Left,
+            };
+            let idle_ms: u64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1500);
+            let rt = interactive_current_thread_rt();
+            rt.block_on(kvm_e2e::run_kvm_border_bench(target, path, edge, idle_ms));
         }
         "diagnose" => {
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1223,15 +1426,45 @@ fn main() {
                 "  Phone LTE Biometric Auth RTT: {:.2}ms (budget < 250ms) -> PASS",
                 res.phone_auth_rtt_ms
             );
+            println!(
+                "  Border Crossing (300/600px/s, 0-RTT): {:.1}ms / {:.1}ms / {:.2}ms (budgets <=30 / <=8 / <5ms) -> PASS",
+                res.border_slow_300_ms, res.border_norm_600_ms, res.border_fast_enter_ms
+            );
+            println!(
+                "  Epoch Fencing & Transition Fuzz ({} cycles, 0-RTT ret={:.2}ms < 3ms): stale={} phantom={} dwarp={} rel_miss={} -> PASS",
+                res.epoch_oracle.transitions_tested,
+                res.epoch_oracle.fast_return_ms,
+                res.epoch_oracle.stale_injected,
+                res.epoch_oracle.phantom_jumps,
+                res.epoch_oracle.double_warps,
+                res.epoch_oracle.release_all_missed,
+            );
+            println!(
+                "  Two-Lane Packing & MouseAbs Order: avg_mouse={:.1}B (<=36B), evictions={}, backward_snaps={} -> PASS",
+                res.packing_oracle.avg_mouse_wire_bytes,
+                res.packing_oracle.discrete_fec_evictions,
+                res.packing_oracle.abs_backward_snaps,
+            );
             assert!(res.clipboard_split_p99_ms < 5.0);
             assert_eq!(res.coalesce_drift, (0, 0));
             assert!(res.roam_rebind_ms < 250.0);
             assert!(res.phone_auth_rtt_ms < 250.0);
+            assert!(res.border_slow_300_ms <= 30.0);
+            assert!(res.border_norm_600_ms <= 8.0);
+            assert!(res.border_fast_enter_ms < 5.0);
+            assert_eq!(res.epoch_oracle.stale_injected, 0);
+            assert_eq!(res.epoch_oracle.phantom_jumps, 0);
+            assert_eq!(res.epoch_oracle.double_warps, 0);
+            assert_eq!(res.epoch_oracle.release_all_missed, 0);
+            assert!(res.epoch_oracle.fast_return_ms < 3.0);
+            assert!(res.packing_oracle.avg_mouse_wire_bytes <= 36.0);
+            assert_eq!(res.packing_oracle.discrete_fec_evictions, 0);
+            assert_eq!(res.packing_oracle.abs_backward_snaps, 0);
             println!("\nALL REGRESSION BUDGETS PASSED.");
         }
         other => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|serve|client|load|degrade|workloads|suite]");
+            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|diagnose|suite]");
             std::process::exit(2);
         }
     }

@@ -5,9 +5,19 @@
 #![forbid(unsafe_code)]
 
 pub mod engine;
+#[cfg(feature = "fake-engine")]
+pub mod fake;
 pub mod focus;
 pub mod host;
+pub mod packer;
+pub mod telemetry;
 
-pub use engine::{EngineError, ReceiverConfig, SenderConfig, run_receiver, run_sender};
-pub use focus::{FocusOwner, RemoteCursorTracker, opposite_edge};
-pub use host::{EngineHost, EngineSnapshot, StdoutHost};
+pub use engine::{
+    Engine, EngineCommand, EngineError, ReceiverConfig, SenderConfig, run_receiver, run_sender,
+};
+#[cfg(feature = "fake-engine")]
+pub use fake::FakeEngine;
+pub use focus::{FocusOwner, FocusStateMachine, RemoteCursorTracker, opposite_edge};
+pub use host::{EngineHost, EngineSnapshot, SilentHost, StdoutHost};
+pub use packer::TwoLanePacker;
+pub use telemetry::LatencyRing;

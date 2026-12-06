@@ -21,13 +21,28 @@ pub struct EdgeBarrierConfig {
     pub decay_per_ms: f64,
 }
 
-impl Default for EdgeBarrierConfig {
-    fn default() -> Self {
+impl EdgeBarrierConfig {
+    /// Apple Universal Control-style sticky barrier preset (requires a deliberate 48px push).
+    pub const fn sticky_resistance() -> Self {
         Self {
             pressure_threshold: 48.0,
             flick_velocity_px: 36.0,
             dead_corner_px: 40.0,
             decay_per_ms: 0.35,
+        }
+    }
+}
+
+impl Default for EdgeBarrierConfig {
+    /// Seamless connected-screen defaults: feels like moving across two monitors on the
+    /// same computer (0ms barrier delay on any normal glide >= 4px, smooth slow glides,
+    /// while still protecting macOS/GNOME hot corners with a 24px dead-corner margin).
+    fn default() -> Self {
+        Self {
+            pressure_threshold: 4.0,
+            flick_velocity_px: 4.0,
+            dead_corner_px: 24.0,
+            decay_per_ms: 0.05,
         }
     }
 }
@@ -102,14 +117,21 @@ mod tests {
 
     #[test]
     fn dead_corner_blocks_and_pressure_crosses() {
-        let mut barrier = EdgeBarrier::new(EdgeBarrierConfig::default());
+        let mut sticky = EdgeBarrier::new(EdgeBarrierConfig::sticky_resistance());
         // Corner hit (y=10 on 1080px edge) -> blocked even with huge push.
-        assert_eq!(barrier.push(100.0, 10.0, 1080.0, 1_000), None);
+        assert_eq!(sticky.push(100.0, 10.0, 1080.0, 1_000), None);
 
-        // Middle of edge: small bump doesn't cross.
-        assert_eq!(barrier.push(20.0, 540.0, 1080.0, 2_000), None);
+        // Middle of edge: small bump doesn't cross sticky preset.
+        assert_eq!(sticky.push(20.0, 540.0, 1080.0, 2_000), None);
         // Sustained push 2ms later crosses at normalized t=0.5.
-        let crossed = barrier.push(30.0, 540.0, 1080.0, 4_000).unwrap();
+        let crossed = sticky.push(30.0, 540.0, 1080.0, 4_000).unwrap();
+        assert!((crossed - 0.5).abs() < 1e-6);
+
+        // Seamless connected-screen default: corner still blocked, 4px glide crosses immediately!
+        let mut seamless = EdgeBarrier::new(EdgeBarrierConfig::default());
+        assert_eq!(seamless.push(100.0, 10.0, 1080.0, 1_000), None);
+        assert_eq!(seamless.push(2.0, 540.0, 1080.0, 2_000), None);
+        let crossed = seamless.push(3.0, 540.0, 1080.0, 10_000).unwrap();
         assert!((crossed - 0.5).abs() < 1e-6);
     }
 }

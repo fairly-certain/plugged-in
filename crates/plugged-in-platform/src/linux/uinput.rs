@@ -391,4 +391,8 @@ impl InputInjector for LinuxUinputInjector {
         let rel_batch = [mk_ev(EV_REL, REL_X, -1), mk_ev(EV_SYN, SYN_REPORT, 0)];
         self.emit_rel_batch(&rel_batch)
     }
+
+    fn reset_mouse_accumulator(&mut self) {
+        self.mouse_acc.reset();
+    }
 }

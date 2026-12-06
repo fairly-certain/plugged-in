@@ -1,5 +1,8 @@
 //! OS-native platform integrations for `plugged-in` (all `unsafe` OS FFI isolated here).
 
+use std::sync::OnceLock;
+use std::time::Instant;
+
 pub mod keymap;
 pub mod net_qos;
 pub mod traits;
@@ -13,11 +16,87 @@ pub mod linux;
 pub use keymap::{ModifierPolicy, evdev_to_hid, hid_to_evdev, hid_to_macos, macos_to_hid};
 pub use net_qos::{BufferProfile, GrantedBuffers, TrafficClass, apply_udp_qos, tune_udp_buffers};
 pub use traits::{
-    ClipboardMeta, ClipboardProvider, DisplayBounds, InputInjector, PLUGGED_IN_SELF_TAG,
-    PlatformError,
+    ClipboardMeta, ClipboardProvider, DisplayBounds, InputInjector, NoopInjector,
+    PLUGGED_IN_PROBE_TAG, PLUGGED_IN_SELF_TAG, PlatformError, SyntheticMouseDriver,
 };
 
+/// Process-global monotonic microsecond clock for zero-alloc stage-latency profiling
+/// across capture callbacks, synthetic drivers, and async engine loops.
+#[inline]
+pub fn now_monotonic_us() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// Elevate the calling thread to interactive priority (macOS `QOS_CLASS_USER_INTERACTIVE`
+/// for Apple Silicon P-core scheduling; no-op on other OSes).
+pub fn elevate_current_thread_interactive() {
+    #[cfg(target_os = "macos")]
+    {
+        macos::elevate_current_thread_interactive();
+    }
+}
+
+/// Create the native OS [`SyntheticMouseDriver`] for the current platform.
+pub fn native_synthetic_driver() -> Result<Box<dyn SyntheticMouseDriver>, PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::MacSyntheticDriver::new()?))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(linux::LinuxSyntheticDriver::new()?))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(PlatformError::Unavailable(
+            "unsupported OS for native synthetic mouse driver".into(),
+        ))
+    }
+}
+
+/// Query the current host's actual logical display topology (macOS Quartz / Linux Mutter).
+pub fn native_display_topology() -> plugged_in_protocol::DisplayTopology {
+    #[cfg(target_os = "macos")]
+    {
+        let displays = macos::online_display_rects()
+            .into_iter()
+            .map(|r| plugged_in_protocol::DisplayRect {
+                x: r.x.round() as i32,
+                y: r.y.round() as i32,
+                width: r.width.round().max(1.0) as u32,
+                height: r.height.round().max(1.0) as u32,
+                scale_milli: 1000,
+            })
+            .collect();
+        plugged_in_protocol::DisplayTopology {
+            generation: 1,
+            displays,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::query_mutter_displays()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        plugged_in_protocol::DisplayTopology {
+            generation: 1,
+            displays: vec![plugged_in_protocol::DisplayRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+            }],
+        }
+    }
+}
+
 /// Create the native OS [`InputInjector`] for the current platform.
+/// On Linux, automatically uses `RemoteDesktop.ConnectToEIS` (`ei_pointer_absolute`) if
+/// `PLUGGED_IN_LINUX_BACKEND=eis` is set OR a persisted portal token exists; otherwise
+/// falls back cleanly to dual-device `/dev/uinput`.
 pub fn native_injector(policy: ModifierPolicy) -> Result<Box<dyn InputInjector>, PlatformError> {
     #[cfg(target_os = "macos")]
     {
@@ -25,6 +104,16 @@ pub fn native_injector(policy: ModifierPolicy) -> Result<Box<dyn InputInjector>,
     }
     #[cfg(target_os = "linux")]
     {
+        let backend = std::env::var("PLUGGED_IN_LINUX_BACKEND").unwrap_or_default();
+        let try_eis = backend == "eis"
+            || (backend != "uinput" && linux::has_persisted_remote_desktop_token());
+        if try_eis {
+            match linux::LinuxRemoteDesktopInjector::new(policy) {
+                Ok(eis) => return Ok(Box::new(eis)),
+                Err(e) if backend == "eis" => return Err(e),
+                Err(_) => {}
+            }
+        }
         Ok(Box::new(linux::LinuxUinputInjector::new(policy)?))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
