@@ -41,10 +41,59 @@ impl CaptureControl {
     }
 
     pub fn set_streaming_remote(&self, active: bool) {
-        self.streaming_remote.store(active, Ordering::SeqCst);
-        // SAFETY: Toggles cursor-to-mouse association cleanly on macOS Quartz.
+        let was_active = self.streaming_remote.swap(active, Ordering::SeqCst);
+        // SAFETY: `CGMainDisplayID` is a pure read-only CoreGraphics query.
+        let main_id = unsafe { CGMainDisplayID() };
+        if active && !was_active {
+            // Park cursor at center of main display, disassociate hardware mouse, and hide cursor
+            // so the Mac cursor never visibly moves or triggers edges while controlling Linux.
+            // SAFETY: CoreGraphics display/cursor APIs taking value types.
+            unsafe {
+                let rect = CGDisplayBounds(main_id);
+                let center = CGPoint {
+                    x: rect.origin.x + rect.size.width * 0.5,
+                    y: rect.origin.y + rect.size.height * 0.5,
+                };
+                CGAssociateMouseAndMouseCursorPosition(false);
+                CGWarpMouseCursorPosition(center);
+                CGDisplayHideCursor(main_id);
+            }
+        } else if !active && was_active {
+            // Restore cursor association and visibility when returning to Mac.
+            // SAFETY: CoreGraphics display/cursor APIs taking value types.
+            unsafe {
+                CGAssociateMouseAndMouseCursorPosition(true);
+                CGDisplayShowCursor(main_id);
+            }
+        }
+    }
+
+    /// Return control to Mac and warp the local cursor just inside `edge` at `norm` (`[0.0, 1.0]`).
+    pub fn return_to_local(&self, edge: Edge, norm: f64) {
+        let b = main_display_bounds();
+        let t = norm.clamp(0.05, 0.95);
+        let pt = match edge {
+            Edge::Left => CGPoint {
+                x: b.x + 8.0,
+                y: b.y + t * (b.height - 1.0),
+            },
+            Edge::Right => CGPoint {
+                x: b.x + b.width - 9.0,
+                y: b.y + t * (b.height - 1.0),
+            },
+            Edge::Top => CGPoint {
+                x: b.x + t * (b.width - 1.0),
+                y: b.y + 8.0,
+            },
+            Edge::Bottom => CGPoint {
+                x: b.x + t * (b.width - 1.0),
+                y: b.y + b.height - 9.0,
+            },
+        };
+        self.set_streaming_remote(false);
+        // SAFETY: Warps cursor to the exact return entry point on Mac.
         unsafe {
-            CGAssociateMouseAndMouseCursorPosition(!active);
+            CGWarpMouseCursorPosition(pt);
         }
     }
 }
@@ -367,6 +416,7 @@ impl MacInputCapture {
                     let _ = tx.send(Ok(rl as usize));
                     CFRunLoopRun();
                     CGAssociateMouseAndMouseCursorPosition(true);
+                    CGDisplayShowCursor(CGMainDisplayID());
                     CFRelease(src.cast());
                     CFRelease(port.cast());
                 }

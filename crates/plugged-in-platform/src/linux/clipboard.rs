@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use crate::traits::{ClipboardMeta, ClipboardProvider, PlatformError};
 
 pub struct LinuxClipboard {
-    use_wayland: bool,
+    wayland_display: Option<String>,
+    xdg_runtime_dir: Option<String>,
     last_hash: u64,
     change_id: u64,
 }
@@ -21,12 +22,36 @@ impl Default for LinuxClipboard {
 
 impl LinuxClipboard {
     pub fn new() -> Self {
-        let use_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok().or_else(|| {
+            // SAFETY: `getuid()` is a thread-safe POSIX syscall returning the current UID.
+            let uid = unsafe { libc::getuid() };
+            let candidate = format!("/run/user/{uid}");
+            std::path::Path::new(&candidate).exists().then_some(candidate)
+        });
+        let wayland_display = std::env::var("WAYLAND_DISPLAY").ok().or_else(|| {
+            let dir = runtime_dir.as_deref()?;
+            let sock = format!("{dir}/wayland-0");
+            std::path::Path::new(&sock)
+                .exists()
+                .then(|| "wayland-0".to_string())
+        });
         Self {
-            use_wayland,
+            wayland_display,
+            xdg_runtime_dir: runtime_dir,
             last_hash: 0,
             change_id: 0,
         }
+    }
+
+    fn wayland_cmd(&self, bin: &str) -> Command {
+        let mut cmd = Command::new(bin);
+        if let Some(ref wd) = self.wayland_display {
+            cmd.env("WAYLAND_DISPLAY", wd);
+        }
+        if let Some(ref rd) = self.xdg_runtime_dir {
+            cmd.env("XDG_RUNTIME_DIR", rd);
+        }
+        cmd
     }
 
     fn hash_bytes(data: &[u8]) -> u64 {
@@ -53,8 +78,8 @@ impl ClipboardProvider for LinuxClipboard {
     }
 
     fn read_bytes(&mut self, _mime_type: &str) -> Result<Vec<u8>, PlatformError> {
-        let out = if self.use_wayland {
-            Command::new("wl-paste").arg("--no-newline").output()?
+        let out = if self.wayland_display.is_some() {
+            self.wayland_cmd("wl-paste").arg("--no-newline").output()?
         } else {
             Command::new("xclip").args(["-o", "-selection", "clipboard"]).output()?
         };
@@ -65,8 +90,8 @@ impl ClipboardProvider for LinuxClipboard {
     }
 
     fn write_bytes(&mut self, _mime_type: &str, data: &[u8]) -> Result<(), PlatformError> {
-        let mut child = if self.use_wayland {
-            Command::new("wl-copy").stdin(Stdio::piped()).spawn()?
+        let mut child = if self.wayland_display.is_some() {
+            self.wayland_cmd("wl-copy").stdin(Stdio::piped()).spawn()?
         } else {
             Command::new("xclip")
                 .args(["-i", "-selection", "clipboard"])

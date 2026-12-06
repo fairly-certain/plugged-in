@@ -1,5 +1,8 @@
-//! Clean-room Linux `/dev/uinput` virtual mouse + keyboard + hi-res scroll injector.
+//! Clean-room Linux `/dev/uinput` virtual absolute pointer + keyboard + hi-res scroll injector.
 //! Derived strictly from public Linux kernel UAPI headers (`linux/uinput.h`, `linux/input-event-codes.h`).
+//!
+//! Uses `EV_ABS` (`ABS_X`/`ABS_Y` in `0..=65535`) for cursor positioning so the visible Linux
+//! compositor cursor is 100% locked to `RemoteCursorTracker` with zero libinput acceleration drift.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -14,6 +17,7 @@ use crate::traits::{InputInjector, PlatformError};
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
+const EV_ABS: u16 = 0x03;
 
 const SYN_REPORT: u16 = 0x00;
 
@@ -24,6 +28,9 @@ const REL_WHEEL: u16 = 0x08;
 const REL_WHEEL_HI_RES: u16 = 0x0b;
 const REL_HWHEEL_HI_RES: u16 = 0x0c;
 
+const ABS_X: u16 = 0x00;
+const ABS_Y: u16 = 0x01;
+
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
@@ -31,14 +38,17 @@ const BTN_SIDE: u16 = 0x113;
 const BTN_EXTRA: u16 = 0x114;
 
 const BUS_VIRTUAL: u16 = 0x06;
+const ABS_MAX: i32 = 65_535;
 
 // Linux `_IO` / `_IOW` ioctl request codes for `UINPUT_IOCTL_BASE = 'U'` (0x55)
 const UI_DEV_CREATE: libc::c_ulong = 0x5501;
 const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
-const UI_DEV_SETUP: libc::c_ulong = 0x405c_5503; // _IOW('U', 3, struct uinput_setup [92 bytes])
+const UI_DEV_SETUP: libc::c_ulong = 0x405c_5503; // _IOW('U', 3, struct uinput_setup [92B])
+const UI_ABS_SETUP: libc::c_ulong = 0x401c_5504; // _IOW('U', 4, struct uinput_abs_setup [28B])
 const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564; // _IOW('U', 100, int)
 const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565; // _IOW('U', 101, int)
 const UI_SET_RELBIT: libc::c_ulong = 0x4004_5566; // _IOW('U', 102, int)
+const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567; // _IOW('U', 103, int)
 
 #[repr(C)]
 struct InputId {
@@ -53,6 +63,23 @@ struct UinputSetup {
     id: InputId,
     name: [u8; 80],
     ff_effects_max: u32,
+}
+
+#[repr(C)]
+struct InputAbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+#[repr(C)]
+struct UinputAbsSetup {
+    code: u16,
+    _pad: u16,
+    absinfo: InputAbsInfo,
 }
 
 #[repr(C)]
@@ -94,9 +121,9 @@ impl LinuxUinputInjector {
 
             ioctl_int(UI_SET_EVBIT, EV_KEY as i32)?;
             ioctl_int(UI_SET_EVBIT, EV_REL as i32)?;
+            ioctl_int(UI_SET_EVBIT, EV_ABS as i32)?;
             ioctl_int(UI_SET_EVBIT, EV_SYN as i32)?;
 
-            // Enable standard keyboard keys (evdev 1..=248) + mouse buttons.
             for code in 1..=248 {
                 ioctl_int(UI_SET_KEYBIT, code)?;
             }
@@ -113,6 +140,24 @@ impl LinuxUinputInjector {
             ] {
                 ioctl_int(UI_SET_RELBIT, rel as i32)?;
             }
+            for &abs in &[ABS_X, ABS_Y] {
+                ioctl_int(UI_SET_ABSBIT, abs as i32)?;
+                let abs_setup = UinputAbsSetup {
+                    code: abs,
+                    _pad: 0,
+                    absinfo: InputAbsInfo {
+                        value: ABS_MAX / 2,
+                        minimum: 0,
+                        maximum: ABS_MAX,
+                        fuzz: 0,
+                        flat: 0,
+                        resolution: 0,
+                    },
+                };
+                if libc::ioctl(fd, UI_ABS_SETUP, &abs_setup as *const UinputAbsSetup) < 0 {
+                    return Err(PlatformError::Io(std::io::Error::last_os_error()));
+                }
+            }
 
             let mut name = [0u8; 80];
             let label = b"plugged-in virtual input";
@@ -121,8 +166,8 @@ impl LinuxUinputInjector {
                 id: InputId {
                     bustype: BUS_VIRTUAL,
                     vendor: 0x1d6b,
-                    product: 0x5049, // "PI"
-                    version: 1,
+                    product: 0x5049,
+                    version: 2,
                 },
                 name,
                 ff_effects_max: 0,
@@ -179,6 +224,13 @@ impl Drop for LinuxUinputInjector {
 impl InputInjector for LinuxUinputInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<(), PlatformError> {
         match event.kind {
+            InputKind::MouseAbs => {
+                let ax = event.val_a.clamp(0, ABS_MAX);
+                let ay = event.val_b.clamp(0, ABS_MAX);
+                self.emit(EV_ABS, ABS_X, ax)?;
+                self.emit(EV_ABS, ABS_Y, ay)?;
+                self.sync()?;
+            }
             InputKind::MouseAccum => {
                 let Some((dx, dy)) = self.mouse_acc.apply_remote(event.seq, event.val_a, event.val_b) else {
                     return Ok(());
@@ -194,7 +246,7 @@ impl InputInjector for LinuxUinputInjector {
                 }
             }
             InputKind::MouseButton => {
-                let val = if event.val_a != 0 { 1 } else { 0 };
+                let val = i32::from(event.val_a != 0);
                 let btn = match event.code {
                     0 => BTN_LEFT,
                     1 => BTN_RIGHT,
@@ -206,7 +258,7 @@ impl InputInjector for LinuxUinputInjector {
                 self.sync()?;
             }
             InputKind::KeyDown | InputKind::KeyUp => {
-                let val = if event.kind == InputKind::KeyDown { 1 } else { 0 };
+                let val = i32::from(event.kind == InputKind::KeyDown);
                 let mapped = self.policy.map_hid(event.code as u8);
                 if let Some(evdev) = hid_to_evdev(mapped) {
                     self.emit(EV_KEY, evdev, val)?;
@@ -214,7 +266,6 @@ impl InputInjector for LinuxUinputInjector {
                 }
             }
             InputKind::ScrollContinuous => {
-                // Wire units are 1/256 px -> scale into Linux v120 high-res scroll (~8 units/px).
                 let dy = (event.val_b * 8) / 256;
                 let dx = (-event.val_a * 8) / 256;
                 if dy != 0 {
@@ -228,7 +279,6 @@ impl InputInjector for LinuxUinputInjector {
                 }
             }
             InputKind::ScrollDiscrete => {
-                // Wire units are already v120 (120 = 1 detent).
                 if event.val_b != 0 {
                     self.emit(EV_REL, REL_WHEEL, event.val_b / 120)?;
                     self.emit(EV_REL, REL_WHEEL_HI_RES, event.val_b)?;
@@ -246,9 +296,11 @@ impl InputInjector for LinuxUinputInjector {
         Ok(())
     }
 
-    fn warp_normalized(&mut self, _norm_x: f64, _norm_y: f64) -> Result<(), PlatformError> {
-        // Relative uinput devices rely on compositor cursor clamping; absolute warp is handled
-        // via Wayland portal / EIS in Phase 3 when running under a graphical portal session.
-        Ok(())
+    fn warp_normalized(&mut self, norm_x: f64, norm_y: f64) -> Result<(), PlatformError> {
+        let ax = (norm_x.clamp(0.0, 1.0) * ABS_MAX as f64).round() as i32;
+        let ay = (norm_y.clamp(0.0, 1.0) * ABS_MAX as f64).round() as i32;
+        self.emit(EV_ABS, ABS_X, ax)?;
+        self.emit(EV_ABS, ABS_Y, ay)?;
+        self.sync()
     }
 }

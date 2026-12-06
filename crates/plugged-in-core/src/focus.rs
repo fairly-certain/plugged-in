@@ -80,6 +80,16 @@ impl RemoteCursorTracker {
         self.active
     }
 
+    pub const fn pos(&self) -> (f64, f64) {
+        (self.x, self.y)
+    }
+
+    pub fn normalized_pos(&self) -> (f64, f64) {
+        let w = (self.width - 1.0).max(1.0);
+        let h = (self.height - 1.0).max(1.0);
+        ((self.x / w).clamp(0.0, 1.0), (self.y / h).clamp(0.0, 1.0))
+    }
+
     /// Feed a relative mouse delta `(dx, dy)`. Returns `Some(return_norm)` in `[0.0, 1.0]`
     /// when the user breaks back through `return_edge` to return focus to the sender.
     pub fn apply_delta(&mut self, dx: i32, dy: i32, now_us: u64) -> Option<f32> {

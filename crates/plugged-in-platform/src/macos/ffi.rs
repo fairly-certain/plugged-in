@@ -122,6 +122,8 @@ unsafe extern "C" {
         display_count: *mut u32,
     ) -> CGError;
     pub fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    pub fn CGDisplayHideCursor(display: CGDirectDisplayID) -> CGError;
+    pub fn CGDisplayShowCursor(display: CGDirectDisplayID) -> CGError;
     pub fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> CGError;
     pub fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> CGError;
 

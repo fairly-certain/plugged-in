@@ -535,6 +535,7 @@ name = "plugged-in-bench"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "plugged-in-core",
  "plugged-in-platform",
  "plugged-in-protocol",
  "plugged-in-transport",
@@ -547,6 +548,14 @@ dependencies = [
 [[package]]
 name = "plugged-in-core"
 version = "0.1.0"
+dependencies = [
+ "plugged-in-platform",
+ "plugged-in-protocol",
+ "plugged-in-transport",
+ "rtrb",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "plugged-in-ffi"

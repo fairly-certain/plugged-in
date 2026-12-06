@@ -118,8 +118,10 @@ pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Res
         };
 
         let pending_offer: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
+        let pending_warp: Arc<Mutex<Option<(f64, f64)>>> = Arc::new(Mutex::new(None));
         let ctrl_reader = ctrl_ch.clone();
         let tracker_ctrl = tracker.clone();
+        let warp_ctrl = pending_warp.clone();
         let host_ctrl = host.clone();
         let ctrl_task = tokio::spawn(async move {
             loop {
@@ -134,9 +136,14 @@ pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Res
                 if let Some(m) = msg {
                     match m {
                         ControlMessage::FocusEnter { edge_normalized } => {
-                            tracker_ctrl.lock().await.enter(edge_normalized);
+                            let (nx, ny) = {
+                                let mut tr = tracker_ctrl.lock().await;
+                                tr.enter(edge_normalized);
+                                tr.normalized_pos()
+                            };
+                            *warp_ctrl.lock().await = Some((nx, ny));
                             host_ctrl.on_log(&format!(
-                                "  [focus] ENTERED receiver (norm={edge_normalized:.2})"
+                                "  [focus] ENTERED receiver (norm={edge_normalized:.2}, warp=({nx:.3},{ny:.3}))"
                             ));
                             if let Some((offer_id, mime_type)) = pending_offer.lock().await.take() {
                                 let _ = ctrl_reader
@@ -176,6 +183,9 @@ pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Res
         let mut injected = 0u64;
 
         loop {
+            if let Some((nx, ny)) = pending_warp.lock().await.take() {
+                let _ = injector.warp_normalized(nx, ny);
+            }
             match tokio::time::timeout(Duration::from_millis(300), session.recv_raw_datagram())
                 .await
             {
@@ -201,16 +211,22 @@ pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Res
                         }
                         match ev.kind {
                             InputKind::MouseAccum => {
-                                // Track return-edge in virtual cursor space for symmetric handoff.
+                                // Track exact virtual cursor position and drive OS pointer via
+                                // normalized `EV_ABS` warp so visible cursor & tracker never drift!
                                 if let Some((dx, dy)) =
                                     mouse_acc.apply_remote(ev.seq, ev.val_a, ev.val_b)
                                 {
-                                    let returned =
-                                        tracker.lock().await.apply_delta(dx, dy, now_us);
+                                    let (returned, nx, ny, px, py) = {
+                                        let mut tr = tracker.lock().await;
+                                        let r = tr.apply_delta(dx, dy, now_us);
+                                        let (nx, ny) = tr.normalized_pos();
+                                        let (px, py) = tr.pos();
+                                        (r, nx, ny, px, py)
+                                    };
                                     if let Some(norm) = returned {
                                         let _ = injector.release_all(&mut key_state);
                                         host.on_log(&format!(
-                                            "  [focus] RETURN-EDGE crossed -> handing back to sender (norm={norm:.2})"
+                                            "  [focus] RETURN-EDGE crossed at ({px:.0},{py:.0}) -> handing back (norm={norm:.2})"
                                         ));
                                         let _ = ctrl_ch
                                             .lock()
@@ -219,9 +235,9 @@ pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Res
                                             .await;
                                         continue;
                                     }
+                                    let _ = injector.warp_normalized(nx, ny);
+                                    injected += 1;
                                 }
-                                let _ = injector.inject(&ev);
-                                injected += 1;
                             }
                             InputKind::KeyDown => {
                                 if let Some(KeyTransition::KeyDown(hid)) =
@@ -320,11 +336,19 @@ pub async fn run_sender(cfg: SenderConfig, host: Arc<dyn EngineHost>) -> Result<
         use plugged_in_platform::macos::MacInputCapture;
         let capture = MacInputCapture::start(prod, cfg.trigger_edge, EdgeBarrierConfig::default())?;
         let cap_ctrl = capture.control.clone();
+        let edge = cfg.trigger_edge;
         run_sender_session(
             session,
             cons,
             host,
-            Box::new(move |active| cap_ctrl.set_streaming_remote(active)),
+            Box::new(move |active| {
+                if active {
+                    cap_ctrl.set_streaming_remote(true);
+                } else {
+                    let norm = f64::from_bits(cap_ctrl.edge_crossed_norm_bits.load(Ordering::Relaxed));
+                    cap_ctrl.return_to_local(edge, norm);
+                }
+            }),
             capture.control.clone(),
         )
         .await;
