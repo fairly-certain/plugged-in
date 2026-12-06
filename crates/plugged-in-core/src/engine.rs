@@ -792,9 +792,9 @@ async fn run_receiver_loop(
                         }
                         Some(ReceiverSignal::Leave { epoch }) => {
                             let was_active = fsm.commit_leave(epoch);
-                            injector.reset_mouse_accumulator();
-                            let _ = injector.release_all(&mut key_state);
                             if was_active {
+                                injector.reset_mouse_accumulator();
+                                let _ = injector.release_all(&mut key_state);
                                 snap.focus = FocusOwner::Local;
                                 publish_snapshot(&snapshot, &host, snap.clone());
                                 host.on_log(&format!("  [focus] LEFT receiver (epoch={epoch})"));
@@ -913,11 +913,12 @@ async fn run_receiver_loop(
                                 continue;
                             }
                             InputKind::FocusLeave => {
-                                // Epoch-fenced & idempotent in FocusStateMachine.
+                                // Epoch-fenced & idempotent in FocusStateMachine. Only mutate
+                                // accumulator/keys when this leave actually closes the active epoch.
                                 let was_active = fsm.commit_leave(ev.epoch);
-                                injector.reset_mouse_accumulator();
-                                let _ = injector.release_all(&mut key_state);
                                 if was_active {
+                                    injector.reset_mouse_accumulator();
+                                    let _ = injector.release_all(&mut key_state);
                                     snap.focus = FocusOwner::Local;
                                     deferred_leave = Some(ev.epoch);
                                 }
@@ -2320,6 +2321,39 @@ mod tests {
         assert!(tel2.focus_active);
         assert_eq!(tel2.active_epoch, 2);
         assert_eq!(tel2.held_keys, 0, "epoch-1 key must be fenced out of epoch 2");
+
+        // Hold a real key in epoch 2, then deliver a delayed FocusLeave(epoch=1):
+        // the stale Leave(1) must NOT wipe the held key or deactivate epoch 2!
+        sender.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+            14,
+            now_monotonic_us(),
+            2,
+            InputKind::KeyDown,
+            hid::KEY_LEFT_SHIFT as u16,
+            0,
+            0,
+        )));
+        sender.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+            15,
+            now_monotonic_us(),
+            1,
+            InputKind::FocusLeave,
+            0,
+            0,
+            0,
+        )));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let tel2_after = sender
+            .request_telemetry(Duration::from_millis(500))
+            .await
+            .expect("telemetry epoch 2 after stale leave");
+        assert!(tel2_after.focus_active);
+        assert_eq!(tel2_after.active_epoch, 2);
+        assert_eq!(
+            tel2_after.held_keys, 1,
+            "delayed FocusLeave(1) must NOT release a key held in epoch 2"
+        );
 
         sender.shutdown().await.unwrap();
         receiver.shutdown().await.unwrap();

@@ -6,7 +6,6 @@
 //!   + `VideoAbrV4` (jitter-floor-aware `excess_q`, silence grace window, 10ms fast cliff detector
 //!     with BDP/RTT-ratio cut + `drain_until_us` pause, path-handoff `min_rtt` re-anchoring, 120/60/30 fps).
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -17,55 +16,41 @@ use plugged_in_transport::{PathKind, QuicPeer, SessionRole};
 use tokio::sync::Mutex;
 
 use crate::netem::{LinkCondition, VideoAbr, spawn_udp_netem};
+use crate::sim_gen::VirtualAbrV4;
 
-/// Jitter-floor-aware, cliff-protected Adaptive Bitrate controller (`VideoAbrV4`).
+/// Jitter-floor-aware, cliff-protected Adaptive Bitrate controller (`VideoAbrV4`),
+/// wrapping the shared clock-parameterised [`VirtualAbrV4`] so live QUIC and virtual-clock
+/// simulator runs execute identical ABR logic.
 pub struct VideoAbrV4 {
     pub current_mbps: f64,
-    pub min_mbps: f64,
-    pub max_mbps: f64,
-    in_startup: bool,
-    min_rtt_window: VecDeque<(Instant, f64)>,
-    ema_queue_ms: f64,
-    ema_jitter_ms: f64,
-    hold_until: Instant,
-    clean_ticks: u32,
-    prev_ce: u64,
-    elevated_since: Option<Instant>,
-    last_cliff_cut: Instant,
-    stress_until: Instant,
+    origin: Instant,
+    inner: VirtualAbrV4,
 }
 
 impl VideoAbrV4 {
     pub fn new(min_mbps: f64, max_mbps: f64) -> Self {
-        let now = Instant::now();
+        let inner = VirtualAbrV4::new(min_mbps, max_mbps);
         Self {
-            current_mbps: 6.0f64.clamp(min_mbps, max_mbps),
-            min_mbps,
-            max_mbps,
-            in_startup: true,
-            min_rtt_window: VecDeque::with_capacity(64),
-            ema_queue_ms: 0.0,
-            ema_jitter_ms: 0.0,
-            hold_until: now,
-            clean_ticks: 0,
-            prev_ce: 0,
-            elevated_since: None,
-            last_cliff_cut: now - Duration::from_secs(1),
-            stress_until: now,
+            current_mbps: inner.current_mbps,
+            origin: Instant::now(),
+            inner,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn origin(&self) -> Instant {
+        self.origin
+    }
+
+    #[inline]
+    fn to_us(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.origin).as_micros() as u64
     }
 
     /// True while link is experiencing queue spikes, cliff collapse, or radio fades;
     /// signals the input sender to widen its 4-slot redundancy stride (`[0,2,6,14]`).
     pub fn is_stressed(&self, now: Instant) -> bool {
-        now < self.stress_until
-    }
-
-    fn min_rtt(&self) -> f64 {
-        self.min_rtt_window
-            .iter()
-            .map(|&(_, v)| v)
-            .fold(f64::INFINITY, f64::min)
+        self.inner.is_stressed(self.to_us(now))
     }
 
     /// 10ms fast cliff detector: runs on every input tick (bypassing 50ms batch & EMA lag).
@@ -76,37 +61,11 @@ impl VideoAbrV4 {
         latest_rtt_ms: Option<f64>,
         silence_ms: f64,
     ) -> Option<u64> {
-        let min_rtt = self.min_rtt();
-        if !min_rtt.is_finite() || now.duration_since(self.last_cliff_cut) < Duration::from_millis(60) {
-            return None;
-        }
-        let q_inst = latest_rtt_ms.map(|r| (r - min_rtt).max(0.0)).unwrap_or(0.0);
-        let cliff_q = (0.8 * min_rtt).max(35.0);
-        let cliff_silence = min_rtt + (0.6 * min_rtt).max(45.0);
-
-        if q_inst > cliff_q || silence_ms > cliff_silence {
-            self.in_startup = false;
-            self.clean_ticks = 0;
-            self.last_cliff_cut = now;
-            self.stress_until = now + Duration::from_millis(1500);
-            let eff_q = q_inst.max(silence_ms - min_rtt).max(35.0);
-            let severe = q_inst > cliff_q * 1.4 || silence_ms > cliff_silence;
-            let ratio = if severe {
-                (min_rtt / (min_rtt + eff_q * 1.6)).clamp(0.12, 0.35)
-            } else {
-                (min_rtt / (min_rtt + eff_q)).clamp(0.18, 0.48)
-            };
-            self.current_mbps = (self.current_mbps * ratio).max(self.min_mbps);
-            let hold_ms = (2.0 * min_rtt).clamp(200.0, 450.0) as u64;
-            self.hold_until = now + Duration::from_millis(hold_ms);
-            let drain_ms = if severe {
-                (eff_q * 0.90).clamp(40.0, 100.0) as u64
-            } else {
-                (eff_q * 0.75).clamp(25.0, 75.0) as u64
-            };
-            return Some(drain_ms);
-        }
-        None
+        let res = self
+            .inner
+            .check_fast_cliff(self.to_us(now), latest_rtt_ms, silence_ms);
+        self.current_mbps = self.inner.current_mbps;
+        res
     }
 
     /// 50ms normal ABR tick with jitter-floor subtraction, silence grace window,
@@ -118,88 +77,11 @@ impl VideoAbrV4 {
         silence_ms: f64,
         congestion_events: u64,
     ) -> f64 {
-        let delta_ce = congestion_events.saturating_sub(self.prev_ce);
-        self.prev_ce = congestion_events;
-
-        if !batch.is_empty() {
-            let batch_min = batch.iter().copied().fold(f64::INFINITY, f64::min);
-            let batch_max = batch.iter().copied().fold(0.0f64, f64::max);
-            let spread = (batch_max - batch_min).max(0.0);
-            self.ema_jitter_ms = if self.ema_jitter_ms == 0.0 {
-                spread
-            } else {
-                0.85 * self.ema_jitter_ms + 0.15 * spread
-            };
-
-            self.min_rtt_window.push_back((now, batch_min));
-            while let Some(&(ts, _)) = self.min_rtt_window.front() {
-                if now.duration_since(ts) > Duration::from_secs(10) {
-                    self.min_rtt_window.pop_front();
-                } else {
-                    break;
-                }
-            }
-
-            let mut min_rtt = self.min_rtt();
-
-            // Path-handoff `min_rtt` re-anchoring: if base RTT jumped >40ms for >600ms
-            // while video is already near floor, the physical link changed (e.g., 5G -> elevator).
-            if batch_min > min_rtt + 40.0 && self.current_mbps <= self.min_mbps * 1.5 {
-                let since = *self.elevated_since.get_or_insert(now);
-                if now.duration_since(since) > Duration::from_millis(600) {
-                    self.min_rtt_window.clear();
-                    self.min_rtt_window.push_back((now, batch_min));
-                    min_rtt = batch_min;
-                    self.ema_queue_ms = 0.0;
-                    self.elevated_since = None;
-                }
-            } else {
-                self.elevated_since = None;
-            }
-
-            let q = (batch_min - min_rtt).max(0.0);
-            self.ema_queue_ms = 0.70 * self.ema_queue_ms + 0.30 * q;
-            // Subtract half of measured radio jitter spread so normal LTE/Wi-Fi jitter
-            // does not trigger false cuts or block ramp-up!
-            let excess_q = (self.ema_queue_ms - 0.5 * self.ema_jitter_ms).max(0.0);
-
-            if excess_q > 22.0 || (delta_ce > 0 && excess_q > 12.0) {
-                self.in_startup = false;
-                self.clean_ticks = 0;
-                self.stress_until = now + Duration::from_millis(1200);
-                let beta = if excess_q > 40.0 { 0.50 } else { 0.78 };
-                self.current_mbps = (self.current_mbps * beta).max(self.min_mbps);
-                let hold_ms = (2.0 * min_rtt).clamp(180.0, 400.0) as u64;
-                self.hold_until = now + Duration::from_millis(hold_ms);
-            } else if now >= self.hold_until && excess_q < 10.0 {
-                self.clean_ticks += 1;
-                if self.in_startup && self.clean_ticks >= 2 {
-                    self.clean_ticks = 0;
-                    self.current_mbps = (self.current_mbps * 1.25).min(self.max_mbps);
-                } else if !self.in_startup && excess_q < 6.0 && self.clean_ticks >= 3 {
-                    self.clean_ticks = 0;
-                    let step = (0.12 * self.current_mbps).clamp(0.6, 1.5);
-                    self.current_mbps = (self.current_mbps + step).min(self.max_mbps);
-                }
-            }
-        } else {
-            // Silence grace window: ignore a single empty 50ms jitter-bunched tick!
-            let min_rtt = self.min_rtt();
-            let grace_ms = if min_rtt.is_finite() {
-                (min_rtt * 1.6).max(120.0)
-            } else {
-                160.0
-            };
-            if silence_ms > grace_ms {
-                self.in_startup = false;
-                self.clean_ticks = 0;
-                self.stress_until = now + Duration::from_millis(1500);
-                self.current_mbps = (self.current_mbps * 0.50).max(self.min_mbps);
-                self.hold_until = now + Duration::from_millis(250);
-            }
-        }
-
-        self.current_mbps
+        let next = self
+            .inner
+            .on_tick(self.to_us(now), batch, silence_ms, congestion_events);
+        self.current_mbps = next;
+        next
     }
 }
 
@@ -460,7 +342,7 @@ async fn run_diagnosed_case(
             } else {
                 0.0
             };
-            let latest_bits = latest_rtt_bits.load(Ordering::Relaxed);
+            let latest_bits = latest_rtt_bits.swap(0, Ordering::Relaxed);
             let latest = (latest_bits != 0).then(|| f64::from_bits(latest_bits));
             if let Some(drain_ms) = abr_v4.check_fast_cliff(Instant::now(), latest, silence_ms) {
                 live_mbps_bits.store(abr_v4.current_mbps.to_bits(), Ordering::Relaxed);

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "==> [1/6] Architecture, clean-room & safety invariants"
+echo "==> [1/7] Architecture, clean-room & safety invariants"
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-protocol/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-core/src/lib.rs
 if cargo tree -p plugged-in-core --edges normal | grep -Eq '\b(wgpu|winit|rune)\b'; then
@@ -18,17 +18,17 @@ if grep -rn 'InputEvent::new(0, 0, InputKind::ReleaseAll' crates/; then
 fi
 echo "    OK: forbid(unsafe_code), zero UI/GPU deps in core, clean ReleaseAll seq"
 
-echo "==> [2/6] License hygiene (cargo-deny)"
+echo "==> [2/7] License hygiene (cargo-deny)"
 if command -v cargo-deny >/dev/null 2>&1; then
   cargo deny check licenses
 else
   echo "    (skip: cargo-deny not installed on this host)"
 fi
 
-echo "==> [3/6] Clippy (all targets, all features, -D warnings)"
+echo "==> [3/7] Clippy (all targets, all features, -D warnings)"
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-echo "==> [4/6] Unit & integration tests (all features)"
+echo "==> [4/7] Unit & integration tests (all features)"
 cargo test --workspace --all-features
 
 if [[ "${1:-}" == "--fast" ]]; then
@@ -36,10 +36,13 @@ if [[ "${1:-}" == "--fast" ]]; then
   exit 0
 fi
 
-echo "==> [5/6] Tier-1 + Realistic Workload Regression Suite"
+echo "==> [5/7] Tier-1 + Realistic Workload Regression Suite"
 cargo run --release -p plugged-in-bench -- suite
 
-echo "==> [6/6] OPTv4 Network Diagnosis Gate"
+echo "==> [6/7] OPTv4 Network Diagnosis Gate"
 cargo run --release -p plugged-in-bench -- diagnose
+
+echo "==> [7/7] Domain-Randomized 4-Axis Fuzz Netem Gate (20 seeds)"
+cargo run --release -p plugged-in-bench -- fuzz-netem --seeds 20 --duration-s 10 --gate
 
 echo "ALL CHECKS PASSED."

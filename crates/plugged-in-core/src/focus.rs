@@ -212,14 +212,25 @@ impl FocusStateMachine {
     /// Commit an incoming `FocusEnter(epoch, edge_norm)` (from either datagram or stream).
     /// Returns `true` ONLY when this transition is newly committed (first arrival wins!).
     pub fn commit_enter(&mut self, epoch: u32, edge_norm: f32) -> bool {
-        // Reject already-closed epochs (prevents delayed stream Enter after Leave!).
-        if epoch != 0 && epoch <= self.last_closed_epoch {
+        // Legacy `epoch == 0` is only permitted before any non-zero epoch has been observed.
+        let epoch_fenced = self.active_epoch != 0 || self.last_closed_epoch != 0;
+        if epoch == 0 && epoch_fenced {
+            self.stale_dropped += 1;
+            return false;
+        }
+        // Reject already-closed epochs and any epoch older than the active epoch
+        // (prevents delayed stream/datagram Enter(old) from regressing focus when
+        // 0-RTT Enter(new) arrived before Leave(old)).
+        if epoch != 0 && (epoch <= self.last_closed_epoch || epoch < self.active_epoch) {
             self.stale_dropped += 1;
             return false;
         }
         // Reject duplicate Enter for the already-active epoch (prevents double-warp!).
         if self.tracker.is_active() && epoch == self.active_epoch {
             return false;
+        }
+        if self.active_epoch != 0 && epoch > self.active_epoch {
+            self.last_closed_epoch = self.last_closed_epoch.max(self.active_epoch);
         }
         self.active_epoch = epoch;
         self.mouse_acc.reset();
@@ -386,6 +397,27 @@ mod tests {
         assert_eq!(fsm.tracker().pos(), p1);
         // Newer seq 106 advances smoothly
         assert!(fsm.apply_mouse_abs(1, 106, 35_000, 32_768).is_some());
+    }
+
+    #[test]
+    fn commit_enter_rejects_older_epoch_when_new_epoch_arrives_before_leave() {
+        let mut fsm =
+            FocusStateMachine::new(1920.0, 1080.0, Edge::Right, EdgeBarrierConfig::default());
+        assert!(fsm.commit_enter(1, 0.5));
+        // 0-RTT datagram Enter(2) arrives BEFORE Leave(1)
+        assert!(fsm.commit_enter(2, 0.4));
+        assert_eq!(fsm.active_epoch(), 2);
+        // Delayed Leave(1), delayed Enter(1), and legacy Enter(0) MUST ALL be rejected!
+        assert!(!fsm.commit_leave(1));
+        assert!(!fsm.commit_enter(1, 0.5));
+        assert!(!fsm.commit_enter(0, 0.5));
+        assert!(fsm.is_active());
+        assert_eq!(fsm.active_epoch(), 2);
+        assert_eq!(fsm.apply_mouse_accum(1, 10, 100, 100, 1_000), None);
+        assert_eq!(
+            fsm.apply_mouse_accum(2, 11, -12, 8, 2_000),
+            Some((-12, 8, None))
+        );
     }
 
     #[test]

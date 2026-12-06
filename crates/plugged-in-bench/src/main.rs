@@ -11,6 +11,8 @@ mod diagnose;
 mod kvm;
 mod kvm_e2e;
 mod netem;
+mod sim_gen;
+mod trace;
 mod video_e2e;
 mod workloads;
 
@@ -1526,9 +1528,228 @@ fn main() {
             assert_eq!(res.packing_oracle.abs_backward_snaps, 0);
             println!("\nALL REGRESSION BUDGETS PASSED.");
         }
+        "fuzz-netem" => {
+            const USAGE: &str =
+                "Usage: plugged-in-bench fuzz-netem [--seeds N>=1] [--duration-s S>=1] [--seed U64] [--gate]";
+            let usage_err = |msg: &str| -> ! {
+                eprintln!("fuzz-netem: {msg}\n{USAGE}");
+                std::process::exit(2);
+            };
+            let mut seeds_opt: Option<usize> = None;
+            let mut duration_s: u64 = 10;
+            let mut base_seed_opt: Option<u64> = None;
+            let mut gate = false;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seeds" => {
+                        i += 1;
+                        let val: usize = args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| usage_err("--seeds requires an integer >= 1"));
+                        if val == 0 {
+                            usage_err("--seeds must be >= 1");
+                        }
+                        seeds_opt = Some(val);
+                    }
+                    "--duration-s" => {
+                        i += 1;
+                        let val: u64 = args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| usage_err("--duration-s requires an integer >= 1"));
+                        if val == 0 {
+                            usage_err("--duration-s must be >= 1");
+                        }
+                        duration_s = val;
+                    }
+                    "--seed" => {
+                        i += 1;
+                        let val: u64 = args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| usage_err("--seed requires a u64"));
+                        base_seed_opt = Some(val);
+                    }
+                    "--gate" => gate = true,
+                    other => usage_err(&format!("unknown flag '{other}'")),
+                }
+                i += 1;
+            }
+            let base_seed = base_seed_opt.unwrap_or(1);
+            let seeds = seeds_opt.unwrap_or(if base_seed_opt.is_some() { 1 } else { 50 });
+            let summary = sim_gen::run_fuzz_netem(seeds, duration_s, base_seed, gate);
+            if gate && !summary.passed {
+                std::process::exit(1);
+            }
+        }
+        "record-trace" => {
+            const USAGE: &str =
+                "Usage: plugged-in-bench record-trace <ip:port> [--duration-s S>=1] [--tag TAG] [--out PATH]";
+            let usage_err = |msg: &str| -> ! {
+                eprintln!("record-trace: {msg}\n{USAGE}");
+                std::process::exit(2);
+            };
+            let target: SocketAddr = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| usage_err("expected valid target <ip:port>"));
+            let mut duration_s: u64 = 10;
+            let mut tag = String::from("live");
+            let mut out_path: Option<std::path::PathBuf> = None;
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--duration-s" => {
+                        i += 1;
+                        let val: u64 = args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| usage_err("--duration-s requires an integer >= 1"));
+                        if val == 0 {
+                            usage_err("--duration-s must be >= 1");
+                        }
+                        duration_s = val;
+                    }
+                    "--tag" => {
+                        i += 1;
+                        tag = args
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| usage_err("--tag requires a value"));
+                    }
+                    "--out" => {
+                        i += 1;
+                        let p = args
+                            .get(i)
+                            .unwrap_or_else(|| usage_err("--out requires a file path"));
+                        out_path = Some(std::path::PathBuf::from(p));
+                    }
+                    other => usage_err(&format!("unknown flag '{other}'")),
+                }
+                i += 1;
+            }
+            let out_path = out_path.unwrap_or_else(|| {
+                std::path::PathBuf::from(format!("{tag}.trace.jsonl"))
+            });
+            match trace::record_live_trace(target, duration_s, &tag, &out_path) {
+                Ok(tr) => {
+                    let tx: u32 = tr.samples.iter().map(|s| s.tx_packets).sum();
+                    let rx: u32 = tr.samples.iter().map(|s| s.rx_packets).sum();
+                    let lost: u32 = tr.samples.iter().map(|s| s.lost_packets).sum();
+                    println!(
+                        "Recorded trace -> {} (tag={}, target={}, buckets={}, tx={}, rx={}, lost={})",
+                        out_path.display(),
+                        tr.header.tag,
+                        tr.header.target,
+                        tr.samples.len(),
+                        tx,
+                        rx,
+                        lost
+                    );
+                }
+                Err(err) => {
+                    eprintln!("record-trace failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "replay-trace" => {
+            const USAGE: &str = "Usage: plugged-in-bench replay-trace <path> [--ab-compare]";
+            let usage_err = |msg: &str| -> ! {
+                eprintln!("replay-trace: {msg}\n{USAGE}");
+                std::process::exit(2);
+            };
+            let path = std::path::PathBuf::from(
+                args.get(2)
+                    .unwrap_or_else(|| usage_err("missing trace <path>")),
+            );
+            let mut ab_compare = false;
+            for flag in &args[3..] {
+                match flag.as_str() {
+                    "--ab-compare" => ab_compare = true,
+                    other => usage_err(&format!("unknown flag '{other}'")),
+                }
+            }
+            if let Err(err) = trace::replay_trace_file(&path, ab_compare) {
+                eprintln!("replay-trace failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        "export-dataset" => {
+            const USAGE: &str =
+                "Usage: plugged-in-bench export-dataset [--seeds N>=1] [--duration-s S>=1] [--seed U64] [--out DIR]";
+            let usage_err = |msg: &str| -> ! {
+                eprintln!("export-dataset: {msg}\n{USAGE}");
+                std::process::exit(2);
+            };
+            let mut seeds: usize = 50;
+            let mut duration_s: u64 = 10;
+            let mut base_seed: u64 = 1;
+            let mut out_dir = std::path::PathBuf::from("dataset");
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seeds" => {
+                        i += 1;
+                        let val: usize = args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| usage_err("--seeds requires an integer >= 1"));
+                        if val == 0 {
+                            usage_err("--seeds must be >= 1");
+                        }
+                        seeds = val;
+                    }
+                    "--duration-s" => {
+                        i += 1;
+                        let val: u64 = args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| usage_err("--duration-s requires an integer >= 1"));
+                        if val == 0 {
+                            usage_err("--duration-s must be >= 1");
+                        }
+                        duration_s = val;
+                    }
+                    "--seed" => {
+                        i += 1;
+                        base_seed = args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| usage_err("--seed requires a u64"));
+                    }
+                    "--out" => {
+                        i += 1;
+                        let p = args
+                            .get(i)
+                            .unwrap_or_else(|| usage_err("--out requires a directory path"));
+                        out_dir = std::path::PathBuf::from(p);
+                    }
+                    other => usage_err(&format!("unknown flag '{other}'")),
+                }
+                i += 1;
+            }
+            match trace::export_dataset(seeds, duration_s, base_seed, &out_dir) {
+                Ok(summary) => {
+                    println!(
+                        "Exported dataset -> {} (seeds={}, train_rows={}, val_rows={})",
+                        summary.out_dir.display(),
+                        summary.seeds,
+                        summary.train_rows,
+                        summary.val_rows
+                    );
+                }
+                Err(err) => {
+                    eprintln!("export-dataset failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
         other => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|diagnose|suite]");
+            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|fuzz-netem|record-trace|replay-trace|export-dataset|video-e2e|video-serve|video-send|suite]");
             std::process::exit(2);
         }
     }
