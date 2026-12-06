@@ -331,12 +331,13 @@ async fn run_tailscale_discovery() {
     }
 }
 
-async fn run_serve(bind_addr: SocketAddr) {
-    let server = QuicPeer::bind(bind_addr, PathKind::DirectLan).expect("bind QUIC server");
+async fn run_serve(bind_addr: SocketAddr, qos: bool) {
+    let server = QuicPeer::bind_with_qos(bind_addr, PathKind::DirectLan, qos).expect("bind QUIC server");
     println!(
-        "plugged-in QUIC echo server listening on {} (NodeId={})",
+        "plugged-in QUIC echo server listening on {} (NodeId={}, qos_ac_vo={})",
         server.local_addr().unwrap(),
-        server.node_id()
+        server.node_id(),
+        qos
     );
     while let Ok(Some(session)) = server.accept().await {
         println!("Accepted peer from {}", session.remote_addr());
@@ -363,13 +364,13 @@ async fn run_serve(bind_addr: SocketAddr) {
     }
 }
 
-async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64) {
+async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, qos: bool) {
     let bind: SocketAddr = if target.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let client = QuicPeer::bind(bind, path).expect("bind QUIC client");
+    let client = QuicPeer::bind_with_qos(bind, path, qos).expect("bind QUIC client");
     let t0 = Instant::now();
     let session = client.connect(target, path).await.expect("connect QUIC peer");
     let handshake_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -451,7 +452,7 @@ async fn run_loopback_on_current_rt(count: u64, label: &str) {
         }
     });
     println!("--- {label} ---");
-    run_client_bench(addr, PathKind::DirectLan, count).await;
+    run_client_bench(addr, PathKind::DirectLan, count, true).await;
     srv_handle.abort();
 }
 
@@ -538,13 +539,14 @@ fn main() {
                 .unwrap_or("0.0.0.0:24900")
                 .parse()
                 .expect("valid bind SocketAddr");
+            let qos = args.get(3).map(String::as_str) != Some("no-qos");
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(run_serve(bind));
+            rt.block_on(run_serve(bind, qos));
         }
         "client" => {
             let target: SocketAddr = args
                 .get(2)
-                .expect("usage: plugged-in-bench client <ip:port> [lan|tailscale] [count]")
+                .expect("usage: plugged-in-bench client <ip:port> [lan|tailscale] [count] [qos|no-qos]")
                 .parse()
                 .expect("valid target SocketAddr");
             let path = match args.get(3).map(String::as_str).unwrap_or("lan") {
@@ -552,8 +554,9 @@ fn main() {
                 _ => PathKind::DirectLan,
             };
             let count = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1_000);
+            let qos = args.get(5).map(String::as_str) != Some("no-qos");
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(run_client_bench(target, path, count));
+            rt.block_on(run_client_bench(target, path, count, qos));
         }
         other => {
             eprintln!("Unknown subcommand: {other}");

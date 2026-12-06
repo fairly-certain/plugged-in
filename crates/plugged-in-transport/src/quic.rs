@@ -11,7 +11,11 @@ use bytes::Bytes;
 use plugged_in_protocol::{ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent};
 use quinn::congestion::BbrConfig;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Connection, Endpoint, MtuDiscoveryConfig, ServerConfig, TransportConfig};
+use quinn::{
+    ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig, ServerConfig,
+    TransportConfig,
+};
+use socket2::{Domain, Protocol, Socket, Type};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -185,18 +189,49 @@ impl ServerCertVerifier for PeerCertVerifier {
     }
 }
 
+/// DSCP Expedited Forwarding (EF = 46 -> TOS 0xB8), mapped by 802.11e WMM to the
+/// highest-priority Voice hardware queue (`AC_VO`: shortest AIFS, CWmin=3, no A-MPDU delay).
+const DSCP_EF_TOS: u32 = 0xB8;
+
+fn bind_udp_socket(addr: SocketAddr, qos_ac_vo: bool) -> Result<UdpSocket, TransportError> {
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if qos_ac_vo && addr.is_ipv4() {
+        let _ = sock.set_tos_v4(DSCP_EF_TOS);
+    }
+    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+    sock.bind(&addr.into())?;
+    Ok(sock.into())
+}
+
 /// Symmetric dual-role QUIC endpoint (can accept and dial peers on the same UDP port).
 pub struct QuicPeer {
     endpoint: Endpoint,
     node_id: NodeId,
     bind_addr: SocketAddr,
+    qos_ac_vo: bool,
     client_lan: ClientConfig,
     client_tailscale: ClientConfig,
 }
 
 impl QuicPeer {
     /// Bind a new symmetric QUIC endpoint with a fresh Ed25519 self-signed identity.
+    /// Defaults to standard Best-Effort QoS (`qos_ac_vo = false`) per empirical Wi-Fi 6 A/B benchmarks.
     pub fn bind(bind_addr: SocketAddr, server_path: PathKind) -> Result<Self, TransportError> {
+        Self::bind_with_qos(bind_addr, server_path, false)
+    }
+
+    /// Bind a new symmetric QUIC endpoint with explicit WMM `AC_VO` (DSCP EF) toggle.
+    pub fn bind_with_qos(
+        bind_addr: SocketAddr,
+        server_path: PathKind,
+        qos_ac_vo: bool,
+    ) -> Result<Self, TransportError> {
         ensure_crypto_provider();
 
         let cert = rcgen::generate_simple_self_signed(vec!["plugged-in.local".to_string()])?;
@@ -216,7 +251,15 @@ impl QuicPeer {
         server_cfg.transport_config(build_transport_config(server_path));
         server_cfg.migration(true);
 
-        let endpoint = Endpoint::server(server_cfg, bind_addr)?;
+        let std_sock = bind_udp_socket(bind_addr, qos_ac_vo)?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| TransportError::Config("no async runtime found".into()))?;
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_cfg),
+            std_sock,
+            runtime,
+        )?;
         let actual_addr = endpoint.local_addr()?;
 
         let client_lan = Self::make_client_config(PathKind::DirectLan, None)?;
@@ -226,6 +269,7 @@ impl QuicPeer {
             endpoint,
             node_id,
             bind_addr: actual_addr,
+            qos_ac_vo,
             client_lan,
             client_tailscale,
         })
@@ -267,7 +311,7 @@ impl QuicPeer {
     /// change to clear zombie OS sockets and trigger seamless QUIC migration in <10ms).
     pub fn rebind(&self) -> Result<(), TransportError> {
         let fresh_addr = SocketAddr::new(self.bind_addr.ip(), 0);
-        let socket = UdpSocket::bind(fresh_addr)?;
+        let socket = bind_udp_socket(fresh_addr, self.qos_ac_vo)?;
         self.endpoint.rebind(socket)?;
         Ok(())
     }
