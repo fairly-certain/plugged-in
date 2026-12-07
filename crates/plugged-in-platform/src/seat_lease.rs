@@ -443,9 +443,9 @@ fn is_trusted_seat_client_exe(exe: &Path) -> bool {
     {
         return true;
     }
-    let s = exe.to_string_lossy();
     #[cfg(target_os = "macos")]
     {
+        let s = exe.to_string_lossy();
         if s.starts_with("/Applications/Somewhere.app/")
             || s.starts_with("/Applications/Plugged-In.app/")
             || s.starts_with("/Applications/Plugged-In Agent.app/")
