@@ -9,6 +9,7 @@
 //! frontend) implement [`ScreenShareHost`] to present decoded [`VideoFrame`]s and fold status.
 #![forbid(unsafe_code)]
 
+pub mod binding;
 pub mod recovery;
 pub mod telemetry;
 
@@ -16,12 +17,18 @@ mod capture_loop;
 mod config;
 mod directory;
 mod host_streamer;
+mod media_send;
+mod pairing;
 mod pinned;
 mod runtime;
 mod telemetry_hub;
 mod viewer;
 mod viewer_decode;
 
+pub use binding::{
+    BindLegRole, SingleUseBindSlot, generate_session_binding_token, send_bind_proof,
+    verify_incoming_bind,
+};
 pub use config::{
     CursorUpdate, FramePresentation, HostSourceMode, ScreenShareHandle, ScreenShareHost,
     SessionCommand, SessionConfig, SessionLinkStatus, SessionStats, SessionTransportKind,
@@ -30,13 +37,15 @@ pub use directory::{
     PeerDirectory, PeerDirectoryEntry, StaticPeerDirectory, TailscalePeerDirectory,
 };
 pub use pinned::{
-    PinnedHostConfig, PinnedHostStats, PinnedViewerConfig, PinnedViewerHandle,
-    run_pinned_host_streamer, spawn_pinned_viewer,
+    PINNED_VIEWER_DIAL_DEADLINE, PinnedHostConfig, PinnedHostStats, PinnedViewerConfig,
+    PinnedViewerHandle, PinnedViewerTransport, ViewerEndpointAdvertisement, accept_pinned_leg,
+    dial_pinned_leg, run_pinned_host_streamer, spawn_pinned_viewer,
 };
 pub use plugged_in_media::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,
     ReceiverVideoCapability, VideoFrame, VideoModeRequest, clamp_negotiated_video_mode,
 };
+pub use telemetry_hub::TelemetryHub;
 pub use recovery::{
     DEFAULT_FIRST_PICTURE_MAX_RETRIES, DEFAULT_FIRST_PICTURE_RETRY_CADENCE_US,
     FirstPictureAckResult, FirstPictureAction, FirstPictureRecovery, FirstPictureRecoveryConfig,
@@ -220,25 +229,16 @@ mod tests {
         }
     }
 
-    fn alloc_loopback_port_pair() -> Option<SocketAddr> {
-        for _ in 0..16 {
-            let probe = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
-            let base_port = probe.local_addr().ok()?.port();
-            if base_port >= u16::MAX - 2 {
-                continue;
-            }
-            let next_addr: SocketAddr = format!("127.0.0.1:{}", base_port + 1).parse().ok()?;
-            if std::net::UdpSocket::bind(next_addr).is_ok() {
-                drop(probe);
-                return format!("127.0.0.1:{base_port}").parse().ok();
-            }
-        }
-        None
+    /// Reserve a free loopback UDP control address (the media leg is OS-assigned and announced
+    /// via `MAGIC_MEDI`; no `port + 1` neighbour is required).
+    fn alloc_ephemeral_loopback_addr() -> Option<SocketAddr> {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+        probe.local_addr().ok()
     }
 
     #[test]
     fn screen_share_session_synthetic_loopback_delivers_frames_and_input() {
-        let Some(listen_addr) = alloc_loopback_port_pair() else {
+        let Some(listen_addr) = alloc_ephemeral_loopback_addr() else {
             return;
         };
 
@@ -309,10 +309,10 @@ mod tests {
 
     #[test]
     fn viewer_dials_host_with_null_decoder_factory_works_over_loopback() {
-        let Some(host_listen_addr) = alloc_loopback_port_pair() else {
+        let Some(host_listen_addr) = alloc_ephemeral_loopback_addr() else {
             return;
         };
-        let Some(dummy_viewer_listen) = alloc_loopback_port_pair() else {
+        let Some(dummy_viewer_listen) = alloc_ephemeral_loopback_addr() else {
             return;
         };
 
@@ -401,10 +401,9 @@ mod tests {
 
     #[tokio::test]
     async fn picr_cursor_datagrams_over_ctrl_deliver_immediately_without_50ms_throttling() {
-        let Some(listen_addr) = alloc_loopback_port_pair() else {
+        let Some(listen_addr) = alloc_ephemeral_loopback_addr() else {
             return;
         };
-        let media_addr = SocketAddr::new(listen_addr.ip(), listen_addr.port() + 1);
 
         let sink = Arc::new(TestSink::new());
         let mut cfg = SessionConfig::new(listen_addr)
@@ -424,10 +423,32 @@ mod tests {
             .connect_with_role(listen_addr, PathKind::DirectLan, SessionRole::Input)
             .await
             .expect("connect ctrl");
-        let _media_sess = client_media
+        // Learn the viewer's ephemeral media port + single-use token from `MAGIC_MEDI` on the
+        // control leg, then dial media and prove the token (no `port + 1`, no IP pairing).
+        let announcement = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let d = ctrl_sess.recv_raw_datagram().await.expect("ctrl recv");
+                if let Some(a) = crate::pairing::decode_medi(&d) {
+                    break a;
+                }
+            }
+        })
+        .await
+        .expect("MAGIC_MEDI announcement");
+        let media_addr = SocketAddr::new(listen_addr.ip(), announcement.media_port);
+        let media_sess = client_media
             .connect_with_role(media_addr, PathKind::DirectLan, SessionRole::Media)
             .await
             .expect("connect media");
+        send_bind_proof(
+            &media_sess,
+            &announcement.session_id,
+            BindLegRole::Media,
+            &announcement.token,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("media bind proof");
 
         // Wait until viewer accepts both connections.
         let wait_conn = Instant::now() + Duration::from_secs(2);
@@ -478,10 +499,10 @@ mod tests {
 
     #[test]
     fn negotiated_video_mode_clamps_odd_4k120_to_receiver_1080p60_over_loopback() {
-        let Some(host_listen_addr) = alloc_loopback_port_pair() else {
+        let Some(host_listen_addr) = alloc_ephemeral_loopback_addr() else {
             return;
         };
-        let Some(dummy_viewer_listen) = alloc_loopback_port_pair() else {
+        let Some(dummy_viewer_listen) = alloc_ephemeral_loopback_addr() else {
             return;
         };
 

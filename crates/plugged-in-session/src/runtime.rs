@@ -20,10 +20,20 @@ use crate::recovery::FirstPictureRecoveryConfig;
 use crate::telemetry_hub::TelemetryHub;
 use crate::viewer::run_receiver_loop;
 
+/// Host streamer endpoint mode: `(control, optional explicit media)` addresses.
+///
+/// When the media address is `None`, the listener binds an OS-assigned ephemeral media port
+/// and the dialer learns it from the `MAGIC_MEDI` announcement on the control leg.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum HostEndpointMode {
-    Dial(SocketAddr),
-    Listen(SocketAddr),
+    Dial {
+        ctrl: SocketAddr,
+        media: Option<SocketAddr>,
+    },
+    Listen {
+        ctrl: SocketAddr,
+        media: Option<SocketAddr>,
+    },
 }
 
 struct ActiveHostTask {
@@ -125,7 +135,10 @@ pub(crate) async fn run_session(
     let first_picture_recovery = cfg.first_picture_recovery;
     let initial_host = if let Some(target) = cfg.initial_host_target {
         Some(spawn_host_task(
-            HostEndpointMode::Dial(target),
+            HostEndpointMode::Dial {
+                ctrl: target,
+                media: cfg.initial_host_media_target,
+            },
             cfg.initial_host_source,
             Arc::clone(&host),
             Arc::clone(&peer_directory),
@@ -140,7 +153,10 @@ pub(crate) async fn run_session(
     } else {
         cfg.host_listen_addr.map(|bind| {
             spawn_host_task(
-                HostEndpointMode::Listen(bind),
+                HostEndpointMode::Listen {
+                    ctrl: bind,
+                    media: cfg.host_listen_media_addr,
+                },
                 cfg.initial_host_source,
                 Arc::clone(&host),
                 Arc::clone(&peer_directory),
@@ -186,7 +202,10 @@ pub(crate) async fn run_session(
                         prev.stop_graceful().await;
                     }
                     active_host = Some(spawn_host_task(
-                        HostEndpointMode::Dial(target),
+                        HostEndpointMode::Dial {
+                            ctrl: target,
+                            media: None,
+                        },
                         source,
                         Arc::clone(&cmd_host),
                         Arc::clone(&cmd_peer_dir),
@@ -312,7 +331,9 @@ pub(crate) async fn run_session(
 
     run_receiver_loop(
         cfg.listen_addr,
+        cfg.media_listen_addr,
         cfg.viewer_dial_target,
+        cfg.viewer_dial_media_target,
         host,
         decoder_factory,
         peer_directory,

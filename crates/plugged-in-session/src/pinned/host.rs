@@ -1,32 +1,36 @@
-//! Single-connection mutually-pinned host streamer.
+//! Dual-channel (`VO` control + `VI` media) mutually-pinned host streamer.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 #[cfg(target_os = "macos")]
 use plugged_in_media::CursorDatagram;
-use plugged_in_media::{
-    EncodedFrame, SliceConfig, now_monotonic_us, slice_encoded_frame_cb,
-};
+use plugged_in_media::{EncodedFrame, now_monotonic_us};
 use plugged_in_platform::{InputInjector, ModifierPolicy, NoopInjector, SeatLease};
 use plugged_in_protocol::{
-    ControlMessage, InputEvent, InputKind, KeyTransition, ReceiverKeyState, SeqWindow,
+    ControlMessage, InputEvent, InputKind, KeyTransition, ReceiverKeyState, ScreenPermission,
+    SeqWindow,
 };
-use plugged_in_transport::PeerSession;
+use plugged_in_transport::{PeerSession, TransportSession};
 
 use super::encoder::run_pinned_blocking_encoder;
 use super::{
     MAGIC_PIIN, PINNED_DEADMAN_TIMEOUT_US, PINNED_INJECTOR_INIT_TIMEOUT, PINNED_INPUT_WIRE_LEN,
-    PINNED_MTU_CLAMP,
 };
+use crate::binding::{BindLegRole, absorb_post_bind_datagram};
 use crate::config::HostSourceMode;
+use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_sliced};
 use crate::recovery::{
     FirstPictureRecoveryConfig, GenerationFencedAbrGate, next_stream_generation, wire_stream_gen,
 };
-use crate::{MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAGIC_VACK, encode_vcfg_datagram};
+use crate::telemetry_hub::TelemetryHub;
+use crate::{
+    MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAGIC_VACK, encode_vcfg_datagram, telemetry,
+};
 
 /// Lock-free live telemetry updated by [`run_pinned_host_streamer`].
 #[derive(Debug, Default)]
@@ -36,9 +40,12 @@ pub struct PinnedHostStats {
     pub width: AtomicU32,
     pub height: AtomicU32,
     pub injected_events: AtomicU64,
-    /// Count of viewer control/feedback datagrams (`VACK`, `CLKP`, `SYNC`, `RDY0`, `InputEvent`)
-    /// received on this session.
+    /// Count of viewer control/feedback datagrams (`VACK`, `CLKP`, `SYNC`, `RDY0`, `PIIN`)
+    /// received on the `VO` control session.
     pub control_packets_rx: AtomicU64,
+    /// Frames whose remaining slices were aborted because the live media path
+    /// `max_datagram_size()` shrank mid-frame (`TransportError::OversizedDatagram`).
+    pub oversized_datagram_drops: AtomicU64,
 }
 
 impl PinnedHostStats {
@@ -76,19 +83,35 @@ impl PinnedHostStats {
     pub fn control_packets_rx(&self) -> u64 {
         self.control_packets_rx.load(Ordering::Acquire)
     }
+
+    #[must_use]
+    pub fn oversized_datagram_drops(&self) -> u64 {
+        self.oversized_datagram_drops.load(Ordering::Acquire)
+    }
 }
 
-/// Configuration for [`run_pinned_host_streamer`] operating over a single mutually-pinned
-/// ephemeral [`PeerSession`].
+/// Configuration for [`run_pinned_host_streamer`] operating over two already-bound
+/// mutually-pinned sessions: `control_session` (`VO`) and `media_session` (`VI`).
 pub struct PinnedHostConfig {
-    pub session: PeerSession,
+    /// `VO` control/input leg (`SessionRole::Input`): `VCFG`, `CLKP`/`CLKR`, `SYNC`, `RDY0`,
+    /// `VACK`, `PICR`, and `PIIN` (only when `permissions == Interactive`).
+    pub control_session: PeerSession,
+    /// `VI` media leg (`SessionRole::Media`): `PIVD` FEC video slices only.
+    pub media_session: PeerSession,
     pub source: HostSourceMode,
-    pub allow_input: bool,
+    /// Host-authoritative interaction scope. `ViewOnly` never instantiates an injector and
+    /// hard-refuses every `PIIN` frame.
+    pub permissions: ScreenPermission,
     /// Single owned [`SeatLease`] passed from `plugged-in-agent` / `SeatService` so input
     /// injection never acquires a competing lease.
     pub seat_lease: Option<Arc<SeatLease>>,
     /// When `true`, use [`NoopInjector`] instead of OS input injection (for headless tests).
     pub use_noop_injector: bool,
+    /// Optional caller-provided injector (takes precedence over `use_noop_injector` and native
+    /// injection). Dropped unused when `permissions == ViewOnly`.
+    pub custom_injector: Option<Box<dyn InputInjector>>,
+    /// Optional structured drop telemetry / flight recorder sink.
+    pub telemetry: Option<Arc<TelemetryHub>>,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     pub stats: Arc<PinnedHostStats>,
 }
@@ -96,11 +119,14 @@ pub struct PinnedHostConfig {
 impl fmt::Debug for PinnedHostConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PinnedHostConfig")
-            .field("remote_addr", &self.session.remote_addr())
+            .field("control_remote_addr", &self.control_session.remote_addr())
+            .field("media_remote_addr", &self.media_session.remote_addr())
             .field("source", &self.source)
-            .field("allow_input", &self.allow_input)
+            .field("permissions", &self.permissions)
             .field("has_seat_lease", &self.seat_lease.is_some())
             .field("use_noop_injector", &self.use_noop_injector)
+            .field("has_custom_injector", &self.custom_injector.is_some())
+            .field("has_telemetry", &self.telemetry.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -134,66 +160,71 @@ impl Drop for InputInjectorGuard {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PinnedSendOutcome {
+pub(crate) enum PinnedSendOutcome {
     Sent,
     DroppedCongested,
+    /// Live path MTU shrank mid-frame; remaining slices aborted, session still healthy.
+    OversizedDatagram {
+        attempted: usize,
+        max_allowed: Option<usize>,
+    },
     Closed,
 }
 
-async fn send_encoded_frame_pinned(
-    session: &PeerSession,
+/// Slice + send one frame on the `VI` media leg (generic over [`TransportSession`] so
+/// deterministic `SimSession` tests exercise the exact production code).
+pub(crate) async fn send_encoded_frame_pinned<S: TransportSession>(
+    media_session: &S,
     frame: &EncodedFrame,
     max_dgram: usize,
     fec_group_size: usize,
 ) -> PinnedSendOutcome {
-    let mut pending = Vec::new();
-    let mut closed = false;
-    let mut dropped = false;
-
-    slice_encoded_frame_cb(frame, max_dgram, SliceConfig { fec_group_size }, |slice| {
-        if closed || dropped {
-            return;
-        }
-        if pending.is_empty() && session.datagram_send_buffer_space() >= slice.len() + 4096 {
-            if session.send_raw_datagram(slice).is_err() {
-                if session.is_closed() {
-                    closed = true;
-                } else {
-                    dropped = true;
-                }
-            }
-        } else {
-            pending.push(slice);
-        }
-    });
-
-    if closed || session.is_closed() {
-        return PinnedSendOutcome::Closed;
-    }
-    if dropped {
-        return PinnedSendOutcome::DroppedCongested;
-    }
-
-    for slice in pending {
-        let wait_deadline = Instant::now() + Duration::from_millis(50);
-        while session.datagram_send_buffer_space() < slice.len() + 4096 {
-            if session.is_closed() {
-                return PinnedSendOutcome::Closed;
-            }
-            if Instant::now() >= wait_deadline {
-                return PinnedSendOutcome::DroppedCongested;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        if session.send_raw_datagram(slice).is_err() {
-            return if session.is_closed() {
+    match send_encoded_frame_sliced(media_session, frame, max_dgram, fec_group_size, true).await {
+        Ok(_) => PinnedSendOutcome::Sent,
+        Err(FrameSendError::OversizedDatagram {
+            attempted,
+            max_allowed,
+        }) => PinnedSendOutcome::OversizedDatagram {
+            attempted,
+            max_allowed,
+        },
+        Err(FrameSendError::Backpressure | FrameSendError::Rejected) => {
+            if media_session.is_closed() {
                 PinnedSendOutcome::Closed
             } else {
                 PinnedSendOutcome::DroppedCongested
-            };
+            }
         }
+        Err(FrameSendError::Disconnected) => PinnedSendOutcome::Closed,
     }
-    PinnedSendOutcome::Sent
+}
+
+/// Recover from a mid-session media path-MTU shrink without touching either session: count the
+/// drop, emit a structured `host_oversized_datagram` record, and request a recovery IDR.
+pub(crate) fn handle_pinned_oversized_datagram(
+    stats: &PinnedHostStats,
+    telemetry: Option<&TelemetryHub>,
+    abr: &std::sync::Mutex<GenerationFencedAbrGate>,
+    frame: &EncodedFrame,
+    attempted: usize,
+    max_allowed: Option<usize>,
+) {
+    stats
+        .oversized_datagram_drops
+        .fetch_add(1, Ordering::AcqRel);
+    if let Some(tele) = telemetry {
+        tele.record_drop(
+            None,
+            telemetry::TraceRole::Host,
+            "host_oversized_datagram",
+            frame.capture_seq,
+            Some(frame.frame_id),
+            &format!(
+                "pinned media datagram ({attempted} B) exceeds live max_datagram_size ({max_allowed:?}); remaining slices aborted and IDR requested"
+            ),
+        );
+    }
+    let _ = abr.lock().map(|mut g| g.request_manual_keyframe());
 }
 
 fn build_pinned_input_guard(
@@ -226,22 +257,22 @@ fn build_pinned_input_guard(
         };
     }
     match SeatLease::acquire("plugged-in-screen-host") {
-        Ok(lease) => match plugged_in_platform::native_injector_with_lease(
-            &lease,
-            ModifierPolicy::Physical,
-        ) {
-            Ok(injector) => Some(InputInjectorGuard {
-                _owned_lease: Some(lease),
-                injector,
-                key_state: ReceiverKeyState::default(),
-            }),
-            Err(e) => {
-                eprintln!(
-                    "[plugged-in-session] pinned host input injection unavailable ({e}); continuing video-only"
-                );
-                None
+        Ok(lease) => {
+            match plugged_in_platform::native_injector_with_lease(&lease, ModifierPolicy::Physical)
+            {
+                Ok(injector) => Some(InputInjectorGuard {
+                    _owned_lease: Some(lease),
+                    injector,
+                    key_state: ReceiverKeyState::default(),
+                }),
+                Err(e) => {
+                    eprintln!(
+                        "[plugged-in-session] pinned host input injection unavailable ({e}); continuing video-only"
+                    );
+                    None
+                }
             }
-        },
+        }
         Err(e) => {
             eprintln!(
                 "[plugged-in-session] pinned host input injection skipped ({e}); continuing video-only"
@@ -251,27 +282,53 @@ fn build_pinned_input_guard(
     }
 }
 
-/// Run the single-connection mutually-pinned screen-sharing host streamer.
+/// Close both legs, stop capture, and await the control task so `InputInjectorGuard::drop`
+/// deterministically runs `release_all()`.
+async fn stop_and_join_ctrl(
+    stop_flag: &AtomicBool,
+    internal_shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    control_session: &PeerSession,
+    media_session: &PeerSession,
+    ctrl_task: tokio::task::JoinHandle<()>,
+) {
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = internal_shutdown_tx.send(true);
+    media_session.close();
+    control_session.close();
+    let mut ctrl_handle = ctrl_task;
+    if tokio::time::timeout(Duration::from_millis(500), &mut ctrl_handle)
+        .await
+        .is_err()
+    {
+        ctrl_handle.abort();
+        let _ = ctrl_handle.await;
+    }
+}
+
+/// Run the dual-channel (`VO` control + `VI` media) mutually-pinned screen-sharing host.
 ///
 /// Hardware capture and HEVC encode run exclusively on a dedicated OS thread
-/// (`plugged-in-screen-host`), never blocking the Tokio runtime or KVM hot path.
-/// Exits cleanly when `cfg.shutdown` becomes `true` or `cfg.session.closed()` triggers,
-/// joining the capture thread (dropping `MacVirtualDisplay` / `LinuxScreenCastSession`
-/// cleanly) and unconditionally releasing any held keys/buttons when `allow_input == true`.
+/// (`plugged-in-screen-host`), never blocking the Tokio runtime or KVM hot path. Video slices
+/// go strictly on `media_session`, sliced per frame against its live `max_datagram_size()`;
+/// a mid-session MTU shrink aborts only the affected frame and requests an IDR.
+///
+/// Exits when `cfg.shutdown` becomes `true` or EITHER session closes: stops capture, drops all
+/// queued media, closes both sessions, and unconditionally releases held keys/buttons.
 pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), String> {
-    if *cfg.shutdown.borrow() || cfg.session.is_closed() {
+    let control_session = cfg.control_session;
+    let media_session = cfg.media_session;
+    if *cfg.shutdown.borrow() || control_session.is_closed() || media_session.is_closed() {
+        media_session.close();
+        control_session.close();
         return Ok(());
     }
 
-    let session = cfg.session;
     let source = cfg.source;
-    let allow_input = cfg.allow_input;
+    // Host-authoritative: input is permitted strictly for `Interactive` sessions.
+    let allow_input = cfg.permissions == ScreenPermission::Interactive;
     let stats = cfg.stats;
-
-    let max_dgram = session
-        .max_datagram_size()
-        .unwrap_or(PINNED_MTU_CLAMP)
-        .min(PINNED_MTU_CLAMP);
+    let telemetry = cfg.telemetry;
+    let remote_ip: IpAddr = media_session.remote_addr().ip();
 
     let stream_generation = next_stream_generation();
     let wire_gen = wire_stream_gen(stream_generation);
@@ -292,20 +349,58 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     };
     let first_viewer_activity = Arc::new(tokio::sync::Notify::new());
 
-    // Async control/feedback + optional input-injection reader on the SAME PeerSession.
-    let ctrl_session = session.clone();
+    // `VI` media reader: the viewer never sends media-plane data after binding; absorb late
+    // `MAGIC_BIND` retransmits (re-ACK with `MAGIC_BOK`) and discard everything else.
+    let media_rx_session = media_session.clone();
+    let mut media_rx_shutdown = internal_shutdown_rx.clone();
+    let media_rx_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                changed = media_rx_shutdown.changed() => {
+                    if changed.is_err() || *media_rx_shutdown.borrow() {
+                        break;
+                    }
+                }
+                res = media_rx_session.recv_raw_datagram() => match res {
+                    Ok(d) => {
+                        let _ = absorb_post_bind_datagram(&media_rx_session, &d, BindLegRole::Media);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+
+    // `VO` control/feedback + optional input-injection reader.
+    let ctrl_session = control_session.clone();
     let ctrl_abr = Arc::clone(&abr);
     let ctrl_stats = Arc::clone(&stats);
     let mut ctrl_shutdown_rx = internal_shutdown_rx.clone();
     let ctrl_lease = cfg.seat_lease;
     let ctrl_noop = cfg.use_noop_injector;
+    let ctrl_custom = if allow_input {
+        cfg.custom_injector.take()
+    } else {
+        // ViewOnly: never keep (let alone use) any injector.
+        drop(cfg.custom_injector.take());
+        None
+    };
     let ctrl_first_rx = Arc::clone(&first_viewer_activity);
 
     let ctrl_task = tokio::spawn(async move {
-        // NEVER instantiate an injector when allow_input == false.
+        // NEVER instantiate an injector when permissions != Interactive.
         // Build injector off-thread with a bounded timeout so Linux portal prompts never stall
         // Tokio workers shared with KVM.
-        let mut input_guard = if allow_input {
+        let mut input_guard = if !allow_input {
+            None
+        } else if let Some(injector) = ctrl_custom {
+            Some(InputInjectorGuard {
+                _owned_lease: None,
+                injector,
+                key_state: ReceiverKeyState::default(),
+            })
+        } else {
             match tokio::time::timeout(
                 PINNED_INJECTOR_INIT_TIMEOUT,
                 tokio::task::spawn_blocking(move || {
@@ -322,8 +417,6 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                     None
                 }
             }
-        } else {
-            None
         };
 
         let mut seq_window = SeqWindow::new();
@@ -380,6 +473,11 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 }
             };
 
+            // Late `MAGIC_BIND` retransmit on the control leg (dialer missed our `MAGIC_BOK`).
+            if absorb_post_bind_datagram(&ctrl_session, &dgram, BindLegRole::Control) {
+                continue;
+            }
+
             let rx_us = now_monotonic_us();
             if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
                 ctrl_stats
@@ -430,11 +528,15 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                     g.set_quic_congestion_events(ce);
                     let _ = g.on_wire_video_ack(rx_us, &ack);
                 }
-            } else if allow_input
-                && dgram.len() == PINNED_INPUT_WIRE_LEN
-                && dgram[0..4] == MAGIC_PIIN
-                && let Some(ev) = InputEvent::decode(&dgram[4..])
-            {
+            } else if dgram.len() == PINNED_INPUT_WIRE_LEN && dgram[0..4] == MAGIC_PIIN {
+                // Hard refusal: `PIIN` frames on a `ViewOnly` session are never decoded,
+                // counted as viewer activity, or injected.
+                if !allow_input {
+                    continue;
+                }
+                let Some(ev) = InputEvent::decode(&dgram[4..]) else {
+                    continue;
+                };
                 ctrl_stats
                     .control_packets_rx
                     .fetch_add(1, Ordering::Release);
@@ -468,8 +570,8 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         drop(input_guard);
     });
 
-    // Gate encoder/virtual-display creation on the first viewer datagram so Happy-Eyeballs losing
-    // legs and idle placeholder connections never create/destroy a virtual display or spin capture.
+    // Gate encoder/virtual-display creation on the first viewer control datagram so idle or
+    // abandoned bound sessions never create/destroy a virtual display or spin capture.
     if stats.control_packets_rx() == 0 {
         let notified = first_viewer_activity.notified();
         tokio::pin!(notified);
@@ -480,29 +582,29 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                     let _ = changed;
                     false
                 }
-                _ = session.closed() => false,
+                () = control_session.closed() => false,
+                () = media_session.closed() => false,
                 () = notified => true,
             };
             if !active {
-                stop_flag.store(true, Ordering::SeqCst);
-                let _ = internal_shutdown_tx.send(true);
-                let mut ctrl_handle = ctrl_task;
-                if tokio::time::timeout(Duration::from_millis(500), &mut ctrl_handle)
-                    .await
-                    .is_err()
-                {
-                    ctrl_handle.abort();
-                    let _ = ctrl_handle.await;
-                }
+                stop_and_join_ctrl(
+                    &stop_flag,
+                    &internal_shutdown_tx,
+                    &control_session,
+                    &media_session,
+                    ctrl_task,
+                )
+                .await;
+                media_rx_task.abort();
                 return Ok(());
             }
         }
     }
 
-    // 120 Hz hardware cursor sender (`PICR`) on macOS over the same PeerSession.
+    // 120 Hz hardware cursor sender (`PICR`) on macOS over the `VO` control session.
     #[cfg(target_os = "macos")]
     let cursor_task = {
-        let cur_session = session.clone();
+        let cur_session = control_session.clone();
         let cur_stop = Arc::clone(&stop_flag);
         let mut cur_shutdown_rx = internal_shutdown_rx.clone();
         tokio::spawn(async move {
@@ -568,12 +670,20 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         }) {
         Ok(t) => t,
         Err(e) => {
-            stop_flag.store(true, Ordering::SeqCst);
-            let _ = internal_shutdown_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_millis(500), ctrl_task).await;
+            stop_and_join_ctrl(
+                &stop_flag,
+                &internal_shutdown_tx,
+                &control_session,
+                &media_session,
+                ctrl_task,
+            )
+            .await;
+            media_rx_task.abort();
             #[cfg(target_os = "macos")]
             let _ = tokio::time::timeout(Duration::from_millis(500), cursor_task).await;
-            return Err(format!("failed to spawn plugged-in-screen-host thread: {e}"));
+            return Err(format!(
+                "failed to spawn plugged-in-screen-host thread: {e}"
+            ));
         }
     };
 
@@ -587,9 +697,8 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                     break;
                 }
             }
-            _ = session.closed() => {
-                break;
-            }
+            () = control_session.closed() => break,
+            () = media_session.closed() => break,
             maybe_frame = frame_rx.recv() => {
                 match maybe_frame {
                     Some((ef, fec_group)) => {
@@ -608,15 +717,32 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                                 cfg!(target_os = "macos"),
                             )
                         {
-                            let _ = session.send_raw_datagram(pkt);
+                            let _ = control_session.send_raw_datagram(pkt);
                         }
-                        match send_encoded_frame_pinned(&session, &ef, max_dgram, fec_group).await {
+                        // Query the live `VI` datagram ceiling per frame (never cached).
+                        let max_dgram = effective_max_dgram(&media_session, remote_ip);
+                        match send_encoded_frame_pinned(&media_session, &ef, max_dgram, fec_group)
+                            .await
+                        {
                             PinnedSendOutcome::Sent => {
                                 if ef.frame_id > 0 {
                                     stats.frames_sent.fetch_add(1, Ordering::Release);
                                     stats.width.store(ef.width, Ordering::Release);
                                     stats.height.store(ef.height, Ordering::Release);
                                 }
+                            }
+                            PinnedSendOutcome::OversizedDatagram {
+                                attempted,
+                                max_allowed,
+                            } => {
+                                handle_pinned_oversized_datagram(
+                                    &stats,
+                                    telemetry.as_deref(),
+                                    &abr,
+                                    &ef,
+                                    attempted,
+                                    max_allowed,
+                                );
                             }
                             PinnedSendOutcome::DroppedCongested => {}
                             PinnedSendOutcome::Closed => break,
@@ -628,20 +754,18 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         }
     }
 
-    // Stop capture thread cleanly and wake any blocked `frame_tx.blocking_send`.
-    stop_flag.store(true, Ordering::SeqCst);
-    let _ = internal_shutdown_tx.send(true);
+    // Stop capture, drop every queued media slice, close BOTH legs, and wait for the control
+    // task so `InputInjectorGuard::drop` runs `release_all()` deterministically.
     drop(frame_rx);
-
-    // Wait for control task so InputInjectorGuard::drop runs deterministically.
-    let mut ctrl_handle = ctrl_task;
-    if tokio::time::timeout(Duration::from_millis(500), &mut ctrl_handle)
-        .await
-        .is_err()
-    {
-        ctrl_handle.abort();
-        let _ = ctrl_handle.await;
-    }
+    stop_and_join_ctrl(
+        &stop_flag,
+        &internal_shutdown_tx,
+        &control_session,
+        &media_session,
+        ctrl_task,
+    )
+    .await;
+    media_rx_task.abort();
 
     #[cfg(target_os = "macos")]
     {
@@ -662,9 +786,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     })
     .await;
 
-    if !shutdown_requested
-        && let Ok(err) = err_rx.try_recv()
-    {
+    if !shutdown_requested && let Ok(err) = err_rx.try_recv() {
         return Err(err);
     }
     Ok(())

@@ -8,13 +8,41 @@ use plugged_in_protocol::InputKind;
 use crate::config::ScreenShareHost;
 use crate::telemetry;
 
-pub(crate) struct TelemetryHub {
+/// Per-session always-on flight recorder (~1 MiB `rtrb` ring) plus optional JSONL trace writer.
+///
+/// Shared by the legacy session runtime and the pinned dual-channel host/viewer so structured
+/// drop events (e.g. `host_oversized_datagram`) are never silent.
+pub struct TelemetryHub {
     pub(crate) flight: telemetry::FlightRecorder,
     pub(crate) writer: Option<telemetry::TraceWriter>,
     pub(crate) clock_sync_seq: AtomicU64,
 }
 
+impl std::fmt::Debug for TelemetryHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelemetryHub")
+            .field("has_writer", &self.writer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TelemetryHub {
+    /// In-memory flight recorder only (no JSONL trace writer).
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self {
+            flight: telemetry::FlightRecorder::new(telemetry::TraceRole::Viewer),
+            writer: None,
+            clock_sync_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Always-on flight recorder backing this hub (dump/snapshot for post-mortems and tests).
+    #[must_use]
+    pub fn flight_recorder(&self) -> &telemetry::FlightRecorder {
+        &self.flight
+    }
+
     pub(crate) fn new(trace_out: Option<&std::path::Path>, host: &dyn ScreenShareHost) -> Self {
         let writer = trace_out.and_then(|p| match telemetry::TraceWriter::open(p) {
             Ok(w) => Some(w),
@@ -96,6 +124,7 @@ impl TelemetryHub {
             "host_enc_err" => telemetry::DropStage::HostEncErr,
             "host_enc_queue_shed" => telemetry::DropStage::HostEncQueueShed,
             "host_backpressure" => telemetry::DropStage::HostBackpressure,
+            "host_oversized_datagram" => telemetry::DropStage::HostOversizedDatagram,
             "wire_reasm_incomplete" => telemetry::DropStage::WireReasmIncomplete,
             "wire_whole_frame_lost" => telemetry::DropStage::WireWholeFrameLost,
             "viewer_keyframe_wait_suppressed" => telemetry::DropStage::ViewerKeyframeWaitSuppressed,

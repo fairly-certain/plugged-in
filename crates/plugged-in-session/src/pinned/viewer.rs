@@ -1,50 +1,334 @@
-//! Single-connection mutually-pinned zero-copy viewer.
+//! Dual-channel (`VO` control + `VI` media) mutually-pinned zero-copy viewer.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::future::Future;
-use std::net::SocketAddr;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-#[cfg(target_os = "macos")]
-use plugged_in_media::PixelFormat;
 use plugged_in_media::{
-    ColorMatrix, CursorDatagram, CursorDatagramFilter, FrameReassembler, now_monotonic_us,
+    ColorMatrix, CursorDatagram, CursorDatagramFilter, DecoderFactory, FrameReassembler,
+    NativeDecoderFactory, PixelFormat, ReassemblerDropReason, VideoDecoder, now_monotonic_us,
 };
-use plugged_in_protocol::{ControlMessage, InputEvent, VideoAckData};
-use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError};
+use plugged_in_platform::{BufferProfile, TrafficClass};
+use plugged_in_protocol::{
+    CandidateAddr, CandidateKind, ControlMessage, InputEvent, PinScheme, ScreenDialDirection,
+    ScreenPermission, ViewerSessionGrant, is_valid_session_binding_token,
+};
+use plugged_in_transport::{
+    LateArmedPinHandle, NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError,
+};
 
+use super::legs::is_unscoped_link_local;
 use super::{
-    PINNED_HAPPY_EYEBALLS_HEADSTART, PINNED_VIEWER_DIAL_DEADLINE, send_pinned_input_datagram,
+    PINNED_VIEWER_DIAL_DEADLINE, accept_pinned_leg, dial_pinned_leg, send_pinned_input_datagram,
     send_pinned_release_all,
 };
+use crate::binding::{BindLegRole, SingleUseBindSlot, absorb_post_bind_datagram};
 use crate::config::{
     CursorUpdate, ScreenShareHost, SessionLinkStatus, SessionStats, SessionTransportKind,
 };
+use crate::telemetry_hub::TelemetryHub;
+use crate::viewer::maybe_send_vack;
+use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs};
 use crate::{
-    MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAGIC_VCFG, MAX_HOLD_US, encode_vack_datagram,
+    MAGIC_CLKP, MAGIC_CLKR, MAGIC_SYNC, MAGIC_VCFG, PROMPT_VACK_MIN_INTERVAL_US, telemetry,
 };
 
-/// Configuration for [`spawn_pinned_viewer`], connecting a caller-owned client-only [`QuicPeer`]
-/// to a mutually-pinned screen-sharing host over a single QUIC connection.
+/// Viewer-side `VO` + `VI` endpoint identities and bound addresses advertised to the
+/// signaling coordinator (`PrepareScreenViewer` / `POST /v1/devices/screen/start`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewerEndpointAdvertisement {
+    pub control_node_id: NodeId,
+    pub media_node_id: NodeId,
+    pub control_addr: SocketAddr,
+    pub media_addr: SocketAddr,
+}
+
+/// Caller-owned viewer QUIC endpoints for one dual-channel pinned screen session.
+pub enum PinnedViewerTransport {
+    /// `ViewerDialsHost`: two client-only endpoints dialing the host's `VO` + `VI` candidates.
+    Dial {
+        control_peer: QuicPeer,
+        media_peer: QuicPeer,
+    },
+    /// `HostDialsViewer`: two late-armed mutually-pinned listeners that refuse every handshake
+    /// until armed with the host pins from [`ViewerSessionGrant`].
+    ListenLateArmed {
+        control_peer: QuicPeer,
+        control_pin: LateArmedPinHandle,
+        media_peer: QuicPeer,
+        media_pin: LateArmedPinHandle,
+    },
+}
+
+impl fmt::Debug for PinnedViewerTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dial {
+                control_peer,
+                media_peer,
+            } => f
+                .debug_struct("Dial")
+                .field("control_node_id", &control_peer.node_id())
+                .field("media_node_id", &media_peer.node_id())
+                .finish(),
+            Self::ListenLateArmed {
+                control_peer,
+                control_pin,
+                media_peer,
+                media_pin,
+            } => f
+                .debug_struct("ListenLateArmed")
+                .field("control_node_id", &control_peer.node_id())
+                .field("control_armed", &control_pin.is_armed())
+                .field("media_node_id", &media_peer.node_id())
+                .field("media_armed", &media_pin.is_armed())
+                .finish(),
+        }
+    }
+}
+
+/// Lazily-started 1-worker Tokio reactor used ONLY when [`PinnedViewerTransport::bind_for_direction`]
+/// is called from a synchronous OS thread without an active Tokio runtime (e.g. `Plugged-In.app`
+/// or `Somewhere.app` on macOS, which do not link `tokio` directly).
+static SYNC_VIEWER_QUIC_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> =
+    OnceLock::new();
+
+fn ensure_quic_bind_runtime_guard() -> Result<Option<tokio::runtime::EnterGuard<'static>>, TransportError> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Ok(None);
+    }
+    let rt_res = SYNC_VIEWER_QUIC_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("plugged-in-viewer-quic")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to start viewer QUIC runtime: {e}"))
+    });
+    match rt_res {
+        Ok(rt) => Ok(Some(rt.enter())),
+        Err(msg) => Err(TransportError::Config(msg.clone())),
+    }
+}
+
+impl PinnedViewerTransport {
+    /// Bind both viewer legs for `direction` on `bind_ip` (OS-assigned ephemeral ports).
+    ///
+    /// Safe to call from both async Tokio contexts and synchronous GUI threads: when no Tokio
+    /// runtime is entered on the calling thread, `plugged-in-session` lazily starts and enters
+    /// its own internal 1-worker reactor so `quinn` endpoint drivers run without requiring the
+    /// caller crate (e.g. `plugged-in-desktop` on macOS) to link `tokio`.
+    ///
+    /// - `ViewerDialsHost`: two `bind_client_only` endpoints (`VO`: `InteractiveVoice` /
+    ///   `BufferProfile::Input`; `VI`: `InteractiveVideo` / `BufferProfile::Media`).
+    /// - `HostDialsViewer`: two `bind_late_armed_mutual_pinned` listeners with the same
+    ///   traffic classes and buffer profiles.
+    pub fn bind_for_direction(
+        bind_ip: IpAddr,
+        direction: ScreenDialDirection,
+    ) -> Result<(Self, ViewerEndpointAdvertisement), TransportError> {
+        let _rt_guard = ensure_quic_bind_runtime_guard()?;
+        let bind = SocketAddr::new(bind_ip, 0);
+        let transport = match direction {
+            ScreenDialDirection::ViewerDialsHost => Self::Dial {
+                control_peer: QuicPeer::bind_client_only(
+                    bind,
+                    TrafficClass::InteractiveVoice,
+                    BufferProfile::Input,
+                )?,
+                media_peer: QuicPeer::bind_client_only(
+                    bind,
+                    TrafficClass::InteractiveVideo,
+                    BufferProfile::Media,
+                )?,
+            },
+            ScreenDialDirection::HostDialsViewer => {
+                let (control_peer, control_pin) = QuicPeer::bind_late_armed_mutual_pinned(
+                    bind,
+                    PathKind::DirectLan,
+                    TrafficClass::InteractiveVoice,
+                    BufferProfile::Input,
+                )?;
+                let (media_peer, media_pin) = QuicPeer::bind_late_armed_mutual_pinned(
+                    bind,
+                    PathKind::DirectLan,
+                    TrafficClass::InteractiveVideo,
+                    BufferProfile::Media,
+                )?;
+                Self::ListenLateArmed {
+                    control_peer,
+                    control_pin,
+                    media_peer,
+                    media_pin,
+                }
+            }
+        };
+        let (control_peer, media_peer) = transport.peers();
+        let advert = ViewerEndpointAdvertisement {
+            control_node_id: control_peer.node_id(),
+            media_node_id: media_peer.node_id(),
+            control_addr: control_peer.local_addr()?,
+            media_addr: media_peer.local_addr()?,
+        };
+        Ok((transport, advert))
+    }
+
+    /// `(control_peer, media_peer)` endpoints.
+    #[must_use]
+    pub fn peers(&self) -> (&QuicPeer, &QuicPeer) {
+        match self {
+            Self::Dial {
+                control_peer,
+                media_peer,
+            }
+            | Self::ListenLateArmed {
+                control_peer,
+                media_peer,
+                ..
+            } => (control_peer, media_peer),
+        }
+    }
+
+    /// Dial direction served by this transport.
+    #[must_use]
+    pub const fn direction(&self) -> ScreenDialDirection {
+        match self {
+            Self::Dial { .. } => ScreenDialDirection::ViewerDialsHost,
+            Self::ListenLateArmed { .. } => ScreenDialDirection::HostDialsViewer,
+        }
+    }
+
+    fn close(&self) {
+        let (c, m) = self.peers();
+        c.close();
+        m.close();
+    }
+}
+
+/// Configuration for [`spawn_pinned_viewer`]: one dual-channel (`VO` + `VI`) pinned screen
+/// session described by a validated [`ViewerSessionGrant`].
 pub struct PinnedViewerConfig {
-    pub peer: QuicPeer,
-    pub expected_host: NodeId,
-    /// Ordered host candidates (LAN first, Tailscale fallback), raced via 120 ms Happy-Eyeballs.
-    pub candidates: Vec<(SocketAddr, PathKind)>,
-    /// Whether viewer input forwarding is permitted for this session.
-    pub allow_input: bool,
+    pub session_id: String,
+    /// Single-use 32-lowercase-hex token proven on BOTH legs right after the TLS handshake.
+    pub session_binding_token: String,
+    pub pin_scheme: PinScheme,
+    pub direction: ScreenDialDirection,
+    pub transport: PinnedViewerTransport,
+    pub expected_host_control: NodeId,
+    pub expected_host_media: NodeId,
+    /// Host `VO` candidates (LAN first, Tailscale fallback) for `ViewerDialsHost`.
+    pub control_candidates: Vec<(SocketAddr, PathKind)>,
+    /// Host `VI` candidates (LAN first, Tailscale fallback) for `ViewerDialsHost`.
+    pub media_candidates: Vec<(SocketAddr, PathKind)>,
+    /// Host-authoritative interaction scope; input is forwarded only for `Interactive`.
+    pub permissions: ScreenPermission,
+    /// Optional decoder factory (defaults to [`NativeDecoderFactory`]).
+    pub decoder_factory: Option<Arc<dyn DecoderFactory>>,
 }
 
 impl fmt::Debug for PinnedViewerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PinnedViewerConfig")
-            .field("expected_host", &self.expected_host)
-            .field("candidates", &self.candidates)
-            .field("allow_input", &self.allow_input)
+            .field("session_id", &self.session_id)
+            .field("pin_scheme", &self.pin_scheme)
+            .field("direction", &self.direction)
+            .field("transport", &self.transport)
+            .field("expected_host_control", &self.expected_host_control)
+            .field("expected_host_media", &self.expected_host_media)
+            .field("control_candidates", &self.control_candidates)
+            .field("media_candidates", &self.media_candidates)
+            .field("permissions", &self.permissions)
+            .field("has_decoder_factory", &self.decoder_factory.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+fn grant_candidates(list: &[CandidateAddr]) -> Vec<(SocketAddr, PathKind)> {
+    list.iter()
+        .filter(|c| !is_unscoped_link_local(c.addr) && c.addr.port() != 0)
+        .map(|c| {
+            let path = match c.kind {
+                CandidateKind::Tailscale => PathKind::Tailscale,
+                CandidateKind::DirectLan => PathKind::DirectLan,
+            };
+            (c.addr, path)
+        })
+        .collect()
+}
+
+impl PinnedViewerConfig {
+    /// Build a viewer config from a validated [`ViewerSessionGrant`] and the caller's bound
+    /// [`PinnedViewerTransport`] (which must match `grant.direction`).
+    ///
+    /// Unscoped IPv6 `fe80::/10` candidates are skipped (never dialed with a foreign scope).
+    pub fn from_grant(
+        grant: &ViewerSessionGrant,
+        transport: PinnedViewerTransport,
+    ) -> Result<Self, String> {
+        if grant.session_id.is_empty() {
+            return Err("viewer grant has an empty session_id".into());
+        }
+        if !is_valid_session_binding_token(&grant.session_binding_token) {
+            return Err("viewer grant session_binding_token must be 32 lowercase hex chars".into());
+        }
+        if transport.direction() != grant.direction {
+            return Err(format!(
+                "viewer transport direction {:?} does not match grant direction {:?}",
+                transport.direction(),
+                grant.direction
+            ));
+        }
+        if grant.expires_at_unix_s > 0 {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if now > grant.expires_at_unix_s {
+                return Err("viewer grant has expired".into());
+            }
+        }
+        let expected_host_control = NodeId::from_hex(&grant.host_node_id)
+            .map_err(|e| format!("invalid host_node_id: {e}"))?;
+        let expected_host_media = match grant.host_media_node_id.as_deref() {
+            Some(hex) => {
+                NodeId::from_hex(hex).map_err(|e| format!("invalid host_media_node_id: {e}"))?
+            }
+            None => expected_host_control,
+        };
+        let control_candidates = grant_candidates(&grant.control_candidates);
+        let media_candidates = grant_candidates(&grant.media_candidates);
+        if grant.direction == ScreenDialDirection::ViewerDialsHost
+            && (control_candidates.is_empty() || media_candidates.is_empty())
+        {
+            return Err("ViewerDialsHost grant needs dialable control AND media candidates".into());
+        }
+        Ok(Self {
+            session_id: grant.session_id.clone(),
+            session_binding_token: grant.session_binding_token.clone(),
+            pin_scheme: grant.pin_scheme,
+            direction: grant.direction,
+            transport,
+            expected_host_control,
+            expected_host_media,
+            control_candidates,
+            media_candidates,
+            permissions: grant.permissions,
+            decoder_factory: None,
+        })
+    }
+
+    /// Use a custom [`DecoderFactory`] (e.g. `NullDecoderFactory` in headless harnesses).
+    #[must_use]
+    pub fn with_decoder_factory(mut self, factory: Arc<dyn DecoderFactory>) -> Self {
+        self.decoder_factory = Some(factory);
+        self
+    }
+
+    fn allow_input(&self) -> bool {
+        self.permissions == ScreenPermission::Interactive
     }
 }
 
@@ -77,10 +361,10 @@ impl Drop for PinnedViewerShutdownGuard {
     }
 }
 
-/// Cloneable handle to a running single-connection mutually-pinned zero-copy screen viewer.
+/// Cloneable handle to a running dual-channel mutually-pinned zero-copy screen viewer.
 ///
-/// Dropping the last clone automatically sends `ReleaseAllNow` (when `allow_input == true`)
-/// followed by `Shutdown`.
+/// Dropping the last clone automatically sends `ReleaseAllNow` (when interactive) followed by
+/// `Shutdown`.
 #[derive(Clone)]
 pub struct PinnedViewerHandle {
     tx: tokio::sync::mpsc::UnboundedSender<PinnedViewerCommand>,
@@ -103,19 +387,20 @@ impl PinnedViewerHandle {
         spawn_pinned_viewer(cfg, host)
     }
 
+    /// `true` iff the session is `ScreenPermission::Interactive`.
     #[must_use]
     pub const fn allow_input(&self) -> bool {
         self.allow_input
     }
 
-    /// Forward a single 32-byte wire [`InputEvent`] to the host (no-op when `allow_input == false`).
+    /// Forward a single 32-byte wire [`InputEvent`] to the host (no-op when view-only).
     pub fn forward_input(&self, ev: InputEvent) {
         if self.allow_input {
             let _ = self.tx.send(PinnedViewerCommand::ForwardInput(ev));
         }
     }
 
-    /// Send an ungated 3x redundant `ReleaseAll` burst (no-op when `allow_input == false`).
+    /// Send an ungated 3x redundant `ReleaseAll` burst (no-op when view-only).
     pub fn release_all_now(&self) {
         if self.allow_input {
             let _ = self.tx.send(PinnedViewerCommand::ReleaseAllNow);
@@ -127,7 +412,7 @@ impl PinnedViewerHandle {
         let _ = self.tx.send(PinnedViewerCommand::ForceKeyframe);
     }
 
-    /// Gracefully release held keys (when `allow_input == true`) and shut down the viewer.
+    /// Gracefully release held keys (when interactive) and shut down the viewer.
     pub fn shutdown(&self) {
         if self.allow_input {
             let _ = self.tx.send(PinnedViewerCommand::ReleaseAllNow);
@@ -136,18 +421,16 @@ impl PinnedViewerHandle {
     }
 }
 
-/// Spawn a single-connection mutually-pinned screen-sharing viewer using the caller's
-/// already-bound client-only [`QuicPeer`].
+/// Spawn a dual-channel mutually-pinned screen-sharing viewer on its caller-owned endpoints.
 ///
-/// Runs the viewer loop and hardware HEVC decoder on a dedicated OS thread
-/// (`plugged-in-pinned-viewer`) so neither caller Tokio workers nor GUI main threads are ever
-/// blocked by VideoToolbox / VA-API decode or frame presentation.
+/// Runs the viewer loop and decoder on a dedicated OS thread (`plugged-in-pinned-viewer`) so
+/// neither caller Tokio workers nor GUI main threads are ever blocked by decode or presentation.
 #[must_use]
 pub fn spawn_pinned_viewer(
     cfg: PinnedViewerConfig,
     host: Arc<dyn ScreenShareHost>,
 ) -> PinnedViewerHandle {
-    let allow_input = cfg.allow_input;
+    let allow_input = cfg.allow_input();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<PinnedViewerCommand>();
     let guard_tx = cmd_tx.clone();
     let host_err = Arc::clone(&host);
@@ -182,186 +465,184 @@ pub fn spawn_pinned_viewer(
     }
 }
 
-type PinnedDialFuture<'a> = Pin<
-    Box<
-        dyn Future<Output = (SocketAddr, PathKind, Result<PeerSession, TransportError>)>
-            + Send
-            + 'a,
-    >,
->;
+struct EstablishedLegs {
+    control: PeerSession,
+    media: PeerSession,
+    label_addr: SocketAddr,
+    path: PathKind,
+}
 
-async fn dial_pinned_happy_eyeballs(
-    peer: &QuicPeer,
-    candidates: &[(SocketAddr, PathKind)],
-    expected_host: NodeId,
-) -> Result<(PeerSession, SocketAddr, PathKind), TransportError> {
-    if candidates.is_empty() {
-        return Err(TransportError::Config(
-            "no pinned screen viewer dial candidates".into(),
+/// Establish + bind BOTH legs for the configured direction.
+async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, String> {
+    if cfg.pin_scheme != PinScheme::CertDerSha256V1 {
+        return Err(format!(
+            "pin scheme {} is not supported by the QUIC transport yet",
+            cfg.pin_scheme.prefix()
         ));
     }
-    if candidates.len() == 1 {
-        let (addr, path) = candidates[0];
-        let sess = peer
-            .connect_pinned_with_role(addr, path, SessionRole::Media, expected_host)
-            .await?;
-        return Ok((sess, addr, path));
+    if cfg.transport.direction() != cfg.direction {
+        return Err("viewer transport does not match configured dial direction".into());
     }
-
-    let has_lan = candidates.iter().any(|(_, p)| *p == PathKind::DirectLan);
-    let has_ts = candidates.iter().any(|(_, p)| *p == PathKind::Tailscale);
-    let (wave_a, mut wave_b): (Vec<_>, Vec<_>) = if has_lan && has_ts {
-        candidates
-            .iter()
-            .copied()
-            .partition(|(_, p)| *p == PathKind::DirectLan)
-    } else {
-        (vec![candidates[0]], candidates[1..].to_vec())
-    };
-
-    let make_fut = |addr: SocketAddr, path: PathKind| -> PinnedDialFuture<'_> {
-        Box::pin(async move {
-            let res = peer
-                .connect_pinned_with_role(addr, path, SessionRole::Media, expected_host)
-                .await;
-            (addr, path, res)
-        })
-    };
-
-    let mut active: Vec<PinnedDialFuture<'_>> =
-        wave_a.into_iter().map(|(a, p)| make_fut(a, p)).collect();
-    let mut last_err: Option<TransportError> = None;
-    let stagger = tokio::time::sleep(PINNED_HAPPY_EYEBALLS_HEADSTART);
-    tokio::pin!(stagger);
-
-    loop {
-        if active.is_empty() {
-            if !wave_b.is_empty() {
-                for (a, p) in wave_b.drain(..) {
-                    active.push(make_fut(a, p));
-                }
-            } else {
-                return Err(last_err.unwrap_or_else(|| {
-                    TransportError::Config("all pinned screen dial candidates failed".into())
-                }));
-            }
+    let sid = cfg.session_id.as_str();
+    let token = cfg.session_binding_token.as_str();
+    match &cfg.transport {
+        PinnedViewerTransport::Dial {
+            control_peer,
+            media_peer,
+        } => {
+            let ((control, ctrl_addr, ctrl_path), (media, _, _)) = tokio::try_join!(
+                dial_pinned_leg(
+                    control_peer,
+                    &cfg.control_candidates,
+                    SessionRole::Input,
+                    cfg.expected_host_control,
+                    sid,
+                    BindLegRole::Control,
+                    token,
+                    PINNED_VIEWER_DIAL_DEADLINE,
+                ),
+                dial_pinned_leg(
+                    media_peer,
+                    &cfg.media_candidates,
+                    SessionRole::Media,
+                    cfg.expected_host_media,
+                    sid,
+                    BindLegRole::Media,
+                    token,
+                    PINNED_VIEWER_DIAL_DEADLINE,
+                ),
+            )?;
+            Ok(EstablishedLegs {
+                control,
+                media,
+                label_addr: ctrl_addr,
+                path: ctrl_path,
+            })
         }
-
-        let poll_next = std::future::poll_fn(|cx| {
-            for idx in 0..active.len() {
-                if let std::task::Poll::Ready((addr, path, res)) = active[idx].as_mut().poll(cx) {
-                    let _completed = active.swap_remove(idx);
-                    return std::task::Poll::Ready(res.map(|s| (s, addr, path)));
-                }
-            }
-            std::task::Poll::Pending
-        });
-
-        tokio::select! {
-            biased;
-            res = poll_next => match res {
-                Ok(winner) => {
-                    // Cancel every losing leg immediately.
-                    drop(active);
-                    return Ok(winner);
-                }
-                Err(e) => last_err = Some(e),
-            },
-            _ = &mut stagger, if !wave_b.is_empty() => {
-                for (a, p) in wave_b.drain(..) {
-                    active.push(make_fut(a, p));
-                }
-            }
+        PinnedViewerTransport::ListenLateArmed {
+            control_peer,
+            control_pin,
+            media_peer,
+            media_pin,
+        } => {
+            control_pin
+                .arm(cfg.pin_scheme, cfg.expected_host_control)
+                .map_err(|e| format!("arm control listener: {e}"))?;
+            media_pin
+                .arm(cfg.pin_scheme, cfg.expected_host_media)
+                .map_err(|e| format!("arm media listener: {e}"))?;
+            let slot = Arc::new(
+                SingleUseBindSlot::new(sid, token).map_err(|e| format!("bind slot: {e}"))?,
+            );
+            let (control, media) = tokio::try_join!(
+                accept_pinned_leg(
+                    control_peer,
+                    BindLegRole::Control,
+                    Arc::clone(&slot),
+                    PINNED_VIEWER_DIAL_DEADLINE,
+                ),
+                accept_pinned_leg(
+                    media_peer,
+                    BindLegRole::Media,
+                    Arc::clone(&slot),
+                    PINNED_VIEWER_DIAL_DEADLINE,
+                ),
+            )?;
+            let label_addr = control.remote_addr();
+            Ok(EstablishedLegs {
+                control,
+                media,
+                label_addr,
+                path: PathKind::classify_ip(label_addr.ip()),
+            })
         }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_pinned_viewer(
     cfg: PinnedViewerConfig,
     host: Arc<dyn ScreenShareHost>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<PinnedViewerCommand>,
 ) {
     let local_addr = cfg
-        .peer
+        .transport
+        .peers()
+        .0
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let allow_input = cfg.allow_input;
+    let allow_input = cfg.allow_input();
 
-    let dial_result = {
-        let dial_fut = tokio::time::timeout(
-            PINNED_VIEWER_DIAL_DEADLINE,
-            dial_pinned_happy_eyeballs(&cfg.peer, &cfg.candidates, cfg.expected_host),
-        );
-        tokio::pin!(dial_fut);
-
+    let setup = {
+        let setup_fut = establish_legs(&cfg);
+        tokio::pin!(setup_fut);
         loop {
             tokio::select! {
                 biased;
                 cmd = cmd_rx.recv() => match cmd {
-                    Some(PinnedViewerCommand::Shutdown) | None => {
-                        cfg.peer.close();
-                        host.on_peer_disconnected(local_addr);
-                        return;
-                    }
+                    Some(PinnedViewerCommand::Shutdown) | None => break None,
                     Some(_) => {}
                 },
-                res = &mut dial_fut => break res,
+                res = &mut setup_fut => break Some(res),
             }
         }
     };
-
-    let (session, winning_addr, winning_path) = match dial_result {
-        Ok(Ok(triple)) => triple,
-        Ok(Err(e)) => {
-            host.on_notice(format!("Pinned screen viewer dial failed: {e}"));
-            cfg.peer.close();
+    let legs = match setup {
+        Some(Ok(legs)) => legs,
+        Some(Err(e)) => {
+            host.on_notice(format!("Pinned screen viewer setup failed: {e}"));
+            cfg.transport.close();
             host.on_peer_disconnected(local_addr);
             return;
         }
-        Err(_) => {
-            host.on_notice("Pinned screen viewer dial timed out".into());
-            cfg.peer.close();
+        None => {
+            cfg.transport.close();
             host.on_peer_disconnected(local_addr);
             return;
         }
     };
+    let EstablishedLegs {
+        control,
+        media,
+        label_addr,
+        path,
+    } = legs;
 
-    let (transport_kind, transport_label) = match winning_path {
+    let (transport_kind, transport_label) = match path {
         PathKind::DirectLan => (
             SessionTransportKind::DirectLan,
-            format!("Pinned QUIC Direct LAN ({winning_addr})"),
+            format!("Pinned QUIC Direct LAN ({label_addr})"),
         ),
         PathKind::Tailscale => (
             SessionTransportKind::TailscaleDirect,
-            format!("Pinned QUIC Tailscale ({winning_addr})"),
+            format!("Pinned QUIC Tailscale ({label_addr})"),
         ),
     };
     host.on_transport_discovered(transport_kind, transport_label);
-    host.on_peer_connected(winning_addr);
+    host.on_peer_connected(label_addr);
 
-    // Send an immediate RTT probe so the host sees active traffic on this winning leg right away.
+    // Immediate RTT probe on `VO` so the host sees viewer activity and starts capture.
     {
         let mut ping = [0u8; 12];
         ping[0..4].copy_from_slice(&MAGIC_CLKP);
         ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
-        let _ = session.send_raw_datagram(Bytes::copy_from_slice(&ping));
+        let _ = control.send_raw_datagram(Bytes::copy_from_slice(&ping));
     }
+
+    let decoder_factory: Arc<dyn DecoderFactory> = cfg
+        .decoder_factory
+        .clone()
+        .unwrap_or_else(|| Arc::new(NativeDecoderFactory));
+    let telemetry = TelemetryHub::in_memory();
+    let mut flight_prod = telemetry.create_producer();
+    let mut anomaly_detector = telemetry::AnomalyDetector::new();
+    let mut pending_meta: HashMap<u32, PendingViewerFrameMeta> = HashMap::with_capacity(64);
 
     let mut reassembler = FrameReassembler::new(6);
     let mut cursor_filter = CursorDatagramFilter::default();
-
-    #[cfg(target_os = "macos")]
-    let mut decoder = plugged_in_media::macos::MacHevcDecoder::with_format(
-        PixelFormat::Nv12,
-        ColorMatrix::Bt709Full,
-    );
-    #[cfg(target_os = "linux")]
     let dec_notify = Arc::new(tokio::sync::Notify::new());
-    #[cfg(target_os = "linux")]
-    let mut decoder: Option<plugged_in_media::linux::LinuxVaapiHevcDecoder> = None;
-    #[cfg(target_os = "linux")]
+    let mut decoder: Option<Box<dyn VideoDecoder>> = None;
     let mut decoder_dims: Option<(u32, u32)> = None;
-    #[cfg(target_os = "linux")]
     let mut decoder_error: Option<String> = None;
 
     let mut frames_rendered: u64 = 0;
@@ -373,6 +654,7 @@ async fn run_pinned_viewer(
     let mut hud_tick = tokio::time::interval(Duration::from_millis(250));
     let mut ack_tick = tokio::time::interval(Duration::from_millis(50));
     let mut ack_seq: u32 = 0;
+    let mut last_vack_sent_us: u64 = 0;
     let mut active_stream_gen: u32 = 1;
     let mut last_decoded_frame: u32 = 0;
     let mut last_presented_frame: u32 = 0;
@@ -384,443 +666,350 @@ async fn run_pinned_viewer(
     let mut last_nv12_renderer = false;
     let mut last_dims = (1920u32, 1080u32);
     let mut manual_keyframe_req = false;
+    let mut prev_viewer_present_us: u64 = 0;
+    let mut prev_host_capture_us: u64 = 0;
     let mut sent_release_on_exit = false;
 
-    let send_vack = |session: &PeerSession,
-                     reassembler: &FrameReassembler,
-                     stream_gen: u32,
-                     ack_seq: &mut u32,
-                     last_decoded_frame: u32,
-                     last_presented_frame: u32,
-                     last_probe_ts_us: u64,
-                     last_probe_rx_us: u64,
-                     win_bytes: u64,
-                     last_hud: Instant,
-                     needs_kf: bool| {
-        if last_probe_rx_us == 0 && !needs_kf {
-            return;
-        }
-        *ack_seq = ack_seq.wrapping_add(1);
-        let stats = reassembler.stats();
-        let hold_us = if last_probe_rx_us > 0 {
-            now_monotonic_us()
-                .saturating_sub(last_probe_rx_us)
-                .min(u64::from(MAX_HOLD_US)) as u32
-        } else {
-            0
-        };
-        let ack = VideoAckData {
-            stream_gen,
-            ack_seq: *ack_seq,
-            last_decoded_frame,
-            last_presented_frame,
-            frames_fec_recovered: stats.frames_fec_recovered as u32,
-            frames_dropped: stats.frames_dropped_incomplete as u32,
-            needs_keyframe: needs_kf,
-            echo_probe_us: last_probe_ts_us,
-            receiver_hold_us: hold_us,
-            active_bitrate_kbps: ((win_bytes as f64 * 8.0)
-                / last_hud.elapsed().as_secs_f64().max(0.05)
-                / 1000.0) as u32,
-        };
-        if let Some(pkt) = encode_vack_datagram(&ack) {
-            let _ = session.send_raw_datagram(pkt);
-        }
-    };
-
     loop {
-        #[cfg(target_os = "linux")]
-        {
-            tokio::select! {
-                cmd = cmd_rx.recv() => match cmd {
-                    Some(PinnedViewerCommand::ForwardInput(ev)) => {
-                        if allow_input {
-                            send_pinned_input_datagram(&session, &ev);
-                        }
+        tokio::select! {
+            cmd = cmd_rx.recv() => match cmd {
+                Some(PinnedViewerCommand::ForwardInput(ev)) => {
+                    if allow_input {
+                        send_pinned_input_datagram(&control, &ev);
                     }
-                    Some(PinnedViewerCommand::ReleaseAllNow) => {
-                        if allow_input {
-                            send_pinned_release_all(&session);
-                        }
+                }
+                Some(PinnedViewerCommand::ReleaseAllNow) => {
+                    if allow_input {
+                        send_pinned_release_all(&control);
                     }
-                    Some(PinnedViewerCommand::ForceKeyframe) => {
-                        manual_keyframe_req = true;
-                        reassembler.mark_decode_error();
-                        send_vack(
-                            &session,
-                            &reassembler,
-                            active_stream_gen,
-                            &mut ack_seq,
-                            last_decoded_frame,
-                            last_presented_frame,
-                            last_probe_ts_us,
-                            last_probe_rx_us,
-                            win_bytes,
-                            last_hud,
-                            true,
-                        );
-                    }
-                    Some(PinnedViewerCommand::Shutdown) | None => {
-                        if allow_input {
-                            send_pinned_release_all(&session);
-                            sent_release_on_exit = true;
-                        }
-                        break;
-                    }
-                },
-                _ = ack_tick.tick() => {
-                    let needs_kf = reassembler.needs_keyframe() || manual_keyframe_req;
-                    manual_keyframe_req = false;
-                    send_vack(
-                        &session,
+                }
+                Some(PinnedViewerCommand::ForceKeyframe) => {
+                    manual_keyframe_req = true;
+                    reassembler.mark_decode_error();
+                    let _ = maybe_send_vack(
+                        &control,
                         &reassembler,
                         active_stream_gen,
+                        &mut manual_keyframe_req,
                         &mut ack_seq,
+                        &mut last_vack_sent_us,
                         last_decoded_frame,
                         last_presented_frame,
                         last_probe_ts_us,
                         last_probe_rx_us,
                         win_bytes,
                         last_hud,
-                        needs_kf,
+                        0,
                     );
                 }
-                _ = hud_tick.tick() => {
-                    let mut ping = [0u8; 12];
-                    ping[0..4].copy_from_slice(&MAGIC_CLKP);
-                    ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
-                    let _ = session.send_raw_datagram(Bytes::copy_from_slice(&ping));
+                Some(PinnedViewerCommand::Shutdown) | None => {
+                    if allow_input {
+                        send_pinned_release_all(&control);
+                        sent_release_on_exit = true;
+                    }
+                    break;
+                }
+            },
+            _ = ack_tick.tick() => {
+                let min_interval = if reassembler.needs_keyframe() || manual_keyframe_req {
+                    0
+                } else {
+                    45_000
+                };
+                let _ = maybe_send_vack(
+                    &control,
+                    &reassembler,
+                    active_stream_gen,
+                    &mut manual_keyframe_req,
+                    &mut ack_seq,
+                    &mut last_vack_sent_us,
+                    last_decoded_frame,
+                    last_presented_frame,
+                    last_probe_ts_us,
+                    last_probe_rx_us,
+                    win_bytes,
+                    last_hud,
+                    min_interval,
+                );
+            }
+            _ = hud_tick.tick() => {
+                let mut ping = [0u8; 12];
+                ping[0..4].copy_from_slice(&MAGIC_CLKP);
+                ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
+                let _ = control.send_raw_datagram(Bytes::copy_from_slice(&ping));
 
-                    let dt = last_hud.elapsed().as_secs_f64().max(1e-3);
-                    let presented_now = host.presented_frame_count().unwrap_or(frames_rendered);
-                    let presented_delta = presented_now.saturating_sub(prev_presented);
-                    prev_presented = presented_now;
-                    let fps = if presented_delta > 0 {
-                        presented_delta as f64 / dt
-                    } else {
-                        win_frames as f64 / dt
-                    };
-                    let mbps = (win_bytes as f64 * 8.0) / (dt * 1_000_000.0);
-                    let stats = reassembler.stats();
-                    let needs_kf = reassembler.needs_keyframe();
-                    let fec_delta = stats.frames_fec_recovered.saturating_sub(prev_fec_recovered);
-                    prev_fec_recovered = stats.frames_fec_recovered;
-                    let status = if decoder_error.is_some() {
-                        SessionLinkStatus::Degraded
-                    } else if win_frames == 0 && win_bytes == 0 {
-                        SessionLinkStatus::IdleSkipping
-                    } else if fec_delta > 0 || needs_kf {
-                        SessionLinkStatus::Degraded
-                    } else {
-                        SessionLinkStatus::Live
-                    };
-                    host.on_stats(SessionStats {
-                        status,
-                        width: last_dims.0,
-                        height: last_dims.1,
-                        fps,
-                        bitrate_mbps: mbps,
-                        decode_ms: last_dec_ms,
-                        gpu_ms: last_gpu_ms,
-                        zero_copy: last_zero_copy,
-                        used_nv12_renderer: last_nv12_renderer,
-                        frames_rendered,
-                        fec_recovered: stats.frames_fec_recovered,
-                        needs_keyframe: needs_kf,
-                        notice: decoder_error.clone(),
+                let dt = last_hud.elapsed().as_secs_f64().max(1e-3);
+                let presented_now = host.presented_frame_count().unwrap_or(frames_rendered);
+                let presented_delta = presented_now.saturating_sub(prev_presented);
+                prev_presented = presented_now;
+                let fps = if presented_delta > 0 {
+                    presented_delta as f64 / dt
+                } else {
+                    win_frames as f64 / dt
+                };
+                let mbps = (win_bytes as f64 * 8.0) / (dt * 1_000_000.0);
+                let stats = reassembler.stats();
+                let needs_kf = reassembler.needs_keyframe();
+                let fec_delta = stats.frames_fec_recovered.saturating_sub(prev_fec_recovered);
+                prev_fec_recovered = stats.frames_fec_recovered;
+                let status = if decoder_error.is_some() {
+                    SessionLinkStatus::Degraded
+                } else if win_frames == 0 && win_bytes == 0 {
+                    SessionLinkStatus::IdleSkipping
+                } else if fec_delta > 0 || needs_kf {
+                    SessionLinkStatus::Degraded
+                } else {
+                    SessionLinkStatus::Live
+                };
+                host.on_stats(SessionStats {
+                    status,
+                    width: last_dims.0,
+                    height: last_dims.1,
+                    fps,
+                    bitrate_mbps: mbps,
+                    decode_ms: last_dec_ms,
+                    gpu_ms: last_gpu_ms,
+                    zero_copy: last_zero_copy,
+                    used_nv12_renderer: last_nv12_renderer,
+                    frames_rendered,
+                    fec_recovered: stats.frames_fec_recovered,
+                    needs_keyframe: needs_kf,
+                    notice: decoder_error.clone(),
+                });
+                telemetry.drain_producers();
+                win_frames = 0;
+                win_bytes = 0;
+                last_hud = Instant::now();
+            }
+            _ = dec_notify.notified() => {
+                if let Some(ref mut dec) = decoder
+                    && drain_decoder_outputs(
+                        dec.as_mut(),
+                        host.as_ref(),
+                        &telemetry,
+                        &mut flight_prod,
+                        &mut anomaly_detector,
+                        &mut pending_meta,
+                        &control,
+                        &mut reassembler,
+                        &mut last_decoded_frame,
+                        &mut last_presented_frame,
+                        &mut frames_rendered,
+                        &mut win_frames,
+                        &mut last_dec_ms,
+                        &mut last_gpu_ms,
+                        &mut last_zero_copy,
+                        &mut last_nv12_renderer,
+                        &mut last_dims,
+                        &mut prev_viewer_present_us,
+                        &mut prev_host_capture_us,
+                    )
+                {
+                    let _ = maybe_send_vack(
+                        &control,
+                        &reassembler,
+                        active_stream_gen,
+                        &mut manual_keyframe_req,
+                        &mut ack_seq,
+                        &mut last_vack_sent_us,
+                        last_decoded_frame,
+                        last_presented_frame,
+                        last_probe_ts_us,
+                        last_probe_rx_us,
+                        win_bytes,
+                        last_hud,
+                        PROMPT_VACK_MIN_INTERVAL_US,
+                    );
+                }
+            }
+            // `VO` control plane: CLKP/CLKR, SYNC, VCFG, PICR (+ late bind retransmits).
+            res = control.recv_raw_datagram() => {
+                let Ok(dgram) = res else { break };
+                if absorb_post_bind_datagram(&control, &dgram, BindLegRole::Control) {
+                    continue;
+                }
+                if dgram.len() >= 20 && dgram[0..4] == MAGIC_CLKR {
+                    let t_sent = u64::from_le_bytes(dgram[4..12].try_into().unwrap_or([0; 8]));
+                    let rtt_ms = now_monotonic_us().saturating_sub(t_sent) as f64 / 1000.0;
+                    if rtt_ms.is_finite() && rtt_ms < 5_000.0 {
+                        host.on_rtt_ms(rtt_ms);
+                    }
+                } else if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
+                    let t_rx = now_monotonic_us();
+                    let mut reply = [0u8; 20];
+                    reply[0..4].copy_from_slice(&MAGIC_CLKR);
+                    reply[4..12].copy_from_slice(&dgram[4..12]);
+                    reply[12..20].copy_from_slice(&t_rx.to_le_bytes());
+                    let _ = control.send_raw_datagram(Bytes::copy_from_slice(&reply));
+                } else if dgram.len() >= 4 && dgram[0..4] == MAGIC_SYNC {
+                    // Host keepalive echo; nothing to do.
+                } else if dgram.len() > 4
+                    && dgram[0..4] == MAGIC_VCFG
+                    && let Ok(ControlMessage::VideoStreamConfig { stream_gen, .. }) =
+                        ControlMessage::from_bytes(&dgram[4..])
+                {
+                    if stream_gen > 0 {
+                        active_stream_gen = stream_gen;
+                    }
+                } else if let Some(pkt) = CursorDatagram::decode(&dgram)
+                    && cursor_filter.accept(pkt)
+                {
+                    host.on_cursor(CursorUpdate {
+                        visible: pkt.visible,
+                        norm_x: pkt.norm_x(),
+                        norm_y: pkt.norm_y(),
+                        shape_id: pkt.shape_id,
+                        seq: pkt.seq,
                     });
-                    win_frames = 0;
-                    win_bytes = 0;
-                    last_hud = Instant::now();
                 }
-                _ = dec_notify.notified() => {
-                    if let Some(ref dec) = decoder {
-                        while let Some(Ok(decoded)) = dec.try_recv() {
-                            let vf = decoded.frame;
-                            if vf.frame_id == 0 {
-                                let _ = host.on_video_frame(&vf, true);
-                                let _ = session.send_raw_datagram(Bytes::copy_from_slice(&MAGIC_RDY0));
-                                dec.recycle_frame(vf);
-                                continue;
-                            }
-                            last_decoded_frame = vf.frame_id;
-                            last_dec_ms =
-                                vf.decode_done_us.saturating_sub(decoded.reasm_done_us) as f64
-                                    / 1000.0;
-                            last_dims = (vf.width, vf.height);
-                            let pres = host.on_video_frame(&vf, false);
-                            if pres.presented {
-                                last_presented_frame = vf.frame_id;
-                                frames_rendered += 1;
-                                win_frames += 1;
-                                last_zero_copy = pres.zero_copy;
-                                last_nv12_renderer = pres.used_nv12_renderer;
-                                last_gpu_ms = pres.gpu_ms;
-                            }
-                            dec.recycle_frame(vf);
+            }
+            // `VI` media plane: PIVD FEC video slices only (+ late bind retransmits).
+            res = media.recv_raw_datagram() => {
+                let Ok(dgram) = res else { break };
+                if absorb_post_bind_datagram(&media, &dgram, BindLegRole::Media) {
+                    continue;
+                }
+                win_bytes += dgram.len() as u64;
+                let reasm_res = reassembler.push_datagram_bytes(dgram);
+                for drop_rec in reassembler.drain_drops() {
+                    let (stage, detail) = match drop_rec.reason {
+                        ReassemblerDropReason::IncompleteEvicted => (
+                            "wire_reasm_incomplete",
+                            "incomplete frame evicted by reassembler",
+                        ),
+                        ReassemblerDropReason::WholeFrameLost => (
+                            "wire_whole_frame_lost",
+                            "all slices of intervening frame lost on wire",
+                        ),
+                        ReassemblerDropReason::SuppressedAwaitingKeyframe => (
+                            "viewer_keyframe_wait_suppressed",
+                            "dependent P-frame suppressed while awaiting recovery IDR",
+                        ),
+                    };
+                    host.on_drop_event(stage, 0, Some(drop_rec.frame_id), detail);
+                    telemetry.record_drop(
+                        Some(&mut flight_prod),
+                        telemetry::TraceRole::Viewer,
+                        stage,
+                        0,
+                        Some(drop_rec.frame_id),
+                        detail,
+                    );
+                    pending_meta.remove(&drop_rec.frame_id);
+                }
+                let Ok(Some(encoded)) = reasm_res else {
+                    continue;
+                };
+                let reasm_us = now_monotonic_us();
+                last_probe_ts_us = if encoded.send_ts_us > 0 {
+                    encoded.send_ts_us
+                } else {
+                    encoded.capture_ts_us
+                };
+                last_probe_rx_us = reasm_us;
+                host.on_frame_meta(
+                    encoded.frame_id,
+                    encoded.capture_seq,
+                    encoded.source_pts_us,
+                    encoded.last_injected_input_seq,
+                );
+
+                let dims = (encoded.width.max(16), encoded.height.max(16));
+                if decoder.is_none() || decoder_dims != Some(dims) {
+                    let cb = Arc::clone(&dec_notify);
+                    match decoder_factory.create(
+                        dims.0,
+                        dims.1,
+                        PixelFormat::Nv12,
+                        ColorMatrix::Bt709Full,
+                        Some(Arc::new(move || cb.notify_one())),
+                    ) {
+                        Ok(d) => {
+                            decoder = Some(d);
+                            decoder_dims = Some(dims);
+                            decoder_error = None;
+                        }
+                        Err(e) => {
+                            decoder = None;
+                            decoder_dims = None;
+                            decoder_error = Some(format!(
+                                "Video decoder init failed ({}x{}): {e}",
+                                dims.0, dims.1
+                            ));
+                            reassembler.mark_decode_error();
                         }
                     }
                 }
-                res = session.recv_raw_datagram() => {
-                    let Ok(dgram) = res else { break };
-                    if dgram.len() >= 20 && dgram[0..4] == MAGIC_CLKR {
-                        let t_sent =
-                            u64::from_le_bytes(dgram[4..12].try_into().unwrap_or([0; 8]));
-                        let rtt_ms = now_monotonic_us().saturating_sub(t_sent) as f64 / 1000.0;
-                        if rtt_ms.is_finite() && rtt_ms < 5_000.0 {
-                            host.on_rtt_ms(rtt_ms);
-                        }
-                        continue;
+                if let Some(ref mut dec) = decoder {
+                    if pending_meta.len() >= 128 {
+                        let min_keep = encoded.frame_id.saturating_sub(64);
+                        pending_meta.retain(|&fid, _| fid >= min_keep);
                     }
-                    if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
-                        let t_rx = now_monotonic_us();
-                        let mut reply = [0u8; 20];
-                        reply[0..4].copy_from_slice(&MAGIC_CLKR);
-                        reply[4..12].copy_from_slice(&dgram[4..12]);
-                        reply[12..20].copy_from_slice(&t_rx.to_le_bytes());
-                        let _ = session.send_raw_datagram(Bytes::copy_from_slice(&reply));
-                        continue;
-                    }
-                    if dgram.len() >= 4 && dgram[0..4] == MAGIC_SYNC {
-                        continue;
-                    }
-                    if dgram.len() > 4
-                        && dgram[0..4] == MAGIC_VCFG
-                        && let Ok(ControlMessage::VideoStreamConfig { stream_gen, .. }) =
-                            ControlMessage::from_bytes(&dgram[4..])
-                    {
-                        if stream_gen > 0 {
-                            active_stream_gen = stream_gen;
-                        }
-                        continue;
-                    }
-                    if let Some(pkt) = CursorDatagram::decode(&dgram) {
-                        if cursor_filter.accept(pkt) {
-                            host.on_cursor(CursorUpdate {
-                                visible: pkt.visible,
-                                norm_x: pkt.norm_x(),
-                                norm_y: pkt.norm_y(),
-                                shape_id: pkt.shape_id,
-                                seq: pkt.seq,
-                            });
-                        }
-                        continue;
-                    }
-                    win_bytes += dgram.len() as u64;
-                    if let Ok(Some(encoded)) = reassembler.push_datagram_bytes(dgram) {
-                        last_probe_ts_us = encoded.capture_ts_us;
-                        last_probe_rx_us = now_monotonic_us();
-                        let dims = (encoded.width.max(16), encoded.height.max(16));
-                        if decoder_dims != Some(dims) {
-                            let cb = Arc::clone(&dec_notify);
-                            match plugged_in_media::linux::LinuxVaapiHevcDecoder::new(
-                                dims.0,
-                                dims.1,
-                                ColorMatrix::Bt709Full,
+                    pending_meta.insert(
+                        encoded.frame_id,
+                        PendingViewerFrameMeta {
+                            last_injected_input_seq: encoded.last_injected_input_seq,
+                            host_capture_ts_us: if encoded.source_pts_us > 0 {
+                                encoded.source_pts_us
+                            } else {
+                                encoded.capture_ts_us
+                            },
+                            first_slice_rx_us: encoded.first_slice_rx_us,
+                            dec_submit_us: now_monotonic_us(),
+                            fec_recovered: encoded.fec_recovered,
+                            present_call_us: 0,
+                        },
+                    );
+                    match dec.submit(&encoded, reasm_us) {
+                        Ok(()) => {
+                            if drain_decoder_outputs(
+                                dec.as_mut(),
+                                host.as_ref(),
+                                &telemetry,
+                                &mut flight_prod,
+                                &mut anomaly_detector,
+                                &mut pending_meta,
+                                &control,
+                                &mut reassembler,
+                                &mut last_decoded_frame,
+                                &mut last_presented_frame,
+                                &mut frames_rendered,
+                                &mut win_frames,
+                                &mut last_dec_ms,
+                                &mut last_gpu_ms,
+                                &mut last_zero_copy,
+                                &mut last_nv12_renderer,
+                                &mut last_dims,
+                                &mut prev_viewer_present_us,
+                                &mut prev_host_capture_us,
                             ) {
-                                Ok(d) => {
-                                    decoder = Some(d.with_on_frame(Arc::new(move || cb.notify_one())));
-                                    decoder_dims = Some(dims);
-                                    decoder_error = None;
-                                }
-                                Err(e) => {
-                                    decoder = None;
-                                    decoder_dims = None;
-                                    decoder_error = Some(format!(
-                                        "VA-API HEVC decoder failed ({}x{}): {e}",
-                                        dims.0, dims.1
-                                    ));
-                                }
+                                let _ = maybe_send_vack(
+                                    &control,
+                                    &reassembler,
+                                    active_stream_gen,
+                                    &mut manual_keyframe_req,
+                                    &mut ack_seq,
+                                    &mut last_vack_sent_us,
+                                    last_decoded_frame,
+                                    last_presented_frame,
+                                    last_probe_ts_us,
+                                    last_probe_rx_us,
+                                    win_bytes,
+                                    last_hud,
+                                    PROMPT_VACK_MIN_INTERVAL_US,
+                                );
                             }
                         }
-                        if let Some(ref mut dec) = decoder
-                            && dec.submit(&encoded, last_probe_rx_us).is_err()
-                        {
+                        Err(e) => {
+                            let msg = e.to_string();
                             reassembler.mark_decode_error();
-                        }
-                    }
-                }
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            tokio::select! {
-                cmd = cmd_rx.recv() => match cmd {
-                    Some(PinnedViewerCommand::ForwardInput(ev)) => {
-                        if allow_input {
-                            send_pinned_input_datagram(&session, &ev);
-                        }
-                    }
-                    Some(PinnedViewerCommand::ReleaseAllNow) => {
-                        if allow_input {
-                            send_pinned_release_all(&session);
-                        }
-                    }
-                    Some(PinnedViewerCommand::ForceKeyframe) => {
-                        manual_keyframe_req = true;
-                        reassembler.mark_decode_error();
-                        send_vack(
-                            &session,
-                            &reassembler,
-                            active_stream_gen,
-                            &mut ack_seq,
-                            last_decoded_frame,
-                            last_presented_frame,
-                            last_probe_ts_us,
-                            last_probe_rx_us,
-                            win_bytes,
-                            last_hud,
-                            true,
-                        );
-                    }
-                    Some(PinnedViewerCommand::Shutdown) | None => {
-                        if allow_input {
-                            send_pinned_release_all(&session);
-                            sent_release_on_exit = true;
-                        }
-                        break;
-                    }
-                },
-                _ = ack_tick.tick() => {
-                    let needs_kf = reassembler.needs_keyframe() || manual_keyframe_req;
-                    manual_keyframe_req = false;
-                    send_vack(
-                        &session,
-                        &reassembler,
-                        active_stream_gen,
-                        &mut ack_seq,
-                        last_decoded_frame,
-                        last_presented_frame,
-                        last_probe_ts_us,
-                        last_probe_rx_us,
-                        win_bytes,
-                        last_hud,
-                        needs_kf,
-                    );
-                }
-                _ = hud_tick.tick() => {
-                    let mut ping = [0u8; 12];
-                    ping[0..4].copy_from_slice(&MAGIC_CLKP);
-                    ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
-                    let _ = session.send_raw_datagram(Bytes::copy_from_slice(&ping));
-
-                    let dt = last_hud.elapsed().as_secs_f64().max(1e-3);
-                    let presented_now = host.presented_frame_count().unwrap_or(frames_rendered);
-                    let presented_delta = presented_now.saturating_sub(prev_presented);
-                    prev_presented = presented_now;
-                    let fps = if presented_delta > 0 {
-                        presented_delta as f64 / dt
-                    } else {
-                        win_frames as f64 / dt
-                    };
-                    let mbps = (win_bytes as f64 * 8.0) / (dt * 1_000_000.0);
-                    let stats = reassembler.stats();
-                    let needs_kf = reassembler.needs_keyframe();
-                    let fec_delta = stats.frames_fec_recovered.saturating_sub(prev_fec_recovered);
-                    prev_fec_recovered = stats.frames_fec_recovered;
-                    let status = if win_frames == 0 && win_bytes == 0 {
-                        SessionLinkStatus::IdleSkipping
-                    } else if fec_delta > 0 || needs_kf {
-                        SessionLinkStatus::Degraded
-                    } else {
-                        SessionLinkStatus::Live
-                    };
-                    host.on_stats(SessionStats {
-                        status,
-                        width: last_dims.0,
-                        height: last_dims.1,
-                        fps,
-                        bitrate_mbps: mbps,
-                        decode_ms: last_dec_ms,
-                        gpu_ms: last_gpu_ms,
-                        zero_copy: last_zero_copy,
-                        used_nv12_renderer: last_nv12_renderer,
-                        frames_rendered,
-                        fec_recovered: stats.frames_fec_recovered,
-                        needs_keyframe: needs_kf,
-                        notice: None,
-                    });
-                    win_frames = 0;
-                    win_bytes = 0;
-                    last_hud = Instant::now();
-                }
-                res = session.recv_raw_datagram() => {
-                    let Ok(dgram) = res else { break };
-                    if dgram.len() >= 20 && dgram[0..4] == MAGIC_CLKR {
-                        let t_sent =
-                            u64::from_le_bytes(dgram[4..12].try_into().unwrap_or([0; 8]));
-                        let rtt_ms = now_monotonic_us().saturating_sub(t_sent) as f64 / 1000.0;
-                        if rtt_ms.is_finite() && rtt_ms < 5_000.0 {
-                            host.on_rtt_ms(rtt_ms);
-                        }
-                        continue;
-                    }
-                    if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
-                        let t_rx = now_monotonic_us();
-                        let mut reply = [0u8; 20];
-                        reply[0..4].copy_from_slice(&MAGIC_CLKR);
-                        reply[4..12].copy_from_slice(&dgram[4..12]);
-                        reply[12..20].copy_from_slice(&t_rx.to_le_bytes());
-                        let _ = session.send_raw_datagram(Bytes::copy_from_slice(&reply));
-                        continue;
-                    }
-                    if dgram.len() >= 4 && dgram[0..4] == MAGIC_SYNC {
-                        continue;
-                    }
-                    if dgram.len() > 4
-                        && dgram[0..4] == MAGIC_VCFG
-                        && let Ok(ControlMessage::VideoStreamConfig { stream_gen, .. }) =
-                            ControlMessage::from_bytes(&dgram[4..])
-                    {
-                        if stream_gen > 0 {
-                            active_stream_gen = stream_gen;
-                        }
-                        continue;
-                    }
-                    if let Some(pkt) = CursorDatagram::decode(&dgram) {
-                        if cursor_filter.accept(pkt) {
-                            host.on_cursor(CursorUpdate {
-                                visible: pkt.visible,
-                                norm_x: pkt.norm_x(),
-                                norm_y: pkt.norm_y(),
-                                shape_id: pkt.shape_id,
-                                seq: pkt.seq,
-                            });
-                        }
-                        continue;
-                    }
-                    win_bytes += dgram.len() as u64;
-                    let Ok(Some(encoded)) = reassembler.push_datagram_bytes(dgram) else {
-                        continue;
-                    };
-                    let reasm_us = now_monotonic_us();
-                    last_probe_ts_us = encoded.capture_ts_us;
-                    last_probe_rx_us = reasm_us;
-                    #[cfg(target_os = "macos")]
-                    match decoder.decode(&encoded) {
-                        Ok(vf) => {
-                            if vf.frame_id == 0 {
-                                let _ = host.on_video_frame(&vf, true);
-                                let _ = session.send_raw_datagram(Bytes::copy_from_slice(&MAGIC_RDY0));
-                                continue;
-                            }
-                            last_decoded_frame = vf.frame_id;
-                            last_dec_ms =
-                                vf.decode_done_us.saturating_sub(reasm_us) as f64 / 1000.0;
-                            last_dims = (vf.width, vf.height);
-                            let pres = host.on_video_frame(&vf, false);
-                            if pres.presented {
-                                last_presented_frame = vf.frame_id;
-                                frames_rendered += 1;
-                                win_frames += 1;
-                                last_zero_copy = pres.zero_copy;
-                                last_nv12_renderer = pres.used_nv12_renderer;
-                                last_gpu_ms = pres.gpu_ms;
-                            }
-                        }
-                        Err(_) => {
-                            reassembler.mark_decode_error();
+                            pending_meta.remove(&encoded.frame_id);
+                            host.on_drop_event(
+                                "viewer_decode_err",
+                                encoded.capture_seq,
+                                Some(encoded.frame_id),
+                                &msg,
+                            );
                         }
                     }
                 }
@@ -828,17 +1017,21 @@ async fn run_pinned_viewer(
         }
     }
 
-    if allow_input && !sent_release_on_exit {
-        send_pinned_release_all(&session);
+    // Either leg closing or Shutdown: redundant ReleaseAll on `VO` (interactive only), then
+    // flush briefly and close BOTH legs so the host learns of disconnect immediately.
+    if allow_input && !sent_release_on_exit && !control.is_closed() {
+        send_pinned_release_all(&control);
     }
-    // Flush queued ReleaseAll datagrams on the wire before sending CONNECTION_CLOSE, then await
-    // endpoint idle under a bounded deadline so the host learns of disconnect immediately instead
-    // of waiting ~15-20s for QUIC idle timeout.
     if allow_input {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    session.close();
-    cfg.peer.close();
-    let _ = tokio::time::timeout(Duration::from_millis(250), cfg.peer.wait_idle()).await;
-    host.on_peer_disconnected(winning_addr);
+    media.close();
+    control.close();
+    cfg.transport.close();
+    let (control_peer, media_peer) = cfg.transport.peers();
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        tokio::join!(control_peer.wait_idle(), media_peer.wait_idle());
+    })
+    .await;
+    host.on_peer_disconnected(label_addr);
 }

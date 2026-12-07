@@ -121,13 +121,27 @@ pub struct SessionConfig {
     /// Optional custom [`PeerDirectory`] (defaults to [`TailscalePeerDirectory`](crate::TailscalePeerDirectory)).
     pub peer_directory: Option<Arc<dyn PeerDirectory>>,
     /// Optional viewer-dials-host target address (for mobile/CGNAT viewers dialing a listening
-    /// desktop host). When `Some(addr)`, the receiver dials `addr` (+ `port+1` media) instead of
-    /// listening on `listen_addr`.
+    /// desktop host). When `Some(addr)`, the receiver dials the `addr` control leg instead of
+    /// listening on `listen_addr`, then dials the media leg announced by the host over the
+    /// control leg (`MAGIC_MEDI`) and proves a single-use `MAGIC_BIND` token on it.
     pub viewer_dial_target: Option<SocketAddr>,
     /// Optional host-listens-for-viewer bind address (paired with `viewer_dial_target`).
     /// When `Some(addr)` (and `initial_host_target` is `None`), the host streamer listens on
-    /// `addr` (+ `port+1` media) for an outbound viewer connection.
+    /// `addr` for the control leg and on [`Self::host_listen_media_addr`] (default: same IP,
+    /// OS-assigned ephemeral port) for the media leg.
     pub host_listen_addr: Option<SocketAddr>,
+    /// Optional explicit viewer media-leg listen address (default: `listen_addr.ip()` with an
+    /// OS-assigned ephemeral port, announced to the dialer via `MAGIC_MEDI`).
+    pub media_listen_addr: Option<SocketAddr>,
+    /// Optional explicit host media-leg address dialed when `viewer_dial_target` is set
+    /// (default: control target IP + the port announced via `MAGIC_MEDI`).
+    pub viewer_dial_media_target: Option<SocketAddr>,
+    /// Optional explicit host media-leg listen address used with `host_listen_addr`
+    /// (default: `host_listen_addr.ip()` with an OS-assigned ephemeral port).
+    pub host_listen_media_addr: Option<SocketAddr>,
+    /// Optional explicit viewer media-leg address dialed by the initial host streamer when
+    /// `initial_host_target` is set (default: target IP + the port announced via `MAGIC_MEDI`).
+    pub initial_host_media_target: Option<SocketAddr>,
     /// Required mutual-mTLS client [`NodeId`] pin when `host_listen_addr` is enabled with native
     /// OS input injection. If `None`, the host listener refuses to open the native OS
     /// `InputInjector` (falling back to `NoopInjector`) so an unauthenticated peer can never
@@ -157,6 +171,10 @@ impl fmt::Debug for SessionConfig {
             .field("has_custom_peer_directory", &self.peer_directory.is_some())
             .field("viewer_dial_target", &self.viewer_dial_target)
             .field("host_listen_addr", &self.host_listen_addr)
+            .field("media_listen_addr", &self.media_listen_addr)
+            .field("viewer_dial_media_target", &self.viewer_dial_media_target)
+            .field("host_listen_media_addr", &self.host_listen_media_addr)
+            .field("initial_host_media_target", &self.initial_host_media_target)
             .field("host_listener_expected_client", &self.host_listener_expected_client)
             .field("trace_out_path", &self.trace_out_path)
             .field("requested_video_mode", &self.requested_video_mode)
@@ -178,6 +196,10 @@ impl SessionConfig {
             peer_directory: None,
             viewer_dial_target: None,
             host_listen_addr: None,
+            media_listen_addr: None,
+            viewer_dial_media_target: None,
+            host_listen_media_addr: None,
+            initial_host_media_target: None,
             host_listener_expected_client: None,
             trace_out_path: None,
             requested_video_mode: None,
@@ -207,6 +229,34 @@ impl SessionConfig {
     #[must_use]
     pub fn with_host_listen_addr(mut self, bind: SocketAddr) -> Self {
         self.host_listen_addr = Some(bind);
+        self
+    }
+
+    /// Explicit viewer media-leg listen address (instead of an ephemeral port on `listen_addr.ip()`).
+    #[must_use]
+    pub fn with_media_listen_addr(mut self, bind: SocketAddr) -> Self {
+        self.media_listen_addr = Some(bind);
+        self
+    }
+
+    /// Explicit host media-leg address dialed together with `viewer_dial_target`.
+    #[must_use]
+    pub fn with_viewer_dial_media_target(mut self, target: SocketAddr) -> Self {
+        self.viewer_dial_media_target = Some(target);
+        self
+    }
+
+    /// Explicit host media-leg listen address used together with `host_listen_addr`.
+    #[must_use]
+    pub fn with_host_listen_media_addr(mut self, bind: SocketAddr) -> Self {
+        self.host_listen_media_addr = Some(bind);
+        self
+    }
+
+    /// Explicit viewer media-leg address dialed by the initial host streamer.
+    #[must_use]
+    pub fn with_initial_host_media_target(mut self, target: SocketAddr) -> Self {
+        self.initial_host_media_target = Some(target);
         self
     }
 

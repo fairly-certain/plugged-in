@@ -17,8 +17,10 @@ use plugged_in_protocol::{
 };
 use plugged_in_transport::{PathKind, PeerSession, QuicPeer, SessionRole, TrafficClass};
 
+use crate::binding::{BindLegRole, absorb_post_bind_datagram};
 use crate::config::{CursorUpdate, ScreenShareHost, SessionLinkStatus, SessionStats};
 use crate::directory::{PeerDirectory, spawn_transport_probe};
+use crate::pairing::{MEDIA_PAIRING_TIMEOUT, dialer_pair_media, listener_pair_media};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs};
 use crate::{
@@ -27,7 +29,7 @@ use crate::{
 };
 
 #[allow(clippy::too_many_arguments)]
-fn maybe_send_vack(
+pub(crate) fn maybe_send_vack(
     ctrl_for_ack: &PeerSession,
     reassembler: &FrameReassembler,
     stream_gen: u32,
@@ -132,7 +134,9 @@ fn handle_cursor_datagram(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_receiver_loop(
     bind_addr: SocketAddr,
+    media_bind_addr: Option<SocketAddr>,
     viewer_dial_target: Option<SocketAddr>,
+    viewer_dial_media_target: Option<SocketAddr>,
     host: Arc<dyn ScreenShareHost>,
     decoder_factory: Arc<dyn DecoderFactory>,
     peer_directory: Arc<dyn PeerDirectory>,
@@ -147,10 +151,6 @@ pub(crate) async fn run_receiver_loop(
     let (ctrl_peer, media_peer, disconnect_label_addr) = if let Some(target_ctrl) =
         viewer_dial_target
     {
-        if target_ctrl.port() == u16::MAX {
-            host.on_notice("error: dial port 65535 cannot allocate media port +1".into());
-            return;
-        }
         let bind_any = ephemeral_bind_for(target_ctrl);
         let path = PathKind::classify_ip(target_ctrl.ip());
         let ctrl_peer = match QuicPeer::bind_with_options(
@@ -179,11 +179,9 @@ pub(crate) async fn run_receiver_loop(
         };
         (ctrl_peer, media_peer, target_ctrl)
     } else {
-        if bind_addr.port() == u16::MAX {
-            host.on_notice("error: listen port 65535 cannot allocate media port +1".into());
-            return;
-        }
-        let media_addr = SocketAddr::new(bind_addr.ip(), bind_addr.port() + 1);
+        // Media leg binds an OS-assigned ephemeral port on the control IP (announced to the
+        // dialer via `MAGIC_MEDI`) unless an explicit media address is configured.
+        let media_addr = media_bind_addr.unwrap_or_else(|| SocketAddr::new(bind_addr.ip(), 0));
         let bind_path = PathKind::classify_ip(bind_addr.ip());
 
         let ctrl_peer = match QuicPeer::bind_with_options(
@@ -215,7 +213,6 @@ pub(crate) async fn run_receiver_loop(
 
     while !stop.load(Ordering::Relaxed) {
         let (ctrl_session, media_session) = if let Some(target_ctrl) = viewer_dial_target {
-            let target_media = SocketAddr::new(target_ctrl.ip(), target_ctrl.port() + 1);
             let path = PathKind::classify_ip(target_ctrl.ip());
             let ctrl_session = tokio::select! {
                 _ = shutdown_notify.notified() => break,
@@ -229,11 +226,21 @@ pub(crate) async fn run_receiver_loop(
                     }
                 }
             };
+            // Media leg: dial the host-announced (`MAGIC_MEDI`) or explicit media address and
+            // prove the single-use binding token (`MAGIC_BIND`).
             let media_session = tokio::select! {
                 _ = shutdown_notify.notified() => break,
-                res = media_peer.connect_with_role(target_media, path, SessionRole::Media) => match res {
+                res = dialer_pair_media(
+                    &ctrl_session,
+                    &media_peer,
+                    target_ctrl,
+                    viewer_dial_media_target,
+                    path,
+                    MEDIA_PAIRING_TIMEOUT,
+                ) => match res {
                     Ok(s) => s,
                     Err(_) => {
+                        ctrl_session.close();
                         tokio::select! {
                             _ = shutdown_notify.notified() => break,
                             _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
@@ -255,16 +262,17 @@ pub(crate) async fn run_receiver_loop(
                 }
             };
 
-            // Bound media pairing wait to 5s and verify matching peer IP so a stray control-only
-            // client cannot wedge the viewer or cross-pair with another peer.
-            let expected_ip = ctrl_session.remote_addr().ip();
+            // Pair the media leg via `MAGIC_MEDI` + single-use `MAGIC_BIND` within 5 s so a stray
+            // control-only client cannot wedge the viewer or cross-pair with another peer
+            // (never by `remote_addr().ip()`).
             let media_session = tokio::select! {
                 _ = shutdown_notify.notified() => break,
-                res = tokio::time::timeout(Duration::from_secs(5), media_peer.accept()) => match res {
-                    Ok(Ok(Some(s))) if s.remote_addr().ip() == expected_ip => s,
-                    Ok(Ok(Some(_))) => continue,
-                    Ok(Ok(None)) => break,
-                    Ok(Err(_)) | Err(_) => continue,
+                res = listener_pair_media(&ctrl_session, &media_peer, MEDIA_PAIRING_TIMEOUT) => match res {
+                    Ok(s) => s,
+                    Err(_) => {
+                        ctrl_session.close();
+                        continue;
+                    }
                 }
             };
             (ctrl_session, media_session)
@@ -582,6 +590,10 @@ pub(crate) async fn run_receiver_loop(
                 }
                 res = media_session.recv_raw_datagram() => {
                     let Ok(dgram) = res else { break };
+                    // Late `MAGIC_BIND` retransmits / duplicate `MAGIC_BOK`s from pairing.
+                    if absorb_post_bind_datagram(&media_session, &dgram, BindLegRole::Media) {
+                        continue;
+                    }
                     if let Some(pkt) = CursorDatagram::decode(&dgram) {
                         // Backwards-compatible immediate cursor delivery if a legacy host sends
                         // `PICR` on the Media connection.

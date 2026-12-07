@@ -9,14 +9,16 @@ use bytes::Bytes;
 #[cfg(target_os = "macos")]
 use plugged_in_media::CursorDatagram;
 use plugged_in_media::{
-    EncodedFrame, ReceiverVideoCapability, SliceConfig, VideoModeRequest,
-    clamp_negotiated_video_mode, now_monotonic_us, slice_encoded_frame_cb_with_ext,
+    EncodedFrame, ReceiverVideoCapability, VideoModeRequest, clamp_negotiated_video_mode,
+    now_monotonic_us,
 };
 use plugged_in_platform::{BufferProfile, InputInjector, ModifierPolicy, NoopInjector};
 use plugged_in_protocol::{
     ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, ReceiverKeyState,
 };
-use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TrafficClass};
+use plugged_in_transport::{
+    NodeId, PathKind, QuicPeer, SessionRole, TrafficClass, TransportSession,
+};
 
 use crate::capture_loop::run_blocking_host_encoder;
 use crate::config::{HostSourceMode, ScreenShareHost};
@@ -24,71 +26,67 @@ use crate::directory::{PeerDirectory, spawn_transport_probe};
 use crate::recovery::{
     FirstPictureRecoveryConfig, GenerationFencedAbrGate, next_stream_generation, wire_stream_gen,
 };
+use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_sliced};
+use crate::pairing::{MEDIA_PAIRING_TIMEOUT, dialer_pair_media, listener_pair_media};
 use crate::runtime::HostEndpointMode;
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::{
-    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_VACK, TAILSCALE_SAFE_MAX_DGRAM, encode_vcfg_datagram,
-    ephemeral_bind_for, telemetry,
+    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_VACK, encode_vcfg_datagram, ephemeral_bind_for,
+    telemetry,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SendFrameError {
-    /// Transient send-buffer backpressure stall (> 50 ms): shed this frame and request IDR
-    /// instead of killing a mobile/DERP session on a single Wi-Fi DTIM or cellular spike.
-    Backpressure,
-    /// Underlying QUIC connection closed or errored.
-    Disconnected,
-}
-
-/// Shared backpressured frame slicer + QUIC datagram sender used by BOTH macOS and Linux hosts.
+/// Shared backpressured frame slicer + QUIC datagram sender used by BOTH macOS and Linux hosts,
+/// generic over [`TransportSession`] so deterministic `SimSession` tests run the exact same code.
+///
+/// `max_dgram` must be queried per frame via [`effective_max_dgram`] right before calling.
 /// Returns `Ok(slice_count)` on success.
-async fn send_encoded_frame_backpressured(
-    media_session: &PeerSession,
+pub(crate) async fn send_encoded_frame_backpressured<S: TransportSession>(
+    media_session: &S,
     frame: &EncodedFrame,
     max_dgram: usize,
     fec_group_size: usize,
     include_ext_meta: bool,
-) -> Result<u16, SendFrameError> {
-    let mut pending = Vec::new();
-    let mut send_failed = false;
-    let mut slice_count: u16 = 0;
-    slice_encoded_frame_cb_with_ext(
+) -> Result<u16, FrameSendError> {
+    send_encoded_frame_sliced(
+        media_session,
         frame,
         max_dgram,
-        SliceConfig { fec_group_size },
+        fec_group_size,
         include_ext_meta,
-        |slice| {
-            slice_count = slice_count.saturating_add(1);
-            if send_failed {
-                return;
-            }
-            if pending.is_empty()
-                && media_session.datagram_send_buffer_space() >= slice.len() + 4096
-            {
-                if media_session.send_raw_datagram(slice).is_err() {
-                    send_failed = true;
-                }
-            } else {
-                pending.push(slice);
-            }
-        },
+    )
+    .await
+}
+
+/// Recover from a mid-session path-MTU shrink: the remaining slices of `frame` were already
+/// aborted by the sender; surface a structured `host_oversized_datagram` drop and request a
+/// recovery IDR. Never closes `media_session` or disturbs `ctrl_session`.
+pub(crate) fn handle_host_oversized_datagram(
+    host: &dyn ScreenShareHost,
+    telemetry: &TelemetryHub,
+    prod: &mut telemetry::FlightRecorderProducer,
+    abr: &std::sync::Mutex<GenerationFencedAbrGate>,
+    frame: &EncodedFrame,
+    attempted: usize,
+    max_allowed: Option<usize>,
+) {
+    let detail = format!(
+        "Host media datagram ({attempted} B) exceeds live path max_datagram_size ({max_allowed:?}); remaining slices aborted and IDR requested"
     );
-    if send_failed {
-        return Err(SendFrameError::Disconnected);
-    }
-    for slice in pending {
-        let wait_deadline = Instant::now() + Duration::from_millis(50);
-        while media_session.datagram_send_buffer_space() < slice.len() + 4096 {
-            if Instant::now() >= wait_deadline {
-                return Err(SendFrameError::Backpressure);
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        if media_session.send_raw_datagram(slice).is_err() {
-            return Err(SendFrameError::Disconnected);
-        }
-    }
-    Ok(slice_count)
+    host.on_drop_event(
+        "host_oversized_datagram",
+        frame.capture_seq,
+        Some(frame.frame_id),
+        &detail,
+    );
+    telemetry.record_drop(
+        Some(prod),
+        telemetry::TraceRole::Host,
+        "host_oversized_datagram",
+        frame.capture_seq,
+        Some(frame.frame_id),
+        &detail,
+    );
+    let _ = abr.lock().map(|mut g| g.request_manual_keyframe());
 }
 
 /// Live host streamer: runs QUIC I/O, VACK ABR feedback, host-side `InputEvent` injection, and
@@ -111,7 +109,7 @@ pub(crate) async fn run_host_streamer(
     recovery_cfg: FirstPictureRecoveryConfig,
 ) {
     let label_addr = match endpoint_mode {
-        HostEndpointMode::Dial(addr) | HostEndpointMode::Listen(addr) => addr,
+        HostEndpointMode::Dial { ctrl, .. } | HostEndpointMode::Listen { ctrl, .. } => ctrl,
     };
     let report_exit = |msg: String| {
         host.on_host_state(false, Some(label_addr), source, msg);
@@ -119,12 +117,10 @@ pub(crate) async fn run_host_streamer(
 
     let mut effective_noop_injector = use_noop_injector;
     let (ctrl_session, media_session, peer_addr) = match endpoint_mode {
-        HostEndpointMode::Dial(target_ctrl) => {
-            if target_ctrl.port() == u16::MAX {
-                report_exit("Host stopped: port 65535 cannot allocate media port +1".into());
-                return;
-            }
-            let target_media = SocketAddr::new(target_ctrl.ip(), target_ctrl.port() + 1);
+        HostEndpointMode::Dial {
+            ctrl: target_ctrl,
+            media: explicit_media,
+        } => {
             let bind_any = ephemeral_bind_for(target_ctrl);
             let path = PathKind::classify_ip(target_ctrl.ip());
 
@@ -172,26 +168,35 @@ pub(crate) async fn run_host_streamer(
                     return;
                 }
             };
-            let media_session = match media_peer
-                .connect_with_role(target_media, path, SessionRole::Media)
-                .await
+            // Media leg: dial the port announced on the control leg (`MAGIC_MEDI`) or the
+            // explicit media target, then prove the single-use binding token (`MAGIC_BIND`).
+            let media_session = match dialer_pair_media(
+                &ctrl_session,
+                &media_peer,
+                target_ctrl,
+                explicit_media,
+                path,
+                MEDIA_PAIRING_TIMEOUT,
+            )
+            .await
             {
                 Ok(s) => s,
                 Err(e) => {
-                    report_exit(format!(
-                        "Host stopped: media connect to {target_media} failed ({e})"
-                    ));
+                    ctrl_session.close();
+                    report_exit(format!("Host stopped: media pairing with {target_ctrl} failed ({e})"));
                     return;
                 }
             };
             (ctrl_session, media_session, target_ctrl)
         }
-        HostEndpointMode::Listen(bind_ctrl) => {
-            if bind_ctrl.port() == u16::MAX {
-                report_exit("Host stopped: listen port 65535 cannot allocate media port +1".into());
-                return;
-            }
-            let bind_media = SocketAddr::new(bind_ctrl.ip(), bind_ctrl.port() + 1);
+        HostEndpointMode::Listen {
+            ctrl: bind_ctrl,
+            media: explicit_media_bind,
+        } => {
+            // Media leg binds an OS-assigned ephemeral port on the control IP unless an explicit
+            // media address is configured (never `port + 1`).
+            let bind_media =
+                explicit_media_bind.unwrap_or_else(|| SocketAddr::new(bind_ctrl.ip(), 0));
             // If listening on wildcard `0.0.0.0` / `::`, use conservative Tailscale MTU cap
             // on the listener socket so inbound Tailscale mobile peers never hit a 1452 B MTU
             // blackhole before per-peer clamping.
@@ -291,29 +296,23 @@ pub(crate) async fn run_host_streamer(
                     }
                     Ok(Err(_)) | Err(_) => continue,
                 };
-                let expected_ip = ctrl_session.remote_addr().ip();
-                match tokio::time::timeout(Duration::from_secs(5), media_peer.accept()).await {
-                    Ok(Ok(Some(ms))) if ms.remote_addr().ip() == expected_ip => {
+                // Pair the media leg cryptographically via `MAGIC_MEDI` + single-use
+                // `MAGIC_BIND` (never by `remote_addr().ip()`).
+                match listener_pair_media(&ctrl_session, &media_peer, MEDIA_PAIRING_TIMEOUT).await
+                {
+                    Ok(ms) => {
                         let remote = ms.remote_addr();
                         break (ctrl_session, ms, remote);
                     }
-                    Ok(Ok(None)) => {
-                        report_exit("Host media listener closed".into());
-                        return;
+                    Err(e) => {
+                        ctrl_session.close();
+                        host.on_notice(format!("Host media pairing failed ({e}); waiting for viewer"));
                     }
-                    _ => continue,
                 }
             }
         }
     };
 
-    let peer_path = PathKind::classify_ip(peer_addr.ip());
-    let mut max_dgram = media_session
-        .max_datagram_size()
-        .unwrap_or(TAILSCALE_SAFE_MAX_DGRAM);
-    if peer_path == PathKind::Tailscale {
-        max_dgram = max_dgram.min(TAILSCALE_SAFE_MAX_DGRAM);
-    }
     spawn_transport_probe(
         Arc::clone(&peer_directory),
         Arc::clone(&host),
@@ -595,6 +594,9 @@ pub(crate) async fn run_host_streamer(
                     let _ = ctrl_session.send_raw_datagram(pkt);
                 }
                 let include_ext = peer_supports_ext_meta.load(Ordering::Acquire);
+                // Query the live path datagram ceiling per frame (never cached at startup) so a
+                // mid-session PMTU shrink is honoured on the very next frame.
+                let max_dgram = effective_max_dgram(&media_session, peer_addr.ip());
                 match send_encoded_frame_backpressured(
                     &media_session,
                     &ef,
@@ -682,7 +684,25 @@ pub(crate) async fn run_host_streamer(
                             }
                         }
                     }
-                    Err(SendFrameError::Backpressure) => {
+                    Err(FrameSendError::OversizedDatagram {
+                        attempted,
+                        max_allowed,
+                    }) => {
+                        // Live MTU shrank mid-frame: the rest of this frame was aborted. Keep both
+                        // sessions open, record the drop, and request a recovery IDR; the next
+                        // frame re-queries `max_datagram_size()` and slices to the new ceiling.
+                        backpressure_since = None;
+                        handle_host_oversized_datagram(
+                            host.as_ref(),
+                            telemetry.as_ref(),
+                            &mut host_tx_prod,
+                            abr.as_ref(),
+                            &ef,
+                            attempted,
+                            max_allowed,
+                        );
+                    }
+                    Err(FrameSendError::Backpressure) => {
                         // Shed this frame and force recovery IDR rather than killing mobile/DERP
                         // sessions on a transient 50–165 ms DTIM/handover stall.
                         host.on_drop_event(
@@ -708,7 +728,7 @@ pub(crate) async fn run_host_streamer(
                             break;
                         }
                     }
-                    Err(SendFrameError::Disconnected) => {
+                    Err(FrameSendError::Disconnected | FrameSendError::Rejected) => {
                         host.on_drop_event(
                             "host_backpressure",
                             ef.capture_seq,
@@ -745,4 +765,258 @@ pub(crate) async fn run_host_streamer(
     #[cfg(target_os = "macos")]
     cursor_task.abort();
     report_exit(exit_reason);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use plugged_in_media::{FrameReassembler, VideoCodec, VideoFrame};
+    use plugged_in_protocol::hid::HidKey;
+    use plugged_in_transport::{NetProfile, SimSession};
+
+    use super::*;
+    use crate::config::FramePresentation;
+    use crate::media_send::MIN_EFFECTIVE_MAX_DGRAM;
+
+    #[derive(Default)]
+    struct DropSink {
+        drops: Mutex<Vec<(&'static str, Option<u32>)>>,
+    }
+
+    impl ScreenShareHost for DropSink {
+        fn on_video_frame(&self, _frame: &VideoFrame, _is_warmup: bool) -> FramePresentation {
+            FramePresentation::default()
+        }
+
+        fn on_drop_event(
+            &self,
+            stage: &'static str,
+            _capture_seq: u64,
+            frame_id: Option<u32>,
+            _detail: &str,
+        ) {
+            if let Ok(mut g) = self.drops.lock() {
+                g.push((stage, frame_id));
+            }
+        }
+    }
+
+    fn synthetic_frame(frame_id: u32, keyframe: bool, payload_len: usize) -> EncodedFrame {
+        EncodedFrame {
+            frame_id,
+            capture_seq: u64::from(frame_id),
+            capture_ts_us: 1_000 + u64::from(frame_id) * 16_666,
+            source_pts_us: 0,
+            encode_done_us: 0,
+            last_injected_input_seq: 0,
+            send_ts_us: 0,
+            first_slice_rx_us: 0,
+            fec_recovered: false,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            is_keyframe: keyframe,
+            param_sets: None,
+            hvcc_payload: (0..payload_len)
+                .map(|i| ((i * 31) ^ frame_id as usize) as u8)
+                .collect(),
+        }
+    }
+
+    /// Drain every media datagram currently queued on `rx` into `reasm`, returning the largest
+    /// slice size seen and the completed frame ids.
+    async fn drain_media(rx: &SimSession, reasm: &mut FrameReassembler) -> (usize, Vec<u32>) {
+        let mut max_len = 0usize;
+        let mut completed = Vec::new();
+        while let Ok(Ok(d)) =
+            tokio::time::timeout(Duration::from_millis(20), rx.recv_raw_datagram()).await
+        {
+            max_len = max_len.max(d.len());
+            if let Ok(Some(ef)) = reasm.push_datagram_bytes(d) {
+                completed.push(ef.frame_id);
+            }
+        }
+        (max_len, completed)
+    }
+
+    #[tokio::test]
+    async fn mid_session_mtu_shrink_1452_to_1200_recovers_video_and_preserves_input() {
+        // Separate `VO` control pair and `VI` media pair (dual-channel split).
+        let (ctrl_tx, ctrl_rx) = SimSession::pair(NetProfile::LAN_CLEAN, 11);
+        let (media_tx, media_rx) = SimSession::pair(NetProfile::LAN_CLEAN, 12);
+        media_tx.set_max_datagram_size(1452);
+        let lan_remote: std::net::IpAddr = "192.168.0.20".parse().expect("ip");
+
+        let sink = DropSink::default();
+        let telemetry = TelemetryHub::in_memory();
+        let mut prod = telemetry.create_producer();
+        let abr = std::sync::Mutex::new(GenerationFencedAbrGate::new(
+            next_stream_generation(),
+            20_000,
+            750,
+            35_000,
+            FirstPictureRecoveryConfig::default(),
+        ));
+        // Consume any start-up keyframe request so the post-shrink request is observable.
+        let _ = abr.lock().map(|mut g| g.poll_action(now_monotonic_us(), false));
+
+        // Concurrent `VO` input stream: KeyDown / MouseAbs / KeyUp triples.
+        let input_rx_task = tokio::spawn(async move {
+            let mut key_state = ReceiverKeyState::default();
+            let mut received = 0u64;
+            while let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(300), ctrl_rx.recv_input_datagram())
+                    .await
+            {
+                received += 1;
+                let now = now_monotonic_us();
+                match ev.kind {
+                    InputKind::KeyDown => {
+                        let _ = key_state.on_key_down(ev.code as HidKey, now);
+                    }
+                    InputKind::KeyUp => {
+                        let _ = key_state.on_key_up(ev.code as HidKey, now);
+                    }
+                    _ => {}
+                }
+            }
+            (received, key_state.has_held_inputs())
+        });
+        let input_tx_task = {
+            let ctrl_tx = ctrl_tx.clone();
+            tokio::spawn(async move {
+                let mut sent = 0u64;
+                let mut seq = 0u64;
+                for i in 0..40u16 {
+                    for (kind, code, a, b) in [
+                        (InputKind::KeyDown, 0x04 + (i % 8), 1, 0),
+                        (InputKind::MouseAbs, 0, i32::from(i) * 100, 32_768),
+                        (InputKind::KeyUp, 0x04 + (i % 8), 0, 0),
+                    ] {
+                        seq += 1;
+                        let ev = InputEvent::new(seq, now_monotonic_us(), kind, code, a, b);
+                        ctrl_tx.send_input_datagram(&ev).expect("VO input send");
+                        sent += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                sent
+            })
+        };
+
+        let mut reasm = FrameReassembler::new(6);
+
+        // Frame 1 at the full 1452 B path ceiling (keyframe).
+        let max1 = effective_max_dgram(&media_tx, lan_remote);
+        assert_eq!(max1, 1452);
+        let f1 = synthetic_frame(1, true, 20_000);
+        let sent1 = send_encoded_frame_backpressured(&media_tx, &f1, max1, 8, true)
+            .await
+            .expect("frame 1 sends cleanly at 1452");
+        assert!(sent1 > 1);
+        let (max_len1, done1) = drain_media(&media_rx, &mut reasm).await;
+        assert!(max_len1 <= 1452, "slice {max_len1} B exceeds 1452");
+        assert_eq!(done1, vec![1]);
+
+        // Path MTU shrinks to 1200 right as frame 2 is sliced against the stale 1452 ceiling:
+        // its very first slice must fail with OversizedDatagram and abort the rest of the frame.
+        media_tx.set_max_datagram_size(1200);
+        let tx_before = media_tx.stats().udp_tx.datagrams;
+        let f2 = synthetic_frame(2, false, 20_000);
+        let err = send_encoded_frame_backpressured(&media_tx, &f2, max1, 8, true)
+            .await
+            .expect_err("stale-ceiling frame must fail");
+        let FrameSendError::OversizedDatagram {
+            attempted,
+            max_allowed,
+        } = err
+        else {
+            panic!("expected OversizedDatagram, got {err:?}");
+        };
+        assert!(attempted > 1200, "attempted {attempted}");
+        assert_eq!(max_allowed, Some(1200));
+        assert_eq!(
+            media_tx.stats().udp_tx.datagrams,
+            tx_before,
+            "no further slice of the oversized frame may be sent"
+        );
+        handle_host_oversized_datagram(
+            &sink,
+            &telemetry,
+            &mut prod,
+            &abr,
+            &f2,
+            attempted,
+            max_allowed,
+        );
+        assert!(!media_tx.is_closed() && !ctrl_tx.is_closed(), "no disconnect");
+        assert!(
+            sink.drops
+                .lock()
+                .expect("drops")
+                .contains(&("host_oversized_datagram", Some(2)))
+        );
+        let poll = abr
+            .lock()
+            .map(|mut g| g.poll_action(now_monotonic_us(), false))
+            .expect("abr lock");
+        assert!(poll.force_keyframe, "recovery IDR must be requested");
+        telemetry.drain_producers();
+        let recorded = telemetry
+            .flight_recorder()
+            .to_trace_events("test")
+            .into_iter()
+            .any(|ev| {
+                matches!(
+                    ev.event,
+                    telemetry::TraceEventKind::DropEvent {
+                        stage: telemetry::DropStage::HostOversizedDatagram,
+                        frame_id: Some(2),
+                        ..
+                    }
+                )
+            });
+        assert!(recorded, "host_oversized_datagram must be in the flight recorder");
+
+        // Subsequent frames re-query the live ceiling (1200): IDR first, then P-frames.
+        let mut completed = Vec::new();
+        let mut max_len = 0usize;
+        for fid in 3..=12u32 {
+            let max_dgram = effective_max_dgram(&media_tx, lan_remote);
+            assert_eq!(max_dgram, 1200);
+            let f = synthetic_frame(fid, fid == 3, 9_000);
+            send_encoded_frame_backpressured(&media_tx, &f, max_dgram, 8, true)
+                .await
+                .expect("post-shrink frame sends cleanly");
+            let (m, done) = drain_media(&media_rx, &mut reasm).await;
+            max_len = max_len.max(m);
+            completed.extend(done);
+        }
+        assert!(max_len <= 1200, "post-shrink slice {max_len} B exceeds 1200");
+        assert_eq!(completed, (3..=12).collect::<Vec<_>>());
+        let stats = reasm.stats();
+        assert!(
+            stats.frames_dropped_incomplete + stats.frames_lost_whole <= 1,
+            "at most the single aborted frame may be lost across the transition: {stats:?}"
+        );
+
+        // Floor: the ceiling never collapses below header + minimum payload.
+        media_tx.set_max_datagram_size(40);
+        assert_eq!(
+            effective_max_dgram(&media_tx, lan_remote),
+            MIN_EFFECTIVE_MAX_DGRAM
+        );
+        // Tailscale remotes clamp to the safe 1162 B ceiling.
+        media_tx.set_max_datagram_size(1452);
+        assert_eq!(
+            effective_max_dgram(&media_tx, "100.100.1.2".parse().expect("ip")),
+            crate::TAILSCALE_SAFE_MAX_DGRAM
+        );
+
+        let sent = input_tx_task.await.expect("input tx");
+        let (received, stuck) = input_rx_task.await.expect("input rx");
+        assert_eq!(received, sent, "0 input drops on VO across the media MTU shrink");
+        assert!(!stuck, "0 stuck keys");
+    }
 }

@@ -13,7 +13,25 @@ use crate::control::DisplayTopology;
 use crate::permissions::{PermissionKind, PermissionReport};
 
 /// Wire version for seat signaling (`SeatOffer` / `SeatAnswer` / local `seat.sock`).
-pub const SEAT_PROTOCOL_VERSION: u32 = 1;
+///
+/// - Screen sharing (`ScreenShareOffer` / `ScreenShareAnswer`) fails closed on `protocol_version != 2` (ADR-004).
+/// - KVM (`SeatOffer` / `SeatAnswer`) and `SeatDescriptor` accept `1..=SEAT_PROTOCOL_VERSION` for rolling upgrades.
+pub const SEAT_PROTOCOL_VERSION: u32 = 2;
+
+/// Minimum wire version accepted for rolling KVM (`SeatOffer`/`SeatAnswer`) and `SeatDescriptor` interop.
+pub const SEAT_KVM_MIN_PROTOCOL_VERSION: u32 = 1;
+
+/// Exact ASCII hex length of a 16-byte CSPRNG `session_binding_token`.
+pub const SESSION_BINDING_TOKEN_HEX_LEN: usize = 32;
+
+/// Returns `true` when `token` is exactly 32 lowercase ASCII hexadecimal characters (`16 bytes`).
+#[must_use]
+pub fn is_valid_session_binding_token(token: &str) -> bool {
+    token.len() == SESSION_BINDING_TOKEN_HEX_LEN
+        && token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// Physical or virtual form factor advertised by a seat provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -372,42 +390,88 @@ pub struct ActiveScreenSession {
 pub struct ScreenShareOffer {
     pub protocol_version: u32,
     pub session_id: String,
-    /// 64-hex SHA-256 fingerprint of the viewer's ephemeral TLS 1.3 client certificate.
+    /// Versioned pin scheme disambiguating 64-hex `NodeId` digests (ADR-005).
+    #[serde(default)]
+    pub pin_scheme: PinScheme,
+    /// Explicit dial direction for dual-channel (`VO` + `VI`) screen sessions (ADR-004).
+    #[serde(default)]
+    pub direction: ScreenDialDirection,
+    /// 64-hex SHA-256 fingerprint of the viewer's ephemeral TLS 1.3 control (`VO`) identity.
     pub viewer_node_id: String,
+    /// Optional distinct 64-hex fingerprint for the viewer's media (`VI`) identity
+    /// (defaults to `viewer_node_id` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_media_node_id: Option<String>,
     pub viewer_label: String,
     /// `"display"`, `"virtual"`, or `"synthetic"`.
     #[serde(default = "default_screen_source")]
     pub source_mode: String,
+    /// Requested interaction scope (`ViewOnly` | `Interactive`); kept consistent with `allow_input`.
+    #[serde(default)]
+    pub permissions: ScreenPermission,
     #[serde(default)]
     pub allow_input: bool,
+    /// Explicit `VO` control/input candidates (populated on `HostDialsViewer`, empty on `ViewerDialsHost`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_candidates: Vec<CandidateAddr>,
+    /// Explicit `VI` media candidates (populated on `HostDialsViewer`, empty on `ViewerDialsHost`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_candidates: Vec<CandidateAddr>,
+    /// Legacy v1 single-array candidates (omitted and rejected in v2 screen handshakes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<CandidateAddr>,
+    /// Single-use 16-byte (32 lowercase hex) post-handshake binding token verified on both legs.
+    /// Carried only on `ScreenShareOffer` and `ViewerSessionGrant` (never echoed on `ScreenShareAnswer`).
+    #[serde(default)]
+    pub session_binding_token: String,
     pub expires_at_unix_s: u64,
     /// Relative validity window in seconds (immune to cross-machine wall-clock skew).
     #[serde(default = "default_offer_ttl")]
     pub ttl_secs: u64,
 }
 
-/// Ephemeral screen-sharing answer returned by the screen-source host seat after binding a
-/// mutually pinned ephemeral UDP listener (`0.0.0.0:0`) pinned strictly to `offer.viewer_node_id`.
+/// Ephemeral screen-sharing answer returned by the screen-source host seat after binding/preparing
+/// mutually pinned dual-channel (`VO` + `VI`) endpoints for the authorized viewer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenShareAnswer {
     pub protocol_version: u32,
     pub session_id: String,
-    /// 64-hex SHA-256 fingerprint of the host's ephemeral TLS 1.3 server certificate.
+    /// Versioned pin scheme disambiguating 64-hex `NodeId` digests (ADR-005).
+    #[serde(default)]
+    pub pin_scheme: PinScheme,
+    /// Confirmed dial direction matching the accepted offer.
+    #[serde(default)]
+    pub direction: ScreenDialDirection,
+    /// 64-hex SHA-256 fingerprint of the host's ephemeral TLS 1.3 control (`VO`) identity.
     pub host_node_id: String,
+    /// Optional distinct 64-hex fingerprint for the host's media (`VI`) identity
+    /// (defaults to `host_node_id` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_media_node_id: Option<String>,
     pub host_label: String,
     /// `"display"`, `"virtual"`, or `"synthetic"`.
     #[serde(default = "default_screen_source")]
     pub source_mode: String,
-    /// Host-authoritative input-control grant (`true` only when requested AND permitted on host).
+    /// Host-authoritative interaction scope (`ViewOnly` | `Interactive`).
+    #[serde(default)]
+    pub permissions: ScreenPermission,
+    /// Host-authoritative input-control grant (`true` iff `permissions == Interactive`).
     #[serde(default)]
     pub allow_input: bool,
+    /// Explicit `VO` control/input candidates (populated on `ViewerDialsHost`, empty on `HostDialsViewer`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_candidates: Vec<CandidateAddr>,
+    /// Explicit `VI` media candidates (populated on `ViewerDialsHost`, empty on `HostDialsViewer`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_candidates: Vec<CandidateAddr>,
+    /// Legacy v1 single-array candidates (omitted and rejected in v2 screen handshakes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<CandidateAddr>,
     pub topology: DisplayTopology,
     pub readiness: SeatReadiness,
-    pub permissions: PermissionReport,
+    /// Host OS permission probe report (distinct from `permissions: ScreenPermission`).
+    #[serde(default, alias = "permission_report")]
+    pub os_permissions: PermissionReport,
 }
 
 /// Newline-delimited JSON request envelope spoken over the local `seat.sock` Unix socket.
@@ -453,10 +517,36 @@ pub enum SeatRequest {
         source_mode: String,
         #[serde(default)]
         allow_input: bool,
-        /// Optional 64-hex SHA-256 TLS certificate fingerprint (`NodeId`) for client-owned
-        /// zero-copy GUI viewers that bind their own client-only `QuicPeer`.
+        /// Optional explicit interaction scope (`ViewOnly` | `Interactive`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        permissions: Option<ScreenPermission>,
+        /// Versioned cryptographic pin scheme (defaults to `CertDerSha256V1`).
+        #[serde(default)]
+        pin_scheme: PinScheme,
+        /// Optional 64-hex SHA-256 TLS certificate fingerprint (`NodeId`) for client-owned
+        /// zero-copy GUI viewers that bind their own `VO` control `QuicPeer`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "delegated_viewer_node_id"
+        )]
         viewer_node_id: Option<String>,
+        /// Optional distinct 64-hex `NodeId` for client-owned `VI` media `QuicPeer`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "delegated_viewer_media_node_id"
+        )]
+        viewer_media_node_id: Option<String>,
+        /// Explicit dial direction for dual-channel (`VO` + `VI`) screen sharing.
+        #[serde(default)]
+        direction: ScreenDialDirection,
+        /// Viewer `VO` control listener candidates when `direction == HostDialsViewer`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        control_candidates: Vec<CandidateAddr>,
+        /// Viewer `VI` media listener candidates when `direction == HostDialsViewer`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media_candidates: Vec<CandidateAddr>,
     },
     AcceptScreenOffer {
         offer: ScreenShareOffer,
@@ -505,7 +595,12 @@ pub enum SeatResponse {
     Committed { connected: bool, message: String },
     ScreenOffer { offer: ScreenShareOffer },
     ScreenAnswer { answer: ScreenShareAnswer },
-    ScreenCommitted { connected: bool, message: String },
+    ScreenCommitted {
+        connected: bool,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer_grant: Option<ViewerSessionGrant>,
+    },
     Ok { message: String },
     Error { code: String, message: String },
 }
@@ -575,5 +670,96 @@ mod tests {
         let raw = serde_json::to_string(&grant).expect("serialize grant");
         let back: ViewerSessionGrant = serde_json::from_str(&raw).expect("deserialize grant");
         assert_eq!(back, grant);
+    }
+
+    #[test]
+    fn seat_v2_offer_answer_and_token_validation() {
+        assert_eq!(SEAT_PROTOCOL_VERSION, 2);
+        assert!(is_valid_session_binding_token(&"0123456789abcdef".repeat(2)));
+        assert!(!is_valid_session_binding_token(&"0123456789ABCDEF".repeat(2)));
+        assert!(!is_valid_session_binding_token("short"));
+        assert!(!is_valid_session_binding_token(&"g".repeat(32)));
+
+        let offer = ScreenShareOffer {
+            protocol_version: SEAT_PROTOCOL_VERSION,
+            session_id: "scr-v2-1".into(),
+            pin_scheme: PinScheme::CertDerSha256V1,
+            direction: ScreenDialDirection::HostDialsViewer,
+            viewer_node_id: "aa".repeat(32),
+            viewer_media_node_id: Some("bb".repeat(32)),
+            viewer_label: "macbook".into(),
+            source_mode: "display".into(),
+            permissions: ScreenPermission::Interactive,
+            allow_input: true,
+            control_candidates: vec![CandidateAddr {
+                addr: "192.168.0.10:51000".parse().unwrap(),
+                kind: CandidateKind::DirectLan,
+            }],
+            media_candidates: vec![CandidateAddr {
+                addr: "192.168.0.10:51001".parse().unwrap(),
+                kind: CandidateKind::DirectLan,
+            }],
+            candidates: Vec::new(),
+            session_binding_token: "cc".repeat(16),
+            expires_at_unix_s: 1_800_000_000,
+            ttl_secs: 30,
+        };
+        let offer_val = serde_json::to_value(&offer).expect("serialize offer");
+        assert_eq!(offer_val["protocol_version"], 2);
+        assert_eq!(offer_val["direction"], "host_dials_viewer");
+        assert_eq!(offer_val["permissions"], "interactive");
+        assert_eq!(offer_val["pin_scheme"], "cert_der_sha256_v1");
+        assert_eq!(offer_val["session_binding_token"], "cc".repeat(16));
+        assert!(offer_val.get("candidates").is_none());
+        let decoded_offer: ScreenShareOffer =
+            serde_json::from_value(offer_val).expect("deserialize offer");
+        assert_eq!(decoded_offer, offer);
+
+        let answer = ScreenShareAnswer {
+            protocol_version: SEAT_PROTOCOL_VERSION,
+            session_id: "scr-v2-1".into(),
+            pin_scheme: PinScheme::CertDerSha256V1,
+            direction: ScreenDialDirection::HostDialsViewer,
+            host_node_id: "dd".repeat(32),
+            host_media_node_id: Some("ee".repeat(32)),
+            host_label: "maybe".into(),
+            source_mode: "display".into(),
+            permissions: ScreenPermission::ViewOnly,
+            allow_input: false,
+            control_candidates: Vec::new(),
+            media_candidates: Vec::new(),
+            candidates: Vec::new(),
+            topology: DisplayTopology::default(),
+            readiness: SeatReadiness::Ready,
+            os_permissions: PermissionReport::default(),
+        };
+        let answer_val = serde_json::to_value(&answer).expect("serialize answer");
+        assert_eq!(answer_val["permissions"], "view_only");
+        assert!(answer_val.get("session_binding_token").is_none());
+        let decoded_answer: ScreenShareAnswer =
+            serde_json::from_value(answer_val).expect("deserialize answer");
+        assert_eq!(decoded_answer, answer);
+
+        // Verify delegated_viewer_node_id JSON alias deserializes cleanly.
+        let alias_req = serde_json::json!({
+            "op": "prepare_screen_viewer",
+            "session_id": "scr-alias",
+            "peer_label": "maybe",
+            "delegated_viewer_node_id": "aa".repeat(32),
+            "delegated_viewer_media_node_id": "bb".repeat(32),
+            "direction": "host_dials_viewer",
+            "control_candidates": [{ "addr": "127.0.0.1:41000", "kind": "direct_lan" }],
+            "media_candidates": [{ "addr": "127.0.0.1:41001", "kind": "direct_lan" }]
+        });
+        let req: SeatRequest = serde_json::from_value(alias_req).expect("alias req");
+        assert!(matches!(
+            req,
+            SeatRequest::PrepareScreenViewer {
+                viewer_node_id: Some(_),
+                viewer_media_node_id: Some(_),
+                direction: ScreenDialDirection::HostDialsViewer,
+                ..
+            }
+        ));
     }
 }

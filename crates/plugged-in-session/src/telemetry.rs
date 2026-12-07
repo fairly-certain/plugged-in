@@ -101,6 +101,9 @@ pub enum DropStage {
     ViewerDecodeErr,
     ViewerSurfaceOverwritten,
     ViewerVsyncMissed,
+    /// Live path MTU shrank below an in-flight slice (`TransportError::OversizedDatagram`):
+    /// the remaining slices of that frame were aborted and a recovery IDR requested.
+    HostOversizedDatagram,
 }
 
 impl DropStage {
@@ -119,6 +122,7 @@ impl DropStage {
             Self::ViewerDecodeErr => "viewer_decode_err",
             Self::ViewerSurfaceOverwritten => "viewer_surface_overwritten",
             Self::ViewerVsyncMissed => "viewer_vsync_missed",
+            Self::HostOversizedDatagram => "host_oversized_datagram",
         }
     }
 
@@ -137,6 +141,7 @@ impl DropStage {
             Self::ViewerVsyncMissed => 9,
             Self::WireWholeFrameLost => 10,
             Self::ViewerKeyframeWaitSuppressed => 11,
+            Self::HostOversizedDatagram => 12,
         }
     }
 
@@ -155,6 +160,7 @@ impl DropStage {
             9 => Self::ViewerVsyncMissed,
             10 => Self::WireWholeFrameLost,
             11 => Self::ViewerKeyframeWaitSuppressed,
+            12 => Self::HostOversizedDatagram,
             _ => Self::ViewerVsyncMissed,
         }
     }
