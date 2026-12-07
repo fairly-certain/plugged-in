@@ -12,6 +12,9 @@ pub mod pattern;
 pub mod types;
 pub mod wire;
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub mod apple;
+
 #[cfg(target_os = "macos")]
 pub mod macos;
 

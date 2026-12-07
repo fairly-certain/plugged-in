@@ -10,6 +10,9 @@ use serde::Serialize;
 #[cfg(target_os = "android")]
 pub mod android;
 
+#[cfg(target_os = "ios")]
+pub mod apple;
+
 /// Android `MotionEvent.ACTION_DOWN`.
 pub const TOUCH_ACTION_DOWN: i32 = 0;
 /// Android `MotionEvent.ACTION_UP`.

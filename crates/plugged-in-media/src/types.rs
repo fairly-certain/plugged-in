@@ -140,9 +140,9 @@ pub struct Nv12PlanesRef<'a> {
 pub enum FrameBacking {
     /// Portable CPU NV12 planes.
     CpuNv12(Nv12Buffer),
-    /// macOS GPU-resident, Metal-compatible `IOSurface`-backed `CVPixelBuffer`.
-    #[cfg(target_os = "macos")]
-    MacPixelBuffer(crate::macos::MacPixelBuffer),
+    /// Apple (macOS & iPadOS/iOS) GPU-resident, Metal-compatible `IOSurface`-backed `CVPixelBuffer`.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    MacPixelBuffer(crate::apple::MacPixelBuffer),
     /// Linux GPU-resident `DMA-BUF` surface exported by VA-API hardware decode.
     #[cfg(target_os = "linux")]
     LinuxDmabuf(crate::linux::LinuxDmabufFrame),
@@ -157,7 +157,7 @@ impl std::fmt::Debug for FrameBacking {
                 .field("height", &buf.height)
                 .field("matrix", &buf.matrix)
                 .finish(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             Self::MacPixelBuffer(pb) => f
                 .debug_struct("MacPixelBuffer")
                 .field("width", &pb.width())
@@ -196,7 +196,7 @@ impl VideoFrame {
     pub fn with_nv12_planes<R>(&self, f: impl FnOnce(Nv12PlanesRef<'_>) -> R) -> Result<R, MediaError> {
         match &self.backing {
             FrameBacking::CpuNv12(buf) => Ok(f(buf.planes())),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             FrameBacking::MacPixelBuffer(pb) => pb.with_nv12_read(self.pixel_format, self.matrix, f),
             #[cfg(target_os = "linux")]
             FrameBacking::LinuxDmabuf(_) => Err(MediaError::Unavailable(
@@ -205,11 +205,11 @@ impl VideoFrame {
         }
     }
 
-    /// Returns `true` when backed by a GPU-resident `IOSurface` (macOS) or `DMA-BUF` (Linux).
+    /// Returns `true` when backed by a GPU-resident `IOSurface` (macOS/iOS) or `DMA-BUF` (Linux).
     pub fn is_gpu_backed(&self) -> bool {
         match &self.backing {
             FrameBacking::CpuNv12(_) => false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             FrameBacking::MacPixelBuffer(pb) => pb.has_iosurface(),
             #[cfg(target_os = "linux")]
             FrameBacking::LinuxDmabuf(_) => true,

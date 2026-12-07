@@ -147,24 +147,24 @@ impl DecoderFactory for NullDecoderFactory {
     }
 }
 
-#[cfg(target_os = "macos")]
-struct MacVideoDecoderAdapter {
-    inner: crate::macos::MacHevcDecoder,
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+struct AppleVideoDecoderAdapter {
+    inner: crate::apple::MacHevcDecoder,
     pixel_format: PixelFormat,
     matrix: ColorMatrix,
     pending: VecDeque<DecodedOutput>,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-#[cfg(target_os = "macos")]
-impl MacVideoDecoderAdapter {
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl AppleVideoDecoderAdapter {
     fn new(
         pixel_format: PixelFormat,
         matrix: ColorMatrix,
         notify: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         Self {
-            inner: crate::macos::MacHevcDecoder::with_format(pixel_format, matrix),
+            inner: crate::apple::MacHevcDecoder::with_format(pixel_format, matrix),
             pixel_format,
             matrix,
             pending: VecDeque::new(),
@@ -173,8 +173,8 @@ impl MacVideoDecoderAdapter {
     }
 }
 
-#[cfg(target_os = "macos")]
-impl VideoDecoder for MacVideoDecoderAdapter {
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl VideoDecoder for AppleVideoDecoderAdapter {
     fn backend_name(&self) -> &'static str {
         "videotoolbox"
     }
@@ -196,7 +196,7 @@ impl VideoDecoder for MacVideoDecoderAdapter {
     }
 
     fn reset(&mut self) {
-        self.inner = crate::macos::MacHevcDecoder::with_format(self.pixel_format, self.matrix);
+        self.inner = crate::apple::MacHevcDecoder::with_format(self.pixel_format, self.matrix);
         self.pending.clear();
     }
 
@@ -283,9 +283,9 @@ impl VideoDecoder for LinuxVaapiDecoderAdapter {
 }
 
 /// Platform-native [`DecoderFactory`]:
-/// - macOS: hardware `VideoToolbox` (`IOSurface` zero-copy)
+/// - macOS / iPadOS / iOS: hardware `VideoToolbox` (`IOSurface` zero-copy)
 /// - Linux: hardware `VA-API` (`DMA-BUF` zero-copy with CPU-pipe fallback)
-/// - Other targets (Android M0 / iOS fallback): [`NullVideoDecoder`]
+/// - Other targets (Android M0 fallback): [`NullVideoDecoder`]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeDecoderFactory;
 
@@ -298,10 +298,10 @@ impl DecoderFactory for NativeDecoderFactory {
         matrix: ColorMatrix,
         notify: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Box<dyn VideoDecoder>, MediaError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             let _ = (width, height);
-            Ok(Box::new(MacVideoDecoderAdapter::new(
+            Ok(Box::new(AppleVideoDecoderAdapter::new(
                 pixel_format,
                 matrix,
                 notify,
@@ -316,7 +316,7 @@ impl DecoderFactory for NativeDecoderFactory {
             )?))
         }
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
         {
             let _ = (width, height, pixel_format, matrix);
             Ok(Box::new(NullVideoDecoder::new(notify)))

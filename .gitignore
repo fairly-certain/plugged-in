@@ -3,6 +3,8 @@
 target/
 /target-android/
 target-android/
+/target-ios/
+target-ios/
 **/*.rs.bk
 *.pdb
 *.dSYM/
