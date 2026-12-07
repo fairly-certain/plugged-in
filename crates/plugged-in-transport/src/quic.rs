@@ -25,7 +25,7 @@ use thiserror::Error;
 
 const ALPN_PLUGGED_IN: &[u8] = b"plugged-in/1";
 
-/// Cryptographic peer identity derived as SHA-256 of the peer's Ed25519 TLS certificate DER.
+/// Cryptographic peer identity derived as SHA-256 of the peer's ECDSA P-256 TLS certificate DER.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub [u8; 32]);
 
@@ -187,7 +187,7 @@ fn build_transport_config(path: PathKind, role: SessionRole) -> Arc<TransportCon
 }
 
 /// Self-signed peer certificate verifier that validates TLS 1.3 handshake signatures
-/// while authenticating peers via their Ed25519 certificate fingerprint (`NodeId`) or
+/// while authenticating peers via their ECDSA P-256 certificate fingerprint (`NodeId`) or
 /// Tailscale `whois` trust (rather than WebPKI CA roots).
 #[derive(Debug)]
 struct PeerCertVerifier {
@@ -284,7 +284,7 @@ pub struct QuicPeer {
 }
 
 impl QuicPeer {
-    /// Bind a new symmetric QUIC endpoint with a fresh Ed25519 self-signed identity.
+    /// Bind a new symmetric QUIC endpoint with a fresh ECDSA P-256 self-signed identity.
     pub fn bind(bind_addr: SocketAddr, server_path: PathKind) -> Result<Self, TransportError> {
         Self::bind_with_traffic_class(bind_addr, server_path, TrafficClass::BestEffort)
     }
@@ -317,11 +317,14 @@ impl QuicPeer {
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
         let node_id = NodeId::from_cert_der(cert_der.as_ref());
 
-        let mut server_tls = rustls::ServerConfig::builder()
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der)?;
         server_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
-        server_tls.max_early_data_size = u32::MAX;
+        // Disable 0-RTT early data: input/control messages lack application-level replay semantics.
+        server_tls.max_early_data_size = 0;
 
         let quic_server_tls = QuicServerConfig::try_from(server_tls)
             .map_err(|e| TransportError::Config(e.to_string()))?;
@@ -370,15 +373,17 @@ impl QuicPeer {
     ) -> Result<ClientConfig, TransportError> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = Arc::new(PeerCertVerifier {
-            provider,
+            provider: Arc::clone(&provider),
             expected_peer,
         });
-        let mut client_tls = rustls::ClientConfig::builder()
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
         client_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
-        client_tls.enable_early_data = true;
+        // Disable 0-RTT early data (retain TLS 1.3 1-RTT session resumption).
+        client_tls.enable_early_data = false;
 
         let quic_client_tls = QuicClientConfig::try_from(client_tls)
             .map_err(|e| TransportError::Config(e.to_string()))?;
@@ -467,24 +472,33 @@ impl QuicPeer {
         Ok(PeerSession { conn })
     }
 
-    /// Dial a remote peer using QUIC 0-RTT session resumption whenever a cached TLS 1.3
-    /// session ticket is available (cuts WAN reconnect from ~3.5 RTT to 1 RTT / 0-RTT flight).
-    /// Returns `(session, used_0rtt)`.
+    /// Dial a remote peer and pin its TLS certificate to an independently trusted [`NodeId`].
+    pub async fn connect_pinned_with_role(
+        &self,
+        addr: SocketAddr,
+        path: PathKind,
+        role: SessionRole,
+        expected_peer: NodeId,
+    ) -> Result<PeerSession, TransportError> {
+        let cfg = Self::make_client_config(path, role, Some(expected_peer))?;
+        let connecting = self.endpoint.connect_with(cfg, addr, "plugged-in.local")?;
+        let conn = connecting.await?;
+        Ok(PeerSession { conn })
+    }
+
+    /// Dial a remote peer using TLS 1.3 1-RTT session resumption.
+    ///
+    /// 0-RTT early data is intentionally disabled because interactive input and control messages
+    /// lack application-level replay semantics; this method remains source-compatible and always
+    /// awaits the completed 1-RTT handshake, returning `(session, false)`.
     pub async fn connect_0rtt_with_role(
         &self,
         addr: SocketAddr,
         path: PathKind,
         role: SessionRole,
     ) -> Result<(PeerSession, bool), TransportError> {
-        let cfg = self.client_config_for(path, role);
-        let connecting = self.endpoint.connect_with(cfg, addr, "plugged-in.local")?;
-        match connecting.into_0rtt() {
-            Ok((conn, _zero_rtt_accepted)) => Ok((PeerSession { conn }, true)),
-            Err(connecting) => {
-                let conn = connecting.await?;
-                Ok((PeerSession { conn }, false))
-            }
-        }
+        let session = self.connect_with_role(addr, path, role).await?;
+        Ok((session, false))
     }
 
     fn client_config_for(&self, path: PathKind, role: SessionRole) -> ClientConfig {
@@ -931,12 +945,15 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         s1.close();
 
-        // 2nd connection: must resume via 0-RTT!
+        // 2nd connection: 0-RTT early data is disabled for replay safety; awaits 1-RTT handshake.
         let (s2, used_0rtt_2) = client
             .connect_0rtt_with_role(addr, PathKind::DirectLan, SessionRole::Input)
             .await
             .unwrap();
-        assert!(used_0rtt_2, "second connection should use QUIC 0-RTT resumption");
+        assert!(
+            !used_0rtt_2,
+            "0-RTT early data must remain disabled for input/control replay safety"
+        );
         let p3 = InputEvent::new(3, 300, InputKind::Ping, 0, 5, 6);
         s2.send_input_datagram(&p3).unwrap();
         assert_eq!(s2.recv_input_datagram().await.unwrap(), p3);
@@ -944,6 +961,53 @@ mod tests {
         s2.close();
         client.close();
         srv_task.abort();
+    }
+
+    #[test]
+    fn quic_provider_prefers_hybrid_pqc_x25519mlkem768() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let first_kx = provider
+            .kx_groups
+            .first()
+            .expect("aws-lc-rs must configure key exchange groups");
+        assert_eq!(
+            first_kx.name(),
+            rustls::NamedGroup::X25519MLKEM768,
+            "first preferred TLS 1.3 key exchange group must be hybrid X25519MLKEM768"
+        );
+    }
+
+    #[tokio::test]
+    async fn quic_pinned_peer_accepts_matching_node_id_and_rejects_mismatch() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_id = server.node_id();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let _ = server.accept().await;
+            let _ = server.accept().await;
+        });
+
+        let ok_session = client
+            .connect_pinned_with_role(addr, PathKind::DirectLan, SessionRole::Input, server_id)
+            .await
+            .expect("matching pinned NodeId must succeed");
+        ok_session.close();
+
+        let wrong_id = NodeId([0xFF; 32]);
+        let err = client
+            .connect_pinned_with_role(addr, PathKind::DirectLan, SessionRole::Input, wrong_id)
+            .await
+            .err()
+            .expect("mismatched pinned NodeId must be rejected");
+        assert!(
+            matches!(err, TransportError::Connection(_)),
+            "expected QUIC connection rejection on NodeId mismatch, got: {err:?}"
+        );
+
+        client.close();
+        srv.abort();
     }
 
     #[tokio::test]

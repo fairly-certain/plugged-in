@@ -25,11 +25,19 @@ if grep -rn 'InputEvent::new(0, 0, InputKind::ReleaseAll' crates/; then
   echo "FAIL: ReleaseAll must never use seq=0" >&2
   exit 1
 fi
-echo "    OK: forbid(unsafe_code), lean core split, zero UI/GPU deps in core+session, clean ReleaseAll seq"
+if cargo tree --edges normal | grep -Eq '\bring v'; then
+  echo "FAIL: workspace must use aws-lc-rs (not ring) for TLS/QUIC/PKI" >&2
+  exit 1
+fi
+if cargo tree --edges normal -i rustls -e features | grep -q 'feature "tls12"'; then
+  echo "FAIL: plugged-in QUIC transport must stay TLS 1.3-only (no rustls tls12 feature)" >&2
+  exit 1
+fi
+echo "    OK: forbid(unsafe_code), lean core split, zero UI/GPU deps in core+session, aws-lc-rs/TLS1.3-only, clean ReleaseAll seq"
 
-echo "==> [2/7] License hygiene (cargo-deny)"
+echo "==> [2/7] License & advisory hygiene (cargo-deny)"
 if command -v cargo-deny >/dev/null 2>&1; then
-  cargo deny check licenses
+  cargo deny check licenses advisories
 else
   echo "    (skip: cargo-deny not installed on this host)"
 fi

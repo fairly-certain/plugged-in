@@ -9,7 +9,7 @@
 //! - Symlink and foreign-owner rejection on read, write, and removal.
 
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,16 +82,26 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Read a non-empty persisted portal token if present, rejecting symlinks and foreign owners.
+/// Read a non-empty persisted portal token if present, opening once with `O_NOFOLLOW`
+/// and verifying file type, owner, and strict `0o600` (no group/other bits) on the open fd.
 pub(crate) fn read_token_at(path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != current_euid() {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != current_euid() || (meta.mode() & 0o077) != 0 {
         return None;
     }
-    fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let mut buf = String::new();
+    file.read_to_string(&mut buf).ok()?;
+    let trimmed = buf.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 /// Read a named portal token from the user-private state directory.
@@ -239,6 +249,14 @@ mod tests {
         assert_eq!(
             read_token_at(&token_file).as_deref(),
             Some("secret-restore-token")
+        );
+
+        // Legacy group/world-readable token files must be rejected on read.
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_token_at(&token_file),
+            None,
+            "must reject world/group-readable portal token files"
         );
 
         let _ = fs::remove_dir_all(&root);
