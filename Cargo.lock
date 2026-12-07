@@ -1029,6 +1029,7 @@ dependencies = [
  "ashpd",
  "futures-util",
  "libc",
+ "objc2",
  "plugged-in-protocol",
  "reis",
  "rtrb",
