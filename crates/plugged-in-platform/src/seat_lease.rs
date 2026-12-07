@@ -536,6 +536,7 @@ pub fn take_systemd_unix_listener() -> Option<std::os::unix::net::UnixListener> 
     if ok_listen != 0 || acceptconn == 0 {
         return None;
     }
+    // SAFETY: `libc::sockaddr_storage` is a plain C POD struct valid for zero-initialization.
     let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     // SAFETY: `getsockname` populates `addr` with the socket family of fd 3.
