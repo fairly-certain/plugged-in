@@ -2,7 +2,7 @@
 //! - macOS: `SO_NET_SERVICE_TYPE` (`NET_SERVICE_TYPE_VO` / `NET_SERVICE_TYPE_VI`), which
 //!   instructs Apple's Wi-Fi firmware (`AppleBCMWLANCore`) to map into WMM hardware queues
 //!   and disable aggressive power-save coalescing.
-//! - Linux: `IP_TOS` (DSCP EF / AF41) + `SO_PRIORITY` for mac80211 WMM queue selection.
+//! - Linux & Android: `IP_TOS` (DSCP EF / AF41) + best-effort `SO_PRIORITY` for WMM queue selection.
 
 use std::net::UdpSocket;
 
@@ -125,7 +125,7 @@ pub fn apply_udp_qos(socket: &UdpSocket, class: TrafficClass) -> std::io::Result
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn apply_udp_qos(socket: &UdpSocket, class: TrafficClass) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let (tos, prio): (libc::c_int, libc::c_int) = match class {
@@ -134,8 +134,21 @@ pub fn apply_udp_qos(socket: &UdpSocket, class: TrafficClass) -> std::io::Result
         TrafficClass::InteractiveVoice => (0xB8, 6), // DSCP EF   -> WMM AC_VO
     };
     let fd = socket.as_raw_fd();
+    let is_ipv6 = socket
+        .local_addr()
+        .map(|a| a.is_ipv6())
+        .unwrap_or(false);
     // SAFETY: `fd` is a valid open UDP file descriptor and `tos` / `prio` are valid `c_int` values.
     unsafe {
+        if is_ipv6 {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TCLASS,
+                (&raw const tos).cast::<libc::c_void>(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
         let _ = libc::setsockopt(
             fd,
             libc::IPPROTO_IP,
@@ -154,7 +167,7 @@ pub fn apply_udp_qos(socket: &UdpSocket, class: TrafficClass) -> std::io::Result
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 pub fn apply_udp_qos(_socket: &UdpSocket, _class: TrafficClass) -> std::io::Result<()> {
     Ok(())
 }

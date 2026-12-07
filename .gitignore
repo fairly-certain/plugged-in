@@ -1,6 +1,8 @@
 # Rust / Cargo build outputs
 /target/
 target/
+/target-android/
+target-android/
 **/*.rs.bk
 *.pdb
 *.dSYM/
