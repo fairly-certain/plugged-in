@@ -1001,6 +1001,7 @@ name = "plugged-in-ffi"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "plugged-in-core",
  "plugged-in-media",
  "plugged-in-protocol",
  "plugged-in-session",
@@ -1043,6 +1044,7 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

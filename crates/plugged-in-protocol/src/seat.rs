@@ -80,6 +80,151 @@ pub enum CandidateKind {
     Tailscale,
 }
 
+/// Canonical 6-state peer transport route classification (`schema_version: 1`, `W0-04`)
+/// shared identically across `plugged-in`, `plugged-in-desktop`, `somewhere` (`swd` / CLI `-o json`),
+/// `Somewhere.app`, and `benchmarks/results.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NetworkPath {
+    /// Active local LAN fast-path selected (IPv4 or IPv6).
+    DirectLan,
+    /// Active Tailscale WireGuard direct tunnel (non-empty `CurAddr`).
+    TailscaleDirect,
+    /// Active Tailscale peer-to-peer relay (`PeerRelay`).
+    TailscalePeerRelay,
+    /// Active Tailscale DERP-relayed connection (`Active == true`, empty `CurAddr`, non-empty `Relay`).
+    TailscaleDerp {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        region: String,
+    },
+    /// Online peer with `Active != true` and no live `CurAddr` (never mislabeled as DERP or Direct).
+    Idle,
+    /// Offline peer or Tailscale LocalAPI / underlay unreachable.
+    #[default]
+    Unavailable,
+}
+
+impl NetworkPath {
+    /// Stable snake_case identifier matching `sw devices status -o json` and `Somewhere.app`.
+    #[must_use]
+    pub const fn slug(&self) -> &'static str {
+        match self {
+            Self::DirectLan => "direct_lan",
+            Self::TailscaleDirect => "tailscale_direct",
+            Self::TailscalePeerRelay => "tailscale_peer_relay",
+            Self::TailscaleDerp { .. } => "tailscale_derp",
+            Self::Idle => "idle",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    /// DERP region code (e.g. `"fra"`, `"lhr"`) when actively DERP-relayed.
+    #[must_use]
+    pub fn derp_region(&self) -> Option<&str> {
+        match self {
+            Self::TailscaleDerp { region } if !region.is_empty() => Some(region.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Human-readable HUD / badge label.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::DirectLan => "Direct LAN".to_owned(),
+            Self::TailscaleDirect => "Tailscale Direct".to_owned(),
+            Self::TailscalePeerRelay => "Tailscale Peer Relay".to_owned(),
+            Self::TailscaleDerp { region } if !region.is_empty() => {
+                format!("Tailscale DERP ({region})")
+            }
+            Self::TailscaleDerp { .. } => "Tailscale DERP".to_owned(),
+            Self::Idle => "Idle".to_owned(),
+            Self::Unavailable => "Unavailable".to_owned(),
+        }
+    }
+
+    /// True when traffic traverses the Tailscale overlay (1280 IPv6 tunnel MTU floor applies).
+    #[must_use]
+    pub const fn is_tailscale(&self) -> bool {
+        matches!(
+            self,
+            Self::TailscaleDirect | Self::TailscalePeerRelay | Self::TailscaleDerp { .. }
+        )
+    }
+
+    /// True when packets traverse an intermediary relay (`PeerRelay` or `DERP`).
+    #[must_use]
+    pub const fn is_relayed(&self) -> bool {
+        matches!(self, Self::TailscalePeerRelay | Self::TailscaleDerp { .. })
+    }
+}
+
+/// Versioned cryptographic pin scheme disambiguating 64-hex `NodeId` digests (ADR-005 `W0-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinScheme {
+    /// Legacy v1 SHA-256 over X.509 `CertificateDer` (`cert-v1:<64-hex>`).
+    #[default]
+    CertDerSha256V1,
+    /// Native RFC 7250 Raw Public Key SHA-256 over `SubjectPublicKeyInfoDer` (`ML-DSA-65`, `spki-v2:<64-hex>`).
+    SpkiDerSha256V2,
+}
+
+impl PinScheme {
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::CertDerSha256V1 => "cert-v1",
+            Self::SpkiDerSha256V2 => "spki-v2",
+        }
+    }
+}
+
+/// Explicit dial direction for Seat Wire Protocol v2 dual-channel screen sessions (ADR-004 `W0-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenDialDirection {
+    /// Viewer dials host `control_candidates` (`VO`) and `media_candidates` (`VI`).
+    #[default]
+    ViewerDialsHost,
+    /// Host dials viewer `control_candidates` (`VO`) and `media_candidates` (`VI`).
+    HostDialsViewer,
+}
+
+/// Host-authoritative interaction scope for a screen-sharing session (ADR-004 `W0-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenPermission {
+    /// Read-only pixel + cursor streaming; all remote input/clipboard mutations are refused.
+    #[default]
+    ViewOnly,
+    /// Live remote pointer, keyboard, and authorized clipboard interaction enabled.
+    Interactive,
+}
+
+/// Validated viewer presentation handoff grant issued by `plugged-in-agent` (`seat.sock`) or
+/// `swd` (`/v1/devices/screen/share`) to the viewer presentation process (`plugged-in-desktop`
+/// or `plugged-in-bench session-e2e`) per ADR-004 (`W0-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerSessionGrant {
+    pub session_id: String,
+    pub host_label: String,
+    pub host_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_media_node_id: Option<String>,
+    #[serde(default)]
+    pub pin_scheme: PinScheme,
+    pub direction: ScreenDialDirection,
+    pub permissions: ScreenPermission,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_candidates: Vec<CandidateAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_candidates: Vec<CandidateAddr>,
+    /// Single-use 16-byte (32 lowercase hex) post-handshake binding token verified on both legs.
+    pub session_binding_token: String,
+    pub expires_at_unix_s: u64,
+}
+
 /// One candidate UDP endpoint advertised inside a [`SeatOffer`] or [`SeatAnswer`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateAddr {
@@ -363,4 +508,72 @@ pub enum SeatResponse {
     ScreenCommitted { connected: bool, message: String },
     Ok { message: String },
     Error { code: String, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_network_path_json_and_slugs_roundtrip() {
+        let cases = [
+            (NetworkPath::DirectLan, "direct_lan", false, false, None),
+            (NetworkPath::TailscaleDirect, "tailscale_direct", true, false, None),
+            (NetworkPath::TailscalePeerRelay, "tailscale_peer_relay", true, true, None),
+            (
+                NetworkPath::TailscaleDerp {
+                    region: "fra".into(),
+                },
+                "tailscale_derp",
+                true,
+                true,
+                Some("fra"),
+            ),
+            (NetworkPath::Idle, "idle", false, false, None),
+            (NetworkPath::Unavailable, "unavailable", false, false, None),
+        ];
+
+        for (path, expected_slug, is_ts, is_relayed, region) in cases {
+            assert_eq!(path.slug(), expected_slug);
+            assert_eq!(path.is_tailscale(), is_ts);
+            assert_eq!(path.is_relayed(), is_relayed);
+            assert_eq!(path.derp_region(), region);
+
+            let raw = serde_json::to_string(&path).expect("serialize NetworkPath");
+            let val: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+            assert_eq!(val["kind"].as_str(), Some(expected_slug));
+            let decoded: NetworkPath = serde_json::from_str(&raw).expect("deserialize NetworkPath");
+            assert_eq!(decoded, path);
+        }
+    }
+
+    #[test]
+    fn pin_scheme_and_viewer_grant_roundtrip() {
+        assert_eq!(PinScheme::default(), PinScheme::CertDerSha256V1);
+        assert_eq!(PinScheme::CertDerSha256V1.prefix(), "cert-v1");
+        assert_eq!(PinScheme::SpkiDerSha256V2.prefix(), "spki-v2");
+
+        let grant = ViewerSessionGrant {
+            session_id: "scr-0123456789abcdef0123456789abcdef".into(),
+            host_label: "maybe".into(),
+            host_node_id: "a".repeat(64),
+            host_media_node_id: None,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
+            direction: ScreenDialDirection::ViewerDialsHost,
+            permissions: ScreenPermission::Interactive,
+            control_candidates: vec![CandidateAddr {
+                addr: "192.168.0.65:51000".parse().expect("valid addr"),
+                kind: CandidateKind::DirectLan,
+            }],
+            media_candidates: vec![CandidateAddr {
+                addr: "192.168.0.65:51001".parse().expect("valid addr"),
+                kind: CandidateKind::DirectLan,
+            }],
+            session_binding_token: "b".repeat(32),
+            expires_at_unix_s: 1_796_659_230,
+        };
+        let raw = serde_json::to_string(&grant).expect("serialize grant");
+        let back: ViewerSessionGrant = serde_json::from_str(&raw).expect("deserialize grant");
+        assert_eq!(back, grant);
+    }
 }

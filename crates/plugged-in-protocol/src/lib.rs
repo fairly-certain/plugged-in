@@ -21,7 +21,8 @@ pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, S
 pub use key_state::{KeyTransition, PressedKeys, ReceiverKeyState};
 pub use permissions::{PermissionEntry, PermissionKind, PermissionReport, PermissionStatus};
 pub use seat::{
-    ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, FormFactor,
-    SEAT_PROTOCOL_VERSION, ScreenShareAnswer, ScreenShareOffer, SeatAnswer, SeatDescriptor,
-    SeatOffer, SeatReadiness, SeatRequest, SeatResponse, SeatRole, SeatSummary,
+    ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, FormFactor, NetworkPath,
+    PinScheme, SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission, ScreenShareAnswer,
+    ScreenShareOffer, SeatAnswer, SeatDescriptor, SeatOffer, SeatReadiness, SeatRequest,
+    SeatResponse, SeatRole, SeatSummary, ViewerSessionGrant,
 };
