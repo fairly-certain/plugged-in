@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 
+use plugged_in_protocol::NetworkPath;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -17,9 +18,9 @@ use crate::TransportError;
 pub enum TailscalePath {
     /// Direct WireGuard tunnel (LAN or hole-punched WAN), e.g. `192.168.0.50:41641`.
     Direct(String),
-    /// Relayed through a DERP server (3-letter code, e.g. `"lhr"`, `"fra"`).
+    /// Actively relayed through a DERP server (3-letter code, e.g. `"lhr"`, `"fra"`) or PeerRelay.
     Relayed(String),
-    /// Peer is offline or has no active path yet.
+    /// Peer is offline or online-but-idle with no active tunnel traffic.
     Inactive,
 }
 
@@ -31,7 +32,11 @@ pub struct TailscalePeer {
     pub tailscale_ips: Vec<IpAddr>,
     pub online: bool,
     pub active: bool,
+    /// Legacy 3-state path classification kept for backwards source compatibility.
     pub path: TailscalePath,
+    /// Canonical 6-state route truth (`DirectLan` | `TailscaleDirect` | `TailscalePeerRelay` |
+    /// `TailscaleDerp { region }` | `Idle` | `Unavailable`, `W0-04` / `W1-01`).
+    pub network_path: NetworkPath,
     /// WireGuard session protocol reported by Tailscale v1.106+ (e.g. `"wg-v1-ts-pqh-v1"`).
     pub protocol: Option<String>,
     /// True when Tailscale reports a hybrid post-quantum WireGuard handshake (`wg-v1-ts-pqh-v1`).
@@ -82,9 +87,11 @@ struct RawPeer {
     #[serde(rename = "Active", default)]
     active: bool,
     #[serde(rename = "CurAddr", default)]
-    cur_addr: String,
+    cur_addr: Option<String>,
+    #[serde(rename = "PeerRelay", default)]
+    peer_relay: Option<String>,
     #[serde(rename = "Relay", default)]
-    relay: String,
+    relay: Option<String>,
     #[serde(rename = "Protocol", default)]
     protocol: Option<String>,
 }
@@ -96,13 +103,37 @@ impl RawPeer {
             .into_iter()
             .filter_map(|s| s.parse::<IpAddr>().ok())
             .collect();
-        let path = if !self.cur_addr.is_empty() {
-            TailscalePath::Direct(self.cur_addr)
-        } else if !self.relay.is_empty() && self.online {
-            TailscalePath::Relayed(self.relay)
+        let cur_addr = self.cur_addr.unwrap_or_default();
+        let cur_addr = cur_addr.trim().to_string();
+        let peer_relay = self.peer_relay.unwrap_or_default();
+        let peer_relay = peer_relay.trim().to_string();
+        let relay = self.relay.unwrap_or_default();
+        let relay = relay.trim().to_string();
+
+        // Canonical 6-state NetworkPath classification (W0-04 / W1-01):
+        // - `!online` -> `Unavailable`
+        // - `!cur_addr.is_empty()` -> `TailscaleDirect`
+        // - `!peer_relay.is_empty()` -> `TailscalePeerRelay`
+        // - `active && cur_addr.is_empty() && !relay.is_empty()` -> `TailscaleDerp { region }`
+        // - `online && !active && cur_addr.is_empty()` (or active without any relay) -> `Idle`
+        let (path, network_path) = if !self.online {
+            (TailscalePath::Inactive, NetworkPath::Unavailable)
+        } else if !cur_addr.is_empty() {
+            (TailscalePath::Direct(cur_addr), NetworkPath::TailscaleDirect)
+        } else if !peer_relay.is_empty() {
+            (
+                TailscalePath::Relayed(peer_relay),
+                NetworkPath::TailscalePeerRelay,
+            )
+        } else if self.active && !relay.is_empty() {
+            (
+                TailscalePath::Relayed(relay.clone()),
+                NetworkPath::TailscaleDerp { region: relay },
+            )
         } else {
-            TailscalePath::Inactive
+            (TailscalePath::Inactive, NetworkPath::Idle)
         };
+
         let protocol = self
             .protocol
             .map(|p| p.trim().to_string())
@@ -118,6 +149,7 @@ impl RawPeer {
             online: self.online,
             active: self.active,
             path,
+            network_path,
             protocol,
             hybrid_pq,
         }
@@ -189,7 +221,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_direct_and_relayed_peers() {
+    fn parses_canonical_six_state_network_paths() {
         let sample = r#"{
             "Self": {
                 "HostName": "mac",
@@ -200,7 +232,19 @@ mod tests {
             },
             "Peer": {
                 "k1": {
-                    "HostName": "maybe",
+                    "HostName": "a-active-derp",
+                    "DNSName": "derp.tailnet.ts.net.",
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.64.0.10"],
+                    "Online": true,
+                    "Active": true,
+                    "CurAddr": "",
+                    "PeerRelay": "",
+                    "Relay": "fra",
+                    "Protocol": "wg-v1"
+                },
+                "k2": {
+                    "HostName": "b-direct",
                     "DNSName": "maybe.tailnet.ts.net.",
                     "OS": "linux",
                     "TailscaleIPs": ["100.64.0.2"],
@@ -210,8 +254,8 @@ mod tests {
                     "Relay": "lhr",
                     "Protocol": "wg-v1-ts-pqh-v1"
                 },
-                "k2": {
-                    "HostName": "iphone",
+                "k3": {
+                    "HostName": "c-idle-with-home-relay",
                     "DNSName": "iphone.tailnet.ts.net.",
                     "OS": "iOS",
                     "TailscaleIPs": ["100.64.0.3"],
@@ -221,35 +265,85 @@ mod tests {
                     "Relay": "fra",
                     "Protocol": "wg-v1"
                 },
-                "k3": {
-                    "HostName": "legacy",
-                    "DNSName": "legacy.tailnet.ts.net.",
+                "k4": {
+                    "HostName": "d-offline",
+                    "DNSName": "sleep.tailnet.ts.net.",
                     "OS": "linux",
                     "TailscaleIPs": ["100.64.0.4"],
-                    "Online": true,
+                    "Online": false,
                     "Active": false,
-                    "CurAddr": "",
+                    "CurAddr": "192.168.0.99:41641",
                     "Relay": "fra",
                     "Protocol": null
+                },
+                "k5": {
+                    "HostName": "e-peer-relay",
+                    "DNSName": "relaypeer.tailnet.ts.net.",
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.64.0.5"],
+                    "Online": true,
+                    "Active": true,
+                    "CurAddr": "",
+                    "PeerRelay": "198.51.100.20:40000:vni:42",
+                    "Relay": "fra",
+                    "Protocol": "wg-v1-ts-pqh-v1"
                 }
             }
         }"#;
         let status = parse_status_json(sample).unwrap();
         assert_eq!(status.self_peer.host_name, "mac");
+        assert_eq!(status.self_peer.network_path, NetworkPath::Idle);
         assert!(!status.self_peer.hybrid_pq);
-        assert_eq!(status.peers.len(), 3);
-        // Sorted by host_name: iphone (0), legacy (1), maybe (2).
+        assert_eq!(status.peers.len(), 5);
+
+        // 0: a-active-derp -> TailscaleDerp { region: "fra" }
+        assert_eq!(status.peers[0].host_name, "a-active-derp");
+        assert_eq!(
+            status.peers[0].network_path,
+            NetworkPath::TailscaleDerp {
+                region: "fra".into()
+            }
+        );
         assert_eq!(status.peers[0].path, TailscalePath::Relayed("fra".into()));
         assert_eq!(status.peers[0].protocol.as_deref(), Some("wg-v1"));
         assert!(!status.peers[0].hybrid_pq);
-        assert_eq!(status.peers[1].protocol, None);
-        assert!(!status.peers[1].hybrid_pq);
+
+        // 1: b-direct -> TailscaleDirect
+        assert_eq!(status.peers[1].host_name, "b-direct");
+        assert_eq!(status.peers[1].network_path, NetworkPath::TailscaleDirect);
         assert_eq!(
-            status.peers[2].path,
+            status.peers[1].path,
             TailscalePath::Direct("192.168.0.50:41641".into())
         );
-        assert_eq!(status.peers[2].protocol.as_deref(), Some("wg-v1-ts-pqh-v1"));
-        assert!(status.peers[2].hybrid_pq);
+        assert_eq!(
+            status.peers[1].protocol.as_deref(),
+            Some("wg-v1-ts-pqh-v1")
+        );
+        assert!(status.peers[1].hybrid_pq);
+
+        // 2: c-idle-with-home-relay -> Idle (never mislabeled as DERP!)
+        assert_eq!(status.peers[2].host_name, "c-idle-with-home-relay");
+        assert_eq!(status.peers[2].network_path, NetworkPath::Idle);
+        assert_eq!(status.peers[2].path, TailscalePath::Inactive);
+
+        // 3: d-offline -> Unavailable (even with stale CurAddr/Relay)
+        assert_eq!(status.peers[3].host_name, "d-offline");
+        assert_eq!(status.peers[3].network_path, NetworkPath::Unavailable);
+        assert_eq!(status.peers[3].path, TailscalePath::Inactive);
+        assert_eq!(status.peers[3].protocol, None);
+
+        // 4: e-peer-relay -> TailscalePeerRelay
+        assert_eq!(status.peers[4].host_name, "e-peer-relay");
+        assert_eq!(
+            status.peers[4].network_path,
+            NetworkPath::TailscalePeerRelay
+        );
+        assert_eq!(
+            status.peers[4].path,
+            TailscalePath::Relayed("198.51.100.20:40000:vni:42".into())
+        );
+        assert!(status.peers[4].hybrid_pq);
+
         assert!(!is_hybrid_pq_protocol("no-hybrid-pq"));
     }
 }
