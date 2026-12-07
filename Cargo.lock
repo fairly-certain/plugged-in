@@ -1040,6 +1040,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugged-in-session"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "plugged-in-media",
+ "plugged-in-platform",
+ "plugged-in-protocol",
+ "plugged-in-transport",
+ "tokio",
+]
+
+[[package]]
 name = "plugged-in-transport"
 version = "0.1.0"
 dependencies = [

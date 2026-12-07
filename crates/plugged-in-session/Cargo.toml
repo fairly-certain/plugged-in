@@ -1,0 +1,17 @@
+[package]
+name = "plugged-in-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UI-agnostic live screen-sharing and input-over-video session engine for Plugged-In (macOS & Linux)."
+
+[dependencies]
+bytes.workspace = true
+plugged-in-media = { path = "../plugged-in-media" }
+plugged-in-platform = { path = "../plugged-in-platform" }
+plugged-in-protocol = { path = "../plugged-in-protocol" }
+plugged-in-transport = { path = "../plugged-in-transport" }
+tokio.workspace = true
+
+[lints]
+workspace = true
