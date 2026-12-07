@@ -25,17 +25,26 @@ pub use permissions::{
     relaunch_current_app, request_and_open_settings, reveal_current_app_in_finder,
 };
 pub use seat_lease::{
-    SeatHolderInfo, SeatLease, SeatLockError, cleanup_stale_bench_processes, ensure_private_dir,
+    ALLOWED_MACOS_SEAT_IDENTIFIERS, AgentAuthPolicyInputs, AuditToken, PeerCodeIdentity,
+    SEC_CODE_SIGNATURE_ADHOC, SeatAuthPolicy, SeatHolderInfo, SeatLease, SeatLockError,
+    VerifiedUnixPeer, cleanup_stale_bench_processes, current_process_team_identifier,
+    ensure_private_dir, evaluate_macos_seat_auth_policy, is_allowed_macos_seat_identifier,
+    macos_release_requirement_text, resolve_agent_auth_policy, resolve_auth_policy_from,
     seat_lock_path, seat_runtime_dir, seat_socket_path,
 };
 #[cfg(unix)]
 pub use seat_lease::{
     bind_private_unix_listener, take_systemd_unix_listener, verify_unix_peer_authorized,
-    verify_unix_peer_credentials, verify_unix_peer_uid,
+    verify_unix_peer_credentials, verify_unix_peer_uid, verify_unix_peer_with_policy,
 };
+#[cfg(target_os = "macos")]
+pub use seat_lease::{inspect_peer_code_identity, query_peer_audit_token};
 pub use traits::{
-    ClipboardMeta, ClipboardProvider, DisplayBounds, InputInjector, NoopInjector,
-    PLUGGED_IN_PROBE_TAG, PLUGGED_IN_SELF_TAG, PlatformError, SyntheticMouseDriver,
+    CLIPBOARD_MIME_FILE, CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_TEXT_UTF8, CLIPBOARD_MIME_URI_LIST,
+    ClipboardGeneration, ClipboardMeta, ClipboardProvider, ClipboardReadError, DisplayBounds,
+    InputInjector, MAX_CLIPBOARD_PAYLOAD_BYTES, NoopInjector, PLUGGED_IN_PROBE_TAG,
+    PLUGGED_IN_SELF_TAG, PlatformError, SyntheticMouseDriver, create_staged_file,
+    materialize_staged_file, remove_staged_file,
 };
 
 /// Process-global monotonic microsecond clock for zero-alloc stage-latency profiling

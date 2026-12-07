@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "engine")]
+pub mod clipboard;
+#[cfg(feature = "engine")]
 pub mod controller;
 #[cfg(feature = "engine")]
 pub mod engine;
@@ -16,6 +18,12 @@ pub mod host;
 pub mod packer;
 pub mod telemetry;
 
+#[cfg(feature = "engine")]
+pub use clipboard::{
+    CLIPBOARD_WORKER_QUEUE_CAPACITY, ClipboardBulkTransport, ClipboardCancelHandle,
+    ClipboardCancelReason, ClipboardReceiverSession, ClipboardSenderSession,
+    ClipboardTransferEvent, MAX_CLIPBOARD_PAYLOAD_BYTES, OutboundTransferJob, RequestDisposition,
+};
 #[cfg(feature = "engine")]
 pub use controller::KvmController;
 #[cfg(feature = "engine")]

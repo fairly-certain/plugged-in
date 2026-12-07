@@ -28,6 +28,10 @@ use thiserror::Error;
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::clipboard::{
+    ClipboardCancelReason, ClipboardReceiverSession, ClipboardSenderSession, host_observer,
+    lock_provider, native_clipboard_with_staging, session_staging_dir, shared_clipboard,
+};
 use crate::focus::{FocusOwner, FocusStateMachine, opposite_edge};
 use crate::host::{EngineHost, EngineSnapshot};
 use crate::packer::TwoLanePacker;
@@ -147,6 +151,10 @@ pub enum EngineCommand {
     /// Push a refreshed receiver [`DisplayTopology`] (bumps `generation`, updates `FocusStateMachine`
     /// dimensions, and sends `ControlMessage::TopologyUpdate` to any connected sender).
     UpdateTopology(DisplayTopology),
+    /// Immediately cancel every queued/in-flight clipboard transfer on the active session,
+    /// unlink partial/staged clipboard temp files, and refuse further clipboard transfers until
+    /// the next session (grant revocation / credential rotation).
+    RevokeClipboard { reason: ClipboardCancelReason },
     /// Gracefully stop the engine, release held keys, and restore local cursor state.
     Shutdown,
 }
@@ -946,41 +954,18 @@ async fn run_receiver_loop(
         };
         publish_snapshot(&snapshot, &host, snap.clone());
 
-        let expected_clipboard: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
-        // Background `-10` lazy bulk clipboard receiver (never blocks input hot path).
-        let bulk_sess = session.clone();
-        let bulk_host = host.clone();
-        let bulk_expected = expected_clipboard.clone();
+        // Decoupled, bounded, cancellable `-10` bulk clipboard receiver: authorizes exactly the
+        // requested `(offer_id, mime)`, spools file/image payloads into exclusive private staged
+        // files, and applies to the OS clipboard off-thread (never blocks the input hot path).
         let allow_clipboard = cfg.enable_clipboard;
-        let bulk_task = tokio::spawn(async move {
-            let mut cb = native_clipboard();
-            while let Ok((offer_id, mime, data)) = bulk_sess.recv_clipboard_bulk().await {
-                if !allow_clipboard {
-                    continue;
-                }
-                let authorized = {
-                    let mut guard = bulk_expected.lock().await;
-                    if guard.as_ref().is_some_and(|(id, m)| *id == offer_id && m == &mime) {
-                        *guard = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !authorized {
-                    bulk_host.on_log(&format!(
-                        "  [clipboard] ignored unsolicited bulk transfer #{offer_id} ({mime})"
-                    ));
-                    continue;
-                }
-                let len = data.len();
-                match cb.write_bytes(&mime, &data) {
-                    Ok(()) => bulk_host
-                        .on_log(&format!("  [clipboard] applied #{offer_id} ({mime}, {len}B)")),
-                    Err(e) => bulk_host.on_log(&format!("  [clipboard] write failed: {e}")),
-                }
-            }
-        });
+        let rx_staging = session_staging_dir("rx");
+        let clip_rx = ClipboardReceiverSession::spawn(
+            Arc::new(session.clone()),
+            shared_clipboard(native_clipboard_with_staging(&rx_staging)),
+            &rx_staging,
+            allow_clipboard,
+            host_observer(host.clone()),
+        );
 
         let mut shutdown_before_ctrl = false;
         let ctrl_res = loop {
@@ -992,6 +977,7 @@ async fn run_receiver_loop(
                             shutdown_before_ctrl = true;
                             break Err(TransportError::Config("shutdown requested".into()));
                         }
+                        Some(EngineCommand::RevokeClipboard { reason }) => clip_rx.cancel(reason),
                         Some(EngineCommand::UpdateTopology(mut next_topo))
                             if !next_topo.displays.is_empty() =>
                         {
@@ -1011,7 +997,7 @@ async fn run_receiver_loop(
             }
         };
         if shutdown_before_ctrl {
-            bulk_task.abort();
+            clip_rx.cancel(ClipboardCancelReason::Shutdown);
             break;
         }
         let topology = current_topo.clone();
@@ -1019,7 +1005,7 @@ async fn run_receiver_loop(
             Ok(ch) => ch.split(),
             Err(e) => {
                 host.on_log(&format!("control channel failed: {e}"));
-                bulk_task.abort();
+                clip_rx.cancel(ClipboardCancelReason::Disconnect);
                 continue;
             }
         };
@@ -1037,7 +1023,7 @@ async fn run_receiver_loop(
         let pending_offer: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
         let ctrl_tx_reader = ctrl_tx.clone();
         let host_ctrl = host.clone();
-        let expected_cb_ctrl = expected_clipboard.clone();
+        let clip_rx_ctrl = clip_rx.clone();
         let ctrl_task = tokio::spawn(async move {
             while let Ok(msg) = ctrl_rx.recv().await {
                 match msg {
@@ -1051,9 +1037,8 @@ async fn run_receiver_loop(
                         });
                         if allow_clipboard
                             && let Some((offer_id, mime_type)) = pending_offer.lock().await.take()
+                            && clip_rx_ctrl.authorize(offer_id, &mime_type)
                         {
-                            *expected_cb_ctrl.lock().await =
-                                Some((offer_id, mime_type.clone()));
                             let _ = ctrl_tx_reader
                                 .lock()
                                 .await
@@ -1072,7 +1057,7 @@ async fn run_receiver_loop(
                         mime_type,
                         size_bytes,
                     } => {
-                        if !allow_clipboard {
+                        if !allow_clipboard || clip_rx_ctrl.is_cancelled() {
                             continue;
                         }
                         host_ctrl.on_log(&format!(
@@ -1150,6 +1135,7 @@ async fn run_receiver_loop(
                             shutdown_requested = true;
                             break;
                         }
+                        Some(EngineCommand::RevokeClipboard { reason }) => clip_rx.cancel(reason),
                         Some(EngineCommand::UpdateTopology(mut next_topo))
                             if !next_topo.displays.is_empty() =>
                         {
@@ -1551,8 +1537,15 @@ async fn run_receiver_loop(
         if let Some(t) = topo_poll_task {
             t.abort();
         }
+        // Cancel queued/in-flight clipboard transfers and unlink staged temp files BEFORE
+        // tearing down the control task (disconnect or shutdown).
+        clip_rx.cancel(if shutdown_requested {
+            ClipboardCancelReason::Shutdown
+        } else {
+            ClipboardCancelReason::Disconnect
+        });
         ctrl_task.abort();
-        bulk_task.abort();
+        let _ = std::fs::remove_dir(&rx_staging);
         let _ = injector.release_all(&mut key_state);
         let held_after = key_state.pressed_keys().count();
         host.on_log(&format!(
@@ -1825,6 +1818,89 @@ async fn run_sender_supervisor(
     publish_snapshot(snapshot, host, final_snap);
 }
 
+/// Source of inbound `+10` control messages (production: QUIC [`ControlReceiver`]).
+trait ControlMessageSource: Send + 'static {
+    /// Next control message, or `None` once the stream is closed.
+    fn next_message(&mut self) -> impl Future<Output = Option<ControlMessage>> + Send;
+}
+
+impl ControlMessageSource for plugged_in_transport::ControlReceiver {
+    async fn next_message(&mut self) -> Option<ControlMessage> {
+        self.recv().await.ok()
+    }
+}
+
+/// Shared state the sender-side control reader dispatches into.
+struct SenderControlCtx {
+    stream_ret_tx: mpsc::UnboundedSender<RemoteReturnSignal>,
+    disc_flag: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+    host: Arc<dyn EngineHost>,
+    telemetry_waiters: Arc<Mutex<Vec<oneshot::Sender<Option<ReceiverTelemetry>>>>>,
+    snapshot: Arc<ArcSwap<EngineSnapshot>>,
+    dims_cb: Arc<dyn Fn(u32, u32) + Send + Sync>,
+    clipboard: Arc<ClipboardSenderSession>,
+}
+
+/// Sender-side control reader. `ClipboardRequest` is validated and enqueued with a
+/// non-blocking `try_send` — this loop NEVER reads the OS clipboard or awaits bulk I/O, so a
+/// stalled clipboard stream can never delay `FocusLeave` / `TopologyUpdate` / telemetry RPCs.
+async fn run_sender_control_reader<S: ControlMessageSource>(mut src: S, ctx: SenderControlCtx) {
+    while let Some(msg) = src.next_message().await {
+        match msg {
+            ControlMessage::TopologyUpdate(topo) => {
+                let (w, h) = topo.bounding_size();
+                (ctx.dims_cb)(w, h);
+                let mut next = (*ctx.snapshot.load_full()).clone();
+                next.remote_display_size = Some((w, h));
+                next.remote_topology_generation = topo.generation;
+                publish_snapshot(&ctx.snapshot, &ctx.host, next);
+                ctx.host.on_log(&format!(
+                    "  [topology] remote display bounding={}x{} ({} displays, gen={})",
+                    w,
+                    h,
+                    topo.displays.len(),
+                    topo.generation
+                ));
+            }
+            ControlMessage::FocusLeave {
+                epoch,
+                edge_normalized,
+                applied_acc_x,
+                applied_acc_y,
+            } => {
+                let _ = ctx.stream_ret_tx.send(RemoteReturnSignal {
+                    epoch,
+                    edge_normalized: edge_normalized as f64,
+                    applied_acc_x,
+                    applied_acc_y,
+                    from_datagram: false,
+                });
+                ctx.wake.notify_one();
+            }
+            ControlMessage::TelemetryReport(report) => {
+                let mut next = (*ctx.snapshot.load_full()).clone();
+                next.remote_telemetry = Some(report);
+                ctx.snapshot.store(Arc::new(next));
+                let waiters = std::mem::take(&mut *ctx.telemetry_waiters.lock().await);
+                for tx in waiters {
+                    let _ = tx.send(Some(report));
+                }
+            }
+            ControlMessage::ClipboardRequest {
+                offer_id,
+                mime_type,
+            } => {
+                let _ = ctx.clipboard.handle_request(offer_id, &mime_type);
+            }
+            _ => {}
+        }
+    }
+    // Control stream closed -> signal disconnect and wake pump immediately!
+    ctx.disc_flag.store(true, Ordering::SeqCst);
+    ctx.wake.notify_one();
+}
+
 struct PendingPing {
     seq: u64,
     sent_us: u64,
@@ -1859,7 +1935,7 @@ async fn run_sender_pump_core(
     conn_snap.peer_addr = Some(target_addr);
     conn_snap.focus = FocusOwner::Local;
     publish_snapshot(snapshot, host, conn_snap);
-    let (mut ctrl_tx_raw, mut ctrl_rx) = ctrl_raw.split();
+    let (mut ctrl_tx_raw, ctrl_rx) = ctrl_raw.split();
     let (ctrl_send_tx, mut ctrl_send_rx) = mpsc::unbounded_channel::<ControlMessage>();
 
     let (ret_tx, mut ret_rx) = mpsc::unbounded_channel::<RemoteReturnSignal>();
@@ -1935,135 +2011,60 @@ async fn run_sender_pump_core(
         }
     });
 
+    // Decoupled clipboard transfer session: generation-bound offer table + bounded outbound
+    // worker that re-reads the OS clipboard and streams `-10` bulk payloads OFF the control
+    // reader, cancelled immediately on disconnect / shutdown / revocation / credential rotation.
+    let clip_provider = shared_clipboard(native_clipboard());
+    let clip_tx = ClipboardSenderSession::spawn(
+        Arc::new(session.clone()),
+        clip_provider.clone(),
+        enable_clipboard,
+        host_observer(host.clone()),
+    );
+
     // Event-driven control receiver: handles TopologyUpdate, stream FocusLeave backup,
-    // TelemetryReport, ClipboardRequest, and instant disconnect wakeup!
-    let offered_clipboard: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
-    let req_sess = session.clone();
-    let stream_ret_tx = ret_tx;
-    let disc_flag = peer_disconnected.clone();
-    let wake_ret = wake.clone();
-    let host_r = host.clone();
-    let waiters_r = telemetry_waiters.clone();
-    let snap_r = snapshot.clone();
-    let dims_cb = cbs.set_remote_dims.clone();
-    let offered_cb_req = offered_clipboard.clone();
-    let reader_task = tokio::spawn(async move {
-        while let Ok(msg) = ctrl_rx.recv().await {
-            match msg {
-                ControlMessage::TopologyUpdate(topo) => {
-                    let (w, h) = topo.bounding_size();
-                    dims_cb(w, h);
-                    let mut next = (*snap_r.load_full()).clone();
-                    next.remote_display_size = Some((w, h));
-                    next.remote_topology_generation = topo.generation;
-                    publish_snapshot(&snap_r, &host_r, next);
-                    host_r.on_log(&format!(
-                        "  [topology] remote display bounding={}x{} ({} displays, gen={})",
-                        w,
-                        h,
-                        topo.displays.len(),
-                        topo.generation
-                    ));
-                }
-                ControlMessage::FocusLeave {
-                    epoch,
-                    edge_normalized,
-                    applied_acc_x,
-                    applied_acc_y,
-                } => {
-                    let _ = stream_ret_tx.send(RemoteReturnSignal {
-                        epoch,
-                        edge_normalized: edge_normalized as f64,
-                        applied_acc_x,
-                        applied_acc_y,
-                        from_datagram: false,
-                    });
-                    wake_ret.notify_one();
-                }
-                ControlMessage::TelemetryReport(report) => {
-                    let mut next = (*snap_r.load_full()).clone();
-                    next.remote_telemetry = Some(report);
-                    snap_r.store(Arc::new(next));
-                    let waiters = std::mem::take(&mut *waiters_r.lock().await);
-                    for tx in waiters {
-                        let _ = tx.send(Some(report));
-                    }
-                }
-                ControlMessage::ClipboardRequest {
-                    offer_id,
-                    mime_type,
-                } => {
-                    if !enable_clipboard {
-                        host_r.on_log(&format!(
-                            "  [clipboard] denied request #{offer_id} (clipboard sharing disabled)"
-                        ));
-                        continue;
-                    }
-                    let matched = {
-                        let mut guard = offered_cb_req.lock().await;
-                        if guard
-                            .as_ref()
-                            .is_some_and(|(id, m)| *id == offer_id && m == &mime_type)
-                        {
-                            *guard = None;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if !matched {
-                        host_r.on_log(&format!(
-                            "  [clipboard] denied unmatched request #{offer_id} ({mime_type})"
-                        ));
-                        continue;
-                    }
-                    let mime_clone = mime_type.clone();
-                    if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || {
-                        let mut cb = native_clipboard();
-                        cb.read_bytes(&mime_clone)
-                    })
-                    .await
-                    {
-                        let _ = req_sess
-                            .send_clipboard_bulk(offer_id, &mime_type, &bytes)
-                            .await;
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Control stream closed -> signal disconnect and wake pump immediately!
-        disc_flag.store(true, Ordering::SeqCst);
-        wake_ret.notify_one();
-    });
+    // TelemetryReport, ClipboardRequest (non-blocking enqueue), and instant disconnect wakeup!
+    let reader_task = tokio::spawn(run_sender_control_reader(
+        ctrl_rx,
+        SenderControlCtx {
+            stream_ret_tx: ret_tx,
+            disc_flag: peer_disconnected.clone(),
+            wake: wake.clone(),
+            host: host.clone(),
+            telemetry_waiters: telemetry_waiters.clone(),
+            snapshot: snapshot.clone(),
+            dims_cb: cbs.set_remote_dims.clone(),
+            clipboard: clip_tx.clone(),
+        },
+    ));
 
     // Dedicated off-thread clipboard poller: NEVER blocks the real-time mouse/keyboard loop!
     let cb_task = if enable_clipboard {
         let cb_ctrl = ctrl_send_tx.clone();
         let snap_cb = snapshot.clone();
-        let offered_cb_poll = offered_clipboard.clone();
+        let clip_poll = clip_tx.clone();
+        let provider = clip_provider.clone();
         Some(tokio::spawn(async move {
-            let mut cb = native_clipboard();
             loop {
                 tokio::time::sleep(Duration::from_millis(750)).await;
-                let res = tokio::task::spawn_blocking(move || {
-                    let meta = cb.poll_change();
-                    (cb, meta)
-                })
-                .await;
-                let Ok((returned_cb, meta)) = res else {
+                if clip_poll.is_cancelled() {
+                    break;
+                }
+                let p = provider.clone();
+                let Ok(meta) =
+                    tokio::task::spawn_blocking(move || lock_provider(&p).poll_change()).await
+                else {
                     break;
                 };
-                cb = returned_cb;
-                if let Some(m) = meta {
+                if let Some(m) = meta
+                    && let Some(rec) = clip_poll.register_offer(&m)
+                {
                     let mut next = (*snap_cb.load_full()).clone();
                     next.clipboard_offers += 1;
                     snap_cb.store(Arc::new(next));
-                    *offered_cb_poll.lock().await =
-                        Some((m.change_id, m.mime_type.clone()));
                     let _ = cb_ctrl.send(ControlMessage::ClipboardOffer {
-                        offer_id: m.change_id,
-                        mime_type: m.mime_type,
+                        offer_id: rec.offer_id,
+                        mime_type: rec.mime_type,
                         size_bytes: m.size_bytes,
                     });
                 }
@@ -2252,6 +2253,9 @@ async fn run_sender_pump_core(
                             }
                         }
                         Some(EngineCommand::UpdateTopology(_)) => {}
+                        Some(EngineCommand::RevokeClipboard { reason }) => {
+                            clip_tx.cancel(reason);
+                        }
                     }
                 }
                 _ = session.closed() => {
@@ -2577,6 +2581,11 @@ async fn run_sender_pump_core(
         }
     }
 
+    // Cancel every queued/in-flight clipboard transfer immediately on disconnect/shutdown.
+    clip_tx.cancel(match exit_reason {
+        PumpExit::Shutdown => ClipboardCancelReason::Shutdown,
+        PumpExit::Disconnected => ClipboardCancelReason::Disconnect,
+    });
     reader_task.abort();
     reverse_dgram_task.abort();
     ctrl_writer_task.abort();
@@ -2603,6 +2612,216 @@ mod tests {
     use super::*;
     use crate::host::SilentHost;
     use plugged_in_protocol::{MouseAccumulator, hid};
+
+    mod clipboard_reader {
+        use super::*;
+        use crate::clipboard::test_support::{
+            FakeClipboard, TestTransport, copy, recording_observer, wait_until,
+        };
+        use crate::clipboard::{ClipboardTransferEvent, RequestDisposition};
+        use plugged_in_platform::traits::CLIPBOARD_MIME_TEXT_UTF8;
+
+        impl ControlMessageSource for mpsc::UnboundedReceiver<ControlMessage> {
+            fn next_message(&mut self) -> impl Future<Output = Option<ControlMessage>> + Send {
+                self.recv()
+            }
+        }
+
+        struct Harness {
+            msg_tx: mpsc::UnboundedSender<ControlMessage>,
+            ret_rx: mpsc::UnboundedReceiver<RemoteReturnSignal>,
+            dims: Arc<AtomicU64>,
+            waiters: Arc<Mutex<Vec<oneshot::Sender<Option<ReceiverTelemetry>>>>>,
+            snapshot: Arc<ArcSwap<EngineSnapshot>>,
+            disc: Arc<AtomicBool>,
+            reader: JoinHandle<()>,
+        }
+
+        fn spawn_reader(clipboard: Arc<ClipboardSenderSession>) -> Harness {
+            let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+            let (ret_tx, ret_rx) = mpsc::unbounded_channel();
+            let dims = Arc::new(AtomicU64::new(0));
+            let dims_c = dims.clone();
+            let waiters = Arc::new(Mutex::new(Vec::new()));
+            let snapshot = Arc::new(ArcSwap::from_pointee(EngineSnapshot::default()));
+            let disc = Arc::new(AtomicBool::new(false));
+            let reader = tokio::spawn(run_sender_control_reader(
+                msg_rx,
+                SenderControlCtx {
+                    stream_ret_tx: ret_tx,
+                    disc_flag: disc.clone(),
+                    wake: Arc::new(Notify::new()),
+                    host: Arc::new(SilentHost),
+                    telemetry_waiters: waiters.clone(),
+                    snapshot: snapshot.clone(),
+                    dims_cb: Arc::new(move |w, h| {
+                        dims_c.store((u64::from(w) << 32) | u64::from(h), Ordering::SeqCst);
+                    }),
+                    clipboard,
+                },
+            ));
+            Harness {
+                msg_tx,
+                ret_rx,
+                dims,
+                waiters,
+                snapshot,
+                disc,
+                reader,
+            }
+        }
+
+        #[tokio::test]
+        async fn clipboard_stalled_bulk_stream_never_delays_control_rpcs() {
+            let (transport, _in) = TestTransport::new(true);
+            let provider = shared_clipboard(Box::new(FakeClipboard::new()));
+            let (observer, events) = recording_observer();
+            let clip =
+                ClipboardSenderSession::spawn(transport.clone(), provider.clone(), true, observer);
+            let mut g = 0;
+            let meta = copy(&provider, &mut g, CLIPBOARD_MIME_TEXT_UTF8, b"big-payload");
+            clip.register_offer(&meta).unwrap();
+            let mut h = spawn_reader(clip.clone());
+
+            // Request the offer: the worker starts the bulk send, which stalls forever.
+            h.msg_tx
+                .send(ControlMessage::ClipboardRequest {
+                    offer_id: meta.change_id,
+                    mime_type: meta.mime_type.clone(),
+                })
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), transport.send_started.notified())
+                .await
+                .expect("bulk send must start");
+
+            // Concurrent control RPCs must all be processed promptly while bulk is stalled.
+            let (tel_tx, tel_rx) = oneshot::channel();
+            h.waiters.lock().await.push(tel_tx);
+            let report = ReceiverTelemetry {
+                held_keys: 3,
+                ..ReceiverTelemetry::default()
+            };
+            let t0 = Instant::now();
+            h.msg_tx
+                .send(ControlMessage::FocusEnter {
+                    epoch: 7,
+                    edge_normalized: 0.5,
+                })
+                .unwrap();
+            h.msg_tx.send(ControlMessage::TelemetryRequest).unwrap();
+            h.msg_tx
+                .send(ControlMessage::FocusLeave {
+                    epoch: 7,
+                    edge_normalized: 0.25,
+                    applied_acc_x: 1,
+                    applied_acc_y: 2,
+                })
+                .unwrap();
+            h.msg_tx
+                .send(ControlMessage::TopologyUpdate(DisplayTopology {
+                    generation: 4,
+                    displays: vec![DisplayRect {
+                        x: 0,
+                        y: 0,
+                        width: 2560,
+                        height: 1440,
+                        scale_milli: 1000,
+                    }],
+                }))
+                .unwrap();
+            h.msg_tx
+                .send(ControlMessage::TelemetryReport(report))
+                .unwrap();
+
+            let leave = h.ret_rx.recv().await.expect("FocusLeave dispatched");
+            assert_eq!(leave.epoch, 7);
+            assert!(!leave.from_datagram);
+            let got = tel_rx.await.unwrap().expect("TelemetryReport dispatched");
+            assert_eq!(got.held_keys, 3);
+            assert_eq!(h.dims.load(Ordering::SeqCst), (2560u64 << 32) | 1440);
+            assert_eq!(h.snapshot.load().remote_topology_generation, 4);
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(10),
+                "control RPCs delayed by stalled bulk stream: {elapsed:?}"
+            );
+            // The bulk stream is still stalled and nothing was delivered.
+            assert!(transport.sent().is_empty());
+            assert!(!clip.worker_finished());
+
+            // Revocation cancels the stalled transfer immediately; the reader keeps running.
+            let t1 = Instant::now();
+            clip.cancel(ClipboardCancelReason::Revocation);
+            assert!(wait_until(Duration::from_secs(1), || clip.worker_finished()).await);
+            assert!(t1.elapsed() < Duration::from_millis(100));
+            assert!(lock_events(&events).iter().any(|e| matches!(
+                e,
+                ClipboardTransferEvent::Cancelled {
+                    reason: Some(ClipboardCancelReason::Revocation),
+                    offer_id: Some(_)
+                }
+            )));
+            h.msg_tx
+                .send(ControlMessage::FocusLeave {
+                    epoch: 8,
+                    edge_normalized: 0.5,
+                    applied_acc_x: 0,
+                    applied_acc_y: 0,
+                })
+                .unwrap();
+            assert_eq!(h.ret_rx.recv().await.unwrap().epoch, 8);
+
+            // Disconnect: control stream closes -> reader exits and flags disconnect.
+            drop(h.msg_tx);
+            h.reader.await.unwrap();
+            assert!(h.disc.load(Ordering::SeqCst));
+        }
+
+        #[tokio::test]
+        async fn clipboard_control_reader_copy_a_offer_a_copy_b_request_a_sends_nothing() {
+            let (transport, _in) = TestTransport::new(false);
+            let provider = shared_clipboard(Box::new(FakeClipboard::new()));
+            let (observer, events) = recording_observer();
+            let clip =
+                ClipboardSenderSession::spawn(transport.clone(), provider.clone(), true, observer);
+            let h = spawn_reader(clip.clone());
+
+            let mut g = 0;
+            let offer_a = copy(&provider, &mut g, CLIPBOARD_MIME_TEXT_UTF8, b"copy-A");
+            clip.register_offer(&offer_a).unwrap();
+            let _ = copy(&provider, &mut g, CLIPBOARD_MIME_TEXT_UTF8, b"copy-B");
+            h.msg_tx
+                .send(ControlMessage::ClipboardRequest {
+                    offer_id: offer_a.change_id,
+                    mime_type: offer_a.mime_type.clone(),
+                })
+                .unwrap();
+            assert!(
+                wait_until(Duration::from_secs(2), || lock_events(&events).iter().any(|e| {
+                    matches!(e, ClipboardTransferEvent::StaleOffer { offer_id, .. } if *offer_id == offer_a.change_id)
+                }))
+                .await
+            );
+            assert!(transport.sent().is_empty(), "copy B must never be sent for offer A");
+            assert_eq!(
+                clip.handle_request(offer_a.change_id, &offer_a.mime_type),
+                RequestDisposition::Denied(crate::clipboard::ClipboardDenyReason::Unmatched)
+            );
+
+            // Credential rotation: in-flight work cancelled, later requests refused.
+            clip.cancel(ClipboardCancelReason::CredentialRotation);
+            let offer_c = copy(&provider, &mut g, CLIPBOARD_MIME_TEXT_UTF8, b"copy-C");
+            assert!(clip.register_offer(&offer_c).is_none());
+            assert!(wait_until(Duration::from_secs(1), || clip.worker_finished()).await);
+            assert!(transport.sent().is_empty());
+        }
+
+        fn lock_events(
+            events: &Arc<std::sync::Mutex<Vec<ClipboardTransferEvent>>>,
+        ) -> std::sync::MutexGuard<'_, Vec<ClipboardTransferEvent>> {
+            events.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
 
     #[tokio::test]
     async fn engine_loopback_virtual_precision_and_zero_stuck_keys() {

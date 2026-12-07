@@ -1,5 +1,9 @@
 //! Platform-agnostic traits for OS input injection, capture, clipboard, and display geometry.
 
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
 use plugged_in_protocol::{InputEvent, ReceiverKeyState};
 use thiserror::Error;
 
@@ -70,12 +74,56 @@ pub trait InputInjector: Send {
     }
 }
 
+/// Hard cap on any single clipboard payload read, sent, received, or applied (32 MiB).
+pub const MAX_CLIPBOARD_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+/// Canonical UTF-8 plain-text clipboard MIME type.
+pub const CLIPBOARD_MIME_TEXT_UTF8: &str = "text/plain;charset=utf-8";
+/// Canonical PNG image clipboard MIME type.
+pub const CLIPBOARD_MIME_PNG: &str = "image/png";
+/// Local file payload MIME type (bytes are the file contents; an optional `;name=<basename>`
+/// parameter carries the sanitized original file name).
+pub const CLIPBOARD_MIME_FILE: &str = "application/x-plugged-in-file";
+/// RFC 2483 URI list MIME type (treated as a local file payload on apply).
+pub const CLIPBOARD_MIME_URI_LIST: &str = "text/uri-list";
+
+/// Maximum encoded MIME string length accepted by the bulk transport header.
+const MAX_CLIPBOARD_MIME_LEN: usize = 256;
+
+/// Monotonic OS clipboard content generation.
+///
+/// On macOS this is `NSPasteboard.changeCount`; on Linux it is a per-provider counter bumped
+/// whenever the observed selection content changes. Every [`ClipboardMeta`] offer is bound to
+/// the exact generation it was observed at, and reads are revalidated against it so a later
+/// copy can never be transmitted in response to a request for an earlier offer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClipboardGeneration(pub u64);
+
+/// Failure modes for a generation-bound clipboard read.
+#[derive(Debug, Error)]
+pub enum ClipboardReadError {
+    /// The OS clipboard changed since the offer was made (or during the read).
+    #[error("stale clipboard generation (expected {expected:?}, observed {observed:?})")]
+    StaleGeneration {
+        expected: ClipboardGeneration,
+        observed: ClipboardGeneration,
+    },
+    /// The payload exceeds [`MAX_CLIPBOARD_PAYLOAD_BYTES`].
+    #[error("clipboard payload of {size_bytes}B exceeds {max_bytes}B cap")]
+    PayloadTooLarge { size_bytes: usize, max_bytes: usize },
+    /// Underlying platform failure.
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
+}
+
 /// Lazy metadata-first clipboard metadata offer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardMeta {
     pub change_id: u64,
     pub mime_type: String,
     pub size_bytes: u64,
+    /// Exact OS clipboard generation this offer was observed at.
+    pub generation: ClipboardGeneration,
 }
 
 /// Lazy clipboard provider: polls cheap change metadata and only reads/writes bytes on paste.
@@ -86,6 +134,308 @@ pub trait ClipboardProvider: Send {
     fn read_bytes(&mut self, mime_type: &str) -> Result<Vec<u8>, PlatformError>;
     /// Write bytes received from a remote peer into the local clipboard.
     fn write_bytes(&mut self, mime_type: &str, data: &[u8]) -> Result<(), PlatformError>;
+
+    /// Current OS clipboard generation (providers without generation tracking report `0`).
+    fn current_generation(&mut self) -> ClipboardGeneration {
+        ClipboardGeneration(0)
+    }
+
+    /// Read the payload for `mime_type` ONLY if the clipboard is still at `expected` both
+    /// before and after the read, and the payload fits [`MAX_CLIPBOARD_PAYLOAD_BYTES`].
+    ///
+    /// Bytes read across a generation change are discarded and never returned.
+    fn read_bytes_for_generation(
+        &mut self,
+        mime_type: &str,
+        expected: ClipboardGeneration,
+    ) -> Result<Vec<u8>, ClipboardReadError> {
+        let gen_before = self.current_generation();
+        if gen_before != expected {
+            return Err(ClipboardReadError::StaleGeneration {
+                expected,
+                observed: gen_before,
+            });
+        }
+        let bytes = self.read_bytes(mime_type)?;
+        check_payload_size(bytes.len())?;
+        let gen_after = self.current_generation();
+        if gen_after != expected {
+            return Err(ClipboardReadError::StaleGeneration {
+                expected,
+                observed: gen_after,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Remove any staged temp files this provider materialized (called on disconnect,
+    /// revocation, credential rotation, and shutdown).
+    fn cleanup_staged_files(&mut self) {}
+}
+
+/// Reject payloads larger than [`MAX_CLIPBOARD_PAYLOAD_BYTES`].
+pub fn check_payload_size(size_bytes: usize) -> Result<(), ClipboardReadError> {
+    if size_bytes > MAX_CLIPBOARD_PAYLOAD_BYTES {
+        return Err(ClipboardReadError::PayloadTooLarge {
+            size_bytes,
+            max_bytes: MAX_CLIPBOARD_PAYLOAD_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// `PlatformError` for a payload that exceeds [`MAX_CLIPBOARD_PAYLOAD_BYTES`] on the write path.
+pub fn payload_too_large_error(size_bytes: usize) -> PlatformError {
+    PlatformError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("clipboard payload of {size_bytes}B exceeds {MAX_CLIPBOARD_PAYLOAD_BYTES}B cap"),
+    ))
+}
+
+impl From<ClipboardReadError> for PlatformError {
+    fn from(e: ClipboardReadError) -> Self {
+        match e {
+            ClipboardReadError::Platform(p) => p,
+            ClipboardReadError::PayloadTooLarge { size_bytes, .. } => {
+                payload_too_large_error(size_bytes)
+            }
+            stale @ ClipboardReadError::StaleGeneration { .. } => {
+                PlatformError::Unavailable(stale.to_string())
+            }
+        }
+    }
+}
+
+/// `true` for any `text/plain` MIME type (with or without parameters).
+pub fn is_text_mime(mime_type: &str) -> bool {
+    mime_essence(mime_type).eq_ignore_ascii_case("text/plain")
+}
+
+/// `true` for local-file payload MIME types ([`CLIPBOARD_MIME_FILE`] / [`CLIPBOARD_MIME_URI_LIST`]).
+pub fn is_file_mime(mime_type: &str) -> bool {
+    let essence = mime_essence(mime_type);
+    essence.eq_ignore_ascii_case(CLIPBOARD_MIME_FILE)
+        || essence.eq_ignore_ascii_case(CLIPBOARD_MIME_URI_LIST)
+}
+
+/// `true` for any `image/*` MIME type.
+pub fn is_image_mime(mime_type: &str) -> bool {
+    mime_essence(mime_type)
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("image/"))
+}
+
+/// MIME type without parameters (`"text/plain;charset=utf-8"` -> `"text/plain"`).
+pub fn mime_essence(mime_type: &str) -> &str {
+    mime_type.split(';').next().unwrap_or("").trim()
+}
+
+/// Build a [`CLIPBOARD_MIME_FILE`] MIME string carrying a sanitized `name` parameter that
+/// always fits the 256-byte bulk transport MIME header limit.
+pub fn file_mime_with_name(name: &str) -> String {
+    let budget = MAX_CLIPBOARD_MIME_LEN - CLIPBOARD_MIME_FILE.len() - ";name=".len();
+    let safe = sanitize_staged_file_name(name, budget);
+    format!("{CLIPBOARD_MIME_FILE};name={safe}")
+}
+
+/// Extract the sanitized `name` parameter from a file payload MIME string, if any.
+pub fn file_name_from_mime(mime_type: &str) -> Option<String> {
+    mime_type.split(';').skip(1).find_map(|param| {
+        let (k, v) = param.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("name")
+            .then(|| sanitize_staged_file_name(v.trim().trim_matches('"'), 128))
+    })
+}
+
+/// Default staging file name for an inbound payload of `mime_type`.
+pub fn default_staged_name(mime_type: &str) -> String {
+    if let Some(name) = file_name_from_mime(mime_type) {
+        return name;
+    }
+    let essence = mime_essence(mime_type).to_ascii_lowercase();
+    match essence.as_str() {
+        "image/png" => "image.png".into(),
+        "image/jpeg" | "image/jpg" => "image.jpg".into(),
+        "image/gif" => "image.gif".into(),
+        "image/tiff" => "image.tiff".into(),
+        "image/webp" => "image.webp".into(),
+        "image/heic" => "image.heic".into(),
+        e if e.starts_with("image/") => "image.bin".into(),
+        _ => "clipboard-file".into(),
+    }
+}
+
+/// Reduce an untrusted file name to a safe single path component.
+///
+/// Strips any directory components (`/`, `\`), control characters, leading dots (no hidden
+/// files, no `.`/`..`), and anything outside a conservative portable charset; clamps the byte
+/// length while preserving the extension. Never returns an empty string.
+pub fn sanitize_staged_file_name(preferred_name: &str, max_len: usize) -> String {
+    let base = preferred_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let mut out: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '+' | '(' | ')') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = out.trim_start_matches(['.', ' ']).trim_end_matches(['.', ' ']);
+    out = trimmed.to_string();
+    if out.is_empty() || out.chars().all(|c| c == '_') {
+        out = "clipboard".into();
+    }
+    let max_len = max_len.max(8);
+    if out.len() > max_len {
+        let (stem, ext) = split_stem_ext(&out);
+        let ext = if ext.len() + 2 < max_len { ext } else { "" };
+        let keep = max_len - ext.len() - usize::from(!ext.is_empty());
+        let stem: String = stem.chars().take(keep).collect();
+        out = if ext.is_empty() {
+            stem
+        } else {
+            format!("{stem}.{ext}")
+        };
+    }
+    out
+}
+
+fn split_stem_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i + 1..]),
+        _ => (name, ""),
+    }
+}
+
+/// Create `dir` (and parents) as a private `0o700` directory owned by the current user,
+/// refusing symlinks and non-directories.
+pub fn ensure_private_staging_dir(dir: &Path) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if !dir.exists() {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(PlatformError::PermissionDenied(format!(
+                "refusing non-directory or symlink clipboard staging path {}",
+                dir.display()
+            )));
+        }
+        // SAFETY: `geteuid()` is an always-successful, thread-safe POSIX call with no arguments.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(PlatformError::PermissionDenied(format!(
+                "clipboard staging dir {} owned by uid {}, expected {euid}",
+                dir.display(),
+                meta.uid()
+            )));
+        }
+        if meta.mode() & 0o777 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Maximum numeric collision suffix tried before giving up.
+const MAX_STAGING_COLLISIONS: u32 = 10_000;
+
+/// Materialize `bytes` into a new private file inside `staging_dir`.
+///
+/// - `staging_dir` is created/verified as a private `0o700` directory.
+/// - `preferred_name` is sanitized to a single safe component (no path traversal).
+/// - The file is opened with `create_new(true)` and mode `0o600`, so an existing file is
+///   NEVER opened or overwritten; collisions retry `name-1.ext`, `name-2.ext`, ...
+/// - Any partially written file is unlinked if the write fails.
+pub fn materialize_staged_file(
+    staging_dir: &Path,
+    preferred_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, PlatformError> {
+    if bytes.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {
+        return Err(payload_too_large_error(bytes.len()));
+    }
+    let (path, mut file) = create_staged_file(staging_dir, preferred_name)?;
+    let res = file.write_all(bytes).and_then(|()| file.flush());
+    if let Err(e) = res {
+        drop(file);
+        remove_staged_file(&path);
+        return Err(e.into());
+    }
+    Ok(path)
+}
+
+/// Exclusively create (never overwrite) a new private `0o600` staging file and return it open
+/// for writing. Callers own unlinking it on failure.
+pub fn create_staged_file(
+    staging_dir: &Path,
+    preferred_name: &str,
+) -> Result<(PathBuf, fs::File), PlatformError> {
+    ensure_private_staging_dir(staging_dir)?;
+    let name = sanitize_staged_file_name(preferred_name, 128);
+    let (stem, ext) = split_stem_ext(&name);
+    for i in 0..MAX_STAGING_COLLISIONS {
+        let candidate = match (i, ext.is_empty()) {
+            (0, _) => name.clone(),
+            (_, true) => format!("{stem}-{i}"),
+            (_, false) => format!("{stem}-{i}.{ext}"),
+        };
+        let path = staging_dir.join(candidate);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(PlatformError::Unavailable(format!(
+        "no free clipboard staging name for {name} in {}",
+        staging_dir.display()
+    )))
+}
+
+/// Best-effort unlink of a staged file (ignores `NotFound`).
+pub fn remove_staged_file(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+/// Read a local regular file, refusing anything larger than [`MAX_CLIPBOARD_PAYLOAD_BYTES`]
+/// without ever buffering more than `cap + 1` bytes.
+pub fn read_file_capped(path: &Path) -> Result<Vec<u8>, ClipboardReadError> {
+    let meta = fs::metadata(path).map_err(PlatformError::from)?;
+    if !meta.is_file() {
+        return Err(PlatformError::Unavailable(format!(
+            "clipboard file URL is not a regular file: {}",
+            path.display()
+        ))
+        .into());
+    }
+    check_payload_size(usize::try_from(meta.len()).unwrap_or(usize::MAX))?;
+    let file = fs::File::open(path).map_err(PlatformError::from)?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_CLIPBOARD_PAYLOAD_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(PlatformError::from)?;
+    check_payload_size(buf.len())?;
+    Ok(buf)
 }
 
 /// Real OS-level synthetic mouse/keyboard driver used by automated E2E tests and
@@ -137,5 +487,200 @@ impl InputInjector for NoopInjector {
 
     fn warp_normalized(&mut self, _norm_x: f64, _norm_y: f64) -> Result<(), PlatformError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod clipboard_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Self-cleaning unique temp dir for tests (no external `tempfile` dependency).
+    pub(crate) struct TestDir(pub PathBuf);
+
+    impl TestDir {
+        pub(crate) fn new(tag: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "plugged-in-clip-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Fake provider whose generation bumps on every `copy()`, optionally mid-read.
+    struct FakeClipboard {
+        generation: u64,
+        bytes: Vec<u8>,
+        mutate_during_read: Option<Vec<u8>>,
+    }
+
+    impl ClipboardProvider for FakeClipboard {
+        fn poll_change(&mut self) -> Option<ClipboardMeta> {
+            None
+        }
+        fn read_bytes(&mut self, _mime: &str) -> Result<Vec<u8>, PlatformError> {
+            let out = self.bytes.clone();
+            if let Some(next) = self.mutate_during_read.take() {
+                self.bytes = next;
+                self.generation += 1;
+            }
+            Ok(out)
+        }
+        fn write_bytes(&mut self, _mime: &str, data: &[u8]) -> Result<(), PlatformError> {
+            self.bytes = data.to_vec();
+            self.generation += 1;
+            Ok(())
+        }
+        fn current_generation(&mut self) -> ClipboardGeneration {
+            ClipboardGeneration(self.generation)
+        }
+    }
+
+    #[test]
+    fn clipboard_generation_bound_read_rejects_copy_b_after_offer_a() {
+        let mut cb = FakeClipboard {
+            generation: 1,
+            bytes: b"A".to_vec(),
+            mutate_during_read: None,
+        };
+        let offer_a = cb.current_generation();
+        cb.write_bytes(CLIPBOARD_MIME_TEXT_UTF8, b"B").unwrap();
+        let err = cb
+            .read_bytes_for_generation(CLIPBOARD_MIME_TEXT_UTF8, offer_a)
+            .unwrap_err();
+        assert!(matches!(err, ClipboardReadError::StaleGeneration { expected, observed }
+            if expected == offer_a && observed == ClipboardGeneration(2)));
+    }
+
+    #[test]
+    fn clipboard_generation_bound_read_rejects_mutation_during_read() {
+        let mut cb = FakeClipboard {
+            generation: 7,
+            bytes: b"A".to_vec(),
+            mutate_during_read: Some(b"B".to_vec()),
+        };
+        let err = cb
+            .read_bytes_for_generation(CLIPBOARD_MIME_TEXT_UTF8, ClipboardGeneration(7))
+            .unwrap_err();
+        assert!(matches!(err, ClipboardReadError::StaleGeneration { .. }));
+        // Matching generation with no mutation succeeds.
+        let ok = cb
+            .read_bytes_for_generation(CLIPBOARD_MIME_TEXT_UTF8, ClipboardGeneration(8))
+            .unwrap();
+        assert_eq!(ok, b"B");
+    }
+
+    #[test]
+    fn clipboard_generation_bound_read_rejects_oversized_payload() {
+        let mut cb = FakeClipboard {
+            generation: 1,
+            bytes: vec![0u8; MAX_CLIPBOARD_PAYLOAD_BYTES + 1],
+            mutate_during_read: None,
+        };
+        let err = cb
+            .read_bytes_for_generation("application/octet-stream", ClipboardGeneration(1))
+            .unwrap_err();
+        assert!(matches!(err, ClipboardReadError::PayloadTooLarge { size_bytes, .. }
+            if size_bytes == MAX_CLIPBOARD_PAYLOAD_BYTES + 1));
+    }
+
+    #[test]
+    fn clipboard_staging_collisions_never_overwrite_existing_files() {
+        let dir = TestDir::new("collide");
+        ensure_private_staging_dir(&dir.0).unwrap();
+        let original = dir.0.join("image.png");
+        fs::write(&original, b"SENTINEL").unwrap();
+
+        let p1 = materialize_staged_file(&dir.0, "image.png", b"new-1").unwrap();
+        let p2 = materialize_staged_file(&dir.0, "image.png", b"new-2").unwrap();
+        assert_eq!(p1, dir.0.join("image-1.png"));
+        assert_eq!(p2, dir.0.join("image-2.png"));
+        assert_eq!(fs::read(&original).unwrap(), b"SENTINEL");
+        assert_eq!(fs::read(&p1).unwrap(), b"new-1");
+        assert_eq!(fs::read(&p2).unwrap(), b"new-2");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "staged file must be private");
+            let dmode = fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dmode, 0o700, "staging dir must be private");
+        }
+    }
+
+    #[test]
+    fn clipboard_staging_sanitizes_path_traversal() {
+        let dir = TestDir::new("traversal");
+        for evil in ["../../etc/passwd", "/abs/evil.txt", "..\\..\\win.ini", "..", ".hidden", ""] {
+            let p = materialize_staged_file(&dir.0, evil, b"x").unwrap();
+            assert_eq!(p.parent().unwrap(), dir.0.as_path(), "escaped staging dir: {evil:?}");
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(!name.starts_with('.'), "hidden/dot name for {evil:?}: {name}");
+        }
+        assert_eq!(sanitize_staged_file_name("../../etc/passwd", 128), "passwd");
+        assert_eq!(sanitize_staged_file_name("a b/c;d.txt", 128), "c_d.txt");
+        let long = format!("{}.png", "x".repeat(400));
+        let s = sanitize_staged_file_name(&long, 64);
+        assert!(s.len() <= 64 && s.ends_with(".png"), "{s}");
+    }
+
+    #[test]
+    fn clipboard_staging_rejects_oversized_and_symlinked_dirs() {
+        let dir = TestDir::new("oversize");
+        let big = vec![0u8; MAX_CLIPBOARD_PAYLOAD_BYTES + 1];
+        assert!(materialize_staged_file(&dir.0, "big.bin", &big).is_err());
+        assert!(
+            !dir.0.exists() || fs::read_dir(&dir.0).unwrap().next().is_none(),
+            "oversized payload must leave no partial file"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = TestDir::new("symlink-target");
+            fs::create_dir_all(&target.0).unwrap();
+            let link = TestDir::new("symlink");
+            std::os::unix::fs::symlink(&target.0, &link.0).unwrap();
+            assert!(materialize_staged_file(&link.0, "a.txt", b"x").is_err());
+            let _ = fs::remove_file(&link.0);
+        }
+    }
+
+    #[test]
+    fn clipboard_file_mime_name_round_trip_fits_header() {
+        let m = file_mime_with_name("../report final.pdf");
+        assert!(m.len() <= MAX_CLIPBOARD_MIME_LEN);
+        assert!(is_file_mime(&m));
+        assert_eq!(file_name_from_mime(&m).as_deref(), Some("report final.pdf"));
+        let huge = file_mime_with_name(&"y".repeat(1000));
+        assert!(huge.len() <= MAX_CLIPBOARD_MIME_LEN);
+        assert!(is_text_mime(CLIPBOARD_MIME_TEXT_UTF8));
+        assert!(is_image_mime("IMAGE/PNG"));
+        assert_eq!(default_staged_name("image/png"), "image.png");
+    }
+
+    #[test]
+    fn clipboard_read_file_capped_rejects_oversize() {
+        let dir = TestDir::new("capped");
+        ensure_private_staging_dir(&dir.0).unwrap();
+        let p = dir.0.join("big.bin");
+        let f = fs::File::create(&p).unwrap();
+        f.set_len(MAX_CLIPBOARD_PAYLOAD_BYTES as u64 + 1).unwrap();
+        assert!(matches!(
+            read_file_capped(&p),
+            Err(ClipboardReadError::PayloadTooLarge { .. })
+        ));
+        fs::write(&p, b"ok").unwrap();
+        assert_eq!(read_file_capped(&p).unwrap(), b"ok");
     }
 }
