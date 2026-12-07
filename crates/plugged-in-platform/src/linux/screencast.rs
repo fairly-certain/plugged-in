@@ -179,7 +179,7 @@ async fn run_screencast_session(
     mode: ScreenCastMode,
     hide_cursor: bool,
     ready_tx: mpsc::Sender<Result<PipeWireStreamInfo, PlatformError>>,
-    stop_rx: tokio::sync::oneshot::Receiver<()>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     let setup = async {
         let portal = Screencast::new().await.map_err(|e| {
@@ -262,11 +262,24 @@ async fn run_screencast_session(
         };
 
         if let Some(new_tok) = started.restore_token() {
+            use std::io::Write;
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
             if let Some(parent) = token_file.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent);
             }
             let tmp = token_file.with_extension("tmp");
-            if std::fs::write(&tmp, new_tok).is_ok() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)
+                && f.write_all(new_tok.as_bytes()).is_ok()
+            {
                 let _ = std::fs::rename(&tmp, &token_file);
             }
         }
@@ -298,18 +311,23 @@ async fn run_screencast_session(
                 cursor_metadata,
             },
         ))
-    }
-    .await;
+    };
 
-    match setup {
-        Ok((session, info)) => {
+    let setup_res = tokio::select! {
+        res = setup => Some(res),
+        _ = &mut stop_rx => None,
+    };
+
+    match setup_res {
+        Some(Ok((session, info))) => {
             let _ = ready_tx.send(Ok(info));
             // Keep D-Bus portal session open until `LinuxScreenCastSession::drop` fires `stop_rx`.
             let _ = stop_rx.await;
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), session.close()).await;
         }
-        Err(e) => {
+        Some(Err(e)) => {
             let _ = ready_tx.send(Err(e));
         }
+        None => {}
     }
 }

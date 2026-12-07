@@ -583,7 +583,8 @@ impl MacHevcEncoder {
         // Empirical M3 Pro finding: `RealTime = false` + `MaximizePowerEfficiency = false` +
         // `PrioritizeEncodingSpeedOverQuality = true` runs the hardware Media Engine at full
         // burst clock (6.04ms P50 / 6.66ms P95) instead of pacing down to save power.
-        let bitrate_num = cf_number_i32(config.target_bitrate_bps as i32);
+        let clamped_bps = config.target_bitrate_bps.clamp(750_000, 120_000_000);
+        let bitrate_num = cf_number_i32(clamped_bps as i32);
         let _bitrate_guard = CfGuard(bitrate_num.cast());
         let fps_num = cf_number_i32(config.fps as i32);
         let _fps_guard = CfGuard(fps_num.cast());

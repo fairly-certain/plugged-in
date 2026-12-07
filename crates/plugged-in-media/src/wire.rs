@@ -117,22 +117,27 @@ impl CursorDatagram {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CursorDatagramFilter {
     last_stream_gen: u32,
+    last_epoch: u32,
     last_seq: u32,
     initialized: bool,
 }
 
 impl CursorDatagramFilter {
     /// Returns `true` if `pkt` is newer than previously accepted cursor state (ignores stale
-    /// reordered UDP/QUIC datagrams while allowing `stream_gen` resets).
+    /// reordered UDP/QUIC datagrams while allowing `stream_gen` or `epoch` advances).
     #[inline]
     pub fn accept(&mut self, pkt: CursorDatagram) -> bool {
-        if !self.initialized || pkt.stream_gen > self.last_stream_gen {
+        if !self.initialized
+            || pkt.stream_gen > self.last_stream_gen
+            || (pkt.stream_gen == self.last_stream_gen && pkt.epoch > self.last_epoch)
+        {
             self.initialized = true;
             self.last_stream_gen = pkt.stream_gen;
+            self.last_epoch = pkt.epoch;
             self.last_seq = pkt.seq;
             return true;
         }
-        if pkt.stream_gen < self.last_stream_gen {
+        if pkt.stream_gen < self.last_stream_gen || pkt.epoch < self.last_epoch {
             return false;
         }
         // Wrapping serial number comparison (RFC 1982).
@@ -268,9 +273,10 @@ pub fn slice_encoded_frame_cb<F>(
         .max(VIDEO_SLICE_HDR_LEN + 64);
     let max_payload = max_dgram - VIDEO_SLICE_HDR_LEN;
 
+    let group = cfg.fec_group_size.min(255);
     let data_slices = wire.len().div_ceil(max_payload).max(1);
-    let fec_slices = if cfg.fec_group_size > 0 && data_slices > 0 {
-        data_slices.div_ceil(cfg.fec_group_size)
+    let fec_slices = if group > 0 && data_slices > 0 {
+        data_slices.div_ceil(group)
     } else {
         0
     };
@@ -282,10 +288,9 @@ pub fn slice_encoded_frame_cb<F>(
     if frame.param_sets.as_ref().is_some_and(|ps| !ps.is_empty()) {
         flags |= FLAG_HAS_PARAM_SETS;
     }
-    flags = pack_fec_group_flag(flags, cfg.fec_group_size);
+    flags = pack_fec_group_flag(flags, group);
 
     let mut hdr_bytes = [0u8; VIDEO_SLICE_HDR_LEN];
-    let group = cfg.fec_group_size;
     let mut parity = if fec_slices > 0 {
         vec![0u8; max_payload]
     } else {
@@ -463,14 +468,21 @@ impl InFlightFrame {
     }
 
     fn assemble(&self) -> Result<EncodedFrame, MediaError> {
-        let mut wire = Vec::with_capacity(self.header.frame_byte_len as usize);
+        let expected_len = self.header.frame_byte_len as usize;
+        let mut wire = Vec::with_capacity(expected_len);
         for slot in &self.data {
             let Some(bytes) = slot else {
                 return Err(MediaError::InvalidBitstream("incomplete frame assembly".into()));
             };
             wire.extend_from_slice(bytes);
         }
-        wire.truncate(self.header.frame_byte_len as usize);
+        if wire.len() != expected_len {
+            return Err(MediaError::InvalidBitstream(format!(
+                "assembled length {} != declared frame_byte_len {}",
+                wire.len(),
+                expected_len
+            )));
+        }
         EncodedFrame::from_wire_payload(
             self.header.frame_id,
             self.header.capture_ts_us,
@@ -498,6 +510,10 @@ impl Default for FrameReassembler {
         Self::new(4)
     }
 }
+
+/// Hard cap on slices per frame and assembled AU size to prevent hostile allocation DoS.
+const MAX_SLICES_PER_FRAME: u32 = 4096;
+const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 
 impl FrameReassembler {
     pub fn new(max_in_flight: usize) -> Self {
@@ -534,7 +550,13 @@ impl FrameReassembler {
         let Some(hdr) = VideoSliceHeader::decode(&datagram) else {
             return Ok(None);
         };
-        if hdr.data_slices == 0 || hdr.slice_idx >= hdr.data_slices + hdr.fec_slices {
+        let total_slices = u32::from(hdr.data_slices) + u32::from(hdr.fec_slices);
+        if hdr.data_slices == 0
+            || total_slices > MAX_SLICES_PER_FRAME
+            || hdr.frame_byte_len == 0
+            || hdr.frame_byte_len > MAX_FRAME_BYTES
+            || u32::from(hdr.slice_idx) >= total_slices
+        {
             return Ok(None);
         }
         if let Some(last) = self.last_completed_frame
@@ -549,10 +571,18 @@ impl FrameReassembler {
             self.stats.parity_slices_received += 1;
         }
 
-        // Infer slot length from any non-final data slice or parity slice.
+        // Infer uniform slot length ONLY from a guaranteed full-size slice:
+        // - single-slice frame -> exact `frame_byte_len`
+        // - any non-final data slice (`slice_idx < data_slices - 1`)
+        // - any non-final parity group (`parity_idx + 1 < fec_slices`) — NEVER the tail parity
+        //   slice, which may cover only a short 1-byte final data slice!
         let inferred_slot_len = if hdr.data_slices == 1 {
             hdr.frame_byte_len as usize
-        } else if hdr.slice_idx < hdr.data_slices - 1 || hdr.is_parity() {
+        } else if (!hdr.is_parity() && hdr.slice_idx < hdr.data_slices - 1)
+            || (hdr.is_parity()
+                && hdr.fec_slices > 1
+                && (hdr.slice_idx - hdr.data_slices) + 1 < hdr.fec_slices)
+        {
             payload.len()
         } else {
             0
@@ -563,7 +593,18 @@ impl FrameReassembler {
             .entry(hdr.frame_id)
             .or_insert_with(|| InFlightFrame::new(hdr, inferred_slot_len));
 
-        if entry.slot_len == 0 && inferred_slot_len > 0 {
+        // Require frame-wide header invariants to match the first accepted slice before indexing.
+        if entry.header.data_slices != hdr.data_slices
+            || entry.header.fec_slices != hdr.fec_slices
+            || entry.header.frame_byte_len != hdr.frame_byte_len
+            || entry.header.flags != hdr.flags
+            || entry.header.width != hdr.width
+            || entry.header.height != hdr.height
+        {
+            return Ok(None);
+        }
+
+        if inferred_slot_len > entry.slot_len {
             entry.slot_len = inferred_slot_len;
         }
 
@@ -814,5 +855,48 @@ mod tests {
         assert!(filter.accept(CursorDatagram::from_norm(3, 5, 1, 77, false, 0.0, 0.0)));
         // Older stream_gen rejected.
         assert!(!filter.accept(CursorDatagram::from_norm(2, 5, 99, 77, true, 0.5, 0.5)));
+        // Epoch advance within same stream_gen resets seq cleanly.
+        assert!(filter.accept(CursorDatagram::from_norm(3, 6, 0, 77, true, 0.5, 0.5)));
+    }
+
+    #[test]
+    fn reassembler_rejects_u16_overflow_inconsistent_headers_and_tail_parity_first() {
+        let mut reasm = FrameReassembler::default();
+
+        // 1. Hostile u16 overflow header (`data_slices = 0xFFFF, fec_slices = 1`) must not panic.
+        let mut bad = [0u8; VIDEO_SLICE_HDR_LEN + 8];
+        VideoSliceHeader {
+            frame_id: 1,
+            capture_ts_us: 1,
+            slice_idx: 0,
+            data_slices: u16::MAX,
+            fec_slices: 1,
+            flags: 0,
+            frame_byte_len: 100,
+            width: 1920,
+            height: 1080,
+        }
+        .encode((&mut bad[..VIDEO_SLICE_HDR_LEN]).try_into().unwrap());
+        assert!(reasm.push_datagram(&bad).unwrap().is_none());
+
+        // 2. Tail-parity-first 17-slice / group-8 recovery (1-byte final slice) must NOT corrupt
+        //    recovered slice 0!
+        let frame = sample_frame(10, 18_425, true);
+        let slices = slice_encoded_frame(&frame, 1200, SliceConfig { fec_group_size: 8 });
+        let last_parity = slices.last().unwrap().clone();
+        // Deliver tail parity first, drop data slice 0, deliver remaining slices.
+        assert!(reasm.push_datagram_bytes(last_parity).unwrap().is_none());
+        let mut out = None;
+        for s in &slices[..slices.len() - 1] {
+            let h = VideoSliceHeader::decode(s).unwrap();
+            if h.slice_idx == 0 {
+                continue;
+            }
+            if let Some(f) = reasm.push_datagram_bytes(s.clone()).unwrap() {
+                out = Some(f);
+            }
+        }
+        let rec = out.expect("17-slice tail-parity-first must recover byte-exact");
+        assert_eq!(rec.hvcc_payload, frame.hvcc_payload);
     }
 }

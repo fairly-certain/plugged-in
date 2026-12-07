@@ -101,13 +101,18 @@ pub struct CursorShapeData {
 }
 
 impl CursorShapeData {
-    /// Returns `true` when dimensions are within `1..=MAX_CURSOR_DIM` and pixel buffer length
-    /// matches `width * height * 4`.
+    /// Returns `true` when dimensions are within `1..=MAX_CURSOR_DIM`, scale is non-zero,
+    /// hotspot lies within cursor bounds, and pixel buffer length matches `width * height * 4`.
     pub fn is_valid(&self) -> bool {
         self.width >= 1
             && self.height >= 1
             && self.width <= MAX_CURSOR_DIM
             && self.height <= MAX_CURSOR_DIM
+            && self.scale_milli >= 1
+            && self.hotspot_x >= 0
+            && self.hotspot_y >= 0
+            && (self.hotspot_x as u16) <= self.width
+            && (self.hotspot_y as u16) <= self.height
             && self.premultiplied_rgba.len()
                 == (self.width as usize) * (self.height as usize) * 4
     }
@@ -242,6 +247,12 @@ mod tests {
         let mut oversized = shape.clone();
         oversized.width = MAX_CURSOR_DIM + 1;
         assert!(!oversized.is_valid());
+        let mut bad_scale = shape.clone();
+        bad_scale.scale_milli = 0;
+        assert!(!bad_scale.is_valid());
+        let mut bad_hotspot = shape.clone();
+        bad_hotspot.hotspot_x = 99;
+        assert!(!bad_hotspot.is_valid());
 
         for msg in [
             ControlMessage::CursorShape(shape),

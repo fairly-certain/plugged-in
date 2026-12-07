@@ -155,15 +155,24 @@ where
         self.latest.load_full()
     }
 
-    /// Clear the coalescing flag and return `(latest_snapshot, recent_logs)` for UI folding.
+    /// Clear the coalescing flag and return `(latest_snapshot, log_window)` for UI folding.
+    ///
+    /// Note: `log_window` returns the bounded rolling window of up to `max_logs` recent lines
+    /// (replace-window semantics, not destructive consume). Callers whose `notify` schedules an
+    /// asynchronous UI task must ensure every notification eventually leads to a `drain()` or
+    /// `pending.swap(false, AcqRel)` clear.
     pub fn drain(&self) -> (Arc<EngineSnapshot>, Vec<String>) {
-        self.pending.store(false, Ordering::Release);
+        // Use AcqRel RMW so the clear forms a strict release-acquire edge with producer
+        // `swap(true, AcqRel)` before reading `latest` and `logs`.
+        let _ = self.pending.swap(false, Ordering::AcqRel);
         let snap = self.latest.load_full();
         let logs = self
             .logs
             .lock()
-            .map(|q| q.iter().cloned().collect())
-            .unwrap_or_default();
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
         (snap, logs)
     }
 

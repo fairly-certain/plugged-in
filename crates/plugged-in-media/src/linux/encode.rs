@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +40,8 @@ pub struct LinuxVaapiHevcEncoder {
     appsrc: Option<*mut c_void>,
     vaenc: *mut c_void,
     appsink: *mut c_void,
+    /// Retained PipeWire portal `OwnedFd` kept alive until after `STATE_NULL` + pipeline unref.
+    _pipewire_fd: Option<OwnedFd>,
     stop_flag: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
     rx: mpsc::Receiver<Result<EncodedFrame, MediaError>>,
@@ -102,20 +104,20 @@ impl LinuxVaapiHevcEncoder {
                 None,
             ),
             LinuxEncoderSource::PipeWire { fd, node_id } => {
-                // Keep `fd` owned until `parse_launch` succeeds so setup errors never leak it.
-                // Negotiate target rate/dimensions directly at `pipewiresrc` before `vapostproc`.
+                // Keep `fd` owned in `_pipewire_fd` until after `STATE_NULL` + pipeline unref so
+                // `pipewiresrc` never leaks the PipeWire remote descriptor.
+                // Do NOT insert bare `video/x-raw` caps after `pipewiresrc`, as empty caps features
+                // exclude `memory:DMABuf` negotiation into `vapostproc`.
                 let raw_fd = fd.as_raw_fd();
                 (
                     format!(
                         "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 \
-                         ! video/x-raw,framerate={}/1 \
                          ! vapostproc \
                          ! video/x-raw,format=NV12,width={},height={},colorimetry=bt709 \
                          ! vah265enc name=vaenc b-frames=0 rate-control=cbr bitrate={} key-int-max={} ref-frames=1 aud=true \
                          ! h265parse config-interval=-1 \
                          ! video/x-h265,stream-format=byte-stream,alignment=au \
                          ! appsink name=sink sync=false drop=true max-buffers=2",
-                        cfg.fps.max(30),
                         cfg.width,
                         cfg.height,
                         bitrate_kbps,
@@ -128,10 +130,6 @@ impl LinuxVaapiHevcEncoder {
         };
 
         let pipeline = api.parse_launch(&desc).map_err(MediaError::Unavailable)?;
-        // Transfer fd ownership to `pipewiresrc` only after pipeline creation succeeded.
-        if let Some(fd) = pw_fd_opt {
-            let _ = fd.into_raw_fd();
-        }
         let appsrc = if has_appsrc {
             // SAFETY: `pipeline` is a live `GstPipeline` just created by `parse_launch`.
             let s = unsafe { api.bin_get_by_name(pipeline, "src") }.map_err(|e| {
@@ -282,6 +280,7 @@ impl LinuxVaapiHevcEncoder {
             appsrc,
             vaenc,
             appsink,
+            _pipewire_fd: pw_fd_opt,
             stop_flag,
             reader_thread: Some(reader_thread),
             rx,
@@ -351,7 +350,11 @@ impl LinuxVaapiHevcEncoder {
             crate::types::ColorMatrix::Bt709Full,
         );
         let warm_au = self.encode_nv12(dummy.planes(), 0, now_monotonic_us())?;
-        let _ = self.force_keyframe();
+        if !self.force_keyframe()? {
+            return Err(MediaError::Unavailable(
+                "vah265enc rejected upstream force-key-unit after prewarm".into(),
+            ));
+        }
         Ok(Some(warm_au))
     }
 
@@ -409,6 +412,9 @@ impl LinuxVaapiHevcEncoder {
                 ptr::null_mut(),
             );
             if gbuf.is_null() {
+                if let Ok(mut q) = self.pending_fifo.lock() {
+                    let _ = q.pop_back();
+                }
                 return Err(MediaError::Unavailable("gst_buffer_new_allocate failed".into()));
             }
             let _ = (self.api.gst_buffer_fill)(
@@ -423,6 +429,9 @@ impl LinuxVaapiHevcEncoder {
             (self.api.gst_app_src_push_buffer)(appsrc, gbuf)
         };
         if flow != GST_FLOW_OK {
+            if let Ok(mut q) = self.pending_fifo.lock() {
+                let _ = q.pop_back();
+            }
             return Err(MediaError::InvalidBitstream(format!(
                 "encoder gst_app_src_push_buffer failed (flow={flow})"
             )));

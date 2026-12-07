@@ -4,6 +4,19 @@
 
 use std::collections::VecDeque;
 
+/// RFC 1982 serial number greater-than check (`a > b` modulo `2^32`).
+#[inline]
+const fn serial_gt(a: u32, b: u32) -> bool {
+    let diff = a.wrapping_sub(b);
+    diff > 0 && diff < (1u32 << 31)
+}
+
+/// RFC 1982 serial number greater-or-equal check (`a >= b` modulo `2^32`).
+#[inline]
+const fn serial_ge(a: u32, b: u32) -> bool {
+    a == b || serial_gt(a, b)
+}
+
 /// Clock-parameterised Adaptive Bitrate controller (`VirtualAbrV4`) shared directly with
 /// `diagnose.rs::VideoAbrV4`, `sim_gen.rs`, and live hardware encoders (zero `Instant::now()`,
 /// deterministic `u64` microseconds).
@@ -26,10 +39,12 @@ pub struct VirtualAbrV4 {
 
 impl VirtualAbrV4 {
     pub fn new(min_mbps: f64, max_mbps: f64) -> Self {
+        let lo = min_mbps.max(0.1);
+        let hi = max_mbps.max(lo);
         Self {
-            current_mbps: 6.0f64.clamp(min_mbps, max_mbps),
-            min_mbps,
-            max_mbps,
+            current_mbps: 6.0f64.clamp(lo, hi),
+            min_mbps: lo,
+            max_mbps: hi,
             in_startup: true,
             min_rtt_window: VecDeque::with_capacity(64),
             ema_queue_ms: 0.0,
@@ -237,7 +252,7 @@ impl VirtualAbrV4 {
 /// Output produced by [`LiveVideoAbr`] for the encoder owner thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveAbrAction {
-    /// Latest target encoder bitrate in kbps (only emitted when it changed by >= 5% or >= 250 kbps).
+    /// Latest target encoder bitrate in kbps (emitted when target changed by >= 5% or >= 250 kbps).
     pub set_bitrate_kbps: Option<u32>,
     /// True when the encoder must immediately emit a fresh IDR keyframe (bypasses idle gate).
     pub force_keyframe: bool,
@@ -249,20 +264,23 @@ pub struct LiveAbrAction {
 
 /// Live sender-side ABR + IDR recovery coordinator wrapping [`VirtualAbrV4`].
 ///
-/// Consumes receiver `VideoAck` feedback, distinguishes an idle desktop (`0.0 Mbps`) from
-/// missing ACKs, coalesces bitrate updates to the latest value, and latches/coalesces
-/// IDR keyframe recovery until the receiver confirms a decoded recovery frame.
+/// Consumes receiver `VideoAck` feedback with strict `ack_seq` anti-replay, single-use
+/// `echo_probe_us` RTT extraction (rejecting cross-clock/stale `hold >= raw`), idle-to-active
+/// silence reset, latest-value bitrate coalescing, and earliest-recovery-ID IDR latching.
 #[derive(Clone, Debug)]
 pub struct LiveVideoAbr {
     inner: VirtualAbrV4,
     stream_gen: u32,
+    last_ack_seq: Option<u32>,
+    last_echo_probe_us: u64,
     last_applied_kbps: u32,
-    last_ack_us: u64,
+    last_media_progress_us: u64,
     last_tick_us: u64,
+    was_idle: bool,
     rtt_batch: Vec<f64>,
     prev_dropped: u32,
-    prev_fec_recovered: u32,
     keyframe_latched: bool,
+    /// Earliest outstanding recovery IDR frame ID for the current loss episode.
     pending_recovery_frame_id: Option<u32>,
     last_idr_sent_us: u64,
     idr_retry_cooldown_us: u64,
@@ -271,19 +289,24 @@ pub struct LiveVideoAbr {
 
 impl LiveVideoAbr {
     pub fn new(stream_gen: u32, initial_kbps: u32, min_kbps: u32, max_kbps: u32) -> Self {
-        let min_mbps = (min_kbps.max(750) as f64) / 1_000.0;
-        let max_mbps = (max_kbps.max(min_kbps.max(750)) as f64) / 1_000.0;
+        let lo = min_kbps.max(750);
+        let hi = max_kbps.max(lo);
+        let clamped_init = initial_kbps.clamp(lo, hi);
+        let min_mbps = (lo as f64) / 1_000.0;
+        let max_mbps = (hi as f64) / 1_000.0;
         let mut inner = VirtualAbrV4::new(min_mbps, max_mbps);
-        inner.current_mbps = ((initial_kbps as f64) / 1_000.0).clamp(min_mbps, max_mbps);
+        inner.current_mbps = (clamped_init as f64) / 1_000.0;
         Self {
             inner,
             stream_gen,
-            last_applied_kbps: initial_kbps.clamp(min_kbps.max(750), max_kbps.max(750)),
-            last_ack_us: 0,
+            last_ack_seq: None,
+            last_echo_probe_us: 0,
+            last_applied_kbps: clamped_init,
+            last_media_progress_us: 0,
             last_tick_us: 0,
+            was_idle: false,
             rtt_batch: Vec::with_capacity(16),
             prev_dropped: 0,
-            prev_fec_recovered: 0,
             keyframe_latched: false,
             pending_recovery_frame_id: None,
             last_idr_sent_us: 0,
@@ -309,14 +332,27 @@ impl LiveVideoAbr {
         self.congestion_events = ce;
     }
 
+    /// Anchor the active-send silence timer on first transmitted frame so a total initial
+    /// blackout still triggers silence detection even if zero ACKs ever return.
+    pub fn note_frame_sent(&mut self, now_us: u64) {
+        if self.last_media_progress_us == 0 {
+            self.last_media_progress_us = now_us;
+        }
+    }
+
     /// Ingest a receiver `VideoAck` arriving at monotonic timestamp `now_us`.
+    ///
+    /// Rejects mismatched `stream_gen` and stale/duplicate `ack_seq` (RFC 1982), accepts each
+    /// `echo_probe_us` at most once (preventing media-blackout phantom RTTs), and rejects any
+    /// sample where `receiver_hold_us >= raw_rtt_us`.
     #[allow(clippy::too_many_arguments)]
     pub fn on_video_ack(
         &mut self,
         now_us: u64,
         stream_gen: u32,
+        ack_seq: u32,
         last_decoded_frame: u32,
-        frames_fec_recovered: u32,
+        _frames_fec_recovered: u32,
         frames_dropped: u32,
         needs_keyframe: bool,
         echo_probe_us: u64,
@@ -325,36 +361,49 @@ impl LiveVideoAbr {
         if stream_gen != self.stream_gen {
             return None;
         }
-        self.last_ack_us = now_us;
+        if let Some(prev_seq) = self.last_ack_seq
+            && !serial_gt(ack_seq, prev_seq)
+        {
+            // Ignore reordered or duplicate ACK datagram.
+            return None;
+        }
+        self.last_ack_seq = Some(ack_seq);
 
-        let latest_rtt_ms = if echo_probe_us > 0 && now_us >= echo_probe_us {
-            let raw_us = now_us.saturating_sub(echo_probe_us);
-            let net_us = raw_us.saturating_sub(receiver_hold_us as u64);
-            let rtt_ms = (net_us as f64) / 1_000.0;
-            self.rtt_batch.push(rtt_ms);
-            Some(rtt_ms)
+        // Extract RTT ONLY when the receiver echoed a NEW sender probe timestamp and
+        // `receiver_hold_us < raw_us` (never clamp to 0.0 ms!).
+        let fresh_probe = echo_probe_us > 0 && echo_probe_us != self.last_echo_probe_us;
+        let latest_rtt_ms = if fresh_probe && now_us > echo_probe_us {
+            self.last_echo_probe_us = echo_probe_us;
+            self.last_media_progress_us = now_us;
+            let raw_us = now_us - echo_probe_us;
+            let hold_us = u64::from(receiver_hold_us);
+            if hold_us < raw_us {
+                let net_us = raw_us - hold_us;
+                let rtt_ms = (net_us as f64) / 1_000.0;
+                self.rtt_batch.push(rtt_ms);
+                Some(rtt_ms)
+            } else {
+                None
+            }
         } else {
             None
         };
 
         let delta_drop = frames_dropped.saturating_sub(self.prev_dropped);
         self.prev_dropped = frames_dropped;
-        let _delta_fec = frames_fec_recovered.saturating_sub(self.prev_fec_recovered);
-        self.prev_fec_recovered = frames_fec_recovered;
 
         if needs_keyframe || delta_drop > 0 {
             self.keyframe_latched = true;
-            // Severe post-FEC drop: trim bitrate conservatively (separate from QUIC CE).
             if delta_drop > 0 {
                 self.inner.current_mbps =
                     (self.inner.current_mbps * 0.85).max(self.inner.min_mbps);
             }
         }
 
-        // Clear recovery latch ONLY once the receiver confirms it decoded at or past the
-        // recovery IDR frame AND no longer reports `needs_keyframe`.
+        // Clear recovery latch ONLY once a fresh ACK confirms decoding at or past the earliest
+        // outstanding recovery IDR frame AND no longer reports `needs_keyframe`.
         if let Some(rec_id) = self.pending_recovery_frame_id
-            && last_decoded_frame >= rec_id
+            && serial_ge(last_decoded_frame, rec_id)
             && !needs_keyframe
         {
             self.keyframe_latched = false;
@@ -365,23 +414,35 @@ impl LiveVideoAbr {
     }
 
     /// Record that the encoder just emitted a recovery IDR with `frame_id`.
+    /// Preserves the *earliest* outstanding recovery ID for the current loss episode so
+    /// periodic IDR retries never push the clear target past an already-in-flight recovery IDR.
     pub fn note_keyframe_sent(&mut self, now_us: u64, frame_id: u32) {
         self.last_idr_sent_us = now_us;
         if self.keyframe_latched {
-            self.pending_recovery_frame_id = Some(frame_id);
+            let _ = self.pending_recovery_frame_id.get_or_insert(frame_id);
         }
     }
 
     /// Run periodic ABR evaluation (`is_desktop_idle`: true when sender intentionally skipped
-    /// sending frames at `0.0 Mbps`, preventing false silence cuts).
+    /// sending frames at `0.0 Mbps`, preventing false silence cuts both during idle and on
+    /// the idle -> active resume edge).
     pub fn poll_action(&mut self, now_us: u64, is_desktop_idle: bool) -> LiveAbrAction {
-        let silence_ms = if is_desktop_idle || self.last_ack_us == 0 {
+        if is_desktop_idle {
+            self.was_idle = true;
+        } else if self.was_idle {
+            // Leaving intentional idle: reset active silence clock so the idle duration
+            // never triggers a false blackout cut on the first active frame.
+            self.was_idle = false;
+            self.last_media_progress_us = now_us;
+        }
+
+        let silence_ms = if is_desktop_idle || self.last_media_progress_us == 0 {
             0.0
         } else {
-            now_us.saturating_sub(self.last_ack_us) as f64 / 1_000.0
+            now_us.saturating_sub(self.last_media_progress_us) as f64 / 1_000.0
         };
 
-        let drain_pause_ms = if !is_desktop_idle && self.last_ack_us > 0 {
+        let drain_pause_ms = if !is_desktop_idle && self.last_media_progress_us > 0 {
             self.inner.check_fast_cliff(now_us, None, silence_ms)
         } else {
             None
@@ -398,8 +459,10 @@ impl LiveVideoAbr {
 
         let target_kbps = self.current_kbps();
         let diff = target_kbps.abs_diff(self.last_applied_kbps);
-        let pct_threshold = (self.last_applied_kbps / 20).max(250);
-        let set_bitrate_kbps = if diff >= pct_threshold {
+        // Emit whenever target moved by >= 5% OR >= 250 kbps (use `.min(250)` so low bitrates
+        // like 2_000 kbps still react to 100 kbps cuts cleanly).
+        let threshold = (self.last_applied_kbps / 20).clamp(50, 250);
+        let set_bitrate_kbps = if diff >= threshold {
             self.last_applied_kbps = target_kbps;
             Some(target_kbps)
         } else {
@@ -424,55 +487,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_abr_cuts_on_cliff_and_respects_idle_desktop() {
+    fn live_abr_cuts_on_cliff_and_respects_idle_to_active_resume() {
         let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
-        // Baseline 4 ms LAN RTT samples across 3 ticks.
         for i in 1..=6u64 {
             let now = i * 50_000;
-            abr.on_video_ack(now, 1, i as u32, 0, 0, false, now - 4_200, 200);
+            abr.on_video_ack(now, 1, i as u32, i as u32, 0, 0, false, now - 4_200, 200);
             let _ = abr.poll_action(now, false);
         }
         assert!((abr.min_rtt_ms() - 4.0).abs() < 0.5);
 
-        // Idle desktop for 1 second with zero ACKs must NOT collapse bitrate.
+        // Idle desktop for 3 seconds with zero ACKs, then resume active: must NOT collapse!
         let before_idle = abr.current_kbps();
-        let act_idle = abr.poll_action(1_300_000, true);
+        let act_idle = abr.poll_action(3_300_000, true);
         assert_eq!(abr.current_kbps(), before_idle);
         assert!(act_idle.drain_pause_ms.is_none());
 
+        let act_resume = abr.poll_action(3_316_000, false);
+        assert_eq!(abr.current_kbps(), before_idle);
+        assert!(act_resume.drain_pause_ms.is_none());
+
+        // Bogus cross-clock hold >= raw must be rejected and NOT pin min_rtt to 0.0 ms.
+        abr.on_video_ack(3_360_000, 1, 7, 7, 0, 0, false, 3_360_000 - 4_000, 60_000);
+        let _ = abr.poll_action(3_360_000, false);
+        assert!((abr.min_rtt_ms() - 4.0).abs() < 0.5);
+
         // Active sudden 90 ms RTT cliff must immediately cut bitrate and emit drain pause.
-        let drain = abr.on_video_ack(1_360_000, 1, 7, 0, 0, false, 1_360_000 - 90_000, 0);
+        let drain = abr.on_video_ack(3_420_000, 1, 8, 8, 0, 0, false, 3_420_000 - 90_000, 0);
         assert!(drain.is_some());
-        let act = abr.poll_action(1_360_000, false);
+        let act = abr.poll_action(3_420_000, false);
         assert!(act.set_bitrate_kbps.is_some());
         assert!(abr.current_kbps() < before_idle / 2);
     }
 
     #[test]
-    fn keyframe_recovery_coalesces_and_clears_only_on_decoded_ack() {
+    fn keyframe_recovery_keeps_earliest_id_and_rejects_reordered_acks() {
         let mut abr = LiveVideoAbr::new(3, 18_000, 750, 35_000);
+        // Inverted min/max bounds must not panic.
+        let _safe = LiveVideoAbr::new(1, 20_000, 35_000, 750);
+
         // Wrong stream_gen ignored.
-        abr.on_video_ack(100_000, 99, 10, 0, 1, true, 96_000, 0);
+        abr.on_video_ack(100_000, 99, 1, 10, 0, 1, true, 96_000, 0);
         assert!(!abr.is_keyframe_pending());
 
         // Matching stream_gen latches keyframe.
-        abr.on_video_ack(100_000, 3, 10, 0, 1, true, 96_000, 0);
+        abr.on_video_ack(100_000, 3, 2, 10, 0, 1, true, 96_000, 0);
         assert!(abr.is_keyframe_pending());
-        let a1 = abr.poll_action(100_000, false);
-        assert!(a1.force_keyframe);
+        assert!(abr.poll_action(100_000, false).force_keyframe);
         abr.note_keyframe_sent(100_000, 15);
 
-        // Within 150 ms cooldown, retry is coalesced (does not spam IDR every frame).
-        let a2 = abr.poll_action(140_000, false);
-        assert!(!a2.force_keyframe);
+        // Within 150 ms cooldown, retry is coalesced.
+        assert!(!abr.poll_action(140_000, false).force_keyframe);
 
-        // ACK still before frame 15 does not clear latch.
-        abr.on_video_ack(180_000, 3, 14, 0, 1, false, 176_000, 0);
-        assert!(abr.is_keyframe_pending());
+        // Retry IDR at frame 20 must NOT overwrite earliest pending recovery ID (15).
+        assert!(abr.poll_action(260_000, false).force_keyframe);
+        abr.note_keyframe_sent(260_000, 20);
 
-        // ACK confirming frame 15 decoded clears latch.
-        abr.on_video_ack(200_000, 3, 15, 0, 1, false, 196_000, 0);
+        // ACK confirming frame 15 decoded clears latch immediately!
+        abr.on_video_ack(270_000, 3, 3, 15, 0, 1, false, 266_000, 0);
         assert!(!abr.is_keyframe_pending());
-        assert!(!abr.poll_action(300_000, false).force_keyframe);
+
+        // Reordered older ACK (seq 2) with stale needs_keyframe=true must be ignored!
+        let kbps_before = abr.current_kbps();
+        abr.on_video_ack(280_000, 3, 2, 10, 0, 1, true, 96_000, 0);
+        assert!(!abr.is_keyframe_pending());
+        assert_eq!(abr.current_kbps(), kbps_before);
+    }
+
+    #[test]
+    fn repeated_echo_probe_during_media_blackout_triggers_silence_cut() {
+        let mut abr = LiveVideoAbr::new(1, 25_000, 750, 35_000);
+        for i in 1..=4u64 {
+            let now = i * 50_000;
+            abr.on_video_ack(now, 1, i as u32, i as u32, 0, 0, false, now - 5_000, 0);
+            let _ = abr.poll_action(now, false);
+        }
+        let baseline = abr.current_kbps();
+        // Media stops after t=200ms; receiver keeps echoing old probe 195_000 with growing hold.
+        for i in 5..=12u64 {
+            let now = i * 50_000;
+            let hold = (now - 200_000) as u32;
+            abr.on_video_ack(now, 1, i as u32, 4, 0, 0, false, 195_000, hold);
+            let _ = abr.poll_action(now, false);
+        }
+        assert!(
+            abr.current_kbps() < baseline / 2,
+            "media blackout with repeated echo must cut bitrate (got {}, baseline {})",
+            abr.current_kbps(),
+            baseline
+        );
     }
 }

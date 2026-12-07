@@ -661,6 +661,7 @@ const MAGIC_CLKP: [u8; 4] = *b"CLKP";
 const MAGIC_CLKR: [u8; 4] = *b"CLKR";
 const MAGIC_SYNC: [u8; 4] = *b"SYNC";
 const MAGIC_RDY0: [u8; 4] = *b"RDY0";
+const MAGIC_KFRQ: [u8; 4] = *b"KFRQ";
 const MAGIC_DONE: [u8; 4] = *b"DONE";
 
 /// Receiver for real 2-machine LAN video streaming (`Mac VideoToolbox -> Wi-Fi/LAN QUIC Media
@@ -759,20 +760,37 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
         plugged_in_media::ReassemblerStats::default(),
     ));
     let stats_writer = std::sync::Arc::clone(&stats_slot);
+    let ctrl_kfrq = ctrl_session.clone();
     let rx_pump = tokio::spawn(async move {
         let mut reassembler = FrameReassembler::new(6);
+        let mut last_kfrq_us = 0u64;
         while let Ok(d) = media_session.recv_raw_datagram().await {
             if CursorDatagram::decode(&d).is_some() {
                 continue;
             }
-            if let Ok(Some(encoded)) = reassembler.push_datagram_bytes(d) {
-                let reasm_done_us = now_monotonic_us();
-                if let Ok(mut st) = stats_writer.lock() {
-                    *st = reassembler.stats();
+            match reassembler.push_datagram_bytes(d) {
+                Ok(Some(encoded)) => {
+                    let reasm_done_us = now_monotonic_us();
+                    if let Ok(mut st) = stats_writer.lock() {
+                        *st = reassembler.stats();
+                    }
+                    if frame_tx.send((encoded, reasm_done_us)).await.is_err() {
+                        break;
+                    }
                 }
-                if frame_tx.send((encoded, reasm_done_us)).await.is_err() {
-                    break;
+                Ok(None) => {
+                    // Surface post-FEC reference loss immediately so the remote encoder emits
+                    // a recovery IDR instead of letting dependent P-frames drop indefinitely.
+                    if reassembler.needs_keyframe() {
+                        let now = now_monotonic_us();
+                        if now.saturating_sub(last_kfrq_us) >= 100_000 {
+                            last_kfrq_us = now;
+                            let _ = ctrl_kfrq
+                                .send_raw_datagram(bytes::Bytes::copy_from_slice(&MAGIC_KFRQ));
+                        }
+                    }
                 }
+                Err(_) => {}
             }
         }
         if let Ok(mut st) = stats_writer.lock() {
@@ -826,12 +844,17 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
 
     let mut process_decoded =
         |vf: plugged_in_media::VideoFrame, reasm_done_us: u64, renderer: &mut HeadlessVideoRenderer| -> plugged_in_media::VideoFrame {
-            // Unmeasured frame #0 warm-up: decode + GPU render on live objects, then ack RDY0.
+            // Unmeasured frame #0 warm-up: require successful GPU render before acking RDY0.
             if vf.frame_id == 0 {
-                let _ = renderer.render_frame(&vf);
-                warmed_frames += 1;
-                for _ in 0..2 {
-                    let _ = ctrl_ready.send_raw_datagram(bytes::Bytes::copy_from_slice(&MAGIC_RDY0));
+                match renderer.render_frame(&vf) {
+                    Ok(_) => {
+                        warmed_frames += 1;
+                        for _ in 0..2 {
+                            let _ = ctrl_ready
+                                .send_raw_datagram(bytes::Bytes::copy_from_slice(&MAGIC_RDY0));
+                        }
+                    }
+                    Err(e) => eprintln!("  [warn] warm-up frame #0 render failed: {e}"),
                 }
                 return vf;
             }
@@ -860,10 +883,9 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
                 rx_frame_log.push((vf.frame_id, g2g_us, enc_net_us, decode_us, gpu.gpu_done_us));
             }
 
-            // Capture GPU readback ONLY on frame #1 (excluded from steady-state P50/P95) and
-            // the final frame so mid-run steady-state frames (like #11) NEVER stall behind a
-            // synchronous GPU->CPU staging buffer copy!
-            if vf.frame_id == 1 || vf.frame_id == expected_frames {
+            // Capture GPU readback ONLY on the final frame (after all steady-state timestamps
+            // are recorded) so frame #1/#10 readback NEVER stalls subsequent timed frames!
+            if vf.frame_id == expected_frames {
                 let rendered_rgba = renderer.readback_rgba().expect("readback RGBA");
                 deferred_verify.push((vf.frame_id, vf.width, vf.height, rendered_rgba));
             }
@@ -1266,6 +1288,18 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
     let mut total_bytes: u64 = 0;
     let mut total_slices: u64 = 0;
 
+    // Listen for receiver keyframe-recovery requests (`MAGIC_KFRQ`) during active streaming.
+    let kfrq_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let kfrq_rx = std::sync::Arc::clone(&kfrq_flag);
+    let ctrl_kfrq_watch = ctrl_session.clone();
+    let kfrq_task = tokio::spawn(async move {
+        while let Ok(d) = ctrl_kfrq_watch.recv_raw_datagram().await {
+            if d.len() >= 4 && d[0..4] == MAGIC_KFRQ {
+                kfrq_rx.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    });
+
     for idx in 0..(cfg.active_frames as usize) {
         let (frame_id, ref yuv) = source_cards[idx];
         let pb = &source_pbs[idx];
@@ -1274,9 +1308,11 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
             IdleDecision::Encode
         );
 
+        let force_idr =
+            idx == 0 || kfrq_flag.swap(false, std::sync::atomic::Ordering::AcqRel);
         let capture_ts_us = now_monotonic_us();
         let encoded = encoder
-            .encode_pixel_buffer(pb, frame_id, capture_ts_us, idx == 0)
+            .encode_pixel_buffer(pb, frame_id, capture_ts_us, force_idr)
             .expect("encode HEVC");
         let encode_us = encoded.encode_done_us.saturating_sub(capture_ts_us);
         if idx > 0 {
@@ -1359,6 +1395,7 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
         active_mbps, cfg.idle_frames
     );
 
+    kfrq_task.abort();
     ctrl_peer.close();
     media_peer.close();
 }
@@ -1572,11 +1609,26 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
     let frame_period = Duration::from_secs_f64(1.0 / cfg.fps as f64);
     let start = Instant::now();
 
+    // Listen for receiver keyframe-recovery requests (`MAGIC_KFRQ`) during active streaming.
+    let kfrq_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let kfrq_rx = std::sync::Arc::clone(&kfrq_flag);
+    let ctrl_kfrq_watch = ctrl_session.clone();
+    let kfrq_task = tokio::spawn(async move {
+        while let Ok(d) = ctrl_kfrq_watch.recv_raw_datagram().await {
+            if d.len() >= 4 && d[0..4] == MAGIC_KFRQ {
+                kfrq_rx.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    });
+
     for (idx, (frame_id, yuv)) in source_cards.iter().enumerate() {
         assert_eq!(
             idle_detector.inspect_nv12(yuv.planes(), idx == 0),
             IdleDecision::Encode
         );
+        if kfrq_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let _ = encoder.force_keyframe();
+        }
         let capture_ts_us = now_monotonic_us();
         let encoded = encoder
             .encode_nv12(yuv.planes(), *frame_id, capture_ts_us)
@@ -1644,6 +1696,7 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
         active_mbps, cfg.idle_frames
     );
 
+    kfrq_task.abort();
     ctrl_peer.close();
     media_peer.close();
 }

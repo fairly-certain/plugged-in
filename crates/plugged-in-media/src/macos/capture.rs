@@ -1089,6 +1089,11 @@ impl MacScreenCapturer {
     pub fn config(&self) -> MacCaptureConfig {
         self.cfg
     }
+
+    /// Returns the last ScreenCaptureKit stop error message if the stream stopped abnormally.
+    pub fn stop_error(&self) -> Option<String> {
+        self.state.stop_error.lock().ok()?.clone()
+    }
 }
 
 impl Drop for MacScreenCapturer {
