@@ -14,6 +14,7 @@ pub use remote_desktop::{
     LinuxRemoteDesktopInjector, has_persisted_remote_desktop_token, query_mutter_displays,
 };
 pub use screencast::{
-    LinuxScreenCastSession, PipeWireStreamInfo, has_persisted_screencast_token,
+    LinuxScreenCastSession, PipeWireStreamInfo, ScreenCastMode, has_persisted_screencast_token,
+    has_persisted_screencast_token_for,
 };
 pub use uinput::LinuxUinputInjector;

@@ -81,6 +81,56 @@ pub struct ReceiverTelemetry {
     pub edge_returns: u64,
 }
 
+/// Maximum allowed hardware cursor bitmap dimension (`128x128` RGBA = 64 KiB, well inside
+/// the 256 KiB `+10` control stream frame limit).
+pub const MAX_CURSOR_DIM: u16 = 128;
+
+/// Cached RGBA hardware cursor shape sent over `+10` ControlChannel only when the cursor
+/// image changes (positioned at 120 Hz via `PICR` Media datagrams).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorShapeData {
+    pub shape_id: u32,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: i16,
+    pub hotspot_y: i16,
+    /// Scale factor in thousandths (`1000` = 1.0x, `2000` = 2.0x Retina).
+    pub scale_milli: u16,
+    /// Premultiplied RGBA8888 pixels (`width * height * 4` bytes).
+    pub premultiplied_rgba: Vec<u8>,
+}
+
+impl CursorShapeData {
+    /// Returns `true` when dimensions are within `1..=MAX_CURSOR_DIM` and pixel buffer length
+    /// matches `width * height * 4`.
+    pub fn is_valid(&self) -> bool {
+        self.width >= 1
+            && self.height >= 1
+            && self.width <= MAX_CURSOR_DIM
+            && self.height <= MAX_CURSOR_DIM
+            && self.premultiplied_rgba.len()
+                == (self.width as usize) * (self.height as usize) * 4
+    }
+}
+
+/// Receiver-to-sender video feedback driving live ABR (`VirtualAbrV4`) and keyframe/IDR recovery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoAckData {
+    pub stream_gen: u32,
+    pub ack_seq: u32,
+    pub last_decoded_frame: u32,
+    pub last_presented_frame: u32,
+    pub frames_fec_recovered: u32,
+    pub frames_dropped: u32,
+    pub needs_keyframe: bool,
+    /// Echoed sender monotonic timestamp (`us`) for local RTT calculation.
+    pub echo_probe_us: u64,
+    /// Time (`us`) the receiver held the probe before sending this ACK.
+    pub receiver_hold_us: u32,
+    /// Receiver's measured active stream receive rate in kbps (`0` when idle-skipping).
+    pub active_bitrate_kbps: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -127,6 +177,28 @@ pub enum ControlMessage {
     TelemetryRequest,
     /// Receiver ground-truth state & latency report for closed-loop oracles.
     TelemetryReport(ReceiverTelemetry),
+    // --- Appended in Phase 4.5 (preserve existing Postcard discriminants above) ---
+    /// Cached premultiplied RGBA hardware cursor shape (`<= 128x128`).
+    CursorShape(CursorShapeData),
+    /// Periodic / immediate receiver video feedback for live ABR + IDR recovery.
+    VideoAck(VideoAckData),
+    /// Sent by receiver once unmeasured frame 0 warm-up has decoded and completed GPU render.
+    VideoReady {
+        stream_gen: u32,
+        warmed_frame_id: u32,
+        width: u16,
+        height: u16,
+        zero_copy: bool,
+    },
+    /// Stream mode/geometry announcement (including virtual display & cursor separation flags).
+    VideoStreamConfig {
+        stream_gen: u32,
+        width: u16,
+        height: u16,
+        fps: u16,
+        virtual_display: bool,
+        cursor_separated: bool,
+    },
 }
 
 impl ControlMessage {
@@ -150,6 +222,59 @@ mod tests {
             edge_normalized: 0.42,
         };
         let encoded = msg.to_bytes().unwrap();
+        // Variant index 2 (FocusEnter) must remain frozen for wire compatibility.
+        assert_eq!(encoded[0], 2);
         assert_eq!(ControlMessage::from_bytes(&encoded).unwrap(), msg);
+    }
+
+    #[test]
+    fn phase45_control_messages_round_trip_and_validate_cursor() {
+        let shape = CursorShapeData {
+            shape_id: 9,
+            width: 16,
+            height: 16,
+            hotspot_x: 2,
+            hotspot_y: 2,
+            scale_milli: 2000,
+            premultiplied_rgba: vec![0xFF; 16 * 16 * 4],
+        };
+        assert!(shape.is_valid());
+        let mut oversized = shape.clone();
+        oversized.width = MAX_CURSOR_DIM + 1;
+        assert!(!oversized.is_valid());
+
+        for msg in [
+            ControlMessage::CursorShape(shape),
+            ControlMessage::VideoAck(VideoAckData {
+                stream_gen: 2,
+                ack_seq: 42,
+                last_decoded_frame: 120,
+                last_presented_frame: 119,
+                frames_fec_recovered: 3,
+                frames_dropped: 1,
+                needs_keyframe: true,
+                echo_probe_us: 999_123,
+                receiver_hold_us: 140,
+                active_bitrate_kbps: 14_500,
+            }),
+            ControlMessage::VideoReady {
+                stream_gen: 2,
+                warmed_frame_id: 0,
+                width: 1920,
+                height: 1080,
+                zero_copy: true,
+            },
+            ControlMessage::VideoStreamConfig {
+                stream_gen: 2,
+                width: 1920,
+                height: 1080,
+                fps: 120,
+                virtual_display: true,
+                cursor_separated: true,
+            },
+        ] {
+            let bytes = msg.to_bytes().unwrap();
+            assert_eq!(ControlMessage::from_bytes(&bytes).unwrap(), msg);
+        }
     }
 }

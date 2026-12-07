@@ -135,4 +135,30 @@ pub fn native_clipboard() -> Box<dyn ClipboardProvider> {
     {
         Box::new(linux::LinuxClipboard::new())
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Box::new(NoopClipboard)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+struct NoopClipboard;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+impl ClipboardProvider for NoopClipboard {
+    fn poll_change(&mut self) -> Option<traits::ClipboardMeta> {
+        None
+    }
+
+    fn read_bytes(&mut self, _mime: &str) -> Result<Vec<u8>, PlatformError> {
+        Err(PlatformError::Unavailable(
+            "clipboard not implemented on this OS".into(),
+        ))
+    }
+
+    fn write_bytes(&mut self, _mime: &str, _bytes: &[u8]) -> Result<(), PlatformError> {
+        Err(PlatformError::Unavailable(
+            "clipboard not implemented on this OS".into(),
+        ))
+    }
 }

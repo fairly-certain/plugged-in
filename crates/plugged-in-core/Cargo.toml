@@ -5,17 +5,24 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["engine"]
+engine = [
+    "dep:plugged-in-platform",
+    "dep:plugged-in-transport",
+    "dep:rtrb",
+    "dep:thiserror",
+    "dep:tokio",
+]
 fake-engine = []
 
 [dependencies]
 arc-swap.workspace = true
-plugged-in-platform = { path = "../plugged-in-platform" }
+plugged-in-platform = { path = "../plugged-in-platform", optional = true }
 plugged-in-protocol = { path = "../plugged-in-protocol" }
-plugged-in-transport = { path = "../plugged-in-transport" }
-rtrb.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
+plugged-in-transport = { path = "../plugged-in-transport", optional = true }
+rtrb = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
 [lints]
 workspace = true

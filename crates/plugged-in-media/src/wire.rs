@@ -16,6 +16,136 @@ use crate::types::{EncodedFrame, MediaError};
 /// 4-byte datagram magic identifying `plugged-in` video slices.
 pub const VIDEO_SLICE_MAGIC: [u8; 4] = *b"PIVD";
 
+/// 4-byte datagram magic identifying 120 Hz hardware cursor position datagrams on the Media
+/// connection (demultiplexed before `PIVD` frame reassembly).
+pub const CURSOR_DATAGRAM_MAGIC: [u8; 4] = *b"PICR";
+
+/// Fixed wire size for [`CursorDatagram`].
+pub const CURSOR_DATAGRAM_LEN: usize = 28;
+
+pub const CURSOR_FLAG_VISIBLE: u16 = 1 << 0;
+
+/// Fixed-size, latest-only 120 Hz hardware cursor state carried on Media datagrams.
+///
+/// Layout (28 bytes, all little-endian):
+/// - `0..4`:   magic (`b"PICR"`)
+/// - `4..8`:   `stream_gen: u32`
+/// - `8..12`:  `epoch: u32`
+/// - `12..16`: `seq: u32`
+/// - `16..20`: `shape_id: u32`
+/// - `20..22`: `flags: u16` (`CURSOR_FLAG_VISIBLE`)
+/// - `22..24`: `norm_x_u16: u16` (`0..=65535` mapped to `0.0..=1.0`)
+/// - `24..26`: `norm_y_u16: u16` (`0..=65535` mapped to `0.0..=1.0`)
+/// - `26..28`: `reserved: u16`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorDatagram {
+    pub stream_gen: u32,
+    pub epoch: u32,
+    pub seq: u32,
+    pub shape_id: u32,
+    pub visible: bool,
+    pub norm_x_u16: u16,
+    pub norm_y_u16: u16,
+}
+
+impl CursorDatagram {
+    #[inline]
+    pub fn from_norm(
+        stream_gen: u32,
+        epoch: u32,
+        seq: u32,
+        shape_id: u32,
+        visible: bool,
+        norm_x: f32,
+        norm_y: f32,
+    ) -> Self {
+        Self {
+            stream_gen,
+            epoch,
+            seq,
+            shape_id,
+            visible,
+            norm_x_u16: (norm_x.clamp(0.0, 1.0) * 65535.0).round() as u16,
+            norm_y_u16: (norm_y.clamp(0.0, 1.0) * 65535.0).round() as u16,
+        }
+    }
+
+    #[inline]
+    pub fn norm_x(&self) -> f32 {
+        (self.norm_x_u16 as f32) / 65535.0
+    }
+
+    #[inline]
+    pub fn norm_y(&self) -> f32 {
+        (self.norm_y_u16 as f32) / 65535.0
+    }
+
+    #[inline]
+    pub fn encode(&self) -> [u8; CURSOR_DATAGRAM_LEN] {
+        let mut out = [0u8; CURSOR_DATAGRAM_LEN];
+        out[0..4].copy_from_slice(&CURSOR_DATAGRAM_MAGIC);
+        out[4..8].copy_from_slice(&self.stream_gen.to_le_bytes());
+        out[8..12].copy_from_slice(&self.epoch.to_le_bytes());
+        out[12..16].copy_from_slice(&self.seq.to_le_bytes());
+        out[16..20].copy_from_slice(&self.shape_id.to_le_bytes());
+        let flags = if self.visible { CURSOR_FLAG_VISIBLE } else { 0 };
+        out[20..22].copy_from_slice(&flags.to_le_bytes());
+        out[22..24].copy_from_slice(&self.norm_x_u16.to_le_bytes());
+        out[24..26].copy_from_slice(&self.norm_y_u16.to_le_bytes());
+        out
+    }
+
+    #[inline]
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != CURSOR_DATAGRAM_LEN || buf[0..4] != CURSOR_DATAGRAM_MAGIC {
+            return None;
+        }
+        let flags = u16::from_le_bytes([buf[20], buf[21]]);
+        Some(Self {
+            stream_gen: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            epoch: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            seq: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            shape_id: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            visible: (flags & CURSOR_FLAG_VISIBLE) != 0,
+            norm_x_u16: u16::from_le_bytes([buf[22], buf[23]]),
+            norm_y_u16: u16::from_le_bytes([buf[24], buf[25]]),
+        })
+    }
+}
+
+/// Monotonic sequence filter for incoming `PICR` cursor datagrams.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CursorDatagramFilter {
+    last_stream_gen: u32,
+    last_seq: u32,
+    initialized: bool,
+}
+
+impl CursorDatagramFilter {
+    /// Returns `true` if `pkt` is newer than previously accepted cursor state (ignores stale
+    /// reordered UDP/QUIC datagrams while allowing `stream_gen` resets).
+    #[inline]
+    pub fn accept(&mut self, pkt: CursorDatagram) -> bool {
+        if !self.initialized || pkt.stream_gen > self.last_stream_gen {
+            self.initialized = true;
+            self.last_stream_gen = pkt.stream_gen;
+            self.last_seq = pkt.seq;
+            return true;
+        }
+        if pkt.stream_gen < self.last_stream_gen {
+            return false;
+        }
+        // Wrapping serial number comparison (RFC 1982).
+        let diff = pkt.seq.wrapping_sub(self.last_seq);
+        if diff > 0 && diff < (1u32 << 31) {
+            self.last_seq = pkt.seq;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Fixed wire header size for every video datagram slice.
 ///
 /// Layout (all integers little-endian):
@@ -122,16 +252,20 @@ impl Default for SliceConfig {
     }
 }
 
-/// Slice an [`EncodedFrame`] into MTU-clamped QUIC datagrams plus proactive XOR FEC slices.
-///
-/// `max_datagram_size` should come directly from `PeerSession::max_datagram_size().unwrap_or(1180)`.
-pub fn slice_encoded_frame(
+/// Stream MTU-clamped QUIC datagrams (data slices first, then proactive XOR parity slices)
+/// directly to `emit` as each slice is built, avoiding parity-wait head-of-line delay.
+pub fn slice_encoded_frame_cb<F>(
     frame: &EncodedFrame,
     max_datagram_size: usize,
     cfg: SliceConfig,
-) -> Vec<Bytes> {
+    mut emit: F,
+) where
+    F: FnMut(Bytes),
+{
     let wire = frame.to_wire_payload();
-    let max_dgram = max_datagram_size.saturating_sub(16).max(VIDEO_SLICE_HDR_LEN + 64);
+    let max_dgram = max_datagram_size
+        .saturating_sub(16)
+        .max(VIDEO_SLICE_HDR_LEN + 64);
     let max_payload = max_dgram - VIDEO_SLICE_HDR_LEN;
 
     let data_slices = wire.len().div_ceil(max_payload).max(1);
@@ -150,8 +284,14 @@ pub fn slice_encoded_frame(
     }
     flags = pack_fec_group_flag(flags, cfg.fec_group_size);
 
-    let mut out = Vec::with_capacity(data_slices + fec_slices);
     let mut hdr_bytes = [0u8; VIDEO_SLICE_HDR_LEN];
+    let group = cfg.fec_group_size;
+    let mut parity = if fec_slices > 0 {
+        vec![0u8; max_payload]
+    } else {
+        Vec::new()
+    };
+    let mut group_max_len = 0usize;
 
     for idx in 0..data_slices {
         let start = idx * max_payload;
@@ -174,49 +314,51 @@ pub fn slice_encoded_frame(
         let mut buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + chunk.len());
         buf.extend_from_slice(&hdr_bytes);
         buf.extend_from_slice(chunk);
-        out.push(buf.freeze());
-    }
+        emit(buf.freeze());
 
-    // Emit one XOR parity slice per `fec_group_size` data slices (padded to `max_payload` so
-    // even the tail data slice of a frame can be recovered with exact length).
-    if fec_slices > 0 {
-        let group = cfg.fec_group_size;
-        let mut parity = vec![0u8; max_payload];
-        for g in 0..fec_slices {
-            parity.fill(0);
-            let first = g * group;
-            let last = ((g + 1) * group).min(data_slices);
-            let mut max_chunk_len = 0usize;
-            for idx in first..last {
-                let start = idx * max_payload;
-                let end = (start + max_payload).min(wire.len());
-                let chunk = &wire[start..end];
-                max_chunk_len = max_chunk_len.max(chunk.len());
-                for (dst, &src) in parity.iter_mut().zip(chunk.iter()) {
-                    *dst ^= src;
-                }
+        // Accumulate XOR parity inline and emit immediately at each group boundary so parity
+        // arrives interleaved right behind its own group instead of trailing the entire frame.
+        if fec_slices > 0 {
+            group_max_len = group_max_len.max(chunk.len());
+            for (dst, &src) in parity.iter_mut().zip(chunk.iter()) {
+                *dst ^= src;
             }
-
-            let hdr = VideoSliceHeader {
-                frame_id: frame.frame_id,
-                capture_ts_us: frame.capture_ts_us,
-                slice_idx: (data_slices + g) as u16,
-                data_slices: data_slices as u16,
-                fec_slices: fec_slices as u16,
-                flags,
-                frame_byte_len: wire.len() as u32,
-                width: frame.width as u16,
-                height: frame.height as u16,
-            };
-            hdr.encode(&mut hdr_bytes);
-
-            let mut buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + max_chunk_len);
-            buf.extend_from_slice(&hdr_bytes);
-            buf.extend_from_slice(&parity[..max_chunk_len]);
-            out.push(buf.freeze());
+            let is_group_end = (idx + 1) % group == 0 || idx + 1 == data_slices;
+            if is_group_end {
+                let g = idx / group;
+                let p_hdr = VideoSliceHeader {
+                    frame_id: frame.frame_id,
+                    capture_ts_us: frame.capture_ts_us,
+                    slice_idx: (data_slices + g) as u16,
+                    data_slices: data_slices as u16,
+                    fec_slices: fec_slices as u16,
+                    flags,
+                    frame_byte_len: wire.len() as u32,
+                    width: frame.width as u16,
+                    height: frame.height as u16,
+                };
+                p_hdr.encode(&mut hdr_bytes);
+                let mut p_buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + group_max_len);
+                p_buf.extend_from_slice(&hdr_bytes);
+                p_buf.extend_from_slice(&parity[..group_max_len]);
+                emit(p_buf.freeze());
+                parity[..group_max_len].fill(0);
+                group_max_len = 0;
+            }
         }
     }
+}
 
+/// Slice an [`EncodedFrame`] into MTU-clamped QUIC datagrams plus proactive XOR FEC slices.
+///
+/// `max_datagram_size` should come directly from `PeerSession::max_datagram_size().unwrap_or(1180)`.
+pub fn slice_encoded_frame(
+    frame: &EncodedFrame,
+    max_datagram_size: usize,
+    cfg: SliceConfig,
+) -> Vec<Bytes> {
+    let mut out = Vec::new();
+    slice_encoded_frame_cb(frame, max_datagram_size, cfg, |pkt| out.push(pkt));
     out
 }
 
@@ -235,9 +377,9 @@ struct InFlightFrame {
     header: VideoSliceHeader,
     /// Inferred uniform slice capacity from slice 0 (or parity slice length).
     slot_len: usize,
-    data: Vec<Option<Vec<u8>>>,
+    data: Vec<Option<Bytes>>,
     received_data: usize,
-    parity: Vec<Option<Vec<u8>>>,
+    parity: Vec<Option<Bytes>>,
     fec_recovered: bool,
 }
 
@@ -311,7 +453,7 @@ impl InFlightFrame {
                 }
                 let exact_len = self.expected_slice_len(miss);
                 rec.truncate(exact_len);
-                self.data[miss] = Some(rec);
+                self.data[miss] = Some(Bytes::from(rec));
                 self.received_data += 1;
                 self.fec_recovered = true;
                 recovered_any = true;
@@ -341,11 +483,13 @@ impl InFlightFrame {
     }
 }
 
-/// Bounded low-latency video frame reassembler with proactive FEC recovery.
+/// Bounded low-latency video frame reassembler with proactive FEC recovery and
+/// persistent IDR/keyframe recovery latching on post-FEC reference loss.
 pub struct FrameReassembler {
     in_flight: BTreeMap<u32, InFlightFrame>,
     last_completed_frame: Option<u32>,
     max_in_flight: usize,
+    needs_keyframe: bool,
     stats: ReassemblerStats,
 }
 
@@ -361,6 +505,7 @@ impl FrameReassembler {
             in_flight: BTreeMap::new(),
             last_completed_frame: None,
             max_in_flight: max_in_flight.max(2),
+            needs_keyframe: false,
             stats: ReassemblerStats::default(),
         }
     }
@@ -369,10 +514,24 @@ impl FrameReassembler {
         self.stats
     }
 
-    /// Feed a raw QUIC datagram slice. Returns `Ok(Some(EncodedFrame))` the moment
-    /// a frame completes (either directly or via 0ms XOR FEC recovery).
-    pub fn push_datagram(&mut self, datagram: &[u8]) -> Result<Option<EncodedFrame>, MediaError> {
-        let Some(hdr) = VideoSliceHeader::decode(datagram) else {
+    pub fn last_completed_frame(&self) -> Option<u32> {
+        self.last_completed_frame
+    }
+
+    /// True whenever an incomplete frame was evicted, a frame-ID gap occurred without a
+    /// keyframe, or the decoder reported a reference error. Cleared when a keyframe completes.
+    pub fn needs_keyframe(&self) -> bool {
+        self.needs_keyframe
+    }
+
+    /// Latch `needs_keyframe` when downstream hardware decode fails on a corrupted reference.
+    pub fn mark_decode_error(&mut self) {
+        self.needs_keyframe = true;
+    }
+
+    /// Zero-copy [`Bytes`] datagram ingress (avoids per-slice `to_vec()` heap copies).
+    pub fn push_datagram_bytes(&mut self, datagram: Bytes) -> Result<Option<EncodedFrame>, MediaError> {
+        let Some(hdr) = VideoSliceHeader::decode(&datagram) else {
             return Ok(None);
         };
         if hdr.data_slices == 0 || hdr.slice_idx >= hdr.data_slices + hdr.fec_slices {
@@ -384,7 +543,7 @@ impl FrameReassembler {
             return Ok(None);
         }
 
-        let payload = &datagram[VIDEO_SLICE_HDR_LEN..];
+        let payload = datagram.slice(VIDEO_SLICE_HDR_LEN..);
         self.stats.slices_received += 1;
         if hdr.is_parity() {
             self.stats.parity_slices_received += 1;
@@ -413,14 +572,14 @@ impl FrameReassembler {
             if entry.parity[p_idx].is_some() {
                 self.stats.duplicate_slices += 1;
             } else {
-                entry.parity[p_idx] = Some(payload.to_vec());
+                entry.parity[p_idx] = Some(payload);
             }
         } else {
             let d_idx = hdr.slice_idx as usize;
             if entry.data[d_idx].is_some() {
                 self.stats.duplicate_slices += 1;
             } else {
-                entry.data[d_idx] = Some(payload.to_vec());
+                entry.data[d_idx] = Some(payload);
                 entry.received_data += 1;
             }
         }
@@ -437,7 +596,11 @@ impl FrameReassembler {
             if finished.fec_recovered {
                 self.stats.frames_fec_recovered += 1;
             }
-            self.last_completed_frame = Some(frame_id);
+
+            // Detect entire-frame gaps (e.g., all slices of an intervening P-frame lost).
+            let had_gap = self
+                .last_completed_frame
+                .is_some_and(|prev| frame_id > prev.saturating_add(1));
 
             // Evict any older incomplete frames so decoder latency never snowballs.
             let stale_ids: Vec<u32> = self
@@ -446,23 +609,44 @@ impl FrameReassembler {
                 .copied()
                 .filter(|&id| id < frame_id)
                 .collect();
+            let had_evictions = !stale_ids.is_empty();
             for stale in stale_ids {
                 self.in_flight.remove(&stale);
                 self.stats.frames_dropped_incomplete += 1;
             }
-            Some(assembled)
+
+            self.last_completed_frame = Some(frame_id);
+
+            if assembled.is_keyframe {
+                self.needs_keyframe = false;
+                Some(assembled)
+            } else if self.needs_keyframe || had_gap || had_evictions {
+                // Reference chain broken: latch IDR request and suppress dependent P-frames
+                // until a fresh keyframe arrives.
+                self.needs_keyframe = true;
+                None
+            } else {
+                Some(assembled)
+            }
         } else {
             // Bound in-flight memory by evicting oldest frames if buffer exceeds limit.
             while self.in_flight.len() > self.max_in_flight {
                 if let Some((&oldest, _)) = self.in_flight.iter().next() {
                     self.in_flight.remove(&oldest);
                     self.stats.frames_dropped_incomplete += 1;
+                    self.needs_keyframe = true;
                 }
             }
             None
         };
 
         Ok(completed)
+    }
+
+    /// Feed a raw QUIC datagram slice. Returns `Ok(Some(EncodedFrame))` the moment
+    /// a frame completes (either directly or via 0ms XOR FEC recovery).
+    pub fn push_datagram(&mut self, datagram: &[u8]) -> Result<Option<EncodedFrame>, MediaError> {
+        self.push_datagram_bytes(Bytes::copy_from_slice(datagram))
     }
 }
 
@@ -503,12 +687,13 @@ mod tests {
         // Verify MTU clamp holds for every slice.
         assert!(slices.iter().all(|s| s.len() <= 1200 - 16));
 
-        // Drop one data slice in group 0 (idx 2) and one in group 1 (idx 5) — both should
-        // recover cleanly in 0 ms via XOR parity!
+        // Drop one data slice in group 0 (slice_idx 2) and one in group 1 (slice_idx 5) —
+        // both should recover cleanly in 0 ms via XOR parity!
         let mut reasm = FrameReassembler::default();
         let mut out = None;
-        for (i, s) in slices.iter().enumerate() {
-            if i == 2 || i == 5 {
+        for s in &slices {
+            let hdr = VideoSliceHeader::decode(s).unwrap();
+            if hdr.slice_idx == 2 || hdr.slice_idx == 5 {
                 continue;
             }
             if let Some(f) = reasm.push_datagram(s).unwrap() {
@@ -526,13 +711,14 @@ mod tests {
     fn fec_recovers_short_tail_slice() {
         let frame = sample_frame(9, 5_100, false);
         let slices = slice_encoded_frame(&frame, 1200, SliceConfig { fec_group_size: 8 });
-        let data_slices = VideoSliceHeader::decode(&slices[0]).unwrap().data_slices as usize;
+        let data_slices = VideoSliceHeader::decode(&slices[0]).unwrap().data_slices;
 
         // Drop the very last (short) data slice!
         let mut reasm = FrameReassembler::default();
         let mut out = None;
-        for (i, s) in slices.iter().enumerate() {
-            if i == data_slices - 1 {
+        for s in &slices {
+            let hdr = VideoSliceHeader::decode(s).unwrap();
+            if hdr.slice_idx == data_slices - 1 {
                 continue;
             }
             if let Some(f) = reasm.push_datagram(s).unwrap() {
@@ -556,8 +742,9 @@ mod tests {
         // Drop slice 6 (in group 0: 0..8) and slice 9 (in group 1: 8..11).
         let mut reasm = FrameReassembler::default();
         let mut out = None;
-        for (i, s) in slices.iter().enumerate() {
-            if i == 6 || i == 9 {
+        for s in &slices {
+            let hdr = VideoSliceHeader::decode(s).unwrap();
+            if hdr.slice_idx == 6 || hdr.slice_idx == 9 {
                 continue;
             }
             if let Some(f) = reasm.push_datagram(s).unwrap() {
@@ -567,5 +754,65 @@ mod tests {
         let recovered = out.expect("FEC must recover exact 11-slice / group-8 frame");
         assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
         assert_eq!(reasm.stats().frames_fec_recovered, 1);
+    }
+
+    #[test]
+    fn reassembler_latches_keyframe_on_gap_and_clears_on_idr() {
+        let mut reasm = FrameReassembler::default();
+        // Frame 1 (keyframe) completes cleanly.
+        let f1 = sample_frame(1, 2000, true);
+        let mut out1 = None;
+        for s in slice_encoded_frame(&f1, 1200, SliceConfig { fec_group_size: 0 }) {
+            if let Some(f) = reasm.push_datagram_bytes(s).unwrap() {
+                out1 = Some(f);
+            }
+        }
+        assert!(out1.is_some());
+        assert!(!reasm.needs_keyframe());
+
+        // Frame 2 lost entirely; Frame 3 (P-frame) arrives -> gap latches needs_keyframe
+        // and suppresses dependent P-frame 3.
+        let f3 = sample_frame(3, 2000, false);
+        let mut out3 = None;
+        for s in slice_encoded_frame(&f3, 1200, SliceConfig { fec_group_size: 0 }) {
+            if let Some(f) = reasm.push_datagram_bytes(s).unwrap() {
+                out3 = Some(f);
+            }
+        }
+        assert!(out3.is_none());
+        assert!(reasm.needs_keyframe());
+
+        // Frame 4 (recovery IDR) clears latch and emits frame.
+        let f4 = sample_frame(4, 2000, true);
+        let mut out4 = None;
+        for s in slice_encoded_frame(&f4, 1200, SliceConfig { fec_group_size: 0 }) {
+            if let Some(f) = reasm.push_datagram_bytes(s).unwrap() {
+                out4 = Some(f);
+            }
+        }
+        assert_eq!(out4.expect("recovery IDR must emit").frame_id, 4);
+        assert!(!reasm.needs_keyframe());
+    }
+
+    #[test]
+    fn cursor_datagram_roundtrip_and_monotonic_filter() {
+        let pkt = CursorDatagram::from_norm(2, 5, 10, 77, true, 0.25, 0.75);
+        let raw = pkt.encode();
+        let dec = CursorDatagram::decode(&raw).expect("valid PICR datagram");
+        assert_eq!(dec, pkt);
+        assert!((dec.norm_x() - 0.25).abs() < 0.001);
+        assert!((dec.norm_y() - 0.75).abs() < 0.001);
+
+        let mut filter = CursorDatagramFilter::default();
+        assert!(filter.accept(dec));
+        // Duplicate or older seq rejected.
+        assert!(!filter.accept(dec));
+        assert!(!filter.accept(CursorDatagram::from_norm(2, 5, 9, 77, true, 0.1, 0.1)));
+        // Newer seq accepted.
+        assert!(filter.accept(CursorDatagram::from_norm(2, 5, 11, 77, true, 0.5, 0.5)));
+        // Newer stream_gen resets seq cleanly.
+        assert!(filter.accept(CursorDatagram::from_norm(3, 5, 1, 77, false, 0.0, 0.0)));
+        // Older stream_gen rejected.
+        assert!(!filter.accept(CursorDatagram::from_norm(2, 5, 99, 77, true, 0.5, 0.5)));
     }
 }

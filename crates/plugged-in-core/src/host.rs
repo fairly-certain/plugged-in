@@ -3,8 +3,12 @@
 //! UI shells (`somewhere-desktop` Rune `AppHandle`, `plugged-in-desktop`, mobile FFI)
 //! implement [`EngineHost`] without pulling any `wgpu`/`winit`/`rune` types into `plugged-in-core`.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use arc_swap::ArcSwap;
 use plugged_in_protocol::ReceiverTelemetry;
 
 use crate::focus::FocusOwner;
@@ -106,4 +110,140 @@ impl EngineHost for SilentHost {
     fn on_snapshot(&self, _snapshot: EngineSnapshot) {}
 
     fn on_log(&self, _line: &str) {}
+}
+
+/// Shared UI-agnostic coalescing [`EngineHost`] adapter used by both `somewhere-desktop`
+/// and standalone `plugged-in-desktop`.
+///
+/// Stores every incoming snapshot wait-free into an [`ArcSwap<EngineSnapshot>`], keeps a
+/// bounded log ring (`max_logs` lines), and invokes `notify` at most once per burst until
+/// the UI calls [`CoalescingHost::drain`] (preventing 20 Hz engine updates from triggering
+/// redundant full UI rebuilds).
+pub struct CoalescingHost<F> {
+    latest: Arc<ArcSwap<EngineSnapshot>>,
+    pending: Arc<AtomicBool>,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    max_logs: usize,
+    notify: F,
+}
+
+impl<F> std::fmt::Debug for CoalescingHost<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoalescingHost")
+            .field("pending", &self.pending.load(Ordering::Relaxed))
+            .field("max_logs", &self.max_logs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F> CoalescingHost<F>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    pub fn new(max_logs: usize, notify: F) -> Self {
+        Self {
+            latest: Arc::new(ArcSwap::from_pointee(EngineSnapshot::default())),
+            pending: Arc::new(AtomicBool::new(false)),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(max_logs.max(1)))),
+            max_logs: max_logs.max(1),
+            notify,
+        }
+    }
+
+    /// Wait-free handle to the latest [`EngineSnapshot`].
+    pub fn latest_snapshot(&self) -> Arc<EngineSnapshot> {
+        self.latest.load_full()
+    }
+
+    /// Clear the coalescing flag and return `(latest_snapshot, recent_logs)` for UI folding.
+    pub fn drain(&self) -> (Arc<EngineSnapshot>, Vec<String>) {
+        self.pending.store(false, Ordering::Release);
+        let snap = self.latest.load_full();
+        let logs = self
+            .logs
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+        (snap, logs)
+    }
+
+    /// Snapshot handle clone for readers that want direct `ArcSwap` access.
+    pub fn snapshot_cell(&self) -> Arc<ArcSwap<EngineSnapshot>> {
+        Arc::clone(&self.latest)
+    }
+
+    /// Coalesce latch handle clone so an `AppHandle::update_if` closure can drain cleanly.
+    pub fn pending_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.pending)
+    }
+
+    /// Log ring handle clone so an `AppHandle::update_if` closure can read logs cleanly.
+    pub fn log_ring(&self) -> Arc<Mutex<VecDeque<String>>> {
+        Arc::clone(&self.logs)
+    }
+
+    fn trigger_notify(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            (self.notify)();
+        }
+    }
+}
+
+impl<F> EngineHost for CoalescingHost<F>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    fn on_snapshot(&self, snapshot: EngineSnapshot) {
+        self.latest.store(Arc::new(snapshot));
+        self.trigger_notify();
+    }
+
+    fn on_log(&self, line: &str) {
+        if let Ok(mut q) = self.logs.lock() {
+            if q.len() >= self.max_logs {
+                q.pop_front();
+            }
+            q.push_back(line.to_owned());
+        }
+        self.trigger_notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    #[test]
+    fn coalescing_host_collapses_1000_snapshots_to_single_notify_until_drained() {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_cb = Arc::clone(&posts);
+        let host = CoalescingHost::new(50, move || {
+            posts_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        for i in 1..=1_000u64 {
+            host.on_snapshot(EngineSnapshot {
+                running: true,
+                peer_connected: true,
+                events_forwarded: i,
+                ..EngineSnapshot::default()
+            });
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        let (snap, _) = host.drain();
+        assert_eq!(snap.events_forwarded, 1_000);
+
+        // Next burst after drain triggers exactly one more notification.
+        for i in 0..75usize {
+            host.on_log(&format!("line-{i}"));
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        let (_, logs) = host.drain();
+        assert_eq!(logs.len(), 50);
+        assert_eq!(logs.first().map(String::as_str), Some("line-25"));
+        assert_eq!(logs.last().map(String::as_str), Some("line-74"));
+    }
 }

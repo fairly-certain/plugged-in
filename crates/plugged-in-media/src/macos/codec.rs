@@ -671,6 +671,31 @@ impl MacHevcEncoder {
         }
     }
 
+    /// Dynamically adjust target HEVC encoder bitrate in kbps without recreating the
+    /// `VTCompressionSession` (driven by live `VirtualAbrV4` + `VideoAck` feedback).
+    pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), MediaError> {
+        let clamped_kbps = kbps.clamp(750, 120_000);
+        let bps = clamped_kbps.saturating_mul(1_000);
+        let bitrate_num = cf_number_i32(bps as i32);
+        let _bitrate_guard = CfGuard(bitrate_num.cast());
+        // SAFETY: `self.session` is live and `bitrate_num` is a valid CFNumber.
+        let st = unsafe {
+            ffi::VTSessionSetProperty(
+                self.session.cast(),
+                ffi::kVTCompressionPropertyKey_AverageBitRate,
+                bitrate_num.cast(),
+            )
+        };
+        if st != 0 {
+            return Err(MediaError::OsStatus {
+                context: "VTSessionSetProperty(AverageBitRate)",
+                status: st,
+            });
+        }
+        self.config.target_bitrate_bps = bps;
+        Ok(())
+    }
+
     /// Encode an `IOSurface`-backed [`MacPixelBuffer`] into a low-latency HEVC [`EncodedFrame`].
     pub fn encode_pixel_buffer(
         &mut self,
@@ -805,6 +830,7 @@ pub struct MacHevcDecoder {
     session: Option<ffi::VTDecompressionSessionRef>,
     format_desc: Option<ffi::CMFormatDescriptionRef>,
     last_param_sets: Option<HevcParamSets>,
+    session_creates: u64,
     ctx: Box<DecodeContext>,
     pixel_format: PixelFormat,
     matrix: ColorMatrix,
@@ -820,12 +846,19 @@ impl MacHevcDecoder {
             session: None,
             format_desc: None,
             last_param_sets: None,
+            session_creates: 0,
             ctx: Box::new(DecodeContext {
                 last_frame: std::sync::Mutex::new(None),
             }),
             pixel_format,
             matrix,
         }
+    }
+
+    /// Number of times `VTDecompressionSessionCreate` has been called on this decoder.
+    /// After a real-AU warm-up frame 0, active frame #1 MUST observe zero additional creates.
+    pub fn session_creates(&self) -> u64 {
+        self.session_creates
     }
 
     fn teardown_session(&mut self) {
@@ -941,6 +974,7 @@ impl MacHevcDecoder {
         self.format_desc = Some(format_desc);
         self.session = Some(session);
         self.last_param_sets = Some(ps.clone());
+        self.session_creates += 1;
         Ok(())
     }
 
@@ -1144,6 +1178,26 @@ mod tests {
                 report.max_colorbar_err
             );
         }
+        // Exercise live ABR bitrate step-down & step-up + verify VTDecompressionSession is
+        // created exactly once across frame #0 warm-up and active frames #1..=3.
+        assert_eq!(dec.session_creates(), 1, "VT session must not recreate on unchanged stream");
+        enc.set_bitrate_kbps(6_000).expect("live step-down bitrate");
+        let f4 = enc
+            .encode_pixel_buffer(&src_pb, 4, 4 * 16_666, false)
+            .expect("encode after bitrate down");
+        assert!(!f4.hvcc_payload.is_empty());
+        let _ = dec.decode(&f4).expect("decode after bitrate down");
+        enc.set_bitrate_kbps(20_000).expect("live step-up bitrate");
+        let f5 = enc
+            .encode_pixel_buffer(&src_pb, 5, 5 * 16_666, true)
+            .expect("encode recovery IDR after bitrate up");
+        assert!(f5.is_keyframe);
+        let _ = dec.decode(&f5).expect("decode recovery IDR");
+        assert_eq!(
+            dec.session_creates(),
+            1,
+            "live bitrate change + forced IDR must reuse warm VT session"
+        );
     }
 
     #[test]

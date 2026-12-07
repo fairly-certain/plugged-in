@@ -70,12 +70,23 @@ pub const GST_MAP_READ: c_int = 1;
 pub type ProposeAllocationCb =
     unsafe extern "C" fn(sink: *mut c_void, query: *mut c_void, user_data: *mut c_void) -> c_int;
 
+/// GLib `GValue` (`GType` + 2×64-bit payload union, verified on GLib 2.x x86_64/arm64).
+#[repr(C)]
+pub struct GValue {
+    pub g_type: usize,
+    pub data: [u64; 2],
+}
+
+/// `G_TYPE_UINT` (`G_TYPE_MAKE_FUNDAMENTAL(7)` = `7 << 2`).
+pub const G_TYPE_UINT: usize = 7 << 2;
+
 pub struct GstApi {
     _lib_gst: Library,
     _lib_app: Library,
     _lib_alloc: Library,
     _lib_video: Library,
     _lib_glib: Library,
+    _lib_gobject: Library,
 
     pub gst_init_check: unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char, *mut *mut c_void) -> c_int,
     pub gst_parse_launch: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut c_void,
@@ -119,6 +130,10 @@ pub struct GstApi {
 
     pub g_free: unsafe extern "C" fn(*mut c_void),
     pub g_error_free: unsafe extern "C" fn(*mut c_void),
+    pub g_value_init: unsafe extern "C" fn(*mut GValue, usize) -> *mut GValue,
+    pub g_value_set_uint: unsafe extern "C" fn(*mut GValue, c_uint),
+    pub g_value_unset: unsafe extern "C" fn(*mut GValue),
+    pub g_object_set_property: unsafe extern "C" fn(*mut c_void, *const c_char, *const GValue),
 }
 
 // SAFETY: GStreamer C function pointers and `Library` handles are immutable once loaded via
@@ -146,7 +161,7 @@ impl GstApi {
 
     fn load() -> Result<Self, String> {
         // SAFETY: Loading standard OS-installed GStreamer 1.x shared libraries at runtime.
-        let (lib_gst, lib_app, lib_alloc, lib_video, lib_glib) = unsafe {
+        let (lib_gst, lib_app, lib_alloc, lib_video, lib_glib, lib_gobject) = unsafe {
             let gst = Library::new("libgstreamer-1.0.so.0")
                 .map_err(|e| format!("dlopen libgstreamer-1.0.so.0: {e}"))?;
             let app = Library::new("libgstapp-1.0.so.0")
@@ -157,7 +172,9 @@ impl GstApi {
                 .map_err(|e| format!("dlopen libgstvideo-1.0.so.0: {e}"))?;
             let glib = Library::new("libglib-2.0.so.0")
                 .map_err(|e| format!("dlopen libglib-2.0.so.0: {e}"))?;
-            (gst, app, alloc, video, glib)
+            let gobject = Library::new("libgobject-2.0.so.0")
+                .map_err(|e| format!("dlopen libgobject-2.0.so.0: {e}"))?;
+            (gst, app, alloc, video, glib, gobject)
         };
 
         let gst_init_check = load_sym!(
@@ -325,13 +342,59 @@ impl GstApi {
             ),
             g_free: load_sym!(lib_glib, b"g_free\0", unsafe extern "C" fn(*mut c_void)),
             g_error_free: load_sym!(lib_glib, b"g_error_free\0", unsafe extern "C" fn(*mut c_void)),
+            g_value_init: load_sym!(
+                lib_gobject,
+                b"g_value_init\0",
+                unsafe extern "C" fn(*mut GValue, usize) -> *mut GValue
+            ),
+            g_value_set_uint: load_sym!(
+                lib_gobject,
+                b"g_value_set_uint\0",
+                unsafe extern "C" fn(*mut GValue, c_uint)
+            ),
+            g_value_unset: load_sym!(
+                lib_gobject,
+                b"g_value_unset\0",
+                unsafe extern "C" fn(*mut GValue)
+            ),
+            g_object_set_property: load_sym!(
+                lib_gobject,
+                b"g_object_set_property\0",
+                unsafe extern "C" fn(*mut c_void, *const c_char, *const GValue)
+            ),
             _lib_gst: lib_gst,
             _lib_app: lib_app,
             _lib_alloc: lib_alloc,
             _lib_video: lib_video,
             _lib_glib: lib_glib,
+            _lib_gobject: lib_gobject,
         };
         Ok(api)
+    }
+
+    /// Set a `guint` GObject property (e.g. `vah265enc` `bitrate` in kbps) without C variadic calls.
+    ///
+    /// # Safety
+    /// `obj` must be a live `GObject` pointer with a writable `guint` property named `name`.
+    pub unsafe fn set_uint_property(
+        &self,
+        obj: *mut c_void,
+        name: &str,
+        value: u32,
+    ) -> Result<(), String> {
+        let c_name = CString::new(name).map_err(|_| "property name contained NUL".to_string())?;
+        let mut gv = GValue {
+            g_type: 0,
+            data: [0; 2],
+        };
+        // SAFETY: `gv` is zero-initialized as required by `g_value_init`, then unset after use.
+        unsafe {
+            (self.g_value_init)(&mut gv, G_TYPE_UINT);
+            (self.g_value_set_uint)(&mut gv, value as c_uint);
+            (self.g_object_set_property)(obj, c_name.as_ptr(), &gv);
+            (self.g_value_unset)(&mut gv);
+        }
+        Ok(())
     }
 
     pub fn parse_launch(&self, pipeline: &str) -> Result<*mut c_void, String> {

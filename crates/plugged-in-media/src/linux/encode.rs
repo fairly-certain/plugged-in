@@ -38,6 +38,7 @@ pub struct LinuxVaapiHevcEncoder {
     api: &'static GstApi,
     pipeline: *mut c_void,
     appsrc: Option<*mut c_void>,
+    vaenc: *mut c_void,
     appsink: *mut c_void,
     stop_flag: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
@@ -45,6 +46,7 @@ pub struct LinuxVaapiHevcEncoder {
     pending_fifo: Arc<Mutex<VecDeque<SubmittedEncMeta>>>,
     width: u32,
     height: u32,
+    bitrate_kbps: u32,
     frame_staging: Vec<u8>,
     hw_accelerated: bool,
 }
@@ -73,7 +75,7 @@ impl LinuxVaapiHevcEncoder {
         }
 
         let api = GstApi::get().map_err(MediaError::Unavailable)?;
-        let bitrate_kbps = (cfg.target_bitrate_bps / 1_000).clamp(1_000, 120_000);
+        let bitrate_kbps = (cfg.target_bitrate_bps / 1_000).clamp(750, 120_000);
         let gop = (cfg.fps.max(30) * 2).min(1024);
 
         let colorimetry = match cfg.matrix {
@@ -90,7 +92,7 @@ impl LinuxVaapiHevcEncoder {
                      caps=video/x-raw,format=NV12,width={},height={},framerate={}/1,colorimetry={} \
                      ! vapostproc \
                      ! video/x-raw,format=NV12,colorimetry=bt709 \
-                     ! vah265enc b-frames=0 rate-control=cbr bitrate={} key-int-max={} ref-frames=1 aud=true \
+                     ! vah265enc name=vaenc b-frames=0 rate-control=cbr bitrate={} key-int-max={} ref-frames=1 aud=true \
                      ! h265parse config-interval=-1 \
                      ! video/x-h265,stream-format=byte-stream,alignment=au \
                      ! appsink name=sink sync=false drop=false max-buffers=4",
@@ -101,17 +103,23 @@ impl LinuxVaapiHevcEncoder {
             ),
             LinuxEncoderSource::PipeWire { fd, node_id } => {
                 // Keep `fd` owned until `parse_launch` succeeds so setup errors never leak it.
+                // Negotiate target rate/dimensions directly at `pipewiresrc` before `vapostproc`.
                 let raw_fd = fd.as_raw_fd();
                 (
                     format!(
                         "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 \
+                         ! video/x-raw,framerate={}/1 \
                          ! vapostproc \
                          ! video/x-raw,format=NV12,width={},height={},colorimetry=bt709 \
-                         ! vah265enc b-frames=0 rate-control=cbr bitrate={} key-int-max={} ref-frames=1 aud=true \
+                         ! vah265enc name=vaenc b-frames=0 rate-control=cbr bitrate={} key-int-max={} ref-frames=1 aud=true \
                          ! h265parse config-interval=-1 \
                          ! video/x-h265,stream-format=byte-stream,alignment=au \
                          ! appsink name=sink sync=false drop=true max-buffers=2",
-                        cfg.width, cfg.height, bitrate_kbps, gop
+                        cfg.fps.max(30),
+                        cfg.width,
+                        cfg.height,
+                        bitrate_kbps,
+                        gop
                     ),
                     false,
                     Some(fd),
@@ -135,6 +143,17 @@ impl LinuxVaapiHevcEncoder {
         } else {
             None
         };
+        // SAFETY: `pipeline` is a live `GstPipeline` with named `vah265enc name=vaenc`.
+        let vaenc = unsafe { api.bin_get_by_name(pipeline, "vaenc") }.map_err(|e| {
+            // SAFETY: Unref acquired elements on setup error.
+            unsafe {
+                if let Some(s) = appsrc {
+                    (api.gst_object_unref)(s);
+                }
+                (api.gst_object_unref)(pipeline);
+            }
+            MediaError::Unavailable(e)
+        })?;
         // SAFETY: `pipeline` is a live `GstPipeline` just created by `parse_launch`.
         let appsink = unsafe { api.bin_get_by_name(pipeline, "sink") }.map_err(|e| {
             // SAFETY: Unref acquired elements on setup error.
@@ -142,6 +161,7 @@ impl LinuxVaapiHevcEncoder {
                 if let Some(s) = appsrc {
                     (api.gst_object_unref)(s);
                 }
+                (api.gst_object_unref)(vaenc);
                 (api.gst_object_unref)(pipeline);
             }
             MediaError::Unavailable(e)
@@ -156,6 +176,7 @@ impl LinuxVaapiHevcEncoder {
                 if let Some(s) = appsrc {
                     (api.gst_object_unref)(s);
                 }
+                (api.gst_object_unref)(vaenc);
                 (api.gst_object_unref)(appsink);
                 (api.gst_object_unref)(pipeline);
             }
@@ -247,6 +268,7 @@ impl LinuxVaapiHevcEncoder {
                     if let Some(s) = appsrc {
                         (api.gst_object_unref)(s);
                     }
+                    (api.gst_object_unref)(vaenc);
                     (api.gst_object_unref)(appsink);
                     (api.gst_object_unref)(pipeline);
                 }
@@ -258,6 +280,7 @@ impl LinuxVaapiHevcEncoder {
             api,
             pipeline,
             appsrc,
+            vaenc,
             appsink,
             stop_flag,
             reader_thread: Some(reader_thread),
@@ -265,6 +288,7 @@ impl LinuxVaapiHevcEncoder {
             pending_fifo,
             width,
             height,
+            bitrate_kbps,
             frame_staging: vec![0u8; frame_bytes],
             hw_accelerated: true,
         })
@@ -274,38 +298,61 @@ impl LinuxVaapiHevcEncoder {
         self.hw_accelerated
     }
 
+    pub fn current_bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps
+    }
+
+    /// Dynamically adjust `vah265enc` target CBR bitrate (kbps) in PLAYING state without
+    /// restarting the VA-API pipeline (aligned with `VirtualAbrV4`'s `750 kbps` floor).
+    pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), MediaError> {
+        let clamped = kbps.clamp(750, 120_000);
+        // SAFETY: `self.vaenc` is an owned live `vah265enc` element with writable `guint bitrate`.
+        unsafe {
+            self.api
+                .set_uint_property(self.vaenc, "bitrate", clamped)
+                .map_err(MediaError::Unavailable)?;
+        }
+        self.bitrate_kbps = clamped;
+        Ok(())
+    }
+
     /// Request an immediate IDR keyframe with fresh VPS/SPS/PPS headers on the next encoded frame
     /// (works in both `AppSrcNv12` and live `PipeWire` `ScreenCast` modes).
-    pub fn force_keyframe(&self) {
+    /// Returns `Ok(true)` if the pipeline accepted the upstream force-key-unit event.
+    pub fn force_keyframe(&self) -> Result<bool, MediaError> {
         // SAFETY: Creates a GStreamer upstream force-key-unit event (`all_headers = 1`) and
         // sends it upstream through `self.pipeline` into `vah265enc` (works in both AppSrc and PipeWire).
-        unsafe {
+        let accepted = unsafe {
             let ev = (self.api.gst_video_event_new_upstream_force_key_unit)(
                 GST_CLOCK_TIME_NONE,
                 1, // all_headers = TRUE (emit VPS/SPS/PPS)
                 0,
             );
-            if !ev.is_null() {
-                let _ = (self.api.gst_element_send_event)(self.pipeline, ev);
+            if ev.is_null() {
+                return Err(MediaError::Unavailable(
+                    "gst_video_event_new_upstream_force_key_unit returned null".into(),
+                ));
             }
-        }
+            (self.api.gst_element_send_event)(self.pipeline, ev) != 0
+        };
+        Ok(accepted)
     }
 
-    /// Pre-warm the AMD/Intel VA-API HEVC encoder pipeline before live timing starts so cold-start
-    /// pipeline preroll & VCN firmware wake (~150 ms) never hits frame #1, then immediately arm
-    /// an IDR keyframe for the first real frame.
-    pub fn prewarm(&mut self) -> Result<(), MediaError> {
+    /// Pre-warm the AMD/Intel VA-API HEVC encoder pipeline before live timing starts and return
+    /// the real VA-API prewarm IDR AU (frame 0) so the receiver can warm `VTDecompressionSession`
+    /// with byte-identical VPS/SPS/PPS before active frame #1 begins, then arm a fresh IDR.
+    pub fn prewarm(&mut self) -> Result<Option<EncodedFrame>, MediaError> {
         if self.appsrc.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let dummy = crate::types::Nv12Buffer::new(
             self.width,
             self.height,
             crate::types::ColorMatrix::Bt709Full,
         );
-        let _ = self.encode_nv12(dummy.planes(), 0, now_monotonic_us())?;
-        self.force_keyframe();
-        Ok(())
+        let warm_au = self.encode_nv12(dummy.planes(), 0, now_monotonic_us())?;
+        let _ = self.force_keyframe();
+        Ok(Some(warm_au))
     }
 
     /// Push one tightly-packed or strided NV12 frame into `appsrc` and wait for the encoded HVCC
@@ -415,8 +462,75 @@ impl Drop for LinuxVaapiHevcEncoder {
             if let Some(appsrc) = self.appsrc {
                 (self.api.gst_object_unref)(appsrc);
             }
+            (self.api.gst_object_unref)(self.vaenc);
             (self.api.gst_object_unref)(self.appsink);
             (self.api.gst_object_unref)(self.pipeline);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pattern::generate_test_card_with_format;
+    use crate::types::{ColorMatrix, PixelFormat, VideoCodec};
+
+    #[test]
+    fn linux_vaapi_encoder_supports_live_bitrate_change_and_force_keyframe() {
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return;
+        }
+        let cfg = EncoderConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            target_bitrate_bps: 12_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+        };
+        let mut enc = match LinuxVaapiHevcEncoder::new(cfg, LinuxEncoderSource::AppSrcNv12) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        let warm = enc
+            .prewarm()
+            .expect("prewarm succeeds")
+            .expect("appsrc prewarm returns real VA IDR AU");
+        assert!(warm.is_keyframe, "prewarm AU must be an IDR keyframe");
+        assert!(
+            warm.param_sets.as_ref().is_some_and(|p| !p.is_empty()),
+            "prewarm AU must carry VPS/SPS/PPS"
+        );
+
+        let (card1, _) = generate_test_card_with_format(1280, 720, 1, PixelFormat::Nv12);
+        let f1 = enc
+            .encode_nv12(card1.planes(), 1, now_monotonic_us())
+            .expect("encode frame 1");
+        assert!(f1.is_keyframe, "frame 1 after prewarm must be an IDR keyframe");
+
+        // Dynamic ABR step down to 1_500 kbps and step back up to 16_000 kbps in PLAYING state.
+        enc.set_bitrate_kbps(1_500)
+            .expect("live bitrate step-down in PLAYING state");
+        assert_eq!(enc.current_bitrate_kbps(), 1_500);
+        let (card2, _) = generate_test_card_with_format(1280, 720, 2, PixelFormat::Nv12);
+        let f2 = enc
+            .encode_nv12(card2.planes(), 2, now_monotonic_us())
+            .expect("encode frame 2 after bitrate step-down");
+        assert!(!f2.hvcc_payload.is_empty());
+
+        enc.set_bitrate_kbps(16_000)
+            .expect("live bitrate step-up in PLAYING state");
+        let accepted = enc.force_keyframe().expect("force_keyframe succeeds");
+        assert!(accepted, "pipeline must accept upstream force-key-unit event");
+        let (card3, _) = generate_test_card_with_format(1280, 720, 3, PixelFormat::Nv12);
+        let f3 = enc
+            .encode_nv12(card3.planes(), 3, now_monotonic_us())
+            .expect("encode frame 3 after force_keyframe");
+        assert!(f3.is_keyframe, "forced recovery frame must be a keyframe");
+        assert!(
+            f3.param_sets.as_ref().is_some_and(|p| !p.is_empty()),
+            "forced recovery frame must carry VPS/SPS/PPS"
+        );
     }
 }

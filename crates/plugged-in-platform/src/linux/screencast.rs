@@ -18,26 +18,44 @@ use ashpd::desktop::{CreateSessionOptions, PersistMode};
 
 use crate::traits::PlatformError;
 
-fn screencast_token_path() -> PathBuf {
+/// Which Wayland `ScreenCast` source mode to request from `xdg-desktop-portal`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenCastMode {
+    /// Capture an existing physical monitor (`SourceType::MONITOR`).
+    #[default]
+    Monitor,
+    /// Ask the compositor to create a headless virtual monitor (`SourceType::VIRTUAL`,
+    /// mirroring macOS `CGVirtualDisplay` / Sidecar mode). Never silently falls back to Monitor.
+    Virtual,
+}
+
+fn screencast_token_path_for(mode: ScreenCastMode) -> PathBuf {
+    let filename = match mode {
+        ScreenCastMode::Monitor => "screencast_token.txt",
+        ScreenCastMode::Virtual => "screencast_virtual_token.txt",
+    };
     if let Ok(state) = std::env::var("XDG_STATE_HOME") {
-        PathBuf::from(state)
-            .join("plugged-in")
-            .join("screencast_token.txt")
+        PathBuf::from(state).join("plugged-in").join(filename)
     } else if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home)
             .join(".local")
             .join("state")
             .join("plugged-in")
-            .join("screencast_token.txt")
+            .join(filename)
     } else {
-        PathBuf::from("/tmp/plugged-in-screencast-token.txt")
+        PathBuf::from(format!("/tmp/plugged-in-{filename}"))
     }
 }
 
-/// Returns `true` if a persisted `ScreenCast` portal restore token exists on disk
-/// (allowing headless/SSH startup to attach silently without blocking on a GNOME confirmation dialog).
+/// Returns `true` if a persisted `ScreenCast` portal restore token exists on disk for the
+/// default `Monitor` mode.
 pub fn has_persisted_screencast_token() -> bool {
-    let p = screencast_token_path();
+    has_persisted_screencast_token_for(ScreenCastMode::Monitor)
+}
+
+/// Returns `true` if a persisted `ScreenCast` portal restore token exists on disk for `mode`.
+pub fn has_persisted_screencast_token_for(mode: ScreenCastMode) -> bool {
+    let p = screencast_token_path_for(mode);
     p.is_file()
         && std::fs::read_to_string(p)
             .map(|s| !s.trim().is_empty())
@@ -51,25 +69,36 @@ pub struct PipeWireStreamInfo {
     pub node_id: u32,
     pub width: u32,
     pub height: u32,
+    pub mode: ScreenCastMode,
+    /// `true` when the compositor accepted `CursorMode::METADATA` (separate cursor metadata).
+    pub cursor_metadata: bool,
 }
 
 /// RAII owner of a live Wayland `ScreenCast` portal session.
 ///
 /// Keeps the underlying D-Bus `ashpd::desktop::Session` open on a dedicated background runtime
-/// thread so Mutter continues delivering PipeWire frames until [`LinuxScreenCastSession`] drops.
+/// thread so Mutter continues delivering PipeWire frames (and keeps virtual monitors alive)
+/// until [`LinuxScreenCastSession`] drops.
 pub struct LinuxScreenCastSession {
     pipewire_fd: Option<OwnedFd>,
     node_id: u32,
     width: u32,
     height: u32,
+    mode: ScreenCastMode,
+    cursor_metadata: bool,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl LinuxScreenCastSession {
-    /// Start a Wayland `ScreenCast` portal session targeting the primary monitor with
-    /// `CursorMode::Hidden` (matching `plugged-in`'s hardware-cursor separation model).
+    /// Start a Wayland `ScreenCast` portal session targeting the primary monitor.
     pub fn start(hide_cursor: bool) -> Result<Self, PlatformError> {
+        Self::start_with_mode(ScreenCastMode::Monitor, hide_cursor)
+    }
+
+    /// Start a Wayland `ScreenCast` portal session in either [`ScreenCastMode::Monitor`] or
+    /// [`ScreenCastMode::Virtual`] (headless extended virtual display).
+    pub fn start_with_mode(mode: ScreenCastMode, hide_cursor: bool) -> Result<Self, PlatformError> {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<PipeWireStreamInfo, PlatformError>>();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -80,7 +109,7 @@ impl LinuxScreenCastSession {
                     .enable_all()
                     .build()
                     .expect("screencast current_thread rt");
-                rt.block_on(run_screencast_session(hide_cursor, ready_tx, stop_rx));
+                rt.block_on(run_screencast_session(mode, hide_cursor, ready_tx, stop_rx));
             })
             .map_err(PlatformError::Io)?;
 
@@ -97,6 +126,8 @@ impl LinuxScreenCastSession {
             node_id: info.node_id,
             width: info.width,
             height: info.height,
+            mode: info.mode,
+            cursor_metadata: info.cursor_metadata,
             stop_tx: Some(stop_tx),
             handle: Some(handle),
         })
@@ -123,6 +154,14 @@ impl LinuxScreenCastSession {
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
+
+    pub fn mode(&self) -> ScreenCastMode {
+        self.mode
+    }
+
+    pub fn has_cursor_metadata(&self) -> bool {
+        self.cursor_metadata
+    }
 }
 
 impl Drop for LinuxScreenCastSession {
@@ -137,6 +176,7 @@ impl Drop for LinuxScreenCastSession {
 }
 
 async fn run_screencast_session(
+    mode: ScreenCastMode,
     hide_cursor: bool,
     ready_tx: mpsc::Sender<Result<PipeWireStreamInfo, PlatformError>>,
     stop_rx: tokio::sync::oneshot::Receiver<()>,
@@ -145,25 +185,50 @@ async fn run_screencast_session(
         let portal = Screencast::new().await.map_err(|e| {
             PlatformError::Unavailable(format!("xdg-desktop-portal Screencast: {e}"))
         })?;
+
+        let avail_sources = portal.available_source_types().await.unwrap_or(SourceType::MONITOR);
+        let requested_source = match mode {
+            ScreenCastMode::Monitor => SourceType::MONITOR,
+            ScreenCastMode::Virtual => {
+                if !avail_sources.contains(SourceType::VIRTUAL) {
+                    return Err(PlatformError::Unavailable(
+                        "xdg-desktop-portal ScreenCast does not advertise SourceType::VIRTUAL"
+                            .into(),
+                    ));
+                }
+                SourceType::VIRTUAL
+            }
+        };
+
+        let avail_cursors = portal
+            .available_cursor_modes()
+            .await
+            .unwrap_or(CursorMode::HIDDEN | CursorMode::EMBEDDED);
+        let (cursor_mode, cursor_metadata) = if hide_cursor {
+            if avail_cursors.contains(CursorMode::METADATA) {
+                (CursorMode::METADATA, true)
+            } else {
+                (CursorMode::HIDDEN, false)
+            }
+        } else {
+            (CursorMode::EMBEDDED, false)
+        };
+
         let session = portal
             .create_session(CreateSessionOptions::default())
             .await
             .map_err(|e| PlatformError::PermissionDenied(format!("Screencast create_session: {e}")))?;
 
-        let token_file = screencast_token_path();
+        let token_file = screencast_token_path_for(mode);
         let existing_token = std::fs::read_to_string(&token_file)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
         let mut opts = SelectSourcesOptions::default()
-            .set_sources(SourceType::MONITOR)
+            .set_sources(requested_source)
             .set_multiple(false)
-            .set_cursor_mode(if hide_cursor {
-                CursorMode::HIDDEN
-            } else {
-                CursorMode::EMBEDDED
-            })
+            .set_cursor_mode(cursor_mode)
             .set_persist_mode(PersistMode::ExplicitlyRevoked);
         if let Some(ref tok) = existing_token {
             opts = opts.set_restore_token(tok.as_str());
@@ -229,6 +294,8 @@ async fn run_screencast_session(
                 node_id,
                 width,
                 height,
+                mode,
+                cursor_metadata,
             },
         ))
     }

@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use plugged_in_media::{
-    ColorMatrix, EncoderConfig, FrameReassembler, IdleDecision, IdleDetector, PixelFormat,
-    SliceConfig, VideoCodec, amplified_diff_rgba, generate_test_card_with_format, now_monotonic_us,
-    slice_encoded_frame, verify_rendered_rgba,
+    ColorMatrix, CursorDatagram, EncoderConfig, FrameReassembler, IdleDecision, IdleDetector,
+    PixelFormat, SliceConfig, VideoCodec, amplified_diff_rgba, generate_test_card_with_format,
+    now_monotonic_us, slice_encoded_frame, slice_encoded_frame_cb, verify_rendered_rgba,
 };
 use plugged_in_platform::BufferProfile;
 use plugged_in_transport::{PathKind, QuicPeer, SessionRole, TrafficClass};
@@ -126,7 +126,7 @@ pub fn parse_args(args: &[String]) -> VideoE2eConfig {
                 cfg.fps = args[i + 1].parse().unwrap_or(cfg.fps);
                 i += 2;
             }
-            "--bitrate-mbps" if i + 1 < args.len() => {
+            "--bitrate-mbps" | "--bitrate" if i + 1 < args.len() => {
                 cfg.bitrate_mbps = args[i + 1].parse().unwrap_or(cfg.bitrate_mbps);
                 i += 2;
             }
@@ -134,11 +134,11 @@ pub fn parse_args(args: &[String]) -> VideoE2eConfig {
                 cfg.active_frames = args[i + 1].parse().unwrap_or(cfg.active_frames);
                 i += 2;
             }
-            "--idle-frames" if i + 1 < args.len() => {
+            "--idle-frames" | "--idle" if i + 1 < args.len() => {
                 cfg.idle_frames = args[i + 1].parse().unwrap_or(cfg.idle_frames);
                 i += 2;
             }
-            "--fec-group" if i + 1 < args.len() => {
+            "--fec-group" | "--fec" if i + 1 < args.len() => {
                 cfg.fec_group_size = args[i + 1].parse().unwrap_or(cfg.fec_group_size);
                 i += 2;
             }
@@ -660,6 +660,7 @@ pub async fn run_video_e2e(_cfg: VideoE2eConfig) {
 const MAGIC_CLKP: [u8; 4] = *b"CLKP";
 const MAGIC_CLKR: [u8; 4] = *b"CLKR";
 const MAGIC_SYNC: [u8; 4] = *b"SYNC";
+const MAGIC_RDY0: [u8; 4] = *b"RDY0";
 const MAGIC_DONE: [u8; 4] = *b"DONE";
 
 /// Receiver for real 2-machine LAN video streaming (`Mac VideoToolbox -> Wi-Fi/LAN QUIC Media
@@ -761,7 +762,10 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
     let rx_pump = tokio::spawn(async move {
         let mut reassembler = FrameReassembler::new(6);
         while let Ok(d) = media_session.recv_raw_datagram().await {
-            if let Ok(Some(encoded)) = reassembler.push_datagram(&d) {
+            if CursorDatagram::decode(&d).is_some() {
+                continue;
+            }
+            if let Ok(Some(encoded)) = reassembler.push_datagram_bytes(d) {
                 let reasm_done_us = now_monotonic_us();
                 if let Ok(mut st) = stats_writer.lock() {
                     *st = reassembler.stats();
@@ -799,34 +803,12 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
     #[cfg(target_os = "macos")]
     let mut decoder = {
         plugged_in_media::macos::elevate_media_thread_qos();
-        let mut dec = plugged_in_media::macos::MacHevcDecoder::with_format(
+        // Warm-up happens via the peer's real frame #0 IDR AU so `VTDecompressionSession`
+        // initializes once with the sender's exact VPS/SPS/PPS (zero teardown on frame #1).
+        plugged_in_media::macos::MacHevcDecoder::with_format(
             cfg.pixel_format,
             ColorMatrix::Bt709Full,
-        );
-        // Pre-warm Apple Silicon VideoToolbox VTDecompressionSession + Metal IOSurface wgpu
-        // pipeline once before receiving frame #1 (eliminates ~165ms cold-start backlog!).
-        let warm_cfg = EncoderConfig {
-            width: cfg.width,
-            height: cfg.height,
-            fps: cfg.fps,
-            target_bitrate_bps: 8_000_000,
-            codec: VideoCodec::Hevc,
-            pixel_format: cfg.pixel_format,
-            matrix: ColorMatrix::Bt709Full,
-        };
-        if let Ok(mut warm_enc) = plugged_in_media::macos::MacHevcEncoder::new(warm_cfg)
-            && let Ok(warm_pb) = plugged_in_media::macos::MacPixelBuffer::new_with_format(
-                cfg.width,
-                cfg.height,
-                cfg.pixel_format,
-                ColorMatrix::Bt709Full,
-            )
-            && let Ok(warm_enc_frame) = warm_enc.encode_pixel_buffer(&warm_pb, 0, 0, true)
-            && let Ok(warm_dec_frame) = dec.decode(&warm_enc_frame)
-        {
-            let _ = renderer.render_frame(&warm_dec_frame);
-        }
-        dec
+        )
     };
 
     let mut enc_net_vals: Vec<u64> = Vec::new();
@@ -836,12 +818,24 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
     let mut g2g_vals: Vec<u64> = Vec::new();
     let mut rx_frame_log: Vec<(u32, u64, u64, u64, u64)> = Vec::new();
     let mut cold_frame1_ms: f64 = 0.0;
+    let mut warmed_frames: u64 = 0;
     let mut frames_rendered: u32 = 0;
     let mut zero_copy_rendered: u32 = 0;
     let mut deferred_verify: Vec<(u32, u32, u32, Vec<u8>)> = Vec::new();
+    let ctrl_ready = ctrl_session.clone();
 
     let mut process_decoded =
         |vf: plugged_in_media::VideoFrame, reasm_done_us: u64, renderer: &mut HeadlessVideoRenderer| -> plugged_in_media::VideoFrame {
+            // Unmeasured frame #0 warm-up: decode + GPU render on live objects, then ack RDY0.
+            if vf.frame_id == 0 {
+                let _ = renderer.render_frame(&vf);
+                warmed_frames += 1;
+                for _ in 0..2 {
+                    let _ = ctrl_ready.send_raw_datagram(bytes::Bytes::copy_from_slice(&MAGIC_RDY0));
+                }
+                return vf;
+            }
+
             let enc_net_signed =
                 (reasm_done_us as i64) - ((vf.capture_ts_us as i64) + clock_offset_us);
             let enc_net_us = enc_net_signed.max(0) as u64;
@@ -866,10 +860,10 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
                 rx_frame_log.push((vf.frame_id, g2g_us, enc_net_us, decode_us, gpu.gpu_done_us));
             }
 
-            // Capture lightweight GPU readback on an early steady-state frame (#10) and the final
-            // frame so cold frame #1 never stalls frame #2; defer CPU oracle until after DONE!
-            let early_check = expected_frames.clamp(1, 10);
-            if vf.frame_id == early_check || vf.frame_id == expected_frames {
+            // Capture GPU readback ONLY on frame #1 (excluded from steady-state P50/P95) and
+            // the final frame so mid-run steady-state frames (like #11) NEVER stall behind a
+            // synchronous GPU->CPU staging buffer copy!
+            if vf.frame_id == 1 || vf.frame_id == expected_frames {
                 let rendered_rgba = renderer.readback_rgba().expect("readback RGBA");
                 deferred_verify.push((vf.frame_id, vf.width, vf.height, rendered_rgba));
             }
@@ -1039,22 +1033,33 @@ pub async fn run_video_serve(bind_addr: SocketAddr, cfg: VideoE2eConfig) {
     }
 
     let stats = stats_slot.lock().map(|g| *g).unwrap_or_default();
+    let active_completed = stats.frames_completed.saturating_sub(warmed_frames);
     #[cfg(target_os = "linux")]
     let hw_dec = decoder.is_hardware_accelerated();
     #[cfg(target_os = "macos")]
     let hw_dec = true;
+    #[cfg(target_os = "macos")]
+    let vt_creates = decoder.session_creates();
 
     println!("\n=== 2-MACHINE LAN RECEIVER SUMMARY ===");
+    #[cfg(target_os = "macos")]
+    println!(
+        "  Decoder:      hw_accelerated={hw_dec} | zero_copy={zero_copy_rendered}/{frames_rendered} | vt_session_creates={vt_creates} | GPU={} ({})",
+        renderer.adapter_name(),
+        renderer.backend_name()
+    );
+    #[cfg(not(target_os = "macos"))]
     println!(
         "  Decoder:      hw_accelerated={hw_dec} | zero_copy={zero_copy_rendered}/{frames_rendered} | GPU={} ({})",
         renderer.adapter_name(),
         renderer.backend_name()
     );
     println!(
-        "  Frames:       completed={}/{}, rendered={}, FEC_recovered={}, dropped_incomplete={}",
-        stats.frames_completed,
+        "  Frames:       completed={}/{}, rendered={}, warmed={}, FEC_recovered={}, dropped_incomplete={}",
+        active_completed,
         expected_frames,
         frames_rendered,
+        warmed_frames,
         stats.frames_fec_recovered,
         stats.frames_dropped_incomplete
     );
@@ -1218,16 +1223,42 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
     };
     let mut encoder = MacHevcEncoder::new(enc_cfg).expect("create MacHevcEncoder");
     assert!(encoder.is_hardware_accelerated(), "must use Apple Silicon HW HEVC");
-    // Pre-warm Apple Silicon VideoToolbox HW encoder before active frame #1 so P-core / HW
-    // power-domain ramp never stalls frame #1 or early steady-state frames.
-    if let Some(first_pb) = source_pbs.first() {
-        let _ = encoder.encode_pixel_buffer(first_pb, 0, now_monotonic_us(), true);
-    }
-
-    let mut idle_detector = IdleDetector::new();
     let slice_cfg = SliceConfig {
         fec_group_size: cfg.fec_group_size,
     };
+    // Pre-warm both local Apple Silicon VideoToolbox HW encoder AND remote receiver decoder/GPU
+    // by sending real unmeasured frame #0 IDR AU and waiting for RDY0 confirmation.
+    if let Some(first_pb) = source_pbs.first()
+        && let Ok(warm_au) = encoder.encode_pixel_buffer(first_pb, 0, now_monotonic_us(), true)
+    {
+        let warm_t0 = Instant::now();
+        let warm_slices = slice_encoded_frame(&warm_au, max_dgram, slice_cfg);
+        for slice in warm_slices {
+            while media_session.datagram_send_buffer_space() < slice.len() + 4096 {
+                tokio::task::yield_now().await;
+            }
+            let _ = media_session.send_raw_datagram(slice);
+        }
+        let mut rdy_ok = false;
+        let rdy_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < rdy_deadline {
+            let rem = rdy_deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, ctrl_session.recv_raw_datagram()).await {
+                Ok(Ok(d)) if d.len() >= 4 && d[0..4] == MAGIC_RDY0 => {
+                    rdy_ok = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        println!(
+            "  Warm-up: frame #0 peer_ready={rdy_ok} in {:.2}ms",
+            warm_t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    let mut idle_detector = IdleDetector::new();
     let frame_period = Duration::from_secs_f64(1.0 / cfg.fps as f64);
     let start = Instant::now();
     let mut enc_vals = Vec::with_capacity(cfg.active_frames as usize);
@@ -1253,17 +1284,34 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
         }
 
         let tx_t0 = now_monotonic_us();
-        let slices = slice_encoded_frame(&encoded, max_dgram, slice_cfg);
-        for (s_idx, slice) in slices.into_iter().enumerate() {
+        let mut queued_slices: Vec<bytes::Bytes> = Vec::new();
+        let mut sent_inline = 0usize;
+        slice_encoded_frame_cb(&encoded, max_dgram, slice_cfg, |slice| {
             total_bytes += slice.len() as u64;
+            total_slices += 1;
+            if cfg.pace_us == 0
+                && queued_slices.is_empty()
+                && media_session.datagram_send_buffer_space() >= slice.len() + 4096
+            {
+                media_session
+                    .send_raw_datagram(slice)
+                    .expect("send video slice");
+                sent_inline += 1;
+            } else {
+                queued_slices.push(slice);
+            }
+        });
+        for (s_idx, slice) in queued_slices.into_iter().enumerate() {
             while media_session.datagram_send_buffer_space() < slice.len() + 4096 {
                 tokio::task::yield_now().await;
             }
             media_session
                 .send_raw_datagram(slice)
                 .expect("send video slice");
-            total_slices += 1;
-            if cfg.pace_us > 0 && s_idx > 0 && s_idx % 8 == 0 {
+            if cfg.pace_us > 0
+                && (sent_inline + s_idx) > 0
+                && (sent_inline + s_idx).is_multiple_of(8)
+            {
                 tokio::time::sleep(Duration::from_micros(cfg.pace_us)).await;
             }
         }
@@ -1402,13 +1450,27 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
     let mut total_bytes: u64 = 0;
     let mut total_slices: u64 = 0;
 
-    if cfg.capture_source == "screencast" || cfg.capture_source == "pipewire" {
-        let mut sc = plugged_in_platform::linux::LinuxScreenCastSession::start(true)
-            .expect("start Wayland ScreenCast portal session");
+    if cfg.capture_source == "screencast"
+        || cfg.capture_source == "pipewire"
+        || cfg.capture_source == "virtual"
+    {
+        let sc_mode = if cfg.capture_source == "virtual" {
+            plugged_in_platform::linux::ScreenCastMode::Virtual
+        } else {
+            plugged_in_platform::linux::ScreenCastMode::Monitor
+        };
+        let mut sc = plugged_in_platform::linux::LinuxScreenCastSession::start_with_mode(
+            sc_mode, true,
+        )
+        .expect("start Wayland ScreenCast portal session");
         let (sw, sh) = sc.size();
         let node_id = sc.node_id();
         let pw_fd = sc.take_pipewire_fd().expect("PipeWire fd");
-        println!("  Capture: Wayland ScreenCast PipeWire node={node_id} ({sw}x{sh})");
+        println!(
+            "  Capture: Wayland ScreenCast {:?} PipeWire node={node_id} ({sw}x{sh}) cursor_metadata={}",
+            sc.mode(),
+            sc.has_cursor_metadata()
+        );
         let enc_cfg = EncoderConfig {
             width: sw,
             height: sh,
@@ -1475,7 +1537,36 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
     let mut encoder = LinuxVaapiHevcEncoder::new(enc_cfg, LinuxEncoderSource::AppSrcNv12)
         .expect("create LinuxVaapiHevcEncoder");
     assert!(encoder.is_hardware_accelerated(), "must use Linux VA-API HW HEVC");
-    encoder.prewarm().expect("prewarm Linux VA-API HEVC encoder");
+    // Send actual VA-API prewarm IDR AU as unmeasured frame #0 so macOS VideoToolbox
+    // initializes once with VA-API's exact VPS/SPS/PPS before active frame #1 begins!
+    if let Some(warm_au) = encoder.prewarm().expect("prewarm Linux VA-API HEVC encoder") {
+        let warm_t0 = Instant::now();
+        let warm_slices = slice_encoded_frame(&warm_au, max_dgram, slice_cfg);
+        for slice in warm_slices {
+            while media_session.datagram_send_buffer_space() < slice.len() + 4096 {
+                tokio::task::yield_now().await;
+            }
+            let _ = media_session.send_raw_datagram(slice);
+        }
+        let mut rdy_ok = false;
+        let rdy_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < rdy_deadline {
+            let rem = rdy_deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, ctrl_session.recv_raw_datagram()).await {
+                Ok(Ok(d)) if d.len() >= 4 && d[0..4] == MAGIC_RDY0 => {
+                    rdy_ok = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        let _ = encoder.force_keyframe();
+        println!(
+            "  Warm-up: frame #0 VA-API IDR peer_ready={rdy_ok} in {:.2}ms",
+            warm_t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 
     let mut idle_detector = IdleDetector::new();
     let frame_period = Duration::from_secs_f64(1.0 / cfg.fps as f64);
@@ -1495,16 +1586,27 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
             enc_vals.push(encode_us);
         }
 
-        let slices = slice_encoded_frame(&encoded, max_dgram, slice_cfg);
-        for slice in slices {
+        let mut queued_slices: Vec<bytes::Bytes> = Vec::new();
+        slice_encoded_frame_cb(&encoded, max_dgram, slice_cfg, |slice| {
             total_bytes += slice.len() as u64;
+            total_slices += 1;
+            if queued_slices.is_empty()
+                && media_session.datagram_send_buffer_space() >= slice.len() + 4096
+            {
+                media_session
+                    .send_raw_datagram(slice)
+                    .expect("send video slice");
+            } else {
+                queued_slices.push(slice);
+            }
+        });
+        for slice in queued_slices {
             while media_session.datagram_send_buffer_space() < slice.len() + 4096 {
                 tokio::task::yield_now().await;
             }
             media_session
                 .send_raw_datagram(slice)
                 .expect("send video slice");
-            total_slices += 1;
         }
 
         let expected = frame_period * (idx as u32 + 1);

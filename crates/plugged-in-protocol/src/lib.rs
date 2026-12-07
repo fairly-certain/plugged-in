@@ -11,6 +11,9 @@ pub mod input;
 pub mod key_state;
 
 pub use barrier::{Edge, EdgeBarrier, EdgeBarrierConfig};
-pub use control::{ControlMessage, DisplayRect, DisplayTopology, PeerCapabilities, ReceiverTelemetry};
+pub use control::{
+    ControlMessage, CursorShapeData, DisplayRect, DisplayTopology, MAX_CURSOR_DIM,
+    PeerCapabilities, ReceiverTelemetry, VideoAckData,
+};
 pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow};
 pub use key_state::{KeyTransition, PressedKeys, ReceiverKeyState};

@@ -5,6 +5,7 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+pub mod abr;
 pub mod idle;
 pub mod pattern;
 pub mod types;
@@ -23,6 +24,7 @@ pub fn now_monotonic_us() -> u64 {
     ORIGIN.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
+pub use abr::{LiveAbrAction, LiveVideoAbr, VirtualAbrV4};
 pub use idle::{IdleDecision, IdleDetector};
 pub use pattern::{
     BARCODE_HEIGHT, COLOR_BARS, OracleReport, amplified_diff_rgba, decode_barcode_rgba,
@@ -35,6 +37,8 @@ pub use types::{
     Nv12PlanesRef, PixelFormat, VideoCodec, VideoFrame,
 };
 pub use wire::{
-    FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT, FLAG_KEYFRAME, FrameReassembler, ReassemblerStats,
-    SliceConfig, VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC, VideoSliceHeader, slice_encoded_frame,
+    CURSOR_DATAGRAM_LEN, CURSOR_DATAGRAM_MAGIC, CURSOR_FLAG_VISIBLE, CursorDatagram,
+    CursorDatagramFilter, FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT, FLAG_KEYFRAME,
+    FrameReassembler, ReassemblerStats, SliceConfig, VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC,
+    VideoSliceHeader, slice_encoded_frame, slice_encoded_frame_cb,
 };
