@@ -8,6 +8,9 @@ echo "==> [1/7] Architecture, clean-room & safety invariants"
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-protocol/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-core/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-session/src/lib.rs
+grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-transport/src/lib.rs
+# Offline public-API leak guard (no quinn/noq/iroh/tokio types in transport/protocol/lean-core signatures)
+python3 scripts/check-external-types.py
 if cargo tree -p plugged-in-core --edges normal | grep -Eq '\b(wgpu|winit|rune)\b'; then
   echo "FAIL: plugged-in-core must not depend on wgpu/winit/rune" >&2
   exit 1
@@ -33,7 +36,7 @@ if cargo tree --edges normal -i rustls -e features | grep -q 'feature "tls12"'; 
   echo "FAIL: plugged-in QUIC transport must stay TLS 1.3-only (no rustls tls12 feature)" >&2
   exit 1
 fi
-echo "    OK: forbid(unsafe_code), lean core split, zero UI/GPU deps in core+session, aws-lc-rs/TLS1.3-only, clean ReleaseAll seq"
+echo "    OK: forbid(unsafe_code), external-types guard, lean core split, zero UI/GPU deps in core+session, aws-lc-rs/TLS1.3-only, clean ReleaseAll seq"
 
 echo "==> [2/7] License & advisory hygiene (cargo-deny)"
 if command -v cargo-deny >/dev/null 2>&1; then

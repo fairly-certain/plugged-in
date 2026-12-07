@@ -13,3 +13,9 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.cargo_check_external_types]
+allowed_external_types = [
+    "postcard::*",
+    "serde::*",
+]

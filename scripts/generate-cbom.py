@@ -264,10 +264,13 @@ def crypto_asset(
     locations: list[str],
     crypto_props: dict[str, Any],
     provider_ref: str | None = None,
-) -> tuple[dict[str, Any], tuple[str, str] | None]:
+    extra_refs: tuple[str | None, ...] = (),
+    extra_props: list[dict[str, str]] | None = None,
+) -> tuple[dict[str, Any], list[tuple[str, str]]]:
     props = [
         {"name": "pqc:status", "value": pqc_status},
         {"name": "pqc:evidence-level", "value": evidence_level},
+        *(extra_props or []),
     ]
     comp: dict[str, Any] = {
         "type": "cryptographic-asset",
@@ -277,15 +280,77 @@ def crypto_asset(
         "properties": props,
         "evidence": {"occurrences": [{"location": loc} for loc in locations]},
     }
-    edge = (bom_ref, provider_ref) if provider_ref else None
-    return comp, edge
+    targets: list[str] = []
+    for ref in (provider_ref, *extra_refs):
+        if ref and ref not in targets:
+            targets.append(ref)
+    return comp, [(bom_ref, t) for t in targets]
+
+
+def version_key(version: str) -> tuple[tuple[int, int, str], ...]:
+    """Total, deterministic ordering for semver-ish strings (numeric parts sort numerically)."""
+    parts = re.split(r"[.+\-]", version.lstrip("v"))
+    return tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in parts)
 
 
 def find_ref(components: list[dict[str, Any]], prefix: str) -> str | None:
-    for c in components:
-        if c["bom-ref"].startswith(prefix):
-            return c["bom-ref"]
-    return None
+    """Return the highest-version bom-ref for an exact `pkg:<type>/<name>@` prefix.
+
+    The prefix always ends in `@`, so `pkg:cargo/noq@` never matches `noq-proto`.
+    When a lockfile pins several versions, the newest wins regardless of input order.
+    """
+    matches = [c["bom-ref"] for c in components if c["bom-ref"].startswith(prefix)]
+    if not matches:
+        return None
+    return max(matches, key=lambda ref: (version_key(ref[len(prefix):]), ref))
+
+
+SOURCE_SKIP_DIRS = {"target", "node_modules", ".git", "vendor"}
+
+# Rust source trees that configure transport TLS / QUIC / identity crypto.
+TRANSPORT_SRC_DIRS = ("crates/plugged-in-transport/src",)
+IROH_SRC_DIRS = ("crates/plugged-in-transport-iroh/src", "daemon/federation-iroh/src")
+TLS_STACK_SRC_DIRS = (
+    *TRANSPORT_SRC_DIRS,
+    *IROH_SRC_DIRS,
+    "daemon/federation/src",
+    "daemon/broker/src",
+)
+
+TLS_MARKERS = ("rustls", "X25519MLKEM768")
+MLDSA65_MARKERS = ("ML_DSA_65",)
+RPK_MARKERS = (
+    "RawPublicKey",
+    "AlwaysResolvesServerRawPublicKeys",
+    "AlwaysResolvesClientRawPublicKeys",
+    "requires_raw_public_keys",
+    "SubjectPublicKeyInfoDer",
+)
+NOQ_USE_RE = re.compile(r"\bnoq(?:_proto)?::|\bextern\s+crate\s+noq\b")
+MULTIPATH_RE = re.compile(r"multipath", re.I)
+EARLY_DATA_DISABLED = "max_early_data_size = 0"
+
+
+def read_rust_sources(root: pathlib.Path, rel_dirs: tuple[str, ...]) -> dict[str, str]:
+    """Return {repo-relative path: text} for every `*.rs` file under rel_dirs, sorted."""
+    found: dict[str, str] = {}
+    for rel_dir in rel_dirs:
+        base = root / rel_dir
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*.rs"):
+            rel = path.relative_to(root)
+            if SOURCE_SKIP_DIRS.intersection(rel.parts) or not path.is_file():
+                continue
+            try:
+                found[str(rel)] = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+    return dict(sorted(found.items()))
+
+
+def files_with(sources: dict[str, str], markers: tuple[str, ...]) -> list[str]:
+    return [rel for rel, text in sources.items() if any(m in text for m in markers)]
 
 
 def detect_crypto_assets(
@@ -296,15 +361,18 @@ def detect_crypto_assets(
     assets: list[dict[str, Any]] = []
     edges: list[tuple[str, str]] = []
 
-    def add(item: tuple[dict[str, Any], tuple[str, str] | None]) -> None:
-        comp, edge = item
+    def add(item: tuple[dict[str, Any], list[tuple[str, str]]]) -> None:
+        comp, comp_edges = item
         assets.append(comp)
-        if edge:
-            edges.append(edge)
+        edges.extend(comp_edges)
 
     rustls_ref = find_ref(sw_components, "pkg:cargo/rustls@")
     aws_lc_ref = find_ref(sw_components, "pkg:cargo/aws-lc-rs@")
     quinn_ref = find_ref(sw_components, "pkg:cargo/quinn@")
+    noq_ref = find_ref(sw_components, "pkg:cargo/noq@")
+    noq_proto_ref = find_ref(sw_components, "pkg:cargo/noq-proto@")
+    iroh_ref = find_ref(sw_components, "pkg:cargo/iroh@")
+    ed25519_dalek_ref = find_ref(sw_components, "pkg:cargo/ed25519-dalek@")
     rcgen_ref = find_ref(sw_components, "pkg:cargo/rcgen@")
     ssh_key_ref = find_ref(sw_components, "pkg:cargo/ssh-key@")
     sha2_ref = find_ref(sw_components, "pkg:cargo/sha2@")
@@ -314,18 +382,26 @@ def detect_crypto_assets(
     wg_ref = find_ref(sw_components, "pkg:golang/github.com/tailscale/wireguard-go@")
     ossl_ref = find_ref(sw_components, "pkg:generic/openssl@")
 
+    transport_src = read_rust_sources(root, TRANSPORT_SRC_DIRS)
+    iroh_src = read_rust_sources(root, IROH_SRC_DIRS)
+    tls_stack_src = read_rust_sources(root, TLS_STACK_SRC_DIRS)
+
     # 1. Rust TLS 1.3 + X25519MLKEM768 via rustls + aws-lc-rs
     if rustls_ref and aws_lc_ref:
-        tls_locs = [
-            str(p.relative_to(root))
-            for p in [
-                root / "crates/plugged-in-transport/src/quic.rs",
-                root / "daemon/federation/src/tls.rs",
-                root / "daemon/federation/src/client.rs",
-                root / "daemon/broker/src/lib.rs",
-            ]
-            if p.is_file()
-        ]
+        # Every transport / iroh source file that touches rustls or the hybrid group
+        # (so future noq.rs / rpk.rs files are captured), plus the fixed daemon TLS files.
+        tls_locs = sorted(
+            set(files_with({**transport_src, **iroh_src}, TLS_MARKERS))
+            | {
+                rel
+                for rel in (
+                    "daemon/federation/src/tls.rs",
+                    "daemon/federation/src/client.rs",
+                    "daemon/broker/src/lib.rs",
+                )
+                if (root / rel).is_file()
+            }
+        )
         evidence_level = "configured" if tls_locs else "supported"
         add(
             crypto_asset(
@@ -373,7 +449,7 @@ def detect_crypto_assets(
         quic_path = root / "crates/plugged-in-transport/src/quic.rs"
         if quic_path.is_file():
             quic_text = quic_path.read_text(encoding="utf-8")
-            early_disabled = "max_early_data_size = 0" in quic_text
+            early_disabled = EARLY_DATA_DISABLED in quic_text
             quic_name = (
                 "QUIC v1 (RFC 9000 / TLS 1.3 only, 0-RTT disabled)"
                 if early_disabled
@@ -410,6 +486,140 @@ def detect_crypto_assets(
                 ["crates/plugged-in-transport/src/quic.rs"] if quic_local else ["Cargo.lock"],
                 {"certificateProperties": {"certificateFormat": "X.509", "certificateExtension": "der"}},
                 rcgen_ref,
+            )
+        )
+
+    hybrid_or_classical = "hybrid-pqc" if aws_lc_ref else "classical-wave2"
+
+    # 1b. noq / noq-proto QUIC (multipath-capable quinn fork)
+    if noq_ref or noq_proto_ref:
+        noq_files = [rel for rel, text in transport_src.items() if NOQ_USE_RE.search(text)]
+        noq_text = "\n".join(transport_src[rel] for rel in noq_files)
+        noq_early_disabled = EARLY_DATA_DISABLED in noq_text
+        noq_multipath = bool(MULTIPATH_RE.search(noq_text))
+        noq_features = [
+            label
+            for label, on in (("0-RTT disabled", noq_early_disabled), ("multipath", noq_multipath))
+            if on
+        ]
+        add(
+            crypto_asset(
+                "crypto:quic-tls13-noq",
+                "QUIC v1 via noq (RFC 9000 / TLS 1.3"
+                + "".join(f", {f}" for f in noq_features)
+                + ")",
+                "protocol",
+                hybrid_or_classical,
+                "configured" if noq_files and (noq_early_disabled or noq_multipath) else "supported",
+                noq_files or ["Cargo.lock"],
+                {"protocolProperties": {"type": "other", "version": "1"}},
+                noq_ref or noq_proto_ref,
+                extra_refs=(noq_proto_ref,),
+            )
+        )
+
+    # 1c. iroh QUIC transport + its classical Ed25519 EndpointId identity
+    if iroh_ref:
+        iroh_kem_files = files_with(iroh_src, ("X25519MLKEM768",))
+        iroh_cfg_files = sorted(set(iroh_kem_files) | set(files_with(iroh_src, (EARLY_DATA_DISABLED,))))
+        # Honest status: if iroh source exists but never selects the hybrid group, it is classical.
+        iroh_pqc = hybrid_or_classical if (iroh_kem_files or not iroh_src) else "classical-wave2"
+        add(
+            crypto_asset(
+                "crypto:quic-tls13-iroh",
+                "QUIC v1 via iroh (RFC 9000 / TLS 1.3"
+                + (", X25519MLKEM768" if iroh_kem_files else "")
+                + (", 0-RTT disabled" if files_with(iroh_src, (EARLY_DATA_DISABLED,)) else "")
+                + ")",
+                "protocol",
+                iroh_pqc,
+                "configured" if iroh_cfg_files else "supported",
+                iroh_cfg_files or ["Cargo.lock"],
+                {"protocolProperties": {"type": "other", "version": "1"}},
+                iroh_ref,
+            )
+        )
+        add(
+            crypto_asset(
+                "crypto:identity-ed25519-iroh",
+                "Ed25519 iroh EndpointId (classical peer identity)",
+                "algorithm",
+                "classical-wave2",
+                "configured" if iroh_src else "supported",
+                list(iroh_src) or ["Cargo.lock"],
+                {
+                    "algorithmProperties": {
+                        "primitive": "signature",
+                        "curve": "Ed25519",
+                        "classicalSecurityLevel": 128,
+                        "nistQuantumSecurityLevel": 0,
+                    },
+                    "oid": "1.3.101.112",
+                },
+                ed25519_dalek_ref or iroh_ref,
+                extra_refs=(iroh_ref,),
+                extra_props=[{"name": "pqc:exception", "value": "PI-PQC-003 / EXC-PQC-005"}],
+            )
+        )
+
+    if ed25519_dalek_ref:
+        add(
+            crypto_asset(
+                "crypto:sig-ed25519-dalek",
+                "Ed25519 signatures (ed25519-dalek)",
+                "algorithm",
+                "classical-wave2",
+                "supported",
+                ["Cargo.lock"],
+                {
+                    "algorithmProperties": {
+                        "primitive": "signature",
+                        "curve": "Ed25519",
+                        "classicalSecurityLevel": 128,
+                        "nistQuantumSecurityLevel": 0,
+                    },
+                    "oid": "1.3.101.112",
+                },
+                ed25519_dalek_ref,
+            )
+        )
+
+    # 1d. Native ML-DSA-65 peer auth + RFC 7250 Raw Public Keys (replaces rcgen X.509)
+    mldsa_files = files_with(tls_stack_src, MLDSA65_MARKERS)
+    rpk_files = files_with(tls_stack_src, RPK_MARKERS)
+    if rustls_ref and aws_lc_ref and (rcgen_ref is None or mldsa_files or rpk_files):
+        add(
+            crypto_asset(
+                "crypto:sig-mldsa65-rustls",
+                "ML-DSA-65 (FIPS 204 / rustls SignatureScheme::ML_DSA_65)",
+                "algorithm",
+                "post-quantum",
+                "configured" if mldsa_files else "supported",
+                mldsa_files or ["Cargo.lock"],
+                {
+                    "algorithmProperties": {
+                        "primitive": "signature",
+                        "parameterSetIdentifier": "65",
+                        "classicalSecurityLevel": 192,
+                        "nistQuantumSecurityLevel": 3,
+                    },
+                    "oid": "2.16.840.1.101.3.4.3.18",
+                },
+                aws_lc_ref,
+                extra_refs=(rustls_ref,),
+            )
+        )
+        add(
+            crypto_asset(
+                "crypto:rpk-rfc7250-spki-mldsa65",
+                "RFC 7250 Raw Public Key (SPKI-DER / ML-DSA-65 + X25519MLKEM768)",
+                "related-crypto-material",
+                "post-quantum",
+                "configured" if rpk_files else "supported",
+                rpk_files or ["Cargo.lock"],
+                {"relatedCryptoMaterialProperties": {"type": "public-key", "format": "SPKI-DER"}},
+                rustls_ref,
+                extra_refs=(aws_lc_ref,),
             )
         )
 
@@ -664,7 +874,7 @@ def build_bom(root: pathlib.Path, product: str) -> dict[str, Any]:
                     {
                         "type": "application",
                         "name": "fairly-certain-cbom-generator",
-                        "version": "1.1.0",
+                        "version": "1.2.0",
                     }
                 ]
             },
@@ -716,12 +926,180 @@ def validate_bom(bom: dict[str, Any], raw_json: str) -> list[str]:
     return errs
 
 
+_CRATES_IO = 'source = "registry+https://github.com/rust-lang/crates.io-index"'
+
+
+def _fixture_cargo_lock(crates: dict[str, str]) -> str:
+    """Synthetic Cargo.lock: one workspace root depending on every listed crate."""
+    lines = ["version = 4", "", "[[package]]", 'name = "fixture-root"', 'version = "0.1.0"', "dependencies = ["]
+    lines += [f' "{name}",' for name in sorted(crates)]
+    lines.append("]")
+    for name, ver in sorted(crates.items()):
+        lines += ["", "[[package]]", f'name = "{name}"', f'version = "{ver}"', _CRATES_IO]
+        child = {"noq": "noq-proto", "iroh": "ed25519-dalek"}.get(name)
+        if child in crates:
+            lines += ["dependencies = [", f' "{child}",', "]"]
+    return "\n".join(lines) + "\n"
+
+
+_SELF_TEST_CASES: list[dict[str, Any]] = [
+    {
+        "name": "a: quinn + rcgen + rustls + aws-lc-rs (current plugged-in)",
+        "crates": {"quinn": "0.11.12", "rcgen": "0.13.2", "rustls": "0.23.48", "aws-lc-rs": "1.19.0"},
+        "sources": {
+            "crates/plugged-in-transport/src/quic.rs": (
+                "use quinn::Endpoint;\n"
+                "fn tls() { server_tls.max_early_data_size = 0;\n"
+                "  let _ = rustls::NamedGroup::X25519MLKEM768; }\n"
+            ),
+            "crates/plugged-in-transport/src/sim.rs": "pub struct Sim;\n",
+        },
+        "expect": {
+            "crypto:tls13-x25519mlkem768-rustls": ("configured", "hybrid-pqc", ["aws-lc-rs"]),
+            "crypto:kem-x25519mlkem768-aws-lc": ("configured", "hybrid-pqc", ["aws-lc-rs"]),
+            "crypto:quic-tls13-plugged-in": ("configured", "hybrid-pqc", ["quinn"]),
+            "crypto:cert-ecdsa-p256-rcgen": ("configured", "classical-wave2", ["rcgen"]),
+        },
+        "tls_locs": ["crates/plugged-in-transport/src/quic.rs"],
+    },
+    {
+        "name": "b: noq + noq-proto + rustls + aws-lc-rs, rcgen absent, ML-DSA-65 + RPK (W3-01 / WX-03)",
+        "crates": {"noq": "0.1.0", "noq-proto": "0.1.0", "rustls": "0.23.48", "aws-lc-rs": "1.19.0"},
+        "sources": {
+            "crates/plugged-in-transport/src/noq.rs": (
+                "use noq::Endpoint;\n"
+                "fn tls() { server_tls.max_early_data_size = 0;\n"
+                "  let _ = rustls::NamedGroup::X25519MLKEM768;\n"
+                "  transport.max_concurrent_multipath_paths(4); }\n"
+            ),
+            "crates/plugged-in-transport/src/rpk.rs": (
+                "use rustls::pki_types::SubjectPublicKeyInfoDer;\n"
+                "use rustls::server::AlwaysResolvesServerRawPublicKeys;\n"
+                "const SCHEME: rustls::SignatureScheme = rustls::SignatureScheme::ML_DSA_65;\n"
+                "fn rpk() -> bool { requires_raw_public_keys() }\n"
+            ),
+        },
+        "expect": {
+            "crypto:tls13-x25519mlkem768-rustls": ("configured", "hybrid-pqc", ["aws-lc-rs"]),
+            "crypto:kem-x25519mlkem768-aws-lc": ("configured", "hybrid-pqc", ["aws-lc-rs"]),
+            "crypto:quic-tls13-noq": ("configured", "hybrid-pqc", ["noq", "noq-proto"]),
+            "crypto:sig-mldsa65-rustls": ("configured", "post-quantum", ["aws-lc-rs", "rustls"]),
+            "crypto:rpk-rfc7250-spki-mldsa65": ("configured", "post-quantum", ["aws-lc-rs", "rustls"]),
+        },
+        "tls_locs": ["crates/plugged-in-transport/src/noq.rs", "crates/plugged-in-transport/src/rpk.rs"],
+    },
+    {
+        "name": "c: iroh + ed25519-dalek + rustls + aws-lc-rs (W4-03 / W4-05)",
+        "crates": {"iroh": "0.95.1", "ed25519-dalek": "2.2.0", "rustls": "0.23.48", "aws-lc-rs": "1.19.0"},
+        "sources": {
+            "crates/plugged-in-transport-iroh/src/lib.rs": (
+                "use iroh::{Endpoint, EndpointId};\n"
+                "fn tls() { let _ = rustls::NamedGroup::X25519MLKEM768;\n"
+                "  server_tls.max_early_data_size = 0; }\n"
+            ),
+        },
+        "expect": {
+            "crypto:tls13-x25519mlkem768-rustls": ("configured", "hybrid-pqc", ["aws-lc-rs"]),
+            "crypto:kem-x25519mlkem768-aws-lc": ("configured", "hybrid-pqc", ["aws-lc-rs"]),
+            "crypto:quic-tls13-iroh": ("configured", "hybrid-pqc", ["iroh"]),
+            "crypto:identity-ed25519-iroh": ("configured", "classical-wave2", ["ed25519-dalek", "iroh"]),
+            "crypto:sig-ed25519-dalek": ("supported", "classical-wave2", ["ed25519-dalek"]),
+            # rcgen absent: native ML-DSA-65 / RPK are inventoried at "supported" (no source markers).
+            "crypto:sig-mldsa65-rustls": ("supported", "post-quantum", ["aws-lc-rs", "rustls"]),
+            "crypto:rpk-rfc7250-spki-mldsa65": ("supported", "post-quantum", ["aws-lc-rs", "rustls"]),
+        },
+        "tls_locs": ["crates/plugged-in-transport-iroh/src/lib.rs"],
+    },
+]
+
+
+def self_test() -> int:
+    import tempfile
+
+    failures: list[str] = []
+
+    # Deterministic multi-version selection, independent of input order.
+    multi = [{"bom-ref": r} for r in ("pkg:cargo/rustls@0.23.9", "pkg:cargo/rustls@0.23.48", "pkg:cargo/rustls@0.21.12")]
+    for ordering in (multi, list(reversed(multi))):
+        if find_ref(ordering, "pkg:cargo/rustls@") != "pkg:cargo/rustls@0.23.48":
+            failures.append("find_ref: expected highest version pkg:cargo/rustls@0.23.48")
+    if find_ref([{"bom-ref": "pkg:cargo/noq-proto@0.1.0"}], "pkg:cargo/noq@") is not None:
+        failures.append("find_ref: pkg:cargo/noq@ must not match noq-proto")
+
+    for case in _SELF_TEST_CASES:
+        with tempfile.TemporaryDirectory(prefix="cbom-self-test-") as tmp:
+            root = pathlib.Path(tmp)
+            (root / "Cargo.lock").write_text(_fixture_cargo_lock(case["crates"]), encoding="utf-8")
+            for rel, text in case["sources"].items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+            bom = build_bom(root, "self-test")
+            raw = json.dumps(bom, indent=2) + "\n"
+            case_fail = [f"validate_bom: {e}" for e in validate_bom(bom, raw)]
+
+            crate_refs = {n: f"pkg:cargo/{n}@{v}" for n, v in case["crates"].items()}
+            crypto = {c["bom-ref"]: c for c in bom["components"] if c["type"] == "cryptographic-asset"}
+            deps = {d["ref"]: d["dependsOn"] for d in bom["dependencies"]}
+            root_ref = bom["metadata"]["component"]["bom-ref"]
+
+            # Exact crypto inventory: nothing missing, nothing unexpected (sha256 rides on go/sha2 only).
+            if set(crypto) != set(case["expect"]):
+                case_fail.append(
+                    f"crypto bom-refs mismatch: missing={sorted(set(case['expect']) - set(crypto))} "
+                    f"unexpected={sorted(set(crypto) - set(case['expect']))}"
+                )
+            for ref, (level, status, providers) in case["expect"].items():
+                comp = crypto.get(ref)
+                if comp is None:
+                    continue
+                props = {p["name"]: p["value"] for p in comp["properties"]}
+                if props.get("pqc:evidence-level") != level:
+                    case_fail.append(f"{ref}: evidence-level {props.get('pqc:evidence-level')!r} != {level!r}")
+                if props.get("pqc:status") != status:
+                    case_fail.append(f"{ref}: pqc:status {props.get('pqc:status')!r} != {status!r}")
+                want = sorted(crate_refs[p] for p in providers)
+                if deps.get(ref) != want:
+                    case_fail.append(f"{ref}: dependsOn {deps.get(ref)} != {want}")
+                if ref not in deps.get(root_ref, []):
+                    case_fail.append(f"{ref}: not linked from root component")
+
+            tls = crypto.get("crypto:tls13-x25519mlkem768-rustls")
+            if tls is not None:
+                locs = [o["location"] for o in tls["evidence"]["occurrences"]]
+                if locs != case["tls_locs"]:
+                    case_fail.append(f"tls13 evidence locations {locs} != {case['tls_locs']}")
+
+        status = "ok" if not case_fail else "FAIL"
+        print(f"[{status}] {case['name']}")
+        for f in case_fail:
+            print(f"    - {f}")
+        failures.extend(f"{case['name']}: {f}" for f in case_fail)
+
+    if failures:
+        print(f"self-test failed ({len(failures)} problem(s))", file=sys.stderr)
+        return 1
+    print(f"self-test passed ({len(_SELF_TEST_CASES)} fixture cases)")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate and validate a CycloneDX 1.6 SBOM+CBOM.")
     parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path("."))
-    parser.add_argument("--product", required=True)
-    parser.add_argument("--output", type=pathlib.Path, required=True)
+    parser.add_argument("--product")
+    parser.add_argument("--output", type=pathlib.Path)
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="run synthetic Cargo.lock + source fixtures (quinn / noq / iroh) and exit",
+    )
     args = parser.parse_args()
+
+    if args.self_test:
+        return self_test()
+    if not args.product or not args.output:
+        parser.error("--product and --output are required unless --self-test is given")
 
     root = args.root.resolve()
     bom = build_bom(root, args.product)

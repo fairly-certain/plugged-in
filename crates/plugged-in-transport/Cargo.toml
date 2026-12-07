@@ -23,3 +23,13 @@ thiserror.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.cargo_check_external_types]
+allowed_external_types = [
+    "bytes::*",
+    "plugged_in_platform::*",
+    "plugged_in_protocol::*",
+    "postcard::*",
+    "rcgen::*",
+    "rustls::*",
+]

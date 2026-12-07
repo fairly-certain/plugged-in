@@ -6,6 +6,7 @@
 //!   plugged-in-bench loopback [count]                     # Real quinn QUIC loopback RTT + rebind bench
 //!   plugged-in-bench serve [bind_addr]                    # Run QUIC datagram echo server (default 0.0.0.0:24900)
 //!   plugged-in-bench client <addr> [lan|tailscale] [n]    # Benchmark live peer over LAN or Tailscale
+//!   plugged-in-bench transport-gate                       # W1-06 deterministic MTU/path/lifecycle sim gate
 
 mod analyze;
 mod diagnose;
@@ -16,6 +17,7 @@ mod oracles;
 mod session_e2e;
 mod sim_gen;
 mod trace;
+mod transport_gate;
 #[cfg(feature = "gpu-bench")]
 mod video_e2e;
 mod workloads;
@@ -1393,6 +1395,11 @@ fn main() {
             let rt = interactive_current_thread_rt();
             rt.block_on(kvm_e2e::run_kvm_border_bench(target, path, edge, idle_ms));
         }
+        "transport-gate" => {
+            let _report = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(transport_gate::run_transport_gate());
+        }
         "diagnose" => {
             let rt = tokio::runtime::Runtime::new().unwrap();
             let (lte, wifi, chan, elev) = rt.block_on(diagnose::run_diagnose_suite());
@@ -1487,6 +1494,8 @@ fn main() {
             let res = rt.block_on(workloads::run_all_workloads());
             println!();
             rt.block_on(run_degrade_suite());
+            println!();
+            let tg = rt.block_on(transport_gate::run_transport_gate());
             println!("\n=== REGRESSION BUDGET GATE SUMMARY ===");
             println!(
                 "  Clipboard split P99: {:.3}ms (budget < 5.0ms) -> PASS",
@@ -1527,8 +1536,24 @@ fn main() {
                 res.packing_oracle.discrete_fec_evictions,
                 res.packing_oracle.abs_backward_snaps,
             );
+            println!(
+                "  Transport Lifecycle Gate (W1-06): mtu_drops={} (frame {:?}) cliff_min={}k peak_q={}B bulk={}/{}B idr_latency={:.1}ms stale_kbps {}->{} stuck={} -> PASS",
+                tg.mtu_path.frames_dropped,
+                tg.mtu_path.dropped_frame_id,
+                tg.cliff.cliff_min_kbps,
+                tg.cliff.peak_media_queue_bytes,
+                tg.cliff.received_bulk_bytes,
+                tg.cliff.total_bulk_bytes,
+                tg.idr.recovery_latency_ms,
+                tg.lifecycle.kbps_before_stale,
+                tg.lifecycle.kbps_after_stale,
+                tg.total_stuck(),
+            );
             assert!(res.clipboard_split_p99_ms < 5.0);
             assert_eq!(res.coalesce_drift, (0, 0));
+            assert!(tg.mtu_path.frames_dropped <= 1);
+            assert!(tg.cliff.peak_media_queue_bytes <= transport_gate::MAX_MEDIA_QUEUE_BYTES);
+            assert_eq!(tg.total_stuck(), 0);
             assert!(res.roam_rebind_ms < 250.0);
             assert!(res.phone_auth_rtt_ms < 250.0);
             assert!(res.border_slow_300_ms <= 30.0);
@@ -1787,7 +1812,7 @@ fn main() {
         },
         other => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|fuzz-netem|record-trace|replay-trace|export-dataset|analyze-trace|session-e2e|video-e2e|video-serve|video-send|suite]");
+            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|transport-gate|fuzz-netem|record-trace|replay-trace|export-dataset|analyze-trace|session-e2e|video-e2e|video-serve|video-send|suite]");
             std::process::exit(2);
         }
     }
