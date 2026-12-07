@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use plugged_in_platform::seat_lease::{SeatAuthPolicy, resolve_agent_auth_policy};
 use plugged_in_platform::{
     SeatLease, SeatLockError, bind_private_unix_listener, take_systemd_unix_listener,
 };
@@ -46,20 +47,34 @@ fn acquire_lease_with_optional_takeover(takeover: bool) -> Result<SeatLease, (i3
     }
 }
 
-fn should_enforce_peer_allowlist() -> bool {
-    if std::env::var("PLUGGED_IN_SEAT_ALLOW_SAME_UID")
-        .ok()
-        .as_deref()
-        == Some("1")
-    {
-        return false;
+/// Whether `seat.sock` peers must pass the client allowlist beyond same-UID.
+///
+/// `Release` (installed/signed agent) enforces it. On macOS the seat then re-derives the Team ID
+/// (`PLUGGED_IN_SEAT_TEAM_ID` or this process's own `SecCodeCopySelf` signature) and fails
+/// closed when none exists, so a `Release` policy with no Team ID rejects every peer.
+const fn enforce_peer_allowlist_for(policy: &SeatAuthPolicy) -> bool {
+    policy.enforces_client_allowlist()
+}
+
+/// Human-readable startup line for the active `seat.sock` auth policy.
+fn describe_auth_policy(policy: &SeatAuthPolicy) -> String {
+    match policy {
+        SeatAuthPolicy::Release { team_id } if team_id.is_empty() && cfg!(target_os = "macos") => {
+            format!(
+                "seat.sock auth policy: {policy} (no Team ID available: all clients will be rejected; \
+             set PLUGGED_IN_SEAT_TEAM_ID or install the Developer ID signed agent)"
+            )
+        }
+        SeatAuthPolicy::Release { .. } if cfg!(target_os = "macos") => format!(
+            "seat.sock auth policy: {policy} (same UID + Apple-anchored Team ID signature + client allowlist)"
+        ),
+        SeatAuthPolicy::Release { .. } => {
+            format!("seat.sock auth policy: {policy} (same UID + installed client binaries)")
+        }
+        SeatAuthPolicy::DevSameUid => {
+            format!("seat.sock auth policy: {policy} (same UID only; development mode)")
+        }
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let s = exe.to_string_lossy();
-    s.starts_with("/Applications/Plugged-In Agent.app/")
-        || s.ends_with("/.local/bin/plugged-in-agent")
 }
 
 fn main() {
@@ -123,8 +138,10 @@ async fn run_agent(takeover: bool) -> i32 {
         }
     };
 
+    let auth_policy = resolve_agent_auth_policy();
+    eprintln!("[plugged-in-agent] {}", describe_auth_policy(&auth_policy));
     let opts = SeatOptions {
-        enforce_peer_allowlist: should_enforce_peer_allowlist(),
+        enforce_peer_allowlist: enforce_peer_allowlist_for(&auth_policy),
         ..SeatOptions::default()
     };
     let service = Arc::new(SeatService::new(lease, opts));
@@ -155,4 +172,91 @@ async fn run_agent(takeover: bool) -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugged_in_platform::seat_lease::{AgentAuthPolicyInputs, resolve_auth_policy_from};
+
+    #[test]
+    fn release_policy_enforces_allowlist_and_dev_does_not() {
+        assert!(enforce_peer_allowlist_for(&SeatAuthPolicy::Release {
+            team_id: "ABCDE12345".into()
+        }));
+        assert!(enforce_peer_allowlist_for(&SeatAuthPolicy::Release {
+            team_id: String::new()
+        }));
+        assert!(!enforce_peer_allowlist_for(&SeatAuthPolicy::DevSameUid));
+    }
+
+    #[test]
+    fn allow_same_uid_override_wins_over_installed_and_team() {
+        let policy = resolve_auth_policy_from(&AgentAuthPolicyInputs {
+            allow_same_uid_env: Some("1"),
+            team_id_env: Some("ABCDE12345"),
+            self_team_id: Some("ABCDE12345"),
+            installed_location: true,
+        });
+        assert_eq!(policy, SeatAuthPolicy::DevSameUid);
+        assert!(!enforce_peer_allowlist_for(&policy));
+    }
+
+    #[test]
+    fn signed_or_installed_agent_enforces_and_dev_binary_does_not() {
+        let env_team = resolve_auth_policy_from(&AgentAuthPolicyInputs {
+            team_id_env: Some("ENVTEAM001"),
+            ..AgentAuthPolicyInputs::default()
+        });
+        assert_eq!(
+            env_team,
+            SeatAuthPolicy::Release {
+                team_id: "ENVTEAM001".into()
+            }
+        );
+        let self_team = resolve_auth_policy_from(&AgentAuthPolicyInputs {
+            self_team_id: Some("SELFTEAM01"),
+            ..AgentAuthPolicyInputs::default()
+        });
+        assert!(enforce_peer_allowlist_for(&self_team));
+        let installed = resolve_auth_policy_from(&AgentAuthPolicyInputs {
+            installed_location: true,
+            ..AgentAuthPolicyInputs::default()
+        });
+        assert!(enforce_peer_allowlist_for(&installed));
+        let dev = resolve_auth_policy_from(&AgentAuthPolicyInputs::default());
+        assert_eq!(dev, SeatAuthPolicy::DevSameUid);
+    }
+
+    #[test]
+    fn startup_log_names_the_active_policy() {
+        let release = describe_auth_policy(&SeatAuthPolicy::Release {
+            team_id: "ABCDE12345".into(),
+        });
+        assert!(
+            release.contains("Release { team_id: ABCDE12345 }"),
+            "{release}"
+        );
+        let dev = describe_auth_policy(&SeatAuthPolicy::DevSameUid);
+        assert!(dev.contains("DevSameUid"), "{dev}");
+        let no_team = describe_auth_policy(&SeatAuthPolicy::Release {
+            team_id: String::new(),
+        });
+        assert!(no_team.contains("<unavailable>"), "{no_team}");
+    }
+
+    #[test]
+    fn live_resolution_matches_environment_override() {
+        let policy = resolve_agent_auth_policy();
+        if std::env::var("PLUGGED_IN_SEAT_ALLOW_SAME_UID")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            assert_eq!(policy, SeatAuthPolicy::DevSameUid);
+        } else if std::env::var("PLUGGED_IN_SEAT_TEAM_ID").is_err() {
+            // A cargo-built test binary is ad-hoc signed and not installed: development mode.
+            assert_eq!(policy, SeatAuthPolicy::DevSameUid);
+        }
+    }
 }
