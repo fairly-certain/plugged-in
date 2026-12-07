@@ -163,6 +163,34 @@ fn probe_macos_full_disk_access() -> PermissionStatus {
     PermissionStatus::Missing
 }
 
+/// Parse `<key>ProductVersion</key><string>X.Y.Z</string>` from macOS `SystemVersion.plist`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_product_version(plist_xml: &str) -> Option<(u32, String)> {
+    let key_pos = plist_xml.find("<key>ProductVersion</key>")?;
+    let after_key = &plist_xml[key_pos + "<key>ProductVersion</key>".len()..];
+    let str_start = after_key.find("<string>")? + "<string>".len();
+    let after_start = &after_key[str_start..];
+    let str_end = after_start.find("</string>")?;
+    let version = after_start[..str_end].trim();
+    let major = version.split('.').next()?.parse::<u32>().ok()?;
+    Some((major, version.to_owned()))
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_version() -> Option<(u32, String)> {
+    let xml = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
+    parse_macos_product_version(&xml)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_accessibility_pane_name(major: Option<u32>) -> &'static str {
+    if major.is_some_and(|m| m >= 27) {
+        "Device Control and Data Access"
+    } else {
+        "Accessibility"
+    }
+}
+
 /// Probe all declared [`PermissionKind`] entries and return a complete [`PermissionReport`].
 #[must_use]
 pub fn probe_permissions() -> PermissionReport {
@@ -170,7 +198,14 @@ pub fn probe_permissions() -> PermissionReport {
     let responsible_app = detect_responsible_app();
 
     #[cfg(target_os = "macos")]
-    let os_label = "macOS (TCC Privacy & Security)".to_owned();
+    let macos_ver = detect_macos_version();
+    #[cfg(target_os = "macos")]
+    let macos_major = macos_ver.as_ref().map(|(m, _)| *m);
+    #[cfg(target_os = "macos")]
+    let os_label = match &macos_ver {
+        Some((_, ver)) => format!("macOS {ver} (Privacy & Security)"),
+        None => "macOS (Privacy & Security)".to_owned(),
+    };
     #[cfg(target_os = "linux")]
     let os_label = "Linux (Wayland Portals + uinput/VA-API)".to_owned();
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -180,9 +215,24 @@ pub fn probe_permissions() -> PermissionReport {
         .iter()
         .map(|&kind| {
             let status = check_permission(kind);
+            #[cfg(target_os = "macos")]
+            let display_title = match kind {
+                PermissionKind::Accessibility if macos_major.is_some_and(|m| m >= 27) => {
+                    "Device Control and Data Access (Accessibility)".to_owned()
+                }
+                _ => kind.title().to_owned(),
+            };
+            #[cfg(not(target_os = "macos"))]
+            let display_title = kind.title().to_owned();
+
+            #[cfg(target_os = "macos")]
+            let detail = build_detail(kind, status, &responsible_app, macos_major);
+            #[cfg(not(target_os = "macos"))]
             let detail = build_detail(kind, status, &responsible_app);
+
             PermissionEntry {
                 kind,
+                display_title,
                 status,
                 requires_relaunch: cfg!(target_os = "macos") && kind.requires_relaunch_on_macos(),
                 auto_registers_in_settings: cfg!(target_os = "macos")
@@ -200,37 +250,51 @@ pub fn probe_permissions() -> PermissionReport {
     }
 }
 
-fn build_detail(kind: PermissionKind, status: PermissionStatus, responsible_app: &str) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        match (kind, status) {
-            (PermissionKind::Accessibility, PermissionStatus::Granted) => {
-                format!("Granted for {responsible_app} (CGEventTap & CGEventPost ready).")
-            }
-            (PermissionKind::Accessibility, PermissionStatus::Missing) => {
-                format!(
-                    "Enable {responsible_app} in System Settings -> Accessibility (takes effect immediately; if already checked after a rebuild, toggle OFF then ON)."
-                )
-            }
-            (PermissionKind::ScreenRecording, PermissionStatus::Granted) => {
-                format!("Granted for {responsible_app} (ScreenCaptureKit capture ready).")
-            }
-            (PermissionKind::ScreenRecording, PermissionStatus::Missing) => {
-                format!(
-                    "Enable {responsible_app} in System Settings -> Screen & System Audio Recording, then click Relaunch."
-                )
-            }
-            (PermissionKind::FullDiskAccess, PermissionStatus::Granted) => {
-                format!("Granted for {responsible_app} (protected paths & VM disks accessible).")
-            }
-            (PermissionKind::FullDiskAccess, PermissionStatus::Missing) => {
-                format!(
-                    "Optional for now (prepared for VM disk images & backups). Click Reveal in Finder and drag {responsible_app} into System Settings -> Full Disk Access."
-                )
-            }
-            (_, PermissionStatus::NotApplicable) => kind.reason().to_owned(),
+#[cfg(target_os = "macos")]
+fn build_detail(
+    kind: PermissionKind,
+    status: PermissionStatus,
+    responsible_app: &str,
+    macos_major: Option<u32>,
+) -> String {
+    let ax_pane = macos_accessibility_pane_name(macos_major);
+    match (kind, status) {
+        (PermissionKind::Accessibility, PermissionStatus::Granted) => {
+            format!(
+                "Granted for {responsible_app} via Privacy & Security -> {ax_pane} (CGEventTap & CGEventPost ready)."
+            )
         }
+        (PermissionKind::Accessibility, PermissionStatus::Missing) => {
+            format!(
+                "Enable {responsible_app} in System Settings -> Privacy & Security -> {ax_pane} (takes effect immediately; if already checked after a rebuild, toggle OFF then ON)."
+            )
+        }
+        (PermissionKind::ScreenRecording, PermissionStatus::Granted) => {
+            format!(
+                "Granted for {responsible_app} via Privacy & Security -> Screen & System Audio Recording (ScreenCaptureKit ready)."
+            )
+        }
+        (PermissionKind::ScreenRecording, PermissionStatus::Missing) => {
+            format!(
+                "Enable {responsible_app} in System Settings -> Privacy & Security -> Screen & System Audio Recording, then click Relaunch."
+            )
+        }
+        (PermissionKind::FullDiskAccess, PermissionStatus::Granted) => {
+            format!(
+                "Granted for {responsible_app} via Privacy & Security -> Full Disk Access (protected paths & VM disks accessible)."
+            )
+        }
+        (PermissionKind::FullDiskAccess, PermissionStatus::Missing) => {
+            format!(
+                "Optional for now (prepared for VM disk images & backups). Click Reveal in Finder and drag {responsible_app} into System Settings -> Privacy & Security -> Full Disk Access."
+            )
+        }
+        (_, PermissionStatus::NotApplicable) => kind.reason().to_owned(),
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_detail(kind: PermissionKind, status: PermissionStatus, responsible_app: &str) -> String {
     #[cfg(target_os = "linux")]
     {
         let _ = responsible_app;
@@ -256,7 +320,7 @@ fn build_detail(kind: PermissionKind, status: PermissionStatus, responsible_app:
             (_, PermissionStatus::NotApplicable) => kind.reason().to_owned(),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (status, responsible_app);
         kind.reason().to_owned()
@@ -408,5 +472,23 @@ mod tests {
         for &kind in PermissionKind::ALL {
             assert!(report.entry(kind).is_some(), "missing entry for {kind:?}");
         }
+    }
+
+    #[test]
+    fn parses_macos_product_version_for_macos_27_pane_naming() {
+        let xml = r#"<dict>
+            <key>ProductName</key><string>macOS</string>
+            <key>ProductVersion</key>
+            <string>27.0.1</string>
+        </dict>"#;
+        assert_eq!(
+            parse_macos_product_version(xml),
+            Some((27, "27.0.1".to_owned()))
+        );
+        let sequoia = "<key>ProductVersion</key><string>15.4</string>";
+        assert_eq!(
+            parse_macos_product_version(sequoia),
+            Some((15, "15.4".to_owned()))
+        );
     }
 }

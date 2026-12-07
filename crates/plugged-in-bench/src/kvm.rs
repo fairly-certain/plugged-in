@@ -60,7 +60,7 @@ pub fn run_doctor(fix: bool) {
         } else {
             ""
         };
-        println!("  [{tag}] {}{relaunch}", entry.kind.title());
+        println!("  [{tag}] {}{relaunch}", entry.title());
         println!("            {}", entry.detail);
     }
 
@@ -69,7 +69,7 @@ pub fn run_doctor(fix: bool) {
         for kind in missing {
             println!(
                 "  -> Requesting & opening System Settings for {}...",
-                kind.title()
+                report.display_title(kind)
             );
             if let Err(e) = request_and_open_settings(kind) {
                 println!("     ({e})");
@@ -96,7 +96,7 @@ pub fn run_kvm_probe() {
         let trusted = plugged_in_platform::macos::has_accessibility_permission();
         let bounds = plugged_in_platform::macos::main_display_bounds();
         println!(
-            "OS: macOS | Accessibility TCC trusted={} | Desktop union: {}x{} at ({}, {})",
+            "OS: macOS | Device Control / Accessibility TCC trusted={} | Desktop union: {}x{} at ({}, {})",
             trusted, bounds.width, bounds.height, bounds.x, bounds.y
         );
     }

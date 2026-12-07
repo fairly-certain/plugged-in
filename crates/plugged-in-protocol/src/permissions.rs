@@ -127,6 +127,8 @@ impl PermissionStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionEntry {
     pub kind: PermissionKind,
+    /// OS-version-aware display label (e.g. `Device Control and Data Access (Accessibility)` on macOS 27+).
+    pub display_title: String,
     pub status: PermissionStatus,
     pub requires_relaunch: bool,
     pub auto_registers_in_settings: bool,
@@ -138,10 +140,26 @@ impl PermissionEntry {
     pub fn new(kind: PermissionKind, status: PermissionStatus, detail: impl Into<String>) -> Self {
         Self {
             kind,
+            display_title: kind.title().to_owned(),
             status,
             requires_relaunch: kind.requires_relaunch_on_macos(),
             auto_registers_in_settings: kind.auto_registers_on_macos(),
             detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.display_title = title.into();
+        self
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &str {
+        if self.display_title.is_empty() {
+            self.kind.title()
+        } else {
+            &self.display_title
         }
     }
 }
@@ -193,5 +211,11 @@ impl PermissionReport {
     #[must_use]
     pub fn entry(&self, kind: PermissionKind) -> Option<&PermissionEntry> {
         self.entries.iter().find(|e| e.kind == kind)
+    }
+
+    #[must_use]
+    pub fn display_title(&self, kind: PermissionKind) -> &str {
+        self.entry(kind)
+            .map_or_else(|| kind.title(), PermissionEntry::title)
     }
 }
