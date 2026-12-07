@@ -45,8 +45,17 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
     private String traceOut = "";
     private String flightOut = "";
     private int durationSecs = 0;
-    private int lastReportedVsyncFrame = 0;
     private long hudTickCount = 0L;
+
+    private final Choreographer.FrameCallback vsyncCallback = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            if (nativeHandle != 0L && NativeBridge.isLoaded()) {
+                NativeBridge.nativeNotifyVsync(nativeHandle, 0, frameTimeNanos);
+                Choreographer.getInstance().postFrameCallback(this);
+            }
+        }
+    };
 
     private final Runnable hudPoller = new Runnable() {
         @Override
@@ -159,9 +168,24 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
         if (w <= 0 || h <= 0) {
             return true;
         }
-        float normX = event.getX() / (float) w;
-        float normY = event.getY() / (float) h;
-        NativeBridge.nativeSendTouch(nativeHandle, event.getActionMasked(), normX, normY, 0L);
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_MOVE) {
+            int pointerCount = event.getPointerCount();
+            for (int i = 0; i < pointerCount; i++) {
+                int pid = event.getPointerId(i) & 0xFFFF;
+                float normX = event.getX(i) / (float) w;
+                float normY = event.getY(i) / (float) h;
+                NativeBridge.nativeSendTouch(nativeHandle, action | (pid << 8), normX, normY, 0L);
+            }
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            NativeBridge.nativeSendTouch(nativeHandle, action, 0f, 0f, 0L);
+        } else {
+            int idx = event.getActionIndex();
+            int pid = event.getPointerId(idx) & 0xFFFF;
+            float normX = event.getX(idx) / (float) w;
+            float normY = event.getY(idx) / (float) h;
+            NativeBridge.nativeSendTouch(nativeHandle, action | (pid << 8), normX, normY, 0L);
+        }
         return true;
     }
 
@@ -210,10 +234,14 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
                 dialHost,
                 traceOut,
                 flightOut);
-        lastReportedVsyncFrame = 0;
         hudTickCount = 0L;
 
         Log.i(TAG, "nativeStartViewer returned handle=0x" + Long.toHexString(nativeHandle));
+
+        Choreographer.getInstance().removeFrameCallback(vsyncCallback);
+        if (nativeHandle != 0L) {
+            Choreographer.getInstance().postFrameCallback(vsyncCallback);
+        }
 
         mainHandler.removeCallbacks(hudPoller);
         mainHandler.post(hudPoller);
@@ -225,6 +253,7 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
     }
 
     private void stopProbeSession() {
+        Choreographer.getInstance().removeFrameCallback(vsyncCallback);
         mainHandler.removeCallbacks(hudPoller);
         mainHandler.removeCallbacks(autoStopper);
         if (nativeHandle != 0L && NativeBridge.isLoaded()) {
@@ -256,18 +285,7 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
             String backend = obj.optString("backend", "mediacodec-hevc");
             int w = obj.optInt("width", 0);
             int h = obj.optInt("height", 0);
-            int lastFrameId = obj.optInt("last_frame_id", 0);
             String notice = obj.optString("notice", "");
-
-            if (lastFrameId > lastReportedVsyncFrame) {
-                final int fid = lastFrameId;
-                lastReportedVsyncFrame = fid;
-                Choreographer.getInstance().postFrameCallback(frameTimeNanos -> {
-                    if (nativeHandle != 0L) {
-                        NativeBridge.nativeNotifyVsync(nativeHandle, fid, 0L);
-                    }
-                });
-            }
 
             StringBuilder sb = new StringBuilder(256);
             sb.append("PLUGGED-IN ANDROID PROBE [").append(status.toUpperCase()).append("]\n");

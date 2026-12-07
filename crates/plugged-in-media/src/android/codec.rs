@@ -13,8 +13,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_long, c_void};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use crate::decoder::{DecodedOutput, DecoderFactory, VideoDecoder};
 use crate::now_monotonic_us;
@@ -64,7 +65,9 @@ const MIME_HEVC: &CStr = c"video/hevc";
 const OPERATING_RATE_FPS: i32 = 120;
 const PRIORITY_REALTIME: i32 = 0;
 const INPUT_DEQUEUE_TIMEOUT_US: i64 = 5_000;
-const OUTPUT_FIRST_POLL_TIMEOUT_US: i64 = 2_000;
+/// 4 ms blocking output poll on the dedicated drain thread so `c2.qti.hevc.decoder` wakes
+/// `< 1 ms` after completing a frame while still stopping cleanly in `<= 4 ms` on teardown/reset.
+const OUTPUT_DRAIN_POLL_TIMEOUT_US: i64 = 4_000;
 const MAX_IN_FLIGHT_META: usize = 64;
 
 #[link(name = "android")]
@@ -221,7 +224,47 @@ struct InFlightFrame {
     height: u32,
 }
 
-/// Hardware HEVC decoder backed by Android NDK `AMediaCodec`.
+#[derive(Clone, Copy)]
+struct SendCodecPtr(NonNull<AMediaCodec>);
+
+// SAFETY: `AndroidHevcDecoder` enforces Android NDK's standard dual-thread `AMediaCodec` contract:
+// while the output drain thread is running, the owning thread calls only input-side functions
+// (`dequeueInputBuffer`, `getInputBuffer`, `queueInputBuffer`), and the drain thread calls only
+// output-side functions (`dequeueOutputBuffer`, `releaseOutputBuffer`). The drain thread is
+// ALWAYS joined via `stop_drain_thread()` before any lifecycle transition (`setOutputSurface`,
+// `flush`, `stop`, `delete`).
+unsafe impl Send for SendCodecPtr {}
+
+type NotifyCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct SharedDrainState {
+    in_flight: Mutex<HashMap<u32, InFlightFrame>>,
+    pending: Mutex<VecDeque<Result<DecodedOutput, MediaError>>>,
+    notify: Mutex<Option<NotifyCallback>>,
+}
+
+impl SharedDrainState {
+    fn new(notify: Option<NotifyCallback>) -> Self {
+        Self {
+            in_flight: Mutex::new(HashMap::with_capacity(MAX_IN_FLIGHT_META)),
+            pending: Mutex::new(VecDeque::with_capacity(16)),
+            notify: Mutex::new(notify),
+        }
+    }
+
+    fn push_and_notify(&self, item: Result<DecodedOutput, MediaError>) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push_back(item);
+        }
+        let cb = self.notify.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+/// Hardware HEVC decoder backed by Android NDK `AMediaCodec` with a dedicated low-latency
+/// output-drain thread (`plugged-in-amediacodec-out`).
 ///
 /// Lazy-initializes on the first keyframe carrying [`HevcParamSets`], configures
 /// `low-latency = 1`, `priority = 0`, `operating-rate = 120`, and `csd-0`, and renders
@@ -239,14 +282,14 @@ pub struct AndroidHevcDecoder {
     codec_name: Option<String>,
     backend_tag: &'static str,
     annex_b_buf: Vec<u8>,
-    in_flight: HashMap<u32, InFlightFrame>,
-    pending: VecDeque<Result<DecodedOutput, MediaError>>,
-    notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    drain_state: Arc<SharedDrainState>,
+    drain_stop: Option<Arc<AtomicBool>>,
+    drain_thread: Option<JoinHandle<()>>,
 }
 
-// SAFETY: `AndroidHevcDecoder` owns its `AMediaCodec*` exclusively and is only accessed via
-// `&mut self` (`VideoDecoder: Send`). Android NDK `AMediaCodec` supports being used from a single
-// owning thread after creation/transfer.
+// SAFETY: `AndroidHevcDecoder` owns its `AMediaCodec*` and drain thread handle exclusively and is
+// only accessed via `&mut self` (`VideoDecoder: Send`). The drain thread is joined before drop or
+// any codec lifecycle change.
 unsafe impl Send for AndroidHevcDecoder {}
 
 impl AndroidHevcDecoder {
@@ -266,9 +309,9 @@ impl AndroidHevcDecoder {
             codec_name: None,
             backend_tag: "mediacodec-hevc",
             annex_b_buf: Vec::with_capacity(256 * 1024),
-            in_flight: HashMap::with_capacity(MAX_IN_FLIGHT_META),
-            pending: VecDeque::with_capacity(16),
-            notify: None,
+            drain_state: Arc::new(SharedDrainState::new(None)),
+            drain_stop: None,
+            drain_thread: None,
         }
     }
 
@@ -277,7 +320,7 @@ impl AndroidHevcDecoder {
         height: u32,
         shared_window: Arc<Mutex<Option<SendNativeWindow>>>,
         shared_generation: Arc<AtomicU64>,
-        notify: Option<Arc<dyn Fn() + Send + Sync>>,
+        notify: Option<NotifyCallback>,
     ) -> Self {
         let initial_gen = shared_generation.load(Ordering::Acquire);
         let initial_win = shared_window.lock().ok().and_then(|g| g.clone());
@@ -285,7 +328,9 @@ impl AndroidHevcDecoder {
         dec.shared_window = Some(shared_window);
         dec.shared_generation = Some(shared_generation);
         dec.applied_generation = initial_gen;
-        dec.notify = notify;
+        if let Ok(mut guard) = dec.drain_state.notify.lock() {
+            *guard = notify;
+        }
         dec
     }
 
@@ -295,10 +340,53 @@ impl AndroidHevcDecoder {
         self.codec_name.as_deref()
     }
 
+    fn stop_drain_thread(&mut self) {
+        if let Some(stop) = self.drain_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(handle) = self.drain_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn spawn_drain_thread(&mut self, codec: NonNull<AMediaCodec>) -> Result<(), MediaError> {
+        self.stop_drain_thread();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let state = Arc::clone(&self.drain_state);
+        let codec_ptr = SendCodecPtr(codec);
+        let has_surface = self.configured_with_surface;
+        let fallback_w = self.width;
+        let fallback_h = self.height;
+
+        let handle = thread::Builder::new()
+            .name("plugged-in-amediacodec-out".to_owned())
+            .spawn(move || {
+                run_output_drain_loop(
+                    codec_ptr,
+                    has_surface,
+                    fallback_w,
+                    fallback_h,
+                    stop_bg,
+                    state,
+                );
+            })
+            .map_err(|e| {
+                MediaError::Unavailable(format!("spawn plugged-in-amediacodec-out failed: {e}"))
+            })?;
+
+        self.drain_stop = Some(stop);
+        self.drain_thread = Some(handle);
+        Ok(())
+    }
+
     fn teardown_codec(&mut self) {
+        // Always stop & join the output-drain thread BEFORE touching `AMediaCodec_stop`/`delete`.
+        self.stop_drain_thread();
         if let Some(codec) = self.codec.take() {
             if self.codec_started {
-                // SAFETY: `codec` is a valid started `AMediaCodec*` owned exclusively by `self`.
+                // SAFETY: `codec` is a valid started `AMediaCodec*` owned exclusively by `self`
+                // and the drain thread has already been joined above.
                 let _ = unsafe { AMediaCodec_stop(codec.as_ptr()) };
                 self.codec_started = false;
             }
@@ -307,7 +395,9 @@ impl AndroidHevcDecoder {
             let _ = unsafe { AMediaCodec_delete(codec.as_ptr()) };
         }
         self.configured_with_surface = false;
-        self.in_flight.clear();
+        if let Ok(mut in_flight) = self.drain_state.in_flight.lock() {
+            in_flight.clear();
+        }
     }
 
     /// Synchronize with any surface attach/swap/detach performed by the JNI layer.
@@ -327,14 +417,15 @@ impl AndroidHevcDecoder {
         if let Some(codec) = self.codec {
             match (&next_window, self.configured_with_surface) {
                 (Some(win), true) => {
-                    // SAFETY: `codec` is configured with an output surface and `win` is a retained
-                    // `ANativeWindow*`. On failure we fall back to teardown + keyframe re-init.
+                    // Pause the drain thread cleanly across `AMediaCodec_setOutputSurface`.
+                    self.stop_drain_thread();
+                    // SAFETY: `codec` is configured with an output surface, the drain thread is
+                    // joined, and `win` is a retained `ANativeWindow*`.
                     let st = unsafe { AMediaCodec_setOutputSurface(codec.as_ptr(), win.as_ptr()) };
-                    if st == AMEDIA_OK {
-                        self.active_window = next_window;
+                    self.active_window = next_window;
+                    if st == AMEDIA_OK && self.spawn_drain_thread(codec).is_ok() {
                         return false;
                     }
-                    self.active_window = next_window;
                     self.teardown_codec();
                     return true;
                 }
@@ -455,83 +546,93 @@ impl AndroidHevcDecoder {
         self.configured_with_surface = !surface_ptr.is_null();
         self.width = width;
         self.height = height;
+
+        if let Err(err) = self.spawn_drain_thread(codec) {
+            self.teardown_codec();
+            return Err(err);
+        }
         Ok(())
     }
+}
 
-    fn drain_outputs(&mut self, first_timeout_us: i64) {
-        let Some(codec) = self.codec else {
-            return;
+fn run_output_drain_loop(
+    codec: SendCodecPtr,
+    has_surface: bool,
+    fallback_width: u32,
+    fallback_height: u32,
+    stop: Arc<AtomicBool>,
+    state: Arc<SharedDrainState>,
+) {
+    let codec_ptr = codec.0.as_ptr();
+
+    while !stop.load(Ordering::Acquire) {
+        let mut info = AMediaCodecBufferInfo::default();
+        // SAFETY: `codec_ptr` is a started `AMediaCodec*` guaranteed live until this thread is
+        // joined, and this thread is the sole caller of `dequeueOutputBuffer`/`releaseOutputBuffer`.
+        let idx = unsafe {
+            AMediaCodec_dequeueOutputBuffer(codec_ptr, &mut info, OUTPUT_DRAIN_POLL_TIMEOUT_US)
         };
-        let mut timeout = first_timeout_us;
-        let mut produced = false;
 
-        loop {
-            let mut info = AMediaCodecBufferInfo::default();
-            // SAFETY: `codec` is started and `info` is a valid writable `AMediaCodecBufferInfo`.
-            let idx = unsafe { AMediaCodec_dequeueOutputBuffer(codec.as_ptr(), &mut info, timeout) };
-            timeout = 0;
-
-            if idx >= 0 {
-                let decode_done_us = now_monotonic_us();
-                let render = self.configured_with_surface;
-                // SAFETY: `idx` was just returned by `AMediaCodec_dequeueOutputBuffer` and is
-                // non-negative; releasing with `render = true` renders zero-copy to the attached
-                // `ANativeWindow`.
-                let rel_status =
-                    unsafe { AMediaCodec_releaseOutputBuffer(codec.as_ptr(), idx as usize, render) };
-                if rel_status != AMEDIA_OK {
-                    self.pending.push_back(Err(MediaError::OsStatus {
+        if idx >= 0 {
+            // SAFETY: `idx` was just returned by `AMediaCodec_dequeueOutputBuffer` and is
+            // non-negative; releasing with `render = has_surface` renders zero-copy directly to
+            // the attached `ANativeWindow`.
+            let rel_status =
+                unsafe { AMediaCodec_releaseOutputBuffer(codec_ptr, idx as usize, has_surface) };
+            let decode_done_us = now_monotonic_us();
+            if rel_status != AMEDIA_OK {
+                if !stop.load(Ordering::Acquire) {
+                    state.push_and_notify(Err(MediaError::OsStatus {
                         context: "AMediaCodec_releaseOutputBuffer",
                         status: rel_status,
                     }));
-                    produced = true;
-                    break;
                 }
+                break;
+            }
 
-                let frame_id = info.presentation_time_us.max(0) as u32;
-                let meta = self.in_flight.remove(&frame_id).unwrap_or(InFlightFrame {
+            let frame_id = info.presentation_time_us.max(0) as u32;
+            let meta = state
+                .in_flight
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&frame_id))
+                .unwrap_or(InFlightFrame {
                     reasm_done_us: decode_done_us,
-                    width: self.width,
-                    height: self.height,
+                    width: fallback_width,
+                    height: fallback_height,
                 });
 
-                let out = if render {
-                    DecodedOutput::RenderedToSurface {
-                        frame_id,
-                        width: meta.width,
-                        height: meta.height,
-                        decode_done_us,
-                        reasm_done_us: meta.reasm_done_us,
-                    }
-                } else {
-                    DecodedOutput::Discarded {
-                        frame_id,
-                        width: meta.width,
-                        height: meta.height,
-                        decode_done_us,
-                        reasm_done_us: meta.reasm_done_us,
-                    }
-                };
-                self.pending.push_back(Ok(out));
-                produced = true;
-            } else if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
-                || idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
-            {
-                continue;
-            } else if idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER {
-                break;
+            let out = if has_surface {
+                DecodedOutput::RenderedToSurface {
+                    frame_id,
+                    width: meta.width,
+                    height: meta.height,
+                    decode_done_us,
+                    reasm_done_us: meta.reasm_done_us,
+                }
             } else {
-                self.pending.push_back(Err(MediaError::OsStatus {
+                DecodedOutput::Discarded {
+                    frame_id,
+                    width: meta.width,
+                    height: meta.height,
+                    decode_done_us,
+                    reasm_done_us: meta.reasm_done_us,
+                }
+            };
+            state.push_and_notify(Ok(out));
+        } else if idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER
+            || idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
+            || idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
+        {
+            continue;
+        } else {
+            if !stop.load(Ordering::Acquire) {
+                state.push_and_notify(Err(MediaError::OsStatus {
                     context: "AMediaCodec_dequeueOutputBuffer",
                     status: idx as i32,
                 }));
-                produced = true;
-                break;
             }
-        }
-
-        if produced && let Some(ref cb) = self.notify {
-            cb();
+            break;
         }
     }
 }
@@ -567,9 +668,6 @@ impl VideoDecoder for AndroidHevcDecoder {
             self.configure_and_start(w, h, ps)?;
         }
 
-        // Non-blocking drain first so any previously completed buffers are freed back to the codec.
-        self.drain_outputs(0);
-
         frame.to_annex_b_streaming(&mut self.annex_b_buf, false, false)?;
         if self.annex_b_buf.is_empty() {
             return Err(MediaError::InvalidBitstream(
@@ -581,12 +679,12 @@ impl VideoDecoder for AndroidHevcDecoder {
             return Err(MediaError::AwaitingKeyframe);
         };
 
-        // Dequeue an input buffer; if transiently full, drain outputs once and retry.
-        // SAFETY: `codec` is a valid started `AMediaCodec*`.
+        // Dequeue an input buffer; the async output-drain thread continuously frees output
+        // buffers in parallel, so retry once if transiently full.
+        // SAFETY: `codec` is a valid started `AMediaCodec*` and this thread is the sole input owner.
         let mut input_idx =
             unsafe { AMediaCodec_dequeueInputBuffer(codec.as_ptr(), INPUT_DEQUEUE_TIMEOUT_US) };
         if input_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER {
-            self.drain_outputs(0);
             // SAFETY: `codec` is a valid started `AMediaCodec*`.
             input_idx =
                 unsafe { AMediaCodec_dequeueInputBuffer(codec.as_ptr(), INPUT_DEQUEUE_TIMEOUT_US) };
@@ -620,6 +718,23 @@ impl VideoDecoder for AndroidHevcDecoder {
             ptr::copy_nonoverlapping(self.annex_b_buf.as_ptr(), buf_ptr, self.annex_b_buf.len());
         }
 
+        // Record in-flight frame metadata BEFORE `queueInputBuffer` so the concurrent output-drain
+        // thread always finds the exact `reasm_done_us` even on sub-millisecond hardware decodes.
+        if let Ok(mut in_flight) = self.drain_state.in_flight.lock() {
+            if in_flight.len() >= MAX_IN_FLIGHT_META {
+                let min_keep = frame.frame_id.saturating_sub(32);
+                in_flight.retain(|&fid, _| fid >= min_keep);
+            }
+            in_flight.insert(
+                frame.frame_id,
+                InFlightFrame {
+                    reasm_done_us,
+                    width: frame.width,
+                    height: frame.height,
+                },
+            );
+        }
+
         let flags = if frame.is_keyframe {
             AMEDIACODEC_BUFFER_FLAG_KEY_FRAME
         } else {
@@ -627,8 +742,8 @@ impl VideoDecoder for AndroidHevcDecoder {
         };
 
         // SAFETY: `idx` is a valid dequeued input buffer filled with `self.annex_b_buf.len()`
-        // bytes. Passing `frame.frame_id` as `presentationTimeUs` lets output buffers correlate
-        // back to the exact `frame_id`.
+        // bytes. Passing `frame.frame_id` as `presentationTimeUs` lets the output-drain thread
+        // correlate back to the exact `frame_id`.
         let q_status = unsafe {
             AMediaCodec_queueInputBuffer(
                 codec.as_ptr(),
@@ -640,50 +755,57 @@ impl VideoDecoder for AndroidHevcDecoder {
             )
         };
         if q_status != AMEDIA_OK {
+            if let Ok(mut in_flight) = self.drain_state.in_flight.lock() {
+                in_flight.remove(&frame.frame_id);
+            }
             return Err(MediaError::OsStatus {
                 context: "AMediaCodec_queueInputBuffer",
                 status: q_status,
             });
         }
 
-        if self.in_flight.len() >= MAX_IN_FLIGHT_META {
-            let min_keep = frame.frame_id.saturating_sub(32);
-            self.in_flight.retain(|&fid, _| fid >= min_keep);
-        }
-        self.in_flight.insert(
-            frame.frame_id,
-            InFlightFrame {
-                reasm_done_us,
-                width: frame.width,
-                height: frame.height,
-            },
-        );
-
-        // Drain any immediately completed output frames (brief poll on first dequeue).
-        self.drain_outputs(OUTPUT_FIRST_POLL_TIMEOUT_US);
         Ok(())
     }
 
     fn poll(&mut self) -> Option<Result<DecodedOutput, MediaError>> {
-        if self.pending.is_empty() {
-            self.drain_outputs(0);
-        }
-        self.pending.pop_front()
+        self.drain_state
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.pop_front())
     }
 
     fn reset(&mut self) {
+        // Stop & join the drain thread BEFORE `AMediaCodec_flush` so no buffer index can race.
+        self.stop_drain_thread();
         if let Some(codec) = self.codec
             && self.codec_started
         {
-            // SAFETY: `codec` is in executing state; flushing discards queued buffers cleanly.
+            // SAFETY: `codec` is in executing state and the drain thread has been joined.
             let _ = unsafe { AMediaCodec_flush(codec.as_ptr()) };
+            if let Ok(mut in_flight) = self.drain_state.in_flight.lock() {
+                in_flight.clear();
+            }
+            if let Ok(mut pending) = self.drain_state.pending.lock() {
+                pending.clear();
+            }
+            if self.spawn_drain_thread(codec).is_err() {
+                self.teardown_codec();
+            }
+            return;
         }
-        self.in_flight.clear();
-        self.pending.clear();
+        if let Ok(mut in_flight) = self.drain_state.in_flight.lock() {
+            in_flight.clear();
+        }
+        if let Ok(mut pending) = self.drain_state.pending.lock() {
+            pending.clear();
+        }
     }
 
     fn on_frame_ready_notify(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
-        self.notify = Some(cb);
+        if let Ok(mut guard) = self.drain_state.notify.lock() {
+            *guard = Some(cb);
+        }
     }
 }
 

@@ -11,6 +11,7 @@ pub mod engine;
 #[cfg(feature = "fake-engine")]
 pub mod fake;
 pub mod focus;
+pub mod gesture;
 pub mod host;
 pub mod packer;
 pub mod telemetry;
@@ -24,6 +25,12 @@ pub use engine::{
 #[cfg(feature = "fake-engine")]
 pub use fake::FakeEngine;
 pub use focus::{FocusOwner, FocusStateMachine, RemoteCursorTracker, opposite_edge};
+pub use gesture::{
+    DEFAULT_SINGLE_TAP_MAX_US, DEFAULT_TAP_MAX_TRAVEL_NORM, DEFAULT_TWO_FINGER_TAP_MAX_US,
+    MAX_GESTURE_EVENTS, MAX_TOUCH_FINGERS, MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT,
+    TouchGestureConfig, TouchGestureEngine, TouchMode, TouchPhase, TouchPoint,
+    empty_gesture_event_buf,
+};
 pub use host::{CoalescingHost, EngineHost, EngineSnapshot, KvmRole, SilentHost, StdoutHost};
 pub use packer::TwoLanePacker;
 pub use telemetry::LatencyRing;

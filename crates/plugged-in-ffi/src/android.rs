@@ -2,13 +2,14 @@
 //! the official Android NDK `<jni.h>`, `<android/native_window_jni.h>`, and `<android/log.h>`
 //! C ABIs with zero external JNI crates.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
+use plugged_in_core::{TouchGestureEngine, TouchPhase, TouchPoint, empty_gesture_event_buf};
 use plugged_in_media::android::{ANativeWindow, AndroidSurfaceDecoderFactory, SendNativeWindow};
 use plugged_in_media::{DecoderFactory, VideoFrame, now_monotonic_us};
 use plugged_in_session::{
@@ -16,7 +17,7 @@ use plugged_in_session::{
     SessionConfig, SessionLinkStatus, SessionStats, SessionTransportKind, StaticPeerDirectory,
 };
 
-use crate::{ProbeStatsSnapshot, link_status_str, touch_to_input_events};
+use crate::{ProbeStatsSnapshot, link_status_str};
 
 /// C `JNIEnv` (`const struct JNINativeInterface*` from `<jni.h>`).
 /// JNI native methods receive `env: *mut JNIEnv` (`JNIEnv*` in C).
@@ -126,10 +127,46 @@ unsafe fn rust_str_to_jstring(env: *mut JNIEnv, text: &str) -> JString {
     unsafe { new_str_fn(env, cstr.as_ptr()) }
 }
 
+const MAX_PENDING_VSYNC_FRAMES: usize = 256;
+
+/// Android `MotionEvent.ACTION_POINTER_DOWN` / `ACTION_POINTER_UP`.
+const TOUCH_ACTION_POINTER_DOWN: i32 = 5;
+const TOUCH_ACTION_POINTER_UP: i32 = 6;
+
+/// Map an Android `Choreographer` `frameTimeNanos` (`CLOCK_MONOTONIC` boot-origin nanoseconds)
+/// into the process-origin [`now_monotonic_us`] clock domain.
+fn android_monotonic_ns_to_session_us(frame_time_ns: i64) -> u64 {
+    let session_now_us = now_monotonic_us();
+    if frame_time_ns <= 0 {
+        return session_now_us;
+    }
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `libc::timespec` and `CLOCK_MONOTONIC` is always
+    // available on Android/Linux kernels.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return session_now_us;
+    }
+    let mono_now_ns = (ts.tv_sec as i128)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as i128);
+    let delta_us = (i128::from(frame_time_ns) - mono_now_ns) / 1_000;
+    let mapped = i128::from(session_now_us).saturating_add(delta_us);
+    if mapped <= 0 {
+        0
+    } else {
+        mapped.min(i128::from(u64::MAX)) as u64
+    }
+}
+
 struct ProbeState {
     snapshot: ProbeStatsSnapshot,
     first_frame_logged: bool,
     drop_logs: u64,
+    gesture: TouchGestureEngine,
 }
 
 impl ProbeState {
@@ -149,6 +186,7 @@ impl ProbeState {
             snapshot,
             first_frame_logged: false,
             drop_logs: 0,
+            gesture: TouchGestureEngine::default(),
         }
     }
 }
@@ -156,6 +194,7 @@ impl ProbeState {
 struct ProbeHost {
     state: Arc<Mutex<ProbeState>>,
     decoder_factory: Arc<AndroidSurfaceDecoderFactory>,
+    pending_vsync_frames: Arc<Mutex<VecDeque<(u32, u64)>>>,
 }
 
 impl ScreenShareHost for ProbeHost {
@@ -172,6 +211,13 @@ impl ScreenShareHost for ProbeHost {
         height: u32,
         _decode_done_us: u64,
     ) {
+        let render_us = now_monotonic_us();
+        if let Ok(mut pending) = self.pending_vsync_frames.lock() {
+            if pending.len() >= MAX_PENDING_VSYNC_FRAMES {
+                let _ = pending.pop_front();
+            }
+            pending.push_back((frame_id, render_us));
+        }
         if let Ok(mut st) = self.state.lock() {
             st.snapshot.last_frame_id = frame_id;
             st.snapshot.width = width;
@@ -278,7 +324,7 @@ struct AndroidViewerHandle {
     session: ScreenShareHandle,
     decoder_factory: Arc<AndroidSurfaceDecoderFactory>,
     state: Arc<Mutex<ProbeState>>,
-    input_seq: AtomicU64,
+    pending_vsync_frames: Arc<Mutex<VecDeque<(u32, u64)>>>,
     default_flight_path: Option<PathBuf>,
 }
 
@@ -362,9 +408,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStartViewer
         cfg = cfg.with_trace_out(PathBuf::from(tp));
     }
 
+    let pending_vsync_frames = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
     let probe_host = Arc::new(ProbeHost {
         state: Arc::clone(&state),
         decoder_factory: Arc::clone(&decoder_factory),
+        pending_vsync_frames: Arc::clone(&pending_vsync_frames),
     });
 
     log_android(
@@ -381,7 +429,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStartViewer
         session,
         decoder_factory,
         state,
-        input_seq: AtomicU64::new(0),
+        pending_vsync_frames,
         default_flight_path: flight_str.map(PathBuf::from),
     });
 
@@ -433,8 +481,8 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeUpdateSurfa
     );
 }
 
-/// Report an asynchronous Android `Choreographer` / `ASurfaceTransaction` Vsync presentation
-/// timestamp for `frame_id`.
+/// Report an asynchronous Android `Choreographer` Vsync presentation timestamp (`frameTimeNanos`
+/// from Android `CLOCK_MONOTONIC`) for all surface-rendered frames awaiting vsync confirmation.
 ///
 /// # Safety
 /// `handle` must be `0` or a live pointer returned by `nativeStartViewer`.
@@ -443,24 +491,45 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeNotifyVsync
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
-    frame_id: JInt,
-    present_ts_us: JLong,
+    last_frame_id: JInt,
+    frame_time_ns: JLong,
 ) {
-    if handle == 0 || frame_id <= 0 {
+    if handle == 0 {
         return;
     }
     // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
     let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
-    let ts_us = if present_ts_us > 0 {
-        present_ts_us as u64
-    } else {
-        now_monotonic_us()
-    };
-    viewer.session.frame_presented(frame_id as u32, ts_us);
+
+    let drained: VecDeque<(u32, u64)> = viewer
+        .pending_vsync_frames
+        .lock()
+        .ok()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+
+    if drained.is_empty() && last_frame_id <= 0 {
+        return;
+    }
+
+    let vsync_us = android_monotonic_ns_to_session_us(frame_time_ns);
+    if drained.is_empty() {
+        viewer.session.frame_presented(last_frame_id as u32, vsync_us);
+        return;
+    }
+
+    for (fid, render_us) in drained {
+        // Clamp only if `frameTimeNanos` slightly precedes `render_us` due to vsync phase.
+        let present_ts_us = vsync_us.max(render_us);
+        viewer.session.frame_presented(fid, present_ts_us);
+    }
 }
 
-/// Translate an Android unbuffered touch event into `InputEvent` (`MouseAbs` / `MouseButton`)
-/// and forward it over the `InteractiveVoice` control channel.
+/// Translate an Android unbuffered touch event through [`TouchGestureEngine`] into zero-alloc
+/// 32-byte [`InputEvent`]s (`MouseAbs`, `MouseButton`, `ScrollContinuous`) and forward them over
+/// the `InteractiveVoice` control channel.
+///
+/// `action` packs `action_masked | ((pointer_id & 0xFFFF) << 8)` (backwards-compatible with
+/// single-pointer callers passing raw `MotionEvent.getActionMasked()` with pointer_id 0).
 ///
 /// # Safety
 /// `handle` must be `0` or a live pointer returned by `nativeStartViewer`.
@@ -477,6 +546,16 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendTouch(
     if handle == 0 {
         return;
     }
+    let action_masked = action & 0xFF;
+    let pointer_id = ((action >> 8) & 0xFFFF) as u32;
+    let phase = match action_masked {
+        crate::TOUCH_ACTION_DOWN | TOUCH_ACTION_POINTER_DOWN => TouchPhase::Down,
+        crate::TOUCH_ACTION_MOVE => TouchPhase::Move,
+        crate::TOUCH_ACTION_UP | TOUCH_ACTION_POINTER_UP => TouchPhase::Up,
+        crate::TOUCH_ACTION_CANCEL => TouchPhase::Cancel,
+        _ => return,
+    };
+
     // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
     let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
     let event_ts_us = if ts_us > 0 {
@@ -484,9 +563,20 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendTouch(
     } else {
         now_monotonic_us()
     };
-    let events = touch_to_input_events(&viewer.input_seq, action, norm_x, norm_y, event_ts_us);
-    for ev in events.into_iter().flatten() {
-        viewer.session.send(SessionCommand::ForwardInput(ev));
+
+    let mut events = empty_gesture_event_buf();
+    let count = viewer
+        .state
+        .lock()
+        .ok()
+        .map(|mut st| {
+            st.gesture
+                .process_touch(TouchPoint::new(pointer_id, norm_x, norm_y), phase, event_ts_us, &mut events)
+        })
+        .unwrap_or(0);
+
+    for ev in &events[..count] {
+        viewer.session.send(SessionCommand::ForwardInput(*ev));
     }
 }
 

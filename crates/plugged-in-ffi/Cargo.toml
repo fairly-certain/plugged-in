@@ -16,5 +16,8 @@ plugged-in-transport = { path = "../plugged-in-transport" }
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+plugged-in-core = { path = "../plugged-in-core" }
+
 [lints]
 workspace = true
