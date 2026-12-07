@@ -171,8 +171,12 @@ impl LinuxRemoteDesktopInjector {
             .map_err(PlatformError::Io)?;
 
         let topology = ready_rx
-            .recv()
-            .map_err(|_| PlatformError::Unavailable("EIS injector thread exited early".into()))??;
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| {
+                PlatformError::Unavailable(
+                    "EIS injector timed out or exited waiting for portal readiness".into(),
+                )
+            })??;
 
         Ok(Self {
             tx: cmd_tx,

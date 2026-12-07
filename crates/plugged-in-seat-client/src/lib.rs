@@ -178,6 +178,7 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
         allow_input: bool,
         viewer_node_id: Option<String>,
     ) -> Result<ScreenShareOffer, SeatClientError> {
+        let expected_pin = viewer_node_id.clone();
         let req = SeatRequest::PrepareScreenViewer {
             session_id: session_id.into(),
             peer_daemon_id: None,
@@ -187,7 +188,20 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             viewer_node_id,
         };
         match self.request(&req)? {
-            SeatResponse::ScreenOffer { offer } => Ok(offer),
+            SeatResponse::ScreenOffer { offer } => {
+                if let Some(expected) = expected_pin
+                    && !offer.viewer_node_id.eq_ignore_ascii_case(expected.trim())
+                {
+                    return Err(SeatClientError::Remote {
+                        code: "agent_version_skew".into(),
+                        message: format!(
+                            "plugged-in-agent did not echo requested viewer_node_id (got {}, expected {})",
+                            offer.viewer_node_id, expected
+                        ),
+                    });
+                }
+                Ok(offer)
+            }
             SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
             other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
         }

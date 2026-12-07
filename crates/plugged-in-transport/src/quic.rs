@@ -822,6 +822,11 @@ impl QuicPeer {
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"shutdown");
     }
+
+    /// Wait until all connections on this endpoint have flushed their close frames and gone idle.
+    pub async fn wait_idle(&self) {
+        self.endpoint.wait_idle().await;
+    }
 }
 
 /// An active authenticated QUIC session to a single peer.

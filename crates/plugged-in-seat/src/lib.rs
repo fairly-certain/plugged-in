@@ -203,6 +203,7 @@ struct SeatState {
     active: Option<ActiveSession>,
     pending_screen_viewer: Option<PendingScreenViewerOffer>,
     connecting_screen_session: Option<String>,
+    accepting_screen_session: Option<String>,
     active_screen: Option<ActiveScreenSessionRuntime>,
     last_logs: Vec<String>,
 }
@@ -236,6 +237,7 @@ impl SeatService {
                 active: None,
                 pending_screen_viewer: None,
                 connecting_screen_session: None,
+                accepting_screen_session: None,
                 active_screen: None,
                 last_logs: Vec::new(),
             }),
@@ -1155,7 +1157,8 @@ impl SeatService {
             };
         }
 
-        // Refuse clobbering a live screen session owned by a different session_id.
+        // Atomically reserve the screen-host slot before binding/gathering so concurrent offers
+        // cannot race past the busy check or clobber another live session.
         {
             let mut st = self.state.lock().await;
             if st
@@ -1164,6 +1167,16 @@ impl SeatService {
                 .is_some_and(|s| !s.running.load(Ordering::Acquire))
             {
                 st.active_screen = None;
+            }
+            if let Some(ref in_flight) = st.accepting_screen_session
+                && in_flight != &offer.session_id
+            {
+                return SeatResponse::Error {
+                    code: "busy".into(),
+                    message: format!(
+                        "another screen-sharing accept ({in_flight}) is already in progress"
+                    ),
+                };
             }
             if let Some(ref active) = st.active_screen
                 && active.session_id != offer.session_id
@@ -1176,7 +1189,14 @@ impl SeatService {
                     ),
                 };
             }
+            st.accepting_screen_session = Some(offer.session_id.clone());
         }
+        let clear_accepting = || async {
+            let mut st = self.state.lock().await;
+            if st.accepting_screen_session.as_deref() == Some(offer.session_id.as_str()) {
+                st.accepting_screen_session = None;
+            }
+        };
 
         let granted_allow_input = offer.allow_input
             && (!self.options.inject_to_os
@@ -1196,6 +1216,7 @@ impl SeatService {
         ) {
             Ok(p) => p,
             Err(e) => {
+                clear_accepting().await;
                 return SeatResponse::Error {
                     code: "screen_host_bind_failed".into(),
                     message: format!("failed to bind mutually-pinned screen host listener: {e}"),
@@ -1333,6 +1354,7 @@ impl SeatService {
             task,
         })
         .await;
+        clear_accepting().await;
 
         SeatResponse::ScreenAnswer {
             answer: ScreenShareAnswer {
