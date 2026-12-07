@@ -55,6 +55,56 @@ pub fn elevate_current_thread_interactive() {
     }
 }
 
+/// Run `worker` on a background thread while pumping the main-thread macOS `CFRunLoop` so
+/// `HIServices` (`AXIsProcessTrusted` TCC change notifications) and `CoreGraphics` display
+/// reconfiguration callbacks are delivered in real time inside headless `LSUIElement` agents.
+/// On non-macOS platforms, invokes `worker` directly on the current thread.
+pub fn run_main_thread_platform_loop<F>(worker: F) -> i32
+where
+    F: FnOnce() -> i32 + Send + 'static,
+{
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = Arc::clone(&done);
+        let handle = std::thread::Builder::new()
+            .name("plugged-in-agent-runtime".into())
+            .spawn(move || {
+                let code = worker();
+                done_worker.store(true, Ordering::Release);
+                // SAFETY: `CFRunLoopGetMain()` + `CFRunLoopStop` are thread-safe per Apple docs.
+                unsafe {
+                    let main_rl = macos::ffi::CFRunLoopGetMain();
+                    if !main_rl.is_null() {
+                        macos::ffi::CFRunLoopStop(main_rl);
+                    }
+                }
+                code
+            })
+            .expect("spawn plugged-in-agent runtime thread");
+
+        while !done.load(Ordering::Acquire) {
+            // SAFETY: Pumps the main thread's default CoreFoundation runloop in 250ms slices so
+            // distributed TCC notifications and display reconfig callbacks fire without busy-spin.
+            unsafe {
+                let _ = macos::ffi::CFRunLoopRunInMode(
+                    macos::ffi::kCFRunLoopDefaultMode,
+                    0.25,
+                    false,
+                );
+            }
+        }
+        handle.join().unwrap_or(1)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        worker()
+    }
+}
+
 /// Create the native OS [`SyntheticMouseDriver`] for the current platform.
 pub fn native_synthetic_driver() -> Result<Box<dyn SyntheticMouseDriver>, PlatformError> {
     #[cfg(target_os = "macos")]

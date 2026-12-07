@@ -9,9 +9,11 @@ use crate::macos::ffi::*;
 use crate::traits::{DisplayBounds, InputInjector, PLUGGED_IN_SELF_TAG, PlatformError};
 
 /// Returns `true` if this process currently has macOS Accessibility (TCC) trust.
+/// Checks both `AXIsProcessTrusted()` and `CGPreflightPostEventAccess()` so live TCC toggles in
+/// System Settings take effect immediately without waiting on an `HIServices` cache refresh.
 pub fn has_accessibility_permission() -> bool {
-    // SAFETY: `AXIsProcessTrusted` is a pure read-only TCC status query.
-    unsafe { AXIsProcessTrusted() }
+    // SAFETY: Both functions are pure read-only macOS TCC status queries.
+    unsafe { AXIsProcessTrusted() || CGPreflightPostEventAccess() }
 }
 
 /// Queries the real OS cursor location in logical desktop points via CoreGraphics.

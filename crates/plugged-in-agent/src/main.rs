@@ -62,8 +62,7 @@ fn should_enforce_peer_allowlist() -> bool {
         || s.ends_with("/.local/bin/plugged-in-agent")
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("plugged-in-agent [--takeover]");
@@ -72,11 +71,30 @@ async fn main() {
     }
     let takeover = args.iter().any(|a| a == "--takeover");
 
+    let exit_code = plugged_in_platform::run_main_thread_platform_loop(move || {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("[plugged-in-agent] failed to start Tokio runtime: {e}");
+                return 1;
+            }
+        };
+        rt.block_on(run_agent(takeover))
+    });
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+async fn run_agent(takeover: bool) -> i32 {
     let lease = match acquire_lease_with_optional_takeover(takeover) {
         Ok(l) => l,
         Err((code, e)) => {
             eprintln!("[plugged-in-agent] failed to acquire seat lease: {e}");
-            std::process::exit(code);
+            return code;
         }
     };
 
@@ -100,7 +118,7 @@ async fn main() {
             }
             Err(e) => {
                 eprintln!("[plugged-in-agent] failed to bind private seat socket: {e}");
-                std::process::exit(1);
+                return 1;
             }
         }
     };
@@ -134,6 +152,7 @@ async fn main() {
 
     if let Err(e) = serve_seat_unix(service, listener).await {
         eprintln!("[plugged-in-agent] server exited with error: {e}");
-        std::process::exit(1);
+        return 1;
     }
+    0
 }
