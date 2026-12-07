@@ -11,12 +11,13 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use arc_swap::ArcSwap;
 use plugged_in_platform::{
     BufferProfile, InputInjector, ModifierPolicy, NoopInjector, PlatformError, TrafficClass,
     native_clipboard, native_display_topology, native_injector, now_monotonic_us,
+    try_native_display_topology,
 };
 use plugged_in_protocol::{
     ControlMessage, DisplayRect, DisplayTopology, Edge, EdgeBarrierConfig, INPUT_EVENT_WIRE_LEN,
@@ -24,7 +25,7 @@ use plugged_in_protocol::{
 };
 use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::focus::{FocusOwner, FocusStateMachine, opposite_edge};
@@ -246,7 +247,7 @@ async fn dial_sender_session(
         {
             Ok(Ok(session)) => Ok((session, addr)),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err(TransportError::Config(format!(
+            Err(_) => Err(TransportError::DialTimeout(format!(
                 "dial candidate {addr} timed out"
             ))),
         };
@@ -311,7 +312,7 @@ async fn dial_sender_session(
 
     match tokio::time::timeout(DIAL_OVERALL_TIMEOUT, race).await {
         Ok(res) => res,
-        Err(_) => Err(TransportError::Config(format!(
+        Err(_) => Err(TransportError::DialTimeout(format!(
             "parallel dial to {} timed out",
             cfg.target_addr
         ))),
@@ -842,6 +843,11 @@ async fn run_receiver_loop(
     let accept_deadline = cfg.accept_timeout.map(|d| tokio::time::Instant::now() + d);
     let mut ever_connected = false;
     let (hs_tx, mut hs_rx) = mpsc::channel::<PeerSession>(8);
+    let hs_permits = Arc::new(Semaphore::new(8));
+    // Auto-refresh OS display topology ONLY when the caller asked for auto-resolved native geometry
+    // (never overwrite explicit screen_width/screen_height or caller-supplied topology).
+    let auto_topology =
+        cfg.inject_to_os && cfg.topology.is_none() && cfg.screen_width <= 0.0 && cfg.screen_height <= 0.0;
 
     loop {
         let session = loop {
@@ -885,9 +891,15 @@ async fn run_receiver_loop(
                 }
                 incoming = server.accept_incoming() => match incoming {
                     Some(inc) => {
+                        let Ok(permit) = Arc::clone(&hs_permits).try_acquire_owned() else {
+                            inc.refuse();
+                            host.on_log("accept error: concurrent handshake limit reached; refused");
+                            continue;
+                        };
                         let hs_tx_c = hs_tx.clone();
                         let host_c = host.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             match tokio::time::timeout(Duration::from_secs(4), inc).await {
                                 Ok(Ok(conn)) => {
                                     let _ = hs_tx_c.try_send(QuicPeer::wrap_connection(conn));
@@ -906,10 +918,10 @@ async fn run_receiver_loop(
         };
         ever_connected = true;
 
-        // Refresh live OS display topology on every connect/reconnect so monitor hot-plug or
-        // wake changes take effect immediately without restarting the receiver.
-        if cfg.inject_to_os
-            && let Ok(mut fresh) = tokio::task::spawn_blocking(native_display_topology).await
+        // Refresh live OS display topology on connect/reconnect ONLY when auto-resolved, using the
+        // fallible OS query so a transient gdbus failure on Linux never flips geometry to 1920x1080.
+        if auto_topology
+            && let Ok(Some(mut fresh)) = tokio::task::spawn_blocking(try_native_display_topology).await
             && !fresh.displays.is_empty()
         {
             if fresh.displays != current_topo.displays {
@@ -921,7 +933,6 @@ async fn run_receiver_loop(
             screen_h = h as f64;
             current_topo = fresh;
         }
-        let topology = current_topo.clone();
 
         let peer_addr = session.remote_addr();
         host.on_log(&format!("peer connected from {peer_addr}"));
@@ -971,17 +982,39 @@ async fn run_receiver_loop(
             }
         });
 
-        let ctrl_res = tokio::select! {
-            biased;
-            cmd = cmd_rx.recv() => {
-                if matches!(cmd, None | Some(EngineCommand::Shutdown)) {
-                    bulk_task.abort();
-                    break;
+        let mut shutdown_before_ctrl = false;
+        let ctrl_res = loop {
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        None | Some(EngineCommand::Shutdown) => {
+                            shutdown_before_ctrl = true;
+                            break Err(TransportError::Config("shutdown requested".into()));
+                        }
+                        Some(EngineCommand::UpdateTopology(mut next_topo))
+                            if !next_topo.displays.is_empty() =>
+                        {
+                            topo_generation = topo_generation
+                                .saturating_add(1)
+                                .max(next_topo.generation);
+                            next_topo.generation = topo_generation;
+                            let (w, h) = next_topo.bounding_size();
+                            screen_w = w as f64;
+                            screen_h = h as f64;
+                            current_topo = next_topo;
+                        }
+                        _ => {}
+                    }
                 }
-                continue;
+                res = session.accept_control_channel() => break res,
             }
-            res = session.accept_control_channel() => res,
         };
+        if shutdown_before_ctrl {
+            bulk_task.abort();
+            break;
+        }
+        let topology = current_topo.clone();
         let (ctrl_tx_raw, mut ctrl_rx) = match ctrl_res {
             Ok(ch) => ch.split(),
             Err(e) => {
@@ -1070,22 +1103,39 @@ async fn run_receiver_loop(
         let mut edge_returns = 0u64;
         let mut rev_seq = 1u64;
         let mut shutdown_requested = false;
-        let mut topo_poll = tokio::time::interval(RECEIVER_TOPOLOGY_POLL_INTERVAL);
-        topo_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume the immediate first tick so we only poll after the interval elapses.
-        topo_poll.tick().await;
+        // Poll OS display topology strictly off the hot receive loop (only when auto-resolved)
+        // so slow Linux `gdbus` queries can never hitch datagram injection.
+        let (topo_tx, mut topo_rx) = mpsc::channel::<DisplayTopology>(2);
+        let topo_poll_task = if auto_topology {
+            let initial_displays = current_topo.displays.clone();
+            Some(tokio::spawn(async move {
+                let mut last_displays = initial_displays;
+                let mut tick = tokio::time::interval(RECEIVER_TOPOLOGY_POLL_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    if let Ok(Some(fresh)) =
+                        tokio::task::spawn_blocking(try_native_display_topology).await
+                        && !fresh.displays.is_empty()
+                        && fresh.displays != last_displays
+                    {
+                        last_displays = fresh.displays.clone();
+                        if topo_tx.send(fresh).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            drop(topo_tx);
+            None
+        };
 
         loop {
             let deadman = async {
                 if key_state.has_held_inputs() {
                     tokio::time::sleep(Duration::from_millis(300)).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
-            let topo_tick = async {
-                if cfg.inject_to_os {
-                    topo_poll.tick().await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -1112,6 +1162,10 @@ async fn run_receiver_loop(
                             screen_h = h as f64;
                             current_topo = next_topo;
                             fsm.tracker_mut().set_dimensions(screen_w, screen_h);
+                            if fsm.is_active() {
+                                let (nx, ny) = fsm.tracker().normalized_pos();
+                                let _ = injector.warp_normalized(nx, ny);
+                            }
                             host.on_log(&format!(
                                 "  [topology] refreshed receiver geometry to {}x{} ({} displays, gen={})",
                                 w,
@@ -1464,12 +1518,8 @@ async fn run_receiver_loop(
                 _ = deadman => {
                     let _ = injector.release_all(&mut key_state);
                 }
-                _ = topo_tick => {
-                    if let Ok(mut fresh) =
-                        tokio::task::spawn_blocking(native_display_topology).await
-                        && !fresh.displays.is_empty()
-                        && fresh.displays != current_topo.displays
-                    {
+                Some(mut fresh) = topo_rx.recv() => {
+                    if !fresh.displays.is_empty() && fresh.displays != current_topo.displays {
                         topo_generation = topo_generation.saturating_add(1);
                         fresh.generation = topo_generation;
                         let (w, h) = fresh.bounding_size();
@@ -1477,6 +1527,10 @@ async fn run_receiver_loop(
                         screen_h = h as f64;
                         current_topo = fresh;
                         fsm.tracker_mut().set_dimensions(screen_w, screen_h);
+                        if fsm.is_active() {
+                            let (nx, ny) = fsm.tracker().normalized_pos();
+                            let _ = injector.warp_normalized(nx, ny);
+                        }
                         host.on_log(&format!(
                             "  [topology] display change detected -> {}x{} ({} displays, gen={})",
                             w,
@@ -1494,6 +1548,9 @@ async fn run_receiver_loop(
             }
         }
 
+        if let Some(t) = topo_poll_task {
+            t.abort();
+        }
         ctrl_task.abort();
         bulk_task.abort();
         let _ = injector.release_all(&mut key_state);
@@ -1629,7 +1686,8 @@ async fn run_sender_supervisor(
 ) {
     let mut consecutive_failures: u32 = 0;
     let mut last_dial_failed_net = false;
-    let mut disconnected_at: Option<Instant> = None;
+    let mut rebound_this_outage = false;
+    let mut disconnected_at: Option<(Instant, SystemTime)> = None;
     loop {
         let (session, active_addr) = match current_session.take() {
             Some(s) => (s, current_addr.take().unwrap_or(cfg.target_addr)),
@@ -1638,8 +1696,21 @@ async fn run_sender_supervisor(
                 if !cfg.auto_reconnect {
                     break;
                 }
-                // Ephemeral pinned sessions give up after bounded retries (~45s) so a remote-stopped
-                // session does not redial forever.
+                // Detect system sleep/wake by comparing wall-clock vs monotonic elapsed time
+                // (monotonic Instant pauses during system sleep while SystemTime advances).
+                let wake_detected = disconnected_at.is_some_and(|(mono, wall)| {
+                    let mono_el = mono.elapsed();
+                    let wall_el = wall.elapsed().unwrap_or(mono_el);
+                    wall_el.saturating_sub(mono_el) >= Duration::from_secs(3)
+                });
+                if wake_detected {
+                    // Reset failure counter on wake so a sleeping laptop gets a fresh retry window.
+                    consecutive_failures = 0;
+                    rebound_this_outage = false;
+                    disconnected_at = Some((Instant::now(), SystemTime::now()));
+                }
+                // Ephemeral pinned sessions give up after bounded retries (~45s awake) so a
+                // remote-stopped session does not redial forever.
                 if cfg.expected_server_node_id.is_some() && consecutive_failures >= 12 {
                     host.on_log("  [net] pinned peer unreachable after retries; ending session");
                     break;
@@ -1679,8 +1750,11 @@ async fn run_sender_supervisor(
                     break;
                 }
                 let prolonged_disconnect = disconnected_at
-                    .is_some_and(|t| t.elapsed() >= SLEEP_WAKE_REBIND_THRESHOLD);
-                if last_dial_failed_net || prolonged_disconnect {
+                    .is_some_and(|(t, _)| t.elapsed() >= SLEEP_WAKE_REBIND_THRESHOLD);
+                if !rebound_this_outage
+                    && (wake_detected || last_dial_failed_net || prolonged_disconnect)
+                {
+                    rebound_this_outage = true;
                     match peer.rebind_ephemeral() {
                         Ok(()) => {
                             host.on_log(
@@ -1706,12 +1780,14 @@ async fn run_sender_supervisor(
                     Ok((s, addr)) => {
                         consecutive_failures = 0;
                         last_dial_failed_net = false;
+                        rebound_this_outage = false;
                         host.on_log(&format!("  [net] reconnected to {addr}"));
                         (s, addr)
                     }
                     Err(e) => {
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         last_dial_failed_net = is_network_rebind_error(&e);
+                        disconnected_at.get_or_insert_with(|| (Instant::now(), SystemTime::now()));
                         continue;
                     }
                 }
@@ -1738,7 +1814,7 @@ async fn run_sender_supervisor(
         if exit == PumpExit::Shutdown || !cfg.auto_reconnect {
             break;
         }
-        disconnected_at = Some(Instant::now());
+        disconnected_at = Some((Instant::now(), SystemTime::now()));
     }
 
     (cbs.set_peer_connected)(false);

@@ -36,6 +36,8 @@ use tokio::net::UnixListener;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
 
 const OFFER_TTL_SECS: u64 = 30;
+const OFFER_CLOCK_SKEW_SECS: u64 = 300;
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_SEAT_LOGS: usize = 40;
 const MAX_CONCURRENT_UNIX_CLIENTS: usize = 16;
@@ -129,7 +131,6 @@ struct PendingScreenViewerOffer {
     peer_daemon_id: Option<String>,
     peer_label: String,
     source_mode: String,
-    allow_input: bool,
     peer: QuicPeer,
     expires_at: Instant,
 }
@@ -149,16 +150,23 @@ struct ActiveScreenSessionRuntime {
     task: tokio::task::JoinHandle<()>,
 }
 
-impl ActiveScreenSessionRuntime {
-    async fn shutdown(self) {
+impl Drop for ActiveScreenSessionRuntime {
+    fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        let mut handle = self.task;
-        if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+        self.task.abort();
+    }
+}
+
+impl ActiveScreenSessionRuntime {
+    async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        let handle = &mut self.task;
+        if tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .is_err()
         {
-            handle.abort();
-            let _ = handle.await;
+            self.task.abort();
+            let _ = (&mut self.task).await;
         }
     }
 
@@ -186,8 +194,15 @@ struct SeatState {
     pending_sender: Option<PendingSenderOffer>,
     active: Option<ActiveSession>,
     pending_screen_viewer: Option<PendingScreenViewerOffer>,
+    connecting_screen_session: Option<String>,
     active_screen: Option<ActiveScreenSessionRuntime>,
     last_logs: Vec<String>,
+}
+
+struct CachedProbe {
+    at: Instant,
+    permissions: plugged_in_protocol::PermissionReport,
+    topology: plugged_in_protocol::DisplayTopology,
 }
 
 /// Single-owner graphical seat runtime holding [`SeatLease`] for its lifetime.
@@ -196,6 +211,7 @@ pub struct SeatService {
     options: SeatOptions,
     host_name: String,
     state: AsyncMutex<SeatState>,
+    probe_cache: Mutex<Option<CachedProbe>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -211,10 +227,48 @@ impl SeatService {
                 pending_sender: None,
                 active: None,
                 pending_screen_viewer: None,
+                connecting_screen_session: None,
                 active_screen: None,
                 last_logs: Vec::new(),
             }),
+            probe_cache: Mutex::new(None),
             shutdown_tx,
+        }
+    }
+
+    fn probe_cached(
+        &self,
+        force_refresh: bool,
+    ) -> (
+        plugged_in_protocol::PermissionReport,
+        plugged_in_protocol::DisplayTopology,
+    ) {
+        if !force_refresh
+            && let Ok(guard) = self.probe_cache.lock()
+            && let Some(ref cached) = *guard
+            && cached.at.elapsed() < PROBE_CACHE_TTL
+        {
+            return (cached.permissions.clone(), cached.topology.clone());
+        }
+        let permissions = probe_permissions();
+        let topology = native_display_topology();
+        if let Ok(mut guard) = self.probe_cache.lock() {
+            *guard = Some(CachedProbe {
+                at: Instant::now(),
+                permissions: permissions.clone(),
+                topology: topology.clone(),
+            });
+        }
+        (permissions, topology)
+    }
+
+    async fn install_active_screen(&self, next: ActiveScreenSessionRuntime) {
+        let prev = {
+            let mut st = self.state.lock().await;
+            st.active_screen.replace(next)
+        };
+        if let Some(prev) = prev {
+            prev.shutdown().await;
         }
     }
 
@@ -311,9 +365,12 @@ impl SeatService {
                 self.handle_stop_screen_session(session_id.as_deref()).await
             }
             SeatRequest::RequestPermission { kind } => match request_and_open_settings(kind) {
-                Ok(()) => SeatResponse::Status {
-                    descriptor: self.build_descriptor().await,
-                },
+                Ok(()) => {
+                    let _ = self.probe_cached(true);
+                    SeatResponse::Status {
+                        descriptor: self.build_descriptor().await,
+                    }
+                }
                 Err(e) => SeatResponse::Error {
                     code: "permission_action_failed".into(),
                     message: e.to_string(),
@@ -343,8 +400,7 @@ impl SeatService {
     }
 
     async fn build_descriptor(&self) -> SeatDescriptor {
-        let permissions = probe_permissions();
-        let topology = native_display_topology();
+        let (permissions, topology) = self.probe_cached(false);
         let ax_ok = (!self.options.capture_os && !self.options.inject_to_os)
             || permissions.is_granted(PermissionKind::Accessibility);
         let readiness = if ax_ok {
@@ -550,6 +606,14 @@ impl SeatService {
             return SeatResponse::Error {
                 code: "invalid_offer".into(),
                 message: "offer session_id must not be empty".into(),
+            };
+        }
+        if offer.expires_at_unix_s > 0
+            && now_unix_secs() > offer.expires_at_unix_s.saturating_add(OFFER_CLOCK_SKEW_SECS)
+        {
+            return SeatResponse::Error {
+                code: "expired_offer".into(),
+                message: "seat offer expired before acceptance".into(),
             };
         }
         let expected_client = match NodeId::from_hex(&offer.sender_node_id) {
@@ -876,8 +940,20 @@ impl SeatService {
                 if c.addr.port() == 0 || c.addr.ip().is_unspecified() {
                     continue;
                 }
-                if !self.options.loopback_only && c.addr.ip().is_loopback() {
-                    continue;
+                if !self.options.loopback_only {
+                    let valid_class = match (c.kind, c.addr.ip()) {
+                        (CandidateKind::DirectLan, IpAddr::V4(v4)) => {
+                            is_private_lan_ipv4(v4)
+                                && !is_tailscale_cgnat(v4)
+                                && !v4.is_multicast()
+                                && !v4.is_broadcast()
+                        }
+                        (CandidateKind::Tailscale, IpAddr::V4(v4)) => is_tailscale_cgnat(v4),
+                        _ => false,
+                    };
+                    if !valid_class {
+                        continue;
+                    }
                 }
                 let path = match c.kind {
                     CandidateKind::DirectLan => PathKind::DirectLan,
@@ -973,7 +1049,6 @@ impl SeatService {
             peer_daemon_id,
             peer_label,
             source_mode,
-            allow_input,
             peer,
             expires_at: Instant::now() + Duration::from_secs(OFFER_TTL_SECS),
         });
@@ -1001,6 +1076,14 @@ impl SeatService {
                 message: "screen offer session_id must not be empty".into(),
             };
         }
+        if offer.expires_at_unix_s > 0
+            && now_unix_secs() > offer.expires_at_unix_s.saturating_add(OFFER_CLOCK_SKEW_SECS)
+        {
+            return SeatResponse::Error {
+                code: "expired_offer".into(),
+                message: "screen offer expired before acceptance".into(),
+            };
+        }
         let expected_viewer = match NodeId::from_hex(&offer.viewer_node_id) {
             Ok(id) => id,
             Err(e) => {
@@ -1012,12 +1095,11 @@ impl SeatService {
         };
 
         let source_mode = normalize_screen_source(&offer.source_mode).to_owned();
-        let permissions = probe_permissions();
-        let topology = native_display_topology();
+        let (permissions, topology) = self.probe_cached(true);
 
         if self.options.capture_os
             && source_mode != "synthetic"
-            && permissions.status(PermissionKind::ScreenRecording) == PermissionStatus::Missing
+            && !permissions.is_granted(PermissionKind::ScreenRecording)
         {
             return SeatResponse::ScreenAnswer {
                 answer: ScreenShareAnswer {
@@ -1026,6 +1108,7 @@ impl SeatService {
                     host_node_id: String::new(),
                     host_label: self.host_name.clone(),
                     source_mode,
+                    allow_input: false,
                     candidates: Vec::new(),
                     topology,
                     readiness: SeatReadiness::NeedsConsent,
@@ -1034,13 +1117,32 @@ impl SeatService {
             };
         }
 
-        let prev = {
+        // Refuse clobbering a live screen session owned by a different session_id.
+        {
             let mut st = self.state.lock().await;
-            st.active_screen.take()
-        };
-        if let Some(prev) = prev {
-            prev.shutdown().await;
+            if st
+                .active_screen
+                .as_ref()
+                .is_some_and(|s| !s.running.load(Ordering::Acquire))
+            {
+                st.active_screen = None;
+            }
+            if let Some(ref active) = st.active_screen
+                && active.session_id != offer.session_id
+            {
+                return SeatResponse::Error {
+                    code: "busy".into(),
+                    message: format!(
+                        "screen sharing session ({}) is already active on this seat",
+                        active.session_id
+                    ),
+                };
+            }
         }
+
+        let granted_allow_input = offer.allow_input
+            && (!self.options.inject_to_os
+                || permissions.is_granted(PermissionKind::Accessibility));
 
         let bind_addr = if self.options.loopback_only {
             SocketAddr::from(([127, 0, 0, 1], 0))
@@ -1077,12 +1179,13 @@ impl SeatService {
         let run_task = Arc::clone(&running);
         let task = tokio::spawn(async move {
             let (hs_tx, mut hs_rx) = tokio::sync::mpsc::channel::<PeerSession>(4);
+            let hs_permits = Arc::new(Semaphore::new(8));
             let deadline = tokio::time::Instant::now() + accept_timeout;
             let accepted = loop {
                 tokio::select! {
                     biased;
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
                             break None;
                         }
                     }
@@ -1096,8 +1199,13 @@ impl SeatService {
                     }
                     inc = server.accept_incoming() => match inc {
                         Some(incoming) => {
+                            let Ok(permit) = Arc::clone(&hs_permits).try_acquire_owned() else {
+                                incoming.refuse();
+                                continue;
+                            };
                             let tx = hs_tx.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 if let Ok(Ok(conn)) =
                                     tokio::time::timeout(Duration::from_secs(4), incoming).await
                                 {
@@ -1109,39 +1217,57 @@ impl SeatService {
                     }
                 }
             };
-
             if let Some(session) = accepted {
                 *peer_slot_task
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(session.remote_addr());
                 conn_task.store(true, Ordering::Release);
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {}
-                    _ = session.closed() => {}
-                }
+                let stop_now = tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
+                    _ = session.closed() => false,
+                };
                 session.close();
+                conn_task.store(false, Ordering::Release);
+                // If a losing Happy-Eyeballs leg closed while the winning leg is queued in `hs_rx`,
+                // adopt it immediately; otherwise tear down cleanly.
+                if !stop_now
+                    && let Ok(next_sess) = hs_rx.try_recv()
+                {
+                    *peer_slot_task
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(next_sess.remote_addr());
+                    conn_task.store(true, Ordering::Release);
+                    let _ = tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => true,
+                        _ = next_sess.closed() => false,
+                    };
+                    next_sess.close();
+                }
             }
             conn_task.store(false, Ordering::Release);
             run_task.store(false, Ordering::Release);
             server.close();
         });
 
-        let mut st = self.state.lock().await;
-        st.active_screen = Some(ActiveScreenSessionRuntime {
+        self.install_active_screen(ActiveScreenSessionRuntime {
             session_id: offer.session_id.clone(),
             peer_daemon_id,
             peer_label: offer.viewer_label,
             role: "host".into(),
             source_mode: source_mode.clone(),
-            allow_input: offer.allow_input,
+            allow_input: granted_allow_input,
             local_addr,
             peer_addr: peer_addr_slot,
             connected,
             running,
             shutdown_tx,
             task,
-        });
+        })
+        .await;
 
         SeatResponse::ScreenAnswer {
             answer: ScreenShareAnswer {
@@ -1150,6 +1276,7 @@ impl SeatService {
                 host_node_id,
                 host_label: self.host_name.clone(),
                 source_mode,
+                allow_input: granted_allow_input,
                 candidates,
                 topology,
                 readiness: SeatReadiness::Ready,
@@ -1231,6 +1358,7 @@ impl SeatService {
                 };
             }
             let pending = st.pending_screen_viewer.take().unwrap();
+            st.connecting_screen_session = Some(pending.session_id.clone());
             let prev = st.active_screen.take();
             (pending, prev)
         };
@@ -1251,18 +1379,40 @@ impl SeatService {
         {
             Ok(Ok(pair)) => pair,
             Ok(Err(e)) => {
+                let mut st = self.state.lock().await;
+                if st.connecting_screen_session.as_deref() == Some(session_id) {
+                    st.connecting_screen_session = None;
+                }
                 return SeatResponse::Error {
                     code: "screen_dial_failed".into(),
                     message: format!("failed to connect mutually-pinned screen viewer: {e}"),
                 };
             }
             Err(_) => {
+                let mut st = self.state.lock().await;
+                if st.connecting_screen_session.as_deref() == Some(session_id) {
+                    st.connecting_screen_session = None;
+                }
                 return SeatResponse::Error {
                     code: "dial_timeout".into(),
                     message: "timed out connecting mutually-pinned screen viewer".into(),
                 };
             }
         };
+
+        // Check if StopScreenSession cancelled this in-flight commit while we were dialing.
+        {
+            let mut st = self.state.lock().await;
+            if st.connecting_screen_session.as_deref() != Some(session_id) {
+                session.close();
+                pending.peer.close();
+                return SeatResponse::Error {
+                    code: "cancelled".into(),
+                    message: "screen session was stopped while connecting".into(),
+                };
+            }
+            st.connecting_screen_session = None;
+        }
 
         let peer_addr_slot = Arc::new(Mutex::new(Some(winning_addr)));
         let connected = Arc::new(AtomicBool::new(true));
@@ -1285,21 +1435,21 @@ impl SeatService {
 
         let label = pending.peer_label;
         let source_mode = pending.source_mode;
-        let mut st = self.state.lock().await;
-        st.active_screen = Some(ActiveScreenSessionRuntime {
+        self.install_active_screen(ActiveScreenSessionRuntime {
             session_id: pending.session_id,
             peer_daemon_id: pending.peer_daemon_id,
             peer_label: label.clone(),
             role: "viewer".into(),
             source_mode: source_mode.clone(),
-            allow_input: pending.allow_input,
+            allow_input: answer.allow_input,
             local_addr,
             peer_addr: peer_addr_slot,
             connected,
             running,
             shutdown_tx,
             task,
-        });
+        })
+        .await;
 
         SeatResponse::ScreenCommitted {
             connected: true,
@@ -1310,7 +1460,7 @@ impl SeatService {
     }
 
     async fn handle_stop_screen_session(&self, session_id: Option<&str>) -> SeatResponse {
-        let to_stop = {
+        let (to_stop, cancelled_connecting) = {
             let mut st = self.state.lock().await;
             match session_id {
                 Some(expected) => {
@@ -1321,12 +1471,20 @@ impl SeatService {
                     {
                         st.pending_screen_viewer = None;
                     }
+                    let cancelled = if st.connecting_screen_session.as_deref() == Some(expected) {
+                        st.connecting_screen_session = None;
+                        true
+                    } else {
+                        false
+                    };
                     if st
                         .active_screen
                         .as_ref()
                         .is_some_and(|a| a.session_id == expected)
                     {
-                        st.active_screen.take()
+                        (st.active_screen.take(), cancelled)
+                    } else if cancelled {
+                        (None, true)
                     } else {
                         return SeatResponse::Ok {
                             message: "Screen session already inactive".into(),
@@ -1335,7 +1493,8 @@ impl SeatService {
                 }
                 None => {
                     st.pending_screen_viewer = None;
-                    st.active_screen.take()
+                    let cancelled = st.connecting_screen_session.take().is_some();
+                    (st.active_screen.take(), cancelled)
                 }
             }
         };
@@ -1343,6 +1502,10 @@ impl SeatService {
             screen.shutdown().await;
             SeatResponse::Ok {
                 message: "Screen session stopped cleanly".into(),
+            }
+        } else if cancelled_connecting {
+            SeatResponse::Ok {
+                message: "Cancelled in-flight screen session".into(),
             }
         } else {
             SeatResponse::Ok {

@@ -73,6 +73,40 @@ pub fn native_synthetic_driver() -> Result<Box<dyn SyntheticMouseDriver>, Platfo
     }
 }
 
+/// Query the current host's actual logical display topology (macOS Quartz / Linux Mutter),
+/// returning `None` if the OS query failed (never fabricates a synthetic fallback).
+pub fn try_native_display_topology() -> Option<plugged_in_protocol::DisplayTopology> {
+    #[cfg(target_os = "macos")]
+    {
+        let displays: Vec<_> = macos::online_display_rects()
+            .into_iter()
+            .map(|r| plugged_in_protocol::DisplayRect {
+                x: r.x.round() as i32,
+                y: r.y.round() as i32,
+                width: r.width.round().max(1.0) as u32,
+                height: r.height.round().max(1.0) as u32,
+                scale_milli: 1000,
+            })
+            .collect();
+        if displays.is_empty() {
+            None
+        } else {
+            Some(plugged_in_protocol::DisplayTopology {
+                generation: 1,
+                displays,
+            })
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::try_query_mutter_displays()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
 /// Query the current host's actual logical display topology (macOS Quartz / Linux Mutter).
 pub fn native_display_topology() -> plugged_in_protocol::DisplayTopology {
     #[cfg(target_os = "macos")]

@@ -99,6 +99,49 @@ pub enum PathKind {
     Tailscale,
 }
 
+impl PathKind {
+    /// Automatically classify a peer IP into [`PathKind::Tailscale`] or [`PathKind::DirectLan`].
+    ///
+    /// Classifies RFC 6598 CGNAT `100.64.0.0/10` (Tailscale IPv4), Tailscale ULA
+    /// `fd7a:115c:a1e0::/48` (IPv6), and IPv4-mapped IPv6 `::ffff:100.64.0.0/10` as
+    /// [`PathKind::Tailscale`]; all other addresses classify as [`PathKind::DirectLan`].
+    #[must_use]
+    pub const fn classify_ip(ip: std::net::IpAddr) -> Self {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                if octets[0] == 100 && (octets[1] & 0xC0) == 64 {
+                    Self::Tailscale
+                } else {
+                    Self::DirectLan
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                if segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0 {
+                    Self::Tailscale
+                } else if segs[0] == 0
+                    && segs[1] == 0
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0
+                    && segs[5] == 0xffff
+                {
+                    let o0 = (segs[6] >> 8) as u8;
+                    let o1 = (segs[6] & 0xff) as u8;
+                    if o0 == 100 && (o1 & 0xC0) == 64 {
+                        Self::Tailscale
+                    } else {
+                        Self::DirectLan
+                    }
+                } else {
+                    Self::DirectLan
+                }
+            }
+        }
+    }
+}
+
 /// Role of a QUIC connection governing local datagram send-buffer sizing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SessionRole {
@@ -132,6 +175,8 @@ pub enum TransportError {
     Postcard(#[from] postcard::Error),
     #[error("invalid input datagram payload")]
     InvalidDatagram,
+    #[error("QUIC dial timed out: {0}")]
+    DialTimeout(String),
     #[error("QUIC config error: {0}")]
     Config(String),
 }
@@ -140,18 +185,18 @@ impl TransportError {
     /// Returns `true` when this failure indicates a stale socket, network change, sleep/wake
     /// blackhole, or unreachable route where calling [`QuicPeer::rebind_ephemeral`] can recover
     /// connectivity without tearing down the peer's TLS identity.
+    ///
+    /// Explicitly excludes TLS/crypto errors so certificate pin mismatches never trigger rebind.
     #[must_use]
     pub fn is_network_rebind_candidate(&self) -> bool {
         match self {
-            Self::Io(_) | Self::Connect(_) => true,
+            Self::Io(_) | Self::Connect(_) | Self::DialTimeout(_) => true,
             Self::Connection(conn_err) => matches!(
                 conn_err,
                 quinn::ConnectionError::TimedOut
                     | quinn::ConnectionError::Reset
                     | quinn::ConnectionError::LocallyClosed
-                    | quinn::ConnectionError::TransportError(_)
             ),
-            Self::Config(msg) => msg.contains("timed out"),
             _ => false,
         }
     }
@@ -430,6 +475,7 @@ impl QuicPeer {
             traffic_class,
             buffer_profile,
             None,
+            SessionRole::Input,
             false,
         )
     }
@@ -460,7 +506,19 @@ impl QuicPeer {
         traffic_class: TrafficClass,
         buffer_profile: BufferProfile,
     ) -> Result<Self, TransportError> {
-        Self::bind_internal(bind_addr, server_path, traffic_class, buffer_profile, None, true)
+        let role = match buffer_profile {
+            BufferProfile::Media => SessionRole::Media,
+            BufferProfile::Input => SessionRole::Input,
+        };
+        Self::bind_internal(
+            bind_addr,
+            server_path,
+            traffic_class,
+            buffer_profile,
+            None,
+            role,
+            true,
+        )
     }
 
     /// Bind a mutually-authenticated QUIC listener that rejects any connecting client whose
@@ -472,12 +530,17 @@ impl QuicPeer {
         buffer_profile: BufferProfile,
         expected_client: NodeId,
     ) -> Result<Self, TransportError> {
+        let role = match buffer_profile {
+            BufferProfile::Media => SessionRole::Media,
+            BufferProfile::Input => SessionRole::Input,
+        };
         Self::bind_internal(
             bind_addr,
             server_path,
             traffic_class,
             buffer_profile,
             Some(expected_client),
+            role,
             true,
         )
     }
@@ -488,6 +551,7 @@ impl QuicPeer {
         traffic_class: TrafficClass,
         buffer_profile: BufferProfile,
         expected_client: Option<NodeId>,
+        server_role: SessionRole,
         enable_server: bool,
     ) -> Result<Self, TransportError> {
         ensure_crypto_provider();
@@ -522,7 +586,7 @@ impl QuicPeer {
             let quic_server_tls = QuicServerConfig::try_from(server_tls)
                 .map_err(|e| TransportError::Config(e.to_string()))?;
             let mut cfg = ServerConfig::with_crypto(Arc::new(quic_server_tls));
-            cfg.transport_config(build_transport_config(server_path, SessionRole::Input));
+            cfg.transport_config(build_transport_config(server_path, server_role));
             cfg.migration(true);
             Some(cfg)
         } else {
@@ -1347,5 +1411,50 @@ mod tests {
         assert_eq!(got, payload);
         sess.close();
         client.close();
+    }
+
+    #[test]
+    fn path_kind_classify_ip_detects_tailscale_v4_v6_and_lan() {
+        use std::net::IpAddr;
+
+        for ts_ip in [
+            "100.64.0.0",
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.120.5.29",
+            "100.127.255.255",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0:ab12::34",
+            "::ffff:100.64.1.2",
+        ] {
+            let ip: IpAddr = ts_ip.parse().expect("valid IP");
+            assert_eq!(
+                PathKind::classify_ip(ip),
+                PathKind::Tailscale,
+                "expected Tailscale for {ts_ip}"
+            );
+        }
+
+        for lan_ip in [
+            "100.63.255.255",
+            "100.128.0.0",
+            "192.168.0.162",
+            "10.0.0.1",
+            "127.0.0.1",
+            "0.0.0.0",
+            "8.8.8.8",
+            "fd7a:115c:a1e1::1",
+            "fe80::1",
+            "::1",
+            "::",
+            "::ffff:192.168.0.50",
+        ] {
+            let ip: IpAddr = lan_ip.parse().expect("valid IP");
+            assert_eq!(
+                PathKind::classify_ip(ip),
+                PathKind::DirectLan,
+                "expected DirectLan for {lan_ip}"
+            );
+        }
     }
 }

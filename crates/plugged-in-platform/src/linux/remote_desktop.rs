@@ -35,8 +35,8 @@ pub fn has_persisted_remote_desktop_token() -> bool {
 }
 
 /// Query GNOME Mutter's active logical display layout via `org.gnome.Mutter.DisplayConfig`.
-/// Falls back to `PLUGGED_IN_SCREEN_W`/`H` or `1920x1080` on non-GNOME compositors.
-pub fn query_mutter_displays() -> DisplayTopology {
+/// Returns `None` if `gdbus` fails or returns no active monitors (never fabricates a fallback).
+pub fn try_query_mutter_displays() -> Option<DisplayTopology> {
     let mut cmd = Command::new("gdbus");
     if std::env::var("DBUS_SESSION_BUS_ADDRESS").is_err()
         && let Ok(uid) = std::env::var("UID").or_else(|_| {
@@ -70,11 +70,20 @@ pub fn query_mutter_displays() -> DisplayTopology {
         if let Some(displays) = parse_mutter_logical_monitors(&text)
             && !displays.is_empty()
         {
-            return DisplayTopology {
+            return Some(DisplayTopology {
                 generation: 1,
                 displays,
-            };
+            });
         }
+    }
+    None
+}
+
+/// Query GNOME Mutter's active logical display layout via `org.gnome.Mutter.DisplayConfig`.
+/// Falls back to `PLUGGED_IN_SCREEN_W`/`H` or `1920x1080` on non-GNOME compositors.
+pub fn query_mutter_displays() -> DisplayTopology {
+    if let Some(topo) = try_query_mutter_displays() {
+        return topo;
     }
 
     let w = std::env::var("PLUGGED_IN_SCREEN_W")

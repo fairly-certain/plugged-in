@@ -225,7 +225,7 @@ pub struct ScreenShareOffer {
     /// `"display"`, `"virtual"`, or `"synthetic"`.
     #[serde(default = "default_screen_source")]
     pub source_mode: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub allow_input: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<CandidateAddr>,
@@ -247,6 +247,9 @@ pub struct ScreenShareAnswer {
     /// `"display"`, `"virtual"`, or `"synthetic"`.
     #[serde(default = "default_screen_source")]
     pub source_mode: String,
+    /// Host-authoritative input-control grant (`true` only when requested AND permitted on host).
+    #[serde(default)]
+    pub allow_input: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<CandidateAddr>,
     pub topology: DisplayTopology,
@@ -295,7 +298,7 @@ pub enum SeatRequest {
         /// `"display"`, `"virtual"`, or `"synthetic"`.
         #[serde(default = "default_screen_source")]
         source_mode: String,
-        #[serde(default = "default_true")]
+        #[serde(default)]
         allow_input: bool,
     },
     AcceptScreenOffer {
