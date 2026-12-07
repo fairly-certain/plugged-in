@@ -1,12 +1,12 @@
 //! Blocking capture + hardware encode loop for the pinned host streamer.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::{
-    ColorMatrix, IdleDecision, IdleDetector, PixelFormat, ReceiverVideoCapability,
+    ColorMatrix, IdleDecision, IdleDetector, MediaError, PixelFormat, ReceiverVideoCapability,
     VideoModeRequest, clamp_negotiated_video_mode, now_monotonic_us,
 };
 use plugged_in_media::EncodedFrame;
@@ -14,14 +14,76 @@ use plugged_in_media::EncodedFrame;
 use super::host::PinnedHostStats;
 use crate::config::HostSourceMode;
 use crate::recovery::GenerationFencedAbrGate;
+use crate::telemetry_hub::TelemetryHub;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::telemetry;
 
+/// Record a host-side encoder-thread drop into `telemetry` (no-op when `None`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn record_host_drop(
+    telemetry: Option<&TelemetryHub>,
+    prod: Option<&mut telemetry::FlightRecorderProducer>,
+    stage: &'static str,
+    capture_seq: u64,
+    frame_id: Option<u32>,
+    detail: &str,
+) {
+    if let Some(tele) = telemetry {
+        tele.record_drop(
+            prod,
+            telemetry::TraceRole::Host,
+            stage,
+            capture_seq,
+            frame_id,
+            detail,
+        );
+    }
+}
+
+/// Map an encode failure onto its structured drop stage (`host_enc_dropped_flag` / `host_enc_err`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn record_encode_failure(
+    telemetry: Option<&TelemetryHub>,
+    prod: Option<&mut telemetry::FlightRecorderProducer>,
+    err: &MediaError,
+    capture_seq: u64,
+    frame_id: u32,
+) {
+    match err {
+        MediaError::FrameDropped(detail) => record_host_drop(
+            telemetry,
+            prod,
+            "host_enc_dropped_flag",
+            capture_seq,
+            Some(frame_id),
+            detail,
+        ),
+        e => record_host_drop(
+            telemetry,
+            prod,
+            "host_enc_err",
+            capture_seq,
+            Some(frame_id),
+            &e.to_string(),
+        ),
+    }
+}
+
+/// Dedicated-thread capture + encode loop. Sends `(frame, fec_group, enc_start_us)` so the
+/// async sender can attribute every host stage.
 pub(super) fn run_pinned_blocking_encoder(
     source: HostSourceMode,
-    frame_tx: tokio::sync::mpsc::Sender<(EncodedFrame, usize)>,
+    frame_tx: tokio::sync::mpsc::Sender<(EncodedFrame, usize, u64)>,
     abr: Arc<std::sync::Mutex<GenerationFencedAbrGate>>,
+    last_injected_input_seq: Arc<AtomicU64>,
+    telemetry: Option<Arc<TelemetryHub>>,
     stop_flag: Arc<AtomicBool>,
     stats: Arc<PinnedHostStats>,
 ) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let tele = telemetry.as_deref();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let mut enc_flight_prod = tele.map(TelemetryHub::create_producer);
     #[cfg(target_os = "macos")]
     {
         use plugged_in_media::macos::{
@@ -101,19 +163,40 @@ pub(super) fn run_pinned_blocking_encoder(
             ColorMatrix::Bt709Full,
         ) && pb.copy_from_nv12(warm_yuv.planes()).is_ok()
             && let Ok(warm) = encoder.encode_pixel_buffer(&pb, 0, now_monotonic_us(), true)
-            && frame_tx.blocking_send((warm, 8)).is_err()
+            && frame_tx
+                .blocking_send((warm, 8, now_monotonic_us()))
+                .is_err()
         {
             return Ok(());
         }
 
         let mut idle_detector = IdleDetector::new();
         let mut frame_id: u32 = 1;
+        let mut synth_capture_seq: u64 = 0;
+        let mut prev_overwritten: u64 = 0;
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
             let captured_frame = if let Some(ref cap) = capturer {
-                cap.recv_timeout(Duration::from_millis(20))
+                let frame = cap.recv_timeout(Duration::from_millis(20));
+                let now_overwritten = cap.frames_overwritten();
+                if now_overwritten > prev_overwritten {
+                    let delta = now_overwritten - prev_overwritten;
+                    prev_overwritten = now_overwritten;
+                    let base_seq = frame.as_ref().map_or(0, |f| f.capture_seq);
+                    for i in 0..delta {
+                        record_host_drop(
+                            tele,
+                            enc_flight_prod.as_mut(),
+                            "host_capture_overwritten",
+                            base_seq.saturating_sub(delta - i),
+                            None,
+                            "ScreenCaptureKit latest-wins slot overwritten before encode",
+                        );
+                    }
+                }
+                frame
             } else {
                 None
             };
@@ -128,55 +211,98 @@ pub(super) fn run_pinned_blocking_encoder(
             }
             let force_kf = frame_id == 1 || action.is_some_and(|a| a.force_keyframe);
             let fec_group = action.map_or(8, |a| a.fec_group_size);
+            let input_seq = last_injected_input_seq.load(Ordering::Acquire);
 
-            let encoded = if let Some(captured) = captured_frame {
-                encoder
-                    .encode_pixel_buffer(&captured.pixel_buffer, frame_id, now_us, force_kf)
-                    .ok()
-            } else if capturer.is_some() {
-                if force_kf
-                    && let Some(ref cap) = capturer
-                    && let Some(last_pb) = cap.last_complete_frame()
-                {
-                    encoder
-                        .encode_pixel_buffer(&last_pb, frame_id, now_us, true)
-                        .ok()
+            let mut enc_start_us = now_monotonic_us();
+            let encode_attempt: Option<(u64, Result<EncodedFrame, MediaError>)> =
+                if let Some(captured) = captured_frame {
+                    let cap_seq = captured.capture_seq;
+                    Some((
+                        cap_seq,
+                        encoder.encode_pixel_buffer_with_meta(
+                            &captured.pixel_buffer,
+                            frame_id,
+                            cap_seq,
+                            captured.capture_ts_us,
+                            captured.source_pts_us,
+                            input_seq,
+                            force_kf,
+                        ),
+                    ))
+                } else if capturer.is_some() {
+                    if force_kf
+                        && let Some(ref cap) = capturer
+                        && let Some(last_pb) = cap.last_complete_frame()
+                    {
+                        Some((
+                            0,
+                            encoder.encode_pixel_buffer_with_meta(
+                                &last_pb, frame_id, 0, now_us, now_us, input_seq, true,
+                            ),
+                        ))
+                    } else {
+                        None
+                    }
                 } else {
-                    None
-                }
-            } else {
-                if force_kf {
-                    idle_detector.invalidate();
-                }
-                let (yuv, _) =
-                    generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12);
-                if idle_detector.inspect_nv12(yuv.planes(), force_kf) == IdleDecision::SkipIdle {
-                    None
-                } else if let Ok(mut pb) = MacPixelBuffer::new_with_format(
-                    width,
-                    height,
-                    PixelFormat::Nv12,
-                    ColorMatrix::Bt709Full,
-                ) && pb.copy_from_nv12(yuv.planes()).is_ok()
-                {
-                    encoder
-                        .encode_pixel_buffer(&pb, frame_id, now_us, force_kf)
-                        .ok()
-                } else {
-                    None
-                }
-            };
+                    if force_kf {
+                        idle_detector.invalidate();
+                    }
+                    let (yuv, _) =
+                        generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12);
+                    if idle_detector.inspect_nv12(yuv.planes(), force_kf) == IdleDecision::SkipIdle
+                    {
+                        None
+                    } else {
+                        // Only frames that reach the encoder consume a capture sequence so idle
+                        // skips never surface as unattributed capture gaps.
+                        synth_capture_seq = synth_capture_seq.wrapping_add(1);
+                        let cap_ts = now_monotonic_us();
+                        enc_start_us = cap_ts;
+                        let encoded = MacPixelBuffer::new_with_format(
+                            width,
+                            height,
+                            PixelFormat::Nv12,
+                            ColorMatrix::Bt709Full,
+                        )
+                        .and_then(|mut pb| {
+                            pb.copy_from_nv12(yuv.planes())?;
+                            encoder.encode_pixel_buffer_with_meta(
+                                &pb,
+                                frame_id,
+                                synth_capture_seq,
+                                cap_ts,
+                                cap_ts,
+                                input_seq,
+                                force_kf,
+                            )
+                        });
+                        Some((synth_capture_seq, encoded))
+                    }
+                };
 
-            if let Some(ef) = encoded {
-                let sent_id = ef.frame_id;
-                let sent_kf = ef.is_keyframe;
-                if frame_tx.blocking_send((ef, fec_group)).is_err() {
-                    break;
+            if let Some((cap_seq, res)) = encode_attempt {
+                match res {
+                    Ok(ef) => {
+                        let sent_id = ef.frame_id;
+                        let sent_kf = ef.is_keyframe;
+                        if frame_tx.blocking_send((ef, fec_group, enc_start_us)).is_err() {
+                            break;
+                        }
+                        if let Ok(mut g) = abr.lock() {
+                            g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
+                        }
+                        frame_id = frame_id.wrapping_add(1).max(1);
+                    }
+                    Err(e) => {
+                        record_encode_failure(
+                            tele,
+                            enc_flight_prod.as_mut(),
+                            &e,
+                            cap_seq,
+                            frame_id,
+                        );
+                    }
                 }
-                if let Ok(mut g) = abr.lock() {
-                    g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
-                }
-                frame_id = frame_id.wrapping_add(1).max(1);
             }
             if capturer.is_none() {
                 let elapsed = loop_start.elapsed();
@@ -241,22 +367,30 @@ pub(super) fn run_pinned_blocking_encoder(
         };
         let mut encoder = LinuxVaapiHevcEncoder::new(enc_cfg, enc_source)
             .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
+        if is_pipewire {
+            // Sample `last_injected_input_seq` at PipeWire buffer ingress (before encode).
+            encoder.set_input_seq_source(Arc::clone(&last_injected_input_seq));
+        }
         if let Ok(Some(warm)) = encoder.prewarm()
-            && frame_tx.blocking_send((warm, 8)).is_err()
+            && frame_tx
+                .blocking_send((warm, 8, now_monotonic_us()))
+                .is_err()
         {
             return Ok(());
         }
 
         let mut idle_detector = IdleDetector::new();
         let mut frame_id: u32 = 1;
+        let mut synth_capture_seq: u64 = 0;
+        let mut prev_pw_capture_seq: u64 = 0;
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
-            let encoded = if is_pipewire {
-                encoder
-                    .recv_timeout(Duration::from_millis(20))
-                    .and_then(Result::ok)
+            let input_seq = last_injected_input_seq.load(Ordering::Acquire);
+            let mut enc_start_us = now_monotonic_us();
+            let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
+                encoder.recv_timeout(Duration::from_millis(20))
             } else {
                 let force_kf = frame_id == 1;
                 if force_kf {
@@ -268,13 +402,21 @@ pub(super) fn run_pinned_blocking_encoder(
                 if idle_detector.inspect_nv12(yuv.planes(), force_kf) == IdleDecision::SkipIdle {
                     None
                 } else {
-                    encoder
-                        .encode_nv12(yuv.planes(), frame_id, now_monotonic_us())
-                        .ok()
+                    synth_capture_seq = synth_capture_seq.wrapping_add(1);
+                    let cap_ts = now_monotonic_us();
+                    enc_start_us = cap_ts;
+                    Some(encoder.encode_nv12_with_meta(
+                        yuv.planes(),
+                        frame_id,
+                        synth_capture_seq,
+                        cap_ts,
+                        cap_ts,
+                        input_seq,
+                    ))
                 }
             };
             let now_us = now_monotonic_us();
-            let is_idle = is_pipewire && encoded.is_none();
+            let is_idle = is_pipewire && encode_attempt.is_none();
             let action = abr.lock().map(|mut a| a.poll_action(now_us, is_idle)).ok();
             if let Some(act) = action {
                 if let Some(kbps) = act.set_bitrate_kbps {
@@ -287,16 +429,61 @@ pub(super) fn run_pinned_blocking_encoder(
             }
             let fec_group = action.map_or(8, |a| a.fec_group_size);
 
-            if let Some(ef) = encoded {
-                let sent_id = ef.frame_id;
-                let sent_kf = ef.is_keyframe;
-                if frame_tx.blocking_send((ef, fec_group)).is_err() {
-                    break;
+            if let Some(res) = encode_attempt {
+                match res {
+                    Ok(ef) => {
+                        if is_pipewire {
+                            if prev_pw_capture_seq > 0
+                                && ef.capture_seq > prev_pw_capture_seq.saturating_add(1)
+                            {
+                                for dropped_seq in (prev_pw_capture_seq + 1)..ef.capture_seq {
+                                    record_host_drop(
+                                        tele,
+                                        enc_flight_prod.as_mut(),
+                                        "host_enc_queue_shed",
+                                        dropped_seq,
+                                        None,
+                                        "PipeWire frame shed inside GStreamer appsink/encoder queue",
+                                    );
+                                }
+                            }
+                            if ef.capture_seq > 0 {
+                                prev_pw_capture_seq = ef.capture_seq;
+                            }
+                        }
+                        let frame_enc_start = if is_pipewire {
+                            ef.capture_ts_us
+                        } else {
+                            enc_start_us
+                        };
+                        let sent_id = ef.frame_id;
+                        let sent_kf = ef.is_keyframe;
+                        if frame_tx
+                            .blocking_send((ef, fec_group, frame_enc_start))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if let Ok(mut g) = abr.lock() {
+                            g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
+                        }
+                        frame_id = frame_id.wrapping_add(1).max(1);
+                    }
+                    Err(e) => {
+                        let cap_seq = if is_pipewire {
+                            prev_pw_capture_seq
+                        } else {
+                            synth_capture_seq
+                        };
+                        record_encode_failure(
+                            tele,
+                            enc_flight_prod.as_mut(),
+                            &e,
+                            cap_seq,
+                            frame_id,
+                        );
+                    }
                 }
-                if let Ok(mut g) = abr.lock() {
-                    g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
-                }
-                frame_id = frame_id.wrapping_add(1).max(1);
             }
             if !is_pipewire {
                 let elapsed = loop_start.elapsed();
@@ -310,7 +497,15 @@ pub(super) fn run_pinned_blocking_encoder(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (source, frame_tx, abr, stop_flag, stats);
+        let _ = (
+            source,
+            frame_tx,
+            abr,
+            last_injected_input_seq,
+            telemetry,
+            stop_flag,
+            stats,
+        );
         Err("Host streaming requires macOS or Linux".to_owned())
     }
 }

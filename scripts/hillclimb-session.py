@@ -7,7 +7,14 @@ heterogeneous desktop and mobile nodes (`local`, `ssh:<host>`, `adb:<serial>`), 
 pre/post device telemetry snapshots, pulls paired host + viewer `schema_version: 1` JSONL
 traces, runs `plugged-in-bench analyze-trace`, aggregates multi-run medians, diffs against
 a baseline scorecard, optionally records artifacts into `plugged-in-internal/benchmarks/`,
-and exits 0 on PASS or 1 on REGRESSION / TELEMETRY_GAP / stuck_keys > 0.
+and exits 0 on PASS or 1 on REGRESSION / TELEMETRY_GAP / stuck_keys > 0 / hover wrong matches
+/ hover P95 censored by misses.
+
+`session-e2e` runs default to Seat Wire v2 dual-channel (`VO` + `VI`) pinned custody
+(ADR-004, `--pinned`): the viewer and host each print one `PINNED_READY {json}` line with
+their per-leg node IDs + ephemeral addresses, this script mints the single-use
+`session_binding_token`, and hands the viewer a canonical `ViewerSessionGrant` on stdin.
+Recorded rows follow `plugged-in-internal/benchmarks/SCHEMA.md` (`schema_version: 1`).
 """
 
 from __future__ import annotations
@@ -19,7 +26,9 @@ import ipaddress
 import json
 import os
 import platform
+import queue
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -27,6 +36,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -51,6 +61,13 @@ ADB_REMOTE_TRACE_DIR = "/data/local/tmp/plugged-in-traces"
 DIFF_THRESHOLD_PCT = 5.0
 
 DESKTOP_WORKLOADS = {"rapid_mouse_sweep", "burst_scroll_and_type"}
+
+PINNED_READY_PREFIX = "PINNED_READY "
+PINNED_READY_TIMEOUT_S = 15.0
+GRANT_TTL_S = 120
+RESULTS_SCHEMA_VERSION = 1
+THERMAL_RANK = {"unknown": -1, "nominal": 0, "fair": 1, "serious": 2, "critical": 3}
+VERDICT_OVERRIDES = ("BASELINE", "KEEP", "REVERT", "NO_SHIP")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -158,11 +175,12 @@ def find_local_desktop_bin(explicit: str | None) -> Path:
     )
 
 
-def git_head_sha(repo_dir: Path) -> str | None:
+def git_head_sha(repo_dir: Path, *, full: bool = False) -> str | None:
     if not repo_dir.exists():
         return None
+    rev_args = ["rev-parse", "HEAD"] if full else ["rev-parse", "--short=12", "HEAD"]
     res = run_cmd(
-        ["git", "-C", str(repo_dir), "rev-parse", "--short=12", "HEAD"],
+        ["git", "-C", str(repo_dir), *rev_args],
         timeout=5.0,
         check=False,
     )
@@ -653,30 +671,40 @@ def spawn_on_node(
     *,
     adb_bin: str | None,
     adb_serial: str | None,
+    stdin_pipe: bool = False,
 ) -> subprocess.Popen[str]:
+    # `ssh -o BatchMode=yes` / `adb shell` forward a piped stdin; the pinned viewer reads one
+    # `ViewerSessionGrant` JSON line from it. Otherwise stdin is detached.
+    stdin = subprocess.PIPE if stdin_pipe else subprocess.DEVNULL
     if node.kind == "local":
         return subprocess.Popen(
             argv,
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            bufsize=1,
         )
     if node.kind == "ssh":
         remote_cmd = " ".join(shlex.quote(a) for a in argv)
         return subprocess.Popen(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", node.target, remote_cmd],
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            bufsize=1,
         )
     if node.kind == "adb":
         assert adb_bin and adb_serial
         remote_cmd = " ".join(shlex.quote(a) for a in argv)
         return subprocess.Popen(
             adb_cmd(adb_bin, adb_serial, "shell", remote_cmd),
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            bufsize=1,
         )
     raise RuntimeError(f"unsupported node kind: {node.kind}")
 
@@ -743,6 +771,421 @@ def terminate_proc(proc: subprocess.Popen[str]) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Seat v2 dual-channel pinned custody rendezvous (ADR-004)
+# ---------------------------------------------------------------------------
+
+
+class StreamCollector:
+    """Drain a child's stdout/stderr on background threads (no pipe back-pressure) while
+    letting the orchestrator block on the `PINNED_READY {json}` line with a timeout."""
+
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self.proc = proc
+        self.stdout_lines: list[str] = []
+        self.stderr_lines: list[str] = []
+        self._ready: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._threads = [
+            threading.Thread(target=self._drain_stdout, daemon=True),
+            threading.Thread(target=self._drain_stderr, daemon=True),
+        ]
+        for t in self._threads:
+            t.start()
+
+    def _drain_stdout(self) -> None:
+        assert self.proc.stdout is not None
+        for line in self.proc.stdout:
+            self.stdout_lines.append(line)
+            stripped = line.strip()
+            if stripped.startswith(PINNED_READY_PREFIX.strip()):
+                payload = stripped[len(PINNED_READY_PREFIX.strip()):].strip()
+                try:
+                    self._ready.put(json.loads(payload))
+                except json.JSONDecodeError:
+                    pass
+
+    def _drain_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        for line in self.proc.stderr:
+            self.stderr_lines.append(line)
+
+    def wait_ready(self, timeout_s: float) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"timed out after {timeout_s:.0f}s waiting for PINNED_READY")
+            try:
+                return self._ready.get(timeout=min(remaining, 0.25))
+            except queue.Empty:
+                if self.proc.poll() is not None and self._ready.empty():
+                    time.sleep(0.05)  # let the drain thread flush the final lines
+                    if self._ready.empty():
+                        tail = "".join(self.stderr_lines[-20:]).strip()
+                        raise RuntimeError(
+                            f"process exited (code {self.proc.returncode}) before PINNED_READY"
+                            + (f": {tail}" if tail else "")
+                        )
+
+    def finish(self, timeout_s: float) -> tuple[str, str, int | None]:
+        try:
+            self.proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=4.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=4.0)
+        for t in self._threads:
+            t.join(timeout=2.0)
+        return "".join(self.stdout_lines), "".join(self.stderr_lines), self.proc.returncode
+
+
+def advertised_addr(raw: str, node_ip: str) -> str:
+    """Replace a wildcard bind (`0.0.0.0` / `::`) in `ip:port` with the node's reachable IP."""
+    host, _, port = raw.rpartition(":")
+    host = host.strip("[]")
+    if not port.isdigit() or int(port) == 0:
+        raise RuntimeError(f"PINNED_READY advertised an invalid address {raw!r}")
+    try:
+        wildcard = ipaddress.ip_address(host).is_unspecified
+    except ValueError:
+        wildcard = False
+    if wildcard:
+        host = node_ip
+    if ":" in host:
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
+def validate_ready(ready: dict[str, Any], role: str) -> dict[str, Any]:
+    for key in ("control_node_id", "media_node_id", "control_addr", "media_addr"):
+        if not isinstance(ready.get(key), str) or not ready[key]:
+            raise RuntimeError(f"{role} PINNED_READY missing {key!r}: {ready}")
+    for key in ("control_node_id", "media_node_id"):
+        if not re.fullmatch(r"[0-9a-f]{64}", ready[key]):
+            raise RuntimeError(f"{role} PINNED_READY {key} is not 64 lowercase hex: {ready[key]!r}")
+    if ready.get("role") not in (None, role):
+        raise RuntimeError(f"expected PINNED_READY from {role}, got {ready.get('role')!r}")
+    return ready
+
+
+def build_viewer_session_grant(
+    *,
+    session_id: str,
+    host_label: str,
+    host_ready: dict[str, Any],
+    host_ip: str,
+    direction: str,
+    transport: str,
+    binding_token: str,
+) -> dict[str, Any]:
+    """Canonical `plugged_in_protocol::ViewerSessionGrant` JSON (serde snake_case)."""
+    kind = "tailscale" if transport == "tailscale" else "direct_lan"
+    if direction == "viewer-dials-host":
+        control_candidates = [
+            {"addr": advertised_addr(host_ready["control_addr"], host_ip), "kind": kind}
+        ]
+        media_candidates = [
+            {"addr": advertised_addr(host_ready["media_addr"], host_ip), "kind": kind}
+        ]
+    else:
+        control_candidates = []
+        media_candidates = []
+    return {
+        "session_id": session_id,
+        "host_label": host_label,
+        "host_node_id": host_ready["control_node_id"],
+        "host_media_node_id": host_ready["media_node_id"],
+        "pin_scheme": "cert_der_sha256_v1",
+        "direction": direction.replace("-", "_"),
+        "permissions": "interactive",
+        "control_candidates": control_candidates,
+        "media_candidates": media_candidates,
+        "session_binding_token": binding_token,
+        "expires_at_unix_s": int(time.time()) + GRANT_TTL_S,
+    }
+
+
+def build_pinned_role_command(
+    *,
+    role: str,  # "host" | "viewer"
+    direction: str,
+    transport: str,
+    bin_path: str,
+    bind_ip: str,
+    source: str,
+    workload: str,
+    duration_s: int,
+    trace_path: str,
+    readback_mode: str,
+    hover_interval_ms: int,
+    hover_timeout_ms: float,
+    session_id: str | None = None,
+    binding_token: str | None = None,
+    viewer_ready: dict[str, Any] | None = None,
+    viewer_ip: str | None = None,
+) -> list[str]:
+    cmd = [
+        bin_path,
+        "session-e2e",
+        "--role",
+        role,
+        "--pinned",
+        "--direction",
+        direction,
+        "--transport",
+        transport,
+        "--bind-ip",
+        bind_ip,
+        "--duration-s",
+        str(duration_s),
+        "--trace-out",
+        trace_path,
+    ]
+    if role == "viewer":
+        cmd += [
+            "--workload",
+            workload,
+            "--readback-mode",
+            readback_mode,
+            "--hover-interval-ms",
+            str(hover_interval_ms),
+            "--hover-timeout-ms",
+            str(hover_timeout_ms),
+        ]
+        return cmd
+    session_source = "synthetic" if source == "reactive" else source
+    cmd += ["--source", session_source]
+    cmd += ["--session-id", session_id or "<session-id>"]
+    cmd += ["--binding-token", binding_token or "<32-hex-token>"]
+    ready = viewer_ready or {}
+    cmd += [
+        "--peer-control-node-id",
+        ready.get("control_node_id", "<viewer-control-node-id>"),
+        "--peer-media-node-id",
+        ready.get("media_node_id", "<viewer-media-node-id>"),
+    ]
+    if direction == "host-dials-viewer":
+        if viewer_ready and viewer_ip:
+            ctrl = advertised_addr(viewer_ready["control_addr"], viewer_ip)
+            media = advertised_addr(viewer_ready["media_addr"], viewer_ip)
+        else:
+            ctrl, media = "<viewer_ip:ctrl_port>", "<viewer_ip:media_port>"
+        cmd += ["--peer-control-addr", ctrl, "--peer-media-addr", media]
+    return cmd
+
+
+def run_pinned_session_e2e(
+    *,
+    args: argparse.Namespace,
+    run_idx: int,
+    ts_slug: str,
+    run_dir: Path,
+    direction: str,
+    host_node: NodeSpec,
+    viewer_node: NodeSpec,
+    host_bin: str,
+    viewer_bin: str,
+    host_ip: str,
+    viewer_ip: str,
+    host_bind_ip: str,
+    viewer_bind_ip: str,
+    host_trace_remote: str,
+    viewer_trace_remote: str,
+    adb_bin: str | None,
+    adb_serials: dict[str, str],
+) -> bool:
+    """One pinned two-node run: viewer READY -> host READY -> grant on viewer stdin -> wait."""
+    viewer_argv = build_pinned_role_command(
+        role="viewer",
+        direction=direction,
+        transport=args.transport,
+        bin_path=viewer_bin,
+        bind_ip=viewer_bind_ip,
+        source=args.source,
+        workload=args.workload,
+        duration_s=args.duration,
+        trace_path=viewer_trace_remote,
+        readback_mode=args.readback_mode,
+        hover_interval_ms=args.hover_interval_ms,
+        hover_timeout_ms=args.hover_timeout_ms,
+    )
+    session_id = f"scr-bench-{ts_slug}-r{run_idx}"
+    binding_token = secrets.token_hex(16)
+
+    viewer_col: StreamCollector | None = None
+    host_col: StreamCollector | None = None
+    ok = True
+    try:
+        viewer_proc = spawn_on_node(
+            viewer_node,
+            viewer_argv,
+            adb_bin=adb_bin,
+            adb_serial=adb_serials.get(viewer_node.raw),
+            stdin_pipe=True,
+        )
+        viewer_col = StreamCollector(viewer_proc)
+        viewer_ready = validate_ready(viewer_col.wait_ready(PINNED_READY_TIMEOUT_S), "viewer")
+        print(
+            f"  viewer READY: VO={viewer_ready['control_addr']} VI={viewer_ready['media_addr']}"
+        )
+
+        host_argv = build_pinned_role_command(
+            role="host",
+            direction=direction,
+            transport=args.transport,
+            bin_path=host_bin,
+            bind_ip=host_bind_ip,
+            source=args.source,
+            workload=args.workload,
+            duration_s=args.duration,
+            trace_path=host_trace_remote,
+            readback_mode=args.readback_mode,
+            hover_interval_ms=args.hover_interval_ms,
+            hover_timeout_ms=args.hover_timeout_ms,
+            session_id=session_id,
+            binding_token=binding_token,
+            viewer_ready=viewer_ready,
+            viewer_ip=viewer_ip,
+        )
+        host_proc = spawn_on_node(
+            host_node,
+            host_argv,
+            adb_bin=adb_bin,
+            adb_serial=adb_serials.get(host_node.raw),
+        )
+        host_col = StreamCollector(host_proc)
+        host_ready = validate_ready(host_col.wait_ready(PINNED_READY_TIMEOUT_S), "host")
+        print(f"  host READY:   VO={host_ready['control_addr']} VI={host_ready['media_addr']}")
+
+        grant = build_viewer_session_grant(
+            session_id=session_id,
+            host_label=host_node.raw,
+            host_ready=host_ready,
+            host_ip=host_ip,
+            direction=direction,
+            transport=args.transport,
+            binding_token=binding_token,
+        )
+        (run_dir / "grant.redacted.json").write_text(
+            json.dumps({**grant, "session_binding_token": "<redacted>"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        assert viewer_proc.stdin is not None
+        viewer_proc.stdin.write(json.dumps(grant, separators=(",", ":")) + "\n")
+        viewer_proc.stdin.flush()
+        viewer_proc.stdin.close()
+    except Exception as exc:  # noqa: BLE001 - report and tear down both roles
+        print(f"ERROR: pinned rendezvous failed in run {run_idx}: {exc}", file=sys.stderr)
+        ok = False
+
+    wait_timeout = float(args.duration) + 30.0
+    results: dict[str, tuple[str, str, int | None]] = {}
+    for label, col in (("host", host_col), ("viewer", viewer_col)):
+        if col is None:
+            continue
+        results[label] = col.finish(wait_timeout if ok else 2.0)
+    for label, (out, err, code) in results.items():
+        (run_dir / f"{label}.log").write_text(
+            out + (f"\n--- STDERR ---\n{err}" if err else "") + f"\n--- EXIT {code} ---\n",
+            encoding="utf-8",
+        )
+        if code != 0:
+            ok = False
+            tail = (err or out).strip().splitlines()[-3:]
+            print(f"  {label} exited with code {code}: {' | '.join(tail)}", file=sys.stderr)
+    cleanup_remote_node(host_node, adb_bin=adb_bin, adb_serial=adb_serials.get(host_node.raw))
+    cleanup_remote_node(viewer_node, adb_bin=adb_bin, adb_serial=adb_serials.get(viewer_node.raw))
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# Environment fallbacks (`env_state` fields the traces did not carry)
+# ---------------------------------------------------------------------------
+
+
+def classify_pmset_therm(raw: str) -> str:
+    level = "nominal"
+    for line in raw.splitlines():
+        key, sep, val = line.partition("=")
+        if not sep:
+            key, sep, val = line.partition(":")
+        if not sep:
+            continue
+        try:
+            num = int(val.strip())
+        except ValueError:
+            continue
+        key = key.strip().lower()
+        cand = None
+        if "cpu_speed_limit" in key:
+            cand = (
+                "nominal" if num >= 100 else "fair" if num >= 80 else "serious" if num >= 50 else "critical"
+            )
+        elif "warning level" in key or "thermal_level" in key:
+            cand = "nominal" if num <= 0 else "fair" if num == 1 else "serious" if num == 2 else "critical"
+        if cand and THERMAL_RANK[cand] > THERMAL_RANK[level]:
+            level = cand
+    return level
+
+
+def classify_linux_thermal_millic(max_millic: int) -> str:
+    if max_millic < 70_000:
+        return "nominal"
+    if max_millic < 85_000:
+        return "fair"
+    if max_millic < 95_000:
+        return "serious"
+    return "critical"
+
+
+def classify_ifconfig_awdl(raw: str) -> str:
+    lines = raw.splitlines()
+    first = lines[0] if lines else ""
+    flags = first.split("<", 1)[1].split(">", 1)[0] if "<" in first and ">" in first else ""
+    up = "UP" in [f.strip() for f in flags.split(",")]
+    inactive = any(l.strip().lower() == "status: inactive" for l in lines)
+    return "up" if up and not inactive else "down"
+
+
+THERMAL_PROBE_SH = (
+    "if command -v pmset >/dev/null 2>&1; then echo MAC; pmset -g therm; "
+    "else echo LINUX; cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null; fi"
+)
+AWDL_PROBE_SH = "ifconfig awdl0 2>/dev/null || true"
+
+
+def _run_probe(node: NodeSpec, script: str, adb_bin: str | None, adb_serial: str | None) -> str:
+    try:
+        if node.kind == "local":
+            return run_cmd(["sh", "-c", script], timeout=8.0, check=False).stdout
+        if node.kind == "ssh":
+            return ssh_run(node.target, script, timeout=10.0, check=False).stdout
+        if node.kind == "adb" and adb_bin and adb_serial:
+            return adb_shell(adb_bin, adb_serial, script, timeout=8.0, check=False).stdout
+    except (subprocess.SubprocessError, OSError):
+        return ""
+    return ""
+
+
+def probe_node_thermal(node: NodeSpec, adb_bin: str | None, adb_serial: str | None) -> str:
+    raw = _run_probe(node, THERMAL_PROBE_SH, adb_bin, adb_serial)
+    if not raw.strip():
+        return "unknown"
+    head, _, rest = raw.partition("\n")
+    if head.strip() == "MAC":
+        return classify_pmset_therm(rest)
+    temps = [int(t) for t in rest.split() if t.strip().lstrip("-").isdigit()]
+    return classify_linux_thermal_millic(max(temps)) if temps else "nominal"
+
+
+def probe_node_awdl(node: NodeSpec, adb_bin: str | None, adb_serial: str | None) -> str:
+    raw = _run_probe(node, AWDL_PROBE_SH, adb_bin, adb_serial)
+    return classify_ifconfig_awdl(raw) if raw.strip() else "down"
+
+
+# ---------------------------------------------------------------------------
 # Multi-run median scorecard aggregation & A/B regression gate
 # ---------------------------------------------------------------------------
 
@@ -759,6 +1202,111 @@ def median_latency_stats(items: list[dict[str, Any] | None]) -> dict[str, Any] |
         "max_ms": round(statistics.median(float(x["max_ms"]) for x in present), 4),
         "samples": int(statistics.median(int(x["samples"]) for x in present)),
     }
+
+
+def _median_or_none(vals: list[float]) -> float | None:
+    present = [float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if not present:
+        return None
+    return round(statistics.median(present), 4)
+
+
+def aggregate_hover_oracle(scorecards: list[dict[str, Any]]) -> dict[str, Any] | None:
+    items = [sc.get("hover_oracle") for sc in scorecards if isinstance(sc.get("hover_oracle"), dict)]
+    if not items:
+        return None
+
+    def med(key: str) -> float | None:
+        return _median_or_none([h.get(key) for h in items])
+
+    return {
+        "stimuli_sent": int(round(statistics.median(int(h.get("stimuli_sent", 0)) for h in items))),
+        "stimuli_sent_total": sum(int(h.get("stimuli_sent", 0)) for h in items),
+        "matched": int(round(statistics.median(int(h.get("matched", 0)) for h in items))),
+        "misses": max(int(h.get("misses", 0)) for h in items),
+        "wrong_matches": max(int(h.get("wrong_matches", 0)) for h in items),
+        "stale_rejections": max(int(h.get("stale_rejections", 0)) for h in items),
+        "reaction_p50_ms": med("reaction_p50_ms"),
+        "reaction_p95_ms": med("reaction_p95_ms"),
+        "reaction_p99_ms": med("reaction_p99_ms"),
+        "reaction_max_ms": med("reaction_max_ms"),
+        "timeout_ms": med("timeout_ms"),
+        "p95_censored_by_misses": any(bool(h.get("p95_censored_by_misses")) for h in items),
+        "passes_gate": all(bool(h.get("passes_gate")) for h in items),
+        "runs": len(items),
+    }
+
+
+def aggregate_static_visual(scorecards: list[dict[str, Any]]) -> dict[str, Any] | None:
+    items = [sc.get("static_visual") for sc in scorecards if isinstance(sc.get("static_visual"), dict)]
+    if not items:
+        return None
+    out: dict[str, Any] = {}
+    for key in (
+        "psnr_db",
+        "luma_psnr_db",
+        "ssim",
+        "max_chroma_delta",
+        "mean_chroma_delta",
+        "text_region_psnr_db",
+        "text_region_ssim",
+    ):
+        out[key] = _median_or_none([v.get(key) for v in items])
+    out["color_bar_max_err"] = max(int(v.get("color_bar_max_err", 0)) for v in items)
+    out["barcode_ok"] = all(bool(v.get("barcode_ok")) for v in items)
+    out["passes_lan_gate"] = all(bool(v.get("passes_lan_gate")) for v in items)
+    out["runs"] = len(items)
+    return out
+
+
+def aggregate_motion_cadence(
+    scorecards: list[dict[str, Any]], rep: dict[str, Any]
+) -> dict[str, Any] | None:
+    items = [sc.get("motion_cadence") for sc in scorecards if isinstance(sc.get("motion_cadence"), dict)]
+    if not items:
+        return None
+    out: dict[str, Any] = {
+        key: _median_or_none([m.get(key) for m in items])
+        for key in (
+            "pacing_jitter_p50_ms",
+            "pacing_jitter_p95_ms",
+            "pacing_jitter_p99_ms",
+            "frame_drop_pct",
+            "max_freeze_ms",
+        )
+    }
+    out["movie_continuity"] = (rep.get("motion_cadence") or {}).get("movie_continuity")
+    out["passes_lan_gate"] = all(bool(m.get("passes_lan_gate")) for m in items)
+    return out
+
+
+def aggregate_env_state(scorecards: list[dict[str, Any]]) -> dict[str, Any] | None:
+    items = [sc.get("env_state") for sc in scorecards if isinstance(sc.get("env_state"), dict)]
+    if not items:
+        return None
+
+    def worst_thermal(key: str) -> str:
+        vals = [str(e.get(key, "unknown")).lower() for e in items]
+        return max(vals, key=lambda v: THERMAL_RANK.get(v, -1))
+
+    awdl_vals = [str(e.get("awdl_state", "unknown")).lower() for e in items]
+    return {
+        "awdl_state": "up" if "up" in awdl_vals else ("down" if "down" in awdl_vals else "unknown"),
+        "host_thermal": worst_thermal("host_thermal"),
+        "viewer_thermal": worst_thermal("viewer_thermal"),
+        "foreground": all(bool(e.get("foreground")) for e in items),
+        "readback_mode": items[0].get("readback_mode", "final_frame_only"),
+        "readback_overhead_us": max(int(e.get("readback_overhead_us", 0) or 0) for e in items),
+    }
+
+
+def aggregate_network_path(scorecards: list[dict[str, Any]]) -> dict[str, Any] | None:
+    paths = [sc.get("network_path") for sc in scorecards if isinstance(sc.get("network_path"), dict)]
+    if not paths:
+        return None
+    encoded = [json.dumps(p, sort_keys=True) for p in paths]
+    most_common = max(set(encoded), key=encoded.count)
+    return json.loads(most_common)
 
 
 def aggregate_median_scorecard(scorecards: list[dict[str, Any]]) -> dict[str, Any]:
@@ -850,6 +1398,15 @@ def aggregate_median_scorecard(scorecards: list[dict[str, Any]]) -> dict[str, An
         "bottlenecks": rep.get("bottlenecks", {}),
         "telemetry_gap": any(bool(sc.get("telemetry_gap")) for sc in scorecards),
         "gap_reasons": all_gap_reasons,
+        "network_path": aggregate_network_path(scorecards) or rep.get("network_path"),
+        "handshake_ms": _median_or_none([sc.get("handshake_ms") for sc in scorecards]),
+        "time_to_first_frame_ms": _median_or_none(
+            [sc.get("time_to_first_frame_ms") for sc in scorecards]
+        ),
+        "hover_oracle": aggregate_hover_oracle(scorecards),
+        "static_visual": aggregate_static_visual(scorecards),
+        "motion_cadence": aggregate_motion_cadence(scorecards, rep),
+        "env_state": aggregate_env_state(scorecards),
         "runs_aggregated": len(scorecards),
     }
 
@@ -938,14 +1495,33 @@ def compare_scorecards(
         )
     )
 
-    has_regression = any(m["status"] == "REGRESSION" for m in metrics) or (
-        int(candidate.get("stuck_keys", 0)) > 0
+    add_nested("hover_reaction_p95_ms", "hover_oracle", "reaction_p95_ms", True)
+    cand_hover = candidate.get("hover_oracle") or {}
+    has_regression = (
+        any(m["status"] == "REGRESSION" for m in metrics)
+        or int(candidate.get("stuck_keys", 0)) > 0
+        or int(cand_hover.get("wrong_matches", 0) or 0) > 0
     )
     return {
         "metrics": metrics,
         "has_regression": has_regression,
         "candidate_telemetry_gap": bool(candidate.get("telemetry_gap", False)),
     }
+
+
+def gate_failures(scorecard: dict[str, Any], allow_gap: bool) -> list[str]:
+    """Hard Neon-Measurement gate reasons (empty list = gate passes)."""
+    reasons: list[str] = []
+    hover = scorecard.get("hover_oracle") or {}
+    if int(hover.get("wrong_matches", 0) or 0) > 0:
+        reasons.append("HOVER_WRONG_MATCH")
+    if bool(hover.get("p95_censored_by_misses")):
+        reasons.append("HOVER_P95_CENSORED")
+    if int(scorecard.get("stuck_keys", 0) or 0) > 0:
+        reasons.append("STUCK_KEYS")
+    if bool(scorecard.get("telemetry_gap", False)) and not allow_gap:
+        reasons.append("TELEMETRY_GAP")
+    return reasons
 
 
 def print_diff_table(diff: dict[str, Any]) -> None:
@@ -957,49 +1533,299 @@ def print_diff_table(diff: dict[str, Any]) -> None:
         )
 
 
+def _pick(scorecard: dict[str, Any], group: str, key: str, ndigits: int = 3) -> float | None:
+    g = scorecard.get(group)
+    if isinstance(g, dict) and isinstance(g.get(key), (int, float)) and not isinstance(g.get(key), bool):
+        return round(float(g[key]), ndigits)
+    return None
+
+
+def _num(value: Any, ndigits: int = 3) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return round(float(value), ndigits)
+    return None
+
+
+def build_results_metrics(
+    median: dict[str, Any], scorecards: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """`SCHEMA.md` `metrics` object (medians across runs + per-run arrays)."""
+    hover = median.get("hover_oracle") or {}
+    visual = median.get("static_visual") or {}
+    domain = median.get("domain_audit") or {}
+    motion = median.get("motion_cadence") or {}
+
+    def per_run(group: str, key: str) -> list[float | None]:
+        return [_pick(sc, group, key) for sc in scorecards]
+
+    return {
+        "video_to_vsync_p50_ms": _pick(median, "to_vsync_ms", "p50_ms"),
+        "video_to_vsync_p95_ms": _pick(median, "to_vsync_ms", "p95_ms"),
+        "video_to_present_call_p50_ms": _pick(median, "to_present_call_ms", "p50_ms"),
+        "video_to_present_call_p95_ms": _pick(median, "to_present_call_ms", "p95_ms"),
+        "cursor_picr_p50_ms": _pick(median, "cursor_plane_ms", "p50_ms"),
+        "cursor_picr_p99_ms": _pick(median, "cursor_plane_ms", "p99_ms"),
+        "hover_reaction_p50_ms": _num(hover.get("reaction_p50_ms")),
+        "hover_reaction_p95_ms": _num(hover.get("reaction_p95_ms")),
+        "hover_stimuli_sent": int(hover["stimuli_sent"]) if "stimuli_sent" in hover else None,
+        "hover_misses": int(hover["misses"]) if "misses" in hover else None,
+        "hover_wrong_matches": int(hover["wrong_matches"]) if "wrong_matches" in hover else None,
+        "pacing_jitter_p99_ms": _pick(median, "pacing_jitter_ms", "p99_ms")
+        if _pick(median, "pacing_jitter_ms", "p99_ms") is not None
+        else _num(motion.get("pacing_jitter_p99_ms")),
+        "frame_drop_pct": _num(median.get("true_drop_rate_pct", 0.0)),
+        "time_to_first_frame_ms": _num(median.get("time_to_first_frame_ms")),
+        "handshake_ms": _num(median.get("handshake_ms")),
+        "reconnect_ms": None,  # no reconnect workload in this harness yet
+        "psnr_db": _num(visual.get("psnr_db")),
+        "ssim": _num(visual.get("ssim"), 6),
+        "zero_copy_pct": _num(median.get("zero_copy_pct", 0.0), 2),
+        "idle_mbps": _num(median.get("idle_mbps", 0.0)),
+        "stuck_keys": int(median.get("stuck_keys", 0) or 0),
+        "hot_allocs": None,  # not instrumented by session-e2e traces yet
+        "host_unexplained_ms": _num(domain.get("host_unexplained_p95_ms")),
+        "viewer_unexplained_ms": _num(domain.get("viewer_unexplained_p95_ms")),
+        "unattributed_drops": int(domain.get("unattributed_drops", 0) or 0),
+        "telemetry_gap": bool(median.get("telemetry_gap", False)),
+        "per_run": {
+            "video_to_present_call_p95_ms": per_run("to_present_call_ms", "p95_ms"),
+            "video_to_vsync_p95_ms": per_run("to_vsync_ms", "p95_ms"),
+            "hover_reaction_p95_ms": per_run("hover_oracle", "reaction_p95_ms"),
+            "hover_wrong_matches": [
+                (sc.get("hover_oracle") or {}).get("wrong_matches") for sc in scorecards
+            ],
+            "pacing_jitter_p99_ms": per_run("pacing_jitter_ms", "p99_ms"),
+            "frame_drop_pct": [_num(sc.get("true_drop_rate_pct")) for sc in scorecards],
+            "time_to_first_frame_ms": [_num(sc.get("time_to_first_frame_ms")) for sc in scorecards],
+            "handshake_ms": [_num(sc.get("handshake_ms")) for sc in scorecards],
+            "psnr_db": per_run("static_visual", "psnr_db"),
+            "stuck_keys": [int(sc.get("stuck_keys", 0) or 0) for sc in scorecards],
+        },
+    }
+
+
+def build_env_state(
+    median: dict[str, Any],
+    *,
+    args: argparse.Namespace,
+    host_node: NodeSpec,
+    viewer_node: NodeSpec,
+    adb_bin: str | None,
+    adb_serials: dict[str, str],
+) -> dict[str, Any]:
+    """`SCHEMA.md` `env_state`, probing locally / over SSH for any field traces omitted."""
+    traced = median.get("env_state") if isinstance(median.get("env_state"), dict) else {}
+    env = dict(traced or {})
+
+    def missing(key: str) -> bool:
+        return str(env.get(key, "unknown")).lower() in ("", "unknown", "none")
+
+    if missing("awdl_state"):
+        env["awdl_state"] = probe_node_awdl(viewer_node, adb_bin, adb_serials.get(viewer_node.raw))
+    if missing("host_thermal"):
+        env["host_thermal"] = probe_node_thermal(host_node, adb_bin, adb_serials.get(host_node.raw))
+    if missing("viewer_thermal"):
+        env["viewer_thermal"] = probe_node_thermal(
+            viewer_node, adb_bin, adb_serials.get(viewer_node.raw)
+        )
+    return {
+        "awdl_state": env["awdl_state"],
+        "host_thermal": env["host_thermal"],
+        "viewer_thermal": env["viewer_thermal"],
+        "foreground": bool(env.get("foreground", True)),
+        "readback_mode": env.get("readback_mode") or args.readback_mode,
+        "readback_overhead_us": int(env.get("readback_overhead_us", 0) or 0),
+    }
+
+
 def build_results_jsonl_row(
     *,
     args: argparse.Namespace,
-    scorecard: dict[str, Any],
+    median: dict[str, Any],
+    scorecards: list[dict[str, Any]],
     verdict: str,
     run_dir: Path,
-    git_sha: str | None,
+    direction: str,
+    env_state: dict[str, Any],
 ) -> dict[str, Any]:
-    def pick(group: str, key: str) -> float | None:
-        g = scorecard.get(group)
-        if isinstance(g, dict) and key in g:
-            return round(float(g[key]), 3)
-        return None
-
+    """Strict `SCHEMA.md` `schema_version: 1` row for `benchmarks/results.jsonl`."""
+    network_path = median.get("network_path")
+    if not isinstance(network_path, dict):
+        network_path = {"kind": "tailscale_direct" if args.transport == "tailscale" else "direct_lan"}
     return {
+        "schema_version": RESULTS_SCHEMA_VERSION,
         "ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "phase": "tier3-session",
-        "suite": f"{args.mode}-{args.workload}-{args.transport}",
-        "tag": args.tag,
-        "mode": args.mode,
-        "host": args.host,
-        "viewer": args.viewer,
-        "transport": args.transport,
-        "source": args.source,
-        "workload": args.workload,
-        "duration_s": args.duration,
-        "runs": args.runs,
-        "git_sha": git_sha,
-        "to_present_call_p50_ms": pick("to_present_call_ms", "p50_ms"),
-        "to_present_call_p95_ms": pick("to_present_call_ms", "p95_ms"),
-        "to_vsync_p50_ms": pick("to_vsync_ms", "p50_ms"),
-        "to_vsync_p95_ms": pick("to_vsync_ms", "p95_ms"),
-        "pacing_jitter_p99_ms": pick("pacing_jitter_ms", "p99_ms"),
-        "passive_input_to_display_p95_ms": pick("passive_input_to_display_ms", "p95_ms"),
-        "cursor_plane_p99_ms": pick("cursor_plane_ms", "p99_ms"),
-        "true_drop_rate_pct": round(float(scorecard.get("true_drop_rate_pct", 0.0)), 3),
-        "max_freeze_ms": round(float(scorecard.get("max_freeze_ms", 0.0)), 2),
-        "zero_copy_pct": round(float(scorecard.get("zero_copy_pct", 0.0)), 2),
-        "stuck_keys": int(scorecard.get("stuck_keys", 0)),
-        "telemetry_gap": bool(scorecard.get("telemetry_gap", False)),
+        "experiment_id": args.experiment_id or args.tag,
+        "variable": args.variable,
+        "baseline_ref": args.baseline_ref,
+        "class": args.measurement_class,
+        "rig": {
+            "id": args.rig_id,
+            "host_node": args.host,
+            "viewer_node": args.viewer,
+            "ap_channel": args.ap_channel,
+        },
+        "dial_direction": direction.replace("-", "_"),
+        "commits": {
+            "plugged_in": git_head_sha(PLUGGED_IN_REPO, full=True),
+            "plugged_in_desktop": git_head_sha(DESKTOP_REPO, full=True),
+            "somewhere": git_head_sha(MONOREPO_ROOT / "somewhere", full=True),
+        },
+        "features": [],
+        "network_path": network_path,
+        "env_state": env_state,
+        "runs": len(scorecards),
+        "metrics": build_results_metrics(median, scorecards),
         "verdict": verdict,
         "run_dir": str(run_dir),
     }
+
+
+def resolve_row_verdict(override: str | None, gate_failed: bool) -> str:
+    """Formal row verdict: overrides map onto the SCHEMA enum; a failed gate never ships."""
+    if override is None:
+        return "FAIL" if gate_failed else "PASS"
+    if gate_failed and override in ("BASELINE", "KEEP"):
+        return "NO_SHIP"
+    return override
+
+
+def run_legacy_session(
+    *,
+    args: argparse.Namespace,
+    run_idx: int,
+    run_dir: Path,
+    direction: str,
+    host_node: NodeSpec,
+    viewer_node: NodeSpec,
+    host_bin: str,
+    viewer_bin: str,
+    host_bind: str,
+    host_dial: str,
+    viewer_bind: str,
+    viewer_dial: str,
+    listen_port: int,
+    host_trace_remote: str,
+    viewer_trace_remote: str,
+    host_flight_remote: str | None,
+    viewer_flight_remote: str | None,
+    analyzer_bin: Path,
+    adb_bin: str | None,
+    adb_serials: dict[str, str],
+) -> bool:
+    """Legacy unpinned listener/dialer run (`--unpinned` or `--mode desktop-app`)."""
+    # Listener gets +2s grace so the dialer finishes and flushes before listener tears down.
+    listener_is_viewer = direction == "host-dials-viewer"
+    host_dur = args.duration if listener_is_viewer else args.duration + 2
+    viewer_dur = args.duration + 2 if listener_is_viewer else args.duration
+
+    host_argv = build_role_command(
+        mode=args.mode,
+        role="host",
+        direction=direction,
+        bin_path=host_bin,
+        bind_addr=host_bind,
+        dial_addr=host_dial,
+        source=args.source,
+        workload=args.workload,
+        duration_s=host_dur,
+        trace_path=host_trace_remote,
+        flight_path=host_flight_remote,
+        netem=args.netem,
+        noop_injector=not args.real_injector,
+    )
+    viewer_argv = build_role_command(
+        mode=args.mode,
+        role="viewer",
+        direction=direction,
+        bin_path=viewer_bin,
+        bind_addr=viewer_bind,
+        dial_addr=viewer_dial,
+        source=args.source,
+        workload=args.workload,
+        duration_s=viewer_dur,
+        trace_path=viewer_trace_remote,
+        flight_path=viewer_flight_remote,
+        netem=args.netem,
+        noop_injector=not args.real_injector,
+    )
+
+    if args.dry_run:
+        print(f"\n[run {run_idx}/{args.runs}] DRY RUN:")
+        print(f"  HOST   ({host_node.raw}): {' '.join(shlex.quote(x) for x in host_argv)}")
+        print(f"  VIEWER ({viewer_node.raw}): {' '.join(shlex.quote(x) for x in viewer_argv)}")
+        analyze_preview = [
+            str(analyzer_bin),
+            "analyze-trace",
+            str(run_dir / "host.trace.jsonl"),
+            str(run_dir / "viewer.trace.jsonl"),
+            "--json-out",
+            str(run_dir / "scorecard.json"),
+        ]
+        if args.compare:
+            analyze_preview.extend(["--baseline", args.compare])
+        print(f"  ANALYZE: {' '.join(shlex.quote(x) for x in analyze_preview)}")
+        return True
+
+    print(f"\n--- Run {run_idx}/{args.runs} ---")
+    listener_node = viewer_node if listener_is_viewer else host_node
+    listener_argv = viewer_argv if listener_is_viewer else host_argv
+    dialer_node = host_node if listener_is_viewer else viewer_node
+    dialer_argv = host_argv if listener_is_viewer else viewer_argv
+
+    listener_proc: subprocess.Popen[str] | None = None
+    dialer_proc: subprocess.Popen[str] | None = None
+    try:
+        listener_proc = spawn_on_node(
+            listener_node,
+            listener_argv,
+            adb_bin=adb_bin,
+            adb_serial=adb_serials.get(listener_node.raw),
+        )
+        if listener_node.kind == "adb" and adb_bin:
+            wait_for_adb_udp_port(adb_bin, adb_serials[listener_node.raw], listen_port)
+        elif listener_node.kind == "ssh":
+            wait_for_ssh_udp_port(listener_node.target, listen_port)
+        else:
+            time.sleep(0.5)
+
+        dialer_proc = spawn_on_node(
+            dialer_node,
+            dialer_argv,
+            adb_bin=adb_bin,
+            adb_serial=adb_serials.get(dialer_node.raw),
+        )
+
+        wait_timeout = float(args.duration) + 25.0
+        try:
+            dialer_out, dialer_err = dialer_proc.communicate(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            dialer_out, dialer_err = terminate_proc(dialer_proc)
+        try:
+            listener_out, listener_err = listener_proc.communicate(timeout=15.0)
+        except subprocess.TimeoutExpired:
+            listener_out, listener_err = terminate_proc(listener_proc)
+
+        (run_dir / ("host.log" if listener_is_viewer else "viewer.log")).write_text(
+            dialer_out + ("\n--- STDERR ---\n" + dialer_err if dialer_err else ""),
+            encoding="utf-8",
+        )
+        (run_dir / ("viewer.log" if listener_is_viewer else "host.log")).write_text(
+            listener_out + ("\n--- STDERR ---\n" + listener_err if listener_err else ""),
+            encoding="utf-8",
+        )
+    finally:
+        if dialer_proc is not None and dialer_proc.poll() is None:
+            terminate_proc(dialer_proc)
+        if listener_proc is not None and listener_proc.poll() is None:
+            terminate_proc(listener_proc)
+        cleanup_remote_node(
+            host_node, adb_bin=adb_bin, adb_serial=adb_serials.get(host_node.raw)
+        )
+        cleanup_remote_node(
+            viewer_node, adb_bin=adb_bin, adb_serial=adb_serials.get(viewer_node.raw)
+        )
+        return True
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1040,7 +1866,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--workload",
         default="rapid_mouse_sweep",
-        help="Workload ID (e.g. static_idle, motion_60, rapid_mouse_sweep, burst_scroll_and_type)",
+        help=(
+            "Workload ID (e.g. static_idle, motion_60, rapid_mouse_sweep, burst_scroll_and_type, "
+            "hover_to_highlight)"
+        ),
     )
     p.add_argument(
         "--duration",
@@ -1075,13 +1904,91 @@ def build_parser() -> argparse.ArgumentParser:
         "--port",
         type=int,
         default=24940,
-        help="Base QUIC control UDP port (media uses port + 1; default: 24940)",
+        help=(
+            "Legacy --unpinned base QUIC control UDP port (media uses port + 1; default: 24940). "
+            "Pinned sessions always bind distinct ephemeral VO/VI ports."
+        ),
     )
     p.add_argument(
         "--direction",
         choices=("auto", "host-dials-viewer", "viewer-dials-host"),
         default="auto",
-        help="Connection initiation direction (default: auto)",
+        help=(
+            "Connection initiation direction (default: auto = viewer-dials-host when pinned, "
+            "legacy heuristic when --unpinned)"
+        ),
+    )
+    pin = p.add_mutually_exclusive_group()
+    pin.add_argument(
+        "--pinned",
+        dest="pinned",
+        action="store_true",
+        default=True,
+        help="Seat v2 dual-channel (VO + VI) mutually-pinned custody (default for session-e2e)",
+    )
+    pin.add_argument(
+        "--unpinned",
+        dest="pinned",
+        action="store_false",
+        help="Legacy unpinned ScreenShareHandle session (port / port + 1)",
+    )
+    p.add_argument(
+        "--readback-mode",
+        choices=("final_frame_only", "periodic_golden", "off"),
+        default="final_frame_only",
+        help="Golden-pair visual readback mode (default: final_frame_only)",
+    )
+    p.add_argument(
+        "--hover-interval-ms",
+        type=int,
+        default=150,
+        help="hover_to_highlight stimulus interval in ms (default: 150)",
+    )
+    p.add_argument(
+        "--hover-timeout-ms",
+        type=float,
+        default=250.0,
+        help="Hover oracle censoring timeout in ms (default: 250.0)",
+    )
+    p.add_argument(
+        "--experiment-id",
+        help="SCHEMA.md experiment_id (default: --tag)",
+    )
+    p.add_argument(
+        "--variable",
+        default="baseline",
+        help="Single independent variable under test (default: baseline)",
+    )
+    p.add_argument(
+        "--baseline-ref",
+        default=None,
+        help="experiment_id of the matched baseline (default: null)",
+    )
+    p.add_argument(
+        "--class",
+        dest="measurement_class",
+        choices=("S", "M", "X"),
+        default="S",
+        help="Measurement class from DELIVERY-DAG.md (default: S)",
+    )
+    p.add_argument(
+        "--rig-id",
+        default="mac-m3pro-maybe-rdna3",
+        help="Rig identifier (default: mac-m3pro-maybe-rdna3)",
+    )
+    p.add_argument(
+        "--ap-channel",
+        default="ch36-80mhz",
+        help="Wi-Fi AP channel/width of the rig (default: ch36-80mhz)",
+    )
+    p.add_argument(
+        "--verdict-override",
+        choices=VERDICT_OVERRIDES,
+        default=None,
+        help=(
+            "Formal SCHEMA.md verdict to record (BASELINE for Baseline #0); a failed gate "
+            "records NO_SHIP instead of BASELINE/KEEP"
+        ),
     )
     p.add_argument(
         "--netem",
@@ -1136,6 +2043,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.runs <= 0:
         print("Error: --runs must be > 0", file=sys.stderr)
         return 2
+    if args.hover_interval_ms <= 0:
+        print("Error: --hover-interval-ms must be > 0", file=sys.stderr)
+        return 2
+    if not args.hover_timeout_ms > 0:
+        print("Error: --hover-timeout-ms must be > 0", file=sys.stderr)
+        return 2
+    pinned = bool(args.pinned) and args.mode == "session-e2e"
+    if pinned and args.netem:
+        print(
+            "WARNING: --netem is not forwarded to pinned session-e2e roles (apply netem on the rig)",
+            file=sys.stderr,
+        )
     if not (1024 <= args.port < 65534):
         print("Error: --port must be in 1024..65533", file=sys.stderr)
         return 2
@@ -1154,7 +2073,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    if args.direction == "auto":
+    if args.direction == "auto" and pinned:
+        direction = "viewer-dials-host"  # ADR-004 default (works behind CGNAT / stateful NAT)
+    elif args.direction == "auto":
         direction = (
             "viewer-dials-host"
             if (viewer_node.kind == "adb" and args.transport == "tailscale")
@@ -1214,7 +2135,7 @@ def main(argv: list[str] | None = None) -> int:
             return ADB_REMOTE_BIN
         if args.dry_run:
             return args.ssh_bin or (
-                f"plugged-in-desktop" if args.mode == "desktop-app" else "plugged-in-bench"
+                "plugged-in-desktop" if args.mode == "desktop-app" else "plugged-in-bench"
             )
         return resolve_ssh_remote_bin(node.target, args.mode, args.ssh_bin, args.ssh_repo)
 
@@ -1290,9 +2211,12 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"=== hillclimb-session: mode={args.mode} host={host_node.raw} ({host_ip}) "
         f"viewer={viewer_node.raw} ({viewer_ip}) transport={args.transport} "
-        f"direction={direction} source={args.source} workload={args.workload} "
+        f"direction={direction} custody={'pinned' if pinned else 'unpinned'} "
+        f"source={args.source} workload={args.workload} "
         f"duration={args.duration}s runs={args.runs} ==="
     )
+    host_bind_ip = "127.0.0.1" if both_local else "0.0.0.0"
+    viewer_bind_ip = "127.0.0.1" if both_local else "0.0.0.0"
     print(f"Artifacts: {run_root}")
 
     scorecards: list[dict[str, Any]] = []
@@ -1324,117 +2248,118 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
 
-        # Listener gets +2s grace so the dialer finishes and flushes before listener tears down.
-        listener_is_viewer = direction == "host-dials-viewer"
-        host_dur = args.duration if listener_is_viewer else args.duration + 2
-        viewer_dur = args.duration + 2 if listener_is_viewer else args.duration
-
-        host_argv = build_role_command(
-            mode=args.mode,
-            role="host",
-            direction=direction,
-            bin_path=host_bin,
-            bind_addr=host_bind,
-            dial_addr=host_dial,
-            source=args.source,
-            workload=args.workload,
-            duration_s=host_dur,
-            trace_path=host_trace_remote,
-            flight_path=host_flight_remote,
-            netem=args.netem,
-            noop_injector=not args.real_injector,
-        )
-        viewer_argv = build_role_command(
-            mode=args.mode,
-            role="viewer",
-            direction=direction,
-            bin_path=viewer_bin,
-            bind_addr=viewer_bind,
-            dial_addr=viewer_dial,
-            source=args.source,
-            workload=args.workload,
-            duration_s=viewer_dur,
-            trace_path=viewer_trace_remote,
-            flight_path=viewer_flight_remote,
-            netem=args.netem,
-            noop_injector=not args.real_injector,
-        )
-
-        if args.dry_run:
-            print(f"\n[run {run_idx}/{args.runs}] DRY RUN:")
-            print(f"  HOST   ({host_node.raw}): {' '.join(shlex.quote(x) for x in host_argv)}")
-            print(f"  VIEWER ({viewer_node.raw}): {' '.join(shlex.quote(x) for x in viewer_argv)}")
-            analyze_preview = [
-                str(analyzer_bin),
-                "analyze-trace",
-                str(run_dir / "host.trace.jsonl"),
-                str(run_dir / "viewer.trace.jsonl"),
-                "--json-out",
-                str(run_dir / "scorecard.json"),
-            ]
-            if args.compare:
-                analyze_preview.extend(["--baseline", args.compare])
-            print(f"  ANALYZE: {' '.join(shlex.quote(x) for x in analyze_preview)}")
-            continue
-
-        print(f"\n--- Run {run_idx}/{args.runs} ---")
-        listener_node = viewer_node if listener_is_viewer else host_node
-        listener_argv = viewer_argv if listener_is_viewer else host_argv
-        dialer_node = host_node if listener_is_viewer else viewer_node
-        dialer_argv = host_argv if listener_is_viewer else viewer_argv
-
-        listener_proc: subprocess.Popen[str] | None = None
-        dialer_proc: subprocess.Popen[str] | None = None
-        try:
-            listener_proc = spawn_on_node(
-                listener_node,
-                listener_argv,
+        if pinned:
+            if args.dry_run:
+                print(f"\n[run {run_idx}/{args.runs}] DRY RUN (pinned Seat v2 rendezvous):")
+                viewer_preview = build_pinned_role_command(
+                    role="viewer",
+                    direction=direction,
+                    transport=args.transport,
+                    bin_path=viewer_bin,
+                    bind_ip=viewer_bind_ip,
+                    source=args.source,
+                    workload=args.workload,
+                    duration_s=args.duration,
+                    trace_path=viewer_trace_remote,
+                    readback_mode=args.readback_mode,
+                    hover_interval_ms=args.hover_interval_ms,
+                    hover_timeout_ms=args.hover_timeout_ms,
+                )
+                host_preview = build_pinned_role_command(
+                    role="host",
+                    direction=direction,
+                    transport=args.transport,
+                    bin_path=host_bin,
+                    bind_ip=host_bind_ip,
+                    source=args.source,
+                    workload=args.workload,
+                    duration_s=args.duration,
+                    trace_path=host_trace_remote,
+                    readback_mode=args.readback_mode,
+                    hover_interval_ms=args.hover_interval_ms,
+                    hover_timeout_ms=args.hover_timeout_ms,
+                    session_id=f"scr-bench-{ts_slug}-r{run_idx}",
+                )
+                print(
+                    f"  1. VIEWER ({viewer_node.raw}) [stdin=grant]: "
+                    f"{' '.join(shlex.quote(x) for x in viewer_preview)}"
+                )
+                print("     -> waits for: PINNED_READY {role:viewer, control/media node ids + addrs}")
+                print(
+                    f"  2. HOST   ({host_node.raw}): "
+                    f"{' '.join(shlex.quote(x) for x in host_preview)}"
+                )
+                print("     -> waits for: PINNED_READY {role:host, control/media node ids + addrs}")
+                print(
+                    "  3. GRANT -> viewer stdin: ViewerSessionGrant{session_id, host_node_id, "
+                    "host_media_node_id, pin_scheme=cert_der_sha256_v1, "
+                    f"direction={direction.replace('-', '_')}, permissions=interactive, "
+                    f"candidates={'host VO/VI' if direction == 'viewer-dials-host' else '[]'}, "
+                    "session_binding_token=<secrets.token_hex(16)>}"
+                )
+                print(
+                    "  ANALYZE: "
+                    + " ".join(
+                        shlex.quote(x)
+                        for x in [
+                            str(analyzer_bin),
+                            "analyze-trace",
+                            str(run_dir / "host.trace.jsonl"),
+                            str(run_dir / "viewer.trace.jsonl"),
+                            "--json-out",
+                            str(run_dir / "scorecard.json"),
+                        ]
+                    )
+                )
+                continue
+            print(f"\n--- Run {run_idx}/{args.runs} (pinned {direction}) ---")
+            run_ok = run_pinned_session_e2e(
+                args=args,
+                run_idx=run_idx,
+                ts_slug=ts_slug,
+                run_dir=run_dir,
+                direction=direction,
+                host_node=host_node,
+                viewer_node=viewer_node,
+                host_bin=host_bin,
+                viewer_bin=viewer_bin,
+                host_ip=host_ip,
+                viewer_ip=viewer_ip,
+                host_bind_ip=host_bind_ip,
+                viewer_bind_ip=viewer_bind_ip,
+                host_trace_remote=host_trace_remote,
+                viewer_trace_remote=viewer_trace_remote,
                 adb_bin=adb_bin,
-                adb_serial=adb_serials.get(listener_node.raw),
+                adb_serials=adb_serials,
             )
-            if listener_node.kind == "adb" and adb_bin:
-                wait_for_adb_udp_port(adb_bin, adb_serials[listener_node.raw], listen_port)
-            elif listener_node.kind == "ssh":
-                wait_for_ssh_udp_port(listener_node.target, listen_port)
-            else:
-                time.sleep(0.5)
-
-            dialer_proc = spawn_on_node(
-                dialer_node,
-                dialer_argv,
+            if not run_ok:
+                any_run_failed = True
+        else:
+            if not run_legacy_session(
+                args=args,
+                run_idx=run_idx,
+                run_dir=run_dir,
+                direction=direction,
+                host_node=host_node,
+                viewer_node=viewer_node,
+                host_bin=host_bin,
+                viewer_bin=viewer_bin,
+                host_bind=host_bind,
+                host_dial=host_dial,
+                viewer_bind=viewer_bind,
+                viewer_dial=viewer_dial,
+                listen_port=listen_port,
+                host_trace_remote=host_trace_remote,
+                viewer_trace_remote=viewer_trace_remote,
+                host_flight_remote=host_flight_remote,
+                viewer_flight_remote=viewer_flight_remote,
+                analyzer_bin=analyzer_bin,
                 adb_bin=adb_bin,
-                adb_serial=adb_serials.get(dialer_node.raw),
-            )
-
-            wait_timeout = float(args.duration) + 25.0
-            try:
-                dialer_out, dialer_err = dialer_proc.communicate(timeout=wait_timeout)
-            except subprocess.TimeoutExpired:
-                dialer_out, dialer_err = terminate_proc(dialer_proc)
-            try:
-                listener_out, listener_err = listener_proc.communicate(timeout=15.0)
-            except subprocess.TimeoutExpired:
-                listener_out, listener_err = terminate_proc(listener_proc)
-
-            (run_dir / ("host.log" if listener_is_viewer else "viewer.log")).write_text(
-                dialer_out + ("\n--- STDERR ---\n" + dialer_err if dialer_err else ""),
-                encoding="utf-8",
-            )
-            (run_dir / ("viewer.log" if listener_is_viewer else "host.log")).write_text(
-                listener_out + ("\n--- STDERR ---\n" + listener_err if listener_err else ""),
-                encoding="utf-8",
-            )
-        finally:
-            if dialer_proc is not None and dialer_proc.poll() is None:
-                terminate_proc(dialer_proc)
-            if listener_proc is not None and listener_proc.poll() is None:
-                terminate_proc(listener_proc)
-            cleanup_remote_node(
-                host_node, adb_bin=adb_bin, adb_serial=adb_serials.get(host_node.raw)
-            )
-            cleanup_remote_node(
-                viewer_node, adb_bin=adb_bin, adb_serial=adb_serials.get(viewer_node.raw)
-            )
+                adb_serials=adb_serials,
+            ):
+                any_run_failed = True
+            if args.dry_run:
+                continue
 
         host_trace_local = run_dir / "host.trace.jsonl"
         viewer_trace_local = run_dir / "viewer.trace.jsonl"
@@ -1519,12 +2444,8 @@ def main(argv: list[str] | None = None) -> int:
     median_path.write_text(json.dumps(median_scorecard, indent=2) + "\n", encoding="utf-8")
 
     diff_result: dict[str, Any] | None = None
-    gate_failed = False
-
-    if int(median_scorecard.get("stuck_keys", 0)) > 0:
-        gate_failed = True
-    if bool(median_scorecard.get("telemetry_gap", False)) and not args.allow_gap:
-        gate_failed = True
+    gate_reasons = gate_failures(median_scorecard, args.allow_gap)
+    gate_failed = bool(gate_reasons)
 
     if args.compare:
         baseline_sc = json.loads(Path(args.compare).read_text(encoding="utf-8"))
@@ -1535,24 +2456,44 @@ def main(argv: list[str] | None = None) -> int:
         )
         if diff_result["has_regression"]:
             gate_failed = True
-    elif args.runs == 1 and any_run_failed:
+            gate_reasons.insert(0, "REGRESSION")
+    if any_run_failed and (args.runs == 1 or pinned):
         gate_failed = True
+        gate_reasons.append("RUN_FAILED")
 
-    verdict = "PASS"
-    if gate_failed:
-        if diff_result and diff_result["has_regression"]:
-            verdict = "REGRESSION"
-        elif int(median_scorecard.get("stuck_keys", 0)) > 0:
-            verdict = "STUCK_KEYS"
-        elif bool(median_scorecard.get("telemetry_gap", False)):
-            verdict = "TELEMETRY_GAP"
-        else:
-            verdict = "FAIL"
+    verdict = gate_reasons[0] if gate_reasons else "PASS"
+    row_verdict = resolve_row_verdict(args.verdict_override, gate_failed)
+    if args.verdict_override and row_verdict != args.verdict_override:
+        print(
+            f"WARNING: gate failed ({', '.join(gate_reasons)}); recording {row_verdict} "
+            f"instead of {args.verdict_override}",
+            file=sys.stderr,
+        )
+
+    env_state = build_env_state(
+        median_scorecard,
+        args=args,
+        host_node=host_node,
+        viewer_node=viewer_node,
+        adb_bin=adb_bin,
+        adb_serials=adb_serials,
+    )
+    row = build_results_jsonl_row(
+        args=args,
+        median=median_scorecard,
+        scorecards=scorecards,
+        verdict=row_verdict,
+        run_dir=run_root,
+        direction=direction,
+        env_state=env_state,
+    )
+    (run_root / "results-row.json").write_text(json.dumps(row, indent=2) + "\n", encoding="utf-8")
 
     manifest = {
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "tag": args.tag,
         "mode": args.mode,
+        "custody": "pinned" if pinned else "unpinned",
         "host": args.host,
         "viewer": args.viewer,
         "host_ip": host_ip,
@@ -1564,6 +2505,8 @@ def main(argv: list[str] | None = None) -> int:
         "duration_s": args.duration,
         "runs": args.runs,
         "verdict": verdict,
+        "row_verdict": row_verdict,
+        "gate_reasons": gate_reasons,
         "host_snapshot_pre": host_snap_pre,
         "host_snapshot_post": host_snap_post,
         "viewer_snapshot_pre": viewer_snap_pre,
@@ -1574,15 +2517,18 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
 
+    hover = median_scorecard.get("hover_oracle") or {}
+    if hover:
+        print(
+            f"Hover oracle: sent={hover.get('stimuli_sent')} matched={hover.get('matched')} "
+            f"misses={hover.get('misses')} wrong_matches={hover.get('wrong_matches')} "
+            f"p50={hover.get('reaction_p50_ms')} ms p95={hover.get('reaction_p95_ms')} ms "
+            f"censored={hover.get('p95_censored_by_misses')}"
+        )
+    print(f"SCHEMA v1 row: {run_root / 'results-row.json'} (verdict={row_verdict})")
+
     if args.record:
         RESULTS_JSONL.parent.mkdir(parents=True, exist_ok=True)
-        row = build_results_jsonl_row(
-            args=args,
-            scorecard=median_scorecard,
-            verdict=verdict,
-            run_dir=run_root,
-            git_sha=local_sha,
-        )
         with RESULTS_JSONL.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, separators=(",", ":")) + "\n")
         print(f"Recorded median summary -> {RESULTS_JSONL}")

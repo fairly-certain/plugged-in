@@ -7,8 +7,14 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use plugged_in_protocol::NetworkPath;
 use plugged_in_session::telemetry::{SCHEMA_VERSION, TraceEvent, TraceEventKind, TraceRole};
 use serde::{Deserialize, Serialize};
+
+use crate::oracles::{
+    DEFAULT_HOVER_TIMEOUT_MS, EnvState, HoverObservation, HoverOracle, HoverOracleReport,
+    HoverStimulus, MotionCadenceScore, NumberedMovieOracle, ReadbackMode, StaticVisualScore,
+};
 
 /// Threshold (ms) above which unexplained per-clock-domain latency triggers `TELEMETRY_GAP`.
 pub const UNEXPLAINED_GAP_THRESHOLD_MS: f64 = 1.0;
@@ -358,6 +364,237 @@ pub struct Scorecard {
     pub bottlenecks: BottleneckReport,
     pub telemetry_gap: bool,
     pub gap_reasons: Vec<String>,
+    /// Canonical 6-state route the session ran over (`SessionMeta` / `NetWindow`).
+    #[serde(default)]
+    pub network_path: NetworkPath,
+    /// Session handshake duration (`SessionMeta.handshake_ms`), when recorded.
+    #[serde(default)]
+    pub handshake_ms: Option<f64>,
+    /// Time to first frame (`SessionMeta.time_to_first_frame_ms`), when recorded.
+    #[serde(default)]
+    pub time_to_first_frame_ms: Option<f64>,
+    /// Unique-ID hover-to-highlight oracle verdict (present when hover stimuli were sent).
+    #[serde(default)]
+    pub hover_oracle: Option<HoverOracleReport>,
+    /// Static colour/text fidelity (present when golden-pair `visual_*` tags were traced).
+    #[serde(default)]
+    pub static_visual: Option<StaticVisualScore>,
+    /// Motion & cadence score (always computed, independent of static fidelity).
+    #[serde(default)]
+    pub motion_cadence: MotionCadenceScore,
+    /// AWDL / thermal / foreground / readback environment (present when traced).
+    #[serde(default)]
+    pub env_state: Option<EnvState>,
+}
+
+/// Tag keys that carry `env_state` fields on `SessionMeta` / `DeviceWindow` events.
+const ENV_TAG_KEYS: [&str; 6] = [
+    "awdl_state",
+    "host_thermal",
+    "viewer_thermal",
+    "foreground",
+    "readback_mode",
+    "readback_overhead_us",
+];
+
+/// Map a free-form `path_kind` string (slug, alias, or `derp:<region>`) onto [`NetworkPath`].
+#[must_use]
+pub fn parse_network_path_kind(raw: &str) -> Option<NetworkPath> {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    let (kind, region) = match norm.split_once(':') {
+        Some((k, r)) => (k.to_owned(), r.trim().to_owned()),
+        None => (norm, String::new()),
+    };
+    match kind.as_str() {
+        "direct_lan" | "lan" | "direct" => Some(NetworkPath::DirectLan),
+        "tailscale_direct" | "tailscale" => Some(NetworkPath::TailscaleDirect),
+        "tailscale_peer_relay" | "peer_relay" => Some(NetworkPath::TailscalePeerRelay),
+        "tailscale_derp" | "derp" => Some(NetworkPath::TailscaleDerp { region }),
+        "idle" => Some(NetworkPath::Idle),
+        "unavailable" => Some(NetworkPath::Unavailable),
+        _ => None,
+    }
+}
+
+fn network_path_from_tags_or_kind(ev: &TraceEvent, path_kind: &str) -> Option<NetworkPath> {
+    ev.tags
+        .get("network_path_json")
+        .and_then(|j| serde_json::from_str::<NetworkPath>(j).ok())
+        .or_else(|| parse_network_path_kind(path_kind))
+}
+
+fn positive_ms(v: f64) -> Option<f64> {
+    (v.is_finite() && v > 0.0).then_some(v)
+}
+
+fn parse_tag<T: std::str::FromStr>(ev: &TraceEvent, key: &str) -> Option<T> {
+    ev.tags.get(key).and_then(|s| s.trim().parse::<T>().ok())
+}
+
+/// Session-level metadata extracted from `SessionMeta` / `NetWindow` / `DeviceWindow` events.
+#[derive(Debug, Default)]
+struct SessionMetaSummary {
+    network_path: Option<NetworkPath>,
+    handshake_ms: Option<f64>,
+    time_to_first_frame_ms: Option<f64>,
+    hover_timeout_ms: Option<f64>,
+    env_state: Option<EnvState>,
+}
+
+/// Prefer viewer `SessionMeta`, then host `SessionMeta`, then any `NetWindow` path.
+fn summarize_session_meta(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) -> SessionMetaSummary {
+    let mut out = SessionMetaSummary::default();
+    let ordered = viewer_events
+        .iter()
+        .filter(|e| e.role == TraceRole::Viewer)
+        .chain(host_events.iter().filter(|e| e.role == TraceRole::Host));
+
+    let mut env: Option<EnvState> = None;
+    let mut env_fields_seen = false;
+    let mut net_window_path: Option<NetworkPath> = None;
+
+    for ev in ordered {
+        match &ev.event {
+            TraceEventKind::SessionMeta {
+                path_kind,
+                handshake_ms,
+                time_to_first_frame_ms,
+                ..
+            } => {
+                if out.network_path.is_none() {
+                    out.network_path = network_path_from_tags_or_kind(ev, path_kind);
+                }
+                if out.handshake_ms.is_none() {
+                    out.handshake_ms = positive_ms(*handshake_ms);
+                }
+                if out.time_to_first_frame_ms.is_none() {
+                    out.time_to_first_frame_ms = positive_ms(*time_to_first_frame_ms);
+                }
+                if out.hover_timeout_ms.is_none() {
+                    out.hover_timeout_ms = parse_tag::<f64>(ev, "hover_timeout_ms")
+                        .filter(|t| t.is_finite() && *t > 0.0);
+                }
+                env_fields_seen |= merge_env_tags(&mut env, ev, None);
+            }
+            TraceEventKind::NetWindow { path_kind, .. } => {
+                if net_window_path.is_none() {
+                    net_window_path = network_path_from_tags_or_kind(ev, path_kind);
+                }
+            }
+            TraceEventKind::DeviceWindow { thermal_state, .. } => {
+                let fallback = (!thermal_state.trim().is_empty())
+                    .then(|| (ev.role, thermal_state.trim().to_ascii_lowercase()));
+                env_fields_seen |= merge_env_tags(&mut env, ev, fallback);
+            }
+            _ => {}
+        }
+    }
+    if out.network_path.is_none() {
+        out.network_path = net_window_path;
+    }
+    if env_fields_seen {
+        out.env_state = env;
+    }
+    out
+}
+
+/// Merge `env_state` tags from one event into `env` (first value wins per field). A
+/// `DeviceWindow.thermal_state` fills the emitting role's thermal field when no tag does.
+/// Returns `true` when this event carried any env field.
+fn merge_env_tags(
+    env: &mut Option<EnvState>,
+    ev: &TraceEvent,
+    device_thermal: Option<(TraceRole, String)>,
+) -> bool {
+    let has_tag = ENV_TAG_KEYS.iter().any(|k| ev.tags.contains_key(*k))
+        || ev.counters.contains_key("readback_overhead_us");
+    if !has_tag && device_thermal.is_none() {
+        return false;
+    }
+    let state = env.get_or_insert_with(|| EnvState {
+        awdl_state: "unknown".to_owned(),
+        host_thermal: "unknown".to_owned(),
+        viewer_thermal: "unknown".to_owned(),
+        foreground: false,
+        readback_mode: ReadbackMode::default(),
+        readback_overhead_us: 0,
+    });
+    let fill = |slot: &mut String, val: Option<String>| {
+        if slot == "unknown"
+            && let Some(v) = val.filter(|v| !v.trim().is_empty())
+        {
+            *slot = v.trim().to_ascii_lowercase();
+        }
+    };
+    fill(&mut state.awdl_state, ev.tags.get("awdl_state").cloned());
+    fill(&mut state.host_thermal, ev.tags.get("host_thermal").cloned());
+    fill(&mut state.viewer_thermal, ev.tags.get("viewer_thermal").cloned());
+    if let Some((role, thermal)) = device_thermal {
+        match role {
+            TraceRole::Host => fill(&mut state.host_thermal, Some(thermal)),
+            TraceRole::Viewer => fill(&mut state.viewer_thermal, Some(thermal)),
+        }
+    }
+    if let Some(fg) = ev.tags.get("foreground") {
+        state.foreground = matches!(fg.trim(), "true" | "1" | "yes");
+    }
+    if let Some(mode) = ev.tags.get("readback_mode").and_then(|m| ReadbackMode::parse(m)) {
+        state.readback_mode = mode;
+    }
+    if let Some(us) = parse_tag::<u64>(ev, "readback_overhead_us")
+        .or_else(|| ev.counters.get("readback_overhead_us").copied())
+    {
+        state.readback_overhead_us = state.readback_overhead_us.max(us);
+    }
+    true
+}
+
+/// Worst-case static visual score across every event tagged with `visual_psnr_db` + `visual_ssim`.
+fn extract_static_visual(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) -> Option<StaticVisualScore> {
+    let mut worst: Option<StaticVisualScore> = None;
+    for ev in host_events.iter().chain(viewer_events.iter()) {
+        let (Some(psnr_db), Some(ssim)) = (
+            parse_tag::<f64>(ev, "visual_psnr_db"),
+            parse_tag::<f64>(ev, "visual_ssim"),
+        ) else {
+            continue;
+        };
+        let cur = StaticVisualScore {
+            psnr_db,
+            luma_psnr_db: parse_tag(ev, "visual_luma_psnr_db").unwrap_or(psnr_db),
+            ssim,
+            max_chroma_delta: parse_tag(ev, "visual_max_chroma_delta").unwrap_or(0.0),
+            mean_chroma_delta: parse_tag(ev, "visual_mean_chroma_delta").unwrap_or(0.0),
+            text_region_psnr_db: parse_tag(ev, "visual_text_psnr_db").unwrap_or(psnr_db),
+            text_region_ssim: parse_tag(ev, "visual_text_ssim").unwrap_or(ssim),
+            color_bar_max_err: parse_tag(ev, "visual_color_bar_max_err").unwrap_or(0),
+            barcode_ok: ev
+                .tags
+                .get("visual_barcode_ok")
+                .is_none_or(|v| matches!(v.trim(), "true" | "1" | "yes")),
+            passes_lan_gate: false,
+        };
+        let merged = match worst {
+            None => cur,
+            Some(w) => StaticVisualScore {
+                psnr_db: w.psnr_db.min(cur.psnr_db),
+                luma_psnr_db: w.luma_psnr_db.min(cur.luma_psnr_db),
+                ssim: w.ssim.min(cur.ssim),
+                max_chroma_delta: w.max_chroma_delta.max(cur.max_chroma_delta),
+                mean_chroma_delta: w.mean_chroma_delta.max(cur.mean_chroma_delta),
+                text_region_psnr_db: w.text_region_psnr_db.min(cur.text_region_psnr_db),
+                text_region_ssim: w.text_region_ssim.min(cur.text_region_ssim),
+                color_bar_max_err: w.color_bar_max_err.max(cur.color_bar_max_err),
+                barcode_ok: w.barcode_ok && cur.barcode_ok,
+                passes_lan_gate: false,
+            },
+        };
+        worst = Some(merged);
+    }
+    worst.map(|mut w| {
+        w.passes_lan_gate = w.lan_gate();
+        w
+    })
 }
 
 /// Load a `schema_version: 1` JSONL trace file from disk.
@@ -571,10 +808,14 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         last_injected_input_seq: u64,
         host_capture_ts_us: u64,
         viewer_present_call_us: u64,
+        /// Explicit pixel/oracle hover observation `(observed_stimulus_id, observed_zone)`.
+        explicit_hover: Option<(u64, Option<u16>)>,
     }
     let mut viewer_frames: Vec<ViewerFrameTiming> = Vec::new();
     let mut frame_present_ts: BTreeMap<u32, u64> = BTreeMap::new();
     let mut viewer_inputs: Vec<(u64, u64)> = Vec::new(); // (seq, viewer_tx_us)
+    let mut hover_stimuli: Vec<HoverStimulus> = Vec::new();
+    let mut movie = NumberedMovieOracle::new();
 
     for ev in viewer_events.iter().filter(|e| e.role == TraceRole::Viewer) {
         if let Some(&sk) = ev.counters.get("stuck_keys") {
@@ -594,6 +835,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
             } => {
                 if !host_keepalives.contains(frame_id) {
                     viewer_recv_active.insert(*frame_id);
+                    movie.observe(*frame_id);
                 }
                 zero_copy_total += 1;
                 if *zero_copy {
@@ -657,6 +899,8 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
                     last_injected_input_seq: *last_injected_input_seq,
                     host_capture_ts_us: capture_ts,
                     viewer_present_call_us: *viewer_present_call_us,
+                    explicit_hover: parse_tag::<u64>(ev, "observed_stimulus_id")
+                        .map(|id| (id, parse_tag::<u16>(ev, "observed_zone"))),
                 });
             }
             TraceEventKind::FramePresent {
@@ -689,6 +933,17 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
                 };
                 if *seq > 0 && send_ts > 0 {
                     viewer_inputs.push((*seq, send_ts));
+                }
+                if let Some(stimulus_id) =
+                    parse_tag::<u64>(ev, "stimulus_id").filter(|&id| id > 0)
+                {
+                    hover_stimuli.push(HoverStimulus {
+                        stimulus_id,
+                        sent_ts_us: send_ts,
+                        target_zone: parse_tag(ev, "hover_zone").unwrap_or(0),
+                        x_norm: parse_tag(ev, "x_norm").unwrap_or(0.0),
+                        y_norm: parse_tag(ev, "y_norm").unwrap_or(0.0),
+                    });
                 }
                 let key_id = ev.tags.get("key").cloned().or_else(|| {
                     if *key_code > 0 {
@@ -813,6 +1068,60 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         }
     }
 
+    // 4b. Unique-ID Hover-to-Highlight Oracle (strictly on viewer monotonic clock).
+    let meta = summarize_session_meta(host_events, viewer_events);
+    let mut hover_gap_reasons: Vec<String> = Vec::new();
+    let hover_oracle = if hover_stimuli.is_empty() {
+        None
+    } else {
+        let mut oracle =
+            HoverOracle::new(meta.hover_timeout_ms.unwrap_or(DEFAULT_HOVER_TIMEOUT_MS));
+        for stim in &hover_stimuli {
+            if let Err(e) = oracle.record_stimulus(*stim) {
+                hover_gap_reasons.push(format!("hover stimulus log corrupt: {e}"));
+            }
+        }
+        // Non-hover inputs (keys, sweeps) the viewer sent are legitimately echoed by
+        // `last_injected_input_seq`; only never-sent IDs count as wrong matches.
+        let stimulus_ids: BTreeSet<u64> = hover_stimuli.iter().map(|s| s.stimulus_id).collect();
+        let non_hover_seqs: BTreeSet<u64> = viewer_inputs
+            .iter()
+            .map(|&(seq, _)| seq)
+            .filter(|seq| !stimulus_ids.contains(seq))
+            .collect();
+        // Consecutive frames repeating the same echo are a still screen, not new observations.
+        let mut last_obs: Option<(u64, Option<u16>)> = None;
+        for vf in &viewer_frames {
+            let disp_ts = frame_present_ts
+                .get(&vf.frame_id)
+                .copied()
+                .unwrap_or(vf.viewer_present_call_us);
+            if disp_ts == 0 {
+                continue;
+            }
+            let obs = match vf.explicit_hover {
+                Some(explicit) => explicit,
+                None if vf.last_injected_input_seq > 0
+                    && !non_hover_seqs.contains(&vf.last_injected_input_seq) =>
+                {
+                    (vf.last_injected_input_seq, None)
+                }
+                None => continue,
+            };
+            if last_obs == Some(obs) {
+                continue;
+            }
+            last_obs = Some(obs);
+            oracle.record_observation(HoverObservation {
+                observed_ts_us: disp_ts,
+                observed_stimulus_id: obs.0,
+                observed_zone: obs.1,
+                frame_id: vf.frame_id,
+            });
+        }
+        Some(oracle.evaluate())
+    };
+
     // 5. Frame Conservation & Per-Domain Telemetry-Gap Audit.
     let mut unattributed_drops: u64 = 0;
 
@@ -881,6 +1190,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
             "unattributed_drops ({unattributed_drops}) > 0 (missing DropEvent attribution)"
         ));
     }
+    gap_reasons.extend(hover_gap_reasons);
     let telemetry_gap = !gap_reasons.is_empty();
 
     let host_stages: BTreeMap<String, LatencyStats> = host_stage_samples
@@ -985,6 +1295,18 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         gap_reasons: gap_reasons.clone(),
     };
 
+    let pacing_jitter_ms = LatencyStats::from_samples(&pacing_jitter_samples);
+    let movie_report = movie.evaluate();
+    let movie_continuity = (movie_report.observed_frames > 0).then_some(movie_report);
+    let motion_cadence = MotionCadenceScore::new(
+        pacing_jitter_ms.p50_ms,
+        pacing_jitter_ms.p95_ms,
+        pacing_jitter_ms.p99_ms,
+        true_drop_rate_pct,
+        max_freeze_ms,
+        movie_continuity,
+    );
+
     Scorecard {
         schema_version: SCHEMA_VERSION,
         wire_asymmetry_bound_ms: clock_fit.asymmetry_bound_ms(),
@@ -993,7 +1315,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         to_vsync_ms,
         present_call_to_vsync_ms,
         wire_span_ms,
-        pacing_jitter_ms: LatencyStats::from_samples(&pacing_jitter_samples),
+        pacing_jitter_ms,
         passive_input_to_display_ms,
         cursor_plane_ms,
         true_drop_rate_pct,
@@ -1005,6 +1327,13 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         bottlenecks,
         telemetry_gap,
         gap_reasons,
+        network_path: meta.network_path.unwrap_or_default(),
+        handshake_ms: meta.handshake_ms,
+        time_to_first_frame_ms: meta.time_to_first_frame_ms,
+        hover_oracle,
+        static_visual: extract_static_visual(host_events, viewer_events),
+        motion_cadence,
+        env_state: meta.env_state,
     }
 }
 
@@ -1239,8 +1568,26 @@ pub fn compare_scorecards(baseline: &Scorecard, candidate: &Scorecard) -> Scorec
         true,
     ));
 
+    if let (Some(b), Some(c)) = (&baseline.hover_oracle, &candidate.hover_oracle) {
+        metrics.push(diff_metric(
+            "hover_reaction_p95_ms",
+            b.reaction_p95_ms,
+            c.reaction_p95_ms,
+            true,
+        ));
+    }
+    if let (Some(b), Some(c)) = (&baseline.static_visual, &candidate.static_visual) {
+        metrics.push(diff_metric("psnr_db", b.psnr_db, c.psnr_db, false));
+        metrics.push(diff_metric("ssim", b.ssim, c.ssim, false));
+    }
+
+    let hover_hard_fail = candidate
+        .hover_oracle
+        .as_ref()
+        .is_some_and(|h| h.wrong_matches > 0 || h.p95_censored_by_misses);
     let has_regression = metrics.iter().any(|m| m.status == DiffStatus::Regression)
-        || candidate.stuck_keys > 0;
+        || candidate.stuck_keys > 0
+        || hover_hard_fail;
 
     ScorecardDiff {
         metrics,
@@ -1313,6 +1660,83 @@ pub fn format_scorecard_report(sc: &Scorecard) -> String {
         sc.bottlenecks.top_pacing_jitter_spread_ms,
         sc.bottlenecks.top_freeze_or_drop_cause
     ));
+    let net_path_json =
+        serde_json::to_string(&sc.network_path).unwrap_or_else(|_| sc.network_path.slug().to_owned());
+    out.push_str(&format!(
+        "Network Path:          {} (handshake={}, first_frame={})\n",
+        net_path_json,
+        sc.handshake_ms.map_or("n/a".to_owned(), |v| format!("{v:.1} ms")),
+        sc.time_to_first_frame_ms.map_or("n/a".to_owned(), |v| format!("{v:.1} ms")),
+    ));
+    if let Some(h) = &sc.hover_oracle {
+        out.push_str(&format!(
+            "Hover Oracle:          {} sent={}, matched={}, misses={}, wrong_matches={}, stale_rejected={}\n",
+            if h.passes_gate { "PASS" } else { "FAIL" },
+            h.stimuli_sent,
+            h.matched,
+            h.misses,
+            h.wrong_matches,
+            h.stale_rejections,
+        ));
+        out.push_str(&format!(
+            "  Hover Reaction:      P50={:.2} ms, P95={:.2} ms{}, P99={:.2} ms, max={:.2} ms (timeout={:.0} ms, misses censored at timeout)\n",
+            h.reaction_p50_ms,
+            h.reaction_p95_ms,
+            if h.p95_censored_by_misses { " [CENSORED by misses]" } else { "" },
+            h.reaction_p99_ms,
+            h.reaction_max_ms,
+            h.timeout_ms,
+        ));
+    } else {
+        out.push_str("Hover Oracle:          n/a (no hover stimuli traced)\n");
+    }
+    if let Some(v) = &sc.static_visual {
+        out.push_str(&format!(
+            "Static Visual Quality: {} PSNR={:.2} dB (luma {:.2}), SSIM={:.4}, text PSNR={:.2} dB / SSIM={:.4}, chroma max={:.1} mean={:.2}, color_bar_err={}, barcode_ok={}\n",
+            if v.passes_lan_gate { "PASS" } else { "FAIL" },
+            v.psnr_db,
+            v.luma_psnr_db,
+            v.ssim,
+            v.text_region_psnr_db,
+            v.text_region_ssim,
+            v.max_chroma_delta,
+            v.mean_chroma_delta,
+            v.color_bar_max_err,
+            v.barcode_ok,
+        ));
+    } else {
+        out.push_str("Static Visual Quality: n/a (no golden-pair visual_* tags traced)\n");
+    }
+    let mc = &sc.motion_cadence;
+    out.push_str(&format!(
+        "Motion & Cadence:      {} jitter P50/P95/P99={:.2}/{:.2}/{:.2} ms, drops={:.2}%, max_freeze={:.1} ms",
+        if mc.passes_lan_gate { "PASS" } else { "FAIL" },
+        mc.pacing_jitter_p50_ms,
+        mc.pacing_jitter_p95_ms,
+        mc.pacing_jitter_p99_ms,
+        mc.frame_drop_pct,
+        mc.max_freeze_ms,
+    ));
+    if let Some(m) = &mc.movie_continuity {
+        out.push_str(&format!(
+            ", movie monotonic={} continuity={:.1}% (ooo={}, dup={}, gaps={})",
+            m.monotonic, m.continuity_pct, m.out_of_order_count, m.duplicate_count, m.gap_count
+        ));
+    }
+    out.push('\n');
+    if let Some(env) = &sc.env_state {
+        out.push_str(&format!(
+            "Env State:             awdl={}, host_thermal={}, viewer_thermal={}, foreground={}, readback={} ({} us)\n",
+            env.awdl_state,
+            env.host_thermal,
+            env.viewer_thermal,
+            env.foreground,
+            env.readback_mode.as_str(),
+            env.readback_overhead_us,
+        ));
+    } else {
+        out.push_str("Env State:             n/a (no env_state tags traced)\n");
+    }
     if sc.telemetry_gap {
         out.push_str(&format!("TELEMETRY_GAP: {}\n", sc.gap_reasons.join("; ")));
     } else {
@@ -1353,7 +1777,9 @@ pub fn format_diff_report(diff: &ScorecardDiff) -> String {
 /// Usage:
 /// `analyze-trace <host.trace.jsonl> <viewer.trace.jsonl> [--baseline <prev.json>] [--json-out <scorecard.json>] [--allow-gap]`
 ///
-/// Returns `Ok(0)` on pass, `Ok(1)` on regression / telemetry gap / stuck keys, or `Err(msg)` on usage/IO errors.
+/// Returns `Ok(0)` on pass, `Ok(1)` on regression / telemetry gap / stuck keys / hover-oracle gate
+/// failure (any wrong stimulus match, or hover P95 censored by misses), or `Err(msg)` on
+/// usage/IO errors.
 pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut baseline_path: Option<&str> = None;
@@ -1413,7 +1839,15 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
             .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
     }
 
-    let mut failed = scorecard.stuck_keys > 0 || (scorecard.telemetry_gap && !allow_gap);
+    let hover_failed = scorecard
+        .hover_oracle
+        .as_ref()
+        .is_some_and(|h| !h.passes_gate || h.wrong_matches > 0);
+    if hover_failed {
+        println!("HOVER_GATE: FAIL (wrong matches or P95 censored by misses)");
+    }
+    let mut failed =
+        scorecard.stuck_keys > 0 || (scorecard.telemetry_gap && !allow_gap) || hover_failed;
 
     if let Some(base_str) = baseline_path {
         let raw = fs::read_to_string(base_str)
@@ -1869,6 +2303,385 @@ mod tests {
         ));
         let bad_sc = analyze_traces(&host, &viewer);
         assert_eq!(bad_sc.stuck_keys, 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // W2-01: unique-ID hover oracle, static/motion scoring, network path, env state
+    // -----------------------------------------------------------------------
+
+    /// Tag every viewer `InputTrace` as a unique hover stimulus (`stimulus_id = seq`).
+    fn tag_hover_stimuli(viewer: &mut [TraceEvent]) {
+        for ev in viewer.iter_mut() {
+            if let TraceEventKind::InputTrace { seq, .. } = ev.event {
+                ev.tags.insert("stimulus_id".to_owned(), seq.to_string());
+                ev.tags.insert("hover_zone".to_owned(), (seq % 16).to_string());
+            }
+        }
+    }
+
+    fn frame_viewer_mut(viewer: &mut [TraceEvent], fid: u32) -> &mut TraceEvent {
+        viewer
+            .iter_mut()
+            .find(|e| matches!(e.event, TraceEventKind::FrameViewer { frame_id, .. } if frame_id == fid))
+            .expect("frame viewer event")
+    }
+
+    fn set_echo(viewer: &mut [TraceEvent], fid: u32, echo: u64) {
+        if let TraceEventKind::FrameViewer {
+            last_injected_input_seq,
+            ..
+        } = &mut frame_viewer_mut(viewer, fid).event
+        {
+            *last_injected_input_seq = echo;
+        }
+    }
+
+    fn write_pair_and_run_cli(tag: &str, host: &[TraceEvent], viewer: &[TraceEvent]) -> i32 {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir();
+        let host_p = tmp.join(format!("pi_w201_{tag}_{pid}_host.jsonl"));
+        let viewer_p = tmp.join(format!("pi_w201_{tag}_{pid}_viewer.jsonl"));
+        for (path, evs) in [(&host_p, host), (&viewer_p, viewer)] {
+            let body: Vec<String> = evs
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("json"))
+                .collect();
+            fs::write(path, body.join("\n")).expect("write jsonl");
+        }
+        let code = run_analyze_cli(&[
+            host_p.to_string_lossy().into_owned(),
+            viewer_p.to_string_lossy().into_owned(),
+        ])
+        .expect("run_analyze_cli");
+        let _ = fs::remove_file(&host_p);
+        let _ = fs::remove_file(&viewer_p);
+        code
+    }
+
+    #[test]
+    fn hover_oracle_clean_trace_matches_every_stimulus_and_passes_cli() {
+        let (host, mut viewer) = make_clean_pair(60, 0.0, 10_000.0, false, None);
+        tag_hover_stimuli(&mut viewer);
+        let sc = analyze_traces(&host, &viewer);
+        let h = sc.hover_oracle.as_ref().expect("hover oracle");
+        assert_eq!((h.stimuli_sent, h.matched, h.misses), (60, 60, 0));
+        assert_eq!((h.wrong_matches, h.stale_rejections), (0, 0));
+        assert!((h.reaction_p95_ms - 12.0).abs() < 0.01, "{h:?}");
+        assert!(h.passes_gate);
+        assert!(!sc.telemetry_gap, "{:?}", sc.gap_reasons);
+        assert_eq!(write_pair_and_run_cli("clean", &host, &viewer), 0);
+
+        // Untagged traces never fabricate a hover verdict.
+        let (host2, viewer2) = make_clean_pair(10, 0.0, 0.0, false, None);
+        assert!(analyze_traces(&host2, &viewer2).hover_oracle.is_none());
+    }
+
+    #[test]
+    fn hover_misses_worsen_p95_in_scorecard_and_regress_against_baseline() {
+        // (a) Frames 5,15,..,55 still echo the previous stimulus; the next frame jumps ahead, so
+        // each skipped stimulus is a miss (10% > 5%) censored at the 250 ms timeout.
+        let (host, mut viewer) = make_clean_pair(60, 0.0, 10_000.0, false, None);
+        tag_hover_stimuli(&mut viewer);
+        let base = analyze_traces(&host, &viewer);
+        for f in [5u32, 15, 25, 35, 45, 55] {
+            set_echo(&mut viewer, f, u64::from(f) - 1);
+        }
+        let sc = analyze_traces(&host, &viewer);
+        let h = sc.hover_oracle.as_ref().expect("hover oracle");
+        assert_eq!((h.stimuli_sent, h.matched, h.misses), (60, 54, 6));
+        assert_eq!((h.wrong_matches, h.stale_rejections), (0, 0));
+        assert!(h.reaction_p95_ms >= h.timeout_ms, "{h:?}");
+        assert!(h.p95_censored_by_misses);
+        assert!(!h.passes_gate);
+        assert_eq!(write_pair_and_run_cli("miss", &host, &viewer), 1);
+
+        let diff = compare_scorecards(&base, &sc);
+        assert!(diff.has_regression);
+        assert!(diff.metrics.iter().any(|m| {
+            m.metric == "hover_reaction_p95_ms" && m.status == DiffStatus::Regression
+        }));
+        let report = format_scorecard_report(&sc);
+        assert!(report.contains("Hover Oracle:          FAIL"), "{report}");
+        assert!(report.contains("CENSORED"), "{report}");
+    }
+
+    #[test]
+    fn hover_wrong_stimulus_or_zone_fails_hard_gate_and_cli() {
+        // (b) Frame 10's pixels show stimulus 10 with the wrong highlighted zone.
+        let (host, mut viewer) = make_clean_pair(40, 0.0, 10_000.0, false, None);
+        tag_hover_stimuli(&mut viewer);
+        let wrong_zone = 11; // stimulus 10 targets zone 10
+        let fv = frame_viewer_mut(&mut viewer, 10);
+        fv.tags.insert("observed_stimulus_id".to_owned(), "10".to_owned());
+        fv.tags.insert("observed_zone".to_owned(), wrong_zone.to_string());
+        let sc = analyze_traces(&host, &viewer);
+        let h = sc.hover_oracle.as_ref().expect("hover oracle");
+        assert_eq!(h.wrong_matches, 1);
+        assert_eq!(h.misses, 1, "a wrong highlight never counts as a match");
+        assert!(!h.p95_censored_by_misses, "1/40 misses alone would pass");
+        assert!(!h.passes_gate);
+        assert!(!sc.telemetry_gap, "{:?}", sc.gap_reasons);
+        assert_eq!(sc.stuck_keys, 0);
+        assert_eq!(write_pair_and_run_cli("zone", &host, &viewer), 1);
+
+        // (b) A frame echoing an input seq the viewer never sent is a wrong match.
+        let (host2, mut viewer2) = make_clean_pair(40, 0.0, 10_000.0, false, None);
+        tag_hover_stimuli(&mut viewer2);
+        set_echo(&mut viewer2, 40, 9_999);
+        let sc2 = analyze_traces(&host2, &viewer2);
+        let h2 = sc2.hover_oracle.as_ref().expect("hover oracle");
+        assert_eq!(h2.wrong_matches, 1);
+        assert!(!h2.passes_gate);
+        assert_eq!(write_pair_and_run_cli("ghost", &host2, &viewer2), 1);
+
+        // Baseline comparison flags any candidate wrong match as a regression.
+        let (hb, mut vb) = make_clean_pair(40, 0.0, 10_000.0, false, None);
+        tag_hover_stimuli(&mut vb);
+        let diff = compare_scorecards(&analyze_traces(&hb, &vb), &sc);
+        assert!(diff.has_regression);
+    }
+
+    #[test]
+    fn hover_stale_out_of_order_frame_never_matches_newer_stimulus() {
+        // (c) Frame 30 re-shows stimulus 28 after 29 matched: stale, and stimulus 30 (never
+        // shown) is a miss instead of being credited to a stale frame.
+        let (host, mut viewer) = make_clean_pair(60, 0.0, 10_000.0, false, None);
+        tag_hover_stimuli(&mut viewer);
+        set_echo(&mut viewer, 30, 28);
+        let sc = analyze_traces(&host, &viewer);
+        let h = sc.hover_oracle.as_ref().expect("hover oracle");
+        assert_eq!(h.stale_rejections, 1);
+        assert_eq!((h.matched, h.misses, h.wrong_matches), (59, 1, 0));
+        assert!(!h.p95_censored_by_misses);
+        assert!(h.passes_gate);
+
+        // Non-hover inputs echoed by the host are ignored, not wrong matches.
+        let (host2, mut viewer2) = make_clean_pair(20, 0.0, 10_000.0, false, None);
+        for ev in &mut viewer2 {
+            if let TraceEventKind::InputTrace { seq, .. } = ev.event
+                && seq % 2 == 0
+            {
+                ev.tags.insert("stimulus_id".to_owned(), seq.to_string());
+                ev.tags.insert("hover_zone".to_owned(), "3".to_owned());
+            }
+        }
+        let h2 = analyze_traces(&host2, &viewer2)
+            .hover_oracle
+            .expect("hover oracle");
+        assert_eq!((h2.stimuli_sent, h2.matched, h2.wrong_matches), (10, 10, 0));
+        assert!(h2.passes_gate);
+    }
+
+    #[test]
+    fn static_visual_and_motion_cadence_are_reported_independently() {
+        // (d) Golden-pair tags with blurred text fail static quality; motion still passes.
+        let (mut host, viewer) = make_clean_pair(30, 0.0, 10_000.0, false, None);
+        host.push(
+            TraceEvent::new(400_000, TraceRole::Host, TraceEventKind::FrameHost {
+                capture_seq: 0,
+                frame_id: 0,
+                is_keyframe: false,
+                is_idle_keepalive: true,
+                wire_bytes: 0,
+                slice_count: 0,
+                fec_group: 0,
+                abr_kbps: 0,
+                last_injected_input_seq: 0,
+                source_pts_us: 0,
+                host_total_us: 0,
+            })
+            .with_tag("visual_psnr_db", "31.5")
+            .with_tag("visual_ssim", "0.91")
+            .with_tag("visual_text_psnr_db", "24.0")
+            .with_tag("visual_text_ssim", "0.62")
+            .with_tag("visual_barcode_ok", "true"),
+        );
+        let sc = analyze_traces(&host, &viewer);
+        let sv = sc.static_visual.as_ref().expect("static visual");
+        assert!(!sv.passes_lan_gate);
+        assert!((sv.text_region_ssim - 0.62).abs() < 1e-9);
+        assert!(sc.motion_cadence.passes_lan_gate, "{:?}", sc.motion_cadence);
+        let movie = sc.motion_cadence.movie_continuity.as_ref().expect("movie");
+        assert!(movie.monotonic);
+        assert_eq!(movie.observed_frames, 30);
+
+        // (d) Out-of-order presentation fails motion while perfect static quality passes.
+        let (mut host2, mut viewer2) = make_clean_pair(30, 0.0, 10_000.0, false, None);
+        let i10 = viewer2
+            .iter()
+            .position(|e| matches!(e.event, TraceEventKind::FrameViewer { frame_id: 10, .. }))
+            .expect("frame 10");
+        let i11 = viewer2
+            .iter()
+            .position(|e| matches!(e.event, TraceEventKind::FrameViewer { frame_id: 11, .. }))
+            .expect("frame 11");
+        viewer2.swap(i10, i11);
+        host2.push(
+            TraceEvent::new(400_000, TraceRole::Host, TraceEventKind::FrameHost {
+                capture_seq: 0,
+                frame_id: 0,
+                is_keyframe: false,
+                is_idle_keepalive: true,
+                wire_bytes: 0,
+                slice_count: 0,
+                fec_group: 0,
+                abr_kbps: 0,
+                last_injected_input_seq: 0,
+                source_pts_us: 0,
+                host_total_us: 0,
+            })
+            .with_tag("visual_psnr_db", "99.99")
+            .with_tag("visual_ssim", "1.0"),
+        );
+        let sc2 = analyze_traces(&host2, &viewer2);
+        assert!(sc2.static_visual.as_ref().expect("static").passes_lan_gate);
+        let movie2 = sc2.motion_cadence.movie_continuity.as_ref().expect("movie");
+        assert_eq!(movie2.out_of_order_count, 1);
+        assert!(!sc2.motion_cadence.passes_lan_gate);
+
+        // A/B diff carries PSNR/SSIM when both sides have static scores.
+        let diff = compare_scorecards(&sc2, &sc);
+        assert!(diff.metrics.iter().any(|m| m.metric == "psnr_db" && m.status == DiffStatus::Regression));
+        assert!(diff.metrics.iter().any(|m| m.metric == "ssim"));
+
+        let report = format_scorecard_report(&sc2);
+        assert!(report.contains("Static Visual Quality: PASS"), "{report}");
+        assert!(report.contains("Motion & Cadence:      FAIL"), "{report}");
+    }
+
+    #[test]
+    fn session_meta_network_path_and_env_state_follow_schema_v1() {
+        // (e)
+        let (mut host, mut viewer) = make_clean_pair(10, 0.0, 10_000.0, false, None);
+        let meta = |role, path_kind: &str, hs: f64, ttff: f64| {
+            TraceEvent::new(1, role, TraceEventKind::SessionMeta {
+                git_sha: "abc".to_owned(),
+                os: "macos".to_owned(),
+                codec: "hevc".to_owned(),
+                source: "reactive".to_owned(),
+                width: 1920,
+                height: 1080,
+                target_fps: 60,
+                path_kind: path_kind.to_owned(),
+                hybrid_pq: true,
+                protocol: "seat-v2".to_owned(),
+                sndbuf_bytes: 0,
+                rcvbuf_bytes: 0,
+                handshake_ms: hs,
+                time_to_first_frame_ms: ttff,
+            })
+        };
+        host.push(meta(TraceRole::Host, "direct_lan", 99.0, 99.0).with_tag("host_thermal", "serious"));
+        viewer.push(
+            meta(TraceRole::Viewer, "tailscale_derp", 42.5, 61.0)
+                .with_tag("network_path_json", r#"{"kind":"tailscale_derp","region":"fra"}"#)
+                .with_tag("hover_timeout_ms", "300")
+                .with_tag("awdl_state", "down")
+                .with_tag("foreground", "true")
+                .with_tag("readback_mode", "final_frame_only")
+                .with_tag("readback_overhead_us", "850"),
+        );
+        viewer.push(TraceEvent::new(2, TraceRole::Viewer, TraceEventKind::DeviceWindow {
+            thermal_state: "Fair".to_owned(),
+            temp_c: 50.0,
+            cpu_pct: 10.0,
+            wifi_rssi_dbm: -50,
+            cellular_rat: String::new(),
+            battery_pct: 90,
+            rss_mb: 100.0,
+            open_fds: 10,
+            threads: 8,
+        }));
+        tag_hover_stimuli(&mut viewer);
+
+        let sc = analyze_traces(&host, &viewer);
+        assert_eq!(
+            sc.network_path,
+            plugged_in_protocol::NetworkPath::TailscaleDerp {
+                region: "fra".to_owned()
+            }
+        );
+        assert_eq!(sc.handshake_ms, Some(42.5));
+        assert_eq!(sc.time_to_first_frame_ms, Some(61.0));
+        assert!((sc.hover_oracle.as_ref().expect("hover").timeout_ms - 300.0).abs() < 1e-9);
+
+        let env = sc.env_state.as_ref().expect("env_state");
+        assert_eq!(
+            serde_json::to_value(env).expect("json"),
+            serde_json::json!({
+                "awdl_state": "down",
+                "host_thermal": "serious",
+                "viewer_thermal": "fair",
+                "foreground": true,
+                "readback_mode": "final_frame_only",
+                "readback_overhead_us": 850
+            })
+        );
+
+        let json = serde_json::to_value(&sc).expect("scorecard json");
+        assert_eq!(
+            json["network_path"],
+            serde_json::json!({"kind": "tailscale_derp", "region": "fra"})
+        );
+        assert_eq!(
+            serde_json::to_value(plugged_in_protocol::NetworkPath::DirectLan).expect("json"),
+            serde_json::json!({"kind": "direct_lan"})
+        );
+        for (raw, slug) in [
+            ("direct_lan", "direct_lan"),
+            ("LAN", "direct_lan"),
+            ("tailscale_direct", "tailscale_direct"),
+            ("tailscale-peer-relay", "tailscale_peer_relay"),
+            ("derp:lhr", "tailscale_derp"),
+            ("idle", "idle"),
+            ("unavailable", "unavailable"),
+        ] {
+            assert_eq!(parse_network_path_kind(raw).expect(raw).slug(), slug);
+        }
+        assert!(parse_network_path_kind("bogus").is_none());
+
+        // NetWindow path is the fallback when no SessionMeta path parses.
+        let (host_nw, mut viewer_nw) = make_clean_pair(5, 0.0, 0.0, false, None);
+        viewer_nw.push(TraceEvent::new(3, TraceRole::Viewer, TraceEventKind::NetWindow {
+            path_kind: "tailscale_direct".to_owned(),
+            hybrid_pq: true,
+            mtu: 1280,
+            rtt_p50_ms: 2.0,
+            rtt_p99_ms: 4.0,
+            congestion_events: 0,
+            packet_loss_pct: 0.0,
+            abr_target_kbps: 15_000,
+            abr_switches: 0,
+            idr_count: 0,
+            freeze_ms: 0,
+            active_mbps: 10.0,
+        }));
+        let sc_nw = analyze_traces(&host_nw, &viewer_nw);
+        assert_eq!(sc_nw.network_path, plugged_in_protocol::NetworkPath::TailscaleDirect);
+        assert!(sc_nw.env_state.is_none());
+        assert!(sc_nw.handshake_ms.is_none());
+
+        // Pre-W2-01 scorecards (without the new keys) still deserialize.
+        let mut old = json.as_object().expect("object").clone();
+        for k in [
+            "network_path",
+            "handshake_ms",
+            "time_to_first_frame_ms",
+            "hover_oracle",
+            "static_visual",
+            "motion_cadence",
+            "env_state",
+        ] {
+            assert!(old.remove(k).is_some(), "missing key {k}");
+        }
+        let legacy: Scorecard =
+            serde_json::from_value(serde_json::Value::Object(old)).expect("legacy scorecard");
+        assert_eq!(legacy.network_path, plugged_in_protocol::NetworkPath::Unavailable);
+        assert!(legacy.hover_oracle.is_none() && legacy.env_state.is_none());
+
+        let report = format_scorecard_report(&sc);
+        assert!(report.contains(r#"Network Path:          {"kind":"tailscale_derp","region":"fra"}"#), "{report}");
+        assert!(report.contains("Env State:             awdl=down"), "{report}");
     }
 
     #[cfg(target_os = "macos")]

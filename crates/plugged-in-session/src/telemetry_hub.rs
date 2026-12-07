@@ -37,10 +37,46 @@ impl TelemetryHub {
         }
     }
 
+    /// Flight recorder plus a JSONL trace writer streaming every recorded event to `path`
+    /// (e.g. `session-e2e --trace-out`), shareable by a pinned host and viewer.
+    pub fn with_trace_out(path: &std::path::Path) -> Result<Self, String> {
+        let writer = telemetry::TraceWriter::open(path)
+            .map_err(|e| format!("telemetry trace open failed ({}): {e}", path.display()))?;
+        Ok(Self {
+            flight: telemetry::FlightRecorder::new(telemetry::TraceRole::Viewer),
+            writer: Some(writer),
+            clock_sync_seq: AtomicU64::new(0),
+        })
+    }
+
     /// Always-on flight recorder backing this hub (dump/snapshot for post-mortems and tests).
     #[must_use]
     pub fn flight_recorder(&self) -> &telemetry::FlightRecorder {
         &self.flight
+    }
+
+    /// Emit a caller-built trace event (e.g. `SessionMeta`, visual-quality tags) into the same
+    /// JSONL stream. No-op without a trace writer.
+    pub fn emit_trace_event(&self, ev: telemetry::TraceEvent) {
+        self.emit_trace(ev);
+    }
+
+    /// Drain every producer, then dump the flight recorder ring to `path` as JSONL.
+    /// Returns the number of events written.
+    pub fn dump_flight_recorder(
+        &self,
+        path: &std::path::Path,
+        reason: &str,
+    ) -> Result<usize, String> {
+        self.drain_producers();
+        self.flight
+            .dump_to_jsonl(path, reason)
+            .map_err(|e| format!("flight recorder dump failed ({}): {e}", path.display()))
+    }
+
+    /// Drain all lock-free producers into the flight recorder ring.
+    pub fn flush_and_drain(&self) {
+        self.drain_producers();
     }
 
     pub(crate) fn new(trace_out: Option<&std::path::Path>, host: &dyn ScreenShareHost) -> Self {

@@ -13,7 +13,7 @@ use plugged_in_media::{
 };
 use plugged_in_platform::{BufferProfile, TrafficClass};
 use plugged_in_protocol::{
-    CandidateAddr, CandidateKind, ControlMessage, InputEvent, PinScheme, ScreenDialDirection,
+    CandidateAddr, CandidateKind, ControlMessage, InputEvent, InputKind, PinScheme, ScreenDialDirection,
     ScreenPermission, ViewerSessionGrant, is_valid_session_binding_token,
 };
 use plugged_in_transport::{
@@ -29,7 +29,7 @@ use crate::binding::{BindLegRole, SingleUseBindSlot, absorb_post_bind_datagram};
 use crate::config::{
     CursorUpdate, ScreenShareHost, SessionLinkStatus, SessionStats, SessionTransportKind,
 };
-use crate::telemetry_hub::TelemetryHub;
+use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::viewer::maybe_send_vack;
 use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs};
 use crate::{
@@ -227,6 +227,9 @@ pub struct PinnedViewerConfig {
     pub permissions: ScreenPermission,
     /// Optional decoder factory (defaults to [`NativeDecoderFactory`]).
     pub decoder_factory: Option<Arc<dyn DecoderFactory>>,
+    /// Optional shared telemetry hub (e.g. one with a JSONL trace writer). Defaults to a
+    /// private in-memory flight recorder.
+    pub telemetry: Option<Arc<TelemetryHub>>,
 }
 
 impl fmt::Debug for PinnedViewerConfig {
@@ -242,6 +245,7 @@ impl fmt::Debug for PinnedViewerConfig {
             .field("media_candidates", &self.media_candidates)
             .field("permissions", &self.permissions)
             .field("has_decoder_factory", &self.decoder_factory.is_some())
+            .field("has_telemetry", &self.telemetry.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -317,6 +321,7 @@ impl PinnedViewerConfig {
             media_candidates,
             permissions: grant.permissions,
             decoder_factory: None,
+            telemetry: None,
         })
     }
 
@@ -324,6 +329,13 @@ impl PinnedViewerConfig {
     #[must_use]
     pub fn with_decoder_factory(mut self, factory: Arc<dyn DecoderFactory>) -> Self {
         self.decoder_factory = Some(factory);
+        self
+    }
+
+    /// Record viewer telemetry into `telemetry` (shared with a host or trace writer).
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Arc<TelemetryHub>) -> Self {
+        self.telemetry = Some(telemetry);
         self
     }
 
@@ -337,6 +349,8 @@ enum PinnedViewerCommand {
     ForwardInput(InputEvent),
     ReleaseAllNow,
     ForceKeyframe,
+    /// Compositor/vsync confirmation `(frame_id, present_ts_us)`.
+    FramePresented(u32, u64),
     Shutdown,
 }
 
@@ -410,6 +424,14 @@ impl PinnedViewerHandle {
     /// Request an immediate recovery IDR keyframe from the host.
     pub fn force_keyframe(&self) {
         let _ = self.tx.send(PinnedViewerCommand::ForceKeyframe);
+    }
+
+    /// Report that `frame_id` reached the display at `present_ts_us` (compositor/vsync
+    /// confirmation) so the viewer records its `FramePresent` telemetry.
+    pub fn frame_presented(&self, frame_id: u32, present_ts_us: u64) {
+        let _ = self
+            .tx
+            .send(PinnedViewerCommand::FramePresented(frame_id, present_ts_us));
     }
 
     /// Gracefully release held keys (when interactive) and shut down the viewer.
@@ -559,6 +581,44 @@ async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, Str
     }
 }
 
+/// Record a viewer-side `InputTrace` for one event sent on `VO`.
+fn record_viewer_input_trace(
+    telemetry: &TelemetryHub,
+    prod: &mut telemetry::FlightRecorderProducer,
+    ev: &InputEvent,
+    key_code: u16,
+    tx_us: u64,
+) {
+    let rec = telemetry::FlightRecord::input_trace(
+        tx_us,
+        telemetry::TraceRole::Viewer,
+        ev.seq,
+        input_kind_code(ev.kind),
+        key_code,
+        ev.ts_us,
+        tx_us,
+        tx_us,
+        0,
+        0,
+    );
+    if !prod.record(rec) {
+        telemetry.record_flight(rec);
+    }
+    telemetry.emit_record_if_tracing(rec);
+}
+
+/// Send the redundant `ReleaseAll` burst on `VO` and record its `InputTrace`.
+fn release_all_traced(
+    control: &PeerSession,
+    telemetry: &TelemetryHub,
+    prod: &mut telemetry::FlightRecorderProducer,
+) {
+    let tx_us = now_monotonic_us();
+    send_pinned_release_all(control);
+    let ev = InputEvent::new(0, tx_us, InputKind::ReleaseAll, 0, 0, 0);
+    record_viewer_input_trace(telemetry, prod, &ev, 0, tx_us);
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_pinned_viewer(
     cfg: PinnedViewerConfig,
@@ -633,7 +693,10 @@ async fn run_pinned_viewer(
         .decoder_factory
         .clone()
         .unwrap_or_else(|| Arc::new(NativeDecoderFactory));
-    let telemetry = TelemetryHub::in_memory();
+    let telemetry = cfg
+        .telemetry
+        .clone()
+        .unwrap_or_else(|| Arc::new(TelemetryHub::in_memory()));
     let mut flight_prod = telemetry.create_producer();
     let mut anomaly_detector = telemetry::AnomalyDetector::new();
     let mut pending_meta: HashMap<u32, PendingViewerFrameMeta> = HashMap::with_capacity(64);
@@ -669,19 +732,51 @@ async fn run_pinned_viewer(
     let mut prev_viewer_present_us: u64 = 0;
     let mut prev_host_capture_us: u64 = 0;
     let mut sent_release_on_exit = false;
+    let mut hud_ticks: u64 = 0;
+    let media_path_code = match PathKind::classify_ip(media.remote_addr().ip()) {
+        PathKind::Tailscale => telemetry::PathKindCode::TailscaleDirect,
+        PathKind::DirectLan => telemetry::PathKindCode::DirectLan,
+    };
 
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => match cmd {
                 Some(PinnedViewerCommand::ForwardInput(ev)) => {
                     if allow_input {
+                        let tx_us = now_monotonic_us();
                         send_pinned_input_datagram(&control, &ev);
+                        record_viewer_input_trace(&telemetry, &mut flight_prod, &ev, ev.code, tx_us);
                     }
                 }
                 Some(PinnedViewerCommand::ReleaseAllNow) => {
                     if allow_input {
-                        send_pinned_release_all(&control);
+                        release_all_traced(&control, &telemetry, &mut flight_prod);
                     }
+                }
+                Some(PinnedViewerCommand::FramePresented(frame_id, present_ts_us)) => {
+                    if frame_id > last_presented_frame {
+                        last_presented_frame = frame_id;
+                    }
+                    // Join against the exact matching `frame_id`'s recorded `present_call_us`.
+                    let call_us = pending_meta
+                        .remove(&frame_id)
+                        .map(|m| m.present_call_us)
+                        .filter(|&c| c > 0)
+                        .unwrap_or(present_ts_us);
+                    let delta_us = present_ts_us.saturating_sub(call_us);
+                    let rec = telemetry::FlightRecord::frame_present(
+                        present_ts_us,
+                        frame_id,
+                        call_us,
+                        present_ts_us,
+                        delta_us,
+                        false,
+                    );
+                    if !flight_prod.record(rec) {
+                        telemetry.record_flight(rec);
+                    }
+                    telemetry.emit_record_if_tracing(rec);
+                    host.on_frame_presented(frame_id, present_ts_us);
                 }
                 Some(PinnedViewerCommand::ForceKeyframe) => {
                     manual_keyframe_req = true;
@@ -704,7 +799,7 @@ async fn run_pinned_viewer(
                 }
                 Some(PinnedViewerCommand::Shutdown) | None => {
                     if allow_input {
-                        send_pinned_release_all(&control);
+                        release_all_traced(&control, &telemetry, &mut flight_prod);
                         sent_release_on_exit = true;
                     }
                     break;
@@ -777,6 +872,29 @@ async fn run_pinned_viewer(
                     notice: decoder_error.clone(),
                 });
                 telemetry.drain_producers();
+                hud_ticks = hud_ticks.wrapping_add(1);
+                if hud_ticks.is_multiple_of(4) {
+                    let net_rec = telemetry::FlightRecord::net_window(
+                        now_monotonic_us(),
+                        telemetry::TraceRole::Viewer,
+                        media_path_code,
+                        false,
+                        media.max_datagram_size().unwrap_or(1162) as u16,
+                        0.0,
+                        0.0,
+                        0,
+                        0.0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        mbps,
+                    );
+                    if !flight_prod.record(net_rec) {
+                        telemetry.record_flight(net_rec);
+                    }
+                    telemetry.emit_record_if_tracing(net_rec);
+                }
                 win_frames = 0;
                 win_bytes = 0;
                 last_hud = Instant::now();
@@ -829,10 +947,22 @@ async fn run_pinned_viewer(
                     continue;
                 }
                 if dgram.len() >= 20 && dgram[0..4] == MAGIC_CLKR {
-                    let t_sent = u64::from_le_bytes(dgram[4..12].try_into().unwrap_or([0; 8]));
-                    let rtt_ms = now_monotonic_us().saturating_sub(t_sent) as f64 / 1000.0;
+                    let t4 = now_monotonic_us();
+                    let t1 = u64::from_le_bytes(dgram[4..12].try_into().unwrap_or([0; 8]));
+                    let t_host = u64::from_le_bytes(dgram[12..20].try_into().unwrap_or([0; 8]));
+                    let rtt_ms = t4.saturating_sub(t1) as f64 / 1000.0;
                     if rtt_ms.is_finite() && rtt_ms < 5_000.0 {
                         host.on_rtt_ms(rtt_ms);
+                        // Pinned `CLKR` carries one host timestamp: t2 == t3.
+                        host.on_clock_sync(t1, t_host, t_host, t4);
+                        telemetry.record_clock_sync(
+                            &mut flight_prod,
+                            telemetry::TraceRole::Viewer,
+                            t1,
+                            t_host,
+                            t_host,
+                            t4,
+                        );
                     }
                 } else if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
                     let t_rx = now_monotonic_us();
@@ -854,6 +984,7 @@ async fn run_pinned_viewer(
                 } else if let Some(pkt) = CursorDatagram::decode(&dgram)
                     && cursor_filter.accept(pkt)
                 {
+                    let rx_us = now_monotonic_us();
                     host.on_cursor(CursorUpdate {
                         visible: pkt.visible,
                         norm_x: pkt.norm_x(),
@@ -861,6 +992,20 @@ async fn run_pinned_viewer(
                         shape_id: pkt.shape_id,
                         seq: pkt.seq,
                     });
+                    let apply_us = now_monotonic_us();
+                    let rec = telemetry::FlightRecord::cursor_trace(
+                        apply_us,
+                        telemetry::TraceRole::Viewer,
+                        u64::from(pkt.seq),
+                        0,
+                        rx_us,
+                        apply_us,
+                        0,
+                    );
+                    if !flight_prod.record(rec) {
+                        telemetry.record_flight(rec);
+                    }
+                    telemetry.emit_record_if_tracing(rec);
                 }
             }
             // `VI` media plane: PIVD FEC video slices only (+ late bind retransmits).
@@ -930,13 +1075,28 @@ async fn run_pinned_viewer(
                             decoder_error = None;
                         }
                         Err(e) => {
-                            decoder = None;
-                            decoder_dims = None;
-                            decoder_error = Some(format!(
+                            let msg = format!(
                                 "Video decoder init failed ({}x{}): {e}",
                                 dims.0, dims.1
-                            ));
+                            );
+                            decoder = None;
+                            decoder_dims = None;
+                            decoder_error = Some(msg.clone());
                             reassembler.mark_decode_error();
+                            host.on_drop_event(
+                                "viewer_decode_err",
+                                encoded.capture_seq,
+                                Some(encoded.frame_id),
+                                &msg,
+                            );
+                            telemetry.record_drop(
+                                Some(&mut flight_prod),
+                                telemetry::TraceRole::Viewer,
+                                "viewer_decode_err",
+                                encoded.capture_seq,
+                                Some(encoded.frame_id),
+                                &msg,
+                            );
                         }
                     }
                 }
@@ -1010,6 +1170,14 @@ async fn run_pinned_viewer(
                                 Some(encoded.frame_id),
                                 &msg,
                             );
+                            telemetry.record_drop(
+                                Some(&mut flight_prod),
+                                telemetry::TraceRole::Viewer,
+                                "viewer_decode_err",
+                                encoded.capture_seq,
+                                Some(encoded.frame_id),
+                                &msg,
+                            );
                         }
                     }
                 }
@@ -1020,8 +1188,9 @@ async fn run_pinned_viewer(
     // Either leg closing or Shutdown: redundant ReleaseAll on `VO` (interactive only), then
     // flush briefly and close BOTH legs so the host learns of disconnect immediately.
     if allow_input && !sent_release_on_exit && !control.is_closed() {
-        send_pinned_release_all(&control);
+        release_all_traced(&control, &telemetry, &mut flight_prod);
     }
+    telemetry.drain_producers();
     if allow_input {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

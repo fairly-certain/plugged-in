@@ -1,39 +1,92 @@
 //! Thin headless `plugged-in-session` E2E driver (`plugged-in-bench session-e2e`).
 //!
-//! Drives production [`ScreenShareHandle`] across `--role host|viewer|loopback`, feeds
-//! deterministic §5 workloads from [`crate::oracles::generate_workload_steps`], reports
-//! asynchronous `frame_presented` timestamps, dumps flight-recorder JSONL, and runs
-//! [`crate::analyze::analyze_traces`] to emit human-readable + JSON scorecards.
+//! Two session stacks are supported:
+//! - **Seat v2 dual-channel pinned custody (`--pinned`, ADR-004):** separate mutually-pinned
+//!   `VO` (control/input) + `VI` (media) QUIC legs in BOTH dial directions
+//!   (`viewer-dials-host` and `host-dials-viewer`), each proven with a single-use
+//!   `session_binding_token`. Remote two-node runs rendezvous over a one-line JSON
+//!   stdin/stdout handshake (`PINNED_READY {...}` + `ViewerSessionGrant`) orchestrated by
+//!   `scripts/hillclimb-session.py`. Zero `port + 1`, zero unpinned sockets.
+//! - **Legacy unpinned [`ScreenShareHandle`]** (default without `--pinned`, kept for backward
+//!   compatibility).
 //!
-//! Strictly zero `wgpu` / `png` dependencies so `plugged-in-bench --no-default-features`
-//! cross-compiles cleanly to `aarch64-linux-android` (Stage M0/M1 headless CLI).
+//! Feeds deterministic §5 workloads from [`crate::oracles::generate_workload_steps`] (or
+//! discrete unique-ID hover stimuli for `--workload hover_to_highlight`), reports asynchronous
+//! `frame_presented` timestamps, runs an isolated final-frame visual quality oracle, dumps
+//! flight-recorder JSONL, and runs [`crate::analyze::analyze_traces`] to emit human-readable +
+//! JSON scorecards.
+//!
+//! `wgpu` readback is only used under `#[cfg(feature = "gpu-bench")]`, so
+//! `plugged-in-bench --no-default-features` cross-compiles cleanly to `aarch64-linux-android`
+//! (Stage M0/M1 headless CLI) with a CPU NV12 readback fallback.
 
 use std::fs;
-use std::net::{SocketAddr, UdpSocket};
+use std::io::{BufRead, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use plugged_in_media::{NullDecoderFactory, VideoFrame, now_monotonic_us};
-use plugged_in_protocol::{InputEvent, InputKind};
-use plugged_in_session::{
-    CursorUpdate, FramePresentation, HostSourceMode, ScreenShareHandle, ScreenShareHost,
-    SessionCommand, SessionConfig, SessionStats, StaticPeerDirectory,
+use plugged_in_media::{
+    NullDecoderFactory, PixelFormat, VideoFrame, generate_test_card_with_format,
+    now_monotonic_us,
 };
+use plugged_in_platform::{BufferProfile, TrafficClass};
+use plugged_in_protocol::{
+    CandidateAddr, CandidateKind, InputEvent, InputKind, NetworkPath, PinScheme,
+    ScreenDialDirection, ScreenPermission, ViewerSessionGrant,
+};
+use plugged_in_session::telemetry::{TraceEvent, TraceEventKind, TraceRole};
+use plugged_in_session::{
+    BindLegRole, CursorUpdate, FramePresentation, HostSourceMode, PINNED_VIEWER_DIAL_DEADLINE,
+    PinnedHostConfig, PinnedHostStats, PinnedViewerConfig, PinnedViewerHandle,
+    PinnedViewerTransport, ScreenShareHandle, ScreenShareHost, SessionCommand, SessionConfig,
+    SessionStats, SingleUseBindSlot, StaticPeerDirectory, TelemetryHub, accept_pinned_leg,
+    dial_pinned_leg, generate_session_binding_token, run_pinned_host_streamer,
+    spawn_pinned_viewer,
+};
+use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole};
 
 use crate::analyze::{self, Scorecard};
-use crate::oracles::{self, WorkloadStep};
+use crate::oracles::{self, ReadbackMode, StaticVisualScore, WorkloadStep};
 
 const USAGE: &str = "\
 Usage: plugged-in-bench session-e2e --role <host|viewer|loopback>
   [--listen <ip:port>] [--dial <ip:port>] [--viewer-dials-host]
-  [--source <display|virtual|synthetic>] [--workload <id>] [--duration-s <N>]
-  [--trace-out <path>] [--flight-out <path>] [--scorecard-out <path>] [--null-decoder]";
+  [--source <display|virtual|synthetic>] [--workload <id|hover_to_highlight>] [--duration-s <N>]
+  [--trace-out <path>] [--flight-out <path>] [--scorecard-out <path>] [--null-decoder]
+  Seat v2 dual-channel pinned custody (ADR-004):
+  [--pinned] [--direction <viewer-dials-host|host-dials-viewer>] [--transport <lan|tailscale>]
+  [--bind-ip <ip>] [--peer-control-node-id <64-hex>] [--peer-media-node-id <64-hex>]
+  [--peer-control-addr <ip:port>] [--peer-media-addr <ip:port>]
+  [--session-id <str>] [--binding-token <32-hex>]
+  [--readback-mode <final_frame_only|periodic_golden|off>]
+  [--hover-interval-ms <N>] [--hover-timeout-ms <ms>]
+  Pinned remote rendezvous: each role prints one `PINNED_READY {json}` line on stdout; the
+  pinned viewer then reads one `ViewerSessionGrant` JSON line from stdin.";
 
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:24940";
 const DEFAULT_WORKLOAD: &str = "motion_60";
 const DEFAULT_DURATION_S: u64 = 5;
+
+/// Discrete unique-ID hover-to-highlight workload (not part of `WORKLOAD_REGISTRY`).
+pub const HOVER_WORKLOAD: &str = "hover_to_highlight";
+const DEFAULT_HOVER_INTERVAL_MS: u32 = 150;
+/// Prefix of the single stdout rendezvous line printed by pinned `host` / `viewer` roles.
+pub const PINNED_READY_PREFIX: &str = "PINNED_READY ";
+/// `periodic_golden` captures one golden pair every N presented frames.
+const GOLDEN_PERIOD_FRAMES: u64 = 120;
+/// Accept/dial window for remote pinned legs (covers the signaling round trip via the script).
+const PINNED_REMOTE_LEG_DEADLINE: Duration = Duration::from_secs(30);
+/// Accept/dial window for in-process loopback pinned legs.
+const PINNED_LOOPBACK_LEG_DEADLINE: Duration = Duration::from_secs(10);
+/// Minimum quiet time after the last hover stimulus before the trailing key probe.
+const HOVER_FINAL_SETTLE: Duration = Duration::from_millis(300);
+const FINAL_ECHO_WAIT: Duration = Duration::from_millis(250);
+const GOLDEN_WAIT: Duration = Duration::from_millis(600);
+const HOST_DISCONNECT_WAIT: Duration = Duration::from_secs(4);
+const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// Execution role for `plugged-in-bench session-e2e`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,12 +109,64 @@ impl SessionRoleMode {
     }
 }
 
+/// Network transport class for pinned sessions (`--transport`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinnedTransportKind {
+    Lan,
+    Tailscale,
+}
+
+impl PinnedTransportKind {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "lan" => Ok(Self::Lan),
+            "tailscale" => Ok(Self::Tailscale),
+            other => Err(format!("invalid --transport '{other}' (expected lan or tailscale)")),
+        }
+    }
+
+    /// QUIC path classification for pinned endpoints and dial candidates.
+    #[must_use]
+    pub const fn path_kind(self) -> PathKind {
+        match self {
+            Self::Lan => PathKind::DirectLan,
+            Self::Tailscale => PathKind::Tailscale,
+        }
+    }
+
+    /// `ViewerSessionGrant` candidate kind.
+    #[must_use]
+    pub const fn candidate_kind(self) -> CandidateKind {
+        match self {
+            Self::Lan => CandidateKind::DirectLan,
+            Self::Tailscale => CandidateKind::Tailscale,
+        }
+    }
+
+    /// Canonical 6-state `NetworkPath` for `SessionMeta` / `results.jsonl`.
+    #[must_use]
+    pub const fn network_path(self) -> NetworkPath {
+        match self {
+            Self::Lan => NetworkPath::DirectLan,
+            Self::Tailscale => NetworkPath::TailscaleDirect,
+        }
+    }
+
+    const fn path_kind_slug(self) -> &'static str {
+        match self {
+            Self::Lan => "direct_lan",
+            Self::Tailscale => "tailscale_direct",
+        }
+    }
+}
+
 /// Parsed CLI configuration for `plugged-in-bench session-e2e`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionE2eConfig {
     pub role: SessionRoleMode,
     pub listen: Option<SocketAddr>,
     pub dial: Option<SocketAddr>,
+    /// `true` = `ViewerDialsHost`, `false` = `HostDialsViewer` (see [`Self::direction`]).
     pub viewer_dials_host: bool,
     pub source: HostSourceMode,
     pub workload: String,
@@ -70,62 +175,122 @@ pub struct SessionE2eConfig {
     pub flight_out: Option<PathBuf>,
     pub scorecard_out: Option<PathBuf>,
     pub null_decoder: bool,
+    /// Seat v2 dual-channel (`VO` + `VI`) mutually-pinned custody (ADR-004).
+    pub pinned: bool,
+    pub transport: PinnedTransportKind,
+    /// Local IP for pinned endpoints (defaults: `127.0.0.1` loopback, `0.0.0.0` remote).
+    pub bind_ip: Option<IpAddr>,
+    pub peer_control_node_id: Option<NodeId>,
+    pub peer_media_node_id: Option<NodeId>,
+    pub peer_control_addr: Option<SocketAddr>,
+    pub peer_media_addr: Option<SocketAddr>,
+    pub session_id: Option<String>,
+    pub binding_token: Option<String>,
+    pub readback_mode: ReadbackMode,
+    pub hover_interval_ms: u32,
+    pub hover_timeout_ms: f64,
+}
+
+fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str, hint: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires {hint}"))
+}
+
+fn parse_node_id_flag(flag: &str, raw: &str) -> Result<NodeId, String> {
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{flag} must be 64 hex chars"));
+    }
+    NodeId::from_hex(&raw.to_ascii_lowercase()).map_err(|e| format!("invalid {flag}: {e}"))
+}
+
+fn is_valid_binding_token(raw: &str) -> bool {
+    raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl SessionE2eConfig {
+    /// Defaults for `role` (legacy unpinned, `HostDialsViewer`, synthetic source).
+    #[must_use]
+    pub fn new(role: SessionRoleMode) -> Self {
+        Self {
+            role,
+            listen: None,
+            dial: None,
+            viewer_dials_host: false,
+            source: HostSourceMode::Synthetic,
+            workload: String::from(DEFAULT_WORKLOAD),
+            duration_s: DEFAULT_DURATION_S,
+            trace_out: None,
+            flight_out: None,
+            scorecard_out: None,
+            null_decoder: false,
+            pinned: false,
+            transport: PinnedTransportKind::Lan,
+            bind_ip: None,
+            peer_control_node_id: None,
+            peer_media_node_id: None,
+            peer_control_addr: None,
+            peer_media_addr: None,
+            session_id: None,
+            binding_token: None,
+            readback_mode: ReadbackMode::FinalFrameOnly,
+            hover_interval_ms: DEFAULT_HOVER_INTERVAL_MS,
+            hover_timeout_ms: oracles::DEFAULT_HOVER_TIMEOUT_MS,
+        }
+    }
+
     /// Parse `plugged-in-bench session-e2e` flags (slice starting after `"session-e2e"`).
+    #[allow(clippy::too_many_lines)]
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut role: Option<SessionRoleMode> = None;
-        let mut listen: Option<SocketAddr> = None;
-        let mut dial: Option<SocketAddr> = None;
-        let mut viewer_dials_host = false;
-        let mut source = HostSourceMode::Synthetic;
-        let mut workload = String::from(DEFAULT_WORKLOAD);
-        let mut duration_s = DEFAULT_DURATION_S;
-        let mut trace_out: Option<PathBuf> = None;
-        let mut flight_out: Option<PathBuf> = None;
-        let mut scorecard_out: Option<PathBuf> = None;
-        let mut null_decoder = false;
+        let mut cfg = Self::new(SessionRoleMode::Loopback);
 
         let mut i = 0usize;
         while i < args.len() {
             match args[i].as_str() {
                 "--role" => {
-                    i += 1;
-                    let val = args
-                        .get(i)
-                        .ok_or_else(|| "--role requires host|viewer|loopback".to_owned())?;
+                    let val = take_value(args, &mut i, "--role", "host|viewer|loopback")?;
                     role = Some(SessionRoleMode::parse(val)?);
                 }
                 "--listen" => {
-                    i += 1;
-                    let val = args
-                        .get(i)
-                        .ok_or_else(|| "--listen requires <ip:port>".to_owned())?;
+                    let val = take_value(args, &mut i, "--listen", "<ip:port>")?;
                     let addr: SocketAddr = val
                         .parse()
                         .map_err(|_| format!("invalid --listen address '{val}'"))?;
-                    listen = Some(addr);
+                    cfg.listen = Some(addr);
                 }
                 "--dial" => {
-                    i += 1;
-                    let val = args
-                        .get(i)
-                        .ok_or_else(|| "--dial requires <ip:port>".to_owned())?;
+                    let val = take_value(args, &mut i, "--dial", "<ip:port>")?;
                     let addr: SocketAddr = val
                         .parse()
                         .map_err(|_| format!("invalid --dial address '{val}'"))?;
-                    dial = Some(addr);
+                    cfg.dial = Some(addr);
                 }
                 "--viewer-dials-host" => {
-                    viewer_dials_host = true;
+                    cfg.viewer_dials_host = true;
+                }
+                "--direction" => {
+                    let val = take_value(
+                        args,
+                        &mut i,
+                        "--direction",
+                        "viewer-dials-host|host-dials-viewer",
+                    )?;
+                    cfg.viewer_dials_host = match val {
+                        "viewer-dials-host" | "viewer_dials_host" => true,
+                        "host-dials-viewer" | "host_dials_viewer" => false,
+                        other => {
+                            return Err(format!(
+                                "invalid --direction '{other}' (expected viewer-dials-host or host-dials-viewer)"
+                            ));
+                        }
+                    };
                 }
                 "--source" => {
-                    i += 1;
-                    let val = args
-                        .get(i)
-                        .ok_or_else(|| "--source requires display|virtual|synthetic".to_owned())?;
-                    source = match val.as_str() {
+                    let val =
+                        take_value(args, &mut i, "--source", "display|virtual|synthetic")?;
+                    cfg.source = match val {
                         "display" => HostSourceMode::Display,
                         "virtual" => HostSourceMode::Virtual,
                         "synthetic" => HostSourceMode::Synthetic,
@@ -137,56 +302,127 @@ impl SessionE2eConfig {
                     };
                 }
                 "--workload" => {
-                    i += 1;
-                    let val = args
-                        .get(i)
-                        .ok_or_else(|| "--workload requires a workload ID".to_owned())?;
-                    if oracles::lookup_workload(val).is_none() {
-                        let available: Vec<&str> =
+                    let val = take_value(args, &mut i, "--workload", "a workload ID")?;
+                    if val != HOVER_WORKLOAD && oracles::lookup_workload(val).is_none() {
+                        let mut available: Vec<&str> =
                             oracles::list_workloads().iter().map(|w| w.id).collect();
+                        available.push(HOVER_WORKLOAD);
                         return Err(format!(
                             "unknown --workload '{val}' (available: {})",
                             available.join(", ")
                         ));
                     }
-                    workload = val.clone();
+                    cfg.workload = val.to_owned();
                 }
                 "--duration-s" => {
-                    i += 1;
-                    let val = args
-                        .get(i)
-                        .ok_or_else(|| "--duration-s requires an integer >= 1".to_owned())?;
+                    let val = take_value(args, &mut i, "--duration-s", "an integer >= 1")?;
                     let parsed: u64 = val
                         .parse()
                         .map_err(|_| format!("invalid --duration-s '{val}'"))?;
                     if parsed == 0 {
                         return Err("--duration-s must be >= 1".to_owned());
                     }
-                    duration_s = parsed;
+                    cfg.duration_s = parsed;
                 }
                 "--trace-out" => {
-                    i += 1;
-                    let val = args
-                        .get(i)
-                        .ok_or_else(|| "--trace-out requires a file path".to_owned())?;
-                    trace_out = Some(PathBuf::from(val));
+                    let val = take_value(args, &mut i, "--trace-out", "a file path")?;
+                    cfg.trace_out = Some(PathBuf::from(val));
                 }
                 "--flight-out" => {
-                    i += 1;
-                    let val = args
-                        .get(i)
-                        .ok_or_else(|| "--flight-out requires a file path".to_owned())?;
-                    flight_out = Some(PathBuf::from(val));
+                    let val = take_value(args, &mut i, "--flight-out", "a file path")?;
+                    cfg.flight_out = Some(PathBuf::from(val));
                 }
                 "--scorecard-out" => {
-                    i += 1;
-                    let val = args
-                        .get(i)
-                        .ok_or_else(|| "--scorecard-out requires a file path".to_owned())?;
-                    scorecard_out = Some(PathBuf::from(val));
+                    let val = take_value(args, &mut i, "--scorecard-out", "a file path")?;
+                    cfg.scorecard_out = Some(PathBuf::from(val));
                 }
                 "--null-decoder" => {
-                    null_decoder = true;
+                    cfg.null_decoder = true;
+                }
+                "--pinned" => {
+                    cfg.pinned = true;
+                }
+                "--transport" => {
+                    let val = take_value(args, &mut i, "--transport", "lan|tailscale")?;
+                    cfg.transport = PinnedTransportKind::parse(val)?;
+                }
+                "--bind-ip" => {
+                    let val = take_value(args, &mut i, "--bind-ip", "<ip>")?;
+                    cfg.bind_ip = Some(
+                        val.parse()
+                            .map_err(|_| format!("invalid --bind-ip '{val}'"))?,
+                    );
+                }
+                "--peer-control-node-id" => {
+                    let val = take_value(args, &mut i, "--peer-control-node-id", "<64-hex>")?;
+                    cfg.peer_control_node_id =
+                        Some(parse_node_id_flag("--peer-control-node-id", val)?);
+                }
+                "--peer-media-node-id" => {
+                    let val = take_value(args, &mut i, "--peer-media-node-id", "<64-hex>")?;
+                    cfg.peer_media_node_id =
+                        Some(parse_node_id_flag("--peer-media-node-id", val)?);
+                }
+                "--peer-control-addr" => {
+                    let val = take_value(args, &mut i, "--peer-control-addr", "<ip:port>")?;
+                    cfg.peer_control_addr = Some(
+                        val.parse()
+                            .map_err(|_| format!("invalid --peer-control-addr '{val}'"))?,
+                    );
+                }
+                "--peer-media-addr" => {
+                    let val = take_value(args, &mut i, "--peer-media-addr", "<ip:port>")?;
+                    cfg.peer_media_addr = Some(
+                        val.parse()
+                            .map_err(|_| format!("invalid --peer-media-addr '{val}'"))?,
+                    );
+                }
+                "--session-id" => {
+                    let val = take_value(args, &mut i, "--session-id", "<str>")?;
+                    if val.is_empty() || val.len() > 256 {
+                        return Err("--session-id must be 1..=256 chars".to_owned());
+                    }
+                    cfg.session_id = Some(val.to_owned());
+                }
+                "--binding-token" => {
+                    let val = take_value(args, &mut i, "--binding-token", "<32-hex>")?;
+                    if !is_valid_binding_token(val) {
+                        return Err("--binding-token must be 32 lowercase hex chars".to_owned());
+                    }
+                    cfg.binding_token = Some(val.to_owned());
+                }
+                "--readback-mode" => {
+                    let val = take_value(
+                        args,
+                        &mut i,
+                        "--readback-mode",
+                        "final_frame_only|periodic_golden|off",
+                    )?;
+                    cfg.readback_mode = ReadbackMode::parse(val).ok_or_else(|| {
+                        format!(
+                            "invalid --readback-mode '{val}' (expected final_frame_only, periodic_golden, or off)"
+                        )
+                    })?;
+                }
+                "--hover-interval-ms" => {
+                    let val = take_value(args, &mut i, "--hover-interval-ms", "an integer >= 1")?;
+                    let parsed: u32 = val
+                        .parse()
+                        .map_err(|_| format!("invalid --hover-interval-ms '{val}'"))?;
+                    if parsed == 0 {
+                        return Err("--hover-interval-ms must be >= 1".to_owned());
+                    }
+                    cfg.hover_interval_ms = parsed;
+                }
+                "--hover-timeout-ms" => {
+                    let val = take_value(args, &mut i, "--hover-timeout-ms", "a positive number")?;
+                    let parsed: f64 = val
+                        .parse()
+                        .map_err(|_| format!("invalid --hover-timeout-ms '{val}'"))?;
+                    if !parsed.is_finite() || parsed <= 0.0 {
+                        return Err("--hover-timeout-ms must be a positive number".to_owned());
+                    }
+                    cfg.hover_timeout_ms = parsed;
                 }
                 other => {
                     return Err(format!("unknown flag '{other}'\n{USAGE}"));
@@ -195,24 +431,50 @@ impl SessionE2eConfig {
             i += 1;
         }
 
-        let role = role.ok_or_else(|| format!("missing required --role\n{USAGE}"))?;
+        cfg.role = role.ok_or_else(|| format!("missing required --role\n{USAGE}"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
 
-        match role {
+    fn validate(&self) -> Result<(), String> {
+        if self.pinned {
+            if self.role == SessionRoleMode::Host {
+                for (present, flag) in [
+                    (self.session_id.is_some(), "--session-id"),
+                    (self.binding_token.is_some(), "--binding-token"),
+                    (self.peer_control_node_id.is_some(), "--peer-control-node-id"),
+                    (self.peer_media_node_id.is_some(), "--peer-media-node-id"),
+                ] {
+                    if !present {
+                        return Err(format!("--role host --pinned requires {flag}\n{USAGE}"));
+                    }
+                }
+                if !self.viewer_dials_host
+                    && (self.peer_control_addr.is_none() || self.peer_media_addr.is_none())
+                {
+                    return Err(format!(
+                        "--role host --pinned --direction host-dials-viewer requires --peer-control-addr and --peer-media-addr\n{USAGE}"
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        match self.role {
             SessionRoleMode::Host => {
-                if viewer_dials_host {
-                    if listen.is_none() {
+                if self.viewer_dials_host {
+                    if self.listen.is_none() {
                         return Err(format!(
                             "--role host --viewer-dials-host requires --listen <ip:port>\n{USAGE}"
                         ));
                     }
-                } else if dial.is_none() {
+                } else if self.dial.is_none() {
                     return Err(format!(
                         "--role host requires --dial <ip:port> (or --viewer-dials-host --listen <ip:port>)\n{USAGE}"
                     ));
                 }
             }
             SessionRoleMode::Viewer => {
-                if viewer_dials_host && dial.is_none() {
+                if self.viewer_dials_host && self.dial.is_none() {
                     return Err(format!(
                         "--role viewer --viewer-dials-host requires --dial <ip:port>\n{USAGE}"
                     ));
@@ -220,19 +482,24 @@ impl SessionE2eConfig {
             }
             SessionRoleMode::Loopback => {}
         }
+        Ok(())
+    }
 
-        Ok(Self {
-            role,
-            listen,
-            dial,
-            viewer_dials_host,
-            source,
-            workload,
-            duration_s,
-            trace_out,
-            flight_out,
-            scorecard_out,
-            null_decoder,
+    /// Seat v2 dial direction.
+    #[must_use]
+    pub const fn direction(&self) -> ScreenDialDirection {
+        if self.viewer_dials_host {
+            ScreenDialDirection::ViewerDialsHost
+        } else {
+            ScreenDialDirection::HostDialsViewer
+        }
+    }
+
+    #[must_use]
+    fn pinned_bind_ip(&self) -> IpAddr {
+        self.bind_ip.unwrap_or(match self.role {
+            SessionRoleMode::Loopback => LOOPBACK,
+            SessionRoleMode::Host | SessionRoleMode::Viewer => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         })
     }
 
@@ -240,14 +507,29 @@ impl SessionE2eConfig {
     fn use_null_decoder(&self) -> bool {
         self.null_decoder || cfg!(target_os = "android")
     }
+
+    #[cfg(feature = "gpu-bench")]
+    #[must_use]
+    fn wants_gpu_readback(&self) -> bool {
+        self.readback_mode != ReadbackMode::Off && !self.use_null_decoder()
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Headless viewer/host sink (+ isolated final-frame visual quality oracle)
+// ---------------------------------------------------------------------------
 
 struct HeadlessSessionSink {
     handle: OnceLock<ScreenShareHandle>,
+    pinned_handle: OnceLock<PinnedViewerHandle>,
     connected: AtomicBool,
+    disconnected: AtomicBool,
     host_streaming: AtomicBool,
     frames_received: AtomicU64,
     frames_presented: AtomicU64,
+    first_frame_ts_us: AtomicU64,
+    frame_width: AtomicU32,
+    frame_height: AtomicU32,
     drops: AtomicU64,
     injected_inputs: AtomicU64,
     last_echoed_input_seq: AtomicU64,
@@ -258,16 +540,29 @@ struct HeadlessSessionSink {
     last_abr_kbps: AtomicU64,
     last_notice: Mutex<Option<String>>,
     last_host_status: Mutex<Option<String>>,
+    readback_mode: ReadbackMode,
+    capture_golden_now: AtomicBool,
+    golden_captured: AtomicBool,
+    readback_overhead_us: AtomicU64,
+    visual_score: Mutex<Option<StaticVisualScore>>,
+    readback_error: Mutex<Option<String>>,
+    #[cfg(feature = "gpu-bench")]
+    gpu: Option<Mutex<plugged_in_wgpu::HeadlessVideoRenderer>>,
 }
 
 impl HeadlessSessionSink {
     fn new() -> Self {
         Self {
             handle: OnceLock::new(),
+            pinned_handle: OnceLock::new(),
             connected: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
             host_streaming: AtomicBool::new(false),
             frames_received: AtomicU64::new(0),
             frames_presented: AtomicU64::new(0),
+            first_frame_ts_us: AtomicU64::new(0),
+            frame_width: AtomicU32::new(0),
+            frame_height: AtomicU32::new(0),
             drops: AtomicU64::new(0),
             injected_inputs: AtomicU64::new(0),
             last_echoed_input_seq: AtomicU64::new(0),
@@ -278,20 +573,150 @@ impl HeadlessSessionSink {
             last_abr_kbps: AtomicU64::new(0),
             last_notice: Mutex::new(None),
             last_host_status: Mutex::new(None),
+            readback_mode: ReadbackMode::Off,
+            capture_golden_now: AtomicBool::new(false),
+            golden_captured: AtomicBool::new(false),
+            readback_overhead_us: AtomicU64::new(0),
+            visual_score: Mutex::new(None),
+            readback_error: Mutex::new(None),
+            #[cfg(feature = "gpu-bench")]
+            gpu: None,
         }
+    }
+
+    /// Viewer sink running the visual oracle in `readback_mode`.
+    fn new_viewer(readback_mode: ReadbackMode) -> Self {
+        let mut sink = Self::new();
+        sink.readback_mode = readback_mode;
+        sink
+    }
+
+    /// Initialize the headless GPU renderer ONCE before the session starts so device creation
+    /// never counts toward `readback_overhead_us`.
+    #[cfg(feature = "gpu-bench")]
+    fn with_gpu(mut self, rt: &tokio::runtime::Runtime) -> Self {
+        match rt.block_on(plugged_in_wgpu::HeadlessVideoRenderer::new()) {
+            Ok(renderer) => self.gpu = Some(Mutex::new(renderer)),
+            Err(e) => eprintln!(
+                "session-e2e: headless GPU renderer unavailable ({e:?}); using CPU NV12 readback"
+            ),
+        }
+        self
     }
 
     fn bind_handle(&self, handle: ScreenShareHandle) {
         let _ = self.handle.set(handle);
+    }
+
+    fn bind_pinned_handle(&self, handle: PinnedViewerHandle) {
+        let _ = self.pinned_handle.set(handle);
+    }
+
+    fn report_presented(&self, frame_id: u32, present_ts_us: u64) {
+        if let Some(h) = self.pinned_handle.get() {
+            h.frame_presented(frame_id, present_ts_us);
+        } else if let Some(h) = self.handle.get() {
+            h.frame_presented(frame_id, present_ts_us);
+        }
+    }
+
+    /// Count a non-warm-up frame; returns the new received count.
+    fn note_frame(&self, width: u32, height: u32) -> u64 {
+        let n = self.frames_received.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.first_frame_ts_us.compare_exchange(
+            0,
+            now_monotonic_us(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        if width > 0 && height > 0 {
+            self.frame_width.store(width, Ordering::Relaxed);
+            self.frame_height.store(height, Ordering::Relaxed);
+        }
+        n
+    }
+
+    fn golden_due(&self, frames_received: u64) -> bool {
+        let final_requested = self.capture_golden_now.load(Ordering::Acquire)
+            && !self.golden_captured.load(Ordering::Acquire);
+        match self.readback_mode {
+            ReadbackMode::Off => false,
+            ReadbackMode::FinalFrameOnly => final_requested,
+            ReadbackMode::PeriodicGolden => {
+                final_requested || frames_received.is_multiple_of(GOLDEN_PERIOD_FRAMES)
+            }
+        }
+    }
+
+    fn set_readback_error(&self, msg: String) {
+        if let Ok(mut g) = self.readback_error.lock() {
+            *g = Some(msg);
+        }
+    }
+
+    fn readback_rgba(&self, frame: &VideoFrame) -> Result<Vec<u8>, String> {
+        #[cfg(feature = "gpu-bench")]
+        if let Some(gpu) = &self.gpu
+            && let Ok(mut renderer) = gpu.lock()
+            && renderer.render_frame(frame).is_ok()
+            && let Ok(rgba) = renderer.readback_rgba()
+        {
+            return Ok(rgba);
+        }
+        frame
+            .with_nv12_planes(plugged_in_media::nv12_to_rgba_bt709_full)
+            .map_err(|e| format!("NV12 readback failed: {e}"))
+    }
+
+    /// Golden-pair readback + static visual score (called AFTER `frame_presented`).
+    fn capture_golden(&self, frame: &VideoFrame) {
+        let (w, h) = (frame.width, frame.height);
+        if w < 320 || h < 240 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+            self.set_readback_error(format!("frame {w}x{h} too small for golden-pair scoring"));
+            self.golden_captured.store(true, Ordering::Release);
+            return;
+        }
+        let t0 = Instant::now();
+        let rgba = self.readback_rgba(frame);
+        let overhead_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.readback_overhead_us
+            .fetch_max(overhead_us, Ordering::Relaxed);
+        match rgba {
+            Ok(test_rgba) => {
+                let (_, ref_rgba) =
+                    generate_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12);
+                match oracles::score_static_visual_quality(&ref_rgba, &test_rgba, w, h, frame.frame_id)
+                {
+                    Ok(score) => {
+                        if let Ok(mut g) = self.visual_score.lock() {
+                            // Keep the worst golden pair (periodic mode captures several).
+                            let replace = g.as_ref().is_none_or(|prev| score.psnr_db < prev.psnr_db);
+                            if replace {
+                                *g = Some(score);
+                            }
+                        }
+                    }
+                    Err(e) => self.set_readback_error(format!("visual scoring failed: {e}")),
+                }
+            }
+            Err(e) => self.set_readback_error(e),
+        }
+        self.golden_captured.store(true, Ordering::Release);
+    }
+
+    fn visual_score(&self) -> Option<StaticVisualScore> {
+        self.visual_score.lock().ok().and_then(|g| g.clone())
     }
 }
 
 impl ScreenShareHost for HeadlessSessionSink {
     fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
         if !is_warmup {
-            self.frames_received.fetch_add(1, Ordering::Relaxed);
-            if let Some(h) = self.handle.get() {
-                h.frame_presented(frame.frame_id, now_monotonic_us());
+            let n = self.note_frame(frame.width, frame.height);
+            // Steady state never reads pixels back: present immediately.
+            self.report_presented(frame.frame_id, now_monotonic_us());
+            if self.golden_due(n) {
+                self.capture_golden(frame);
             }
         }
         FramePresentation {
@@ -302,17 +727,9 @@ impl ScreenShareHost for HeadlessSessionSink {
         }
     }
 
-    fn on_surface_rendered(
-        &self,
-        frame_id: u32,
-        _width: u32,
-        _height: u32,
-        _decode_done_us: u64,
-    ) {
-        self.frames_received.fetch_add(1, Ordering::Relaxed);
-        if let Some(h) = self.handle.get() {
-            h.frame_presented(frame_id, now_monotonic_us());
-        }
+    fn on_surface_rendered(&self, frame_id: u32, width: u32, height: u32, _decode_done_us: u64) {
+        self.note_frame(width, height);
+        self.report_presented(frame_id, now_monotonic_us());
     }
 
     fn presented_frame_count(&self) -> Option<u64> {
@@ -325,6 +742,10 @@ impl ScreenShareHost for HeadlessSessionSink {
 
     fn on_peer_connected(&self, _peer_addr: SocketAddr) {
         self.connected.store(true, Ordering::SeqCst);
+    }
+
+    fn on_peer_disconnected(&self, _listen_addr: SocketAddr) {
+        self.disconnected.store(true, Ordering::SeqCst);
     }
 
     fn on_stats(&self, stats: SessionStats) {
@@ -394,6 +815,10 @@ impl ScreenShareHost for HeadlessSessionSink {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
 fn alloc_loopback_port_pair() -> Result<SocketAddr, String> {
     for _ in 0..32 {
         let probe = UdpSocket::bind("127.0.0.1:0")
@@ -458,16 +883,155 @@ fn merge_jsonl_files(paths: &[&Path], out_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))
 }
 
+fn write_scorecard(path: &Path, scorecard: &Scorecard) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let json = serde_json::to_string_pretty(scorecard)
+        .map_err(|e| format!("failed to serialize scorecard: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .thread_name("session-e2e-pinned")
+        .build()
+        .map_err(|e| format!("failed to start tokio runtime: {e}"))
+}
+
+fn wait_until(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + deadline;
+    while Instant::now() < end {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cond()
+}
+
+fn future_unix_s(ttl_s: u64) -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        + ttl_s
+}
+
+fn elapsed_ms_since_us(start_us: u64, end_us: u64) -> f64 {
+    if end_us <= start_us {
+        return 0.0;
+    }
+    (end_us - start_us) as f64 / 1_000.0
+}
+
+/// Wait until every other owner of `hub` (viewer thread, host streamer tasks) has released it,
+/// then drop it so the JSONL trace writer flushes and joins.
+fn close_telemetry_hub(hub: Arc<TelemetryHub>, label: &str) {
+    let closed = wait_until(Duration::from_secs(5), || Arc::strong_count(&hub) <= 1);
+    if !closed {
+        eprintln!(
+            "session-e2e: {label} telemetry still shared ({} owners); trace may be truncated",
+            Arc::strong_count(&hub)
+        );
+    }
+    hub.flush_and_drain();
+    drop(hub);
+}
+
+fn open_trace_hub(path: Option<&Path>) -> Result<Arc<TelemetryHub>, String> {
+    match path {
+        Some(p) => {
+            ensure_parent_dir(p)?;
+            TelemetryHub::with_trace_out(p).map(Arc::new)
+        }
+        None => Ok(Arc::new(TelemetryHub::in_memory())),
+    }
+}
+
+fn print_pinned_ready(
+    role: &str,
+    control_node_id: NodeId,
+    media_node_id: NodeId,
+    control_addr: SocketAddr,
+    media_addr: SocketAddr,
+) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "role": role,
+        "control_node_id": control_node_id.to_hex(),
+        "media_node_id": media_node_id.to_hex(),
+        "control_addr": control_addr.to_string(),
+        "media_addr": media_addr.to_string(),
+    });
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{PINNED_READY_PREFIX}{payload}")
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("failed to print PINNED_READY: {e}"))
+}
+
+fn read_grant_from_stdin() -> Result<ViewerSessionGrant, String> {
+    let mut line = String::new();
+    let n = std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read ViewerSessionGrant from stdin: {e}"))?;
+    if n == 0 {
+        return Err("stdin closed before a ViewerSessionGrant line arrived".to_owned());
+    }
+    serde_json::from_str(line.trim()).map_err(|e| format!("invalid ViewerSessionGrant JSON: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Workload drivers (legacy `ScreenShareHandle` and pinned `PinnedViewerHandle`)
+// ---------------------------------------------------------------------------
+
+/// Viewer-side input sink shared by both session stacks.
+trait InputForwarder {
+    fn forward(&self, ev: InputEvent);
+    fn release_all(&self);
+}
+
+impl InputForwarder for ScreenShareHandle {
+    fn forward(&self, ev: InputEvent) {
+        self.send(SessionCommand::ForwardInput(ev));
+    }
+
+    fn release_all(&self) {
+        self.release_all_now();
+    }
+}
+
+impl InputForwarder for PinnedViewerHandle {
+    fn forward(&self, ev: InputEvent) {
+        self.forward_input(ev);
+    }
+
+    fn release_all(&self) {
+        self.release_all_now();
+    }
+}
+
+/// Inputs driven by one workload run.
+#[derive(Debug, Clone, Copy, Default)]
+struct DriveOutcome {
+    inputs_sent: u64,
+    last_seq: u64,
+    hover_stimuli: u64,
+}
+
 struct TimedInputStep {
     ts_ms: u32,
     step: WorkloadStep,
 }
 
+fn quantize_norm(v: f32) -> i32 {
+    (f64::from(v.clamp(0.0, 1.0)) * 65_535.0).round() as i32
+}
+
 fn drive_workload_inputs(
-    handle: &ScreenShareHandle,
+    handle: &dyn InputForwarder,
     workload: &str,
     duration_s: u64,
-) -> Result<u64, String> {
+) -> Result<DriveOutcome, String> {
     let dur_u32 = duration_s.min(u64::from(u32::MAX)) as u32;
     let steps = oracles::generate_workload_steps(workload, dur_u32)?;
     let mut timed: Vec<TimedInputStep> = steps
@@ -502,30 +1066,28 @@ fn drive_workload_inputs(
         match item.step {
             WorkloadStep::MouseAbs { x_norm, y_norm, .. } => {
                 seq = seq.wrapping_add(1);
-                let qx = (x_norm.clamp(0.0, 1.0) * 65_535.0).round() as i32;
-                let qy = (y_norm.clamp(0.0, 1.0) * 65_535.0).round() as i32;
-                handle.send(SessionCommand::ForwardInput(InputEvent::new(
+                handle.forward(InputEvent::new(
                     seq,
                     ts_us,
                     InputKind::MouseAbs,
                     0,
-                    qx,
-                    qy,
-                )));
+                    quantize_norm(x_norm),
+                    quantize_norm(y_norm),
+                ));
             }
             WorkloadStep::MouseButton {
                 button, pressed, ..
             } => {
                 seq = seq.wrapping_add(1);
                 sent_any_key_or_btn = true;
-                handle.send(SessionCommand::ForwardInput(InputEvent::new(
+                handle.forward(InputEvent::new(
                     seq,
                     ts_us,
                     InputKind::MouseButton,
                     u16::from(button),
                     i32::from(pressed),
                     0,
-                )));
+                ));
             }
             WorkloadStep::Key {
                 hid_usage, pressed, ..
@@ -537,23 +1099,21 @@ fn drive_workload_inputs(
                 } else {
                     InputKind::KeyUp
                 };
-                handle.send(SessionCommand::ForwardInput(InputEvent::new(
-                    seq, ts_us, kind, hid_usage, 0, 0,
-                )));
+                handle.forward(InputEvent::new(seq, ts_us, kind, hid_usage, 0, 0));
             }
             WorkloadStep::ScrollContinuous { dx, dy, .. } => {
                 seq = seq.wrapping_add(1);
-                handle.send(SessionCommand::ForwardInput(InputEvent::new(
+                handle.forward(InputEvent::new(
                     seq,
                     ts_us,
                     InputKind::ScrollContinuous,
                     0,
                     i32::from(dx),
                     i32::from(dy),
-                )));
+                ));
             }
             WorkloadStep::ReleaseAll { .. } => {
-                handle.release_all_now();
+                handle.release_all();
             }
             WorkloadStep::Idle { .. }
             | WorkloadStep::MotionBurst { .. }
@@ -565,10 +1125,477 @@ fn drive_workload_inputs(
         std::thread::sleep(rem);
     }
     if sent_any_key_or_btn {
-        handle.release_all_now();
+        handle.release_all();
     }
-    Ok(seq)
+    Ok(DriveOutcome {
+        inputs_sent: seq,
+        last_seq: seq,
+        hover_stimuli: 0,
+    })
 }
+
+/// Register one sent hover stimulus as a tagged viewer `InputTrace` side record. `seq: 0` keeps
+/// it out of `viewer_inputs` (the pinned viewer already traces the real `seq = stimulus_id`).
+fn emit_hover_stimulus_trace(
+    tele: &TelemetryHub,
+    stimulus_id: u64,
+    ts_us: u64,
+    zone: u16,
+    x_norm: f32,
+    y_norm: f32,
+) {
+    tele.emit_trace_event(
+        TraceEvent::new(
+            ts_us,
+            TraceRole::Viewer,
+            TraceEventKind::InputTrace {
+                seq: 0,
+                kind: "MouseAbs".to_owned(),
+                key_code: 0,
+                os_event_ts_us: ts_us,
+                ui_rx_us: ts_us,
+                tx_us: ts_us,
+                host_rx_us: 0,
+                host_inject_us: 0,
+            },
+        )
+        .with_tag("stimulus_id", stimulus_id.to_string())
+        .with_tag("hover_zone", zone.to_string())
+        .with_tag("x_norm", format!("{x_norm:.6}"))
+        .with_tag("y_norm", format!("{y_norm:.6}")),
+    );
+}
+
+/// Drive discrete unique-ID hover stimuli (`stimulus_id == input seq`), then one balanced
+/// `KeyDown(0x04)` + `KeyUp(0x04)` + `ReleaseAll` probe once the last stimulus has had
+/// [`HOVER_FINAL_SETTLE`] to be echoed (so it never overwrites the last hover echo early).
+fn drive_hover_stimuli(
+    handle: &dyn InputForwarder,
+    tele: Option<&TelemetryHub>,
+    duration_s: u64,
+    interval_ms: u32,
+) -> DriveOutcome {
+    let dur_u32 = duration_s.min(u64::from(u32::MAX)) as u32;
+    let schedule = oracles::generate_hover_stimuli_schedule(dur_u32, interval_ms);
+    let total_dur = Duration::from_secs(duration_s);
+    let start = Instant::now();
+    let mut out = DriveOutcome::default();
+    let mut last_stimulus_at = start;
+
+    for (ts_ms, stimulus_id, zone, x_norm, y_norm) in schedule {
+        let target = Duration::from_millis(u64::from(ts_ms));
+        if let Some(wait) = target.checked_sub(start.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        let ts_us = now_monotonic_us();
+        handle.forward(InputEvent::new(
+            stimulus_id,
+            ts_us,
+            InputKind::MouseAbs,
+            0,
+            quantize_norm(x_norm),
+            quantize_norm(y_norm),
+        ));
+        if let Some(t) = tele {
+            emit_hover_stimulus_trace(t, stimulus_id, ts_us, zone, x_norm, y_norm);
+        }
+        last_stimulus_at = Instant::now();
+        out.inputs_sent += 1;
+        out.hover_stimuli += 1;
+        out.last_seq = stimulus_id;
+    }
+
+    let settle_until = (last_stimulus_at + HOVER_FINAL_SETTLE).max(start + total_dur);
+    if let Some(wait) = settle_until.checked_duration_since(Instant::now()) {
+        std::thread::sleep(wait);
+    }
+
+    let key_down_seq = out.last_seq + 1;
+    let key_up_seq = out.last_seq + 2;
+    handle.forward(InputEvent::new(
+        key_down_seq,
+        now_monotonic_us(),
+        InputKind::KeyDown,
+        0x04,
+        1,
+        0,
+    ));
+    std::thread::sleep(Duration::from_millis(20));
+    handle.forward(InputEvent::new(
+        key_up_seq,
+        now_monotonic_us(),
+        InputKind::KeyUp,
+        0x04,
+        0,
+        0,
+    ));
+    handle.release_all();
+    out.inputs_sent += 2;
+    out.last_seq = key_up_seq;
+    out
+}
+
+fn drive_viewer_inputs(
+    handle: &dyn InputForwarder,
+    tele: Option<&TelemetryHub>,
+    cfg: &SessionE2eConfig,
+    duration_s: u64,
+) -> Result<DriveOutcome, String> {
+    if cfg.workload == HOVER_WORKLOAD {
+        Ok(drive_hover_stimuli(handle, tele, duration_s, cfg.hover_interval_ms))
+    } else {
+        drive_workload_inputs(handle, &cfg.workload, duration_s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SessionMeta (network path, handshake, env_state, visual oracle tags)
+// ---------------------------------------------------------------------------
+
+struct MetaTiming {
+    handshake_ms: f64,
+    time_to_first_frame_ms: f64,
+    width: u32,
+    height: u32,
+}
+
+fn session_meta_event(cfg: &SessionE2eConfig, role: TraceRole, timing: &MetaTiming) -> TraceEvent {
+    let network_path_json = serde_json::to_string(&cfg.transport.network_path())
+        .unwrap_or_else(|_| r#"{"kind":"direct_lan"}"#.to_owned());
+    let (width, height) = if timing.width > 0 && timing.height > 0 {
+        (timing.width, timing.height)
+    } else {
+        (1920, 1080)
+    };
+    TraceEvent::new(
+        now_monotonic_us(),
+        role,
+        TraceEventKind::SessionMeta {
+            git_sha: String::new(),
+            os: std::env::consts::OS.to_owned(),
+            codec: "hevc".to_owned(),
+            source: cfg.source.label().to_owned(),
+            width,
+            height,
+            target_fps: 60,
+            path_kind: cfg.transport.path_kind_slug().to_owned(),
+            hybrid_pq: false,
+            protocol: "seat-v2".to_owned(),
+            sndbuf_bytes: 0,
+            rcvbuf_bytes: 0,
+            handshake_ms: timing.handshake_ms,
+            time_to_first_frame_ms: timing.time_to_first_frame_ms,
+        },
+    )
+    .with_tag("network_path_json", network_path_json)
+    .with_tag("dial_direction", direction_slug(cfg.direction()))
+}
+
+const fn direction_slug(direction: ScreenDialDirection) -> &'static str {
+    match direction {
+        ScreenDialDirection::ViewerDialsHost => "viewer_dials_host",
+        ScreenDialDirection::HostDialsViewer => "host_dials_viewer",
+    }
+}
+
+fn emit_viewer_session_meta(
+    tele: &TelemetryHub,
+    cfg: &SessionE2eConfig,
+    sink: &HeadlessSessionSink,
+    timing: &MetaTiming,
+) {
+    let mut ev = session_meta_event(cfg, TraceRole::Viewer, timing)
+        .with_tag("hover_timeout_ms", format!("{}", cfg.hover_timeout_ms))
+        .with_tag("awdl_state", oracles::probe_local_awdl_state())
+        .with_tag("viewer_thermal", oracles::probe_local_thermal_state())
+        .with_tag("foreground", "true")
+        .with_tag("readback_mode", cfg.readback_mode.as_str())
+        .with_tag(
+            "readback_overhead_us",
+            sink.readback_overhead_us.load(Ordering::Relaxed).to_string(),
+        );
+    if let Some(v) = sink.visual_score() {
+        ev = ev
+            .with_tag("visual_psnr_db", format!("{:.4}", v.psnr_db))
+            .with_tag("visual_luma_psnr_db", format!("{:.4}", v.luma_psnr_db))
+            .with_tag("visual_ssim", format!("{:.6}", v.ssim))
+            .with_tag("visual_max_chroma_delta", format!("{:.4}", v.max_chroma_delta))
+            .with_tag("visual_mean_chroma_delta", format!("{:.4}", v.mean_chroma_delta))
+            .with_tag("visual_text_psnr_db", format!("{:.4}", v.text_region_psnr_db))
+            .with_tag("visual_text_ssim", format!("{:.6}", v.text_region_ssim))
+            .with_tag("visual_color_bar_max_err", v.color_bar_max_err.to_string())
+            .with_tag("visual_barcode_ok", v.barcode_ok.to_string());
+    }
+    if let Some(err) = sink.readback_error.lock().ok().and_then(|g| g.clone()) {
+        ev = ev.with_tag("readback_error", err);
+    }
+    tele.emit_trace_event(ev);
+}
+
+fn emit_host_session_meta(tele: &TelemetryHub, cfg: &SessionE2eConfig, timing: &MetaTiming) {
+    tele.emit_trace_event(
+        session_meta_event(cfg, TraceRole::Host, timing)
+            .with_tag("host_thermal", oracles::probe_local_thermal_state()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pinned viewer / host building blocks
+// ---------------------------------------------------------------------------
+
+/// Viewer-side measurements of one pinned session.
+#[derive(Debug, Clone, Copy, Default)]
+struct PinnedViewerPhase {
+    drive: DriveOutcome,
+    handshake_ms: f64,
+    time_to_first_frame_ms: f64,
+}
+
+fn launch_pinned_viewer(
+    cfg: &SessionE2eConfig,
+    grant: &ViewerSessionGrant,
+    transport: PinnedViewerTransport,
+    tele: &Arc<TelemetryHub>,
+    sink: &Arc<HeadlessSessionSink>,
+) -> Result<PinnedViewerHandle, String> {
+    let mut vcfg = PinnedViewerConfig::from_grant(grant, transport)?.with_telemetry(Arc::clone(tele));
+    if cfg.use_null_decoder() {
+        vcfg = vcfg.with_decoder_factory(Arc::new(NullDecoderFactory));
+    }
+    let handle = spawn_pinned_viewer(vcfg, Arc::clone(sink) as Arc<dyn ScreenShareHost>);
+    sink.bind_pinned_handle(handle.clone());
+    Ok(handle)
+}
+
+/// Wait for both legs + first frame, drive the workload, settle the final hover echo, then
+/// capture the final golden frame while the host is still streaming.
+fn drive_pinned_viewer_phase(
+    cfg: &SessionE2eConfig,
+    sink: &HeadlessSessionSink,
+    handle: &PinnedViewerHandle,
+    tele: &TelemetryHub,
+    handshake_start_us: u64,
+    workload_dur_s: u64,
+) -> Result<PinnedViewerPhase, String> {
+    let mut phase = PinnedViewerPhase::default();
+    let connect_deadline = PINNED_VIEWER_DIAL_DEADLINE + Duration::from_secs(5);
+    if !wait_until(connect_deadline, || {
+        sink.connected.load(Ordering::SeqCst) || sink.disconnected.load(Ordering::SeqCst)
+    }) || !sink.connected.load(Ordering::SeqCst)
+    {
+        let notice = sink.last_notice.lock().ok().and_then(|g| g.clone());
+        return Err(format!(
+            "pinned viewer failed to bind both legs: {}",
+            notice.unwrap_or_else(|| "timed out".to_owned())
+        ));
+    }
+    phase.handshake_ms = elapsed_ms_since_us(handshake_start_us, now_monotonic_us());
+
+    if !wait_until(Duration::from_secs(10), || {
+        sink.frames_received.load(Ordering::Relaxed) >= 1
+    }) {
+        return Err("pinned viewer received no video frame within 10 s".to_owned());
+    }
+    phase.time_to_first_frame_ms = elapsed_ms_since_us(
+        handshake_start_us,
+        sink.first_frame_ts_us.load(Ordering::Acquire),
+    );
+
+    phase.drive = drive_viewer_inputs(handle, Some(tele), cfg, workload_dur_s)?;
+
+    // Final hover/input echo settle (bounded).
+    let last_seq = phase.drive.last_seq;
+    wait_until(FINAL_ECHO_WAIT, || {
+        last_seq == 0 || sink.last_echoed_input_seq.load(Ordering::Relaxed) >= last_seq
+    });
+
+    // Final-frame golden readback, isolated from steady-state latency.
+    if cfg.readback_mode != ReadbackMode::Off && !cfg.use_null_decoder() {
+        sink.capture_golden_now.store(true, Ordering::Release);
+        wait_until(GOLDEN_WAIT, || sink.golden_captured.load(Ordering::Acquire));
+    }
+    Ok(phase)
+}
+
+/// Shut the pinned viewer down after the host finished, emit viewer `SessionMeta`, dump the
+/// flight recorder, and close the trace hub.
+fn finish_pinned_viewer(
+    cfg: &SessionE2eConfig,
+    sink: &HeadlessSessionSink,
+    handle: &PinnedViewerHandle,
+    tele: Arc<TelemetryHub>,
+    phase: &PinnedViewerPhase,
+    flight_path: Option<&Path>,
+) -> Result<(), String> {
+    wait_until(HOST_DISCONNECT_WAIT, || sink.disconnected.load(Ordering::SeqCst));
+    handle.shutdown();
+    wait_until(Duration::from_secs(2), || sink.disconnected.load(Ordering::SeqCst));
+    emit_viewer_session_meta(
+        &tele,
+        cfg,
+        sink,
+        &MetaTiming {
+            handshake_ms: phase.handshake_ms,
+            time_to_first_frame_ms: phase.time_to_first_frame_ms,
+            width: sink.frame_width.load(Ordering::Relaxed),
+            height: sink.frame_height.load(Ordering::Relaxed),
+        },
+    );
+    let flight_res = flight_path.map(|p| {
+        ensure_parent_dir(p)?;
+        tele.dump_flight_recorder(p, "session_e2e_pinned_viewer").map(|_| ())
+    });
+    close_telemetry_hub(tele, "viewer");
+    flight_res.unwrap_or(Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pinned_host_config(
+    control_session: PeerSession,
+    media_session: PeerSession,
+    source: HostSourceMode,
+    use_noop_injector: bool,
+    telemetry: Arc<TelemetryHub>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    stats: Arc<PinnedHostStats>,
+) -> PinnedHostConfig {
+    PinnedHostConfig {
+        control_session,
+        media_session,
+        source,
+        permissions: ScreenPermission::Interactive,
+        seat_lease: None,
+        use_noop_injector,
+        custom_injector: None,
+        telemetry: Some(telemetry),
+        shutdown,
+        stats,
+    }
+}
+
+/// Host-side `VO` + `VI` endpoints for one dial direction.
+struct PinnedHostPeers {
+    control: QuicPeer,
+    media: QuicPeer,
+}
+
+impl PinnedHostPeers {
+    fn bind(
+        bind_ip: IpAddr,
+        direction: ScreenDialDirection,
+        path: PathKind,
+        peer_control: NodeId,
+        peer_media: NodeId,
+    ) -> Result<Self, String> {
+        let bind = SocketAddr::new(bind_ip, 0);
+        let (control, media) = match direction {
+            ScreenDialDirection::ViewerDialsHost => (
+                QuicPeer::bind_mutual_pinned(
+                    bind,
+                    path,
+                    TrafficClass::InteractiveVoice,
+                    BufferProfile::Input,
+                    peer_control,
+                ),
+                QuicPeer::bind_mutual_pinned(
+                    bind,
+                    path,
+                    TrafficClass::InteractiveVideo,
+                    BufferProfile::Media,
+                    peer_media,
+                ),
+            ),
+            ScreenDialDirection::HostDialsViewer => (
+                QuicPeer::bind_client_only(bind, TrafficClass::InteractiveVoice, BufferProfile::Input),
+                QuicPeer::bind_client_only(bind, TrafficClass::InteractiveVideo, BufferProfile::Media),
+            ),
+        };
+        Ok(Self {
+            control: control.map_err(|e| format!("bind host control leg: {e}"))?,
+            media: media.map_err(|e| format!("bind host media leg: {e}"))?,
+        })
+    }
+
+    fn local_addrs(&self) -> Result<(SocketAddr, SocketAddr), String> {
+        Ok((
+            self.control
+                .local_addr()
+                .map_err(|e| format!("host control addr: {e}"))?,
+            self.media
+                .local_addr()
+                .map_err(|e| format!("host media addr: {e}"))?,
+        ))
+    }
+
+    /// Accept (`ViewerDialsHost`) or dial (`HostDialsViewer`) both legs and complete the
+    /// single-use `MAGIC_BIND` proof on each.
+    #[allow(clippy::too_many_arguments)]
+    async fn establish(
+        &self,
+        direction: ScreenDialDirection,
+        session_id: &str,
+        token: &str,
+        peer_control: (NodeId, Option<SocketAddr>),
+        peer_media: (NodeId, Option<SocketAddr>),
+        path: PathKind,
+        deadline: Duration,
+    ) -> Result<(PeerSession, PeerSession), String> {
+        match direction {
+            ScreenDialDirection::ViewerDialsHost => {
+                let slot = Arc::new(
+                    SingleUseBindSlot::new(session_id.to_owned(), token)
+                        .map_err(|e| format!("invalid bind slot: {e}"))?,
+                );
+                tokio::try_join!(
+                    accept_pinned_leg(&self.control, BindLegRole::Control, Arc::clone(&slot), deadline),
+                    accept_pinned_leg(&self.media, BindLegRole::Media, Arc::clone(&slot), deadline),
+                )
+            }
+            ScreenDialDirection::HostDialsViewer => {
+                let ctrl_addr = peer_control
+                    .1
+                    .ok_or_else(|| "host-dials-viewer needs the viewer control addr".to_owned())?;
+                let media_addr = peer_media
+                    .1
+                    .ok_or_else(|| "host-dials-viewer needs the viewer media addr".to_owned())?;
+                let ctrl_cands = [(ctrl_addr, path)];
+                let media_cands = [(media_addr, path)];
+                let ((cs, _, _), (ms, _, _)) = tokio::try_join!(
+                    dial_pinned_leg(
+                        &self.control,
+                        &ctrl_cands,
+                        SessionRole::Input,
+                        peer_control.0,
+                        session_id,
+                        BindLegRole::Control,
+                        token,
+                        deadline,
+                    ),
+                    dial_pinned_leg(
+                        &self.media,
+                        &media_cands,
+                        SessionRole::Media,
+                        peer_media.0,
+                        session_id,
+                        BindLegRole::Media,
+                        token,
+                        deadline,
+                    ),
+                )?;
+                Ok((cs, ms))
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.control.close();
+        self.media.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback (legacy + pinned)
+// ---------------------------------------------------------------------------
 
 /// Summary returned by [`run_loopback`] (useful for CLI printing and integration tests).
 #[derive(Debug, Clone)]
@@ -580,8 +1607,218 @@ pub struct LoopbackRunOutcome {
     pub host_injected_inputs: u64,
 }
 
-/// Execute a full local host + viewer loopback session over real `ScreenShareHandle`.
+/// Execute a full local host + viewer loopback session (pinned when `cfg.pinned`).
 pub fn run_loopback(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, String> {
+    if cfg.pinned {
+        run_loopback_pinned(cfg)
+    } else {
+        run_loopback_legacy(cfg)
+    }
+}
+
+/// In-process Seat v2 dual-channel pinned loopback in either dial direction.
+#[allow(clippy::too_many_lines)]
+fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, String> {
+    let rt = build_runtime()?;
+    let direction = cfg.direction();
+    let bind_ip = cfg.pinned_bind_ip();
+
+    let sink = HeadlessSessionSink::new_viewer(cfg.readback_mode);
+    #[cfg(feature = "gpu-bench")]
+    let sink = if cfg.wants_gpu_readback() { sink.with_gpu(&rt) } else { sink };
+    let sink = Arc::new(sink);
+
+    let _rt_guard = rt.enter();
+    let host_trace_tmp = unique_temp_trace_path("pinned-host");
+    let viewer_trace_tmp = unique_temp_trace_path("pinned-viewer");
+    let host_flight_tmp = cfg.flight_out.as_ref().map(|_| unique_temp_trace_path("pinned-flight-host"));
+    let viewer_flight_tmp = cfg
+        .flight_out
+        .as_ref()
+        .map(|_| unique_temp_trace_path("pinned-flight-viewer"));
+    let host_tele = open_trace_hub(Some(&host_trace_tmp))?;
+    let viewer_tele = open_trace_hub(Some(&viewer_trace_tmp))?;
+
+    let (transport, advert) = PinnedViewerTransport::bind_for_direction(bind_ip, direction)
+        .map_err(|e| format!("bind pinned viewer legs: {e}"))?;
+    let token = generate_session_binding_token()?;
+    let session_id = format!(
+        "scr-bench-loopback-{}-{}",
+        std::process::id(),
+        now_monotonic_us()
+    );
+    let path = cfg.transport.path_kind();
+    let cand_kind = cfg.transport.candidate_kind();
+    let host = Arc::new(PinnedHostPeers::bind(
+        bind_ip,
+        direction,
+        path,
+        advert.control_node_id,
+        advert.media_node_id,
+    )?);
+    let (host_ctrl_addr, host_media_addr) = host.local_addrs()?;
+    let (control_candidates, media_candidates) = match direction {
+        ScreenDialDirection::ViewerDialsHost => (
+            vec![CandidateAddr {
+                addr: host_ctrl_addr,
+                kind: cand_kind,
+            }],
+            vec![CandidateAddr {
+                addr: host_media_addr,
+                kind: cand_kind,
+            }],
+        ),
+        ScreenDialDirection::HostDialsViewer => (Vec::new(), Vec::new()),
+    };
+
+    let stats = Arc::new(PinnedHostStats::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let host_task = {
+        let host = Arc::clone(&host);
+        let tele = Arc::clone(&host_tele);
+        let stats = Arc::clone(&stats);
+        let (sid, tok, source) = (session_id.clone(), token.clone(), cfg.source);
+        let peer_ctrl = (advert.control_node_id, Some(advert.control_addr));
+        let peer_media = (advert.media_node_id, Some(advert.media_addr));
+        rt.spawn(async move {
+            let res = async {
+                let (cs, ms) = host
+                    .establish(
+                        direction,
+                        &sid,
+                        &tok,
+                        peer_ctrl,
+                        peer_media,
+                        path,
+                        PINNED_LOOPBACK_LEG_DEADLINE,
+                    )
+                    .await?;
+                run_pinned_host_streamer(pinned_host_config(
+                    cs,
+                    ms,
+                    source,
+                    true,
+                    tele,
+                    shutdown_rx,
+                    stats,
+                ))
+                .await
+            }
+            .await;
+            host.close();
+            res
+        })
+    };
+    // Let the host dialer race a not-yet-armed late listener (exercises bounded retry).
+    if direction == ScreenDialDirection::HostDialsViewer {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let grant = ViewerSessionGrant {
+        session_id,
+        host_label: "loopback-host".to_owned(),
+        host_node_id: host.control.node_id().to_hex(),
+        host_media_node_id: Some(host.media.node_id().to_hex()),
+        pin_scheme: PinScheme::CertDerSha256V1,
+        direction,
+        permissions: ScreenPermission::Interactive,
+        control_candidates,
+        media_candidates,
+        session_binding_token: token,
+        expires_at_unix_s: future_unix_s(120),
+    };
+    let handshake_start_us = now_monotonic_us();
+    let handle = launch_pinned_viewer(cfg, &grant, transport, &viewer_tele, &sink)?;
+    let phase = drive_pinned_viewer_phase(
+        cfg,
+        &sink,
+        &handle,
+        &viewer_tele,
+        handshake_start_us,
+        cfg.duration_s,
+    );
+
+    // Host stops FIRST: it flushes and closes both legs so the viewer sees a clean EOF.
+    let _ = shutdown_tx.send(true);
+    let host_res = rt.block_on(async { tokio::time::timeout(Duration::from_secs(6), host_task).await });
+    let host_res = match host_res {
+        Ok(Ok(res)) => res,
+        Ok(Err(join)) => Err(format!("host task panicked: {join}")),
+        Err(_) => Err("host streamer did not exit within 6 s".to_owned()),
+    };
+    host.close();
+    let phase_value = phase.as_ref().copied().unwrap_or_default();
+    let viewer_finish = finish_pinned_viewer(
+        cfg,
+        &sink,
+        &handle,
+        viewer_tele,
+        &phase_value,
+        viewer_flight_tmp.as_deref(),
+    );
+    emit_host_session_meta(
+        &host_tele,
+        cfg,
+        &MetaTiming {
+            handshake_ms: phase_value.handshake_ms,
+            time_to_first_frame_ms: phase_value.time_to_first_frame_ms,
+            width: stats.width(),
+            height: stats.height(),
+        },
+    );
+    let host_flight_res = host_flight_tmp.as_deref().map(|p| {
+        host_tele
+            .dump_flight_recorder(p, "session_e2e_pinned_loopback_host")
+            .map(|_| ())
+    });
+    close_telemetry_hub(host_tele, "host");
+    drop(handle);
+
+    let cleanup = || {
+        for p in [Some(&host_trace_tmp), Some(&viewer_trace_tmp), host_flight_tmp.as_ref(), viewer_flight_tmp.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = fs::remove_file(p);
+        }
+    };
+    if let Err(e) = phase.and(host_res).and(viewer_finish) {
+        cleanup();
+        return Err(e);
+    }
+    if let Some(Err(e)) = host_flight_res {
+        cleanup();
+        return Err(e);
+    }
+
+    let host_events = analyze::load_trace_jsonl(&host_trace_tmp)?;
+    let viewer_events = analyze::load_trace_jsonl(&viewer_trace_tmp)?;
+    let scorecard = analyze::analyze_traces(&host_events, &viewer_events);
+
+    if let Some(ref trace_out) = cfg.trace_out {
+        merge_jsonl_files(&[&host_trace_tmp, &viewer_trace_tmp], trace_out)?;
+    }
+    if let Some(ref flight_out) = cfg.flight_out
+        && let (Some(hf), Some(vf)) = (&host_flight_tmp, &viewer_flight_tmp)
+    {
+        merge_jsonl_files(&[hf.as_path(), vf.as_path()], flight_out)?;
+    }
+    if let Some(ref sc_out) = cfg.scorecard_out {
+        write_scorecard(sc_out, &scorecard)?;
+    }
+    cleanup();
+
+    Ok(LoopbackRunOutcome {
+        scorecard,
+        inputs_sent: phase_value.drive.inputs_sent,
+        frames_received: sink.frames_received.load(Ordering::Relaxed),
+        frames_presented: sink.frames_presented.load(Ordering::Relaxed),
+        host_injected_inputs: stats.injected_events(),
+    })
+}
+
+/// Legacy unpinned local host + viewer loopback over real `ScreenShareHandle`.
+fn run_loopback_legacy(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, String> {
     let session_addr = match cfg.listen {
         Some(addr) => addr,
         None => alloc_loopback_port_pair()?,
@@ -670,7 +1907,7 @@ pub fn run_loopback(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, String
         std::thread::sleep(Duration::from_millis(15));
     }
 
-    let inputs_sent = drive_workload_inputs(&viewer_handle, &cfg.workload, cfg.duration_s)?;
+    let drive = drive_viewer_inputs(&viewer_handle, None, cfg, cfg.duration_s)?;
 
     // Allow final input/ReleaseAll to land on host, then stop host FIRST so all in-flight
     // video frames finish arriving, decoding, and calling `frame_presented` on viewer.
@@ -701,11 +1938,7 @@ pub fn run_loopback(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, String
         merge_jsonl_files(&[hf.as_path(), vf.as_path()], flight_out)?;
     }
     if let Some(ref sc_out) = cfg.scorecard_out {
-        ensure_parent_dir(sc_out)?;
-        let json = serde_json::to_string_pretty(&scorecard)
-            .map_err(|e| format!("failed to serialize scorecard: {e}"))?;
-        fs::write(sc_out, json)
-            .map_err(|e| format!("failed to write '{}': {e}", sc_out.display()))?;
+        write_scorecard(sc_out, &scorecard)?;
     }
 
     let _ = fs::remove_file(&host_trace_tmp);
@@ -719,14 +1952,219 @@ pub fn run_loopback(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, String
 
     Ok(LoopbackRunOutcome {
         scorecard,
-        inputs_sent,
+        inputs_sent: drive.inputs_sent,
         frames_received: viewer_sink.frames_received.load(Ordering::Relaxed),
         frames_presented: viewer_sink.frames_presented.load(Ordering::Relaxed),
         host_injected_inputs: host_sink.injected_inputs.load(Ordering::Relaxed),
     })
 }
 
+// ---------------------------------------------------------------------------
+// Remote two-node pinned roles (stdin/stdout rendezvous)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
+    let rt = build_runtime()?;
+    let _rt_guard = rt.enter();
+    let direction = cfg.direction();
+    let path = cfg.transport.path_kind();
+    let bind_ip = cfg.pinned_bind_ip();
+    let peer_ctrl_id = cfg
+        .peer_control_node_id
+        .ok_or_else(|| "--peer-control-node-id is required".to_owned())?;
+    let peer_media_id = cfg
+        .peer_media_node_id
+        .ok_or_else(|| "--peer-media-node-id is required".to_owned())?;
+    let session_id = cfg
+        .session_id
+        .clone()
+        .ok_or_else(|| "--session-id is required".to_owned())?;
+    let token = cfg
+        .binding_token
+        .clone()
+        .ok_or_else(|| "--binding-token is required".to_owned())?;
+
+    let host = PinnedHostPeers::bind(bind_ip, direction, path, peer_ctrl_id, peer_media_id)?;
+    let (ctrl_addr, media_addr) = host.local_addrs()?;
+    print_pinned_ready(
+        "host",
+        host.control.node_id(),
+        host.media.node_id(),
+        ctrl_addr,
+        media_addr,
+    )?;
+    eprintln!(
+        "session-e2e [host --pinned]: direction={}, transport={:?}, VO={ctrl_addr}, VI={media_addr}, source={}, duration={}s",
+        direction_slug(direction),
+        cfg.transport,
+        cfg.source.label(),
+        cfg.duration_s
+    );
+
+    let handshake_start_us = now_monotonic_us();
+    let legs = rt.block_on(host.establish(
+        direction,
+        &session_id,
+        &token,
+        (peer_ctrl_id, cfg.peer_control_addr),
+        (peer_media_id, cfg.peer_media_addr),
+        path,
+        PINNED_REMOTE_LEG_DEADLINE,
+    ));
+    let (cs, ms) = match legs {
+        Ok(v) => v,
+        Err(e) => {
+            host.close();
+            return Err(format!("host failed to bind both pinned legs: {e}"));
+        }
+    };
+    let handshake_ms = elapsed_ms_since_us(handshake_start_us, now_monotonic_us());
+
+    let tele = open_trace_hub(cfg.trace_out.as_deref())?;
+    let stats = Arc::new(PinnedHostStats::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = rt.spawn(run_pinned_host_streamer(pinned_host_config(
+        cs,
+        ms,
+        cfg.source,
+        cfg.source == HostSourceMode::Synthetic,
+        Arc::clone(&tele),
+        shutdown_rx,
+        Arc::clone(&stats),
+    )));
+
+    let started = wait_until(Duration::from_secs(30), || {
+        stats.frames_sent() >= 1 || task.is_finished()
+    }) && stats.frames_sent() >= 1;
+    let ttff_ms = elapsed_ms_since_us(handshake_start_us, now_monotonic_us());
+    if started {
+        let stream_until = Instant::now() + Duration::from_secs(cfg.duration_s);
+        while Instant::now() < stream_until && !task.is_finished() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let _ = shutdown_tx.send(true);
+    let res = rt.block_on(async { tokio::time::timeout(Duration::from_secs(6), task).await });
+    let res = match res {
+        Ok(Ok(r)) => r,
+        Ok(Err(join)) => Err(format!("host streamer panicked: {join}")),
+        Err(_) => Err("host streamer did not exit within 6 s".to_owned()),
+    };
+    host.close();
+
+    emit_host_session_meta(
+        &tele,
+        cfg,
+        &MetaTiming {
+            handshake_ms,
+            time_to_first_frame_ms: ttff_ms,
+            width: stats.width(),
+            height: stats.height(),
+        },
+    );
+    if let Some(ref flight_out) = cfg.flight_out {
+        ensure_parent_dir(flight_out)?;
+        tele.dump_flight_recorder(flight_out, "session_e2e_pinned_host")?;
+    }
+    close_telemetry_hub(tele, "host");
+
+    println!(
+        "session-e2e [host --pinned] summary: frames_sent={}, injected_inputs={}, oversized_drops={}, bitrate_kbps={}, handshake_ms={handshake_ms:.1}",
+        stats.frames_sent(),
+        stats.injected_events(),
+        stats.oversized_datagram_drops(),
+        stats.bitrate_kbps(),
+    );
+    if let Some(ref p) = cfg.trace_out {
+        println!("  trace_out:  {}", p.display());
+    }
+    if !started {
+        return Err("host never sent a video frame within 30 s".to_owned());
+    }
+    res.map(|()| 0)
+}
+
+fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
+    let rt = build_runtime()?;
+    let direction = cfg.direction();
+
+    let sink = HeadlessSessionSink::new_viewer(cfg.readback_mode);
+    #[cfg(feature = "gpu-bench")]
+    let sink = if cfg.wants_gpu_readback() { sink.with_gpu(&rt) } else { sink };
+    let sink = Arc::new(sink);
+
+    let _rt_guard = rt.enter();
+    let (transport, advert) = PinnedViewerTransport::bind_for_direction(cfg.pinned_bind_ip(), direction)
+        .map_err(|e| format!("bind pinned viewer legs: {e}"))?;
+    print_pinned_ready(
+        "viewer",
+        advert.control_node_id,
+        advert.media_node_id,
+        advert.control_addr,
+        advert.media_addr,
+    )?;
+    let grant = read_grant_from_stdin()?;
+    if grant.direction != direction {
+        return Err(format!(
+            "grant direction {:?} does not match --direction {}",
+            grant.direction,
+            direction_slug(direction)
+        ));
+    }
+
+    let tele = open_trace_hub(cfg.trace_out.as_deref())?;
+    eprintln!(
+        "session-e2e [viewer --pinned]: direction={}, session={}, workload={}, duration={}s, readback={}, null_decoder={}",
+        direction_slug(direction),
+        grant.session_id,
+        cfg.workload,
+        cfg.duration_s,
+        cfg.readback_mode.as_str(),
+        cfg.use_null_decoder()
+    );
+    let handshake_start_us = now_monotonic_us();
+    let handle = launch_pinned_viewer(cfg, &grant, transport, &tele, &sink)?;
+    // Leave a clean tail while the host is still streaming for hover settle + golden frame.
+    let workload_dur = cfg.duration_s.saturating_sub(1).max(1);
+    let phase = drive_pinned_viewer_phase(cfg, &sink, &handle, &tele, handshake_start_us, workload_dur);
+    let phase_value = phase.as_ref().copied().unwrap_or_default();
+    let finish = finish_pinned_viewer(cfg, &sink, &handle, tele, &phase_value, cfg.flight_out.as_deref());
+    drop(handle);
+
+    let fps = f64::from_bits(sink.last_fps_bits.load(Ordering::Relaxed));
+    let mbps = f64::from_bits(sink.last_mbps_bits.load(Ordering::Relaxed));
+    let rtt_ms = f64::from_bits(sink.last_rtt_bits.load(Ordering::Relaxed));
+    println!(
+        "session-e2e [viewer --pinned] summary: frames_rx={}, frames_presented={}, drops={}, inputs_sent={}, hover_stimuli={}, echoed_seq={}, handshake_ms={:.1}, ttff_ms={:.1}, readback_overhead_us={}, visual_psnr_db={}, fps={fps:.1}, mbps={mbps:.2}, rtt={rtt_ms:.2}ms",
+        sink.frames_received.load(Ordering::Relaxed),
+        sink.frames_presented.load(Ordering::Relaxed),
+        sink.drops.load(Ordering::Relaxed),
+        phase_value.drive.inputs_sent,
+        phase_value.drive.hover_stimuli,
+        sink.last_echoed_input_seq.load(Ordering::Relaxed),
+        phase_value.handshake_ms,
+        phase_value.time_to_first_frame_ms,
+        sink.readback_overhead_us.load(Ordering::Relaxed),
+        sink.visual_score()
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{:.2}", v.psnr_db)),
+    );
+    if let Some(ref p) = cfg.trace_out {
+        println!("  trace_out:  {}", p.display());
+    }
+    phase?;
+    finish?;
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy unpinned remote roles
+// ---------------------------------------------------------------------------
+
 fn run_host_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
+    if cfg.pinned {
+        return run_host_role_pinned(cfg);
+    }
     let dummy_listen = alloc_loopback_port_pair()?;
     let mut session_cfg = SessionConfig::new(dummy_listen);
     session_cfg.initial_host_source = cfg.source;
@@ -811,6 +2249,9 @@ fn run_host_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
 }
 
 fn run_viewer_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
+    if cfg.pinned {
+        return run_viewer_role_pinned(cfg);
+    }
     let (listen_addr, endpoint_desc) = if cfg.viewer_dials_host {
         let dial = cfg
             .dial
@@ -868,7 +2309,7 @@ fn run_viewer_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
         return Err("viewer timed out waiting for peer connection".to_owned());
     }
 
-    let inputs_sent = drive_workload_inputs(&handle, &cfg.workload, cfg.duration_s)?;
+    let drive = drive_viewer_inputs(&handle, None, cfg, cfg.duration_s)?;
     std::thread::sleep(Duration::from_millis(150));
 
     if let Some(ref flight_out) = cfg.flight_out {
@@ -888,7 +2329,7 @@ fn run_viewer_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
         sink.frames_received.load(Ordering::Relaxed),
         sink.frames_presented.load(Ordering::Relaxed),
         sink.drops.load(Ordering::Relaxed),
-        inputs_sent,
+        drive.inputs_sent,
         sink.last_echoed_input_seq.load(Ordering::Relaxed),
         sink.cursor_updates.load(Ordering::Relaxed),
         fps,
@@ -906,7 +2347,8 @@ fn run_viewer_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
 
 /// CLI entrypoint for `plugged-in-bench session-e2e`.
 ///
-/// Returns `Ok(0)` on PASS, `Ok(1)` on `TELEMETRY_GAP` or `stuck_keys > 0`, or `Err(msg)` on usage/IO errors.
+/// Returns `Ok(0)` on PASS, `Ok(1)` on `TELEMETRY_GAP`, `stuck_keys > 0`, or hover wrong
+/// matches, or `Err(msg)` on usage/IO errors.
 pub fn run_session_e2e_cli(args: &[String]) -> Result<i32, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
@@ -917,7 +2359,9 @@ pub fn run_session_e2e_cli(args: &[String]) -> Result<i32, String> {
         SessionRoleMode::Loopback => {
             let outcome = run_loopback(&cfg)?;
             println!(
-                "session-e2e [loopback]: source={}, workload={}, duration={}s, null_decoder={}",
+                "session-e2e [loopback{}]: direction={}, source={}, workload={}, duration={}s, null_decoder={}",
+                if cfg.pinned { " --pinned" } else { "" },
+                direction_slug(cfg.direction()),
                 cfg.source.label(),
                 cfg.workload,
                 cfg.duration_s,
@@ -931,7 +2375,13 @@ pub fn run_session_e2e_cli(args: &[String]) -> Result<i32, String> {
                 outcome.host_injected_inputs,
             );
             print!("{}", analyze::format_scorecard_report(&outcome.scorecard));
-            let failed = outcome.scorecard.telemetry_gap || outcome.scorecard.stuck_keys > 0;
+            let hover_wrong = outcome
+                .scorecard
+                .hover_oracle
+                .as_ref()
+                .is_some_and(|h| h.wrong_matches > 0);
+            let failed =
+                outcome.scorecard.telemetry_gap || outcome.scorecard.stuck_keys > 0 || hover_wrong;
             println!("Verdict: {}", if failed { "FAIL" } else { "PASS" });
             Ok(i32::from(failed))
         }
@@ -973,6 +2423,7 @@ mod tests {
         assert_eq!(cfg.workload, "rapid_mouse_sweep");
         assert_eq!(cfg.duration_s, 3);
         assert!(cfg.null_decoder);
+        assert!(!cfg.pinned, "pinned custody is opt-in for backward compatibility");
         assert_eq!(cfg.trace_out, Some(PathBuf::from("/tmp/test.trace.jsonl")));
         assert_eq!(cfg.flight_out, Some(PathBuf::from("/tmp/test.flight.jsonl")));
         assert_eq!(
@@ -992,6 +2443,7 @@ mod tests {
         .expect("parse host viewer-dials-host");
         assert_eq!(host_vdh.role, SessionRoleMode::Host);
         assert!(host_vdh.viewer_dials_host);
+        assert_eq!(host_vdh.direction(), ScreenDialDirection::ViewerDialsHost);
         assert_eq!(host_vdh.source, HostSourceMode::Display);
 
         let viewer_vdh = SessionE2eConfig::parse(&to_args(&[
@@ -1034,21 +2486,108 @@ mod tests {
     }
 
     #[test]
+    fn session_e2e_cli_parsing_pinned_flags() {
+        let ctrl = "a".repeat(64);
+        let media = "b".repeat(64);
+        let tok = "0123456789abcdef0123456789abcdef";
+        let host = SessionE2eConfig::parse(&to_args(&[
+            "--role",
+            "host",
+            "--pinned",
+            "--direction",
+            "host-dials-viewer",
+            "--transport",
+            "tailscale",
+            "--bind-ip",
+            "0.0.0.0",
+            "--session-id",
+            "scr-bench-1",
+            "--binding-token",
+            tok,
+            "--peer-control-node-id",
+            &ctrl,
+            "--peer-media-node-id",
+            &media,
+            "--peer-control-addr",
+            "100.64.0.2:41000",
+            "--peer-media-addr",
+            "100.64.0.2:41001",
+        ]))
+        .expect("parse pinned host");
+        assert!(host.pinned);
+        assert_eq!(host.direction(), ScreenDialDirection::HostDialsViewer);
+        assert_eq!(host.transport, PinnedTransportKind::Tailscale);
+        assert_eq!(host.transport.path_kind(), PathKind::Tailscale);
+        assert_eq!(host.transport.network_path(), NetworkPath::TailscaleDirect);
+        assert_eq!(host.binding_token.as_deref(), Some(tok));
+        assert_eq!(host.peer_media_addr, Some("100.64.0.2:41001".parse().expect("addr")));
+
+        let viewer = SessionE2eConfig::parse(&to_args(&[
+            "--role",
+            "viewer",
+            "--pinned",
+            "--direction",
+            "viewer-dials-host",
+            "--workload",
+            "hover_to_highlight",
+            "--readback-mode",
+            "periodic_golden",
+            "--hover-interval-ms",
+            "120",
+            "--hover-timeout-ms",
+            "300",
+        ]))
+        .expect("parse pinned viewer");
+        assert_eq!(viewer.workload, HOVER_WORKLOAD);
+        assert_eq!(viewer.readback_mode, ReadbackMode::PeriodicGolden);
+        assert_eq!(viewer.hover_interval_ms, 120);
+        assert!((viewer.hover_timeout_ms - 300.0).abs() < f64::EPSILON);
+        assert_eq!(viewer.pinned_bind_ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+        // Pinned host without session material fails closed.
+        assert!(
+            SessionE2eConfig::parse(&to_args(&["--role", "host", "--pinned", "--direction", "viewer-dials-host"]))
+                .is_err()
+        );
+        // HostDialsViewer host needs both viewer addrs.
+        assert!(
+            SessionE2eConfig::parse(&to_args(&[
+                "--role",
+                "host",
+                "--pinned",
+                "--direction",
+                "host-dials-viewer",
+                "--session-id",
+                "s",
+                "--binding-token",
+                tok,
+                "--peer-control-node-id",
+                &ctrl,
+                "--peer-media-node-id",
+                &media,
+            ]))
+            .is_err()
+        );
+        assert!(SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--binding-token", "ABC"])).is_err());
+        assert!(
+            SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--peer-control-node-id", "zz"]))
+                .is_err()
+        );
+        assert!(SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--readback-mode", "always"])).is_err());
+        assert!(SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--direction", "sideways"])).is_err());
+    }
+
+    #[test]
     fn session_e2e_short_synthetic_loopback_passes_scorecard() {
         let flight_path = unique_temp_trace_path("unit-flight");
         let sc_path = unique_temp_trace_path("unit-scorecard");
         let cfg = SessionE2eConfig {
-            role: SessionRoleMode::Loopback,
-            listen: None,
-            dial: None,
-            viewer_dials_host: false,
-            source: HostSourceMode::Synthetic,
             workload: "burst_scroll_and_type".to_owned(),
             duration_s: 1,
-            trace_out: None,
             flight_out: Some(flight_path.clone()),
             scorecard_out: Some(sc_path.clone()),
             null_decoder: true,
+            ..SessionE2eConfig::new(SessionRoleMode::Loopback)
         };
 
         let outcome = run_loopback(&cfg).expect("short synthetic loopback");
@@ -1076,5 +2615,45 @@ mod tests {
 
         let _ = fs::remove_file(flight_path);
         let _ = fs::remove_file(sc_path);
+    }
+
+    fn assert_pinned_hover_loopback(direction: ScreenDialDirection) {
+        let cfg = SessionE2eConfig {
+            pinned: true,
+            viewer_dials_host: direction == ScreenDialDirection::ViewerDialsHost,
+            workload: HOVER_WORKLOAD.to_owned(),
+            duration_s: 2,
+            null_decoder: true,
+            ..SessionE2eConfig::new(SessionRoleMode::Loopback)
+        };
+        let outcome = run_loopback(&cfg).expect("pinned hover loopback");
+        let sc = &outcome.scorecard;
+        assert!(
+            outcome.frames_received >= 5,
+            "expected >= 5 pinned frames, got {}",
+            outcome.frames_received
+        );
+        assert_eq!(sc.stuck_keys, 0, "0 stuck keys after balanced key probe");
+        assert!(!sc.telemetry_gap, "unexpected TELEMETRY_GAP: {:?}", sc.gap_reasons);
+        let hover = sc.hover_oracle.as_ref().expect("hover oracle report");
+        assert_eq!(hover.wrong_matches, 0, "{hover:?}");
+        assert!(hover.stimuli_sent >= 5, "{hover:?}");
+        assert!(hover.matched >= 1, "{hover:?}");
+        assert_eq!(sc.network_path, NetworkPath::DirectLan);
+        assert!(sc.handshake_ms.is_some(), "viewer SessionMeta handshake_ms");
+        let env = sc.env_state.as_ref().expect("env_state from SessionMeta tags");
+        assert!(env.foreground);
+        assert_eq!(env.readback_mode, ReadbackMode::FinalFrameOnly);
+        assert!(outcome.host_injected_inputs >= 1, "host injected pinned PIIN input");
+    }
+
+    #[test]
+    fn session_e2e_pinned_viewer_dials_host_loopback_passes_hover_and_zero_gaps() {
+        assert_pinned_hover_loopback(ScreenDialDirection::ViewerDialsHost);
+    }
+
+    #[test]
+    fn session_e2e_pinned_host_dials_viewer_loopback_passes_hover_and_zero_gaps() {
+        assert_pinned_hover_loopback(ScreenDialDirection::HostDialsViewer);
     }
 }

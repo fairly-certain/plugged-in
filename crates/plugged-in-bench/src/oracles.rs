@@ -1,10 +1,14 @@
-//! Closed-loop input-to-display (`MouseReactiveTestCard`), real-content Golden-Pair
-//! SSIM/PSNR/chroma oracle (`compare_golden_pair`), and extensible §5 workload registry
-//! for `plugged-in-bench`.
+//! Closed-loop input-to-display (`MouseReactiveTestCard`), unique-ID hover-to-highlight oracle
+//! (`HoverHighlightCard`, `HoverOracle`), numbered-movie continuity oracle, real-content
+//! Golden-Pair SSIM/PSNR/chroma oracle (`compare_golden_pair`), separate static colour/text vs
+//! motion/cadence scoring, environment (`EnvState`) probes, and the extensible §5 workload
+//! registry for `plugged-in-bench`.
 #![allow(dead_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use plugged_in_media::{
-    BARCODE_HEIGHT, COLOR_BARS, Nv12Buffer, rgba_to_nv12_bt709_full,
+    BARCODE_HEIGHT, COLOR_BARS, Nv12Buffer, rgba_to_nv12_bt709_full, verify_rendered_rgba,
 };
 use serde::{Deserialize, Serialize};
 
@@ -87,8 +91,13 @@ fn crc8_stamp(stamp: ReactiveFrameStamp) -> u8 {
         (stamp.last_input_seq_low16 & 0xFF) as u8,
         (stamp.last_input_seq_low16 >> 8) as u8,
     ];
-    let mut crc: u8 = 0xA5;
-    for b in bytes {
+    crc8_with_init(&bytes, 0xA5)
+}
+
+/// CRC-8 (poly `0x07`, MSB-first) with a caller-chosen init so distinct strips never cross-decode.
+fn crc8_with_init(bytes: &[u8], init: u8) -> u8 {
+    let mut crc: u8 = init;
+    for &b in bytes {
         crc ^= b;
         for _ in 0..8 {
             if (crc & 0x80) != 0 {
@@ -115,6 +124,97 @@ fn stamp_to_bits(stamp: ReactiveFrameStamp) -> [bool; REACTIVE_TOTAL_BITS] {
     }
     bits[60..64].copy_from_slice(&TRAILER);
     bits
+}
+
+/// Paint a 64-bit 2×32 strip of 8×8 solid-luma cells at `(REACTIVE_STRIP_X, y0)` surrounded by a
+/// 2 px dark guard band.
+fn paint_strip_bits(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    y0: u32,
+    bits: &[bool; REACTIVE_TOTAL_BITS],
+) {
+    let mut fill = |x: u32, y: u32, v: u8| {
+        if x < width && y < height {
+            let off = ((y * width + x) * 4) as usize;
+            rgba[off] = v;
+            rgba[off + 1] = v;
+            rgba[off + 2] = v;
+            rgba[off + 3] = 255;
+        }
+    };
+    let strip_w = REACTIVE_COLS * REACTIVE_BLOCK_PX;
+    let strip_h = REACTIVE_ROWS * REACTIVE_BLOCK_PX;
+    for y in y0.saturating_sub(2)..(y0 + strip_h + 2).min(height) {
+        for x in REACTIVE_STRIP_X.saturating_sub(2)..(REACTIVE_STRIP_X + strip_w + 2).min(width) {
+            fill(x, y, 12);
+        }
+    }
+    for (bit_idx, &bit_on) in bits.iter().enumerate() {
+        let row = (bit_idx as u32) / REACTIVE_COLS;
+        let col = (bit_idx as u32) % REACTIVE_COLS;
+        let bx = REACTIVE_STRIP_X + col * REACTIVE_BLOCK_PX;
+        let by = y0 + row * REACTIVE_BLOCK_PX;
+        let v = if bit_on { 240 } else { 16 };
+        for y in by..(by + REACTIVE_BLOCK_PX) {
+            for x in bx..(bx + REACTIVE_BLOCK_PX) {
+                fill(x, y, v);
+            }
+        }
+    }
+}
+
+/// Sample a 64-bit strip at `(REACTIVE_STRIP_X, y0)`: averages the inner 4×4 core of each 8×8
+/// block (immune to HEVC deblocking ringing), calibrates an adaptive luma threshold from the
+/// preamble/trailer cells, and verifies both calibration markers.
+fn sample_strip_bits(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    y0: u32,
+) -> Option<[bool; REACTIVE_TOTAL_BITS]> {
+    let min_w = REACTIVE_STRIP_X + REACTIVE_COLS * REACTIVE_BLOCK_PX;
+    let min_h = y0 + REACTIVE_ROWS * REACTIVE_BLOCK_PX;
+    if width < min_w || height < min_h || rgba.len() < (width as usize * height as usize * 4) {
+        return None;
+    }
+
+    let mut lumas = [0.0f64; REACTIVE_TOTAL_BITS];
+    for (bit_idx, luma_slot) in lumas.iter_mut().enumerate() {
+        let row = (bit_idx as u32) / REACTIVE_COLS;
+        let col = (bit_idx as u32) % REACTIVE_COLS;
+        let bx = REACTIVE_STRIP_X + col * REACTIVE_BLOCK_PX;
+        let by = y0 + row * REACTIVE_BLOCK_PX;
+        let mut sum_y = 0.0f64;
+        for y in (by + 2)..(by + REACTIVE_BLOCK_PX - 2) {
+            for x in (bx + 2)..(bx + REACTIVE_BLOCK_PX - 2) {
+                let off = ((y * width + x) * 4) as usize;
+                let r = rgba[off] as f64;
+                let g = rgba[off + 1] as f64;
+                let b = rgba[off + 2] as f64;
+                sum_y += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            }
+        }
+        *luma_slot = sum_y / 16.0;
+    }
+
+    // Calibrate white/black reference levels from preamble [1,0,1,0] and trailer [0,1,0,1].
+    let cal_high = (lumas[0] + lumas[2] + lumas[61] + lumas[63]) * 0.25;
+    let cal_low = (lumas[1] + lumas[3] + lumas[60] + lumas[62]) * 0.25;
+    if cal_high - cal_low < 60.0 {
+        return None;
+    }
+    let threshold = (cal_high + cal_low) * 0.5;
+
+    let mut bits = [false; REACTIVE_TOTAL_BITS];
+    for (bit, &luma) in bits.iter_mut().zip(lumas.iter()) {
+        *bit = luma >= threshold;
+    }
+    if bits[..4] != PREAMBLE || bits[60..64] != TRAILER {
+        return None;
+    }
+    Some(bits)
 }
 
 /// Pure-Rust Tier-B1 synthetic test-card generator that stamps a high-contrast target box at
@@ -154,6 +254,18 @@ impl MouseReactiveTestCard {
     /// 4. 8×8 solid-luma reactive header strip encoding `(cursor_x_q16, cursor_y_q16, last_input_seq_low16)`
     #[must_use]
     pub fn render_rgba(self, frame_id: u32, stamp: ReactiveFrameStamp) -> Vec<u8> {
+        self.render_rgba_with_overlay(frame_id, stamp, |_| {})
+    }
+
+    /// Render the Tier-B1 card, invoking `overlay` on the RGBA buffer after the background and
+    /// color bars are drawn but before the target box, barcode and header strip are stamped, so
+    /// metadata bands and the cursor target always stay on top of any overlay content.
+    fn render_rgba_with_overlay(
+        self,
+        frame_id: u32,
+        stamp: ReactiveFrameStamp,
+        overlay: impl FnOnce(&mut [u8]),
+    ) -> Vec<u8> {
         let w = self.width;
         let h = self.height;
         let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -194,6 +306,9 @@ impl MouseReactiveTestCard {
                 }
             }
         }
+
+        // 1b. Caller overlay (e.g. hover zones + crisp text grid for `HoverHighlightCard`).
+        overlay(&mut rgba);
 
         // 2. High-contrast target box at `(cx, cy)` (magenta/white 32×32 box with dark halo).
         // Rendered before top barcode & reactive header strip so metadata bands are never corrupted.
@@ -244,29 +359,9 @@ impl MouseReactiveTestCard {
             }
         }
 
-        // 4. Stamp reactive 64-bit header strip LAST so cursor target box never corrupts bits.
-        // Surround with a 2 px dark guard band for clean DCT edges.
-        let strip_w = REACTIVE_COLS * REACTIVE_BLOCK_PX;
-        let strip_h = REACTIVE_ROWS * REACTIVE_BLOCK_PX;
-        for y in REACTIVE_STRIP_Y.saturating_sub(2)..(REACTIVE_STRIP_Y + strip_h + 2).min(h) {
-            for x in REACTIVE_STRIP_X.saturating_sub(2)..(REACTIVE_STRIP_X + strip_w + 2).min(w) {
-                set_px(&mut rgba, x, y, 12, 12, 12);
-            }
-        }
-
-        let bits = stamp_to_bits(stamp);
-        for (bit_idx, &bit_on) in bits.iter().enumerate() {
-            let row = (bit_idx as u32) / REACTIVE_COLS;
-            let col = (bit_idx as u32) % REACTIVE_COLS;
-            let x0 = REACTIVE_STRIP_X + col * REACTIVE_BLOCK_PX;
-            let y0 = REACTIVE_STRIP_Y + row * REACTIVE_BLOCK_PX;
-            let v = if bit_on { 240 } else { 16 };
-            for y in y0..(y0 + REACTIVE_BLOCK_PX) {
-                for x in x0..(x0 + REACTIVE_BLOCK_PX) {
-                    set_px(&mut rgba, x, y, v, v, v);
-                }
-            }
-        }
+        // 4. Stamp reactive 64-bit header strip LAST so cursor target box never corrupts bits
+        // (painted with a 2 px dark guard band for clean DCT edges).
+        paint_strip_bits(&mut rgba, w, h, REACTIVE_STRIP_Y, &stamp_to_bits(stamp));
 
         rgba
     }
@@ -291,49 +386,7 @@ pub fn decode_reactive_header(
     width: u32,
     height: u32,
 ) -> Option<ReactiveFrameStamp> {
-    let min_w = REACTIVE_STRIP_X + REACTIVE_COLS * REACTIVE_BLOCK_PX;
-    let min_h = REACTIVE_STRIP_Y + REACTIVE_ROWS * REACTIVE_BLOCK_PX;
-    if width < min_w || height < min_h || rgba.len() < (width as usize * height as usize * 4) {
-        return None;
-    }
-
-    let mut lumas = [0.0f64; REACTIVE_TOTAL_BITS];
-    for (bit_idx, luma_slot) in lumas.iter_mut().enumerate() {
-        let row = (bit_idx as u32) / REACTIVE_COLS;
-        let col = (bit_idx as u32) % REACTIVE_COLS;
-        let x0 = REACTIVE_STRIP_X + col * REACTIVE_BLOCK_PX;
-        let y0 = REACTIVE_STRIP_Y + row * REACTIVE_BLOCK_PX;
-
-        // Average inner 4×4 pixels (inset by 2 px on every edge).
-        let mut sum_y = 0.0f64;
-        for y in (y0 + 2)..(y0 + REACTIVE_BLOCK_PX - 2) {
-            for x in (x0 + 2)..(x0 + REACTIVE_BLOCK_PX - 2) {
-                let off = ((y * width + x) * 4) as usize;
-                let r = rgba[off] as f64;
-                let g = rgba[off + 1] as f64;
-                let b = rgba[off + 2] as f64;
-                sum_y += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            }
-        }
-        *luma_slot = sum_y / 16.0;
-    }
-
-    // Calibrate white/black reference levels from preamble [1,0,1,0] and trailer [0,1,0,1].
-    let cal_high = (lumas[0] + lumas[2] + lumas[61] + lumas[63]) * 0.25;
-    let cal_low = (lumas[1] + lumas[3] + lumas[60] + lumas[62]) * 0.25;
-    if cal_high - cal_low < 60.0 {
-        return None;
-    }
-    let threshold = (cal_high + cal_low) * 0.5;
-
-    let mut bits = [false; REACTIVE_TOTAL_BITS];
-    for i in 0..REACTIVE_TOTAL_BITS {
-        bits[i] = lumas[i] >= threshold;
-    }
-
-    if bits[..4] != PREAMBLE || bits[60..64] != TRAILER {
-        return None;
-    }
+    let bits = sample_strip_bits(rgba, width, height, REACTIVE_STRIP_Y)?;
 
     let mut cursor_x_q16 = 0u16;
     let mut cursor_y_q16 = 0u16;
@@ -578,6 +631,950 @@ pub fn compare_golden_pair(
         mean_chroma_delta,
         passes_lan_gate,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Unique-ID Hover-to-Highlight Card (Tier B1+): 32-bit stimulus strip + 16 target zones
+// ---------------------------------------------------------------------------
+
+/// Top-left Y origin of the 64-bit unique-stimulus strip (directly below the reactive header
+/// strip, sharing its X origin, 8×8 cell geometry and calibration preamble/trailer).
+pub const UNIQUE_STIMULUS_STRIP_Y: u32 =
+    REACTIVE_STRIP_Y + REACTIVE_ROWS * REACTIVE_BLOCK_PX + 8;
+
+/// CRC-8 init for the unique-stimulus strip (distinct from the reactive header's `0xA5`).
+const UNIQUE_STRIP_CRC_INIT: u8 = 0x5A;
+
+/// Number of distinct, non-overlapping high-contrast hover target zones (`4 × 4` grid).
+pub const HOVER_ZONE_COUNT: u16 = 16;
+/// Columns in the hover zone grid.
+pub const HOVER_ZONE_COLS: u16 = 4;
+/// Rows in the hover zone grid.
+pub const HOVER_ZONE_ROWS: u16 = 4;
+
+/// Normalized hover-zone grid bounds. The band sits below every metadata strip and above the
+/// bottom color bars on every supported (`>= 320×240`) card size.
+const HOVER_ZONE_X0_NORM: f32 = 0.0625;
+const HOVER_ZONE_X1_NORM: f32 = 0.9375;
+const HOVER_ZONE_Y0_NORM: f32 = 0.45;
+const HOVER_ZONE_Y1_NORM: f32 = 0.85;
+/// Pixel inset applied on every side of each zone so neighbouring zones never touch.
+const HOVER_ZONE_INSET_PX: u32 = 3;
+
+/// Highlight fill colour (amber) rendered inside the zone targeted by the active stimulus.
+pub const HOVER_HIGHLIGHT_RGB: (u8, u8, u8) = (250, 210, 20);
+
+/// Decoded or encoded unique hover stimulus stamp (`32-bit stimulus_id + 16-bit target_zone`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UniqueStimulusStamp {
+    /// Unique, strictly increasing stimulus ID (`0` = no stimulus applied yet).
+    pub stimulus_id: u32,
+    /// Target hover zone (`0..HOVER_ZONE_COUNT`).
+    pub target_zone: u16,
+}
+
+fn unique_stamp_crc(stamp: UniqueStimulusStamp) -> u8 {
+    let id = stamp.stimulus_id.to_le_bytes();
+    let zone = stamp.target_zone.to_le_bytes();
+    crc8_with_init(
+        &[id[0], id[1], id[2], id[3], zone[0], zone[1]],
+        UNIQUE_STRIP_CRC_INIT,
+    )
+}
+
+/// Bit layout (64 bits): preamble `[1,0,1,0]` · `stimulus_id` 32 bits LSB-first ·
+/// `target_zone` 16 bits LSB-first · CRC-8 · trailer `[0,1,0,1]`.
+fn unique_stamp_to_bits(stamp: UniqueStimulusStamp) -> [bool; REACTIVE_TOTAL_BITS] {
+    let mut bits = [false; REACTIVE_TOTAL_BITS];
+    bits[..4].copy_from_slice(&PREAMBLE);
+    for i in 0..32 {
+        bits[4 + i] = ((stamp.stimulus_id >> i) & 1) != 0;
+    }
+    for i in 0..16 {
+        bits[36 + i] = ((stamp.target_zone >> i) & 1) != 0;
+    }
+    let crc = unique_stamp_crc(stamp);
+    for i in 0..8 {
+        bits[52 + i] = ((crc >> i) & 1) != 0;
+    }
+    bits[60..64].copy_from_slice(&TRAILER);
+    bits
+}
+
+/// Stamp the 64-bit unique-stimulus strip into an RGBA8 frame at [`UNIQUE_STIMULUS_STRIP_Y`].
+pub fn encode_unique_stimulus_strip(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    stamp: UniqueStimulusStamp,
+) -> Result<(), String> {
+    let min_w = REACTIVE_STRIP_X + REACTIVE_COLS * REACTIVE_BLOCK_PX + 2;
+    let min_h = UNIQUE_STIMULUS_STRIP_Y + REACTIVE_ROWS * REACTIVE_BLOCK_PX + 2;
+    if width < min_w || height < min_h {
+        return Err(format!(
+            "unique stimulus strip needs >= {min_w}x{min_h}, got {width}x{height}"
+        ));
+    }
+    if rgba.len() < (width as usize) * (height as usize) * 4 {
+        return Err("RGBA buffer shorter than width*height*4".to_owned());
+    }
+    paint_strip_bits(
+        rgba,
+        width,
+        height,
+        UNIQUE_STIMULUS_STRIP_Y,
+        &unique_stamp_to_bits(stamp),
+    );
+    Ok(())
+}
+
+/// Decode the 64-bit unique-stimulus strip (calibration markers + CRC-8 verified).
+#[must_use]
+pub fn decode_unique_stimulus_strip(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<UniqueStimulusStamp> {
+    let bits = sample_strip_bits(rgba, width, height, UNIQUE_STIMULUS_STRIP_Y)?;
+    let mut stimulus_id = 0u32;
+    for i in 0..32 {
+        if bits[4 + i] {
+            stimulus_id |= 1u32 << i;
+        }
+    }
+    let mut target_zone = 0u16;
+    for i in 0..16 {
+        if bits[36 + i] {
+            target_zone |= 1u16 << i;
+        }
+    }
+    let mut rx_crc = 0u8;
+    for i in 0..8 {
+        if bits[52 + i] {
+            rx_crc |= 1u8 << i;
+        }
+    }
+    let stamp = UniqueStimulusStamp {
+        stimulus_id,
+        target_zone,
+    };
+    (unique_stamp_crc(stamp) == rx_crc).then_some(stamp)
+}
+
+/// Normalized `(x, y)` center of hover `zone` (wraps modulo [`HOVER_ZONE_COUNT`]).
+#[must_use]
+pub fn hover_zone_center_norm(zone: u16) -> (f32, f32) {
+    let z = zone % HOVER_ZONE_COUNT;
+    let col = f32::from(z % HOVER_ZONE_COLS);
+    let row = f32::from(z / HOVER_ZONE_COLS);
+    let cw = (HOVER_ZONE_X1_NORM - HOVER_ZONE_X0_NORM) / f32::from(HOVER_ZONE_COLS);
+    let ch = (HOVER_ZONE_Y1_NORM - HOVER_ZONE_Y0_NORM) / f32::from(HOVER_ZONE_ROWS);
+    (
+        HOVER_ZONE_X0_NORM + (col + 0.5) * cw,
+        HOVER_ZONE_Y0_NORM + (row + 0.5) * ch,
+    )
+}
+
+/// Pixel rectangle `(x0, y0, x1, y1)` (exclusive upper bounds) of hover `zone` on a
+/// `width × height` card. Neighbouring zones never overlap (`2 × 3 px` gutter).
+#[must_use]
+pub fn hover_zone_rect_px(zone: u16, width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let z = zone % HOVER_ZONE_COUNT;
+    let col = f32::from(z % HOVER_ZONE_COLS);
+    let row = f32::from(z / HOVER_ZONE_COLS);
+    let cw = (HOVER_ZONE_X1_NORM - HOVER_ZONE_X0_NORM) / f32::from(HOVER_ZONE_COLS);
+    let ch = (HOVER_ZONE_Y1_NORM - HOVER_ZONE_Y0_NORM) / f32::from(HOVER_ZONE_ROWS);
+    let px = |n: f32, dim: u32| (n * dim as f32).round() as u32;
+    let x0 = px(HOVER_ZONE_X0_NORM + col * cw, width) + HOVER_ZONE_INSET_PX;
+    let x1 = px(HOVER_ZONE_X0_NORM + (col + 1.0) * cw, width).saturating_sub(HOVER_ZONE_INSET_PX);
+    let y0 = px(HOVER_ZONE_Y0_NORM + row * ch, height) + HOVER_ZONE_INSET_PX;
+    let y1 = px(HOVER_ZONE_Y0_NORM + (row + 1.0) * ch, height).saturating_sub(HOVER_ZONE_INSET_PX);
+    (x0, y0, x1.max(x0), y1.max(y0))
+}
+
+/// Clean-room 3×5 digit bitmaps (`row`-major, 3 LSBs per row, MSB = leftmost pixel).
+const DIGITS_3X5: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b111, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b010, 0b010, 0b010],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+
+fn fill_rect(rgba: &mut [u8], width: u32, height: u32, rect: (u32, u32, u32, u32), rgb: (u8, u8, u8)) {
+    let (x0, y0, x1, y1) = rect;
+    for y in y0..y1.min(height) {
+        for x in x0..x1.min(width) {
+            let off = ((y * width + x) * 4) as usize;
+            rgba[off] = rgb.0;
+            rgba[off + 1] = rgb.1;
+            rgba[off + 2] = rgb.2;
+            rgba[off + 3] = 255;
+        }
+    }
+}
+
+/// Draw the 16 hover zones as a crisp, high-contrast text grid: 2 px light outlines, dark
+/// bodies, and a two-digit zone label rendered with hard 1-px-aligned glyph edges. The zone
+/// targeted by `highlight` is filled with [`HOVER_HIGHLIGHT_RGB`] and labelled in black.
+fn draw_hover_zone_grid(rgba: &mut [u8], width: u32, height: u32, highlight: Option<u16>) {
+    let scale = if height >= 720 { 4 } else { 2 };
+    for zone in 0..HOVER_ZONE_COUNT {
+        let (x0, y0, x1, y1) = hover_zone_rect_px(zone, width, height);
+        if x1 <= x0 + 4 || y1 <= y0 + 4 {
+            continue;
+        }
+        let lit = highlight == Some(zone);
+        fill_rect(rgba, width, height, (x0, y0, x1, y1), (210, 214, 224));
+        let body = if lit { HOVER_HIGHLIGHT_RGB } else { (34, 38, 50) };
+        fill_rect(rgba, width, height, (x0 + 2, y0 + 2, x1 - 2, y1 - 2), body);
+
+        let ink = if lit { (12, 12, 12) } else { (248, 248, 248) };
+        let label = [zone / 10, zone % 10];
+        let glyph_w = 3 * scale;
+        let glyph_h = 5 * scale;
+        let mut gx = x0 + 5;
+        let gy = y0 + 4;
+        if gy + glyph_h + 2 > y1 {
+            continue;
+        }
+        for digit in label {
+            for (row, bits) in DIGITS_3X5[digit as usize].iter().enumerate() {
+                for col in 0..3u32 {
+                    if (bits >> (2 - col)) & 1 == 0 {
+                        continue;
+                    }
+                    let px0 = gx + col * scale;
+                    let py0 = gy + row as u32 * scale;
+                    fill_rect(rgba, width, height, (px0, py0, px0 + scale, py0 + scale), ink);
+                }
+            }
+            gx += glyph_w + scale;
+        }
+    }
+}
+
+/// Locate which hover zone is rendered highlighted (amber) in an RGBA8 frame, independently of
+/// the unique-stimulus strip. Returns the zone with the most amber pixels when they cover at
+/// least 5% of that zone's area (and at least 48 px). Unlit zones contain no amber at all, so
+/// the low floor tolerates the cursor target box covering most of a small zone.
+#[must_use]
+pub fn locate_highlighted_zone(rgba: &[u8], width: u32, height: u32) -> Option<u16> {
+    if rgba.len() < (width as usize) * (height as usize) * 4 {
+        return None;
+    }
+    let mut best: Option<(u16, u64)> = None;
+    for zone in 0..HOVER_ZONE_COUNT {
+        let (x0, y0, x1, y1) = hover_zone_rect_px(zone, width, height);
+        let area = u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0));
+        if area == 0 {
+            continue;
+        }
+        let mut amber = 0u64;
+        for y in y0..y1.min(height) {
+            for x in x0..x1.min(width) {
+                let off = ((y * width + x) * 4) as usize;
+                if rgba[off] > 200 && rgba[off + 1] > 150 && rgba[off + 2] < 90 {
+                    amber += 1;
+                }
+            }
+        }
+        if amber >= 48 && amber * 20 >= area && best.is_none_or(|(_, n)| amber > n) {
+            best = Some((zone, amber));
+        }
+    }
+    best.map(|(zone, _)| zone)
+}
+
+/// Tier-B1 hover-to-highlight card: the full [`MouseReactiveTestCard`] (frame barcode, 64-bit
+/// cursor/seq strip, color bars, magenta cursor target) plus a 16-zone crisp text grid whose
+/// targeted zone lights up, and a second 64-bit strip carrying the unique `stimulus_id` and
+/// `target_zone` the frame reacts to.
+#[derive(Debug, Clone, Copy)]
+pub struct HoverHighlightCard {
+    base: MouseReactiveTestCard,
+}
+
+impl HoverHighlightCard {
+    /// Create a generator for an even-dimensioned frame (`width >= 320`, `height >= 240`).
+    #[must_use]
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            base: MouseReactiveTestCard::new(width, height),
+        }
+    }
+
+    #[must_use]
+    pub const fn base(self) -> MouseReactiveTestCard {
+        self.base
+    }
+
+    /// Render RGBA8. A `stimulus.stimulus_id == 0` renders no highlighted zone.
+    #[must_use]
+    pub fn render_rgba(
+        self,
+        frame_id: u32,
+        stamp: ReactiveFrameStamp,
+        stimulus: UniqueStimulusStamp,
+    ) -> Vec<u8> {
+        let (w, h) = (self.base.width, self.base.height);
+        let highlight = (stimulus.stimulus_id != 0).then_some(stimulus.target_zone);
+        let mut rgba = self.base.render_rgba_with_overlay(frame_id, stamp, |buf| {
+            draw_hover_zone_grid(buf, w, h, highlight);
+        });
+        // Dimensions are validated by `MouseReactiveTestCard::new` (>= 320×240), which always
+        // fits the strip, so encoding cannot fail here.
+        let _ = encode_unique_stimulus_strip(&mut rgba, w, h, stimulus);
+        rgba
+    }
+
+    /// Render to BT.709 Full-Range NV12 alongside the reference RGBA8.
+    #[must_use]
+    pub fn render_nv12(
+        self,
+        frame_id: u32,
+        stamp: ReactiveFrameStamp,
+        stimulus: UniqueStimulusStamp,
+    ) -> (Nv12Buffer, Vec<u8>) {
+        let rgba = self.render_rgba(frame_id, stamp, stimulus);
+        let nv12 = rgba_to_nv12_bt709_full(&rgba, self.base.width, self.base.height);
+        (nv12, rgba)
+    }
+}
+
+impl MouseReactiveTestCard {
+    /// Render this card upgraded with the unique-ID hover zone grid + stimulus strip
+    /// (see [`HoverHighlightCard`]). The existing 64-bit cursor/seq strip is unchanged.
+    #[must_use]
+    pub fn render_hover_rgba(
+        self,
+        frame_id: u32,
+        stamp: ReactiveFrameStamp,
+        stimulus: UniqueStimulusStamp,
+    ) -> Vec<u8> {
+        HoverHighlightCard { base: self }.render_rgba(frame_id, stamp, stimulus)
+    }
+}
+
+/// Deterministic discrete hover schedule: one stimulus every `interval_ms` (min 1 ms) for
+/// `duration_s`, yielding `(ts_ms, stimulus_id, target_zone, x_norm, y_norm)`.
+///
+/// `stimulus_id` starts at `1` and increases by one per stimulus. Zones cycle through all 16
+/// non-overlapping zones with stride 7 (coprime with 16), so consecutive stimuli always target
+/// different, non-adjacent-in-sequence zones and a stale frame can never show the right zone.
+#[must_use]
+pub fn generate_hover_stimuli_schedule(
+    duration_s: u32,
+    interval_ms: u32,
+) -> Vec<(u32, u64, u16, f32, f32)> {
+    let total_ms = duration_s.saturating_mul(1_000);
+    let step = interval_ms.max(1);
+    let mut out = Vec::with_capacity((total_ms / step) as usize + 1);
+    let mut t = 0u32;
+    let mut i = 0u64;
+    while t < total_ms {
+        let zone = ((i * 7) % u64::from(HOVER_ZONE_COUNT)) as u16;
+        let (x, y) = hover_zone_center_norm(zone);
+        out.push((t, i + 1, zone, x, y));
+        i += 1;
+        t = match t.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unique-ID Hover-to-Highlight Oracle (miss/timeout-censored empirical CDF)
+// ---------------------------------------------------------------------------
+
+/// Default hover reaction timeout (ms). Unmatched stimuli are censored at this ceiling.
+pub const DEFAULT_HOVER_TIMEOUT_MS: f64 = 250.0;
+
+/// One discrete hover stimulus sent by the viewer (viewer monotonic clock).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HoverStimulus {
+    /// Unique, strictly increasing, non-zero stimulus ID.
+    pub stimulus_id: u64,
+    pub sent_ts_us: u64,
+    pub target_zone: u16,
+    pub x_norm: f32,
+    pub y_norm: f32,
+}
+
+/// One displayed frame's observed stimulus echo (viewer monotonic clock).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoverObservation {
+    pub observed_ts_us: u64,
+    /// Stimulus ID the frame shows (`0` = no stimulus applied yet; ignored).
+    pub observed_stimulus_id: u64,
+    /// Highlighted zone decoded from pixels, when available.
+    pub observed_zone: Option<u16>,
+    pub frame_id: u32,
+}
+
+/// Hover oracle verdict. Latency percentiles are taken over **every** sent stimulus: misses and
+/// timeouts contribute `timeout_ms` (a right-censored ceiling) and are never skipped.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HoverOracleReport {
+    pub stimuli_sent: u64,
+    pub matched: u64,
+    pub misses: u64,
+    pub wrong_matches: u64,
+    pub stale_rejections: u64,
+    pub reaction_p50_ms: f64,
+    pub reaction_p95_ms: f64,
+    pub reaction_p99_ms: f64,
+    pub reaction_max_ms: f64,
+    pub timeout_ms: f64,
+    pub p95_censored_by_misses: bool,
+    pub passes_gate: bool,
+}
+
+/// Unique-ID hover-to-highlight oracle. A stimulus only matches a frame that shows its exact ID
+/// (and its zone, when observed), so superseded, stale, duplicate or out-of-order frames can
+/// never be credited to a stimulus they do not show.
+#[derive(Debug, Clone)]
+pub struct HoverOracle {
+    timeout_ms: f64,
+    stimuli: Vec<HoverStimulus>,
+    observations: Vec<HoverObservation>,
+}
+
+impl HoverOracle {
+    /// Create an oracle. Non-finite or non-positive timeouts fall back to
+    /// [`DEFAULT_HOVER_TIMEOUT_MS`].
+    #[must_use]
+    pub fn new(timeout_ms: f64) -> Self {
+        let timeout_ms = if timeout_ms.is_finite() && timeout_ms > 0.0 {
+            timeout_ms
+        } else {
+            DEFAULT_HOVER_TIMEOUT_MS
+        };
+        Self {
+            timeout_ms,
+            stimuli: Vec::new(),
+            observations: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn timeout_ms(&self) -> f64 {
+        self.timeout_ms
+    }
+
+    #[must_use]
+    pub fn stimuli_sent(&self) -> u64 {
+        self.stimuli.len() as u64
+    }
+
+    /// Register a sent stimulus. IDs must be non-zero and strictly increasing.
+    pub fn record_stimulus(&mut self, stimulus: HoverStimulus) -> Result<(), String> {
+        if stimulus.stimulus_id == 0 {
+            return Err("hover stimulus_id must be >= 1".to_owned());
+        }
+        if let Some(last) = self.stimuli.last()
+            && stimulus.stimulus_id <= last.stimulus_id
+        {
+            return Err(format!(
+                "hover stimulus_id {} is not strictly greater than previous {}",
+                stimulus.stimulus_id, last.stimulus_id
+            ));
+        }
+        self.stimuli.push(stimulus);
+        Ok(())
+    }
+
+    /// Record one displayed-frame observation (in display/arrival order).
+    pub fn record_observation(&mut self, observation: HoverObservation) {
+        self.observations.push(observation);
+    }
+
+    /// Evaluate all observations against all stimuli.
+    #[must_use]
+    pub fn evaluate(&self) -> HoverOracleReport {
+        let timeout_ms = self.timeout_ms;
+        let mut matched_dt: BTreeMap<u64, f64> = BTreeMap::new();
+        let mut max_matched_id = 0u64;
+        let mut wrong_matches = 0u64;
+        let mut stale_rejections = 0u64;
+
+        for obs in &self.observations {
+            if obs.observed_stimulus_id == 0 {
+                continue;
+            }
+            let Ok(idx) = self
+                .stimuli
+                .binary_search_by_key(&obs.observed_stimulus_id, |s| s.stimulus_id)
+            else {
+                // Frame claims a stimulus that was never sent.
+                wrong_matches += 1;
+                continue;
+            };
+            let s = &self.stimuli[idx];
+            if obs.observed_ts_us < s.sent_ts_us {
+                // Displayed before the stimulus was sent: impossible causality.
+                stale_rejections += 1;
+                continue;
+            }
+            if let Some(zone) = obs.observed_zone
+                && zone != s.target_zone
+            {
+                // Wrong highlight rendered for this stimulus ID.
+                wrong_matches += 1;
+                continue;
+            }
+            if matched_dt.contains_key(&s.stimulus_id) || max_matched_id > s.stimulus_id {
+                // Duplicate frame, or out-of-order frame behind a newer matched stimulus.
+                stale_rejections += 1;
+                continue;
+            }
+            let dt_ms = (obs.observed_ts_us - s.sent_ts_us) as f64 / 1_000.0;
+            if dt_ms <= timeout_ms {
+                matched_dt.insert(s.stimulus_id, dt_ms);
+                max_matched_id = max_matched_id.max(s.stimulus_id);
+            }
+            // else: timed out; accounted as a miss below.
+        }
+
+        let stimuli_sent = self.stimuli.len() as u64;
+        let matched = matched_dt.len() as u64;
+        let misses = stimuli_sent - matched;
+
+        let mut samples: Vec<f64> = self
+            .stimuli
+            .iter()
+            .map(|s| matched_dt.get(&s.stimulus_id).copied().unwrap_or(timeout_ms))
+            .collect();
+        samples.sort_by(f64::total_cmp);
+        let pct = |q: f64| -> f64 {
+            if samples.is_empty() {
+                return 0.0;
+            }
+            let idx = ((samples.len() - 1) as f64 * q).round() as usize;
+            samples[idx.min(samples.len() - 1)]
+        };
+
+        let p95_censored_by_misses = if stimuli_sent == 0 {
+            false
+        } else {
+            let p95_idx = ((stimuli_sent as usize - 1) as f64 * 0.95).round() as usize;
+            misses > 0 && p95_idx >= matched as usize
+        };
+
+        HoverOracleReport {
+            stimuli_sent,
+            matched,
+            misses,
+            wrong_matches,
+            stale_rejections,
+            reaction_p50_ms: pct(0.50),
+            reaction_p95_ms: pct(0.95),
+            reaction_p99_ms: pct(0.99),
+            reaction_max_ms: samples.last().copied().unwrap_or(0.0),
+            timeout_ms,
+            p95_censored_by_misses,
+            passes_gate: stimuli_sent > 0 && wrong_matches == 0 && !p95_censored_by_misses,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numbered-Movie Oracle + separate Static (colour/text) vs Motion (cadence) scoring
+// ---------------------------------------------------------------------------
+
+/// Continuity verdict over a numbered-movie playback (`frame_id` in display order).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MovieContinuityReport {
+    /// `last_unique - first_unique + 1` over the observed ID span.
+    pub expected_frames: u64,
+    pub observed_frames: u64,
+    /// First `frame_id` displayed.
+    pub first_frame_id: Option<u32>,
+    /// Last `frame_id` displayed.
+    pub last_frame_id: Option<u32>,
+    /// Frames displayed after a strictly newer frame (going backwards in the movie).
+    pub out_of_order_count: u64,
+    /// Frames displayed more than once.
+    pub duplicate_count: u64,
+    /// Frame IDs inside the observed span that were never displayed.
+    pub gap_count: u64,
+    /// `true` when display order is strictly increasing (no reorders, no repeats).
+    pub monotonic: bool,
+    /// Unique frames displayed as a percentage of `expected_frames`.
+    pub continuity_pct: f64,
+}
+
+/// Numbered-movie oracle: feed every displayed `frame_id` in display order.
+#[derive(Debug, Clone, Default)]
+pub struct NumberedMovieOracle {
+    frames: Vec<u32>,
+}
+
+impl NumberedMovieOracle {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe(&mut self, frame_id: u32) {
+        self.frames.push(frame_id);
+    }
+
+    #[must_use]
+    pub fn evaluate(&self) -> MovieContinuityReport {
+        let mut seen: BTreeSet<u32> = BTreeSet::new();
+        let mut max_seen: Option<u32> = None;
+        let mut out_of_order_count = 0u64;
+        let mut duplicate_count = 0u64;
+        for &fid in &self.frames {
+            if !seen.insert(fid) {
+                duplicate_count += 1;
+            } else if max_seen.is_some_and(|m| fid < m) {
+                out_of_order_count += 1;
+            }
+            max_seen = Some(max_seen.map_or(fid, |m| m.max(fid)));
+        }
+        let (expected_frames, gap_count, continuity_pct) =
+            match (seen.first().copied(), seen.last().copied()) {
+                (Some(lo), Some(hi)) => {
+                    let expected = u64::from(hi - lo) + 1;
+                    let unique = seen.len() as u64;
+                    (
+                        expected,
+                        expected - unique,
+                        unique as f64 / expected as f64 * 100.0,
+                    )
+                }
+                _ => (0, 0, 0.0),
+            };
+        MovieContinuityReport {
+            expected_frames,
+            observed_frames: self.frames.len() as u64,
+            first_frame_id: self.frames.first().copied(),
+            last_frame_id: self.frames.last().copied(),
+            out_of_order_count,
+            duplicate_count,
+            gap_count,
+            monotonic: out_of_order_count == 0 && duplicate_count == 0,
+            continuity_pct,
+        }
+    }
+}
+
+/// Static colour/text fidelity score for one reference/decoded frame pair, independent of motion.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StaticVisualScore {
+    pub psnr_db: f64,
+    pub luma_psnr_db: f64,
+    pub ssim: f64,
+    pub max_chroma_delta: f64,
+    pub mean_chroma_delta: f64,
+    /// PSNR over the crisp text/grid band only (barcode and bottom color bars excluded).
+    pub text_region_psnr_db: f64,
+    /// SSIM over the crisp text/grid band only (barcode and bottom color bars excluded).
+    pub text_region_ssim: f64,
+    pub color_bar_max_err: u8,
+    pub barcode_ok: bool,
+    /// `psnr_db >= 38.0 && ssim >= 0.97 && barcode_ok`.
+    pub passes_lan_gate: bool,
+}
+
+impl StaticVisualScore {
+    /// Recompute [`Self::passes_lan_gate`] from the current fields.
+    #[must_use]
+    pub fn lan_gate(&self) -> bool {
+        self.psnr_db >= 38.0 && self.ssim >= 0.97 && self.barcode_ok
+    }
+}
+
+/// Rows `[y0, y1)` of the dedicated text/grid band: `BARCODE_HEIGHT + 32 .. height - 40`.
+/// Excludes the `frame_id` barcode, the reactive strip and the bottom color bars of both
+/// `plugged_in_media::generate_test_card` and [`MouseReactiveTestCard`].
+#[must_use]
+pub fn text_region_rows(height: u32) -> Option<(u32, u32)> {
+    let y0 = BARCODE_HEIGHT + 32;
+    let y1 = height.saturating_sub(40);
+    (y1 >= y0 + 8).then_some((y0, y1))
+}
+
+/// Score static colour/text fidelity of `test_rgba` against `ref_rgba` for `expected_frame_id`.
+pub fn score_static_visual_quality(
+    ref_rgba: &[u8],
+    test_rgba: &[u8],
+    width: u32,
+    height: u32,
+    expected_frame_id: u32,
+) -> Result<StaticVisualScore, String> {
+    let full = compare_golden_pair(ref_rgba, test_rgba, width, height)?;
+    let oracle = verify_rendered_rgba(ref_rgba, test_rgba, width, height, expected_frame_id);
+
+    let (y0, y1) = text_region_rows(height)
+        .ok_or_else(|| format!("frame height {height} too small for a text region"))?;
+    let row_bytes = width as usize * 4;
+    let crop = |buf: &[u8]| buf[y0 as usize * row_bytes..y1 as usize * row_bytes].to_vec();
+    let text = compare_golden_pair(&crop(ref_rgba), &crop(test_rgba), width, y1 - y0)?;
+
+    let mut score = StaticVisualScore {
+        psnr_db: full.psnr_db,
+        luma_psnr_db: full.luma_psnr_db,
+        ssim: full.ssim,
+        max_chroma_delta: full.max_chroma_delta,
+        mean_chroma_delta: full.mean_chroma_delta,
+        text_region_psnr_db: text.psnr_db,
+        text_region_ssim: text.ssim,
+        color_bar_max_err: oracle.max_colorbar_err,
+        barcode_ok: oracle.barcode_ok,
+        passes_lan_gate: false,
+    };
+    score.passes_lan_gate = score.lan_gate();
+    Ok(score)
+}
+
+/// Motion & cadence score, independent of static colour/text fidelity.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MotionCadenceScore {
+    pub pacing_jitter_p50_ms: f64,
+    pub pacing_jitter_p95_ms: f64,
+    pub pacing_jitter_p99_ms: f64,
+    pub frame_drop_pct: f64,
+    pub max_freeze_ms: f64,
+    pub movie_continuity: Option<MovieContinuityReport>,
+    /// `frame_drop_pct <= 0.5 && max_freeze_ms <= 500.0 && movie is monotonic (when present)`.
+    pub passes_lan_gate: bool,
+}
+
+impl MotionCadenceScore {
+    /// Build a score and compute its LAN gate.
+    #[must_use]
+    pub fn new(
+        pacing_jitter_p50_ms: f64,
+        pacing_jitter_p95_ms: f64,
+        pacing_jitter_p99_ms: f64,
+        frame_drop_pct: f64,
+        max_freeze_ms: f64,
+        movie_continuity: Option<MovieContinuityReport>,
+    ) -> Self {
+        let passes_lan_gate = frame_drop_pct <= 0.5
+            && max_freeze_ms <= 500.0
+            && movie_continuity.as_ref().is_none_or(|m| m.monotonic);
+        Self {
+            pacing_jitter_p50_ms,
+            pacing_jitter_p95_ms,
+            pacing_jitter_p99_ms,
+            frame_drop_pct,
+            max_freeze_ms,
+            movie_continuity,
+            passes_lan_gate,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment state (AWDL, thermal, foreground, readback overhead) — SCHEMA.md `env_state`
+// ---------------------------------------------------------------------------
+
+/// Golden-pair readback mode, logged so readback overhead is never confused with session latency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadbackMode {
+    #[default]
+    FinalFrameOnly,
+    PeriodicGolden,
+    Off,
+}
+
+impl ReadbackMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FinalFrameOnly => "final_frame_only",
+            Self::PeriodicGolden => "periodic_golden",
+            Self::Off => "off",
+        }
+    }
+
+    /// Parse a snake_case (or kebab-case) mode name.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "final_frame_only" | "final" => Some(Self::FinalFrameOnly),
+            "periodic_golden" | "periodic" => Some(Self::PeriodicGolden),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// `benchmarks/results.jsonl` `env_state` object (`schema_version: 1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvState {
+    /// `"up"` | `"down"`.
+    pub awdl_state: String,
+    /// `"nominal"` | `"fair"` | `"serious"` | `"critical"`.
+    pub host_thermal: String,
+    /// `"nominal"` | `"fair"` | `"serious"` | `"critical"`.
+    pub viewer_thermal: String,
+    pub foreground: bool,
+    pub readback_mode: ReadbackMode,
+    pub readback_overhead_us: u64,
+}
+
+impl EnvState {
+    /// Probe this machine for AWDL + thermal state (used for both host and viewer thermal when
+    /// one process plays both roles).
+    #[must_use]
+    pub fn probe_local(
+        foreground: bool,
+        readback_mode: ReadbackMode,
+        readback_overhead_us: u64,
+    ) -> Self {
+        let thermal = probe_local_thermal_state();
+        Self {
+            awdl_state: probe_local_awdl_state(),
+            host_thermal: thermal.clone(),
+            viewer_thermal: thermal,
+            foreground,
+            readback_mode,
+            readback_overhead_us,
+        }
+    }
+}
+
+/// Classify `ifconfig awdl0` output: `"up"` when the `UP` flag is set and the interface is not
+/// `status: inactive`, else `"down"`.
+#[must_use]
+pub fn classify_ifconfig_awdl(output: &str) -> &'static str {
+    let flags_up = output.lines().next().is_some_and(|first| {
+        first
+            .split_once('<')
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .is_some_and(|(flags, _)| flags.split(',').any(|f| f.trim() == "UP"))
+    });
+    let inactive = output
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("status: inactive"));
+    if flags_up && !inactive { "up" } else { "down" }
+}
+
+/// Probe AWDL (`awdl0`) state: `"up"` / `"down"` on macOS, always `"down"` elsewhere.
+#[must_use]
+pub fn probe_local_awdl_state() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/sbin/ifconfig")
+            .arg("awdl0")
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                classify_ifconfig_awdl(&String::from_utf8_lossy(&o.stdout)).to_owned()
+            }
+            _ => "down".to_owned(),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "down".to_owned()
+    }
+}
+
+/// Classify `pmset -g therm` output. Uses `CPU_Speed_Limit` (100 = nominal, `>= 80` fair,
+/// `>= 50` serious, else critical) or a non-zero `... warning level ... = N` line; defaults to
+/// `"nominal"` when no warning is recorded.
+#[must_use]
+pub fn classify_pmset_therm(output: &str) -> &'static str {
+    let mut level = "nominal";
+    let rank = |s: &str| match s {
+        "fair" => 1,
+        "serious" => 2,
+        "critical" => 3,
+        _ => 0,
+    };
+    let mut bump = |candidate: &'static str| {
+        if rank(candidate) > rank(level) {
+            level = candidate;
+        }
+    };
+    for line in output.lines() {
+        let Some((key, val)) = line.split_once('=').or_else(|| line.split_once(':')) else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let Ok(num) = val.trim().parse::<i64>() else {
+            continue;
+        };
+        if key.contains("cpu_speed_limit") {
+            bump(match num {
+                n if n >= 100 => "nominal",
+                n if n >= 80 => "fair",
+                n if n >= 50 => "serious",
+                _ => "critical",
+            });
+        } else if key.contains("warning level") || key.contains("thermal_level") {
+            bump(match num {
+                n if n <= 0 => "nominal",
+                1 => "fair",
+                2 => "serious",
+                _ => "critical",
+            });
+        }
+    }
+    level
+}
+
+/// Classify the hottest Linux thermal zone reading (millidegrees Celsius).
+#[must_use]
+pub const fn classify_linux_thermal_millic(max_millic: i64) -> &'static str {
+    if max_millic < 70_000 {
+        "nominal"
+    } else if max_millic < 85_000 {
+        "fair"
+    } else if max_millic < 95_000 {
+        "serious"
+    } else {
+        "critical"
+    }
+}
+
+/// Probe local thermal state (`pmset -g therm` on macOS, `/sys/class/thermal` on Linux),
+/// defaulting to `"nominal"` when unavailable.
+#[must_use]
+pub fn probe_local_thermal_state() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        match std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "therm"])
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                classify_pmset_therm(&String::from_utf8_lossy(&o.stdout)).to_owned()
+            }
+            _ => "nominal".to_owned(),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let max = std::fs::read_dir("/sys/class/thermal")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("thermal_zone"))
+            .filter_map(|e| std::fs::read_to_string(e.path().join("temp")).ok())
+            .filter_map(|s| s.trim().parse::<i64>().ok())
+            .max();
+        max.map_or("nominal", classify_linux_thermal_millic).to_owned()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        "nominal".to_owned()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1300,5 +2297,387 @@ mod tests {
 
         assert!(lookup_workload("nonexistent_workload").is_none());
         assert!(generate_workload_steps("nonexistent_workload", 5).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // W2-01: unique-ID hover oracle, numbered movie, static vs motion, env state
+    // -----------------------------------------------------------------------
+
+    fn stim(id: u64, sent_ms: u64, zone: u16) -> HoverStimulus {
+        let (x_norm, y_norm) = hover_zone_center_norm(zone);
+        HoverStimulus {
+            stimulus_id: id,
+            sent_ts_us: sent_ms * 1_000,
+            target_zone: zone,
+            x_norm,
+            y_norm,
+        }
+    }
+
+    fn obs(id: u64, ts_ms: u64, zone: Option<u16>, frame_id: u32) -> HoverObservation {
+        HoverObservation {
+            observed_ts_us: ts_ms * 1_000,
+            observed_stimulus_id: id,
+            observed_zone: zone,
+            frame_id,
+        }
+    }
+
+    /// `n` stimuli every 150 ms; every stimulus not in `missed` is echoed 20 ms later.
+    fn hover_run(n: u64, missed: &[u64]) -> HoverOracleReport {
+        let mut oracle = HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS);
+        for id in 1..=n {
+            oracle
+                .record_stimulus(stim(id, id * 150, (id % 16) as u16))
+                .expect("monotonic id");
+        }
+        for id in 1..=n {
+            if !missed.contains(&id) {
+                oracle.record_observation(obs(id, id * 150 + 20, Some((id % 16) as u16), id as u32));
+            }
+        }
+        oracle.evaluate()
+    }
+
+    #[test]
+    fn hover_misses_are_censored_at_timeout_and_fail_p95_gate() {
+        // (a) 3% misses: never omitted (max/P99 hit the 250 ms ceiling) but P95 stays uncensored.
+        let few = hover_run(100, &[10, 40, 70]);
+        assert_eq!((few.stimuli_sent, few.matched, few.misses), (100, 97, 3));
+        assert!((few.reaction_p50_ms - 20.0).abs() < 1e-9);
+        assert!((few.reaction_p95_ms - 20.0).abs() < 1e-9);
+        assert!(few.reaction_p99_ms >= DEFAULT_HOVER_TIMEOUT_MS);
+        assert!(few.reaction_max_ms >= DEFAULT_HOVER_TIMEOUT_MS);
+        assert!(!few.p95_censored_by_misses);
+        assert!(few.passes_gate);
+
+        // (a) 6% misses (> 5%): P95 lands on a censored sample and the gate fails.
+        let many = hover_run(100, &[5, 20, 35, 50, 65, 80]);
+        assert_eq!((many.matched, many.misses), (94, 6));
+        assert!(
+            many.reaction_p95_ms >= many.timeout_ms,
+            "P95 {} must be >= timeout",
+            many.reaction_p95_ms
+        );
+        assert!(many.p95_censored_by_misses);
+        assert!(!many.passes_gate);
+        assert_eq!(many.wrong_matches, 0);
+
+        // A late echo beyond the timeout is a miss, never a 300 ms "match".
+        let mut late = HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS);
+        late.record_stimulus(stim(1, 0, 3)).expect("stim");
+        late.record_observation(obs(1, 300, Some(3), 1));
+        let late = late.evaluate();
+        assert_eq!((late.matched, late.misses), (0, 1));
+        assert!((late.reaction_p50_ms - DEFAULT_HOVER_TIMEOUT_MS).abs() < 1e-9);
+        assert!(!late.passes_gate);
+
+        // Superseded stimulus: frames jump 4 -> 6, so 5 is a miss and never matches frame 6.
+        let mut skip = HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS);
+        for id in 1..=6 {
+            skip.record_stimulus(stim(id, id * 100, id as u16)).expect("stim");
+        }
+        for id in [1u64, 2, 3, 4, 6] {
+            skip.record_observation(obs(id, id * 100 + 15, None, id as u32));
+        }
+        let skip = skip.evaluate();
+        assert_eq!((skip.matched, skip.misses, skip.wrong_matches), (5, 1, 0));
+
+        // No stimuli never vacuously passes.
+        assert!(!HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS).evaluate().passes_gate);
+    }
+
+    #[test]
+    fn hover_wrong_id_or_zone_is_a_hard_gate_failure() {
+        // (b) Wrong highlight zone for a known stimulus ID.
+        let mut zone = HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS);
+        zone.record_stimulus(stim(1, 0, 4)).expect("stim");
+        zone.record_stimulus(stim(2, 150, 9)).expect("stim");
+        zone.record_observation(obs(1, 20, Some(4), 1));
+        zone.record_observation(obs(2, 170, Some(10), 2));
+        let zone = zone.evaluate();
+        assert_eq!(zone.wrong_matches, 1);
+        assert_eq!((zone.matched, zone.misses), (1, 1));
+        assert!(!zone.passes_gate);
+
+        // (b) A frame claiming a never-sent stimulus ID; all real stimuli otherwise match.
+        let mut ghost = HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS);
+        for id in 1..=20 {
+            ghost.record_stimulus(stim(id, id * 150, 0)).expect("stim");
+            ghost.record_observation(obs(id, id * 150 + 10, None, id as u32));
+        }
+        ghost.record_observation(obs(999, 5_000, None, 21));
+        let ghost = ghost.evaluate();
+        assert_eq!((ghost.matched, ghost.misses, ghost.wrong_matches), (20, 0, 1));
+        assert!(!ghost.p95_censored_by_misses);
+        assert!(!ghost.passes_gate, "any wrong match must fail the gate");
+
+        // ID 0 (no stimulus applied yet) is ignored, not a wrong match.
+        let mut zero = HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS);
+        zero.record_stimulus(stim(1, 0, 0)).expect("stim");
+        zero.record_observation(obs(0, 5, None, 1));
+        zero.record_observation(obs(1, 12, None, 2));
+        let zero = zero.evaluate();
+        assert_eq!((zero.wrong_matches, zero.matched), (0, 1));
+        assert!(zero.passes_gate);
+    }
+
+    #[test]
+    fn hover_unique_ids_reject_stale_duplicate_and_out_of_order_frames() {
+        // (c)
+        let mut oracle = HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS);
+        assert!(oracle.record_stimulus(stim(0, 0, 0)).is_err(), "id 0 rejected");
+        oracle.record_stimulus(stim(1, 100, 1)).expect("stim");
+        oracle.record_stimulus(stim(2, 250, 2)).expect("stim");
+        oracle.record_stimulus(stim(3, 400, 3)).expect("stim");
+        assert!(oracle.record_stimulus(stim(3, 550, 4)).is_err(), "duplicate id rejected");
+        assert!(oracle.record_stimulus(stim(2, 550, 4)).is_err(), "decreasing id rejected");
+
+        // Frame showing stimulus 2 displayed before stimulus 2 was sent: impossible causality.
+        oracle.record_observation(obs(2, 240, None, 1));
+        oracle.record_observation(obs(1, 120, None, 2)); // match 20 ms
+        oracle.record_observation(obs(1, 130, None, 3)); // duplicate
+        oracle.record_observation(obs(3, 430, None, 4)); // match 30 ms
+        oracle.record_observation(obs(2, 440, None, 5)); // out-of-order behind matched 3
+        let r = oracle.evaluate();
+        assert_eq!(r.stale_rejections, 3);
+        assert_eq!(r.wrong_matches, 0);
+        assert_eq!((r.matched, r.misses), (2, 1), "stale frames never match stimulus 2");
+        assert!((r.reaction_p50_ms - 30.0).abs() < 1e-9);
+        assert!(r.reaction_max_ms >= DEFAULT_HOVER_TIMEOUT_MS);
+        assert!(r.p95_censored_by_misses);
+    }
+
+    #[test]
+    fn hover_schedule_cycles_distinct_zones_with_unique_ids() {
+        let sched = generate_hover_stimuli_schedule(3, 150);
+        assert_eq!(sched.len(), 20);
+        let zones: BTreeSet<u16> = sched.iter().take(16).map(|s| s.2).collect();
+        assert_eq!(zones.len(), 16, "first 16 stimuli cover all 16 zones");
+        for (i, w) in sched.windows(2).enumerate() {
+            assert_eq!(w[1].1, w[0].1 + 1, "ids strictly +1 at {i}");
+            assert_ne!(w[1].2, w[0].2, "consecutive zones differ at {i}");
+            assert_eq!(w[1].0 - w[0].0, 150);
+        }
+        assert_eq!(sched[0].1, 1);
+        let (x, y) = hover_zone_center_norm(sched[3].2);
+        assert!((sched[3].3 - x).abs() < 1e-6 && (sched[3].4 - y).abs() < 1e-6);
+        // Zones never overlap.
+        for a in 0..HOVER_ZONE_COUNT {
+            for b in (a + 1)..HOVER_ZONE_COUNT {
+                let (ax0, ay0, ax1, ay1) = hover_zone_rect_px(a, 640, 360);
+                let (bx0, by0, bx1, by1) = hover_zone_rect_px(b, 640, 360);
+                assert!(ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0, "{a} vs {b}");
+            }
+        }
+    }
+
+    fn box_blur_rows(src: &[u8], w: usize, y0: usize, y1: usize) -> Vec<u8> {
+        let mut out = src.to_vec();
+        for y in y0.max(2)..y1 {
+            for x in 2..(w - 2) {
+                let mut acc = [0u32; 3];
+                for dy in 0..5 {
+                    for dx in 0..5 {
+                        let off = ((y + dy - 2) * w + (x + dx - 2)) * 4;
+                        for c in 0..3 {
+                            acc[c] += src[off + c] as u32;
+                        }
+                    }
+                }
+                let o = (y * w + x) * 4;
+                for c in 0..3 {
+                    out[o + c] = (acc[c] / 25) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn static_text_quality_and_motion_cadence_are_scored_independently() {
+        // (d) Blurred text fails static scoring while a clean movie passes motion scoring.
+        let (w, h) = (640u32, 480u32);
+        let (_, ref_rgba) = plugged_in_media::generate_test_card(w, h, 7);
+        let (ty0, ty1) = text_region_rows(h).expect("text region");
+        let blurred = box_blur_rows(&ref_rgba, w as usize, ty0 as usize, ty1 as usize);
+        let blur_score =
+            score_static_visual_quality(&ref_rgba, &blurred, w, h, 7).expect("blur score");
+        assert!(blur_score.barcode_ok, "barcode untouched by text blur");
+        assert!(
+            blur_score.text_region_ssim < 0.9,
+            "text SSIM {}",
+            blur_score.text_region_ssim
+        );
+        assert!(blur_score.text_region_ssim < blur_score.ssim);
+        assert!(!blur_score.passes_lan_gate, "{blur_score:?}");
+
+        let mut clean_movie = NumberedMovieOracle::new();
+        for f in 1..=120 {
+            clean_movie.observe(f);
+        }
+        let clean_report = clean_movie.evaluate();
+        assert!(clean_report.monotonic);
+        assert_eq!(clean_report.expected_frames, 120);
+        assert!((clean_report.continuity_pct - 100.0).abs() < 1e-9);
+        let motion_ok = MotionCadenceScore::new(0.2, 0.6, 0.9, 0.0, 16.7, Some(clean_report));
+        assert!(motion_ok.passes_lan_gate);
+
+        // (d) Out-of-order movie frames fail motion scoring while static scoring passes.
+        let exact = score_static_visual_quality(&ref_rgba, &ref_rgba, w, h, 7).expect("exact");
+        assert!(exact.passes_lan_gate);
+        assert!(exact.text_region_ssim > 0.999);
+        assert_eq!(exact.color_bar_max_err, 0);
+
+        let mut bad_movie = NumberedMovieOracle::new();
+        for f in [1u32, 2, 3, 5, 4, 6, 6, 9, 10] {
+            bad_movie.observe(f);
+        }
+        let bad = bad_movie.evaluate();
+        assert_eq!(bad.out_of_order_count, 1);
+        assert_eq!(bad.duplicate_count, 1);
+        assert_eq!(bad.gap_count, 2); // 7, 8
+        assert_eq!(bad.expected_frames, 10);
+        assert_eq!((bad.first_frame_id, bad.last_frame_id), (Some(1), Some(10)));
+        assert!(!bad.monotonic);
+        let motion_bad = MotionCadenceScore::new(0.2, 0.6, 0.9, 0.0, 16.7, Some(bad));
+        assert!(!motion_bad.passes_lan_gate);
+
+        // Drop/freeze budgets gate motion independently of continuity.
+        assert!(!MotionCadenceScore::new(0.0, 0.0, 0.0, 0.6, 0.0, None).passes_lan_gate);
+        assert!(!MotionCadenceScore::new(0.0, 0.0, 0.0, 0.0, 501.0, None).passes_lan_gate);
+        assert!(MotionCadenceScore::new(0.0, 0.0, 0.0, 0.5, 500.0, None).passes_lan_gate);
+    }
+
+    #[test]
+    fn unique_stimulus_strip_round_trip_with_noise_and_nv12() {
+        // (e)
+        let card = HoverHighlightCard::new(640, 360);
+        let stimulus = UniqueStimulusStamp {
+            stimulus_id: 0xDEAD_BEEF,
+            target_zone: 11,
+        };
+        let (cx, cy) = hover_zone_center_norm(stimulus.target_zone);
+        let stamp = ReactiveFrameStamp::from_norm(cx, cy, 0xDEAD_BEEF);
+        let mut rgba = card.render_rgba(321, stamp, stimulus);
+
+        // The legacy 64-bit cursor/seq strip, barcode and target box are intact.
+        assert_eq!(decode_barcode_rgba(&rgba, 640, 360), Some(321));
+        assert_eq!(decode_reactive_header(&rgba, 640, 360), Some(stamp));
+        assert!(locate_target_box(&rgba, 640, 360).is_some());
+        assert_eq!(decode_unique_stimulus_strip(&rgba, 640, 360), Some(stimulus));
+        assert_eq!(locate_highlighted_zone(&rgba, 640, 360), Some(11));
+        assert_eq!(
+            card.base().render_hover_rgba(321, stamp, stimulus),
+            rgba,
+            "MouseReactiveTestCard::render_hover_rgba matches HoverHighlightCard"
+        );
+
+        // ±15 luma noise.
+        for (idx, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let noise: i32 = ((idx as i32 * 13) % 31) - 15;
+            for c in &mut px[..3] {
+                *c = (*c as i32 + noise).clamp(0, 255) as u8;
+            }
+        }
+        assert_eq!(decode_unique_stimulus_strip(&rgba, 640, 360), Some(stimulus));
+        assert_eq!(decode_reactive_header(&rgba, 640, 360), Some(stamp));
+        assert_eq!(locate_highlighted_zone(&rgba, 640, 360), Some(11));
+
+        // BT.709 NV12 4:2:0 round trip on the minimum card size.
+        let small = HoverHighlightCard::new(320, 240);
+        let s2 = UniqueStimulusStamp {
+            stimulus_id: 7,
+            target_zone: 0,
+        };
+        let (zx, zy) = hover_zone_center_norm(0);
+        let (nv12, _) = small.render_nv12(9, ReactiveFrameStamp::from_norm(zx, zy, 7), s2);
+        let decoded = nv12_to_rgba_bt709_full(nv12.planes());
+        assert_eq!(decode_barcode_rgba(&decoded, 320, 240), Some(9));
+        assert_eq!(decode_unique_stimulus_strip(&decoded, 320, 240), Some(s2));
+        assert_eq!(locate_highlighted_zone(&decoded, 320, 240), Some(0));
+
+        // No stimulus yet: no highlighted zone, ID 0 still decodes.
+        let idle = card.render_rgba(1, stamp, UniqueStimulusStamp::default());
+        assert_eq!(locate_highlighted_zone(&idle, 640, 360), None);
+        assert_eq!(
+            decode_unique_stimulus_strip(&idle, 640, 360),
+            Some(UniqueStimulusStamp::default())
+        );
+
+        // Corrupting one payload bit is rejected by the CRC.
+        let mut corrupt = card.render_rgba(2, stamp, stimulus);
+        let bx = REACTIVE_STRIP_X + 6 * REACTIVE_BLOCK_PX;
+        for y in UNIQUE_STIMULUS_STRIP_Y..UNIQUE_STIMULUS_STRIP_Y + REACTIVE_BLOCK_PX {
+            for x in bx..bx + REACTIVE_BLOCK_PX {
+                let off = ((y * 640 + x) * 4) as usize;
+                let v = if corrupt[off] > 128 { 16 } else { 240 };
+                corrupt[off..off + 3].fill(v);
+            }
+        }
+        assert_eq!(decode_unique_stimulus_strip(&corrupt, 640, 360), None);
+    }
+
+    #[test]
+    fn env_state_serializes_to_schema_v1_shape_and_probes_classify() {
+        // (e) `env_state` JSON shape matches benchmarks/SCHEMA.md verbatim.
+        let env = EnvState {
+            awdl_state: "down".to_owned(),
+            host_thermal: "nominal".to_owned(),
+            viewer_thermal: "fair".to_owned(),
+            foreground: true,
+            readback_mode: ReadbackMode::FinalFrameOnly,
+            readback_overhead_us: 850,
+        };
+        let json = serde_json::to_value(&env).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "awdl_state": "down",
+                "host_thermal": "nominal",
+                "viewer_thermal": "fair",
+                "foreground": true,
+                "readback_mode": "final_frame_only",
+                "readback_overhead_us": 850
+            })
+        );
+        let back: EnvState = serde_json::from_value(json).expect("round trip");
+        assert_eq!(back, env);
+
+        for mode in [ReadbackMode::FinalFrameOnly, ReadbackMode::PeriodicGolden, ReadbackMode::Off] {
+            assert_eq!(ReadbackMode::parse(mode.as_str()), Some(mode));
+            assert_eq!(
+                serde_json::to_value(mode).expect("json"),
+                serde_json::Value::String(mode.as_str().to_owned())
+            );
+        }
+        assert_eq!(ReadbackMode::parse("periodic-golden"), Some(ReadbackMode::PeriodicGolden));
+        assert_eq!(ReadbackMode::parse("bogus"), None);
+
+        let up = "awdl0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tstatus: active\n";
+        let inactive = "awdl0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tstatus: inactive\n";
+        let down = "awdl0: flags=8802<BROADCAST,SIMPLEX,MULTICAST> mtu 1500\n";
+        assert_eq!(classify_ifconfig_awdl(up), "up");
+        assert_eq!(classify_ifconfig_awdl(inactive), "down");
+        assert_eq!(classify_ifconfig_awdl(down), "down");
+        assert_eq!(classify_ifconfig_awdl(""), "down");
+
+        assert_eq!(
+            classify_pmset_therm("Note: No thermal warning level has been recorded\n"),
+            "nominal"
+        );
+        assert_eq!(classify_pmset_therm("CPU_Speed_Limit \t= 100\n"), "nominal");
+        assert_eq!(classify_pmset_therm("CPU_Speed_Limit = 85\n"), "fair");
+        assert_eq!(classify_pmset_therm("CPU_Speed_Limit = 60\n"), "serious");
+        assert_eq!(classify_pmset_therm("CPU_Speed_Limit = 20\n"), "critical");
+        assert_eq!(classify_linux_thermal_millic(45_000), "nominal");
+        assert_eq!(classify_linux_thermal_millic(90_000), "serious");
+
+        let probed = EnvState::probe_local(true, ReadbackMode::Off, 0);
+        assert!(matches!(probed.awdl_state.as_str(), "up" | "down"));
+        assert!(matches!(
+            probed.host_thermal.as_str(),
+            "nominal" | "fair" | "serious" | "critical"
+        ));
     }
 }

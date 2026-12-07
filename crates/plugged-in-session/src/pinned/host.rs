@@ -27,7 +27,7 @@ use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_
 use crate::recovery::{
     FirstPictureRecoveryConfig, GenerationFencedAbrGate, next_stream_generation, wire_stream_gen,
 };
-use crate::telemetry_hub::TelemetryHub;
+use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::{
     MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAGIC_VACK, encode_vcfg_datagram, telemetry,
 };
@@ -173,14 +173,36 @@ pub(crate) enum PinnedSendOutcome {
 
 /// Slice + send one frame on the `VI` media leg (generic over [`TransportSession`] so
 /// deterministic `SimSession` tests exercise the exact production code).
+#[cfg(test)]
 pub(crate) async fn send_encoded_frame_pinned<S: TransportSession>(
     media_session: &S,
     frame: &EncodedFrame,
     max_dgram: usize,
     fec_group_size: usize,
 ) -> PinnedSendOutcome {
-    match send_encoded_frame_sliced(media_session, frame, max_dgram, fec_group_size, true).await {
-        Ok(_) => PinnedSendOutcome::Sent,
+    send_encoded_frame_pinned_counted(media_session, frame, max_dgram, fec_group_size)
+        .await
+        .0
+}
+
+/// [`send_encoded_frame_pinned`] plus the number of slices handed to QUIC (`0` unless `Sent`),
+/// used for `FrameHost` telemetry.
+async fn send_encoded_frame_pinned_counted<S: TransportSession>(
+    media_session: &S,
+    frame: &EncodedFrame,
+    max_dgram: usize,
+    fec_group_size: usize,
+) -> (PinnedSendOutcome, u16) {
+    let outcome = match send_encoded_frame_sliced(
+        media_session,
+        frame,
+        max_dgram,
+        fec_group_size,
+        true,
+    )
+    .await
+    {
+        Ok(slice_count) => return (PinnedSendOutcome::Sent, slice_count),
         Err(FrameSendError::OversizedDatagram {
             attempted,
             max_allowed,
@@ -196,7 +218,8 @@ pub(crate) async fn send_encoded_frame_pinned<S: TransportSession>(
             }
         }
         Err(FrameSendError::Disconnected) => PinnedSendOutcome::Closed,
-    }
+    };
+    (outcome, 0)
 }
 
 /// Recover from a mid-session media path-MTU shrink without touching either session: count the
@@ -225,6 +248,123 @@ pub(crate) fn handle_pinned_oversized_datagram(
         );
     }
     let _ = abr.lock().map(|mut g| g.request_manual_keyframe());
+}
+
+/// Record a host-side `InputTrace` (`rx -> inject`) for one received `PIIN` event.
+fn record_host_input_trace(
+    tele: &TelemetryHub,
+    prod: Option<&mut telemetry::FlightRecorderProducer>,
+    ev: &InputEvent,
+    key_code: u16,
+    rx_us: u64,
+    inject_us: u64,
+) {
+    let rec = telemetry::FlightRecord::input_trace(
+        inject_us,
+        telemetry::TraceRole::Host,
+        ev.seq,
+        input_kind_code(ev.kind),
+        key_code,
+        ev.ts_us,
+        0,
+        0,
+        rx_us,
+        inject_us,
+    );
+    if !prod.is_some_and(|p| p.record(rec)) {
+        tele.record_flight(rec);
+    }
+    tele.emit_record_if_tracing(rec);
+}
+
+/// Send-loop timestamps for one successfully transmitted frame.
+#[derive(Debug, Clone, Copy)]
+struct HostSendTiming {
+    /// Encoder-thread `enc_start_us` carried alongside the frame.
+    enc_start_us: u64,
+    /// Sender dequeue time (stamped into `ef.send_ts_us`).
+    send_us: u64,
+    /// All slices handed to QUIC.
+    tx_done_us: u64,
+    slice_count: u16,
+    fec_group: usize,
+    abr_kbps: u32,
+}
+
+/// Record `FrameHost` + `HostStages` (all 7 host stages, telescoping to `host_total_us`) for a
+/// sent frame, mirroring the legacy host streamer so pinned traces have zero host gaps.
+fn record_pinned_frame_host(
+    tele: &TelemetryHub,
+    mut prod: Option<&mut telemetry::FlightRecorderProducer>,
+    ef: &EncodedFrame,
+    t: HostSendTiming,
+) {
+    let origin_us = if ef.source_pts_us > 0 {
+        ef.source_pts_us
+    } else {
+        ef.capture_ts_us
+    };
+    let pts_to_deq_us = ef.capture_ts_us.saturating_sub(origin_us);
+    let enc_in_us = if t.enc_start_us >= ef.capture_ts_us {
+        t.enc_start_us
+    } else {
+        ef.capture_ts_us
+    };
+    let deq_to_enc_us = enc_in_us.saturating_sub(ef.capture_ts_us);
+    let enc_end_us = if ef.encode_done_us >= enc_in_us {
+        ef.encode_done_us
+    } else {
+        t.send_us
+    };
+    let encode_us = enc_end_us.saturating_sub(enc_in_us);
+    let ch_queue_us = t.send_us.saturating_sub(enc_end_us);
+    let quic_tx_us = t.tx_done_us.saturating_sub(t.send_us);
+    let host_total_us = t.tx_done_us.saturating_sub(origin_us);
+    let wire_bytes = ef.hvcc_payload.len().min(u32::MAX as usize) as u32;
+    let rec = telemetry::FlightRecord::frame_host(
+        t.tx_done_us,
+        ef.capture_seq,
+        ef.frame_id,
+        ef.is_keyframe,
+        false,
+        wire_bytes,
+        t.slice_count,
+        t.fec_group as u32,
+        t.abr_kbps,
+        ef.last_injected_input_seq,
+        origin_us,
+        host_total_us,
+    );
+    let clamp = |v: u64| v.min(u64::from(u32::MAX)) as u32;
+    let stages_rec = telemetry::FlightRecord::host_stages(
+        t.tx_done_us,
+        ef.frame_id,
+        clamp(pts_to_deq_us),
+        clamp(deq_to_enc_us),
+        0,
+        clamp(encode_us),
+        0,
+        clamp(ch_queue_us),
+        clamp(quic_tx_us),
+    );
+    for r in [rec, stages_rec] {
+        if !prod.as_deref_mut().is_some_and(|p| p.record(r)) {
+            tele.record_flight(r);
+        }
+    }
+    if tele.has_writer()
+        && let Some(tev) = rec.to_trace_event()
+    {
+        tele.emit_trace(
+            tev.with_stage(telemetry::host_stages::SOURCE_PTS_TO_DEQUEUE, pts_to_deq_us)
+                .with_stage(telemetry::host_stages::DEQUEUE_TO_ENC_IN, deq_to_enc_us)
+                .with_stage(telemetry::host_stages::COLOR_CONVERT, 0)
+                .with_stage(telemetry::host_stages::ENCODE, encode_us)
+                .with_stage(telemetry::host_stages::ENC_OUT_QUEUE, 0)
+                .with_stage(telemetry::host_stages::CHANNEL_QUEUE, ch_queue_us)
+                .with_stage(telemetry::host_stages::QUIC_SLICE_TX, quic_tx_us),
+        );
+    }
 }
 
 fn build_pinned_input_guard(
@@ -387,8 +527,12 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         None
     };
     let ctrl_first_rx = Arc::clone(&first_viewer_activity);
+    let last_injected_input_seq = Arc::new(AtomicU64::new(0));
+    let ctrl_input_seq = Arc::clone(&last_injected_input_seq);
+    let ctrl_tele = telemetry.clone();
 
     let ctrl_task = tokio::spawn(async move {
+        let mut ctrl_flight_prod = ctrl_tele.as_deref().map(TelemetryHub::create_producer);
         // NEVER instantiate an injector when permissions != Interactive.
         // Build injector off-thread with a bounded timeout so Linux portal prompts never stall
         // Tokio workers shared with KVM.
@@ -545,6 +689,18 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                     guard.key_state.on_keepalive(rx_us);
                     if ev.kind == InputKind::ReleaseAll {
                         let _ = guard.injector.release_all(&mut guard.key_state);
+                        if let Some(ref tele) = ctrl_tele {
+                            let inject_us = now_monotonic_us();
+                            // Never clobber `last_injected_input_seq` with `ReleaseAll`.
+                            record_host_input_trace(
+                                tele,
+                                ctrl_flight_prod.as_mut(),
+                                &ev,
+                                0,
+                                rx_us,
+                                inject_us,
+                            );
+                        }
                     } else if ev.seq == 0 || seq_window.mark_seen(ev.seq) {
                         let should_inject = match ev.kind {
                             InputKind::KeyDown => {
@@ -560,7 +716,21 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                             _ => true,
                         };
                         if should_inject && guard.injector.inject(&ev).is_ok() {
+                            let inject_us = now_monotonic_us();
                             ctrl_stats.injected_events.fetch_add(1, Ordering::Release);
+                            if ev.seq > 0 {
+                                ctrl_input_seq.fetch_max(ev.seq, Ordering::Release);
+                            }
+                            if let Some(ref tele) = ctrl_tele {
+                                record_host_input_trace(
+                                    tele,
+                                    ctrl_flight_prod.as_mut(),
+                                    &ev,
+                                    ev.code,
+                                    rx_us,
+                                    inject_us,
+                                );
+                            }
                         }
                     }
                 }
@@ -652,19 +822,27 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         })
     };
 
-    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(EncodedFrame, usize)>(2);
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(EncodedFrame, usize, u64)>(2);
     let (err_tx, mut err_rx) = tokio::sync::oneshot::channel::<String>();
 
     let enc_abr = Arc::clone(&abr);
+    let enc_input_seq = Arc::clone(&last_injected_input_seq);
+    let enc_tele = telemetry.clone();
     let enc_stop = Arc::clone(&stop_flag);
     let enc_stats = Arc::clone(&stats);
 
     let enc_thread = match std::thread::Builder::new()
         .name("plugged-in-screen-host".into())
         .spawn(move || {
-            if let Err(err) =
-                run_pinned_blocking_encoder(source, frame_tx, enc_abr, enc_stop, enc_stats)
-            {
+            if let Err(err) = run_pinned_blocking_encoder(
+                source,
+                frame_tx,
+                enc_abr,
+                enc_input_seq,
+                enc_tele,
+                enc_stop,
+                enc_stats,
+            ) {
                 let _ = err_tx.send(err);
             }
         }) {
@@ -687,6 +865,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         }
     };
 
+    let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
     let mut shutdown_requested = false;
     loop {
         tokio::select! {
@@ -701,12 +880,18 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
             () = media_session.closed() => break,
             maybe_frame = frame_rx.recv() => {
                 match maybe_frame {
-                    Some((ef, fec_group)) => {
-                        let need_vcfg_reannounce = ef.is_keyframe
-                            && abr
-                                .lock()
-                                .map(|g| !g.is_first_picture_acknowledged())
-                                .unwrap_or(false);
+                    Some((mut ef, fec_group, enc_start_us)) => {
+                        let send_us = now_monotonic_us();
+                        ef.send_ts_us = send_us;
+                        let (abr_kbps, need_vcfg_reannounce) = abr
+                            .lock()
+                            .map(|g| {
+                                (
+                                    g.current_kbps(),
+                                    ef.is_keyframe && !g.is_first_picture_acknowledged(),
+                                )
+                            })
+                            .unwrap_or((0, false));
                         if need_vcfg_reannounce
                             && let Some(pkt) = encode_vcfg_datagram(
                                 wire_gen,
@@ -721,14 +906,34 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                         }
                         // Query the live `VI` datagram ceiling per frame (never cached).
                         let max_dgram = effective_max_dgram(&media_session, remote_ip);
-                        match send_encoded_frame_pinned(&media_session, &ef, max_dgram, fec_group)
-                            .await
-                        {
+                        let (outcome, slice_count) = send_encoded_frame_pinned_counted(
+                            &media_session,
+                            &ef,
+                            max_dgram,
+                            fec_group,
+                        )
+                        .await;
+                        match outcome {
                             PinnedSendOutcome::Sent => {
                                 if ef.frame_id > 0 {
                                     stats.frames_sent.fetch_add(1, Ordering::Release);
                                     stats.width.store(ef.width, Ordering::Release);
                                     stats.height.store(ef.height, Ordering::Release);
+                                    if let Some(ref tele) = telemetry {
+                                        record_pinned_frame_host(
+                                            tele,
+                                            host_tx_prod.as_mut(),
+                                            &ef,
+                                            HostSendTiming {
+                                                enc_start_us,
+                                                send_us,
+                                                tx_done_us: now_monotonic_us(),
+                                                slice_count,
+                                                fec_group,
+                                                abr_kbps,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                             PinnedSendOutcome::OversizedDatagram {
@@ -744,8 +949,35 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                                     max_allowed,
                                 );
                             }
-                            PinnedSendOutcome::DroppedCongested => {}
-                            PinnedSendOutcome::Closed => break,
+                            PinnedSendOutcome::DroppedCongested => {
+                                if ef.frame_id > 0
+                                    && let Some(ref tele) = telemetry
+                                {
+                                    tele.record_drop(
+                                        host_tx_prod.as_mut(),
+                                        telemetry::TraceRole::Host,
+                                        "host_backpressure",
+                                        ef.capture_seq,
+                                        Some(ef.frame_id),
+                                        "Pinned media send backpressure; frame shed",
+                                    );
+                                }
+                            }
+                            PinnedSendOutcome::Closed => {
+                                if ef.frame_id > 0
+                                    && let Some(ref tele) = telemetry
+                                {
+                                    tele.record_drop(
+                                        host_tx_prod.as_mut(),
+                                        telemetry::TraceRole::Host,
+                                        "host_backpressure",
+                                        ef.capture_seq,
+                                        Some(ef.frame_id),
+                                        "Pinned media connection closed during send",
+                                    );
+                                }
+                                break;
+                            }
                         }
                     }
                     None => break,
@@ -757,6 +989,10 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     // Stop capture, drop every queued media slice, close BOTH legs, and wait for the control
     // task so `InputInjectorGuard::drop` runs `release_all()` deterministically.
     drop(frame_rx);
+    stop_flag.store(true, Ordering::SeqCst);
+    // Brief QUIC flush window so the final logged `FrameHost` slices leave the socket before
+    // `media_session.close()` sends `CONNECTION_CLOSE` (no spurious trailing drops).
+    tokio::time::sleep(Duration::from_millis(30)).await;
     stop_and_join_ctrl(
         &stop_flag,
         &internal_shutdown_tx,
@@ -785,6 +1021,10 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         let _ = enc_thread.join();
     })
     .await;
+
+    if let Some(ref tele) = telemetry {
+        tele.drain_producers();
+    }
 
     if !shutdown_requested && let Ok(err) = err_rx.try_recv() {
         return Err(err);
