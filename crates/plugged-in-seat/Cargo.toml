@@ -9,6 +9,7 @@ description = "Single-owner graphical seat controller and peer-UID-verified Unix
 plugged-in-core = { path = "../plugged-in-core" }
 plugged-in-platform = { path = "../plugged-in-platform" }
 plugged-in-protocol = { path = "../plugged-in-protocol" }
+plugged-in-session = { path = "../plugged-in-session" }
 plugged-in-transport = { path = "../plugged-in-transport" }
 serde_json.workspace = true
 thiserror.workspace = true

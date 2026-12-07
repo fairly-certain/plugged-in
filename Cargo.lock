@@ -1043,6 +1043,7 @@ dependencies = [
  "plugged-in-platform",
  "plugged-in-protocol",
  "plugged-in-seat-client",
+ "plugged-in-session",
  "plugged-in-transport",
  "serde_json",
  "thiserror",

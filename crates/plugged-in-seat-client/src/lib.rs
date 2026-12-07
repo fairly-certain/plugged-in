@@ -161,12 +161,30 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
         source_mode: impl Into<String>,
         allow_input: bool,
     ) -> Result<ScreenShareOffer, SeatClientError> {
+        self.prepare_screen_viewer_with_node_id(
+            session_id,
+            peer_label,
+            source_mode,
+            allow_input,
+            None,
+        )
+    }
+
+    fn prepare_screen_viewer_with_node_id(
+        &self,
+        session_id: impl Into<String>,
+        peer_label: impl Into<String>,
+        source_mode: impl Into<String>,
+        allow_input: bool,
+        viewer_node_id: Option<String>,
+    ) -> Result<ScreenShareOffer, SeatClientError> {
         let req = SeatRequest::PrepareScreenViewer {
             session_id: session_id.into(),
             peer_daemon_id: None,
             peer_label: peer_label.into(),
             source_mode: source_mode.into(),
             allow_input,
+            viewer_node_id,
         };
         match self.request(&req)? {
             SeatResponse::ScreenOffer { offer } => Ok(offer),
@@ -419,12 +437,15 @@ impl SeatClient for FakeSeatClient {
                 session_id,
                 source_mode,
                 allow_input,
+                viewer_node_id,
                 ..
             } => Ok(SeatResponse::ScreenOffer {
                 offer: ScreenShareOffer {
                     protocol_version: plugged_in_protocol::SEAT_PROTOCOL_VERSION,
                     session_id: session_id.clone(),
-                    viewer_node_id: "22".repeat(32),
+                    viewer_node_id: viewer_node_id
+                        .clone()
+                        .unwrap_or_else(|| "22".repeat(32)),
                     viewer_label: desc.host_name.clone(),
                     source_mode: source_mode.clone(),
                     allow_input: *allow_input,
@@ -546,6 +567,55 @@ mod tests {
             .expect("commit screen viewer");
         fake.stop_screen_session(Some("scr-2".into()))
             .expect("stop screen session");
-        assert_eq!(fake.recorded_requests().len(), 4);
+
+        let custom_id = "ab".repeat(32);
+        let custom_offer = fake
+            .prepare_screen_viewer_with_node_id(
+                "scr-3",
+                "linux",
+                "synthetic",
+                false,
+                Some(custom_id.clone()),
+            )
+            .expect("prepare with viewer_node_id");
+        assert_eq!(custom_offer.viewer_node_id, custom_id);
+        assert_eq!(fake.recorded_requests().len(), 5);
+    }
+
+    #[test]
+    fn phase2_screen_messages_remain_v1_compatible() {
+        let phase2_active_json = serde_json::json!({
+            "session_id": "scr-old",
+            "peer_label": "macbook",
+            "role": "host",
+            "source_mode": "display",
+            "local_addr": "127.0.0.1:40000",
+            "connected": true,
+            "allow_input": false
+        });
+        let parsed: plugged_in_protocol::ActiveScreenSession =
+            serde_json::from_value(phase2_active_json)
+                .expect("Phase 2 ActiveScreenSession must deserialize");
+        assert_eq!(parsed.frames_sent, 0);
+        assert_eq!(parsed.bitrate_kbps, 0);
+        assert_eq!(parsed.width, 0);
+        assert_eq!(parsed.height, 0);
+
+        let phase2_prepare_json = serde_json::json!({
+            "op": "prepare_screen_viewer",
+            "session_id": "scr-old",
+            "peer_label": "macbook",
+            "source_mode": "display",
+            "allow_input": true
+        });
+        let req: SeatRequest = serde_json::from_value(phase2_prepare_json)
+            .expect("Phase 2 PrepareScreenViewer without viewer_node_id must deserialize");
+        assert!(matches!(
+            req,
+            SeatRequest::PrepareScreenViewer {
+                viewer_node_id: None,
+                ..
+            }
+        ));
     }
 }

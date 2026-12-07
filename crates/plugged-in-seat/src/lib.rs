@@ -30,6 +30,9 @@ use plugged_in_protocol::{
     PermissionKind, PermissionStatus, SEAT_PROTOCOL_VERSION, ScreenShareAnswer, ScreenShareOffer,
     SeatAnswer, SeatDescriptor, SeatOffer, SeatReadiness, SeatRequest, SeatResponse, SeatRole,
 };
+use plugged_in_session::{
+    HostSourceMode, PinnedHostConfig, PinnedHostStats, run_pinned_host_streamer,
+};
 use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -146,6 +149,7 @@ struct ActiveScreenSessionRuntime {
     peer_addr: Arc<Mutex<Option<SocketAddr>>>,
     connected: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    stats: Arc<PinnedHostStats>,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -186,6 +190,10 @@ impl ActiveScreenSessionRuntime {
             peer_addr,
             connected: self.connected.load(Ordering::Acquire),
             allow_input: self.allow_input,
+            frames_sent: self.stats.frames_sent(),
+            bitrate_kbps: self.stats.bitrate_kbps(),
+            width: self.stats.width(),
+            height: self.stats.height(),
         }
     }
 }
@@ -207,7 +215,7 @@ struct CachedProbe {
 
 /// Single-owner graphical seat runtime holding [`SeatLease`] for its lifetime.
 pub struct SeatService {
-    lease: SeatLease,
+    lease: Arc<SeatLease>,
     options: SeatOptions,
     host_name: String,
     state: AsyncMutex<SeatState>,
@@ -220,7 +228,7 @@ impl SeatService {
     pub fn new(lease: SeatLease, options: SeatOptions) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
-            lease,
+            lease: Arc::new(lease),
             options,
             host_name: detect_host_name(),
             state: AsyncMutex::new(SeatState {
@@ -344,6 +352,7 @@ impl SeatService {
                 peer_label,
                 source_mode,
                 allow_input,
+                viewer_node_id,
             } => {
                 self.handle_prepare_screen_viewer(
                     session_id,
@@ -351,6 +360,7 @@ impl SeatService {
                     peer_label,
                     source_mode,
                     allow_input,
+                    viewer_node_id,
                 )
                 .await
             }
@@ -980,6 +990,7 @@ impl SeatService {
         peer_label: String,
         source_mode: String,
         allow_input: bool,
+        viewer_node_id: Option<String>,
     ) -> SeatResponse {
         if session_id.trim().is_empty() {
             return SeatResponse::Error {
@@ -988,6 +999,33 @@ impl SeatService {
             };
         }
         let source_mode = normalize_screen_source(&source_mode).to_owned();
+
+        // Client-owned zero-copy GUI viewer path: validate the caller's 64-hex NodeId and
+        // return a ScreenShareOffer directly without binding an unused UDP socket in the agent.
+        if let Some(hex) = viewer_node_id {
+            let parsed = match NodeId::from_hex(&hex) {
+                Ok(id) => id,
+                Err(e) => {
+                    return SeatResponse::Error {
+                        code: "invalid_request".into(),
+                        message: format!("invalid viewer_node_id: {e}"),
+                    };
+                }
+            };
+            let now_unix = now_unix_secs();
+            let offer = ScreenShareOffer {
+                protocol_version: SEAT_PROTOCOL_VERSION,
+                session_id,
+                viewer_node_id: parsed.to_hex(),
+                viewer_label: self.host_name.clone(),
+                source_mode,
+                allow_input,
+                candidates: Vec::new(),
+                expires_at_unix_s: now_unix.saturating_add(OFFER_TTL_SECS),
+                ttl_secs: OFFER_TTL_SECS,
+            };
+            return SeatResponse::ScreenOffer { offer };
+        }
 
         {
             let mut st = self.state.lock().await;
@@ -1169,14 +1207,24 @@ impl SeatService {
         let candidates = gather_candidates_async(local_addr.port(), self.options.loopback_only).await;
         let accept_timeout = Duration::from_secs(offer.ttl_secs.clamp(5, 60).saturating_add(15));
 
+        let host_source = if !self.options.capture_os {
+            HostSourceMode::Synthetic
+        } else {
+            HostSourceMode::from_wire_str(&source_mode)
+        };
+        let host_lease = Arc::clone(&self.lease);
+        let use_noop_injector = !self.options.inject_to_os;
+
         let peer_addr_slot: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
         let connected = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
+        let stats = Arc::new(PinnedHostStats::new());
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let peer_slot_task = Arc::clone(&peer_addr_slot);
         let conn_task = Arc::clone(&connected);
         let run_task = Arc::clone(&running);
+        let stats_task = Arc::clone(&stats);
         let task = tokio::spawn(async move {
             let (hs_tx, mut hs_rx) = tokio::sync::mpsc::channel::<PeerSession>(4);
             let hs_permits = Arc::new(Semaphore::new(8));
@@ -1217,36 +1265,52 @@ impl SeatService {
                     }
                 }
             };
-            if let Some(session) = accepted {
-                *peer_slot_task
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(session.remote_addr());
-                conn_task.store(true, Ordering::Release);
-                let stop_now = tokio::select! {
-                    biased;
-                    changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
-                    _ = session.closed() => false,
-                };
-                session.close();
-                conn_task.store(false, Ordering::Release);
-                // If a losing Happy-Eyeballs leg closed while the winning leg is queued in `hs_rx`,
-                // adopt it immediately; otherwise tear down cleanly.
-                if !stop_now
-                    && let Ok(next_sess) = hs_rx.try_recv()
-                {
+            if let Some(mut current_session) = accepted {
+                loop {
                     *peer_slot_task
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(next_sess.remote_addr());
+                        Some(current_session.remote_addr());
                     conn_task.store(true, Ordering::Release);
-                    let _ = tokio::select! {
-                        biased;
-                        _ = shutdown_rx.changed() => true,
-                        _ = next_sess.closed() => false,
+
+                    let streamer_res = run_pinned_host_streamer(PinnedHostConfig {
+                        session: current_session.clone(),
+                        source: host_source,
+                        allow_input: granted_allow_input,
+                        seat_lease: Some(Arc::clone(&host_lease)),
+                        use_noop_injector,
+                        shutdown: shutdown_rx.clone(),
+                        stats: Arc::clone(&stats_task),
+                    })
+                    .await;
+                    let streamer_ok = match streamer_res {
+                        Ok(()) => true,
+                        Err(err) => {
+                            eprintln!("[plugged-in-seat] pinned host streamer error: {err}");
+                            false
+                        }
                     };
-                    next_sess.close();
+
+                    current_session.close();
+                    conn_task.store(false, Ordering::Release);
+
+                    let stop_now = *shutdown_rx.borrow();
+                    // Happy-Eyeballs race recovery: if the first accepted leg closed before the
+                    // viewer sent any VACK/CLKP/SYNC/RDY0/input traffic (e.g., a losing dial leg)
+                    // and a live winning leg is already queued in `hs_rx`, cleanly adopt it.
+                    if streamer_ok
+                        && !stop_now
+                        && stats_task.control_packets_rx() == 0
+                        && let Some(next_sess) = next_live_queued_session(&mut hs_rx)
+                    {
+                        current_session = next_sess;
+                        continue;
+                    }
+                    break;
                 }
+            }
+            while let Ok(stale) = hs_rx.try_recv() {
+                stale.close();
             }
             conn_task.store(false, Ordering::Release);
             run_task.store(false, Ordering::Release);
@@ -1264,6 +1328,7 @@ impl SeatService {
             peer_addr: peer_addr_slot,
             connected,
             running,
+            stats,
             shutdown_tx,
             task,
         })
@@ -1446,6 +1511,7 @@ impl SeatService {
             peer_addr: peer_addr_slot,
             connected,
             running,
+            stats: Arc::new(PinnedHostStats::new()),
             shutdown_tx,
             task,
         })
@@ -1516,11 +1582,19 @@ impl SeatService {
 }
 
 fn normalize_screen_source(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "virtual" | "sidecar" => "virtual",
-        "synthetic" | "test" => "synthetic",
-        _ => "display",
+    HostSourceMode::from_wire_str(raw).as_wire_str()
+}
+
+fn next_live_queued_session(
+    hs_rx: &mut tokio::sync::mpsc::Receiver<PeerSession>,
+) -> Option<PeerSession> {
+    while let Ok(sess) = hs_rx.try_recv() {
+        if !sess.is_closed() {
+            return Some(sess);
+        }
+        sess.close();
     }
+    None
 }
 
 type ScreenDialFuture<'a> = Pin<
@@ -1970,6 +2044,316 @@ mod tests {
         })
         .await
         .expect("blocking driver");
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_v).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_h).await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn phase3a_zero_copy_client_pinned_screen_share_streams_hevc_and_rejects_impostor() {
+        use std::sync::atomic::AtomicU64;
+
+        use plugged_in_session::{
+            FramePresentation, PinnedViewerConfig, ScreenShareHost, SessionTransportKind,
+            VideoFrame, spawn_pinned_viewer,
+        };
+
+        struct PinnedTestSink {
+            frames: AtomicU64,
+            last_width: AtomicU64,
+            last_height: AtomicU64,
+            connected: AtomicBool,
+            disconnected: AtomicBool,
+            transport_ok: AtomicBool,
+            rtt_ok: AtomicBool,
+        }
+
+        impl ScreenShareHost for PinnedTestSink {
+            fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
+                if !is_warmup {
+                    self.frames.fetch_add(1, Ordering::SeqCst);
+                    self.last_width.store(u64::from(frame.width), Ordering::SeqCst);
+                    self.last_height.store(u64::from(frame.height), Ordering::SeqCst);
+                }
+                FramePresentation {
+                    presented: !is_warmup,
+                    zero_copy: true,
+                    used_nv12_renderer: false,
+                    gpu_ms: 0.2,
+                }
+            }
+
+            fn on_transport_discovered(&self, _kind: SessionTransportKind, _label: String) {
+                self.transport_ok.store(true, Ordering::SeqCst);
+            }
+
+            fn on_peer_connected(&self, _peer_addr: SocketAddr) {
+                self.connected.store(true, Ordering::SeqCst);
+            }
+
+            fn on_peer_disconnected(&self, _listen_addr: SocketAddr) {
+                self.disconnected.store(true, Ordering::SeqCst);
+            }
+
+            fn on_rtt_ms(&self, rtt_ms: f64) {
+                if rtt_ms.is_finite() {
+                    self.rtt_ok.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("pi-p3a-{}", std::process::id()));
+        let dir_viewer = base.join("v");
+        let dir_host = base.join("h");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let lease_v = SeatLease::acquire_in(&dir_viewer, "phase3a-viewer").expect("lease v");
+        let lease_h = SeatLease::acquire_in(&dir_host, "phase3a-host").expect("lease h");
+        let sock_v = lease_v.socket_path().to_path_buf();
+        let sock_h = lease_h.socket_path().to_path_buf();
+        let listener_v = bind_private_unix_listener(&lease_v).expect("listener v");
+        let listener_h = bind_private_unix_listener(&lease_h).expect("listener h");
+
+        let opts = SeatOptions {
+            inject_to_os: false,
+            capture_os: false,
+            loopback_only: true,
+            enforce_peer_allowlist: false,
+        };
+        let svc_v = Arc::new(SeatService::new(lease_v, opts));
+        let svc_h = Arc::new(SeatService::new(lease_h, opts));
+
+        let srv_v = tokio::spawn(serve_seat_unix(svc_v, listener_v));
+        let srv_h = tokio::spawn(serve_seat_unix(svc_h, listener_h));
+
+        // Client owns its own client-only QuicPeer for zero-copy GUI decoding.
+        let viewer_peer = QuicPeer::bind_client_only(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            TrafficClass::InteractiveVideo,
+            BufferProfile::Media,
+        )
+        .expect("bind client-only viewer peer");
+        let viewer_node_hex = viewer_peer.node_id().to_hex();
+
+        let sock_v_clone = sock_v.clone();
+        let sock_h_clone = sock_h.clone();
+        let viewer_hex_for_rpc = viewer_node_hex.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            let client_v = UnixSeatClient::new(&sock_v_clone);
+            let client_h = UnixSeatClient::new(&sock_h_clone);
+
+            // Bad viewer_node_id hex must be rejected with invalid_request.
+            let bad = client_v.prepare_screen_viewer_with_node_id(
+                "phase3a-bad",
+                "host",
+                "synthetic",
+                false,
+                Some("not-hex".into()),
+            );
+            assert!(bad.is_err(), "malformed viewer_node_id must be rejected");
+
+            let offer = client_v
+                .prepare_screen_viewer_with_node_id(
+                    "phase3a-scr-1",
+                    "mac-host",
+                    "synthetic",
+                    false,
+                    Some(viewer_hex_for_rpc.clone()),
+                )
+                .expect("prepare screen viewer with client-owned node_id");
+            assert_eq!(offer.viewer_node_id, viewer_hex_for_rpc);
+            assert_eq!(offer.source_mode, "synthetic");
+            assert!(!offer.allow_input);
+
+            let answer = client_h
+                .accept_screen_offer(offer)
+                .expect("accept screen offer");
+            assert_eq!(answer.readiness, SeatReadiness::Ready);
+            assert_eq!(answer.source_mode, "synthetic");
+            assert!(!answer.allow_input);
+            assert!(!answer.candidates.is_empty());
+            answer
+        })
+        .await
+        .expect("signaling RPCs");
+
+        let expected_host = NodeId::from_hex(&answer.host_node_id).expect("valid host_node_id");
+        let candidates: Vec<(SocketAddr, PathKind)> = answer
+            .candidates
+            .iter()
+            .map(|c| {
+                let kind = match c.kind {
+                    CandidateKind::DirectLan => PathKind::DirectLan,
+                    CandidateKind::Tailscale => PathKind::Tailscale,
+                };
+                (c.addr, kind)
+            })
+            .collect();
+
+        // Impostor client with a different ephemeral NodeId MUST be rejected by mutual TLS
+        // pinning (in QUIC TLS 1.3, server rejects client cert with TLS alert CONNECTION_CLOSE
+        // observed on first I/O).
+        let impostor_peer = QuicPeer::bind_client_only(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            TrafficClass::InteractiveVideo,
+            BufferProfile::Media,
+        )
+        .expect("bind impostor peer");
+        let (host_addr, host_path) = candidates[0];
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            impostor_peer.connect_pinned_with_role(
+                host_addr,
+                host_path,
+                SessionRole::Media,
+                expected_host,
+            ),
+        )
+        .await
+        {
+            Ok(Err(TransportError::Connection(_))) => {}
+            Ok(Ok(sess)) => {
+                let io_err = tokio::time::timeout(Duration::from_secs(2), sess.recv_raw_datagram())
+                    .await
+                    .expect("impostor session must be closed promptly by server TLS alert")
+                    .expect_err("impostor recv must fail after TLS client-cert rejection");
+                assert!(
+                    matches!(io_err, TransportError::Connection(_)),
+                    "expected Connection error on impostor session, got: {io_err:?}"
+                );
+            }
+            other => panic!("unexpected impostor dial outcome: {other:?}"),
+        }
+        impostor_peer.close();
+
+        // Wrong expected_host NodeId must ALSO fail server-cert pinning immediately.
+        let wrong_host_pin = NodeId([0xEE; 32]);
+        let bad_pin_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            viewer_peer.connect_pinned_with_role(
+                host_addr,
+                host_path,
+                SessionRole::Media,
+                wrong_host_pin,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(bad_pin_res, Ok(Err(TransportError::Connection(_)))),
+            "viewer must reject host whose NodeId does not match expected_host pin"
+        );
+
+        // Legitimate client spawns zero-copy pinned viewer over the single QUIC connection.
+        let sink = Arc::new(PinnedTestSink {
+            frames: AtomicU64::new(0),
+            last_width: AtomicU64::new(0),
+            last_height: AtomicU64::new(0),
+            connected: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
+            transport_ok: AtomicBool::new(false),
+            rtt_ok: AtomicBool::new(false),
+        });
+        let viewer_handle = spawn_pinned_viewer(
+            PinnedViewerConfig {
+                peer: viewer_peer,
+                expected_host,
+                candidates,
+                allow_input: answer.allow_input,
+            },
+            Arc::clone(&sink) as Arc<dyn ScreenShareHost>,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut host_frames_sent = 0u64;
+        let mut host_dims = (0u32, 0u32);
+        let mut host_bitrate = 0u32;
+        while Instant::now() < deadline {
+            if sink.frames.load(Ordering::SeqCst) >= 3 && sink.rtt_ok.load(Ordering::SeqCst) {
+                let sock_h_poll = sock_h.clone();
+                let active_h = tokio::task::spawn_blocking(move || {
+                    UnixSeatClient::new(&sock_h_poll)
+                        .status()
+                        .ok()
+                        .and_then(|d| d.active_screen_session)
+                })
+                .await
+                .expect("poll host status");
+                if let Some(sess) = active_h
+                    && sess.connected
+                    && sess.frames_sent > 0
+                {
+                    host_frames_sent = sess.frames_sent;
+                    host_dims = (sess.width, sess.height);
+                    host_bitrate = sess.bitrate_kbps;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        assert!(sink.connected.load(Ordering::SeqCst), "viewer must connect");
+        assert!(
+            sink.transport_ok.load(Ordering::SeqCst),
+            "viewer must report transport discovery"
+        );
+        assert!(
+            sink.frames.load(Ordering::SeqCst) >= 3,
+            "expected >= 3 decoded HEVC synthetic frames, got {}",
+            sink.frames.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            (
+                sink.last_width.load(Ordering::SeqCst),
+                sink.last_height.load(Ordering::SeqCst)
+            ),
+            (1920, 1080)
+        );
+        assert!(
+            sink.rtt_ok.load(Ordering::SeqCst),
+            "expected CLKP/CLKR RTT measurement on single pinned connection"
+        );
+        assert!(
+            host_frames_sent > 0,
+            "expected host ActiveScreenSession.frames_sent > 0, got {host_frames_sent}"
+        );
+        assert_eq!(host_dims, (1920, 1080));
+        assert!(host_bitrate > 0);
+
+        // StopScreenSession on host must tear down cleanly and disconnect the viewer.
+        let sock_v_end = sock_v.clone();
+        let sock_h_end = sock_h.clone();
+        tokio::task::spawn_blocking(move || {
+            let client_v = UnixSeatClient::new(&sock_v_end);
+            let client_h = UnixSeatClient::new(&sock_h_end);
+
+            client_h
+                .stop_screen_session(Some("phase3a-scr-1".into()))
+                .expect("stop host screen session");
+            assert!(
+                client_h
+                    .status()
+                    .expect("post-stop host status")
+                    .active_screen_session
+                    .is_none(),
+                "host active_screen_session must be cleared after StopScreenSession"
+            );
+
+            client_v.request_yield().expect("yield v");
+            client_h.request_yield().expect("yield h");
+        })
+        .await
+        .expect("stop + yield");
+
+        let disc_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < disc_deadline && !sink.disconnected.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            sink.disconnected.load(Ordering::SeqCst),
+            "viewer must observe clean peer disconnect after StopScreenSession"
+        );
+        viewer_handle.shutdown();
 
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_v).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_h).await;

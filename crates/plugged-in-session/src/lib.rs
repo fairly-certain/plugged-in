@@ -15,10 +15,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod pinned;
+
+pub use pinned::{
+    PinnedHostConfig, PinnedHostStats, PinnedViewerConfig, PinnedViewerHandle,
+    run_pinned_host_streamer, spawn_pinned_viewer,
+};
+pub use plugged_in_media::VideoFrame;
+
 use bytes::Bytes;
 use plugged_in_media::{
     ColorMatrix, CursorDatagram, CursorDatagramFilter, EncodedFrame, FrameReassembler,
-    LiveVideoAbr, PixelFormat, SliceConfig, VideoFrame, now_monotonic_us, slice_encoded_frame_cb,
+    LiveVideoAbr, PixelFormat, SliceConfig, now_monotonic_us, slice_encoded_frame_cb,
 };
 use plugged_in_platform::{BufferProfile, InputInjector, ModifierPolicy, NoopInjector, SeatLease};
 use plugged_in_protocol::{
@@ -51,6 +59,24 @@ impl HostSourceMode {
             Self::Display => "Primary Display",
             Self::Virtual => "Virtual Display (Sidecar)",
             Self::Synthetic => "Synthetic Test Card",
+        }
+    }
+
+    #[must_use]
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "virtual" | "sidecar" => Self::Virtual,
+            "synthetic" | "test" => Self::Synthetic,
+            _ => Self::Display,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Display => "display",
+            Self::Virtual => "virtual",
+            Self::Synthetic => "synthetic",
         }
     }
 }

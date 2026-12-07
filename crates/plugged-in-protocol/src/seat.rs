@@ -211,6 +211,14 @@ pub struct ActiveScreenSession {
     pub connected: bool,
     #[serde(default)]
     pub allow_input: bool,
+    #[serde(default)]
+    pub frames_sent: u64,
+    #[serde(default)]
+    pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
 }
 
 /// Ephemeral screen-sharing offer created by a viewing seat and carried over an authenticated
@@ -300,6 +308,10 @@ pub enum SeatRequest {
         source_mode: String,
         #[serde(default)]
         allow_input: bool,
+        /// Optional 64-hex SHA-256 TLS certificate fingerprint (`NodeId`) for client-owned
+        /// zero-copy GUI viewers that bind their own client-only `QuicPeer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer_node_id: Option<String>,
     },
     AcceptScreenOffer {
         offer: ScreenShareOffer,
