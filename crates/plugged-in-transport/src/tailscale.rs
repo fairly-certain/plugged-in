@@ -32,6 +32,16 @@ pub struct TailscalePeer {
     pub online: bool,
     pub active: bool,
     pub path: TailscalePath,
+    /// WireGuard session protocol reported by Tailscale v1.106+ (e.g. `"wg-v1-ts-pqh-v1"`).
+    pub protocol: Option<String>,
+    /// True when Tailscale reports a hybrid post-quantum WireGuard handshake (`wg-v1-ts-pqh-v1`).
+    pub hybrid_pq: bool,
+}
+
+/// Returns `true` if a Tailscale status `Protocol` string denotes a hybrid post-quantum handshake.
+pub fn is_hybrid_pq_protocol(proto: &str) -> bool {
+    let lower = proto.trim().to_ascii_lowercase();
+    lower == "wg-v1-ts-pqh-v1" || lower.contains("-pqh-")
 }
 
 impl TailscalePeer {
@@ -75,6 +85,8 @@ struct RawPeer {
     cur_addr: String,
     #[serde(rename = "Relay", default)]
     relay: String,
+    #[serde(rename = "Protocol", default)]
+    protocol: Option<String>,
 }
 
 impl RawPeer {
@@ -91,6 +103,13 @@ impl RawPeer {
         } else {
             TailscalePath::Inactive
         };
+        let protocol = self
+            .protocol
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let hybrid_pq = protocol
+            .as_deref()
+            .is_some_and(is_hybrid_pq_protocol);
         TailscalePeer {
             host_name: self.host_name,
             dns_name: self.dns_name.trim_end_matches('.').to_string(),
@@ -99,6 +118,8 @@ impl RawPeer {
             online: self.online,
             active: self.active,
             path,
+            protocol,
+            hybrid_pq,
         }
     }
 }
@@ -186,7 +207,8 @@ mod tests {
                     "Online": true,
                     "Active": true,
                     "CurAddr": "192.168.0.50:41641",
-                    "Relay": "lhr"
+                    "Relay": "lhr",
+                    "Protocol": "wg-v1-ts-pqh-v1"
                 },
                 "k2": {
                     "HostName": "iphone",
@@ -196,17 +218,38 @@ mod tests {
                     "Online": true,
                     "Active": false,
                     "CurAddr": "",
-                    "Relay": "fra"
+                    "Relay": "fra",
+                    "Protocol": "wg-v1"
+                },
+                "k3": {
+                    "HostName": "legacy",
+                    "DNSName": "legacy.tailnet.ts.net.",
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.64.0.4"],
+                    "Online": true,
+                    "Active": false,
+                    "CurAddr": "",
+                    "Relay": "fra",
+                    "Protocol": null
                 }
             }
         }"#;
         let status = parse_status_json(sample).unwrap();
         assert_eq!(status.self_peer.host_name, "mac");
-        assert_eq!(status.peers.len(), 2);
+        assert!(!status.self_peer.hybrid_pq);
+        assert_eq!(status.peers.len(), 3);
+        // Sorted by host_name: iphone (0), legacy (1), maybe (2).
+        assert_eq!(status.peers[0].path, TailscalePath::Relayed("fra".into()));
+        assert_eq!(status.peers[0].protocol.as_deref(), Some("wg-v1"));
+        assert!(!status.peers[0].hybrid_pq);
+        assert_eq!(status.peers[1].protocol, None);
+        assert!(!status.peers[1].hybrid_pq);
         assert_eq!(
-            status.peers[1].path,
+            status.peers[2].path,
             TailscalePath::Direct("192.168.0.50:41641".into())
         );
-        assert_eq!(status.peers[0].path, TailscalePath::Relayed("fra".into()));
+        assert_eq!(status.peers[2].protocol.as_deref(), Some("wg-v1-ts-pqh-v1"));
+        assert!(status.peers[2].hybrid_pq);
+        assert!(!is_hybrid_pq_protocol("no-hybrid-pq"));
     }
 }
