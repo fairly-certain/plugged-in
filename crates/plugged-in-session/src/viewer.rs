@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -12,7 +12,9 @@ use plugged_in_media::{
     PixelFormat, ReassemblerDropReason, VideoDecoder, now_monotonic_us,
 };
 use plugged_in_platform::BufferProfile;
-use plugged_in_protocol::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, VideoAckData};
+use plugged_in_protocol::{
+    ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, VideoAckData,
+};
 use plugged_in_transport::{PathKind, PeerSession, QuicPeer, SessionRole, TrafficClass};
 
 use crate::config::{CursorUpdate, ScreenShareHost, SessionLinkStatus, SessionStats};
@@ -20,14 +22,15 @@ use crate::directory::{PeerDirectory, spawn_transport_probe};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs};
 use crate::{
-    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_SYNC, MAX_HOLD_US, PROMPT_VACK_MIN_INTERVAL_US,
-    encode_vack_datagram, ephemeral_bind_for, telemetry,
+    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_SYNC, MAGIC_VCFG, MAX_HOLD_US,
+    PROMPT_VACK_MIN_INTERVAL_US, encode_vack_datagram, ephemeral_bind_for, telemetry,
 };
 
 #[allow(clippy::too_many_arguments)]
 fn maybe_send_vack(
     ctrl_for_ack: &PeerSession,
     reassembler: &FrameReassembler,
+    stream_gen: u32,
     manual_keyframe_req: &mut bool,
     ack_seq: &mut u32,
     last_vack_sent_us: &mut u64,
@@ -62,7 +65,7 @@ fn maybe_send_vack(
         0
     };
     let ack = VideoAckData {
-        stream_gen: 1,
+        stream_gen,
         ack_seq: *ack_seq,
         last_decoded_frame,
         last_presented_frame,
@@ -278,6 +281,8 @@ pub(crate) async fn run_receiver_loop(
             Some(remote_addr.ip()),
         );
 
+        let active_stream_gen = Arc::new(AtomicU32::new(1));
+        let ctrl_stream_gen = Arc::clone(&active_stream_gen);
         let cursor_filter = Arc::new(std::sync::Mutex::new(CursorDatagramFilter::default()));
         let ctrl_cursor_filter = Arc::clone(&cursor_filter);
         let ctrl_for_ack = ctrl_session.clone();
@@ -296,6 +301,14 @@ pub(crate) async fn run_receiver_loop(
                         ctrl_tele.as_ref(),
                         &mut ctrl_flight_prod,
                     );
+                } else if dgram.len() > 4
+                    && dgram[0..4] == MAGIC_VCFG
+                    && let Ok(ControlMessage::VideoStreamConfig { stream_gen, .. }) =
+                        ControlMessage::from_bytes(&dgram[4..])
+                {
+                    if stream_gen > 0 {
+                        ctrl_stream_gen.store(stream_gen, Ordering::Release);
+                    }
                 } else if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
                     let t2_rx = now_monotonic_us();
                     let mut reply = [0u8; 28];
@@ -437,6 +450,7 @@ pub(crate) async fn run_receiver_loop(
                     let _ = maybe_send_vack(
                         &ctrl_for_ack,
                         &reassembler,
+                        active_stream_gen.load(Ordering::Acquire),
                         &mut manual_keyframe_req,
                         &mut ack_seq,
                         &mut last_vack_sent_us,
@@ -552,6 +566,7 @@ pub(crate) async fn run_receiver_loop(
                         let _ = maybe_send_vack(
                             &ctrl_for_ack,
                             &reassembler,
+                            active_stream_gen.load(Ordering::Acquire),
                             &mut manual_keyframe_req,
                             &mut ack_seq,
                             &mut last_vack_sent_us,
@@ -730,6 +745,7 @@ pub(crate) async fn run_receiver_loop(
                                     let _ = maybe_send_vack(
                                         &ctrl_for_ack,
                                         &reassembler,
+                                        active_stream_gen.load(Ordering::Acquire),
                                         &mut manual_keyframe_req,
                                         &mut ack_seq,
                                         &mut last_vack_sent_us,

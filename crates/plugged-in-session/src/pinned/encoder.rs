@@ -4,19 +4,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::{
-    ColorMatrix, EncodedFrame, IdleDecision, IdleDetector, LiveVideoAbr, PixelFormat,
-    now_monotonic_us,
+    ColorMatrix, IdleDecision, IdleDetector, PixelFormat, ReceiverVideoCapability,
+    VideoModeRequest, clamp_negotiated_video_mode, now_monotonic_us,
 };
+use plugged_in_media::EncodedFrame;
 
 use super::host::PinnedHostStats;
 use crate::config::HostSourceMode;
+use crate::recovery::GenerationFencedAbrGate;
 
 pub(super) fn run_pinned_blocking_encoder(
     source: HostSourceMode,
     frame_tx: tokio::sync::mpsc::Sender<(EncodedFrame, usize)>,
-    abr: Arc<std::sync::Mutex<LiveVideoAbr>>,
-    manual_kf_flag: Arc<AtomicBool>,
+    abr: Arc<std::sync::Mutex<GenerationFencedAbrGate>>,
     stop_flag: Arc<AtomicBool>,
     stats: Arc<PinnedHostStats>,
 ) -> Result<(), String> {
@@ -28,9 +30,17 @@ pub(super) fn run_pinned_blocking_encoder(
         };
         use plugged_in_media::{EncoderConfig, VideoCodec, generate_test_card_with_format};
 
-        let width = 1920u32;
-        let height = 1080u32;
-        let fps = 60u32;
+        let clamped = clamp_negotiated_video_mode(
+            VideoModeRequest {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            },
+            ReceiverVideoCapability::default(),
+        );
+        let width = clamped.width;
+        let height = clamped.height;
+        let fps = clamped.fps;
         stats.width.store(width, Ordering::Release);
         stats.height.store(height, Ordering::Release);
         stats.bitrate_kbps.store(20_000, Ordering::Release);
@@ -98,11 +108,10 @@ pub(super) fn run_pinned_blocking_encoder(
 
         let mut idle_detector = IdleDetector::new();
         let mut frame_id: u32 = 1;
-        let frame_period = Duration::from_micros(16_667);
+        let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
-            let manual_kf = manual_kf_flag.swap(false, Ordering::SeqCst);
             let captured_frame = if let Some(ref cap) = capturer {
                 cap.recv_timeout(Duration::from_millis(20))
             } else {
@@ -117,7 +126,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 let _ = encoder.set_bitrate_kbps(kbps);
                 stats.bitrate_kbps.store(kbps, Ordering::Release);
             }
-            let force_kf = frame_id == 1 || manual_kf || action.is_some_and(|a| a.force_keyframe);
+            let force_kf = frame_id == 1 || action.is_some_and(|a| a.force_keyframe);
             let fec_group = action.map_or(8, |a| a.fec_group_size);
 
             let encoded = if let Some(captured) = captured_frame {
@@ -159,8 +168,13 @@ pub(super) fn run_pinned_blocking_encoder(
             };
 
             if let Some(ef) = encoded {
+                let sent_id = ef.frame_id;
+                let sent_kf = ef.is_keyframe;
                 if frame_tx.blocking_send((ef, fec_group)).is_err() {
                     break;
+                }
+                if let Ok(mut g) = abr.lock() {
+                    g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
                 }
                 frame_id = frame_id.wrapping_add(1).max(1);
             }
@@ -200,6 +214,17 @@ pub(super) fn run_pinned_blocking_encoder(
             (1920, 1080, LinuxEncoderSource::AppSrcNv12)
         };
 
+        let clamped = clamp_negotiated_video_mode(
+            VideoModeRequest {
+                width,
+                height,
+                fps: 60,
+            },
+            ReceiverVideoCapability::default(),
+        );
+        let width = clamped.width;
+        let height = clamped.height;
+        let fps = clamped.fps;
         stats.width.store(width, Ordering::Release);
         stats.height.store(height, Ordering::Release);
         stats.bitrate_kbps.store(20_000, Ordering::Release);
@@ -208,7 +233,7 @@ pub(super) fn run_pinned_blocking_encoder(
         let enc_cfg = EncoderConfig {
             width,
             height,
-            fps: 60,
+            fps,
             target_bitrate_bps: 20_000_000,
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
@@ -224,20 +249,16 @@ pub(super) fn run_pinned_blocking_encoder(
 
         let mut idle_detector = IdleDetector::new();
         let mut frame_id: u32 = 1;
-        let frame_period = Duration::from_micros(16_667);
+        let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
-            let manual_kf = manual_kf_flag.swap(false, Ordering::SeqCst);
             let encoded = if is_pipewire {
-                if manual_kf {
-                    let _ = encoder.force_keyframe();
-                }
                 encoder
                     .recv_timeout(Duration::from_millis(20))
                     .and_then(Result::ok)
             } else {
-                let force_kf = frame_id == 1 || manual_kf;
+                let force_kf = frame_id == 1;
                 if force_kf {
                     idle_detector.invalidate();
                     let _ = encoder.force_keyframe();
@@ -260,17 +281,20 @@ pub(super) fn run_pinned_blocking_encoder(
                     let _ = encoder.set_bitrate_kbps(kbps);
                     stats.bitrate_kbps.store(kbps, Ordering::Release);
                 }
-                if act.force_keyframe || manual_kf {
+                if act.force_keyframe {
                     let _ = encoder.force_keyframe();
                 }
-            } else if manual_kf {
-                let _ = encoder.force_keyframe();
             }
             let fec_group = action.map_or(8, |a| a.fec_group_size);
 
             if let Some(ef) = encoded {
+                let sent_id = ef.frame_id;
+                let sent_kf = ef.is_keyframe;
                 if frame_tx.blocking_send((ef, fec_group)).is_err() {
                     break;
+                }
+                if let Ok(mut g) = abr.lock() {
+                    g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
                 }
                 frame_id = frame_id.wrapping_add(1).max(1);
             }
@@ -286,7 +310,7 @@ pub(super) fn run_pinned_blocking_encoder(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (source, frame_tx, abr, manual_kf_flag, stop_flag, stats);
+        let _ = (source, frame_tx, abr, stop_flag, stats);
         Err("Host streaming requires macOS or Linux".to_owned())
     }
 }

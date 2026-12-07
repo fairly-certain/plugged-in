@@ -5,12 +5,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use plugged_in_media::DecoderFactory;
+use plugged_in_media::{DecoderFactory, ReceiverVideoCapability, VideoModeRequest};
 use plugged_in_protocol::InputEvent;
 use plugged_in_transport::NodeId;
 
 use crate::VideoFrame;
 use crate::directory::PeerDirectory;
+use crate::recovery::FirstPictureRecoveryConfig;
 use crate::runtime::run_session;
 
 /// Host capture source mode for outgoing screen sharing.
@@ -135,6 +136,14 @@ pub struct SessionConfig {
     /// Optional streaming JSONL telemetry trace output path (`schema_version: 1`).
     /// The always-on ~1 MiB zero-alloc `rtrb` flight recorder runs regardless of this field.
     pub trace_out_path: Option<PathBuf>,
+    /// Optional requested capture/encode mode clamped through ITU-T H.265/H.264 level limits
+    /// and [`Self::receiver_video_capability`] before encoder/capture startup.
+    pub requested_video_mode: Option<VideoModeRequest>,
+    /// Optional advertised receiver video capability ceiling (defaults to H.265 Level 5.2 4K120).
+    pub receiver_video_capability: Option<ReceiverVideoCapability>,
+    /// Bounded first-visible-picture retry deadline configuration for static-screen joins and
+    /// initial IDR/ACK loss recovery.
+    pub first_picture_recovery: FirstPictureRecoveryConfig,
 }
 
 impl fmt::Debug for SessionConfig {
@@ -150,6 +159,9 @@ impl fmt::Debug for SessionConfig {
             .field("host_listen_addr", &self.host_listen_addr)
             .field("host_listener_expected_client", &self.host_listener_expected_client)
             .field("trace_out_path", &self.trace_out_path)
+            .field("requested_video_mode", &self.requested_video_mode)
+            .field("receiver_video_capability", &self.receiver_video_capability)
+            .field("first_picture_recovery", &self.first_picture_recovery)
             .finish()
     }
 }
@@ -168,6 +180,9 @@ impl SessionConfig {
             host_listen_addr: None,
             host_listener_expected_client: None,
             trace_out_path: None,
+            requested_video_mode: None,
+            receiver_video_capability: None,
+            first_picture_recovery: FirstPictureRecoveryConfig::default(),
         }
     }
 
@@ -204,6 +219,24 @@ impl SessionConfig {
     #[must_use]
     pub fn with_trace_out(mut self, path: impl Into<PathBuf>) -> Self {
         self.trace_out_path = Some(path.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_requested_video_mode(mut self, mode: VideoModeRequest) -> Self {
+        self.requested_video_mode = Some(mode);
+        self
+    }
+
+    #[must_use]
+    pub fn with_receiver_video_capability(mut self, cap: ReceiverVideoCapability) -> Self {
+        self.receiver_video_capability = Some(cap);
+        self
+    }
+
+    #[must_use]
+    pub fn with_first_picture_recovery(mut self, recovery: FirstPictureRecoveryConfig) -> Self {
+        self.first_picture_recovery = recovery;
         self
     }
 }

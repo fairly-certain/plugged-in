@@ -6,10 +6,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use plugged_in_media::MediaError;
-use plugged_in_media::{ColorMatrix, EncodedFrame, LiveVideoAbr, PixelFormat, now_monotonic_us};
+use plugged_in_media::{MediaError, clamp_negotiated_video_mode};
+use plugged_in_media::{
+    ColorMatrix, EncodedFrame, PixelFormat, ReceiverVideoCapability, VideoModeRequest,
+    now_monotonic_us,
+};
 
 use crate::config::{HostSourceMode, ScreenShareHost};
+use crate::recovery::GenerationFencedAbrGate;
 use crate::telemetry;
 use crate::telemetry_hub::TelemetryHub;
 
@@ -18,13 +22,14 @@ pub(crate) fn run_blocking_host_encoder(
     target_ctrl: SocketAddr,
     source: HostSourceMode,
     frame_tx: tokio::sync::mpsc::Sender<(EncodedFrame, usize, u64)>,
-    abr: Arc<std::sync::Mutex<LiveVideoAbr>>,
-    manual_kf_flag: Arc<AtomicBool>,
+    abr: Arc<std::sync::Mutex<GenerationFencedAbrGate>>,
     last_injected_input_seq: Arc<AtomicU64>,
     host_stop: Arc<AtomicBool>,
     global_stop: Arc<AtomicBool>,
     host: Arc<dyn ScreenShareHost>,
     telemetry: Arc<TelemetryHub>,
+    requested_video_mode: Option<VideoModeRequest>,
+    receiver_video_capability: Option<ReceiverVideoCapability>,
 ) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut enc_flight_prod = telemetry.create_producer();
@@ -36,9 +41,18 @@ pub(crate) fn run_blocking_host_encoder(
         };
         use plugged_in_media::{EncoderConfig, VideoCodec, generate_test_card_with_format};
 
-        let width = 1920u32;
-        let height = 1080u32;
-        let fps = 60u32;
+        let req_mode = requested_video_mode.unwrap_or(VideoModeRequest {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        });
+        let clamped_mode = clamp_negotiated_video_mode(
+            req_mode,
+            receiver_video_capability.unwrap_or_default(),
+        );
+        let width = clamped_mode.width;
+        let height = clamped_mode.height;
+        let fps = clamped_mode.fps;
         let enc_cfg = EncoderConfig {
             width,
             height,
@@ -131,11 +145,10 @@ pub(crate) fn run_blocking_host_encoder(
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_overwritten: u64 = 0;
-        let frame_period = Duration::from_micros(16_667);
+        let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !host_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
-            let manual_kf = manual_kf_flag.swap(false, Ordering::SeqCst);
             let captured_frame = if let Some(ref cap) = capturer {
                 let frame = cap.recv_timeout(Duration::from_millis(20));
                 let now_overwritten = cap.frames_overwritten();
@@ -174,7 +187,7 @@ pub(crate) fn run_blocking_host_encoder(
                 let _ = encoder.set_bitrate_kbps(kbps);
                 host.on_host_abr(kbps, act.fec_group_size);
             }
-            let force_kf = frame_id == 1 || manual_kf || action.is_some_and(|a| a.force_keyframe);
+            let force_kf = frame_id == 1 || action.is_some_and(|a| a.force_keyframe);
             let fec_group = action.map_or(8, |a| a.fec_group_size);
             let input_seq = last_injected_input_seq.load(Ordering::Acquire);
 
@@ -241,8 +254,13 @@ pub(crate) fn run_blocking_host_encoder(
             if let Some((cap_seq, res)) = encode_attempt {
                 match res {
                     Ok(ef) => {
+                        let sent_id = ef.frame_id;
+                        let sent_kf = ef.is_keyframe;
                         if frame_tx.blocking_send((ef, fec_group, enc_start_us)).is_err() {
                             break;
+                        }
+                        if let Ok(mut g) = abr.lock() {
+                            g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                     }
@@ -330,10 +348,22 @@ pub(crate) fn run_blocking_host_encoder(
         };
 
         let is_pipewire = matches!(enc_source, LinuxEncoderSource::PipeWire { .. });
-        let enc_cfg = EncoderConfig {
+        let req_mode = requested_video_mode.unwrap_or(VideoModeRequest {
             width,
             height,
             fps: 60,
+        });
+        let clamped_mode = clamp_negotiated_video_mode(
+            req_mode,
+            receiver_video_capability.unwrap_or_default(),
+        );
+        let width = clamped_mode.width;
+        let height = clamped_mode.height;
+        let fps = clamped_mode.fps;
+        let enc_cfg = EncoderConfig {
+            width,
+            height,
+            fps,
             target_bitrate_bps: 20_000_000,
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
@@ -364,19 +394,15 @@ pub(crate) fn run_blocking_host_encoder(
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_pw_capture_seq: u64 = 0;
-        let frame_period = Duration::from_micros(16_667);
+        let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !host_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
-            let manual_kf = manual_kf_flag.swap(false, Ordering::SeqCst);
             let input_seq = last_injected_input_seq.load(Ordering::Acquire);
             let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
-                if manual_kf {
-                    let _ = encoder.force_keyframe();
-                }
                 encoder.recv_timeout(Duration::from_millis(20))
             } else {
-                if frame_id == 1 || manual_kf {
+                if frame_id == 1 {
                     let _ = encoder.force_keyframe();
                 }
                 synth_capture_seq = synth_capture_seq.wrapping_add(1);
@@ -400,11 +426,9 @@ pub(crate) fn run_blocking_host_encoder(
                     let _ = encoder.set_bitrate_kbps(kbps);
                     host.on_host_abr(kbps, act.fec_group_size);
                 }
-                if act.force_keyframe || manual_kf {
+                if act.force_keyframe {
                     let _ = encoder.force_keyframe();
                 }
-            } else if manual_kf {
-                let _ = encoder.force_keyframe();
             }
             let fec_group = action.map_or(8, |a| a.fec_group_size);
 
@@ -442,8 +466,13 @@ pub(crate) fn run_blocking_host_encoder(
                         } else {
                             enc_start_us
                         };
+                        let sent_id = ef.frame_id;
+                        let sent_kf = ef.is_keyframe;
                         if frame_tx.blocking_send((ef, fec_group, frame_enc_start)).is_err() {
                             break;
+                        }
+                        if let Ok(mut g) = abr.lock() {
+                            g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                     }
@@ -496,11 +525,12 @@ pub(crate) fn run_blocking_host_encoder(
         let _ = (
             frame_tx,
             abr,
-            manual_kf_flag,
             last_injected_input_seq,
             host_stop,
             global_stop,
             telemetry,
+            requested_video_mode,
+            receiver_video_capability,
         );
         host.on_host_state(
             false,

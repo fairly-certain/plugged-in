@@ -9,7 +9,8 @@ use bytes::Bytes;
 #[cfg(target_os = "macos")]
 use plugged_in_media::CursorDatagram;
 use plugged_in_media::{
-    EncodedFrame, LiveVideoAbr, SliceConfig, now_monotonic_us, slice_encoded_frame_cb_with_ext,
+    EncodedFrame, ReceiverVideoCapability, SliceConfig, VideoModeRequest,
+    clamp_negotiated_video_mode, now_monotonic_us, slice_encoded_frame_cb_with_ext,
 };
 use plugged_in_platform::{BufferProfile, InputInjector, ModifierPolicy, NoopInjector};
 use plugged_in_protocol::{
@@ -20,11 +21,14 @@ use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole,
 use crate::capture_loop::run_blocking_host_encoder;
 use crate::config::{HostSourceMode, ScreenShareHost};
 use crate::directory::{PeerDirectory, spawn_transport_probe};
+use crate::recovery::{
+    FirstPictureRecoveryConfig, GenerationFencedAbrGate, next_stream_generation, wire_stream_gen,
+};
 use crate::runtime::HostEndpointMode;
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::{
-    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_VACK, TAILSCALE_SAFE_MAX_DGRAM, ephemeral_bind_for,
-    telemetry,
+    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_VACK, TAILSCALE_SAFE_MAX_DGRAM, encode_vcfg_datagram,
+    ephemeral_bind_for, telemetry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +106,9 @@ pub(crate) async fn run_host_streamer(
     global_stop: Arc<AtomicBool>,
     use_noop_injector: bool,
     expected_client: Option<NodeId>,
+    requested_video_mode: Option<VideoModeRequest>,
+    receiver_video_capability: Option<ReceiverVideoCapability>,
+    recovery_cfg: FirstPictureRecoveryConfig,
 ) {
     let label_addr = match endpoint_mode {
         HostEndpointMode::Dial(addr) | HostEndpointMode::Listen(addr) => addr,
@@ -320,17 +327,43 @@ pub(crate) async fn run_host_streamer(
         format!("Sharing {} -> {peer_addr}", source.label()),
     );
 
-    let abr = Arc::new(std::sync::Mutex::new(LiveVideoAbr::new(
-        1, 20_000, 750, 35_000,
+    let stream_generation = next_stream_generation();
+    let wire_gen = wire_stream_gen(stream_generation);
+    let negotiated_preview = clamp_negotiated_video_mode(
+        requested_video_mode.unwrap_or(VideoModeRequest {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        }),
+        receiver_video_capability.unwrap_or_default(),
+    );
+    if let Some(pkt) = encode_vcfg_datagram(
+        wire_gen,
+        negotiated_preview.width,
+        negotiated_preview.height,
+        negotiated_preview.fps,
+        source == HostSourceMode::Virtual,
+        cfg!(target_os = "macos"),
+    ) {
+        let _ = ctrl_session.send_raw_datagram(pkt);
+    }
+
+    let abr = Arc::new(std::sync::Mutex::new(GenerationFencedAbrGate::new(
+        stream_generation,
+        20_000,
+        750,
+        35_000,
+        recovery_cfg,
     )));
-    let manual_kf_flag = Arc::new(AtomicBool::new(false));
     let last_injected_input_seq = Arc::new(AtomicU64::new(0));
     let peer_supports_ext_meta = Arc::new(AtomicBool::new(false));
 
-    let kf_flag_fwd = Arc::clone(&manual_kf_flag);
+    let kf_gate_fwd = Arc::clone(&abr);
     let kf_task = tokio::spawn(async move {
         while host_kf_rx.recv().await.is_some() {
-            kf_flag_fwd.store(true, Ordering::SeqCst);
+            if let Ok(mut g) = kf_gate_fwd.lock() {
+                g.request_manual_keyframe();
+            }
         }
     });
 
@@ -375,19 +408,9 @@ pub(crate) async fn run_host_streamer(
             } else if dgram.len() > 4
                 && dgram[0..4] == MAGIC_VACK
                 && let Ok(ControlMessage::VideoAck(ack)) = ControlMessage::from_bytes(&dgram[4..])
-                && let Ok(mut a) = abr_rx.lock()
+                && let Ok(mut g) = abr_rx.lock()
             {
-                let _ = a.on_video_ack(
-                    now_monotonic_us(),
-                    ack.stream_gen,
-                    ack.ack_seq,
-                    ack.last_decoded_frame,
-                    ack.frames_fec_recovered,
-                    ack.frames_dropped,
-                    ack.needs_keyframe,
-                    ack.echo_probe_us,
-                    ack.receiver_hold_us,
-                );
+                let _ = g.on_wire_video_ack(now_monotonic_us(), &ack);
             } else if dgram.len() == INPUT_EVENT_WIRE_LEN
                 && let Some(ev) = InputEvent::decode(&dgram)
             {
@@ -502,7 +525,6 @@ pub(crate) async fn run_host_streamer(
 
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(EncodedFrame, usize, u64)>(2);
     let enc_abr = Arc::clone(&abr);
-    let enc_kf = Arc::clone(&manual_kf_flag);
     let enc_input_seq = Arc::clone(&last_injected_input_seq);
     let enc_stop = Arc::clone(&host_stop);
     let enc_global_stop = Arc::clone(&global_stop);
@@ -517,12 +539,13 @@ pub(crate) async fn run_host_streamer(
                 source,
                 frame_tx,
                 enc_abr,
-                enc_kf,
                 enc_input_seq,
                 enc_stop,
                 enc_global_stop,
                 enc_host,
                 enc_tele,
+                requested_video_mode,
+                receiver_video_capability,
             );
         });
 
@@ -551,15 +574,26 @@ pub(crate) async fn run_host_streamer(
                 }
                 let send_us = now_monotonic_us();
                 ef.send_ts_us = send_us;
-                let abr_kbps = if let Ok(mut a) = abr.lock() {
-                    a.note_frame_sent(send_us);
-                    if ef.is_keyframe {
-                        a.note_keyframe_sent(send_us, ef.frame_id);
-                    }
-                    a.current_kbps()
+                let (abr_kbps, need_vcfg_reannounce) = if let Ok(g) = abr.lock() {
+                    (
+                        g.current_kbps(),
+                        ef.is_keyframe && !g.is_first_picture_acknowledged(),
+                    )
                 } else {
-                    0
+                    (0, false)
                 };
+                if need_vcfg_reannounce
+                    && let Some(pkt) = encode_vcfg_datagram(
+                        wire_gen,
+                        ef.width,
+                        ef.height,
+                        negotiated_preview.fps,
+                        source == HostSourceMode::Virtual,
+                        cfg!(target_os = "macos"),
+                    )
+                {
+                    let _ = ctrl_session.send_raw_datagram(pkt);
+                }
                 let include_ext = peer_supports_ext_meta.load(Ordering::Acquire);
                 match send_encoded_frame_backpressured(
                     &media_session,
@@ -665,7 +699,9 @@ pub(crate) async fn run_host_streamer(
                             Some(ef.frame_id),
                             "Host media send backpressure stall (>50 ms); frame shed and IDR requested",
                         );
-                        manual_kf_flag.store(true, Ordering::SeqCst);
+                        if let Ok(mut g) = abr.lock() {
+                            g.request_manual_keyframe();
+                        }
                         let started = backpressure_since.get_or_insert_with(Instant::now);
                         if started.elapsed() >= Duration::from_secs(3) {
                             exit_reason = "Host media sustained backpressure timeout (>3s)".into();

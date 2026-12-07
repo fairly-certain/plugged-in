@@ -5,13 +5,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use plugged_in_media::{DecoderFactory, NativeDecoderFactory};
+use plugged_in_media::{
+    DecoderFactory, NativeDecoderFactory, ReceiverVideoCapability, VideoModeRequest,
+};
+#[cfg(target_os = "macos")]
+use plugged_in_media::clamp_negotiated_video_mode;
 use plugged_in_protocol::InputEvent;
 use plugged_in_transport::NodeId;
 
 use crate::config::{HostSourceMode, ScreenShareHost, SessionCommand, SessionConfig};
 use crate::directory::{PeerDirectory, TailscalePeerDirectory, spawn_transport_probe};
 use crate::host_streamer::run_host_streamer;
+use crate::recovery::FirstPictureRecoveryConfig;
 use crate::telemetry_hub::TelemetryHub;
 use crate::viewer::run_receiver_loop;
 
@@ -81,7 +86,10 @@ pub(crate) async fn run_session(
                            tele: Arc<TelemetryHub>,
                            global_stop: Arc<AtomicBool>,
                            use_noop_injector: bool,
-                           expected_client: Option<NodeId>|
+                           expected_client: Option<NodeId>,
+                           requested_mode: Option<VideoModeRequest>,
+                           receiver_cap: Option<ReceiverVideoCapability>,
+                           recovery_cfg: FirstPictureRecoveryConfig|
      -> ActiveHostTask {
         let local_stop = Arc::new(AtomicBool::new(false));
         let (kf_tx, kf_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -98,6 +106,9 @@ pub(crate) async fn run_session(
                 global_stop,
                 use_noop_injector,
                 expected_client,
+                requested_mode,
+                receiver_cap,
+                recovery_cfg,
             )
             .await;
         });
@@ -109,6 +120,9 @@ pub(crate) async fn run_session(
     };
 
     let expected_client = cfg.host_listener_expected_client;
+    let requested_video_mode = cfg.requested_video_mode;
+    let receiver_video_capability = cfg.receiver_video_capability;
+    let first_picture_recovery = cfg.first_picture_recovery;
     let initial_host = if let Some(target) = cfg.initial_host_target {
         Some(spawn_host_task(
             HostEndpointMode::Dial(target),
@@ -119,6 +133,9 @@ pub(crate) async fn run_session(
             Arc::clone(&stop),
             cfg.use_noop_injector,
             expected_client,
+            requested_video_mode,
+            receiver_video_capability,
+            first_picture_recovery,
         ))
     } else {
         cfg.host_listen_addr.map(|bind| {
@@ -131,6 +148,9 @@ pub(crate) async fn run_session(
                 Arc::clone(&stop),
                 cfg.use_noop_injector,
                 expected_client,
+                requested_video_mode,
+                receiver_video_capability,
+                first_picture_recovery,
             )
         })
     };
@@ -174,6 +194,9 @@ pub(crate) async fn run_session(
                         Arc::clone(&cmd_stop),
                         use_noop_injector,
                         expected_client,
+                        requested_video_mode,
+                        receiver_video_capability,
+                        first_picture_recovery,
                     ));
                 }
                 SessionCommand::StopHost => {
@@ -192,11 +215,20 @@ pub(crate) async fn run_session(
                     {
                         if active {
                             if active_vd.is_none() {
+                                let req = requested_video_mode.unwrap_or(VideoModeRequest {
+                                    width: 1920,
+                                    height: 1080,
+                                    fps: 60,
+                                });
+                                let clamped = clamp_negotiated_video_mode(
+                                    req,
+                                    receiver_video_capability.unwrap_or_default(),
+                                );
                                 match plugged_in_media::macos::MacVirtualDisplay::new(
                                     plugged_in_media::macos::VirtualDisplayConfig {
-                                        width: 1920,
-                                        height: 1080,
-                                        refresh_hz: 60.0,
+                                        width: clamped.width,
+                                        height: clamped.height,
+                                        refresh_hz: f64::from(clamped.fps),
                                         hi_dpi: false,
                                         name: "Plugged-In Virtual Display".into(),
                                         serial_num: 1,
@@ -206,7 +238,10 @@ pub(crate) async fn run_session(
                                         active_vd = Some(vd);
                                         cmd_host.on_virtual_display(
                                             true,
-                                            "macOS CGVirtualDisplay attached (1920x1080@60)".into(),
+                                            format!(
+                                                "macOS CGVirtualDisplay attached ({}x{}@{})",
+                                                clamped.width, clamped.height, clamped.fps
+                                            ),
                                         );
                                     }
                                     Err(e) => {

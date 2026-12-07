@@ -13,7 +13,7 @@ use plugged_in_media::PixelFormat;
 use plugged_in_media::{
     ColorMatrix, CursorDatagram, CursorDatagramFilter, FrameReassembler, now_monotonic_us,
 };
-use plugged_in_protocol::{InputEvent, VideoAckData};
+use plugged_in_protocol::{ControlMessage, InputEvent, VideoAckData};
 use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError};
 
 use super::{
@@ -23,7 +23,9 @@ use super::{
 use crate::config::{
     CursorUpdate, ScreenShareHost, SessionLinkStatus, SessionStats, SessionTransportKind,
 };
-use crate::{MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAX_HOLD_US, encode_vack_datagram};
+use crate::{
+    MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAGIC_VCFG, MAX_HOLD_US, encode_vack_datagram,
+};
 
 /// Configuration for [`spawn_pinned_viewer`], connecting a caller-owned client-only [`QuicPeer`]
 /// to a mutually-pinned screen-sharing host over a single QUIC connection.
@@ -371,6 +373,7 @@ async fn run_pinned_viewer(
     let mut hud_tick = tokio::time::interval(Duration::from_millis(250));
     let mut ack_tick = tokio::time::interval(Duration::from_millis(50));
     let mut ack_seq: u32 = 0;
+    let mut active_stream_gen: u32 = 1;
     let mut last_decoded_frame: u32 = 0;
     let mut last_presented_frame: u32 = 0;
     let mut last_probe_ts_us: u64 = 0;
@@ -385,6 +388,7 @@ async fn run_pinned_viewer(
 
     let send_vack = |session: &PeerSession,
                      reassembler: &FrameReassembler,
+                     stream_gen: u32,
                      ack_seq: &mut u32,
                      last_decoded_frame: u32,
                      last_presented_frame: u32,
@@ -406,7 +410,7 @@ async fn run_pinned_viewer(
             0
         };
         let ack = VideoAckData {
-            stream_gen: 1,
+            stream_gen,
             ack_seq: *ack_seq,
             last_decoded_frame,
             last_presented_frame,
@@ -445,6 +449,7 @@ async fn run_pinned_viewer(
                         send_vack(
                             &session,
                             &reassembler,
+                            active_stream_gen,
                             &mut ack_seq,
                             last_decoded_frame,
                             last_presented_frame,
@@ -469,6 +474,7 @@ async fn run_pinned_viewer(
                     send_vack(
                         &session,
                         &reassembler,
+                        active_stream_gen,
                         &mut ack_seq,
                         last_decoded_frame,
                         last_presented_frame,
@@ -578,6 +584,16 @@ async fn run_pinned_viewer(
                     if dgram.len() >= 4 && dgram[0..4] == MAGIC_SYNC {
                         continue;
                     }
+                    if dgram.len() > 4
+                        && dgram[0..4] == MAGIC_VCFG
+                        && let Ok(ControlMessage::VideoStreamConfig { stream_gen, .. }) =
+                            ControlMessage::from_bytes(&dgram[4..])
+                    {
+                        if stream_gen > 0 {
+                            active_stream_gen = stream_gen;
+                        }
+                        continue;
+                    }
                     if let Some(pkt) = CursorDatagram::decode(&dgram) {
                         if cursor_filter.accept(pkt) {
                             host.on_cursor(CursorUpdate {
@@ -647,6 +663,7 @@ async fn run_pinned_viewer(
                         send_vack(
                             &session,
                             &reassembler,
+                            active_stream_gen,
                             &mut ack_seq,
                             last_decoded_frame,
                             last_presented_frame,
@@ -671,6 +688,7 @@ async fn run_pinned_viewer(
                     send_vack(
                         &session,
                         &reassembler,
+                        active_stream_gen,
                         &mut ack_seq,
                         last_decoded_frame,
                         last_presented_frame,
@@ -748,6 +766,16 @@ async fn run_pinned_viewer(
                         continue;
                     }
                     if dgram.len() >= 4 && dgram[0..4] == MAGIC_SYNC {
+                        continue;
+                    }
+                    if dgram.len() > 4
+                        && dgram[0..4] == MAGIC_VCFG
+                        && let Ok(ControlMessage::VideoStreamConfig { stream_gen, .. }) =
+                            ControlMessage::from_bytes(&dgram[4..])
+                    {
+                        if stream_gen > 0 {
+                            active_stream_gen = stream_gen;
+                        }
                         continue;
                     }
                     if let Some(pkt) = CursorDatagram::decode(&dgram) {

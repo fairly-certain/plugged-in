@@ -9,6 +9,7 @@
 //! frontend) implement [`ScreenShareHost`] to present decoded [`VideoFrame`]s and fold status.
 #![forbid(unsafe_code)]
 
+pub mod recovery;
 pub mod telemetry;
 
 mod capture_loop;
@@ -32,7 +33,16 @@ pub use pinned::{
     PinnedHostConfig, PinnedHostStats, PinnedViewerConfig, PinnedViewerHandle,
     run_pinned_host_streamer, spawn_pinned_viewer,
 };
-pub use plugged_in_media::VideoFrame;
+pub use plugged_in_media::{
+    AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,
+    ReceiverVideoCapability, VideoFrame, VideoModeRequest, clamp_negotiated_video_mode,
+};
+pub use recovery::{
+    DEFAULT_FIRST_PICTURE_MAX_RETRIES, DEFAULT_FIRST_PICTURE_RETRY_CADENCE_US,
+    FirstPictureAckResult, FirstPictureAction, FirstPictureRecovery, FirstPictureRecoveryConfig,
+    FirstPictureState, GateAckOutcome, GatePollAction, GenerationFencedAbrGate,
+    MAX_FIRST_PICTURE_RETRY_CADENCE_US, next_stream_generation, wire_stream_gen,
+};
 
 use std::net::SocketAddr;
 
@@ -44,6 +54,10 @@ pub(crate) const MAGIC_CLKR: [u8; 4] = *b"CLKR";
 pub(crate) const MAGIC_SYNC: [u8; 4] = *b"SYNC";
 pub(crate) const MAGIC_RDY0: [u8; 4] = *b"RDY0";
 pub(crate) const MAGIC_VACK: [u8; 4] = *b"VACK";
+/// Tagged `ControlMessage::VideoStreamConfig` datagram announcing active `stream_gen` and
+/// clamped `(width, height, fps)` from host to viewer so viewer `VACK` feedback stays fenced to
+/// the exact current stream generation.
+pub(crate) const MAGIC_VCFG: [u8; 4] = *b"VCFG";
 /// 4-byte capability datagram sent by modern viewers on `ctrl_session` right after connect to
 /// opt into `FLAG_HAS_EXT_META` (32-byte extended frame metadata). Legacy viewers never send
 /// `EXTM` and continue receiving legacy frames without breakage.
@@ -59,6 +73,29 @@ pub(crate) fn encode_vack_datagram(ack: &VideoAckData) -> Option<Bytes> {
     let payload = ControlMessage::VideoAck(*ack).to_bytes().ok()?;
     let mut out = Vec::with_capacity(4 + payload.len());
     out.extend_from_slice(&MAGIC_VACK);
+    out.extend_from_slice(&payload);
+    Some(Bytes::from(out))
+}
+
+pub(crate) fn encode_vcfg_datagram(
+    stream_gen: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    virtual_display: bool,
+    cursor_separated: bool,
+) -> Option<Bytes> {
+    let msg = ControlMessage::VideoStreamConfig {
+        stream_gen,
+        width: width.min(u32::from(u16::MAX)) as u16,
+        height: height.min(u32::from(u16::MAX)) as u16,
+        fps: fps.min(u32::from(u16::MAX)) as u16,
+        virtual_display,
+        cursor_separated,
+    };
+    let payload = msg.to_bytes().ok()?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&MAGIC_VCFG);
     out.extend_from_slice(&payload);
     Some(Bytes::from(out))
 }
@@ -91,6 +128,7 @@ mod tests {
     struct TestSink {
         frames: AtomicU64,
         surface_frames: AtomicU64,
+        last_surface_dims: Mutex<(u32, u32)>,
         injected: AtomicU64,
         connected: AtomicBool,
         last_echoed_input_seq: AtomicU64,
@@ -105,6 +143,7 @@ mod tests {
             Self {
                 frames: AtomicU64::new(0),
                 surface_frames: AtomicU64::new(0),
+                last_surface_dims: Mutex::new((0, 0)),
                 injected: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
                 last_echoed_input_seq: AtomicU64::new(0),
@@ -132,10 +171,13 @@ mod tests {
         fn on_surface_rendered(
             &self,
             _frame_id: u32,
-            _width: u32,
-            _height: u32,
+            width: u32,
+            height: u32,
             _decode_done_us: u64,
         ) {
+            if let Ok(mut d) = self.last_surface_dims.lock() {
+                *d = (width, height);
+            }
             self.surface_frames.fetch_add(1, Ordering::SeqCst);
         }
 
@@ -432,5 +474,73 @@ mod tests {
             elapsed < Duration::from_millis(150),
             "expected immediate PICR delivery without 50ms tick coalescing, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn negotiated_video_mode_clamps_odd_4k120_to_receiver_1080p60_over_loopback() {
+        let Some(host_listen_addr) = alloc_loopback_port_pair() else {
+            return;
+        };
+        let Some(dummy_viewer_listen) = alloc_loopback_port_pair() else {
+            return;
+        };
+
+        let host_sink = Arc::new(TestSink::new());
+        let mut host_cfg = SessionConfig::new(dummy_viewer_listen)
+            .with_host_listen_addr(host_listen_addr)
+            .with_peer_directory(Arc::new(StaticPeerDirectory::default()))
+            .with_requested_video_mode(VideoModeRequest {
+                width: 3841,
+                height: 2161,
+                fps: 120,
+            })
+            .with_receiver_video_capability(ReceiverVideoCapability::hevc_1080p60());
+        host_cfg.initial_host_source = HostSourceMode::Synthetic;
+        host_cfg.use_noop_injector = true;
+
+        let viewer_sink = Arc::new(TestSink::new());
+        let mut viewer_cfg = SessionConfig::new(dummy_viewer_listen)
+            .with_viewer_dial_target(host_listen_addr)
+            .with_decoder_factory(Arc::new(NullDecoderFactory))
+            .with_peer_directory(Arc::new(StaticPeerDirectory::default()));
+        viewer_cfg.use_noop_injector = true;
+
+        let host_handle =
+            ScreenShareHandle::spawn(host_cfg, Arc::clone(&host_sink) as Arc<dyn ScreenShareHost>);
+        std::thread::sleep(Duration::from_millis(120));
+        let viewer_handle = ScreenShareHandle::spawn(
+            viewer_cfg,
+            Arc::clone(&viewer_sink) as Arc<dyn ScreenShareHost>,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if viewer_sink.surface_frames.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let surface_frames = viewer_sink.surface_frames.load(Ordering::SeqCst);
+        let dims = *viewer_sink.last_surface_dims.lock().expect("dims lock");
+        viewer_handle.shutdown();
+        host_handle.shutdown();
+
+        assert!(
+            surface_frames >= 2,
+            "expected >= 2 clamped loopback frames, got {surface_frames}"
+        );
+        let expected = clamp_negotiated_video_mode(
+            VideoModeRequest {
+                width: 3841,
+                height: 2161,
+                fps: 120,
+            },
+            ReceiverVideoCapability::hevc_1080p60(),
+        );
+        assert!(expected.was_clamped);
+        assert_eq!(dims, (expected.width, expected.height));
+        assert!(dims.0.is_multiple_of(2) && dims.1.is_multiple_of(2));
+        assert!(dims.0 <= 1920 && dims.1 <= 1080);
     }
 }

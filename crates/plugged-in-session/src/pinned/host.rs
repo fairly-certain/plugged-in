@@ -9,7 +9,7 @@ use bytes::Bytes;
 #[cfg(target_os = "macos")]
 use plugged_in_media::CursorDatagram;
 use plugged_in_media::{
-    EncodedFrame, LiveVideoAbr, SliceConfig, now_monotonic_us, slice_encoded_frame_cb,
+    EncodedFrame, SliceConfig, now_monotonic_us, slice_encoded_frame_cb,
 };
 use plugged_in_platform::{InputInjector, ModifierPolicy, NoopInjector, SeatLease};
 use plugged_in_protocol::{
@@ -23,7 +23,10 @@ use super::{
     PINNED_MTU_CLAMP,
 };
 use crate::config::HostSourceMode;
-use crate::{MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAGIC_VACK};
+use crate::recovery::{
+    FirstPictureRecoveryConfig, GenerationFencedAbrGate, next_stream_generation, wire_stream_gen,
+};
+use crate::{MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAGIC_VACK, encode_vcfg_datagram};
 
 /// Lock-free live telemetry updated by [`run_pinned_host_streamer`].
 #[derive(Debug, Default)]
@@ -270,10 +273,15 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         .unwrap_or(PINNED_MTU_CLAMP)
         .min(PINNED_MTU_CLAMP);
 
+    let stream_generation = next_stream_generation();
+    let wire_gen = wire_stream_gen(stream_generation);
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let manual_kf_flag = Arc::new(AtomicBool::new(false));
-    let abr = Arc::new(std::sync::Mutex::new(LiveVideoAbr::new(
-        1, 20_000, 750, 35_000,
+    let abr = Arc::new(std::sync::Mutex::new(GenerationFencedAbrGate::new(
+        stream_generation,
+        20_000,
+        750,
+        35_000,
+        FirstPictureRecoveryConfig::default(),
     )));
     stats.bitrate_kbps.store(20_000, Ordering::Release);
 
@@ -287,7 +295,6 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     // Async control/feedback + optional input-injection reader on the SAME PeerSession.
     let ctrl_session = session.clone();
     let ctrl_abr = Arc::clone(&abr);
-    let ctrl_kf = Arc::clone(&manual_kf_flag);
     let ctrl_stats = Arc::clone(&stats);
     let mut ctrl_shutdown_rx = internal_shutdown_rx.clone();
     let ctrl_lease = cfg.seat_lease;
@@ -404,7 +411,9 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 if let Some(ref mut guard) = input_guard {
                     guard.key_state.on_keepalive(rx_us);
                 }
-                ctrl_kf.store(true, Ordering::SeqCst);
+                if let Ok(mut g) = ctrl_abr.lock() {
+                    g.request_manual_keyframe();
+                }
             } else if dgram.len() > 4
                 && dgram[0..4] == MAGIC_VACK
                 && let Ok(ControlMessage::VideoAck(ack)) = ControlMessage::from_bytes(&dgram[4..])
@@ -417,19 +426,9 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                     guard.key_state.on_keepalive(rx_us);
                 }
                 let ce = ctrl_session.stats().path.congestion_events;
-                if let Ok(mut a) = ctrl_abr.lock() {
-                    a.set_quic_congestion_events(ce);
-                    let _ = a.on_video_ack(
-                        rx_us,
-                        ack.stream_gen,
-                        ack.ack_seq,
-                        ack.last_decoded_frame,
-                        ack.frames_fec_recovered,
-                        ack.frames_dropped,
-                        ack.needs_keyframe,
-                        ack.echo_probe_us,
-                        ack.receiver_hold_us,
-                    );
+                if let Ok(mut g) = ctrl_abr.lock() {
+                    g.set_quic_congestion_events(ce);
+                    let _ = g.on_wire_video_ack(rx_us, &ack);
                 }
             } else if allow_input
                 && dgram.len() == PINNED_INPUT_WIRE_LEN
@@ -555,16 +554,15 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let (err_tx, mut err_rx) = tokio::sync::oneshot::channel::<String>();
 
     let enc_abr = Arc::clone(&abr);
-    let enc_kf = Arc::clone(&manual_kf_flag);
     let enc_stop = Arc::clone(&stop_flag);
     let enc_stats = Arc::clone(&stats);
 
     let enc_thread = match std::thread::Builder::new()
         .name("plugged-in-screen-host".into())
         .spawn(move || {
-            if let Err(err) = run_pinned_blocking_encoder(
-                source, frame_tx, enc_abr, enc_kf, enc_stop, enc_stats,
-            ) {
+            if let Err(err) =
+                run_pinned_blocking_encoder(source, frame_tx, enc_abr, enc_stop, enc_stats)
+            {
                 let _ = err_tx.send(err);
             }
         }) {
@@ -595,12 +593,22 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
             maybe_frame = frame_rx.recv() => {
                 match maybe_frame {
                     Some((ef, fec_group)) => {
-                        let send_us = now_monotonic_us();
-                        if let Ok(mut a) = abr.lock() {
-                            a.note_frame_sent(send_us);
-                            if ef.is_keyframe {
-                                a.note_keyframe_sent(send_us, ef.frame_id);
-                            }
+                        let need_vcfg_reannounce = ef.is_keyframe
+                            && abr
+                                .lock()
+                                .map(|g| !g.is_first_picture_acknowledged())
+                                .unwrap_or(false);
+                        if need_vcfg_reannounce
+                            && let Some(pkt) = encode_vcfg_datagram(
+                                wire_gen,
+                                ef.width,
+                                ef.height,
+                                60,
+                                source == HostSourceMode::Virtual,
+                                cfg!(target_os = "macos"),
+                            )
+                        {
+                            let _ = session.send_raw_datagram(pkt);
                         }
                         match send_encoded_frame_pinned(&session, &ef, max_dgram, fec_group).await {
                             PinnedSendOutcome::Sent => {
