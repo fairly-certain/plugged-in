@@ -57,9 +57,9 @@ impl NodeId {
     /// Decode a 64-character hex SHA-256 fingerprint back into a [`NodeId`].
     pub fn from_hex(hex: &str) -> Result<Self, TransportError> {
         let s = hex.trim();
-        if s.len() != 64 || !s.is_ascii() {
+        if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(TransportError::Config(format!(
-                "invalid NodeId hex length {} (expected 64)",
+                "invalid NodeId hex (expected 64 ASCII hex digits, got {} chars)",
                 s.len()
             )));
         }
@@ -386,7 +386,33 @@ pub struct QuicPeer {
     client_ts_media: ClientConfig,
 }
 
+impl Drop for QuicPeer {
+    fn drop(&mut self) {
+        // Best-effort zeroize of ephemeral private key material on drop (100% safe Rust).
+        self.key_der_bytes.fill(0);
+        std::hint::black_box(&self.key_der_bytes);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl QuicPeer {
+    /// Bind a client-only QUIC endpoint (no inbound server listener) with a fresh ECDSA P-256
+    /// ephemeral client certificate identity suitable for mutually-authenticated dialing.
+    pub fn bind_client_only(
+        bind_addr: SocketAddr,
+        traffic_class: TrafficClass,
+        buffer_profile: BufferProfile,
+    ) -> Result<Self, TransportError> {
+        Self::bind_internal(
+            bind_addr,
+            PathKind::DirectLan,
+            traffic_class,
+            buffer_profile,
+            None,
+            false,
+        )
+    }
+
     /// Bind a new symmetric QUIC endpoint with a fresh ECDSA P-256 self-signed identity.
     pub fn bind(bind_addr: SocketAddr, server_path: PathKind) -> Result<Self, TransportError> {
         Self::bind_with_traffic_class(bind_addr, server_path, TrafficClass::BestEffort)
@@ -413,7 +439,7 @@ impl QuicPeer {
         traffic_class: TrafficClass,
         buffer_profile: BufferProfile,
     ) -> Result<Self, TransportError> {
-        Self::bind_internal(bind_addr, server_path, traffic_class, buffer_profile, None)
+        Self::bind_internal(bind_addr, server_path, traffic_class, buffer_profile, None, true)
     }
 
     /// Bind a mutually-authenticated QUIC listener that rejects any connecting client whose
@@ -431,6 +457,7 @@ impl QuicPeer {
             traffic_class,
             buffer_profile,
             Some(expected_client),
+            true,
         )
     }
 
@@ -440,47 +467,53 @@ impl QuicPeer {
         traffic_class: TrafficClass,
         buffer_profile: BufferProfile,
         expected_client: Option<NodeId>,
+        enable_server: bool,
     ) -> Result<Self, TransportError> {
         ensure_crypto_provider();
 
         let cert = rcgen::generate_simple_self_signed(vec!["plugged-in.local".to_string()])?;
         let cert_der = CertificateDer::from(cert.cert);
         let key_der_bytes = cert.key_pair.serialize_der();
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der_bytes.clone()));
         let node_id = NodeId::from_cert_der(cert_der.as_ref());
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let server_builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])?;
-        let mut server_tls = if let Some(expected_client) = expected_client {
-            let client_verifier = Arc::new(PeerClientCertVerifier {
-                provider: Arc::clone(&provider),
-                expected_client,
-            });
-            server_builder
-                .with_client_cert_verifier(client_verifier)
-                .with_single_cert(vec![cert_der.clone()], key_der)?
-        } else {
-            server_builder
-                .with_no_client_auth()
-                .with_single_cert(vec![cert_der.clone()], key_der)?
-        };
-        server_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
-        // Disable 0-RTT early data: input/control messages lack application-level replay semantics.
-        server_tls.max_early_data_size = 0;
+        let server_cfg = if enable_server {
+            let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der_bytes.clone()));
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let server_builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])?;
+            let mut server_tls = if let Some(expected_client) = expected_client {
+                let client_verifier = Arc::new(PeerClientCertVerifier {
+                    provider: Arc::clone(&provider),
+                    expected_client,
+                });
+                server_builder
+                    .with_client_cert_verifier(client_verifier)
+                    .with_single_cert(vec![cert_der.clone()], key_der)?
+            } else {
+                server_builder
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert_der.clone()], key_der)?
+            };
+            server_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
+            // Disable 0-RTT early data: input/control messages lack application-level replay semantics.
+            server_tls.max_early_data_size = 0;
 
-        let quic_server_tls = QuicServerConfig::try_from(server_tls)
-            .map_err(|e| TransportError::Config(e.to_string()))?;
-        let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_server_tls));
-        server_cfg.transport_config(build_transport_config(server_path, SessionRole::Input));
-        server_cfg.migration(true);
+            let quic_server_tls = QuicServerConfig::try_from(server_tls)
+                .map_err(|e| TransportError::Config(e.to_string()))?;
+            let mut cfg = ServerConfig::with_crypto(Arc::new(quic_server_tls));
+            cfg.transport_config(build_transport_config(server_path, SessionRole::Input));
+            cfg.migration(true);
+            Some(cfg)
+        } else {
+            None
+        };
 
         let (std_sock, granted_buffers) = bind_udp_socket(bind_addr, traffic_class, buffer_profile)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TransportError::Config("no async runtime found".into()))?;
         let endpoint = Endpoint::new(
             EndpointConfig::default(),
-            Some(server_cfg),
+            server_cfg,
             std_sock,
             runtime,
         )?;
@@ -611,15 +644,27 @@ impl QuicPeer {
         self.rebind()
     }
 
-    /// Accept the next incoming QUIC peer session (waits for handshake & peer transport
-    /// parameters so `send_input_datagram` is immediately valid; 0-RTT client early data
-    /// is still accepted and buffered by `quinn` during the handshake).
+    /// Accept the next incoming QUIC peer session (waits for the full TLS 1.3 handshake
+    /// and peer transport parameters so `send_input_datagram` is immediately valid; 0-RTT
+    /// early data is disabled).
     pub async fn accept(&self) -> Result<Option<PeerSession>, TransportError> {
         let Some(incoming) = self.endpoint.accept().await else {
             return Ok(None);
         };
         let conn = incoming.await?;
         Ok(Some(PeerSession { conn }))
+    }
+
+    /// Accept the next raw incoming QUIC handshake without awaiting completion inline,
+    /// allowing callers to drive multiple handshakes concurrently so one stalled LAN host
+    /// cannot head-of-line block an authenticated peer.
+    pub async fn accept_incoming(&self) -> Option<quinn::Incoming> {
+        self.endpoint.accept().await
+    }
+
+    /// Wrap an already-completed [`quinn::Connection`] into a [`PeerSession`].
+    pub fn wrap_connection(conn: Connection) -> PeerSession {
+        PeerSession { conn }
     }
 
     /// Dial a remote peer using path-appropriate MTU tuning (`DirectLan` or `Tailscale`).

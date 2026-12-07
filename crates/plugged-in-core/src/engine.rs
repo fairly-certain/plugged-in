@@ -53,6 +53,13 @@ pub struct ReceiverConfig {
     pub barrier_config: EdgeBarrierConfig,
     /// When `Some`, requires mutual TLS client certificate pinning strictly matching this [`NodeId`].
     pub expected_client_node_id: Option<NodeId>,
+    /// Whether this receiver accepts clipboard offers and bulk clipboard transfers.
+    pub enable_clipboard: bool,
+    /// Optional deadline for the first pinned client connection; if no client connects before
+    /// this duration elapses, the receiver shuts itself down cleanly (prevents orphaned listeners).
+    pub accept_timeout: Option<Duration>,
+    /// Optional explicit multi-monitor [`DisplayTopology`] override (avoids flattening to 1 rect).
+    pub topology: Option<DisplayTopology>,
 }
 
 impl ReceiverConfig {
@@ -72,6 +79,9 @@ impl ReceiverConfig {
             inject_to_os: true,
             barrier_config: EdgeBarrierConfig::default(),
             expected_client_node_id: None,
+            enable_clipboard: true,
+            accept_timeout: None,
+            topology: None,
         }
     }
 }
@@ -272,10 +282,10 @@ impl Engine {
     ) -> Result<Self, EngineError> {
         let peer = match prebound_peer {
             Some(p) => p,
-            None => QuicPeer::bind_with_traffic_class(
+            None => QuicPeer::bind_client_only(
                 "0.0.0.0:0".parse().unwrap(),
-                cfg.path,
                 TrafficClass::InteractiveVoice,
+                BufferProfile::Input,
             )?,
         };
         let local_addr = peer.local_addr()?;
@@ -403,6 +413,7 @@ impl Engine {
                         &peer,
                         &cfg,
                         initial_session,
+                        connected_addr,
                         &mut cons,
                         &host,
                         &snap_task,
@@ -417,6 +428,7 @@ impl Engine {
                         &peer,
                         &cfg,
                         initial_session,
+                        connected_addr,
                         &mut cons,
                         &host,
                         &snap_task,
@@ -439,14 +451,18 @@ impl Engine {
                     let cap_ctrl = LinuxCaptureControl::new(Some(on_wake));
                     let ctrl_thread = cap_ctrl.clone();
                     let edge = cfg.trigger_edge;
-                    let _t = std::thread::Builder::new()
+                    let host_cap = host.clone();
+                    let cap_thread = std::thread::Builder::new()
                         .name("plugged-in-core-linux-eis".into())
                         .spawn(move || {
                             let rt = tokio::runtime::Builder::new_current_thread()
                                 .enable_all()
                                 .build()
                                 .expect("current_thread rt");
-                            let _ = rt.block_on(run_wayland_capture(prod, ctrl_thread, edge));
+                            if let Err(e) = rt.block_on(run_wayland_capture(prod, ctrl_thread, edge))
+                            {
+                                host_cap.on_log(&format!("  [linux-capture] ended: {e}"));
+                            }
                         });
                     let ctrl_set = cap_ctrl.clone();
                     let ctrl_conn = cap_ctrl.clone();
@@ -482,6 +498,7 @@ impl Engine {
                         &peer,
                         &cfg,
                         initial_session,
+                        connected_addr,
                         &mut cons,
                         &host,
                         &snap_task,
@@ -490,12 +507,20 @@ impl Engine {
                         &cbs,
                     )
                     .await;
+                    cap_ctrl.request_shutdown();
+                    if let Ok(join_h) = cap_thread {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = join_h.join();
+                        })
+                        .await;
+                    }
                 } else {
                     drop(prod);
                     run_sender_virtual_supervisor(
                         &peer,
                         &cfg,
                         initial_session,
+                        connected_addr,
                         &mut cons,
                         &host,
                         &snap_task,
@@ -515,6 +540,7 @@ impl Engine {
                     &peer,
                     &cfg,
                     initial_session,
+                    connected_addr,
                     &mut cons,
                     &host,
                     &snap_task,
@@ -597,10 +623,15 @@ impl Engine {
     /// Gracefully shut down the engine, release held keys, and restore local cursor state.
     pub async fn shutdown(mut self) -> Result<(), EngineError> {
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
-        if let Some(handle) = self.task.take() {
-            match tokio::time::timeout(Duration::from_secs(2), handle).await {
+        if let Some(mut handle) = self.task.take() {
+            match tokio::time::timeout(Duration::from_secs(2), &mut handle).await {
                 Ok(Ok(res)) => return res,
-                Ok(Err(_)) | Err(_) => return Ok(()),
+                Ok(Err(_)) => return Ok(()),
+                Err(_) => {
+                    handle.abort();
+                    let _ = handle.await;
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -642,6 +673,10 @@ fn publish_snapshot(
 }
 
 fn resolve_receiver_topology(cfg: &ReceiverConfig) -> (DisplayTopology, f64, f64) {
+    if let Some(ref topo) = cfg.topology {
+        let (w, h) = topo.bounding_size();
+        return (topo.clone(), w as f64, h as f64);
+    }
     if cfg.inject_to_os && (cfg.screen_width <= 0.0 || cfg.screen_height <= 0.0) {
         let topo = native_display_topology();
         let (w, h) = topo.bounding_size();
@@ -679,36 +714,81 @@ async fn run_receiver_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
 ) -> Result<(), EngineError> {
     let local_addr = server.local_addr()?;
-    let (topology, screen_w, screen_h) = resolve_receiver_topology(&cfg);
+    let (initial_topo, initial_w, initial_h) = resolve_receiver_topology(&cfg);
     host.on_log(&format!(
-        "plugged-in-core receiver listening on {} (NodeId={}, return_edge={:?}, screen={}x{}, displays={}, policy={:?}, inject_to_os={})",
+        "plugged-in-core receiver listening on {} (NodeId={}, return_edge={:?}, screen={}x{}, displays={}, policy={:?}, inject_to_os={}, clipboard={})",
         local_addr,
         server.node_id(),
         cfg.return_edge,
-        screen_w as u32,
-        screen_h as u32,
-        topology.displays.len(),
+        initial_w as u32,
+        initial_h as u32,
+        initial_topo.displays.len(),
         cfg.policy,
-        cfg.inject_to_os
+        cfg.inject_to_os,
+        cfg.enable_clipboard
     ));
 
+    let accept_deadline = cfg.accept_timeout.map(|d| tokio::time::Instant::now() + d);
+    let mut ever_connected = false;
+    let (hs_tx, mut hs_rx) = mpsc::channel::<PeerSession>(8);
+
     loop {
-        let session = tokio::select! {
-            biased;
-            cmd = cmd_rx.recv() => {
-                if matches!(cmd, None | Some(EngineCommand::Shutdown)) {
-                    break;
+        let session = loop {
+            let timeout_fut = async {
+                if !ever_connected
+                    && let Some(deadline) = accept_deadline
+                {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
                 }
-                continue;
-            }
-            accepted = server.accept() => match accepted {
-                Ok(Some(s)) => s,
-                Ok(None) => break,
-                Err(e) => {
-                    host.on_log(&format!("accept error: {e}"));
-                    continue;
+            };
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    if matches!(cmd, None | Some(EngineCommand::Shutdown)) {
+                        break None;
+                    }
+                }
+                _ = timeout_fut => {
+                    host.on_log("receiver accept window expired without pinned client; shutting down");
+                    break None;
+                }
+                ready = hs_rx.recv() => {
+                    if let Some(s) = ready {
+                        break Some(s);
+                    }
+                }
+                incoming = server.accept_incoming() => match incoming {
+                    Some(inc) => {
+                        let hs_tx_c = hs_tx.clone();
+                        let host_c = host.clone();
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(Duration::from_secs(4), inc).await {
+                                Ok(Ok(conn)) => {
+                                    let _ = hs_tx_c.try_send(QuicPeer::wrap_connection(conn));
+                                }
+                                Ok(Err(e)) => host_c.on_log(&format!("accept error: {e}")),
+                                Err(_) => host_c.on_log("accept error: peer handshake timed out"),
+                            }
+                        });
+                    }
+                    None => break None,
                 }
             }
+        };
+        let Some(session) = session else {
+            break;
+        };
+        ever_connected = true;
+
+        // Refresh topology on each connection so monitor changes take effect on reconnect.
+        let (topology, screen_w, screen_h) = if cfg.inject_to_os && cfg.screen_width <= 0.0 {
+            let topo = native_display_topology();
+            let (w, h) = topo.bounding_size();
+            (topo, w as f64, h as f64)
+        } else {
+            resolve_receiver_topology(&cfg)
         };
 
         let peer_addr = session.remote_addr();
@@ -723,12 +803,33 @@ async fn run_receiver_loop(
         };
         publish_snapshot(&snapshot, &host, snap.clone());
 
+        let expected_clipboard: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
         // Background `-10` lazy bulk clipboard receiver (never blocks input hot path).
         let bulk_sess = session.clone();
         let bulk_host = host.clone();
+        let bulk_expected = expected_clipboard.clone();
+        let allow_clipboard = cfg.enable_clipboard;
         let bulk_task = tokio::spawn(async move {
             let mut cb = native_clipboard();
             while let Ok((offer_id, mime, data)) = bulk_sess.recv_clipboard_bulk().await {
+                if !allow_clipboard {
+                    continue;
+                }
+                let authorized = {
+                    let mut guard = bulk_expected.lock().await;
+                    if guard.as_ref().is_some_and(|(id, m)| *id == offer_id && m == &mime) {
+                        *guard = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !authorized {
+                    bulk_host.on_log(&format!(
+                        "  [clipboard] ignored unsolicited bulk transfer #{offer_id} ({mime})"
+                    ));
+                    continue;
+                }
                 let len = data.len();
                 match cb.write_bytes(&mime, &data) {
                     Ok(()) => bulk_host
@@ -738,7 +839,18 @@ async fn run_receiver_loop(
             }
         });
 
-        let (ctrl_tx_raw, mut ctrl_rx) = match session.accept_control_channel().await {
+        let ctrl_res = tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                if matches!(cmd, None | Some(EngineCommand::Shutdown)) {
+                    bulk_task.abort();
+                    break;
+                }
+                continue;
+            }
+            res = session.accept_control_channel() => res,
+        };
+        let (ctrl_tx_raw, mut ctrl_rx) = match ctrl_res {
             Ok(ch) => ch.split(),
             Err(e) => {
                 host.on_log(&format!("control channel failed: {e}"));
@@ -760,6 +872,7 @@ async fn run_receiver_loop(
         let pending_offer: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
         let ctrl_tx_reader = ctrl_tx.clone();
         let host_ctrl = host.clone();
+        let expected_cb_ctrl = expected_clipboard.clone();
         let ctrl_task = tokio::spawn(async move {
             while let Ok(msg) = ctrl_rx.recv().await {
                 match msg {
@@ -771,7 +884,11 @@ async fn run_receiver_loop(
                             epoch,
                             edge_normalized,
                         });
-                        if let Some((offer_id, mime_type)) = pending_offer.lock().await.take() {
+                        if allow_clipboard
+                            && let Some((offer_id, mime_type)) = pending_offer.lock().await.take()
+                        {
+                            *expected_cb_ctrl.lock().await =
+                                Some((offer_id, mime_type.clone()));
                             let _ = ctrl_tx_reader
                                 .lock()
                                 .await
@@ -790,6 +907,9 @@ async fn run_receiver_loop(
                         mime_type,
                         size_bytes,
                     } => {
+                        if !allow_clipboard {
+                            continue;
+                        }
                         host_ctrl.on_log(&format!(
                             "  [clipboard] lazy offer #{offer_id}: {mime_type} ({size_bytes}B)"
                         ));
@@ -918,7 +1038,10 @@ async fn run_receiver_loop(
                                 .send(&ControlMessage::TelemetryReport(report))
                                 .await;
                         }
-                        None => break,
+                        None => {
+                            let _ = injector.release_all(&mut key_state);
+                            break;
+                        }
                     }
                 }
                 dgram = session.recv_raw_datagram() => {
@@ -1175,8 +1298,10 @@ async fn run_receiver_loop(
 
         ctrl_task.abort();
         bulk_task.abort();
+        let _ = injector.release_all(&mut key_state);
+        let held_after = key_state.pressed_keys().count();
         host.on_log(&format!(
-            "peer {peer_addr} disconnected (injected {injected} events, abs={abs_events}, stale_dropped={}, 0 stuck keys)",
+            "peer {peer_addr} disconnected (injected {injected} events, abs={abs_events}, stale_dropped={}, held_keys={held_after})",
             fsm.stale_dropped()
         ));
         if shutdown_requested {
@@ -1238,6 +1363,7 @@ async fn run_sender_virtual_supervisor(
     peer: &QuicPeer,
     cfg: &SenderConfig,
     initial_session: Option<PeerSession>,
+    initial_addr: Option<SocketAddr>,
     cons: &mut rtrb::Consumer<InputEvent>,
     host: &Arc<dyn EngineHost>,
     snapshot: &Arc<ArcSwap<EngineSnapshot>>,
@@ -1279,6 +1405,7 @@ async fn run_sender_virtual_supervisor(
         peer,
         cfg,
         initial_session,
+        initial_addr,
         cons,
         host,
         snapshot,
@@ -1294,6 +1421,7 @@ async fn run_sender_supervisor(
     peer: &QuicPeer,
     cfg: &SenderConfig,
     mut current_session: Option<PeerSession>,
+    mut current_addr: Option<SocketAddr>,
     cons: &mut rtrb::Consumer<InputEvent>,
     host: &Arc<dyn EngineHost>,
     snapshot: &Arc<ArcSwap<EngineSnapshot>>,
@@ -1301,17 +1429,30 @@ async fn run_sender_supervisor(
     cmd_rx: &mut mpsc::UnboundedReceiver<EngineCommand>,
     cbs: &CaptureCallbacks<'_>,
 ) {
+    let mut consecutive_failures: u32 = 0;
     loop {
-        let session = match current_session.take() {
-            Some(s) => s,
+        let (session, active_addr) = match current_session.take() {
+            Some(s) => (s, current_addr.take().unwrap_or(cfg.target_addr)),
             None => {
                 (cbs.set_peer_connected)(false);
                 if !cfg.auto_reconnect {
                     break;
                 }
-                // Wait 500ms between reconnect attempts while responding immediately to Shutdown.
+                // Ephemeral pinned sessions give up after bounded retries (~45s) so a remote-stopped
+                // session does not redial forever.
+                if cfg.expected_server_node_id.is_some() && consecutive_failures >= 12 {
+                    host.on_log("  [net] pinned peer unreachable after retries; ending session");
+                    break;
+                }
+                let backoff_ms = match consecutive_failures {
+                    0 => 500,
+                    1 => 1_000,
+                    2 => 2_000,
+                    3 => 3_500,
+                    _ => 5_000,
+                };
                 let mut should_shutdown = false;
-                let retry_sleep = tokio::time::sleep(Duration::from_millis(500));
+                let retry_sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
                 tokio::pin!(retry_sleep);
                 loop {
                     tokio::select! {
@@ -1337,12 +1478,26 @@ async fn run_sender_supervisor(
                 if should_shutdown {
                     break;
                 }
-                match dial_sender_session(peer, cfg).await {
-                    Ok((s, addr)) => {
-                        host.on_log(&format!("  [net] reconnected to {addr}"));
-                        s
+                let dial_res = tokio::select! {
+                    biased;
+                    cmd = cmd_rx.recv() => {
+                        if matches!(cmd, Some(EngineCommand::Shutdown) | None) {
+                            break;
+                        }
+                        continue;
                     }
-                    Err(_) => continue,
+                    res = dial_sender_session(peer, cfg) => res,
+                };
+                match dial_res {
+                    Ok((s, addr)) => {
+                        consecutive_failures = 0;
+                        host.on_log(&format!("  [net] reconnected to {addr}"));
+                        (s, addr)
+                    }
+                    Err(_) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        continue;
+                    }
                 }
             }
         };
@@ -1352,7 +1507,7 @@ async fn run_sender_supervisor(
 
         let exit = run_sender_pump_core(
             session,
-            cfg.target_addr,
+            active_addr,
             cons,
             host,
             snapshot,
@@ -1467,6 +1622,7 @@ async fn run_sender_pump_core(
 
     // Event-driven control receiver: handles TopologyUpdate, stream FocusLeave backup,
     // TelemetryReport, ClipboardRequest, and instant disconnect wakeup!
+    let offered_clipboard: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
     let req_sess = session.clone();
     let stream_ret_tx = ret_tx;
     let disc_flag = peer_disconnected.clone();
@@ -1475,6 +1631,7 @@ async fn run_sender_pump_core(
     let waiters_r = telemetry_waiters.clone();
     let snap_r = snapshot.clone();
     let dims_cb = cbs.set_remote_dims.clone();
+    let offered_cb_req = offered_clipboard.clone();
     let reader_task = tokio::spawn(async move {
         while let Ok(msg) = ctrl_rx.recv().await {
             match msg {
@@ -1517,6 +1674,30 @@ async fn run_sender_pump_core(
                     offer_id,
                     mime_type,
                 } => {
+                    if !enable_clipboard {
+                        host_r.on_log(&format!(
+                            "  [clipboard] denied request #{offer_id} (clipboard sharing disabled)"
+                        ));
+                        continue;
+                    }
+                    let matched = {
+                        let mut guard = offered_cb_req.lock().await;
+                        if guard
+                            .as_ref()
+                            .is_some_and(|(id, m)| *id == offer_id && m == &mime_type)
+                        {
+                            *guard = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !matched {
+                        host_r.on_log(&format!(
+                            "  [clipboard] denied unmatched request #{offer_id} ({mime_type})"
+                        ));
+                        continue;
+                    }
                     let mime_clone = mime_type.clone();
                     if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || {
                         let mut cb = native_clipboard();
@@ -1541,6 +1722,7 @@ async fn run_sender_pump_core(
     let cb_task = if enable_clipboard {
         let cb_ctrl = ctrl_send_tx.clone();
         let snap_cb = snapshot.clone();
+        let offered_cb_poll = offered_clipboard.clone();
         Some(tokio::spawn(async move {
             let mut cb = native_clipboard();
             loop {
@@ -1558,6 +1740,8 @@ async fn run_sender_pump_core(
                     let mut next = (*snap_cb.load_full()).clone();
                     next.clipboard_offers += 1;
                     snap_cb.store(Arc::new(next));
+                    *offered_cb_poll.lock().await =
+                        Some((m.change_id, m.mime_type.clone()));
                     let _ = cb_ctrl.send(ControlMessage::ClipboardOffer {
                         offer_id: m.change_id,
                         mime_type: m.mime_type,

@@ -41,13 +41,16 @@ cat >"$UNIT_DIR/plugged-in-agent.service" <<EOF
 [Unit]
 Description=Plugged-In Single-Owner Graphical Seat Agent
 Requires=plugged-in-agent.socket
+PartOf=graphical-session.target
 After=plugged-in-agent.socket graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=simple
 ExecStart=${BIN_DIR}/plugged-in-agent
 Restart=on-failure
 RestartSec=1
+RestartPreventExitStatus=75
 
 [Install]
 WantedBy=default.target

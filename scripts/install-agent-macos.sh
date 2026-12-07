@@ -106,7 +106,12 @@ cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign "$CODESIGN_IDENTITY" "$STAGE_APP" >/dev/null
+if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+  echo "WARNING: No Apple Development / Developer ID signing certificate found; falling back to ad-hoc signing (macOS TCC grants will reset on rebuild)." >&2
+  codesign --force --deep --identifier "$BUNDLE_ID" --sign "-" "$STAGE_APP" >/dev/null
+else
+  codesign --force --deep --options runtime --identifier "$BUNDLE_ID" --sign "$CODESIGN_IDENTITY" "$STAGE_APP" >/dev/null
+fi
 
 UID_NUM="$(id -u)"
 PLIST_DIR="$HOME/Library/LaunchAgents"
@@ -138,7 +143,10 @@ cat >"$PLIST_PATH" <<EOF
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
-	<true/>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
 	<key>StandardOutPath</key>
 	<string>${LOG_DIR}/agent.log</string>
 	<key>StandardErrorPath</key>

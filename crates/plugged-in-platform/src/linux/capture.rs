@@ -27,6 +27,7 @@ use crate::traits::PlatformError;
 pub struct LinuxCaptureControl {
     pub streaming_remote: AtomicBool,
     pub edge_crossed_norm_bits: AtomicU64,
+    shutdown: AtomicBool,
     on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     release_notify: Notify,
 }
@@ -36,6 +37,7 @@ impl LinuxCaptureControl {
         Arc::new(Self {
             streaming_remote: AtomicBool::new(false),
             edge_crossed_norm_bits: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
             on_wake,
             release_notify: Notify::new(),
         })
@@ -53,6 +55,19 @@ impl LinuxCaptureControl {
         self.streaming_remote.store(false, Ordering::SeqCst);
         self.release_notify.notify_one();
         self.wake();
+    }
+
+    /// Ask the Wayland `InputCapture` portal loop to release any grab, disable barriers, and exit.
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.streaming_remote.store(false, Ordering::SeqCst);
+        self.release_notify.notify_one();
+        self.wake();
+    }
+
+    #[inline]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
     }
 }
 
@@ -211,6 +226,9 @@ pub async fn run_wayland_capture(
     };
 
     loop {
+        if control.is_shutdown() {
+            break;
+        }
         tokio::select! {
             _ = control.release_notify.notified() => {
                 if let Some(id) = active_id.take() {
@@ -220,6 +238,9 @@ pub async fn run_wayland_capture(
                             ReleaseOptions::default().set_activation_id(Some(id)),
                         )
                         .await;
+                }
+                if control.is_shutdown() {
+                    break;
                 }
             }
             Some(act) = activated_stream.next() => {

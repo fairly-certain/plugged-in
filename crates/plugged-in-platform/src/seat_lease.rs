@@ -178,6 +178,7 @@ impl SeatLease {
                 .write(true)
                 .truncate(false)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&lock_path)?;
 
             // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
@@ -278,9 +279,12 @@ fn read_holder_from_file(file: &mut File) -> Option<SeatHolderInfo> {
     serde_json::from_str::<SeatHolderInfo>(raw.trim()).ok()
 }
 
-/// Verify that the peer connected to a Unix domain socket runs as our own effective UID.
+/// Verify that the peer connected to a Unix domain socket runs as our own effective UID
+/// and return `(euid, Option<pid>)`.
 #[cfg(unix)]
-pub fn verify_unix_peer_uid(stream_fd: std::os::fd::RawFd) -> Result<u32, PlatformError> {
+pub fn verify_unix_peer_credentials(
+    stream_fd: std::os::fd::RawFd,
+) -> Result<(u32, Option<u32>), PlatformError> {
     let expected = current_euid();
     #[cfg(target_os = "macos")]
     {
@@ -296,7 +300,26 @@ pub fn verify_unix_peer_uid(stream_fd: std::os::fd::RawFd) -> Result<u32, Platfo
                 "Unix peer uid {euid} does not match expected uid {expected}"
             )));
         }
-        Ok(euid)
+        const SOL_LOCAL: libc::c_int = 0;
+        const LOCAL_PEERPID: libc::c_int = 0x002;
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: `getsockopt(SOL_LOCAL, LOCAL_PEERPID)` writes a `pid_t` into `pid`.
+        let pid_rc = unsafe {
+            libc::getsockopt(
+                stream_fd,
+                SOL_LOCAL,
+                LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        let peer_pid = if pid_rc == 0 && pid > 0 {
+            Some(pid as u32)
+        } else {
+            None
+        };
+        Ok((euid, peer_pid))
     }
     #[cfg(target_os = "linux")]
     {
@@ -325,7 +348,12 @@ pub fn verify_unix_peer_uid(stream_fd: std::os::fd::RawFd) -> Result<u32, Platfo
                 cred.uid
             )));
         }
-        Ok(cred.uid)
+        let peer_pid = if cred.pid > 0 {
+            Some(cred.pid as u32)
+        } else {
+            None
+        };
+        Ok((cred.uid, peer_pid))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -336,8 +364,120 @@ pub fn verify_unix_peer_uid(stream_fd: std::os::fd::RawFd) -> Result<u32, Platfo
     }
 }
 
+/// Verify that the peer connected to a Unix domain socket runs as our own effective UID.
+#[cfg(unix)]
+pub fn verify_unix_peer_uid(stream_fd: std::os::fd::RawFd) -> Result<u32, PlatformError> {
+    verify_unix_peer_credentials(stream_fd).map(|(uid, _)| uid)
+}
+
+#[cfg(target_os = "macos")]
+fn pid_executable_path(pid: u32) -> Option<PathBuf> {
+    unsafe extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `proc_pidpath` writes at most `buf.len()` bytes into `buf` and returns byte length.
+    let len = unsafe {
+        proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    buf.truncate(len as usize);
+    String::from_utf8(buf).ok().map(PathBuf::from)
+}
+
+#[cfg(target_os = "linux")]
+fn pid_executable_path(pid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn pid_executable_path(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+/// Verify that a same-UID Unix socket peer is an authorized local controller (`swd`, `Somewhere.app`,
+/// `Plugged-In.app`, or `plugged-in-agent`) when the agent is running from an installed location,
+/// preventing untrusted same-UID processes from borrowing the agent's Accessibility/uinput grant.
+#[cfg(unix)]
+pub fn verify_unix_peer_authorized(
+    stream_fd: std::os::fd::RawFd,
+    enforce_binary_allowlist: bool,
+) -> Result<(u32, Option<PathBuf>), PlatformError> {
+    let (uid, peer_pid) = verify_unix_peer_credentials(stream_fd)?;
+    let peer_exe = peer_pid
+        .and_then(pid_executable_path)
+        .map(|p| fs::canonicalize(&p).unwrap_or(p));
+    if !enforce_binary_allowlist || std::env::var("PLUGGED_IN_SEAT_ALLOW_SAME_UID").ok().as_deref() == Some("1") {
+        return Ok((uid, peer_exe));
+    }
+    let Some(ref exe) = peer_exe else {
+        return Err(PlatformError::PermissionDenied(
+            "could not verify Unix peer executable path".into(),
+        ));
+    };
+    if is_trusted_seat_client_exe(exe) {
+        Ok((uid, peer_exe))
+    } else {
+        Err(PlatformError::PermissionDenied(format!(
+            "unauthorized seat.sock client executable: {}",
+            exe.display()
+        )))
+    }
+}
+
+#[cfg(unix)]
+fn is_trusted_seat_client_exe(exe: &Path) -> bool {
+    if let Ok(self_exe) = std::env::current_exe()
+        && let Ok(self_canon) = fs::canonicalize(&self_exe)
+        && exe == self_canon
+    {
+        return true;
+    }
+    let s = exe.to_string_lossy();
+    #[cfg(target_os = "macos")]
+    {
+        if s.starts_with("/Applications/Somewhere.app/")
+            || s.starts_with("/Applications/Plugged-In.app/")
+            || s.starts_with("/Applications/Plugged-In Agent.app/")
+        {
+            return true;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        let sw_releases = h.join(".local/share/somewhere/releases");
+        let sw_releases = fs::canonicalize(&sw_releases).unwrap_or(sw_releases);
+        if exe.starts_with(&sw_releases)
+            && exe.file_name().and_then(|n| n.to_str()) == Some("swd")
+        {
+            return true;
+        }
+        let local_bin = h.join(".local/bin");
+        let local_bin = fs::canonicalize(&local_bin).unwrap_or(local_bin);
+        if exe.starts_with(&local_bin)
+            && matches!(
+                exe.file_name().and_then(|n| n.to_str()),
+                Some("swd" | "plugged-in-agent" | "somewhere-desktop" | "plugged-in-desktop")
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Bind a user-private (`0o600`) Unix listener at `path`, removing any stale socket only
-/// when called by the active [`SeatLease`] holder.
+/// when called by the active [`SeatLease`] holder and no live activation socket is listening.
 #[cfg(unix)]
 pub fn bind_private_unix_listener(
     lease: &SeatLease,
@@ -348,6 +488,14 @@ pub fn bind_private_unix_listener(
         if meta.file_type().is_symlink() {
             return Err(PlatformError::PermissionDenied(format!(
                 "refusing symlink socket path {}",
+                sock_path.display()
+            )));
+        }
+        // Never unlink a socket that another manager (e.g., systemd socket unit) is actively
+        // listening on. A dead stale socket yields ECONNREFUSED and is safe to unlink.
+        if std::os::unix::net::UnixStream::connect(sock_path).is_ok() {
+            return Err(PlatformError::Unavailable(format!(
+                "refusing to unlink active listener socket {} (use systemctl --user restart under systemd)",
                 sock_path.display()
             )));
         }
@@ -372,8 +520,43 @@ pub fn take_systemd_unix_listener() -> Option<std::os::unix::net::UnixListener> 
         return None;
     }
     const SD_LISTEN_FDS_START: std::os::fd::RawFd = 3;
-    // SAFETY: systemd guarantees fd 3 is a valid open listening Unix socket owned by this process
-    // when `LISTEN_PID == getpid()` and `LISTEN_FDS >= 1`.
+    // Verify fd 3 is a listening AF_UNIX socket and mark FD_CLOEXEC before adopting it.
+    let mut acceptconn: libc::c_int = 0;
+    let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `getsockopt(SO_ACCEPTCONN)` inspects fd 3 without transferring ownership.
+    let ok_listen = unsafe {
+        libc::getsockopt(
+            SD_LISTEN_FDS_START,
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut acceptconn as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut opt_len,
+        )
+    };
+    if ok_listen != 0 || acceptconn == 0 {
+        return None;
+    }
+    let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `getsockname` populates `addr` with the socket family of fd 3.
+    let ok_name = unsafe {
+        libc::getsockname(
+            SD_LISTEN_FDS_START,
+            (&mut addr as *mut libc::sockaddr_storage).cast::<libc::sockaddr>(),
+            &mut addr_len,
+        )
+    };
+    if ok_name != 0 || i32::from(addr.ss_family) != libc::AF_UNIX {
+        return None;
+    }
+    // SAFETY: Set FD_CLOEXEC so child helpers cannot inherit the systemd listening socket.
+    unsafe {
+        let flags = libc::fcntl(SD_LISTEN_FDS_START, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(SD_LISTEN_FDS_START, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+    // SAFETY: Verified listening AF_UNIX fd owned by this process via LISTEN_PID/LISTEN_FDS.
     let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(SD_LISTEN_FDS_START) };
     Some(listener)
 }
@@ -415,11 +598,14 @@ pub fn cleanup_stale_bench_processes() -> usize {
             if pid == my_pid || uid != my_uid {
                 continue;
             }
-            let rest = trimmed;
-            let is_stale_bench = rest.contains("plugged-in-bench")
-                && (rest.contains("kvm-recv")
-                    || rest.contains("kvm-send")
-                    || rest.contains("video-serve"));
+            let Some(argv0) = parts.next() else { continue };
+            let Some(argv1) = parts.next() else { continue };
+            let base = Path::new(argv0)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let is_stale_bench = base == "plugged-in-bench"
+                && matches!(argv1, "kvm-recv" | "kvm-send" | "video-serve");
             if is_stale_bench {
                 // SAFETY: sending SIGTERM to a verified same-UID stale bench process PID.
                 let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };

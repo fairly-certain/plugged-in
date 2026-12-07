@@ -92,6 +92,7 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
     ) -> Result<SeatOffer, SeatClientError> {
         let req = SeatRequest::PrepareSender {
             session_id: session_id.into(),
+            peer_daemon_id: None,
             peer_label: peer_label.into(),
             trigger_edge,
             enable_clipboard,
@@ -110,6 +111,7 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
     ) -> Result<SeatAnswer, SeatClientError> {
         let req = SeatRequest::AcceptOffer {
             offer,
+            peer_daemon_id: None,
             modifier_policy: modifier_policy.into(),
         };
         match self.request(&req)? {
@@ -129,7 +131,7 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             answer,
         };
         match self.request(&req)? {
-            SeatResponse::Ok { message } => Ok(message),
+            SeatResponse::Committed { message, .. } | SeatResponse::Ok { message } => Ok(message),
             SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
             other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
         }
@@ -214,7 +216,24 @@ impl SeatClient for UnixSeatClient {
         #[cfg(unix)]
         {
             use std::io::{BufRead, BufReader, Read, Write};
+            use std::os::unix::fs::MetadataExt;
             use std::os::unix::net::UnixStream;
+
+            let meta = std::fs::symlink_metadata(&self.socket_path).map_err(|source| {
+                SeatClientError::Unavailable {
+                    path: self.socket_path.clone(),
+                    source,
+                }
+            })?;
+            if meta.file_type().is_symlink() || (meta.mode() & 0o077) != 0 {
+                return Err(SeatClientError::Unavailable {
+                    path: self.socket_path.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing insecure or symlink seat.sock",
+                    ),
+                });
+            }
 
             let mut stream =
                 UnixStream::connect(&self.socket_path).map_err(|source| {
@@ -312,6 +331,7 @@ impl SeatClient for FakeSeatClient {
                     candidates: Vec::new(),
                     topology: desc.topology.clone(),
                     expires_at_unix_s: u64::MAX,
+                    ttl_secs: 30,
                 },
             }),
             SeatRequest::AcceptOffer { offer, .. } => Ok(SeatResponse::Answer {

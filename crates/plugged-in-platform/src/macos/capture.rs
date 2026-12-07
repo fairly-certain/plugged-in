@@ -1070,15 +1070,6 @@ impl MacInputCapture {
         let init_anchor = safe_seam_anchor(trigger_edge, init_edge_bounds, 0.5);
         let latency_guard = LatencyCriticalGuard::acquire();
         let control_thread = control.clone();
-        let reconfig_ptr = Arc::as_ptr(&control) as *mut c_void;
-        // SAFETY: `reconfig_ptr` stays valid while `self.control` is alive; unregistered in `Drop`.
-        unsafe {
-            let _ = CGDisplayRegisterReconfigurationCallback(
-                display_reconfig_callback,
-                reconfig_ptr,
-            );
-        }
-
         let (tx, rx) = std::sync::mpsc::channel::<Result<usize, PlatformError>>();
 
         let handle = thread::Builder::new()
@@ -1162,6 +1153,16 @@ impl MacInputCapture {
         let run_loop = rx
             .recv()
             .map_err(|_| PlatformError::Unavailable("capture thread exited early".into()))??;
+
+        let reconfig_ptr = Arc::as_ptr(&control) as *mut c_void;
+        // SAFETY: Registered only after `CGEventTapCreate` and thread startup succeed;
+        // `reconfig_ptr` stays valid while `self.control` is alive and is always unregistered in `Drop`.
+        unsafe {
+            let _ = CGDisplayRegisterReconfigurationCallback(
+                display_reconfig_callback,
+                reconfig_ptr,
+            );
+        }
 
         Ok(Self {
             control,

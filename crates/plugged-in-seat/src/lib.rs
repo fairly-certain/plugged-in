@@ -18,9 +18,9 @@ use plugged_in_core::{
     opposite_edge,
 };
 use plugged_in_platform::{
-    ModifierPolicy, SeatLease, TrafficClass, cleanup_stale_bench_processes,
-    native_display_topology, probe_permissions, request_and_open_settings,
-    reveal_current_app_in_finder, verify_unix_peer_uid,
+    BufferProfile, ModifierPolicy, SeatLease, TrafficClass, native_display_topology,
+    probe_permissions, request_and_open_settings, reveal_current_app_in_finder,
+    verify_unix_peer_authorized,
 };
 use plugged_in_protocol::{
     ActiveSeatSession, CandidateAddr, CandidateKind, Edge, FormFactor, PermissionKind,
@@ -30,11 +30,16 @@ use plugged_in_protocol::{
 use plugged_in_transport::{NodeId, PathKind, QuicPeer};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
 
 const OFFER_TTL_SECS: u64 = 30;
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_SEAT_LOGS: usize = 40;
+const MAX_CONCURRENT_UNIX_CLIENTS: usize = 16;
+const MAX_CANDIDATES: usize = 6;
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const CANDIDATE_GATHER_TIMEOUT: Duration = Duration::from_millis(1500);
+const COMMIT_DIAL_DEADLINE: Duration = Duration::from_secs(6);
 
 /// Runtime options for [`SeatService`] (production defaults enable real OS capture/injection).
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +48,9 @@ pub struct SeatOptions {
     pub capture_os: bool,
     /// Include `127.0.0.1:<port>` in advertised candidates (used only in loopback integration tests).
     pub loopback_only: bool,
+    /// Restrict `seat.sock` callers to verified trusted local executables (`swd`, `Somewhere.app`,
+    /// `Plugged-In.app`, `plugged-in-agent`) in addition to same-UID enforcement.
+    pub enforce_peer_allowlist: bool,
 }
 
 impl Default for SeatOptions {
@@ -51,6 +59,7 @@ impl Default for SeatOptions {
             inject_to_os: true,
             capture_os: true,
             loopback_only: false,
+            enforce_peer_allowlist: false,
         }
     }
 }
@@ -93,6 +102,7 @@ impl EngineHost for SeatEngineHost {
 
 struct PendingSenderOffer {
     session_id: String,
+    peer_daemon_id: Option<String>,
     peer_label: String,
     trigger_edge: Edge,
     enable_clipboard: bool,
@@ -102,6 +112,7 @@ struct PendingSenderOffer {
 
 struct ActiveSession {
     session_id: String,
+    peer_daemon_id: Option<String>,
     peer_label: String,
     role: String,
     edge: Edge,
@@ -121,12 +132,13 @@ pub struct SeatService {
     options: SeatOptions,
     host_name: String,
     state: AsyncMutex<SeatState>,
-    shutdown_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl SeatService {
     #[must_use]
     pub fn new(lease: SeatLease, options: SeatOptions) -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             lease,
             options,
@@ -136,22 +148,31 @@ impl SeatService {
                 active: None,
                 last_logs: Vec::new(),
             }),
-            shutdown_notify: Arc::new(Notify::new()),
+            shutdown_tx,
         }
     }
 
     #[must_use]
-    pub fn shutdown_signal(&self) -> Arc<Notify> {
-        Arc::clone(&self.shutdown_notify)
+    pub fn shutdown_sender(&self) -> watch::Sender<bool> {
+        self.shutdown_tx.clone()
+    }
+
+    #[must_use]
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     /// Gracefully stop any active KVM session (releasing held keys & restoring local focus).
     pub async fn shutdown_active(&self) {
-        let mut st = self.state.lock().await;
-        st.pending_sender = None;
-        if let Some(active) = st.active.take() {
-            st.last_logs = active.host.recent_logs();
+        let prev = {
+            let mut st = self.state.lock().await;
+            st.pending_sender = None;
+            st.active.take()
+        };
+        if let Some(active) = prev {
             let _ = active.engine.shutdown().await;
+            let mut st = self.state.lock().await;
+            st.last_logs = active.host.recent_logs();
         }
     }
 
@@ -163,17 +184,28 @@ impl SeatService {
             },
             SeatRequest::PrepareSender {
                 session_id,
+                peer_daemon_id,
                 peer_label,
                 trigger_edge,
                 enable_clipboard,
             } => {
-                self.handle_prepare_sender(session_id, peer_label, trigger_edge, enable_clipboard)
-                    .await
+                self.handle_prepare_sender(
+                    session_id,
+                    peer_daemon_id,
+                    peer_label,
+                    trigger_edge,
+                    enable_clipboard,
+                )
+                .await
             }
             SeatRequest::AcceptOffer {
                 offer,
+                peer_daemon_id,
                 modifier_policy,
-            } => self.handle_accept_offer(offer, &modifier_policy).await,
+            } => {
+                self.handle_accept_offer(offer, peer_daemon_id, &modifier_policy)
+                    .await
+            }
             SeatRequest::CommitSender { session_id, answer } => {
                 self.handle_commit_sender(&session_id, answer).await
             }
@@ -181,12 +213,15 @@ impl SeatService {
             SeatRequest::StopSession { session_id } => {
                 self.handle_stop_session(session_id.as_deref()).await
             }
-            SeatRequest::RequestPermission { kind } => {
-                let _ = request_and_open_settings(kind);
-                SeatResponse::Status {
+            SeatRequest::RequestPermission { kind } => match request_and_open_settings(kind) {
+                Ok(()) => SeatResponse::Status {
                     descriptor: self.build_descriptor().await,
-                }
-            }
+                },
+                Err(e) => SeatResponse::Error {
+                    code: "permission_action_failed".into(),
+                    message: e.to_string(),
+                },
+            },
             SeatRequest::RevealAgentInFinder => match reveal_current_app_in_finder() {
                 Ok(()) => SeatResponse::Ok {
                     message: "Revealed agent in Finder".into(),
@@ -198,7 +233,7 @@ impl SeatService {
             },
             SeatRequest::Yield => {
                 self.shutdown_active().await;
-                self.shutdown_notify.notify_waiters();
+                let _ = self.shutdown_tx.send(true);
                 SeatResponse::Ok {
                     message: format!(
                         "Seat yielded cleanly (pid={}, gen={})",
@@ -213,9 +248,8 @@ impl SeatService {
     async fn build_descriptor(&self) -> SeatDescriptor {
         let permissions = probe_permissions();
         let topology = native_display_topology();
-        let ax_ok = !cfg!(target_os = "macos")
-            || permissions.is_granted(PermissionKind::Accessibility)
-            || (!self.options.capture_os && !self.options.inject_to_os);
+        let ax_ok = (!self.options.capture_os && !self.options.inject_to_os)
+            || permissions.is_granted(PermissionKind::Accessibility);
         let readiness = if ax_ok {
             SeatReadiness::Ready
         } else {
@@ -228,11 +262,29 @@ impl SeatService {
         }
         roles.push(SeatRole::ScreenSink);
 
-        let st = self.state.lock().await;
+        let mut st = self.state.lock().await;
+        // Reap expired pending offers so stale UDP sockets don't linger.
+        if st
+            .pending_sender
+            .as_ref()
+            .is_some_and(|p| Instant::now() > p.expires_at)
+        {
+            st.pending_sender = None;
+        }
+        // Reap finished engines (e.g. uncommitted receiver timeout or exhausted sender retries).
+        if st
+            .active
+            .as_ref()
+            .is_some_and(|a| !a.engine.snapshot().running)
+            && let Some(dead) = st.active.take()
+        {
+            st.last_logs = dead.host.recent_logs();
+        }
         let (active_session, recent_logs) = if let Some(ref active) = st.active {
             let snap = active.engine.snapshot();
             let sess = ActiveSeatSession {
                 session_id: active.session_id.clone(),
+                peer_daemon_id: active.peer_daemon_id.clone(),
                 peer_label: active.peer_label.clone(),
                 role: active.role.clone(),
                 edge: active.edge,
@@ -273,11 +325,12 @@ impl SeatService {
     async fn handle_prepare_sender(
         &self,
         session_id: String,
+        peer_daemon_id: Option<String>,
         peer_label: String,
         trigger_edge: Edge,
         enable_clipboard: bool,
     ) -> SeatResponse {
-        if cfg!(target_os = "macos") && self.options.capture_os {
+        if self.options.capture_os {
             let perms = probe_permissions();
             if perms.is_missing(PermissionKind::Accessibility) {
                 let title = perms.display_title(PermissionKind::Accessibility);
@@ -291,8 +344,22 @@ impl SeatService {
             }
         }
 
-        if self.options.capture_os {
-            let _ = cleanup_stale_bench_processes();
+        // Reject overlapping prepare if a different unexpired pending offer is in flight.
+        {
+            let mut st = self.state.lock().await;
+            if let Some(ref p) = st.pending_sender {
+                if Instant::now() > p.expires_at {
+                    st.pending_sender = None;
+                } else if p.session_id != session_id {
+                    return SeatResponse::Error {
+                        code: "busy".into(),
+                        message: format!(
+                            "another share handshake ({}) is already in progress",
+                            p.session_id
+                        ),
+                    };
+                }
+            }
         }
 
         let bind_ip = if self.options.loopback_only {
@@ -300,10 +367,10 @@ impl SeatService {
         } else {
             SocketAddr::from(([0, 0, 0, 0], 0))
         };
-        let peer = match QuicPeer::bind_with_traffic_class(
+        let peer = match QuicPeer::bind_client_only(
             bind_ip,
-            PathKind::DirectLan,
             TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -316,7 +383,7 @@ impl SeatService {
 
         let local_port = peer.local_addr().map_or(0, |a| a.port());
         let sender_node_id = peer.node_id().to_hex();
-        let candidates = gather_candidates(local_port, self.options.loopback_only);
+        let candidates = gather_candidates_async(local_port, self.options.loopback_only).await;
         let topology = native_display_topology();
         let now_unix = now_unix_secs();
         let expires_at_unix_s = now_unix.saturating_add(OFFER_TTL_SECS);
@@ -331,11 +398,13 @@ impl SeatService {
             candidates,
             topology,
             expires_at_unix_s,
+            ttl_secs: OFFER_TTL_SECS,
         };
 
         let mut st = self.state.lock().await;
         st.pending_sender = Some(PendingSenderOffer {
             session_id,
+            peer_daemon_id,
             peer_label,
             trigger_edge,
             enable_clipboard,
@@ -346,7 +415,12 @@ impl SeatService {
         SeatResponse::Offer { offer }
     }
 
-    async fn handle_accept_offer(&self, offer: SeatOffer, modifier_policy: &str) -> SeatResponse {
+    async fn handle_accept_offer(
+        &self,
+        offer: SeatOffer,
+        peer_daemon_id: Option<String>,
+        modifier_policy: &str,
+    ) -> SeatResponse {
         if offer.protocol_version != SEAT_PROTOCOL_VERSION {
             return SeatResponse::Error {
                 code: "protocol_mismatch".into(),
@@ -356,10 +430,10 @@ impl SeatService {
                 ),
             };
         }
-        if offer.expires_at_unix_s < now_unix_secs() {
+        if offer.session_id.trim().is_empty() {
             return SeatResponse::Error {
-                code: "expired_offer".into(),
-                message: "seat offer expired before acceptance".into(),
+                code: "invalid_offer".into(),
+                message: "offer session_id must not be empty".into(),
             };
         }
         let expected_client = match NodeId::from_hex(&offer.sender_node_id) {
@@ -376,8 +450,7 @@ impl SeatService {
         let topology = native_display_topology();
         let return_edge = opposite_edge(offer.trigger_edge);
 
-        if cfg!(target_os = "macos")
-            && self.options.inject_to_os
+        if self.options.inject_to_os
             && permissions.status(PermissionKind::Accessibility) == PermissionStatus::Missing
         {
             return SeatResponse::Answer {
@@ -395,15 +468,12 @@ impl SeatService {
             };
         }
 
-        if self.options.inject_to_os {
-            let _ = cleanup_stale_bench_processes();
-        }
-
         let policy = match modifier_policy {
             "swap_gui_ctrl" | "swap-cmd-ctrl" => ModifierPolicy::SwapGuiCtrl,
             _ => ModifierPolicy::Physical,
         };
 
+        let ttl = offer.ttl_secs.clamp(5, 60);
         let (screen_w, screen_h) = topology_dimensions(&topology);
         let bind_addr = if self.options.loopback_only {
             SocketAddr::from(([127, 0, 0, 1], 0))
@@ -413,11 +483,19 @@ impl SeatService {
         let mut cfg = ReceiverConfig::new(bind_addr, policy, return_edge, screen_w, screen_h);
         cfg.inject_to_os = self.options.inject_to_os;
         cfg.expected_client_node_id = Some(expected_client);
+        cfg.enable_clipboard = offer.enable_clipboard;
+        cfg.accept_timeout = Some(Duration::from_secs(ttl.saturating_add(15)));
+        cfg.topology = Some(topology.clone());
 
-        let mut st = self.state.lock().await;
-        if let Some(prev) = st.active.take() {
-            st.last_logs = prev.host.recent_logs();
+        // Shut down any previous session outside the state lock to avoid blocking Status/Yield.
+        let prev = {
+            let mut st = self.state.lock().await;
+            st.active.take()
+        };
+        if let Some(prev) = prev {
             let _ = prev.engine.shutdown().await;
+            let mut st = self.state.lock().await;
+            st.last_logs = prev.host.recent_logs();
         }
 
         let host = Arc::new(SeatEngineHost::new());
@@ -433,10 +511,12 @@ impl SeatService {
 
         let bound_port = engine.local_addr().map_or(0, |a| a.port());
         let receiver_node_id = engine.node_id().to_hex();
-        let candidates = gather_candidates(bound_port, self.options.loopback_only);
+        let candidates = gather_candidates_async(bound_port, self.options.loopback_only).await;
 
+        let mut st = self.state.lock().await;
         st.active = Some(ActiveSession {
             session_id: offer.session_id.clone(),
+            peer_daemon_id,
             peer_label: offer.sender_label.clone(),
             role: "receiver".into(),
             edge: return_edge,
@@ -460,6 +540,24 @@ impl SeatService {
     }
 
     async fn handle_commit_sender(&self, session_id: &str, answer: SeatAnswer) -> SeatResponse {
+        if answer.protocol_version != SEAT_PROTOCOL_VERSION {
+            return SeatResponse::Error {
+                code: "protocol_mismatch".into(),
+                message: format!(
+                    "unsupported seat answer protocol version {} (expected {SEAT_PROTOCOL_VERSION})",
+                    answer.protocol_version
+                ),
+            };
+        }
+        if answer.session_id != session_id {
+            return SeatResponse::Error {
+                code: "session_mismatch".into(),
+                message: format!(
+                    "answer session_id '{}' does not match commit session_id '{session_id}'",
+                    answer.session_id
+                ),
+            };
+        }
         if answer.readiness != SeatReadiness::Ready {
             return SeatResponse::Error {
                 code: "remote_not_ready".into(),
@@ -479,15 +577,32 @@ impl SeatService {
             }
         };
 
+        // Deduplicate & cap candidates (DirectLan first, then Tailscale; reject unspecified/port 0).
         let mut ordered: Vec<(SocketAddr, PathKind)> = Vec::new();
-        for c in &answer.candidates {
-            if c.kind == CandidateKind::DirectLan {
-                ordered.push((c.addr, PathKind::DirectLan));
+        for kind_filter in [CandidateKind::DirectLan, CandidateKind::Tailscale] {
+            for c in &answer.candidates {
+                if c.kind != kind_filter {
+                    continue;
+                }
+                if c.addr.port() == 0 || c.addr.ip().is_unspecified() {
+                    continue;
+                }
+                if !self.options.loopback_only && c.addr.ip().is_loopback() {
+                    continue;
+                }
+                let path = match c.kind {
+                    CandidateKind::DirectLan => PathKind::DirectLan,
+                    CandidateKind::Tailscale => PathKind::Tailscale,
+                };
+                if !ordered.iter().any(|(a, _)| *a == c.addr) {
+                    ordered.push((c.addr, path));
+                    if ordered.len() >= MAX_CANDIDATES {
+                        break;
+                    }
+                }
             }
-        }
-        for c in &answer.candidates {
-            if c.kind == CandidateKind::Tailscale {
-                ordered.push((c.addr, PathKind::Tailscale));
+            if ordered.len() >= MAX_CANDIDATES {
+                break;
             }
         }
         let Some((primary_addr, primary_path)) = ordered.first().copied() else {
@@ -498,23 +613,40 @@ impl SeatService {
         };
         let fallback_addrs: Vec<(SocketAddr, PathKind)> = ordered.into_iter().skip(1).collect();
 
-        let mut st = self.state.lock().await;
-        let Some(pending) = st.pending_sender.take() else {
-            return SeatResponse::Error {
-                code: "no_pending_offer".into(),
-                message: "no pending sender offer found (expired or already committed)".into(),
+        // Validate pending offer BEFORE taking/destroying it so mismatched commits never clobber a
+        // newer offer.
+        let (pending, prev_active) = {
+            let mut st = self.state.lock().await;
+            let Some(ref p) = st.pending_sender else {
+                return SeatResponse::Error {
+                    code: "no_pending_offer".into(),
+                    message: "no pending sender offer found (expired or already committed)".into(),
+                };
             };
+            if p.session_id != session_id {
+                return SeatResponse::Error {
+                    code: "session_mismatch".into(),
+                    message: "commit session_id does not match pending offer".into(),
+                };
+            }
+            if Instant::now() > p.expires_at {
+                st.pending_sender = None;
+                return SeatResponse::Error {
+                    code: "expired_offer".into(),
+                    message: "pending sender offer expired before commit".into(),
+                };
+            }
+            let pending = st.pending_sender.take().unwrap();
+            let prev = st.active.take();
+            (pending, prev)
         };
-        if pending.session_id != session_id || Instant::now() > pending.expires_at {
-            return SeatResponse::Error {
-                code: "expired_offer".into(),
-                message: "pending sender offer session mismatch or expired".into(),
-            };
-        }
 
-        if let Some(prev) = st.active.take() {
-            st.last_logs = prev.host.recent_logs();
+        // Shut down any previous active engine and dial outside the state mutex so Status/Stop/Yield
+        // stay responsive under slow networks.
+        if let Some(prev) = prev_active {
             let _ = prev.engine.shutdown().await;
+            let mut st = self.state.lock().await;
+            st.last_logs = prev.host.recent_logs();
         }
 
         let mut cfg = SenderConfig::new(primary_addr, primary_path, pending.trigger_edge);
@@ -525,21 +657,34 @@ impl SeatService {
         cfg.fallback_addrs = fallback_addrs;
 
         let host = Arc::new(SeatEngineHost::new());
-        let engine = match Engine::spawn_sender_with_peer(cfg, host.clone(), Some(pending.peer)).await
+        let engine = match tokio::time::timeout(
+            COMMIT_DIAL_DEADLINE,
+            Engine::spawn_sender_with_peer(cfg, host.clone(), Some(pending.peer)),
+        )
+        .await
         {
-            Ok(e) => e,
-            Err(e) => {
+            Ok(Ok(e)) => e,
+            Ok(Err(e)) => {
                 return SeatResponse::Error {
                     code: "sender_start_failed".into(),
                     message: format!("failed to start pinned KVM sender: {e}"),
                 };
             }
+            Err(_) => {
+                return SeatResponse::Error {
+                    code: "dial_timeout".into(),
+                    message: "timed out connecting mutually pinned KVM sender".into(),
+                };
+            }
         };
 
+        let connected = engine.snapshot().peer_connected;
         let label = pending.peer_label;
         let edge = pending.trigger_edge;
+        let mut st = self.state.lock().await;
         st.active = Some(ActiveSession {
             session_id: pending.session_id,
+            peer_daemon_id: pending.peer_daemon_id,
             peer_label: label.clone(),
             role: "sender".into(),
             edge,
@@ -547,9 +692,12 @@ impl SeatService {
             host,
         });
 
-        SeatResponse::Ok {
-            message: format!("Connected mutually pinned KVM session to {label} ({edge:?} edge)"),
-        }
+        let message = if connected {
+            format!("Connected mutually pinned KVM session to {label} ({edge:?} edge)")
+        } else {
+            format!("Armed pinned KVM session to {label} ({edge:?} edge) — waiting for peer handshake")
+        };
+        SeatResponse::Committed { connected, message }
     }
 
     async fn handle_request_focus(&self, remote: bool) -> SeatResponse {
@@ -560,6 +708,18 @@ impl SeatService {
                 message: "no active KVM session on this seat".into(),
             };
         };
+        if active.role != "sender" {
+            return SeatResponse::Error {
+                code: "not_sender".into(),
+                message: "focus routing can only be initiated from the sending seat".into(),
+            };
+        }
+        if !active.engine.snapshot().peer_connected {
+            return SeatResponse::Error {
+                code: "not_connected".into(),
+                message: "peer is not currently connected".into(),
+            };
+        }
         if remote {
             active
                 .engine
@@ -578,21 +738,37 @@ impl SeatService {
     }
 
     async fn handle_stop_session(&self, session_id: Option<&str>) -> SeatResponse {
-        let mut st = self.state.lock().await;
-        st.pending_sender = None;
-        if let Some(expected) = session_id
-            && let Some(ref active) = st.active
-            && active.session_id != expected
-        {
-            return SeatResponse::Ok {
-                message: "Session already inactive".into(),
-            };
-        }
-        if let Some(active) = st.active.take() {
-            st.last_logs = active.host.recent_logs();
+        let to_stop = {
+            let mut st = self.state.lock().await;
+            match session_id {
+                Some(expected) => {
+                    if st
+                        .pending_sender
+                        .as_ref()
+                        .is_some_and(|p| p.session_id == expected)
+                    {
+                        st.pending_sender = None;
+                    }
+                    if st.active.as_ref().is_some_and(|a| a.session_id == expected) {
+                        st.active.take()
+                    } else {
+                        return SeatResponse::Ok {
+                            message: "Session already inactive".into(),
+                        };
+                    }
+                }
+                None => {
+                    st.pending_sender = None;
+                    st.active.take()
+                }
+            }
+        };
+        if let Some(active) = to_stop {
             let _ = active.engine.shutdown().await;
+            let mut st = self.state.lock().await;
+            st.last_logs = active.host.recent_logs();
             SeatResponse::Ok {
-                message: "KVM session stopped cleanly (0 stuck keys)".into(),
+                message: "KVM session stopped cleanly".into(),
             }
         } else {
             SeatResponse::Ok {
@@ -602,19 +778,28 @@ impl SeatService {
     }
 }
 
-/// Serve [`SeatService`] over a user-private Unix domain socket, verifying peer UID on every
-/// connection and exiting cleanly on `Yield` or `SIGTERM`/`SIGINT`.
+/// Serve [`SeatService`] over a user-private Unix domain socket, verifying peer credentials on
+/// every connection and exiting cleanly on `Yield` or `SIGTERM`/`SIGINT`.
 pub async fn serve_seat_unix(
     service: Arc<SeatService>,
     std_listener: std::os::unix::net::UnixListener,
 ) -> Result<(), std::io::Error> {
     std_listener.set_nonblocking(true)?;
     let listener = UnixListener::from_std(std_listener)?;
-    let shutdown = service.shutdown_signal();
+    let mut shutdown_rx = service.subscribe_shutdown();
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_UNIX_CLIENTS));
 
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         tokio::select! {
-            _ = shutdown.notified() => break,
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
             accept_res = listener.accept() => {
                 let (stream, _) = match accept_res {
                     Ok(pair) => pair,
@@ -623,12 +808,20 @@ pub async fn serve_seat_unix(
                         continue;
                     }
                 };
-                if let Err(err) = verify_unix_peer_uid(stream.as_raw_fd()) {
+                if let Err(err) = verify_unix_peer_authorized(
+                    stream.as_raw_fd(),
+                    service.options.enforce_peer_allowlist,
+                ) {
                     eprintln!("[plugged-in-seat] rejected unauthorized Unix peer: {err}");
                     continue;
                 }
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    eprintln!("[plugged-in-seat] connection limit reached; dropping client");
+                    continue;
+                };
                 let svc = Arc::clone(&service);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     handle_unix_connection(svc, stream).await;
                 });
             }
@@ -646,9 +839,9 @@ async fn handle_unix_connection(service: Arc<SeatService>, stream: tokio::net::U
         MAX_REQUEST_BYTES as u64,
     ));
     let mut line = String::new();
-    let n = match reader.read_line(&mut line).await {
-        Ok(n) => n,
-        Err(_) => return,
+    let n = match tokio::time::timeout(CLIENT_READ_TIMEOUT, reader.read_line(&mut line)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(_)) | Err(_) => return,
     };
     if n == 0 {
         return;
@@ -709,19 +902,26 @@ fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
     octets[0] == 100 && (octets[1] & 0xC0) == 64
 }
 
+fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+
 fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
     match sock.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() && !is_tailscale_cgnat(ip) => {
-            Some(ip)
-        }
+        IpAddr::V4(ip) if is_private_lan_ipv4(ip) && !is_tailscale_cgnat(ip) => Some(ip),
         _ => None,
     }
 }
 
 fn detect_tailscale_ipv4() -> Option<Ipv4Addr> {
-    for bin in ["tailscale", "/usr/bin/tailscale", "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"] {
+    for bin in [
+        "tailscale",
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ] {
         if let Ok(out) = std::process::Command::new(bin).args(["ip", "-4"]).output()
             && out.status.success()
         {
@@ -737,7 +937,7 @@ fn detect_tailscale_ipv4() -> Option<Ipv4Addr> {
     None
 }
 
-fn gather_candidates(port: u16, loopback_only: bool) -> Vec<CandidateAddr> {
+async fn gather_candidates_async(port: u16, loopback_only: bool) -> Vec<CandidateAddr> {
     if port == 0 {
         return Vec::new();
     }
@@ -747,14 +947,24 @@ fn gather_candidates(port: u16, loopback_only: bool) -> Vec<CandidateAddr> {
             kind: CandidateKind::DirectLan,
         }];
     }
+    let lan_cand = detect_primary_lan_ipv4().map(|lan| CandidateAddr {
+        addr: SocketAddr::new(IpAddr::V4(lan), port),
+        kind: CandidateKind::DirectLan,
+    });
+    let ts_ip = tokio::time::timeout(
+        CANDIDATE_GATHER_TIMEOUT,
+        tokio::task::spawn_blocking(detect_tailscale_ipv4),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten();
+
     let mut out = Vec::new();
-    if let Some(lan) = detect_primary_lan_ipv4() {
-        out.push(CandidateAddr {
-            addr: SocketAddr::new(IpAddr::V4(lan), port),
-            kind: CandidateKind::DirectLan,
-        });
+    if let Some(lan) = lan_cand {
+        out.push(lan);
     }
-    if let Some(ts) = detect_tailscale_ipv4() {
+    if let Some(ts) = ts_ip {
         let ts_addr = SocketAddr::new(IpAddr::V4(ts), port);
         if !out.iter().any(|c| c.addr == ts_addr) {
             out.push(CandidateAddr {
@@ -762,12 +972,6 @@ fn gather_candidates(port: u16, loopback_only: bool) -> Vec<CandidateAddr> {
                 kind: CandidateKind::Tailscale,
             });
         }
-    }
-    if out.is_empty() {
-        out.push(CandidateAddr {
-            addr: SocketAddr::from(([127, 0, 0, 1], port)),
-            kind: CandidateKind::DirectLan,
-        });
     }
     out
 }
@@ -796,6 +1000,7 @@ mod tests {
             inject_to_os: false,
             capture_os: false,
             loopback_only: true,
+            enforce_peer_allowlist: false,
         };
         let svc_a = Arc::new(SeatService::new(lease_a, opts));
         let svc_b = Arc::new(SeatService::new(lease_b, opts));

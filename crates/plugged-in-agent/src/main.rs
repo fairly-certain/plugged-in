@@ -17,7 +17,9 @@ use plugged_in_platform::{
 use plugged_in_seat::{SeatOptions, SeatService, serve_seat_unix};
 use plugged_in_seat_client::{SeatClient, UnixSeatClient};
 
-fn acquire_lease_with_optional_takeover(takeover: bool) -> Result<SeatLease, String> {
+const EXIT_LEASE_HELD: i32 = if cfg!(target_os = "macos") { 0 } else { 75 };
+
+fn acquire_lease_with_optional_takeover(takeover: bool) -> Result<SeatLease, (i32, String)> {
     match SeatLease::acquire("plugged-in-agent") {
         Ok(lease) => Ok(lease),
         Err(SeatLockError::AlreadyHeld { holder_summary, .. }) if takeover => {
@@ -31,12 +33,33 @@ fn acquire_lease_with_optional_takeover(takeover: bool) -> Result<SeatLease, Str
                     return Ok(lease);
                 }
             }
-            Err(format!(
-                "timed out waiting for previous seat owner to yield ({holder_summary})"
+            Err((
+                1,
+                format!("timed out waiting for previous seat owner to yield ({holder_summary})"),
             ))
         }
-        Err(e) => Err(e.to_string()),
+        Err(SeatLockError::AlreadyHeld { holder_summary, .. }) => Err((
+            EXIT_LEASE_HELD,
+            format!("seat lease already held ({holder_summary})"),
+        )),
+        Err(e) => Err((1, e.to_string())),
     }
+}
+
+fn should_enforce_peer_allowlist() -> bool {
+    if std::env::var("PLUGGED_IN_SEAT_ALLOW_SAME_UID")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let s = exe.to_string_lossy();
+    s.starts_with("/Applications/Plugged-In Agent.app/")
+        || s.ends_with("/.local/bin/plugged-in-agent")
 }
 
 #[tokio::main]
@@ -51,9 +74,9 @@ async fn main() {
 
     let lease = match acquire_lease_with_optional_takeover(takeover) {
         Ok(l) => l,
-        Err(e) => {
+        Err((code, e)) => {
             eprintln!("[plugged-in-agent] failed to acquire seat lease: {e}");
-            std::process::exit(1);
+            std::process::exit(code);
         }
     };
 
@@ -82,8 +105,12 @@ async fn main() {
         }
     };
 
-    let service = Arc::new(SeatService::new(lease, SeatOptions::default()));
-    let shutdown = service.shutdown_signal();
+    let opts = SeatOptions {
+        enforce_peer_allowlist: should_enforce_peer_allowlist(),
+        ..SeatOptions::default()
+    };
+    let service = Arc::new(SeatService::new(lease, opts));
+    let shutdown_tx = service.shutdown_sender();
 
     tokio::spawn(async move {
         #[cfg(unix)]
@@ -102,7 +129,7 @@ async fn main() {
         {
             let _ = tokio::signal::ctrl_c().await;
         }
-        shutdown.notify_waiters();
+        let _ = shutdown_tx.send(true);
     });
 
     if let Err(e) = serve_seat_unix(service, listener).await {

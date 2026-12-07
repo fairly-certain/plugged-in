@@ -91,6 +91,8 @@ pub struct CandidateAddr {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ActiveSeatSession {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_daemon_id: Option<String>,
     pub peer_label: String,
     /// `"sender"` or `"receiver"`.
     pub role: String,
@@ -167,6 +169,9 @@ pub struct SeatOffer {
     pub candidates: Vec<CandidateAddr>,
     pub topology: DisplayTopology,
     pub expires_at_unix_s: u64,
+    /// Relative validity window in seconds (immune to cross-machine wall-clock skew).
+    #[serde(default = "default_offer_ttl")]
+    pub ttl_secs: u64,
 }
 
 /// Ephemeral session answer returned by the receiving seat after binding a mutually pinned
@@ -193,6 +198,8 @@ pub enum SeatRequest {
     Status,
     PrepareSender {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_daemon_id: Option<String>,
         peer_label: String,
         trigger_edge: Edge,
         #[serde(default = "default_true")]
@@ -200,6 +207,8 @@ pub enum SeatRequest {
     },
     AcceptOffer {
         offer: SeatOffer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_daemon_id: Option<String>,
         /// `"physical"` or `"swap_gui_ctrl"`.
         #[serde(default = "default_policy")]
         modifier_policy: String,
@@ -230,6 +239,10 @@ fn default_policy() -> String {
     "physical".to_owned()
 }
 
+fn default_offer_ttl() -> u64 {
+    30
+}
+
 /// Newline-delimited JSON response envelope returned over the local `seat.sock` Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -237,6 +250,7 @@ pub enum SeatResponse {
     Status { descriptor: SeatDescriptor },
     Offer { offer: SeatOffer },
     Answer { answer: SeatAnswer },
+    Committed { connected: bool, message: String },
     Ok { message: String },
     Error { code: String, message: String },
 }

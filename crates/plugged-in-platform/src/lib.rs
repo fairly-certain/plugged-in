@@ -30,7 +30,8 @@ pub use seat_lease::{
 };
 #[cfg(unix)]
 pub use seat_lease::{
-    bind_private_unix_listener, take_systemd_unix_listener, verify_unix_peer_uid,
+    bind_private_unix_listener, take_systemd_unix_listener, verify_unix_peer_authorized,
+    verify_unix_peer_credentials, verify_unix_peer_uid,
 };
 pub use traits::{
     ClipboardMeta, ClipboardProvider, DisplayBounds, InputInjector, NoopInjector,
