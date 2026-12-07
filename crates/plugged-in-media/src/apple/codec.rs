@@ -686,3 +686,22 @@ impl Drop for MacHevcDecoder {
         self.teardown_session();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_pixel_buffer_iosurface_retained_ptr_is_non_null_and_releasable() {
+        let pb = MacPixelBuffer::new_nv12(320, 240, ColorMatrix::Bt709Full)
+            .expect("create IOSurface-backed CVPixelBuffer");
+        assert!(pb.has_iosurface());
+        let retained = pb.iosurface_retained_ptr();
+        assert!(!retained.is_null(), "expected non-null retained IOSurfaceRef");
+        assert_eq!(retained, pb.iosurface_ptr());
+        // SAFETY: Balances the +1 CFRetain returned by `iosurface_retained_ptr()`.
+        unsafe { ffi::CFRelease(retained.cast()) };
+        // Original pixel buffer must remain valid and backed after releasing our extra retain.
+        assert!(pb.has_iosurface());
+    }
+}

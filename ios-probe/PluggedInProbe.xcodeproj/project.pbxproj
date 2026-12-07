@@ -1,0 +1,309 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AA1000010000000000000001 /* PluggedInProbeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000010000000000000001 /* PluggedInProbeApp.swift */; };
+		AA1000020000000000000001 /* ProbeSessionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000020000000000000001 /* ProbeSessionController.swift */; };
+		AA1000030000000000000001 /* MetalVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000030000000000000001 /* MetalVideoView.swift */; };
+		AA1000040000000000000001 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000040000000000000001 /* ContentView.swift */; };
+		AA1000050000000000000001 /* Shaders.metal in Resources */ = {isa = PBXBuildFile; fileRef = AA2000050000000000000001 /* Shaders.metal */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		AA2000010000000000000001 /* PluggedInProbeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluggedInProbeApp.swift; sourceTree = "<group>"; };
+		AA2000020000000000000001 /* ProbeSessionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeSessionController.swift; sourceTree = "<group>"; };
+		AA2000030000000000000001 /* MetalVideoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalVideoView.swift; sourceTree = "<group>"; };
+		AA2000040000000000000001 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		AA2000050000000000000001 /* Shaders.metal */ = {isa = PBXFileReference; explicitFileType = text; path = Shaders.metal; sourceTree = "<group>"; };
+		AA2000060000000000000001 /* plugged_in_ffi.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = plugged_in_ffi.h; sourceTree = "<group>"; };
+		AA2000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		AA2000080000000000000001 /* PluggedInProbe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PluggedInProbe.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AA3000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AA4000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				AA4000020000000000000001 /* Sources */,
+				AA4000030000000000000001 /* include */,
+				AA2000070000000000000001 /* Info.plist */,
+				AA4000040000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AA4000020000000000000001 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000010000000000000001 /* PluggedInProbeApp.swift */,
+				AA2000020000000000000001 /* ProbeSessionController.swift */,
+				AA2000030000000000000001 /* MetalVideoView.swift */,
+				AA2000040000000000000001 /* ContentView.swift */,
+				AA2000050000000000000001 /* Shaders.metal */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		AA4000030000000000000001 /* include */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000060000000000000001 /* plugged_in_ffi.h */,
+			);
+			path = include;
+			sourceTree = "<group>";
+		};
+		AA4000040000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000080000000000000001 /* PluggedInProbe.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AA5000010000000000000001 /* PluggedInProbe */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA7000020000000000000001 /* Build configuration list for PBXNativeTarget "PluggedInProbe" */;
+			buildPhases = (
+				AA6000010000000000000001 /* Sources */,
+				AA3000010000000000000001 /* Frameworks */,
+				AA6000020000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PluggedInProbe;
+			productName = PluggedInProbe;
+			productReference = AA2000080000000000000001 /* PluggedInProbe.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA8000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = AA7000010000000000000001 /* Build configuration list for PBXProject "PluggedInProbe" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = AA4000010000000000000001;
+			productRefGroup = AA4000040000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA5000010000000000000001 /* PluggedInProbe */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AA6000020000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1000050000000000000001 /* Shaders.metal in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AA6000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1000010000000000000001 /* PluggedInProbeApp.swift in Sources */,
+				AA1000020000000000000001 /* ProbeSessionController.swift in Sources */,
+				AA1000030000000000000001 /* MetalVideoView.swift in Sources */,
+				AA1000040000000000000001 /* ContentView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		AA9000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = iphoneos;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		AA9000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		AA9000030000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_BITCODE = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/include",
+				);
+				INFOPLIST_FILE = Info.plist;
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/lib",
+				);
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lplugged_in_ffi",
+					"-framework",
+					"VideoToolbox",
+					"-framework",
+					"CoreVideo",
+					"-framework",
+					"CoreMedia",
+					"-framework",
+					"IOSurface",
+					"-framework",
+					"Metal",
+					"-framework",
+					"QuartzCore",
+					"-framework",
+					"Security",
+					"-framework",
+					"SystemConfiguration",
+					"-framework",
+					"Network",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.pluggedin.iosprobe;
+				PRODUCT_NAME = PluggedInProbe;
+				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/include/plugged_in_ffi.h";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		AA9000040000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_BITCODE = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/include",
+				);
+				INFOPLIST_FILE = Info.plist;
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/lib",
+				);
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lplugged_in_ffi",
+					"-framework",
+					"VideoToolbox",
+					"-framework",
+					"CoreVideo",
+					"-framework",
+					"CoreMedia",
+					"-framework",
+					"IOSurface",
+					"-framework",
+					"Metal",
+					"-framework",
+					"QuartzCore",
+					"-framework",
+					"Security",
+					"-framework",
+					"SystemConfiguration",
+					"-framework",
+					"Network",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.pluggedin.iosprobe;
+				PRODUCT_NAME = PluggedInProbe;
+				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/include/plugged_in_ffi.h";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA7000010000000000000001 /* Build configuration list for PBXProject "PluggedInProbe" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA9000010000000000000001 /* Debug */,
+				AA9000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA7000020000000000000001 /* Build configuration list for PBXNativeTarget "PluggedInProbe" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA9000030000000000000001 /* Debug */,
+				AA9000040000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = AA8000010000000000000001 /* Project object */;
+}
