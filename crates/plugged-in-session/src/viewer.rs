@@ -1,0 +1,775 @@
+//! Viewer receive loop, VACK feedback, and cursor datagram handling.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use plugged_in_media::{
+    ColorMatrix, CursorDatagram, CursorDatagramFilter, DecoderFactory, FrameReassembler,
+    PixelFormat, ReassemblerDropReason, VideoDecoder, now_monotonic_us,
+};
+use plugged_in_platform::BufferProfile;
+use plugged_in_protocol::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, VideoAckData};
+use plugged_in_transport::{PathKind, PeerSession, QuicPeer, SessionRole, TrafficClass};
+
+use crate::config::{CursorUpdate, ScreenShareHost, SessionLinkStatus, SessionStats};
+use crate::directory::{PeerDirectory, spawn_transport_probe};
+use crate::telemetry_hub::{TelemetryHub, input_kind_code};
+use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs};
+use crate::{
+    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_SYNC, MAX_HOLD_US, PROMPT_VACK_MIN_INTERVAL_US,
+    encode_vack_datagram, ephemeral_bind_for, telemetry,
+};
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_send_vack(
+    ctrl_for_ack: &PeerSession,
+    reassembler: &FrameReassembler,
+    manual_keyframe_req: &mut bool,
+    ack_seq: &mut u32,
+    last_vack_sent_us: &mut u64,
+    last_decoded_frame: u32,
+    last_presented_frame: u32,
+    last_probe_ts_us: u64,
+    last_probe_rx_us: u64,
+    win_bytes: u64,
+    last_hud: Instant,
+    min_interval_us: u64,
+) -> bool {
+    let stats = reassembler.stats();
+    let needs_kf = reassembler.needs_keyframe() || *manual_keyframe_req;
+    if last_probe_rx_us == 0 && !needs_kf {
+        return false;
+    }
+    let now_us = now_monotonic_us();
+    if min_interval_us > 0
+        && *last_vack_sent_us > 0
+        && now_us.saturating_sub(*last_vack_sent_us) < min_interval_us
+    {
+        return false;
+    }
+    *manual_keyframe_req = false;
+    *ack_seq = ack_seq.wrapping_add(1);
+    *last_vack_sent_us = now_us;
+    let hold_us = if last_probe_rx_us > 0 {
+        now_us
+            .saturating_sub(last_probe_rx_us)
+            .min(u64::from(MAX_HOLD_US)) as u32
+    } else {
+        0
+    };
+    let ack = VideoAckData {
+        stream_gen: 1,
+        ack_seq: *ack_seq,
+        last_decoded_frame,
+        last_presented_frame,
+        frames_fec_recovered: stats.frames_fec_recovered as u32,
+        frames_dropped: stats.frames_dropped_incomplete as u32,
+        needs_keyframe: needs_kf,
+        echo_probe_us: last_probe_ts_us,
+        receiver_hold_us: hold_us,
+        active_bitrate_kbps: ((win_bytes as f64 * 8.0)
+            / last_hud.elapsed().as_secs_f64().max(0.05)
+            / 1000.0) as u32,
+    };
+    if let Some(pkt) = encode_vack_datagram(&ack) {
+        let _ = ctrl_for_ack.send_raw_datagram(pkt);
+        return true;
+    }
+    false
+}
+
+fn send_redundant_release_all(ctrl: &PeerSession) {
+    let ts = now_monotonic_us();
+    for i in 1..=3u64 {
+        let ev = InputEvent::new(i, ts, InputKind::ReleaseAll, 0, 0, 0);
+        let mut wire = [0u8; INPUT_EVENT_WIRE_LEN];
+        ev.encode(&mut wire);
+        let _ = ctrl.send_raw_datagram(Bytes::copy_from_slice(&wire));
+    }
+}
+
+fn handle_cursor_datagram(
+    pkt: CursorDatagram,
+    filter: &std::sync::Mutex<CursorDatagramFilter>,
+    host: &dyn ScreenShareHost,
+    telemetry: &TelemetryHub,
+    flight_prod: &mut telemetry::FlightRecorderProducer,
+) {
+    let accepted = filter.lock().map(|mut f| f.accept(pkt)).unwrap_or(false);
+    if accepted {
+        let rx_us = now_monotonic_us();
+        host.on_cursor(CursorUpdate {
+            visible: pkt.visible,
+            norm_x: pkt.norm_x(),
+            norm_y: pkt.norm_y(),
+            shape_id: pkt.shape_id,
+            seq: pkt.seq,
+        });
+        let apply_us = now_monotonic_us();
+        let rec = telemetry::FlightRecord::cursor_trace(
+            apply_us,
+            telemetry::TraceRole::Viewer,
+            u64::from(pkt.seq),
+            0,
+            rx_us,
+            apply_us,
+            0,
+        );
+        if !flight_prod.record(rec) {
+            telemetry.record_flight(rec);
+        }
+        telemetry.emit_record_if_tracing(rec);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_receiver_loop(
+    bind_addr: SocketAddr,
+    viewer_dial_target: Option<SocketAddr>,
+    host: Arc<dyn ScreenShareHost>,
+    decoder_factory: Arc<dyn DecoderFactory>,
+    peer_directory: Arc<dyn PeerDirectory>,
+    telemetry: Arc<TelemetryHub>,
+    mut input_rx: tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
+    mut release_all_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    mut force_kf_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    mut presented_rx: tokio::sync::mpsc::UnboundedReceiver<(u32, u64)>,
+    stop: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) {
+    let (ctrl_peer, media_peer, disconnect_label_addr) = if let Some(target_ctrl) =
+        viewer_dial_target
+    {
+        if target_ctrl.port() == u16::MAX {
+            host.on_notice("error: dial port 65535 cannot allocate media port +1".into());
+            return;
+        }
+        let bind_any = ephemeral_bind_for(target_ctrl);
+        let path = PathKind::classify_ip(target_ctrl.ip());
+        let ctrl_peer = match QuicPeer::bind_with_options(
+            bind_any,
+            path,
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                host.on_notice(format!("viewer dial ctrl bind error: {e}"));
+                return;
+            }
+        };
+        let media_peer = match QuicPeer::bind_with_options(
+            bind_any,
+            path,
+            TrafficClass::InteractiveVideo,
+            BufferProfile::Media,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                host.on_notice(format!("viewer dial media bind error: {e}"));
+                return;
+            }
+        };
+        (ctrl_peer, media_peer, target_ctrl)
+    } else {
+        if bind_addr.port() == u16::MAX {
+            host.on_notice("error: listen port 65535 cannot allocate media port +1".into());
+            return;
+        }
+        let media_addr = SocketAddr::new(bind_addr.ip(), bind_addr.port() + 1);
+        let bind_path = PathKind::classify_ip(bind_addr.ip());
+
+        let ctrl_peer = match QuicPeer::bind_with_options(
+            bind_addr,
+            bind_path,
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                host.on_notice(format!("bind error ({bind_addr}): {e}"));
+                return;
+            }
+        };
+        let media_peer = match QuicPeer::bind_with_options(
+            media_addr,
+            bind_path,
+            TrafficClass::InteractiveVideo,
+            BufferProfile::Media,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                host.on_notice(format!("media bind error ({media_addr}): {e}"));
+                return;
+            }
+        };
+        (ctrl_peer, media_peer, bind_addr)
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        let (ctrl_session, media_session) = if let Some(target_ctrl) = viewer_dial_target {
+            let target_media = SocketAddr::new(target_ctrl.ip(), target_ctrl.port() + 1);
+            let path = PathKind::classify_ip(target_ctrl.ip());
+            let ctrl_session = tokio::select! {
+                _ = shutdown_notify.notified() => break,
+                res = ctrl_peer.connect_with_role(target_ctrl, path, SessionRole::Input) => match res {
+                    Ok(s) => s,
+                    Err(_) => {
+                        tokio::select! {
+                            _ = shutdown_notify.notified() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                        }
+                    }
+                }
+            };
+            let media_session = tokio::select! {
+                _ = shutdown_notify.notified() => break,
+                res = media_peer.connect_with_role(target_media, path, SessionRole::Media) => match res {
+                    Ok(s) => s,
+                    Err(_) => {
+                        tokio::select! {
+                            _ = shutdown_notify.notified() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                        }
+                    }
+                }
+            };
+            (ctrl_session, media_session)
+        } else {
+            let ctrl_session = tokio::select! {
+                _ = shutdown_notify.notified() => break,
+                res = ctrl_peer.accept() => match res {
+                    Ok(Some(s)) => s,
+                    Ok(None) => break,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                }
+            };
+
+            // Bound media pairing wait to 5s and verify matching peer IP so a stray control-only
+            // client cannot wedge the viewer or cross-pair with another peer.
+            let expected_ip = ctrl_session.remote_addr().ip();
+            let media_session = tokio::select! {
+                _ = shutdown_notify.notified() => break,
+                res = tokio::time::timeout(Duration::from_secs(5), media_peer.accept()) => match res {
+                    Ok(Ok(Some(s))) if s.remote_addr().ip() == expected_ip => s,
+                    Ok(Ok(Some(_))) => continue,
+                    Ok(Ok(None)) => break,
+                    Ok(Err(_)) | Err(_) => continue,
+                }
+            };
+            (ctrl_session, media_session)
+        };
+
+        let remote_addr = media_session.remote_addr();
+        host.on_peer_connected(remote_addr);
+        // Announce extended metadata support immediately on connect so modern hosts opt into
+        // 32-byte `FLAG_HAS_EXT_META` while legacy pinned desktop viewers stay 100% compatible.
+        let _ = ctrl_session.send_raw_datagram(Bytes::from_static(&MAGIC_EXTM));
+        spawn_transport_probe(
+            Arc::clone(&peer_directory),
+            Arc::clone(&host),
+            Some(remote_addr.ip()),
+        );
+
+        let cursor_filter = Arc::new(std::sync::Mutex::new(CursorDatagramFilter::default()));
+        let ctrl_cursor_filter = Arc::clone(&cursor_filter);
+        let ctrl_for_ack = ctrl_session.clone();
+        let ctrl_for_input = ctrl_session.clone();
+        let ctrl_host = Arc::clone(&host);
+        let ctrl_tele = Arc::clone(&telemetry);
+        let mut ctrl_flight_prod = telemetry.create_producer();
+        let ctrl_task = tokio::spawn(async move {
+            while let Ok(dgram) = ctrl_session.recv_raw_datagram().await {
+                if let Some(pkt) = CursorDatagram::decode(&dgram) {
+                    // Immediate 120 Hz cursor delivery over InteractiveVoice control plane.
+                    handle_cursor_datagram(
+                        pkt,
+                        ctrl_cursor_filter.as_ref(),
+                        ctrl_host.as_ref(),
+                        ctrl_tele.as_ref(),
+                        &mut ctrl_flight_prod,
+                    );
+                } else if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
+                    let t2_rx = now_monotonic_us();
+                    let mut reply = [0u8; 28];
+                    reply[0..4].copy_from_slice(&MAGIC_CLKR);
+                    reply[4..12].copy_from_slice(&dgram[4..12]);
+                    reply[12..20].copy_from_slice(&t2_rx.to_le_bytes());
+                    let t3_tx = now_monotonic_us();
+                    reply[20..28].copy_from_slice(&t3_tx.to_le_bytes());
+                    let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&reply));
+                } else if dgram.len() >= 20 && dgram[0..4] == MAGIC_CLKR {
+                    let t4_rx = now_monotonic_us();
+                    let t1_tx = u64::from_le_bytes(dgram[4..12].try_into().unwrap_or([0; 8]));
+                    let t2_rx = u64::from_le_bytes(dgram[12..20].try_into().unwrap_or([0; 8]));
+                    let t3_tx = if dgram.len() >= 28 {
+                        u64::from_le_bytes(dgram[20..28].try_into().unwrap_or([0; 8]))
+                    } else {
+                        t2_rx
+                    };
+                    let rtt_ms = t4_rx.saturating_sub(t1_tx) as f64 / 1000.0;
+                    if rtt_ms.is_finite() && rtt_ms < 5_000.0 {
+                        ctrl_host.on_rtt_ms(rtt_ms);
+                        ctrl_host.on_clock_sync(t1_tx, t2_rx, t3_tx, t4_rx);
+                        ctrl_tele.record_clock_sync(
+                            &mut ctrl_flight_prod,
+                            telemetry::TraceRole::Viewer,
+                            t1_tx,
+                            t2_rx,
+                            t3_tx,
+                            t4_rx,
+                        );
+                    }
+                } else if dgram.len() >= 16 && dgram[0..4] == MAGIC_SYNC {
+                    let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&MAGIC_SYNC));
+                }
+            }
+        });
+
+        let mut reassembler = FrameReassembler::new(6);
+        let dec_notify = Arc::new(tokio::sync::Notify::new());
+        let mut decoder: Option<Box<dyn VideoDecoder>> = None;
+        let mut decoder_dims: Option<(u32, u32)> = None;
+        let mut decoder_error: Option<String> = None;
+
+        let mut frames_rendered: u64 = 0;
+        let mut win_frames: u64 = 0;
+        let mut win_bytes: u64 = 0;
+        let mut prev_fec_recovered: u64 = 0;
+        let mut prev_presented: u64 = host.presented_frame_count().unwrap_or(0);
+        let mut last_hud = Instant::now();
+        let mut hud_tick = tokio::time::interval(Duration::from_millis(250));
+        let mut ack_tick = tokio::time::interval(Duration::from_millis(50));
+        let mut ack_seq: u32 = 0;
+        let mut last_vack_sent_us: u64 = 0;
+        let mut hud_ticks: u64 = 0;
+        let mut last_decoded_frame: u32 = 0;
+        let mut last_presented_frame: u32 = 0;
+        let mut last_probe_ts_us: u64 = 0;
+        let mut last_probe_rx_us: u64 = 0;
+        let mut last_dec_ms = 0.0f64;
+        let mut last_gpu_ms = 0.0f64;
+        let mut last_zero_copy = false;
+        let mut last_nv12_renderer = false;
+        let mut last_dims = (1920u32, 1080u32);
+        let mut manual_keyframe_req = false;
+        let mut prev_viewer_present_us: u64 = 0;
+        let mut prev_host_capture_us: u64 = 0;
+        let mut pending_meta: HashMap<u32, PendingViewerFrameMeta> = HashMap::with_capacity(64);
+        let mut viewer_flight_prod = telemetry.create_producer();
+        let mut anomaly_detector = telemetry::AnomalyDetector::new();
+
+        // Unified platform-agnostic receiver loop driven by `VideoDecoder` + `DecoderFactory`.
+        loop {
+            tokio::select! {
+                _ = shutdown_notify.notified() => {
+                    send_redundant_release_all(&ctrl_for_input);
+                    break;
+                }
+                Some(()) = release_all_rx.recv() => {
+                    send_redundant_release_all(&ctrl_for_input);
+                }
+                Some(ev) = input_rx.recv() => {
+                    let tx_us = now_monotonic_us();
+                    let mut wire = [0u8; INPUT_EVENT_WIRE_LEN];
+                    ev.encode(&mut wire);
+                    let _ = ctrl_for_input.send_raw_datagram(Bytes::copy_from_slice(&wire));
+                    let rec = telemetry::FlightRecord::input_trace(
+                        tx_us,
+                        telemetry::TraceRole::Viewer,
+                        ev.seq,
+                        input_kind_code(ev.kind),
+                        ev.code,
+                        ev.ts_us,
+                        tx_us,
+                        tx_us,
+                        0,
+                        0,
+                    );
+                    if !viewer_flight_prod.record(rec) {
+                        telemetry.record_flight(rec);
+                    }
+                    telemetry.emit_record_if_tracing(rec);
+                }
+                Some(()) = force_kf_rx.recv() => {
+                    manual_keyframe_req = true;
+                    reassembler.mark_decode_error();
+                }
+                Some((presented_id, present_ts_us)) = presented_rx.recv() => {
+                    if presented_id > last_presented_frame {
+                        last_presented_frame = presented_id;
+                    }
+                    // Join against the exact matching `frame_id`'s recorded `present_call_us`.
+                    let call_us = pending_meta
+                        .remove(&presented_id)
+                        .map(|m| m.present_call_us)
+                        .filter(|&c| c > 0)
+                        .unwrap_or(present_ts_us);
+                    let delta_us = present_ts_us.saturating_sub(call_us);
+                    let rec = telemetry::FlightRecord::frame_present(
+                        present_ts_us,
+                        presented_id,
+                        call_us,
+                        present_ts_us,
+                        delta_us,
+                        false,
+                    );
+                    if !viewer_flight_prod.record(rec) {
+                        telemetry.record_flight(rec);
+                    }
+                    telemetry.emit_record_if_tracing(rec);
+                }
+                _ = ack_tick.tick() => {
+                    // 50 ms idle fallback timer: fires immediately if keyframe recovery is needed
+                    // or whenever no prompt per-frame VACK has been sent in the last ~45 ms.
+                    let min_interval = if reassembler.needs_keyframe() || manual_keyframe_req {
+                        0
+                    } else {
+                        45_000
+                    };
+                    let _ = maybe_send_vack(
+                        &ctrl_for_ack,
+                        &reassembler,
+                        &mut manual_keyframe_req,
+                        &mut ack_seq,
+                        &mut last_vack_sent_us,
+                        last_decoded_frame,
+                        last_presented_frame,
+                        last_probe_ts_us,
+                        last_probe_rx_us,
+                        win_bytes,
+                        last_hud,
+                        min_interval,
+                    );
+                }
+                _ = hud_tick.tick() => {
+                    let mut ping = [0u8; 12];
+                    ping[0..4].copy_from_slice(&MAGIC_CLKP);
+                    ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
+                    let _ = ctrl_for_ack.send_raw_datagram(Bytes::copy_from_slice(&ping));
+
+                    let dt = last_hud.elapsed().as_secs_f64().max(1e-3);
+                    let presented_now = host.presented_frame_count().unwrap_or(frames_rendered);
+                    let presented_delta = presented_now.saturating_sub(prev_presented);
+                    prev_presented = presented_now;
+                    let fps = if presented_delta > 0 {
+                        presented_delta as f64 / dt
+                    } else {
+                        win_frames as f64 / dt
+                    };
+                    let mbps = (win_bytes as f64 * 8.0) / (dt * 1_000_000.0);
+                    let stats = reassembler.stats();
+                    let needs_kf = reassembler.needs_keyframe();
+                    let fec_delta = stats.frames_fec_recovered.saturating_sub(prev_fec_recovered);
+                    prev_fec_recovered = stats.frames_fec_recovered;
+                    let status = if decoder_error.is_some() {
+                        SessionLinkStatus::Degraded
+                    } else if win_frames == 0 && win_bytes == 0 {
+                        SessionLinkStatus::IdleSkipping
+                    } else if fec_delta > 0 || needs_kf {
+                        SessionLinkStatus::Degraded
+                    } else {
+                        SessionLinkStatus::Live
+                    };
+                    host.on_stats(SessionStats {
+                        status,
+                        width: last_dims.0,
+                        height: last_dims.1,
+                        fps,
+                        bitrate_mbps: mbps,
+                        decode_ms: last_dec_ms,
+                        gpu_ms: last_gpu_ms,
+                        zero_copy: last_zero_copy,
+                        used_nv12_renderer: last_nv12_renderer,
+                        frames_rendered,
+                        fec_recovered: stats.frames_fec_recovered,
+                        needs_keyframe: needs_kf,
+                        notice: decoder_error.clone(),
+                    });
+                    telemetry.drain_producers();
+                    hud_ticks = hud_ticks.wrapping_add(1);
+                    if hud_ticks.is_multiple_of(4) {
+                        let path_code = match PathKind::classify_ip(remote_addr.ip()) {
+                            PathKind::Tailscale => telemetry::PathKindCode::TailscaleDirect,
+                            PathKind::DirectLan => telemetry::PathKindCode::DirectLan,
+                        };
+                        let net_rec = telemetry::FlightRecord::net_window(
+                            now_monotonic_us(),
+                            telemetry::TraceRole::Viewer,
+                            path_code,
+                            false,
+                            media_session.max_datagram_size().unwrap_or(1162) as u16,
+                            0.0,
+                            0.0,
+                            0,
+                            0.0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            mbps,
+                        );
+                        if !viewer_flight_prod.record(net_rec) {
+                            telemetry.record_flight(net_rec);
+                        }
+                        telemetry.emit_record_if_tracing(net_rec);
+                    }
+                    win_frames = 0;
+                    win_bytes = 0;
+                    last_hud = Instant::now();
+                }
+                _ = dec_notify.notified() => {
+                    if let Some(ref mut dec) = decoder
+                        && drain_decoder_outputs(
+                            dec.as_mut(),
+                            host.as_ref(),
+                            telemetry.as_ref(),
+                            &mut viewer_flight_prod,
+                            &mut anomaly_detector,
+                            &mut pending_meta,
+                            &ctrl_for_ack,
+                            &mut reassembler,
+                            &mut last_decoded_frame,
+                            &mut last_presented_frame,
+                            &mut frames_rendered,
+                            &mut win_frames,
+                            &mut last_dec_ms,
+                            &mut last_gpu_ms,
+                            &mut last_zero_copy,
+                            &mut last_nv12_renderer,
+                            &mut last_dims,
+                            &mut prev_viewer_present_us,
+                            &mut prev_host_capture_us,
+                        )
+                    {
+                        let _ = maybe_send_vack(
+                            &ctrl_for_ack,
+                            &reassembler,
+                            &mut manual_keyframe_req,
+                            &mut ack_seq,
+                            &mut last_vack_sent_us,
+                            last_decoded_frame,
+                            last_presented_frame,
+                            last_probe_ts_us,
+                            last_probe_rx_us,
+                            win_bytes,
+                            last_hud,
+                            PROMPT_VACK_MIN_INTERVAL_US,
+                        );
+                    }
+                }
+                res = media_session.recv_raw_datagram() => {
+                    let Ok(dgram) = res else { break };
+                    if let Some(pkt) = CursorDatagram::decode(&dgram) {
+                        // Backwards-compatible immediate cursor delivery if a legacy host sends
+                        // `PICR` on the Media connection.
+                        handle_cursor_datagram(
+                            pkt,
+                            cursor_filter.as_ref(),
+                            host.as_ref(),
+                            telemetry.as_ref(),
+                            &mut viewer_flight_prod,
+                        );
+                        continue;
+                    }
+                    win_bytes += dgram.len() as u64;
+                    let reasm_res = reassembler.push_datagram_bytes(dgram);
+                    for drop_rec in reassembler.drain_drops() {
+                        let (stage, detail) = match drop_rec.reason {
+                            ReassemblerDropReason::IncompleteEvicted => (
+                                "wire_reasm_incomplete",
+                                "incomplete frame evicted by reassembler",
+                            ),
+                            ReassemblerDropReason::WholeFrameLost => (
+                                "wire_whole_frame_lost",
+                                "all slices of intervening frame lost on wire",
+                            ),
+                            ReassemblerDropReason::SuppressedAwaitingKeyframe => (
+                                "viewer_keyframe_wait_suppressed",
+                                "dependent P-frame suppressed while awaiting recovery IDR",
+                            ),
+                        };
+                        host.on_drop_event(stage, 0, Some(drop_rec.frame_id), detail);
+                        telemetry.record_drop(
+                            Some(&mut viewer_flight_prod),
+                            telemetry::TraceRole::Viewer,
+                            stage,
+                            0,
+                            Some(drop_rec.frame_id),
+                            detail,
+                        );
+                        pending_meta.remove(&drop_rec.frame_id);
+                    }
+                    let encoded = match reasm_res {
+                        Ok(Some(ef)) => ef,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            host.on_drop_event("wire_reasm_incomplete", 0, None, &msg);
+                            telemetry.record_drop(
+                                Some(&mut viewer_flight_prod),
+                                telemetry::TraceRole::Viewer,
+                                "wire_reasm_incomplete",
+                                0,
+                                None,
+                                &msg,
+                            );
+                            continue;
+                        }
+                    };
+
+                    let reasm_us = now_monotonic_us();
+                    // Echo dedicated send-time probe when present so encode/queue jitter never
+                    // pollutes ABR RTT estimates (falling back to `capture_ts_us` for legacy hosts).
+                    last_probe_ts_us = if encoded.send_ts_us > 0 {
+                        encoded.send_ts_us
+                    } else {
+                        encoded.capture_ts_us
+                    };
+                    last_probe_rx_us = reasm_us;
+                    host.on_frame_meta(
+                        encoded.frame_id,
+                        encoded.capture_seq,
+                        encoded.source_pts_us,
+                        encoded.last_injected_input_seq,
+                    );
+
+                    let dims = (encoded.width.max(16), encoded.height.max(16));
+                    if decoder.is_none() || decoder_dims != Some(dims) {
+                        let cb = Arc::clone(&dec_notify);
+                        match decoder_factory.create(
+                            dims.0,
+                            dims.1,
+                            PixelFormat::Nv12,
+                            ColorMatrix::Bt709Full,
+                            Some(Arc::new(move || cb.notify_one())),
+                        ) {
+                            Ok(d) => {
+                                decoder = Some(d);
+                                decoder_dims = Some(dims);
+                                decoder_error = None;
+                            }
+                            Err(e) => {
+                                let msg = format!(
+                                    "Video decoder init failed ({}x{}): {e}",
+                                    dims.0, dims.1
+                                );
+                                decoder = None;
+                                decoder_dims = None;
+                                decoder_error = Some(msg.clone());
+                                reassembler.mark_decode_error();
+                                host.on_drop_event(
+                                    "viewer_decode_err",
+                                    encoded.capture_seq,
+                                    Some(encoded.frame_id),
+                                    &msg,
+                                );
+                                telemetry.record_drop(
+                                    Some(&mut viewer_flight_prod),
+                                    telemetry::TraceRole::Viewer,
+                                    "viewer_decode_err",
+                                    encoded.capture_seq,
+                                    Some(encoded.frame_id),
+                                    &msg,
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(ref mut dec) = decoder {
+                        let dec_submit_us = now_monotonic_us();
+                        if pending_meta.len() >= 128 {
+                            let min_keep = encoded.frame_id.saturating_sub(64);
+                            pending_meta.retain(|&fid, _| fid >= min_keep);
+                        }
+                        pending_meta.insert(
+                            encoded.frame_id,
+                            PendingViewerFrameMeta {
+                                last_injected_input_seq: encoded.last_injected_input_seq,
+                                host_capture_ts_us: if encoded.source_pts_us > 0 {
+                                    encoded.source_pts_us
+                                } else {
+                                    encoded.capture_ts_us
+                                },
+                                first_slice_rx_us: encoded.first_slice_rx_us,
+                                dec_submit_us,
+                                fec_recovered: encoded.fec_recovered,
+                                present_call_us: 0,
+                            },
+                        );
+                        match dec.submit(&encoded, reasm_us) {
+                            Ok(()) => {
+                                if drain_decoder_outputs(
+                                    dec.as_mut(),
+                                    host.as_ref(),
+                                    telemetry.as_ref(),
+                                    &mut viewer_flight_prod,
+                                    &mut anomaly_detector,
+                                    &mut pending_meta,
+                                    &ctrl_for_ack,
+                                    &mut reassembler,
+                                    &mut last_decoded_frame,
+                                    &mut last_presented_frame,
+                                    &mut frames_rendered,
+                                    &mut win_frames,
+                                    &mut last_dec_ms,
+                                    &mut last_gpu_ms,
+                                    &mut last_zero_copy,
+                                    &mut last_nv12_renderer,
+                                    &mut last_dims,
+                                    &mut prev_viewer_present_us,
+                                    &mut prev_host_capture_us,
+                                ) {
+                                    let _ = maybe_send_vack(
+                                        &ctrl_for_ack,
+                                        &reassembler,
+                                        &mut manual_keyframe_req,
+                                        &mut ack_seq,
+                                        &mut last_vack_sent_us,
+                                        last_decoded_frame,
+                                        last_presented_frame,
+                                        last_probe_ts_us,
+                                        last_probe_rx_us,
+                                        win_bytes,
+                                        last_hud,
+                                        PROMPT_VACK_MIN_INTERVAL_US,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                reassembler.mark_decode_error();
+                                pending_meta.remove(&encoded.frame_id);
+                                host.on_drop_event(
+                                    "viewer_decode_err",
+                                    encoded.capture_seq,
+                                    Some(encoded.frame_id),
+                                    &msg,
+                                );
+                                telemetry.record_drop(
+                                    Some(&mut viewer_flight_prod),
+                                    telemetry::TraceRole::Viewer,
+                                    "viewer_decode_err",
+                                    encoded.capture_seq,
+                                    Some(encoded.frame_id),
+                                    &msg,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        send_redundant_release_all(&ctrl_for_input);
+        ctrl_task.abort();
+        host.on_peer_disconnected(disconnect_label_addr);
+    }
+}

@@ -1,0 +1,136 @@
+//! Per-session flight recorder + trace writer hub.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use plugged_in_media::now_monotonic_us;
+use plugged_in_protocol::InputKind;
+
+use crate::config::ScreenShareHost;
+use crate::telemetry;
+
+pub(crate) struct TelemetryHub {
+    pub(crate) flight: telemetry::FlightRecorder,
+    pub(crate) writer: Option<telemetry::TraceWriter>,
+    pub(crate) clock_sync_seq: AtomicU64,
+}
+
+impl TelemetryHub {
+    pub(crate) fn new(trace_out: Option<&std::path::Path>, host: &dyn ScreenShareHost) -> Self {
+        let writer = trace_out.and_then(|p| match telemetry::TraceWriter::open(p) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                host.on_notice(format!("telemetry trace open failed ({}): {e}", p.display()));
+                None
+            }
+        });
+        Self {
+            flight: telemetry::FlightRecorder::new(telemetry::TraceRole::Viewer),
+            writer,
+            clock_sync_seq: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_writer(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    pub(crate) fn create_producer(&self) -> telemetry::FlightRecorderProducer {
+        self.flight
+            .create_producer(telemetry::DEFAULT_PRODUCER_STAGING_CAPACITY)
+    }
+
+    pub(crate) fn drain_producers(&self) {
+        let _ = self.flight.drain_producers();
+    }
+
+    pub(crate) fn record_flight(&self, rec: telemetry::FlightRecord) {
+        self.flight.record(rec);
+    }
+
+    pub(crate) fn emit_trace(&self, ev: telemetry::TraceEvent) {
+        if let Some(ref w) = self.writer {
+            let _ = w.emit(ev);
+        }
+    }
+
+    pub(crate) fn emit_record_if_tracing(&self, rec: telemetry::FlightRecord) {
+        if self.writer.is_some()
+            && let Some(ev) = rec.to_trace_event()
+        {
+            self.emit_trace(ev);
+        }
+    }
+
+    pub(crate) fn record_clock_sync(
+        &self,
+        prod: &mut telemetry::FlightRecorderProducer,
+        role: telemetry::TraceRole,
+        t1_tx_us: u64,
+        t2_rx_us: u64,
+        t3_tx_us: u64,
+        t4_rx_us: u64,
+    ) {
+        let seq = self.clock_sync_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let rec = telemetry::FlightRecord::clock_sync(
+            t4_rx_us, role, seq, t1_tx_us, t2_rx_us, t3_tx_us, t4_rx_us, false,
+        );
+        if !prod.record(rec) {
+            self.flight.record(rec);
+        }
+        self.emit_record_if_tracing(rec);
+    }
+
+    pub(crate) fn record_drop(
+        &self,
+        prod: Option<&mut telemetry::FlightRecorderProducer>,
+        role: telemetry::TraceRole,
+        stage_name: &'static str,
+        capture_seq: u64,
+        frame_id: Option<u32>,
+        detail: &str,
+    ) {
+        let stage = match stage_name {
+            "host_capture_overwritten" => telemetry::DropStage::HostCaptureOverwritten,
+            "host_enc_dropped_flag" => telemetry::DropStage::HostEncDroppedFlag,
+            "host_enc_err" => telemetry::DropStage::HostEncErr,
+            "host_enc_queue_shed" => telemetry::DropStage::HostEncQueueShed,
+            "host_backpressure" => telemetry::DropStage::HostBackpressure,
+            "wire_reasm_incomplete" => telemetry::DropStage::WireReasmIncomplete,
+            "wire_whole_frame_lost" => telemetry::DropStage::WireWholeFrameLost,
+            "viewer_keyframe_wait_suppressed" => telemetry::DropStage::ViewerKeyframeWaitSuppressed,
+            "viewer_decode_err" => telemetry::DropStage::ViewerDecodeErr,
+            "viewer_surface_overwritten" => telemetry::DropStage::ViewerSurfaceOverwritten,
+            _ => telemetry::DropStage::ViewerVsyncMissed,
+        };
+        let ts_us = now_monotonic_us();
+        let rec = telemetry::FlightRecord::drop_event(ts_us, role, capture_seq, frame_id, stage, 0);
+        if !prod.is_some_and(|p| p.record(rec)) {
+            self.flight.record(rec);
+        }
+        if self.writer.is_some() {
+            self.emit_trace(telemetry::TraceEvent::new(
+                ts_us,
+                role,
+                telemetry::TraceEventKind::DropEvent {
+                    capture_seq,
+                    frame_id,
+                    stage,
+                    detail: detail.to_owned(),
+                },
+            ));
+        }
+    }
+}
+
+pub(crate) fn input_kind_code(kind: InputKind) -> telemetry::InputKindCode {
+    match kind {
+        InputKind::MouseAbs => telemetry::InputKindCode::MouseAbs,
+        InputKind::KeyDown => telemetry::InputKindCode::KeyDown,
+        InputKind::KeyUp => telemetry::InputKindCode::KeyUp,
+        InputKind::MouseButton => telemetry::InputKindCode::MouseButton,
+        InputKind::ScrollContinuous => telemetry::InputKindCode::ScrollContinuous,
+        InputKind::ReleaseAll => telemetry::InputKindCode::ReleaseAll,
+        _ => telemetry::InputKindCode::Other,
+    }
+}

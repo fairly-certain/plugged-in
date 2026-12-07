@@ -1,0 +1,663 @@
+//! Single-connection mutually-pinned host streamer.
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+#[cfg(target_os = "macos")]
+use plugged_in_media::CursorDatagram;
+use plugged_in_media::{
+    EncodedFrame, LiveVideoAbr, SliceConfig, now_monotonic_us, slice_encoded_frame_cb,
+};
+use plugged_in_platform::{InputInjector, ModifierPolicy, NoopInjector, SeatLease};
+use plugged_in_protocol::{
+    ControlMessage, InputEvent, InputKind, KeyTransition, ReceiverKeyState, SeqWindow,
+};
+use plugged_in_transport::PeerSession;
+
+use super::encoder::run_pinned_blocking_encoder;
+use super::{
+    MAGIC_PIIN, PINNED_DEADMAN_TIMEOUT_US, PINNED_INJECTOR_INIT_TIMEOUT, PINNED_INPUT_WIRE_LEN,
+    PINNED_MTU_CLAMP,
+};
+use crate::config::HostSourceMode;
+use crate::{MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAGIC_VACK};
+
+/// Lock-free live telemetry updated by [`run_pinned_host_streamer`].
+#[derive(Debug, Default)]
+pub struct PinnedHostStats {
+    pub frames_sent: AtomicU64,
+    pub bitrate_kbps: AtomicU32,
+    pub width: AtomicU32,
+    pub height: AtomicU32,
+    pub injected_events: AtomicU64,
+    /// Count of viewer control/feedback datagrams (`VACK`, `CLKP`, `SYNC`, `RDY0`, `InputEvent`)
+    /// received on this session.
+    pub control_packets_rx: AtomicU64,
+}
+
+impl PinnedHostStats {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn frames_sent(&self) -> u64 {
+        self.frames_sent.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn injected_events(&self) -> u64 {
+        self.injected_events.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn control_packets_rx(&self) -> u64 {
+        self.control_packets_rx.load(Ordering::Acquire)
+    }
+}
+
+/// Configuration for [`run_pinned_host_streamer`] operating over a single mutually-pinned
+/// ephemeral [`PeerSession`].
+pub struct PinnedHostConfig {
+    pub session: PeerSession,
+    pub source: HostSourceMode,
+    pub allow_input: bool,
+    /// Single owned [`SeatLease`] passed from `plugged-in-agent` / `SeatService` so input
+    /// injection never acquires a competing lease.
+    pub seat_lease: Option<Arc<SeatLease>>,
+    /// When `true`, use [`NoopInjector`] instead of OS input injection (for headless tests).
+    pub use_noop_injector: bool,
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
+    pub stats: Arc<PinnedHostStats>,
+}
+
+impl fmt::Debug for PinnedHostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedHostConfig")
+            .field("remote_addr", &self.session.remote_addr())
+            .field("source", &self.source)
+            .field("allow_input", &self.allow_input)
+            .field("has_seat_lease", &self.seat_lease.is_some())
+            .field("use_noop_injector", &self.use_noop_injector)
+            .finish_non_exhaustive()
+    }
+}
+
+/// RAII guard guaranteeing the dedicated OS capture thread and internal tasks stop immediately
+/// even if `run_pinned_host_streamer` is aborted or dropped mid-stream on a static screen.
+struct HostStopGuard {
+    stop_flag: Arc<AtomicBool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for HostStopGuard {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// RAII guard guaranteeing `release_all` is unconditionally called on disconnect, error,
+/// shutdown, or task cancellation whenever `allow_input == true`.
+struct InputInjectorGuard {
+    _owned_lease: Option<SeatLease>,
+    injector: Box<dyn InputInjector>,
+    key_state: ReceiverKeyState,
+}
+
+impl Drop for InputInjectorGuard {
+    fn drop(&mut self) {
+        let _ = self.injector.release_all(&mut self.key_state);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinnedSendOutcome {
+    Sent,
+    DroppedCongested,
+    Closed,
+}
+
+async fn send_encoded_frame_pinned(
+    session: &PeerSession,
+    frame: &EncodedFrame,
+    max_dgram: usize,
+    fec_group_size: usize,
+) -> PinnedSendOutcome {
+    let mut pending = Vec::new();
+    let mut closed = false;
+    let mut dropped = false;
+
+    slice_encoded_frame_cb(frame, max_dgram, SliceConfig { fec_group_size }, |slice| {
+        if closed || dropped {
+            return;
+        }
+        if pending.is_empty() && session.datagram_send_buffer_space() >= slice.len() + 4096 {
+            if session.send_raw_datagram(slice).is_err() {
+                if session.is_closed() {
+                    closed = true;
+                } else {
+                    dropped = true;
+                }
+            }
+        } else {
+            pending.push(slice);
+        }
+    });
+
+    if closed || session.is_closed() {
+        return PinnedSendOutcome::Closed;
+    }
+    if dropped {
+        return PinnedSendOutcome::DroppedCongested;
+    }
+
+    for slice in pending {
+        let wait_deadline = Instant::now() + Duration::from_millis(50);
+        while session.datagram_send_buffer_space() < slice.len() + 4096 {
+            if session.is_closed() {
+                return PinnedSendOutcome::Closed;
+            }
+            if Instant::now() >= wait_deadline {
+                return PinnedSendOutcome::DroppedCongested;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if session.send_raw_datagram(slice).is_err() {
+            return if session.is_closed() {
+                PinnedSendOutcome::Closed
+            } else {
+                PinnedSendOutcome::DroppedCongested
+            };
+        }
+    }
+    PinnedSendOutcome::Sent
+}
+
+fn build_pinned_input_guard(
+    seat_lease: Option<&Arc<SeatLease>>,
+    use_noop_injector: bool,
+) -> Option<InputInjectorGuard> {
+    if use_noop_injector {
+        return Some(InputInjectorGuard {
+            _owned_lease: None,
+            injector: Box::new(NoopInjector),
+            key_state: ReceiverKeyState::default(),
+        });
+    }
+    if let Some(lease) = seat_lease {
+        return match plugged_in_platform::native_injector_with_lease(
+            lease.as_ref(),
+            ModifierPolicy::Physical,
+        ) {
+            Ok(injector) => Some(InputInjectorGuard {
+                _owned_lease: None,
+                injector,
+                key_state: ReceiverKeyState::default(),
+            }),
+            Err(e) => {
+                eprintln!(
+                    "[plugged-in-session] pinned host input injection unavailable ({e}); continuing video-only"
+                );
+                None
+            }
+        };
+    }
+    match SeatLease::acquire("plugged-in-screen-host") {
+        Ok(lease) => match plugged_in_platform::native_injector_with_lease(
+            &lease,
+            ModifierPolicy::Physical,
+        ) {
+            Ok(injector) => Some(InputInjectorGuard {
+                _owned_lease: Some(lease),
+                injector,
+                key_state: ReceiverKeyState::default(),
+            }),
+            Err(e) => {
+                eprintln!(
+                    "[plugged-in-session] pinned host input injection unavailable ({e}); continuing video-only"
+                );
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!(
+                "[plugged-in-session] pinned host input injection skipped ({e}); continuing video-only"
+            );
+            None
+        }
+    }
+}
+
+/// Run the single-connection mutually-pinned screen-sharing host streamer.
+///
+/// Hardware capture and HEVC encode run exclusively on a dedicated OS thread
+/// (`plugged-in-screen-host`), never blocking the Tokio runtime or KVM hot path.
+/// Exits cleanly when `cfg.shutdown` becomes `true` or `cfg.session.closed()` triggers,
+/// joining the capture thread (dropping `MacVirtualDisplay` / `LinuxScreenCastSession`
+/// cleanly) and unconditionally releasing any held keys/buttons when `allow_input == true`.
+pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), String> {
+    if *cfg.shutdown.borrow() || cfg.session.is_closed() {
+        return Ok(());
+    }
+
+    let session = cfg.session;
+    let source = cfg.source;
+    let allow_input = cfg.allow_input;
+    let stats = cfg.stats;
+
+    let max_dgram = session
+        .max_datagram_size()
+        .unwrap_or(PINNED_MTU_CLAMP)
+        .min(PINNED_MTU_CLAMP);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let manual_kf_flag = Arc::new(AtomicBool::new(false));
+    let abr = Arc::new(std::sync::Mutex::new(LiveVideoAbr::new(
+        1, 20_000, 750, 35_000,
+    )));
+    stats.bitrate_kbps.store(20_000, Ordering::Release);
+
+    let (internal_shutdown_tx, internal_shutdown_rx) = tokio::sync::watch::channel(false);
+    let _host_stop_guard = HostStopGuard {
+        stop_flag: Arc::clone(&stop_flag),
+        shutdown_tx: internal_shutdown_tx.clone(),
+    };
+    let first_viewer_activity = Arc::new(tokio::sync::Notify::new());
+
+    // Async control/feedback + optional input-injection reader on the SAME PeerSession.
+    let ctrl_session = session.clone();
+    let ctrl_abr = Arc::clone(&abr);
+    let ctrl_kf = Arc::clone(&manual_kf_flag);
+    let ctrl_stats = Arc::clone(&stats);
+    let mut ctrl_shutdown_rx = internal_shutdown_rx.clone();
+    let ctrl_lease = cfg.seat_lease;
+    let ctrl_noop = cfg.use_noop_injector;
+    let ctrl_first_rx = Arc::clone(&first_viewer_activity);
+
+    let ctrl_task = tokio::spawn(async move {
+        // NEVER instantiate an injector when allow_input == false.
+        // Build injector off-thread with a bounded timeout so Linux portal prompts never stall
+        // Tokio workers shared with KVM.
+        let mut input_guard = if allow_input {
+            match tokio::time::timeout(
+                PINNED_INJECTOR_INIT_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    build_pinned_input_guard(ctrl_lease.as_ref(), ctrl_noop)
+                }),
+            )
+            .await
+            {
+                Ok(Ok(guard)) => guard,
+                Ok(Err(_)) | Err(_) => {
+                    eprintln!(
+                        "[plugged-in-session] pinned host injector init timed out; continuing video-only"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut seq_window = SeqWindow::new();
+        let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
+        deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            let dgram = tokio::select! {
+                biased;
+                changed = ctrl_shutdown_rx.changed() => {
+                    if changed.is_err() || *ctrl_shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                _ = deadman_tick.tick() => {
+                    if let Some(ref mut guard) = input_guard {
+                        let now_us = now_monotonic_us();
+                        let injector = &mut guard.injector;
+                        let mut released = 0u64;
+                        guard.key_state.check_deadman(now_us, PINNED_DEADMAN_TIMEOUT_US, |tr| {
+                            let ev = match tr {
+                                KeyTransition::KeyUp(k) => InputEvent::new(
+                                    0,
+                                    now_us,
+                                    InputKind::KeyUp,
+                                    u16::from(k),
+                                    0,
+                                    0,
+                                ),
+                                KeyTransition::ButtonUp(b) => InputEvent::new(
+                                    0,
+                                    now_us,
+                                    InputKind::MouseButton,
+                                    u16::from(b),
+                                    0,
+                                    0,
+                                ),
+                                KeyTransition::KeyDown(_) | KeyTransition::ButtonDown(_) => return,
+                            };
+                            if injector.inject(&ev).is_ok() {
+                                released += 1;
+                            }
+                        });
+                        if released > 0 {
+                            ctrl_stats.injected_events.fetch_add(released, Ordering::Release);
+                        }
+                    }
+                    continue;
+                }
+                res = ctrl_session.recv_raw_datagram() => match res {
+                    Ok(d) => d,
+                    Err(_) => break,
+                }
+            };
+
+            let rx_us = now_monotonic_us();
+            if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
+                ctrl_stats
+                    .control_packets_rx
+                    .fetch_add(1, Ordering::Release);
+                ctrl_first_rx.notify_waiters();
+                if let Some(ref mut guard) = input_guard {
+                    guard.key_state.on_keepalive(rx_us);
+                }
+                let mut reply = [0u8; 20];
+                reply[0..4].copy_from_slice(&MAGIC_CLKR);
+                reply[4..12].copy_from_slice(&dgram[4..12]);
+                reply[12..20].copy_from_slice(&rx_us.to_le_bytes());
+                let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&reply));
+            } else if dgram.len() >= 4 && dgram[0..4] == MAGIC_SYNC {
+                ctrl_stats
+                    .control_packets_rx
+                    .fetch_add(1, Ordering::Release);
+                ctrl_first_rx.notify_waiters();
+                if let Some(ref mut guard) = input_guard {
+                    guard.key_state.on_keepalive(rx_us);
+                }
+                let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&MAGIC_SYNC));
+            } else if dgram.len() >= 4 && dgram[0..4] == MAGIC_RDY0 {
+                ctrl_stats
+                    .control_packets_rx
+                    .fetch_add(1, Ordering::Release);
+                ctrl_first_rx.notify_waiters();
+                if let Some(ref mut guard) = input_guard {
+                    guard.key_state.on_keepalive(rx_us);
+                }
+                ctrl_kf.store(true, Ordering::SeqCst);
+            } else if dgram.len() > 4
+                && dgram[0..4] == MAGIC_VACK
+                && let Ok(ControlMessage::VideoAck(ack)) = ControlMessage::from_bytes(&dgram[4..])
+            {
+                ctrl_stats
+                    .control_packets_rx
+                    .fetch_add(1, Ordering::Release);
+                ctrl_first_rx.notify_waiters();
+                if let Some(ref mut guard) = input_guard {
+                    guard.key_state.on_keepalive(rx_us);
+                }
+                let ce = ctrl_session.stats().path.congestion_events;
+                if let Ok(mut a) = ctrl_abr.lock() {
+                    a.set_quic_congestion_events(ce);
+                    let _ = a.on_video_ack(
+                        rx_us,
+                        ack.stream_gen,
+                        ack.ack_seq,
+                        ack.last_decoded_frame,
+                        ack.frames_fec_recovered,
+                        ack.frames_dropped,
+                        ack.needs_keyframe,
+                        ack.echo_probe_us,
+                        ack.receiver_hold_us,
+                    );
+                }
+            } else if allow_input
+                && dgram.len() == PINNED_INPUT_WIRE_LEN
+                && dgram[0..4] == MAGIC_PIIN
+                && let Some(ev) = InputEvent::decode(&dgram[4..])
+            {
+                ctrl_stats
+                    .control_packets_rx
+                    .fetch_add(1, Ordering::Release);
+                ctrl_first_rx.notify_waiters();
+                if let Some(ref mut guard) = input_guard {
+                    guard.key_state.on_keepalive(rx_us);
+                    if ev.kind == InputKind::ReleaseAll {
+                        let _ = guard.injector.release_all(&mut guard.key_state);
+                    } else if ev.seq == 0 || seq_window.mark_seen(ev.seq) {
+                        let should_inject = match ev.kind {
+                            InputKind::KeyDown => {
+                                guard.key_state.on_key_down(ev.code as u8, rx_us).is_some()
+                            }
+                            InputKind::KeyUp => {
+                                guard.key_state.on_key_up(ev.code as u8, rx_us).is_some()
+                            }
+                            InputKind::MouseButton => guard
+                                .key_state
+                                .on_button(ev.code as u8, ev.val_a != 0, rx_us)
+                                .is_some(),
+                            _ => true,
+                        };
+                        if should_inject && guard.injector.inject(&ev).is_ok() {
+                            ctrl_stats.injected_events.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                }
+            }
+        }
+        // Explicitly drop `input_guard` (its Drop impl unconditionally calls `release_all`).
+        drop(input_guard);
+    });
+
+    // Gate encoder/virtual-display creation on the first viewer datagram so Happy-Eyeballs losing
+    // legs and idle placeholder connections never create/destroy a virtual display or spin capture.
+    if stats.control_packets_rx() == 0 {
+        let notified = first_viewer_activity.notified();
+        tokio::pin!(notified);
+        if stats.control_packets_rx() == 0 {
+            let active = tokio::select! {
+                biased;
+                changed = cfg.shutdown.changed() => {
+                    let _ = changed;
+                    false
+                }
+                _ = session.closed() => false,
+                () = notified => true,
+            };
+            if !active {
+                stop_flag.store(true, Ordering::SeqCst);
+                let _ = internal_shutdown_tx.send(true);
+                let mut ctrl_handle = ctrl_task;
+                if tokio::time::timeout(Duration::from_millis(500), &mut ctrl_handle)
+                    .await
+                    .is_err()
+                {
+                    ctrl_handle.abort();
+                    let _ = ctrl_handle.await;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // 120 Hz hardware cursor sender (`PICR`) on macOS over the same PeerSession.
+    #[cfg(target_os = "macos")]
+    let cursor_task = {
+        let cur_session = session.clone();
+        let cur_stop = Arc::clone(&stop_flag);
+        let mut cur_shutdown_rx = internal_shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut cursor_seq: u32 = 0;
+            let mut last_sent: Option<(u16, u16, bool)> = None;
+            let mut tick = tokio::time::interval(Duration::from_micros(8_333));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while !cur_stop.load(Ordering::Relaxed) {
+                tokio::select! {
+                    biased;
+                    changed = cur_shutdown_rx.changed() => {
+                        if changed.is_err() || *cur_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let bounds = plugged_in_platform::macos::main_display_bounds();
+                        let Some((cx, cy)) = plugged_in_platform::macos::current_cursor_pos() else {
+                            continue;
+                        };
+                        if bounds.width <= 1.0 || bounds.height <= 1.0 {
+                            continue;
+                        }
+                        let nx = ((cx - bounds.x) / bounds.width).clamp(0.0, 1.0) as f32;
+                        let ny = ((cy - bounds.y) / bounds.height).clamp(0.0, 1.0) as f32;
+                        let visible = plugged_in_platform::macos::is_cursor_visible();
+                        let qx = (nx * 65535.0).round() as u16;
+                        let qy = (ny * 65535.0).round() as u16;
+                        if last_sent == Some((qx, qy, visible)) {
+                            continue;
+                        }
+                        last_sent = Some((qx, qy, visible));
+                        cursor_seq = cursor_seq.wrapping_add(1);
+                        let pkt = CursorDatagram::from_norm(1, 1, cursor_seq, 1, visible, nx, ny)
+                            .encode();
+                        if cur_session
+                            .send_raw_datagram(Bytes::copy_from_slice(&pkt))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(EncodedFrame, usize)>(2);
+    let (err_tx, mut err_rx) = tokio::sync::oneshot::channel::<String>();
+
+    let enc_abr = Arc::clone(&abr);
+    let enc_kf = Arc::clone(&manual_kf_flag);
+    let enc_stop = Arc::clone(&stop_flag);
+    let enc_stats = Arc::clone(&stats);
+
+    let enc_thread = match std::thread::Builder::new()
+        .name("plugged-in-screen-host".into())
+        .spawn(move || {
+            if let Err(err) = run_pinned_blocking_encoder(
+                source, frame_tx, enc_abr, enc_kf, enc_stop, enc_stats,
+            ) {
+                let _ = err_tx.send(err);
+            }
+        }) {
+        Ok(t) => t,
+        Err(e) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            let _ = internal_shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_millis(500), ctrl_task).await;
+            #[cfg(target_os = "macos")]
+            let _ = tokio::time::timeout(Duration::from_millis(500), cursor_task).await;
+            return Err(format!("failed to spawn plugged-in-screen-host thread: {e}"));
+        }
+    };
+
+    let mut shutdown_requested = false;
+    loop {
+        tokio::select! {
+            biased;
+            changed = cfg.shutdown.changed() => {
+                if changed.is_err() || *cfg.shutdown.borrow() {
+                    shutdown_requested = true;
+                    break;
+                }
+            }
+            _ = session.closed() => {
+                break;
+            }
+            maybe_frame = frame_rx.recv() => {
+                match maybe_frame {
+                    Some((ef, fec_group)) => {
+                        let send_us = now_monotonic_us();
+                        if let Ok(mut a) = abr.lock() {
+                            a.note_frame_sent(send_us);
+                            if ef.is_keyframe {
+                                a.note_keyframe_sent(send_us, ef.frame_id);
+                            }
+                        }
+                        match send_encoded_frame_pinned(&session, &ef, max_dgram, fec_group).await {
+                            PinnedSendOutcome::Sent => {
+                                if ef.frame_id > 0 {
+                                    stats.frames_sent.fetch_add(1, Ordering::Release);
+                                    stats.width.store(ef.width, Ordering::Release);
+                                    stats.height.store(ef.height, Ordering::Release);
+                                }
+                            }
+                            PinnedSendOutcome::DroppedCongested => {}
+                            PinnedSendOutcome::Closed => break,
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    // Stop capture thread cleanly and wake any blocked `frame_tx.blocking_send`.
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = internal_shutdown_tx.send(true);
+    drop(frame_rx);
+
+    // Wait for control task so InputInjectorGuard::drop runs deterministically.
+    let mut ctrl_handle = ctrl_task;
+    if tokio::time::timeout(Duration::from_millis(500), &mut ctrl_handle)
+        .await
+        .is_err()
+    {
+        ctrl_handle.abort();
+        let _ = ctrl_handle.await;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cursor_handle = cursor_task;
+        if tokio::time::timeout(Duration::from_millis(500), &mut cursor_handle)
+            .await
+            .is_err()
+        {
+            cursor_handle.abort();
+            let _ = cursor_handle.await;
+        }
+    }
+
+    // Join the dedicated OS capture/encode thread off the Tokio worker pool so
+    // `MacVirtualDisplay` / `MacScreenCapturer` / `LinuxVaapiHevcEncoder` drop cleanly.
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = enc_thread.join();
+    })
+    .await;
+
+    if !shutdown_requested
+        && let Ok(err) = err_rx.try_recv()
+    {
+        return Err(err);
+    }
+    Ok(())
+}
