@@ -3496,7 +3496,7 @@ mod tests {
         let mouse = InputEvent::new(5, 0, InputKind::MouseAbs, 0, 32_768, 32_768);
         ctrl.send_raw_datagram(piin(&mouse).into())
             .expect("PIIN MouseAbs");
-        let release = InputEvent::new(0, 0, InputKind::ReleaseAll, 0, 0, 0);
+        let release = InputEvent::new(6, 0, InputKind::ReleaseAll, 0, 0, 0);
         ctrl.send_raw_datagram(piin(&release).into())
             .expect("PIIN ReleaseAll");
         ctrl.send_raw_datagram(clkp().into()).expect("CLKP");
