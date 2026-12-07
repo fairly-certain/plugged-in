@@ -13,6 +13,7 @@ mod kvm;
 mod kvm_e2e;
 mod netem;
 mod oracles;
+mod session_e2e;
 mod sim_gen;
 mod trace;
 #[cfg(feature = "gpu-bench")]
@@ -1773,9 +1774,20 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        "session-e2e" => match session_e2e::run_session_e2e_cli(&args[2..]) {
+            Ok(code) => {
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            Err(err) => {
+                eprintln!("session-e2e failed: {err}");
+                std::process::exit(2);
+            }
+        },
         other => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|fuzz-netem|record-trace|replay-trace|export-dataset|analyze-trace|video-e2e|video-serve|video-send|suite]");
+            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|fuzz-netem|record-trace|replay-trace|export-dataset|analyze-trace|session-e2e|video-e2e|video-serve|video-send|suite]");
             std::process::exit(2);
         }
     }

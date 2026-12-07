@@ -55,6 +55,9 @@ const MAGIC_VACK: [u8; 4] = *b"VACK";
 /// `EXTM` and continue receiving legacy frames without breakage.
 const MAGIC_EXTM: [u8; 4] = *b"EXTM";
 const MAX_HOLD_US: u32 = 10_000_000;
+/// Minimum interval between prompt decoded-frame `VACK` datagrams (12 ms => up to ~60-83 Hz
+/// live ABR feedback cadence, with the 50 ms `ack_tick` acting as the idle fallback timer).
+const PROMPT_VACK_MIN_INTERVAL_US: u64 = 12_000;
 /// Maximum safe QUIC media datagram payload over Tailscale's 1280 B IPv6/WireGuard floor.
 const TAILSCALE_SAFE_MAX_DGRAM: usize = 1162;
 
@@ -579,9 +582,15 @@ struct ActiveHostTask {
 }
 
 impl ActiveHostTask {
-    fn stop(self) {
+    async fn stop_graceful(self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        self.join.abort();
+        let mut join = self.join;
+        if tokio::time::timeout(Duration::from_millis(150), &mut join)
+            .await
+            .is_err()
+        {
+            join.abort();
+        }
     }
 }
 
@@ -858,7 +867,7 @@ async fn run_session(
                 }
                 SessionCommand::StartHost { target, source } => {
                     if let Some(prev) = active_host.take() {
-                        prev.stop();
+                        prev.stop_graceful().await;
                     }
                     active_host = Some(spawn_host_task(
                         HostEndpointMode::Dial(target),
@@ -873,7 +882,7 @@ async fn run_session(
                 }
                 SessionCommand::StopHost => {
                     if let Some(prev) = active_host.take() {
-                        prev.stop();
+                        prev.stop_graceful().await;
                     }
                     cmd_host.on_host_state(
                         false,
@@ -957,7 +966,7 @@ async fn run_session(
                 SessionCommand::Shutdown => {
                     let _ = release_all_tx.send(());
                     if let Some(prev) = active_host.take() {
-                        prev.stop();
+                        prev.stop_graceful().await;
                     }
                     cmd_stop.store(true, Ordering::SeqCst);
                     cmd_shutdown.notify_waiters();
@@ -966,7 +975,7 @@ async fn run_session(
             }
         }
         if let Some(prev) = active_host.take() {
-            prev.stop();
+            prev.stop_graceful().await;
         }
     });
 
@@ -998,6 +1007,64 @@ fn encode_vack_datagram(ack: &VideoAckData) -> Option<Bytes> {
     out.extend_from_slice(&MAGIC_VACK);
     out.extend_from_slice(&payload);
     Some(Bytes::from(out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_send_vack(
+    ctrl_for_ack: &PeerSession,
+    reassembler: &FrameReassembler,
+    manual_keyframe_req: &mut bool,
+    ack_seq: &mut u32,
+    last_vack_sent_us: &mut u64,
+    last_decoded_frame: u32,
+    last_presented_frame: u32,
+    last_probe_ts_us: u64,
+    last_probe_rx_us: u64,
+    win_bytes: u64,
+    last_hud: Instant,
+    min_interval_us: u64,
+) -> bool {
+    let stats = reassembler.stats();
+    let needs_kf = reassembler.needs_keyframe() || *manual_keyframe_req;
+    if last_probe_rx_us == 0 && !needs_kf {
+        return false;
+    }
+    let now_us = now_monotonic_us();
+    if min_interval_us > 0
+        && *last_vack_sent_us > 0
+        && now_us.saturating_sub(*last_vack_sent_us) < min_interval_us
+    {
+        return false;
+    }
+    *manual_keyframe_req = false;
+    *ack_seq = ack_seq.wrapping_add(1);
+    *last_vack_sent_us = now_us;
+    let hold_us = if last_probe_rx_us > 0 {
+        now_us
+            .saturating_sub(last_probe_rx_us)
+            .min(u64::from(MAX_HOLD_US)) as u32
+    } else {
+        0
+    };
+    let ack = VideoAckData {
+        stream_gen: 1,
+        ack_seq: *ack_seq,
+        last_decoded_frame,
+        last_presented_frame,
+        frames_fec_recovered: stats.frames_fec_recovered as u32,
+        frames_dropped: stats.frames_dropped_incomplete as u32,
+        needs_keyframe: needs_kf,
+        echo_probe_us: last_probe_ts_us,
+        receiver_hold_us: hold_us,
+        active_bitrate_kbps: ((win_bytes as f64 * 8.0)
+            / last_hud.elapsed().as_secs_f64().max(0.05)
+            / 1000.0) as u32,
+    };
+    if let Some(pkt) = encode_vack_datagram(&ack) {
+        let _ = ctrl_for_ack.send_raw_datagram(pkt);
+        return true;
+    }
+    false
 }
 
 fn send_redundant_release_all(ctrl: &PeerSession) {
@@ -1244,7 +1311,8 @@ fn drain_decoder_outputs(
     last_dims: &mut (u32, u32),
     prev_viewer_present_us: &mut u64,
     prev_host_capture_us: &mut u64,
-) {
+) -> bool {
+    let mut decoded_any = false;
     while let Some(res) = dec.poll() {
         match res {
             Ok(DecodedOutput::Frame {
@@ -1258,6 +1326,7 @@ fn drain_decoder_outputs(
                     dec.recycle(vf);
                     continue;
                 }
+                decoded_any = true;
                 let decode_us = vf.decode_done_us.saturating_sub(reasm_done_us);
                 *last_decoded_frame = vf.frame_id;
                 *last_dec_ms = decode_us as f64 / 1000.0;
@@ -1319,6 +1388,7 @@ fn drain_decoder_outputs(
                     pending_meta.remove(&0);
                     continue;
                 }
+                decoded_any = true;
                 let decode_us = decode_done_us.saturating_sub(reasm_done_us);
                 *last_decoded_frame = frame_id;
                 *last_dec_ms = decode_us as f64 / 1000.0;
@@ -1361,6 +1431,7 @@ fn drain_decoder_outputs(
                     pending_meta.remove(&0);
                     continue;
                 }
+                decoded_any = true;
                 let decode_us = decode_done_us.saturating_sub(reasm_done_us);
                 *last_decoded_frame = frame_id;
                 *last_dec_ms = decode_us as f64 / 1000.0;
@@ -1406,6 +1477,7 @@ fn drain_decoder_outputs(
             }
         }
     }
+    decoded_any
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1630,6 +1702,7 @@ async fn run_receiver_loop(
         let mut hud_tick = tokio::time::interval(Duration::from_millis(250));
         let mut ack_tick = tokio::time::interval(Duration::from_millis(50));
         let mut ack_seq: u32 = 0;
+        let mut last_vack_sent_us: u64 = 0;
         let mut hud_ticks: u64 = 0;
         let mut last_decoded_frame: u32 = 0;
         let mut last_presented_frame: u32 = 0;
@@ -1708,35 +1781,27 @@ async fn run_receiver_loop(
                     telemetry.emit_record_if_tracing(rec);
                 }
                 _ = ack_tick.tick() => {
-                    let stats = reassembler.stats();
-                    let needs_kf = reassembler.needs_keyframe() || manual_keyframe_req;
-                    manual_keyframe_req = false;
-                    if last_probe_rx_us == 0 && !needs_kf {
-                        continue;
-                    }
-                    ack_seq = ack_seq.wrapping_add(1);
-                    let hold_us = if last_probe_rx_us > 0 {
-                        now_monotonic_us()
-                            .saturating_sub(last_probe_rx_us)
-                            .min(u64::from(MAX_HOLD_US)) as u32
-                    } else {
+                    // 50 ms idle fallback timer: fires immediately if keyframe recovery is needed
+                    // or whenever no prompt per-frame VACK has been sent in the last ~45 ms.
+                    let min_interval = if reassembler.needs_keyframe() || manual_keyframe_req {
                         0
+                    } else {
+                        45_000
                     };
-                    let ack = VideoAckData {
-                        stream_gen: 1,
-                        ack_seq,
+                    let _ = maybe_send_vack(
+                        &ctrl_for_ack,
+                        &reassembler,
+                        &mut manual_keyframe_req,
+                        &mut ack_seq,
+                        &mut last_vack_sent_us,
                         last_decoded_frame,
                         last_presented_frame,
-                        frames_fec_recovered: stats.frames_fec_recovered as u32,
-                        frames_dropped: stats.frames_dropped_incomplete as u32,
-                        needs_keyframe: needs_kf,
-                        echo_probe_us: last_probe_ts_us,
-                        receiver_hold_us: hold_us,
-                        active_bitrate_kbps: ((win_bytes as f64 * 8.0) / last_hud.elapsed().as_secs_f64().max(0.05) / 1000.0) as u32,
-                    };
-                    if let Some(pkt) = encode_vack_datagram(&ack) {
-                        let _ = ctrl_for_ack.send_raw_datagram(pkt);
-                    }
+                        last_probe_ts_us,
+                        last_probe_rx_us,
+                        win_bytes,
+                        last_hud,
+                        min_interval,
+                    );
                 }
                 _ = hud_tick.tick() => {
                     let mut ping = [0u8; 12];
@@ -1815,8 +1880,8 @@ async fn run_receiver_loop(
                     last_hud = Instant::now();
                 }
                 _ = dec_notify.notified() => {
-                    if let Some(ref mut dec) = decoder {
-                        drain_decoder_outputs(
+                    if let Some(ref mut dec) = decoder
+                        && drain_decoder_outputs(
                             dec.as_mut(),
                             host.as_ref(),
                             telemetry.as_ref(),
@@ -1836,6 +1901,21 @@ async fn run_receiver_loop(
                             &mut last_dims,
                             &mut prev_viewer_present_us,
                             &mut prev_host_capture_us,
+                        )
+                    {
+                        let _ = maybe_send_vack(
+                            &ctrl_for_ack,
+                            &reassembler,
+                            &mut manual_keyframe_req,
+                            &mut ack_seq,
+                            &mut last_vack_sent_us,
+                            last_decoded_frame,
+                            last_presented_frame,
+                            last_probe_ts_us,
+                            last_probe_rx_us,
+                            win_bytes,
+                            last_hud,
+                            PROMPT_VACK_MIN_INTERVAL_US,
                         );
                     }
                 }
@@ -1980,7 +2060,7 @@ async fn run_receiver_loop(
                         );
                         match dec.submit(&encoded, reasm_us) {
                             Ok(()) => {
-                                drain_decoder_outputs(
+                                if drain_decoder_outputs(
                                     dec.as_mut(),
                                     host.as_ref(),
                                     telemetry.as_ref(),
@@ -2000,7 +2080,22 @@ async fn run_receiver_loop(
                                     &mut last_dims,
                                     &mut prev_viewer_present_us,
                                     &mut prev_host_capture_us,
-                                );
+                                ) {
+                                    let _ = maybe_send_vack(
+                                        &ctrl_for_ack,
+                                        &reassembler,
+                                        &mut manual_keyframe_req,
+                                        &mut ack_seq,
+                                        &mut last_vack_sent_us,
+                                        last_decoded_frame,
+                                        last_presented_frame,
+                                        last_probe_ts_us,
+                                        last_probe_rx_us,
+                                        win_bytes,
+                                        last_hud,
+                                        PROMPT_VACK_MIN_INTERVAL_US,
+                                    );
+                                }
                             }
                             Err(e) => {
                                 let msg = e.to_string();
@@ -2490,8 +2585,11 @@ async fn run_host_streamer(
             exit_reason = "Host control channel closed; stopping stream".into();
             break;
         }
-        match tokio::time::timeout(Duration::from_millis(100), frame_rx.recv()).await {
+        match tokio::time::timeout(Duration::from_millis(25), frame_rx.recv()).await {
             Ok(Some((mut ef, fec_group, enc_start_us))) => {
+                if host_stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let send_us = now_monotonic_us();
                 ef.send_ts_us = send_us;
                 let abr_kbps = if let Ok(mut a) = abr.lock() {
@@ -2644,6 +2742,9 @@ async fn run_host_streamer(
     }
 
     host_stop.store(true, Ordering::SeqCst);
+    // Allow QUIC transport a brief flush window so the final logged `FrameHost` datagrams
+    // leave the socket before `media_session` drops and sends `CONNECTION_CLOSE`.
+    tokio::time::sleep(Duration::from_millis(30)).await;
     ack_task.abort();
     kf_task.abort();
     #[cfg(target_os = "macos")]

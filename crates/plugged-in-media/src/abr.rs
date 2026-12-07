@@ -262,11 +262,36 @@ pub struct LiveAbrAction {
     pub drain_pause_ms: Option<u64>,
 }
 
+/// Idle-to-active resume grace window (250 ms) protecting the first Wi-Fi / RRC wake frames
+/// from tripping a severe ABR cliff cut.
+const IDLE_RESUME_GRACE_US: u64 = 250_000;
+/// Consecutive elevated RTT/silence samples required before `LiveVideoAbr` applies a severe
+/// zero-loss cliff cut (filters isolated single-sample beacon/jitter spikes).
+const CLIFF_CONFIRM_SAMPLES: u32 = 2;
+/// Silence threshold (ms) for `LiveVideoAbr` zero-loss fast cliff detection: sits just above
+/// one 102.4 ms 802.11 DTIM beacon sleep interval (matching `VirtualAbrV4::on_tick`'s 120 ms
+/// silence grace) so periodic 100 ms Wi-Fi power-save holds don't false-trigger a blackout cut.
+const DTIM_SILENCE_FLOOR_MS: f64 = 120.0;
+/// Window (250 ms) after a zero-loss cut during which a return to `min_rtt + 15 ms` triggers
+/// fast false-alarm bitrate recovery.
+const FALSE_ALARM_RECOVERY_WINDOW_US: u64 = 250_000;
+/// Margin above `min_rtt` considered "recovered to baseline" for fast false-alarm recovery.
+const FALSE_ALARM_RTT_MARGIN_MS: f64 = 15.0;
+/// Fraction of pre-cut bitrate restored upon fast false-alarm recovery.
+const FALSE_ALARM_RESTORE_RATIO: f64 = 0.80;
+
+#[derive(Clone, Copy, Debug)]
+struct FalseAlarmRecovery {
+    pre_cut_mbps: f64,
+    cut_at_us: u64,
+}
+
 /// Live sender-side ABR + IDR recovery coordinator wrapping [`VirtualAbrV4`].
 ///
 /// Consumes receiver `VideoAck` feedback with strict `ack_seq` anti-replay, single-use
 /// `echo_probe_us` RTT extraction (rejecting cross-clock/stale `hold >= raw`), idle-to-active
-/// silence reset, latest-value bitrate coalescing, and earliest-recovery-ID IDR latching.
+/// silence reset + 250 ms resume grace window, 2-sample DTIM cliff confirmation with fast
+/// false-alarm recovery, latest-value bitrate coalescing, and earliest-recovery-ID IDR latching.
 #[derive(Clone, Debug)]
 pub struct LiveVideoAbr {
     inner: VirtualAbrV4,
@@ -277,6 +302,12 @@ pub struct LiveVideoAbr {
     last_media_progress_us: u64,
     last_tick_us: u64,
     was_idle: bool,
+    resume_grace_until_us: u64,
+    consecutive_elevated: u32,
+    prev_fec_recovered: u32,
+    prev_live_ce: u64,
+    saw_loss_since_tick: bool,
+    pending_false_alarm: Option<FalseAlarmRecovery>,
     rtt_batch: Vec<f64>,
     prev_dropped: u32,
     keyframe_latched: bool,
@@ -305,6 +336,12 @@ impl LiveVideoAbr {
             last_media_progress_us: 0,
             last_tick_us: 0,
             was_idle: false,
+            resume_grace_until_us: 0,
+            consecutive_elevated: 0,
+            prev_fec_recovered: 0,
+            prev_live_ce: 0,
+            saw_loss_since_tick: false,
+            pending_false_alarm: None,
             rtt_batch: Vec::with_capacity(16),
             prev_dropped: 0,
             keyframe_latched: false,
@@ -352,7 +389,7 @@ impl LiveVideoAbr {
         stream_gen: u32,
         ack_seq: u32,
         last_decoded_frame: u32,
-        _frames_fec_recovered: u32,
+        frames_fec_recovered: u32,
         frames_dropped: u32,
         needs_keyframe: bool,
         echo_probe_us: u64,
@@ -369,6 +406,24 @@ impl LiveVideoAbr {
         }
         self.last_ack_seq = Some(ack_seq);
 
+        // Expire any stale false-alarm recovery window before evaluating this ACK.
+        if let Some(fa) = self.pending_false_alarm
+            && now_us.saturating_sub(fa.cut_at_us) > FALSE_ALARM_RECOVERY_WINDOW_US
+        {
+            self.pending_false_alarm = None;
+        }
+
+        let delta_drop = frames_dropped.saturating_sub(self.prev_dropped);
+        self.prev_dropped = frames_dropped;
+        let delta_fec = frames_fec_recovered.saturating_sub(self.prev_fec_recovered);
+        self.prev_fec_recovered = frames_fec_recovered;
+        let delta_ce = self.congestion_events.saturating_sub(self.prev_live_ce);
+        let genuine_loss = delta_drop > 0 || delta_fec > 0 || delta_ce > 0;
+        if genuine_loss {
+            self.saw_loss_since_tick = true;
+            self.pending_false_alarm = None;
+        }
+
         // Extract RTT ONLY when the receiver echoed a NEW sender probe timestamp and
         // `receiver_hold_us < raw_us` (never clamp to 0.0 ms!).
         let fresh_probe = echo_probe_us > 0 && echo_probe_us != self.last_echo_probe_us;
@@ -379,18 +434,13 @@ impl LiveVideoAbr {
             let hold_us = u64::from(receiver_hold_us);
             if hold_us < raw_us {
                 let net_us = raw_us - hold_us;
-                let rtt_ms = (net_us as f64) / 1_000.0;
-                self.rtt_batch.push(rtt_ms);
-                Some(rtt_ms)
+                Some((net_us as f64) / 1_000.0)
             } else {
                 None
             }
         } else {
             None
         };
-
-        let delta_drop = frames_dropped.saturating_sub(self.prev_dropped);
-        self.prev_dropped = frames_dropped;
 
         if needs_keyframe || delta_drop > 0 {
             self.keyframe_latched = true;
@@ -410,7 +460,66 @@ impl LiveVideoAbr {
             self.pending_recovery_frame_id = None;
         }
 
-        self.inner.check_fast_cliff(now_us, latest_rtt_ms, 0.0)
+        let rtt_ms = latest_rtt_ms?;
+        let min_rtt = self.inner.min_rtt();
+        let in_resume_grace = now_us < self.resume_grace_until_us;
+
+        // Fast false-alarm recovery: if a recent zero-loss cliff/silence cut was triggered by an
+        // isolated 100 ms DTIM beacon hold and RTT snaps back within `min_rtt + 15 ms` with zero
+        // loss within 250 ms, restore 80% of pre-cut bitrate and clear post-cut hold/queue state.
+        if let Some(fa) = self.pending_false_alarm
+            && !genuine_loss
+            && min_rtt.is_finite()
+            && rtt_ms <= min_rtt + FALSE_ALARM_RTT_MARGIN_MS
+        {
+            let restored = (fa.pre_cut_mbps * FALSE_ALARM_RESTORE_RATIO)
+                .clamp(self.inner.min_mbps, self.inner.max_mbps);
+            if restored > self.inner.current_mbps {
+                self.inner.current_mbps = restored;
+            }
+            self.inner.hold_until_us = now_us;
+            self.inner.ema_queue_ms = 0.0;
+            self.inner.clean_ticks = 0;
+            self.pending_false_alarm = None;
+            self.consecutive_elevated = 0;
+        }
+
+        // Suppress wake-up RTT spike pollution during the idle-to-active resume grace window.
+        if !(in_resume_grace
+            && !genuine_loss
+            && min_rtt.is_finite()
+            && rtt_ms > min_rtt + FALSE_ALARM_RTT_MARGIN_MS)
+        {
+            self.rtt_batch.push(rtt_ms);
+        }
+
+        if !min_rtt.is_finite() {
+            return None;
+        }
+        let q_inst = (rtt_ms - min_rtt - self.inner.ema_jitter_ms).max(0.0);
+        let cliff_q = (0.8 * min_rtt).max(35.0);
+
+        if q_inst > cliff_q {
+            if in_resume_grace && !genuine_loss {
+                return None;
+            }
+            self.consecutive_elevated = self.consecutive_elevated.saturating_add(1);
+            if genuine_loss || self.consecutive_elevated >= CLIFF_CONFIRM_SAMPLES {
+                let pre_cut_mbps = self.inner.current_mbps;
+                let drain = self.inner.check_fast_cliff(now_us, Some(rtt_ms), 0.0);
+                if drain.is_some() && !genuine_loss && self.inner.current_mbps < pre_cut_mbps {
+                    self.pending_false_alarm.get_or_insert(FalseAlarmRecovery {
+                        pre_cut_mbps,
+                        cut_at_us: now_us,
+                    });
+                }
+                return drain;
+            }
+            None
+        } else {
+            self.consecutive_elevated = 0;
+            None
+        }
     }
 
     /// Record that the encoder just emitted a recovery IDR with `frame_id`.
@@ -429,13 +538,27 @@ impl LiveVideoAbr {
     pub fn poll_action(&mut self, now_us: u64, is_desktop_idle: bool) -> LiveAbrAction {
         if is_desktop_idle {
             self.was_idle = true;
+            self.consecutive_elevated = 0;
         } else if self.was_idle {
-            // Leaving intentional idle: reset active silence clock so the idle duration
-            // never triggers a false blackout cut on the first active frame.
+            // Leaving intentional idle: reset active silence clock and open a 250 ms wake-up
+            // grace window so Wi-Fi/RRC wake latency on the first frame does not trip a cliff cut.
             self.was_idle = false;
             self.last_media_progress_us = now_us;
+            self.resume_grace_until_us = now_us.saturating_add(IDLE_RESUME_GRACE_US);
+            self.consecutive_elevated = 0;
         }
 
+        if let Some(fa) = self.pending_false_alarm
+            && now_us.saturating_sub(fa.cut_at_us) > FALSE_ALARM_RECOVERY_WINDOW_US
+        {
+            self.pending_false_alarm = None;
+        }
+        if self.congestion_events > self.prev_live_ce {
+            self.saw_loss_since_tick = true;
+            self.pending_false_alarm = None;
+        }
+
+        let in_resume_grace = now_us < self.resume_grace_until_us;
         let silence_ms = if is_desktop_idle || self.last_media_progress_us == 0 {
             0.0
         } else {
@@ -443,7 +566,44 @@ impl LiveVideoAbr {
         };
 
         let drain_pause_ms = if !is_desktop_idle && self.last_media_progress_us > 0 {
-            self.inner.check_fast_cliff(now_us, None, silence_ms)
+            let min_rtt = self.inner.min_rtt();
+            let cliff_silence = if min_rtt.is_finite() {
+                let base = min_rtt + (0.6 * min_rtt).max(45.0);
+                if self.saw_loss_since_tick {
+                    base
+                } else {
+                    base.max(DTIM_SILENCE_FLOOR_MS)
+                }
+            } else {
+                f64::INFINITY
+            };
+            if silence_ms > cliff_silence {
+                if in_resume_grace && !self.saw_loss_since_tick {
+                    None
+                } else {
+                    self.consecutive_elevated = self.consecutive_elevated.saturating_add(1);
+                    if self.saw_loss_since_tick
+                        || self.consecutive_elevated >= CLIFF_CONFIRM_SAMPLES
+                    {
+                        let pre_cut_mbps = self.inner.current_mbps;
+                        let drain = self.inner.check_fast_cliff(now_us, None, silence_ms);
+                        if drain.is_some()
+                            && !self.saw_loss_since_tick
+                            && self.inner.current_mbps < pre_cut_mbps
+                        {
+                            self.pending_false_alarm.get_or_insert(FalseAlarmRecovery {
+                                pre_cut_mbps,
+                                cut_at_us: now_us,
+                            });
+                        }
+                        drain
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -451,9 +611,27 @@ impl LiveVideoAbr {
         if self.last_tick_us == 0 || now_us.saturating_sub(self.last_tick_us) >= 50_000 {
             self.last_tick_us = now_us;
             let batch = std::mem::take(&mut self.rtt_batch);
-            if !is_desktop_idle || !batch.is_empty() {
+            let had_loss =
+                self.saw_loss_since_tick || self.congestion_events > self.prev_live_ce;
+            self.saw_loss_since_tick = false;
+            self.prev_live_ce = self.congestion_events;
+            if (!is_desktop_idle && !(in_resume_grace && !had_loss && batch.is_empty()))
+                || !batch.is_empty()
+            {
+                let pre_tick_mbps = self.inner.current_mbps;
+                let eff_silence = if in_resume_grace && !had_loss {
+                    0.0
+                } else {
+                    silence_ms
+                };
                 self.inner
-                    .on_tick(now_us, &batch, silence_ms, self.congestion_events);
+                    .on_tick(now_us, &batch, eff_silence, self.congestion_events);
+                if !had_loss && self.inner.current_mbps < pre_tick_mbps {
+                    self.pending_false_alarm.get_or_insert(FalseAlarmRecovery {
+                        pre_cut_mbps: pre_tick_mbps,
+                        cut_at_us: now_us,
+                    });
+                }
             }
         }
 
@@ -511,12 +689,100 @@ mod tests {
         let _ = abr.poll_action(3_360_000, false);
         assert!((abr.min_rtt_ms() - 4.0).abs() < 0.5);
 
-        // Active sudden 90 ms RTT cliff must immediately cut bitrate and emit drain pause.
-        let drain = abr.on_video_ack(3_420_000, 1, 8, 8, 0, 0, false, 3_420_000 - 90_000, 0);
-        assert!(drain.is_some());
-        let act = abr.poll_action(3_420_000, false);
+        // Wake-up RTT spike INSIDE the 250 ms idle-resume grace window must NOT trip a cliff cut!
+        let drain_grace = abr.on_video_ack(3_420_000, 1, 8, 8, 0, 0, false, 3_420_000 - 90_000, 0);
+        assert!(drain_grace.is_none());
+        let _ = abr.poll_action(3_420_000, false);
+        assert_eq!(abr.current_kbps(), before_idle);
+
+        // After the 250 ms resume grace window expires (3_316_000 + 250_000 = 3_566_000):
+        // 1st isolated 90 ms RTT sample (0 drops) waits for confirmation; 2nd consecutive elevated
+        // sample immediately cuts bitrate and emits drain pause!
+        let drain_first = abr.on_video_ack(3_600_000, 1, 9, 9, 0, 0, false, 3_600_000 - 90_000, 0);
+        assert!(drain_first.is_none());
+        let drain_second =
+            abr.on_video_ack(3_616_000, 1, 10, 10, 0, 0, false, 3_616_000 - 95_000, 0);
+        assert!(drain_second.is_some());
+        let act = abr.poll_action(3_616_000, false);
         assert!(act.set_bitrate_kbps.is_some());
         assert!(abr.current_kbps() < before_idle / 2);
+    }
+
+    #[test]
+    fn live_abr_survives_periodic_dtim_100ms_spikes_but_cuts_on_sustained_collapse() {
+        // Part A: Periodic 100 ms DTIM beacon spikes every 500 ms with 0% loss starting at 20 Mbps.
+        // Simulate 60 Hz (~16.67 ms) frame ACKs over 6 seconds (12 DTIM cycles).
+        let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        let mut ack_seq: u32 = 0;
+        let mut frame_id: u32 = 0;
+        let mut min_kbps_seen = u32::MAX;
+        let step_us: u64 = 16_667;
+
+        for tick in 1..=360u64 {
+            let now_us = tick * step_us;
+            let phase_ms = (now_us / 1_000) % 500;
+            // Warm up cleanly for first 300 ms, then apply 100 ms radio hold every 500 ms ([400..500)).
+            let in_hold = now_us >= 300_000 && phase_ms >= 400;
+            if !in_hold {
+                ack_seq += 1;
+                frame_id += 1;
+                // First ACK right after waking from hold sees the ~100 ms held probe RTT;
+                // subsequent ACKs snap right back to base 8 ms RTT with 0% loss.
+                let rtt_us = if now_us >= 500_000 && phase_ms < 25 {
+                    108_000
+                } else {
+                    8_000
+                };
+                let probe_us = now_us.saturating_sub(rtt_us);
+                abr.on_video_ack(now_us, 1, ack_seq, frame_id, 0, 0, false, probe_us, 0);
+            }
+            let _ = abr.poll_action(now_us, false);
+            if now_us >= 500_000 {
+                min_kbps_seen = min_kbps_seen.min(abr.current_kbps());
+            }
+        }
+        let end_kbps = abr.current_kbps();
+        assert!(
+            end_kbps >= 10_000,
+            "periodic 100 ms DTIM spikes with 0% loss must NOT collapse LiveVideoAbr (end={end_kbps} kbps, min_during={min_kbps_seen} kbps)"
+        );
+
+        // Part B: Real sustained capacity collapse (persistent 110 ms queue + packet drops).
+        let mut collapse_abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        let mut c_seq: u32 = 0;
+        let mut c_drops: u32 = 0;
+        for tick in 1..=120u64 {
+            let now_us = tick * step_us;
+            c_seq += 1;
+            let (rtt_us, needs_kf) = if tick <= 30 {
+                (8_000, false)
+            } else {
+                if tick.is_multiple_of(4) {
+                    c_drops += 1;
+                }
+                (110_000, c_drops > 0)
+            };
+            collapse_abr.on_video_ack(
+                now_us,
+                1,
+                c_seq,
+                c_seq,
+                0,
+                c_drops,
+                needs_kf,
+                now_us.saturating_sub(rtt_us),
+                0,
+            );
+            let _ = collapse_abr.poll_action(now_us, false);
+        }
+        let collapsed_kbps = collapse_abr.current_kbps();
+        println!(
+            "ABR DTIM test: periodic_100ms_dtim end={end_kbps} kbps (min={min_kbps_seen} kbps from 20000 kbps), sustained_collapse={collapsed_kbps} kbps"
+        );
+        assert!(
+            collapsed_kbps < 5_000,
+            "sustained capacity collapse with high queue + loss must step bitrate down sharply (got {collapsed_kbps} kbps)"
+        );
     }
 
     #[test]
