@@ -13,14 +13,14 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use plugged_in_platform::{
-    InputInjector, ModifierPolicy, NoopInjector, PlatformError, TrafficClass, native_clipboard,
-    native_display_topology, native_injector, now_monotonic_us,
+    BufferProfile, InputInjector, ModifierPolicy, NoopInjector, PlatformError, TrafficClass,
+    native_clipboard, native_display_topology, native_injector, now_monotonic_us,
 };
 use plugged_in_protocol::{
     ControlMessage, DisplayRect, DisplayTopology, Edge, EdgeBarrierConfig, INPUT_EVENT_WIRE_LEN,
     InputEvent, InputKind, KeyTransition, ReceiverKeyState, ReceiverTelemetry, SeqWindow,
 };
-use plugged_in_transport::{PathKind, PeerSession, QuicPeer, SessionRole, TransportError};
+use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -51,6 +51,8 @@ pub struct ReceiverConfig {
     /// local cursor while still running the full QUIC + `RemoteCursorTracker` + key-state loop.
     pub inject_to_os: bool,
     pub barrier_config: EdgeBarrierConfig,
+    /// When `Some`, requires mutual TLS client certificate pinning strictly matching this [`NodeId`].
+    pub expected_client_node_id: Option<NodeId>,
 }
 
 impl ReceiverConfig {
@@ -69,6 +71,7 @@ impl ReceiverConfig {
             screen_height,
             inject_to_os: true,
             barrier_config: EdgeBarrierConfig::default(),
+            expected_client_node_id: None,
         }
     }
 }
@@ -92,6 +95,11 @@ pub struct SenderConfig {
     /// bypassing receiver-side `EV_REL` pointer acceleration.
     pub source_owned_trajectory: bool,
     pub barrier_config: EdgeBarrierConfig,
+    /// When `Some`, pins the remote receiver's TLS 1.3 certificate to this [`NodeId`] on both
+    /// initial connect AND every auto-reconnect.
+    pub expected_server_node_id: Option<NodeId>,
+    /// Optional ordered fallback endpoints (e.g. Tailscale after Direct LAN).
+    pub fallback_addrs: Vec<(SocketAddr, PathKind)>,
 }
 
 impl SenderConfig {
@@ -105,6 +113,8 @@ impl SenderConfig {
             auto_reconnect: false,
             source_owned_trajectory: true,
             barrier_config: EdgeBarrierConfig::default(),
+            expected_server_node_id: None,
+            fallback_addrs: Vec::new(),
         }
     }
 }
@@ -130,14 +140,68 @@ pub struct Engine {
     snapshot: Arc<ArcSwap<EngineSnapshot>>,
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     local_addr: Option<SocketAddr>,
+    node_id: NodeId,
     task: Option<JoinHandle<Result<(), EngineError>>>,
     #[cfg(target_os = "macos")]
     mac_capture_control: Option<Arc<plugged_in_platform::macos::CaptureControl>>,
 }
 
+async fn dial_single_candidate(
+    peer: &QuicPeer,
+    addr: SocketAddr,
+    path: PathKind,
+    expected_server: Option<NodeId>,
+) -> Result<PeerSession, TransportError> {
+    if let Some(expected) = expected_server {
+        peer.connect_pinned_with_role(addr, path, SessionRole::Input, expected)
+            .await
+    } else {
+        peer.connect_with_role(addr, path, SessionRole::Input).await
+    }
+}
+
+/// Dial primary + fallback candidates with mutual pinning when `expected_server_node_id` is set.
+/// Returns `(PeerSession, winning_addr)` so Direct LAN is preferred with automatic Tailscale failover.
+async fn dial_sender_session(
+    peer: &QuicPeer,
+    cfg: &SenderConfig,
+) -> Result<(PeerSession, SocketAddr), TransportError> {
+    let mut candidates = Vec::with_capacity(1 + cfg.fallback_addrs.len());
+    candidates.push((cfg.target_addr, cfg.path));
+    for &(addr, path) in &cfg.fallback_addrs {
+        if addr != cfg.target_addr {
+            candidates.push((addr, path));
+        }
+    }
+    let mut last_err: Option<TransportError> = None;
+    let total = candidates.len();
+    for (idx, (addr, path)) in candidates.into_iter().enumerate() {
+        let per_attempt = if total > 1 && idx == 0 && path == PathKind::DirectLan {
+            Duration::from_millis(750)
+        } else {
+            Duration::from_secs(2)
+        };
+        match tokio::time::timeout(
+            per_attempt,
+            dial_single_candidate(peer, addr, path, cfg.expected_server_node_id),
+        )
+        .await
+        {
+            Ok(Ok(session)) => return Ok((session, addr)),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {
+                last_err = Some(TransportError::Config(format!(
+                    "dial candidate {addr} timed out"
+                )));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| TransportError::Config("no dial candidates provided".into())))
+}
+
 impl Engine {
     /// Spawn a receiver engine, binding its QUIC socket immediately so [`Engine::local_addr`]
-    /// is available as soon as this future resolves.
+    /// and [`Engine::node_id`] are available as soon as this future resolves.
     pub async fn spawn_receiver(
         cfg: ReceiverConfig,
         host: Arc<dyn EngineHost>,
@@ -147,12 +211,23 @@ impl Engine {
         } else {
             Box::new(NoopInjector)
         };
-        let server = QuicPeer::bind_with_traffic_class(
-            cfg.bind_addr,
-            PathKind::DirectLan,
-            TrafficClass::InteractiveVoice,
-        )?;
+        let server = if let Some(expected_client) = cfg.expected_client_node_id {
+            QuicPeer::bind_mutual_pinned(
+                cfg.bind_addr,
+                PathKind::DirectLan,
+                TrafficClass::InteractiveVoice,
+                BufferProfile::Input,
+                expected_client,
+            )?
+        } else {
+            QuicPeer::bind_with_traffic_class(
+                cfg.bind_addr,
+                PathKind::DirectLan,
+                TrafficClass::InteractiveVoice,
+            )?
+        };
         let local_addr = server.local_addr()?;
+        let node_id = server.node_id();
 
         let initial = EngineSnapshot {
             running: true,
@@ -172,71 +247,70 @@ impl Engine {
             snapshot,
             cmd_tx,
             local_addr: Some(local_addr),
+            node_id,
             task: Some(task),
             #[cfg(target_os = "macos")]
             mac_capture_control: None,
         })
     }
 
-    /// Spawn a sender engine, connecting its QUIC session (with 0-RTT when cached) and
-    /// starting native OS capture (if `cfg.capture_os == true`) before returning.
-    /// When `cfg.auto_reconnect == true`, tolerates an initially offline receiver and
-    /// automatically reconnects on disconnect while immediately restoring local focus.
+    /// Spawn a sender engine, connecting its QUIC session and starting native OS capture
+    /// (if `cfg.capture_os == true`) before returning.
     pub async fn spawn_sender(
         cfg: SenderConfig,
         host: Arc<dyn EngineHost>,
     ) -> Result<Self, EngineError> {
-        let peer = QuicPeer::bind_with_traffic_class(
-            "0.0.0.0:0".parse().unwrap(),
-            cfg.path,
-            TrafficClass::InteractiveVoice,
-        )?;
-        let local_addr = peer.local_addr()?;
+        Self::spawn_sender_with_peer(cfg, host, None).await
+    }
 
-        let initial_session = if cfg.auto_reconnect {
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                peer.connect_with_role(cfg.target_addr, cfg.path, SessionRole::Input),
-            )
-            .await
-            {
-                Ok(Ok(session)) => {
+    /// Spawn a sender engine reusing a pre-bound [`QuicPeer`] identity (so an offer's
+    /// `sender_node_id` matches the exact client certificate presented during mutual TLS).
+    pub async fn spawn_sender_with_peer(
+        cfg: SenderConfig,
+        host: Arc<dyn EngineHost>,
+        prebound_peer: Option<QuicPeer>,
+    ) -> Result<Self, EngineError> {
+        let peer = match prebound_peer {
+            Some(p) => p,
+            None => QuicPeer::bind_with_traffic_class(
+                "0.0.0.0:0".parse().unwrap(),
+                cfg.path,
+                TrafficClass::InteractiveVoice,
+            )?,
+        };
+        let local_addr = peer.local_addr()?;
+        let node_id = peer.node_id();
+
+        let (initial_session, connected_addr) = if cfg.auto_reconnect {
+            match dial_sender_session(&peer, &cfg).await {
+                Ok((session, addr)) => {
                     host.on_log(&format!(
-                        "plugged-in-core sender connected to {} (trigger_edge={:?}, remote_return_edge={:?}, capture_os={}, auto_reconnect=true)",
-                        cfg.target_addr,
+                        "plugged-in-core sender connected to {addr} (trigger_edge={:?}, remote_return_edge={:?}, capture_os={}, auto_reconnect=true, pinned={})",
                         cfg.trigger_edge,
                         opposite_edge(cfg.trigger_edge),
-                        cfg.capture_os
+                        cfg.capture_os,
+                        cfg.expected_server_node_id.is_some()
                     ));
-                    Some(session)
+                    (Some(session), Some(addr))
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     host.on_log(&format!(
                         "receiver {} not ready yet ({e}); waiting to auto-reconnect (local focus stays unlocked)",
                         cfg.target_addr
                     ));
-                    None
-                }
-                Err(_) => {
-                    host.on_log(&format!(
-                        "receiver {} timed out on initial connect; waiting to auto-reconnect (local focus stays unlocked)",
-                        cfg.target_addr
-                    ));
-                    None
+                    (None, None)
                 }
             }
         } else {
-            let session = peer
-                .connect_with_role(cfg.target_addr, cfg.path, SessionRole::Input)
-                .await?;
+            let (session, addr) = dial_sender_session(&peer, &cfg).await?;
             host.on_log(&format!(
-                "plugged-in-core sender connected to {} (trigger_edge={:?}, remote_return_edge={:?}, capture_os={})",
-                cfg.target_addr,
+                "plugged-in-core sender connected to {addr} (trigger_edge={:?}, remote_return_edge={:?}, capture_os={}, pinned={})",
                 cfg.trigger_edge,
                 opposite_edge(cfg.trigger_edge),
-                cfg.capture_os
+                cfg.capture_os,
+                cfg.expected_server_node_id.is_some()
             ));
-            Some(session)
+            (Some(session), Some(addr))
         };
 
         let connected_now = initial_session.is_some();
@@ -244,7 +318,7 @@ impl Engine {
             running: true,
             peer_connected: connected_now,
             local_addr: Some(local_addr),
-            peer_addr: connected_now.then_some(cfg.target_addr),
+            peer_addr: connected_addr,
             ..EngineSnapshot::default()
         };
         let snapshot = Arc::new(ArcSwap::from_pointee(initial.clone()));
@@ -457,6 +531,7 @@ impl Engine {
             snapshot,
             cmd_tx,
             local_addr: Some(local_addr),
+            node_id,
             task: Some(task),
             #[cfg(target_os = "macos")]
             mac_capture_control,
@@ -471,6 +546,11 @@ impl Engine {
     /// Bound local UDP socket address of the underlying QUIC endpoint.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
+    }
+
+    /// Ephemeral TLS 1.3 [`NodeId`] (SHA-256 of certificate DER) for this engine's QUIC endpoint.
+    pub const fn node_id(&self) -> NodeId {
+        self.node_id
     }
 
     /// Access the macOS [`CaptureControl`] (when running a macOS sender with `capture_os = true`)
@@ -1257,17 +1337,12 @@ async fn run_sender_supervisor(
                 if should_shutdown {
                     break;
                 }
-                match tokio::time::timeout(
-                    Duration::from_secs(2),
-                    peer.connect_with_role(cfg.target_addr, cfg.path, SessionRole::Input),
-                )
-                .await
-                {
-                    Ok(Ok(s)) => {
-                        host.on_log(&format!("  [net] reconnected to {}", cfg.target_addr));
+                match dial_sender_session(peer, cfg).await {
+                    Ok((s, addr)) => {
+                        host.on_log(&format!("  [net] reconnected to {addr}"));
                         s
                     }
-                    Ok(Err(_)) | Err(_) => continue,
+                    Err(_) => continue,
                 }
             }
         };

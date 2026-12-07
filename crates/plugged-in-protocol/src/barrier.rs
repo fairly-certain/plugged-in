@@ -1,9 +1,13 @@
 //! Universal Control-style edge barrier resistance, dead-corner exclusion,
 //! and HiDPI logical coordinate normalization.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Edge {
     Left,
+    #[default]
     Right,
     Top,
     Bottom,

@@ -144,6 +144,11 @@ pub async fn run_kvm_recv(
     screen_width: f64,
     screen_height: f64,
 ) {
+    let _lease = plugged_in_platform::SeatLease::acquire("plugged-in-bench-recv").unwrap_or_else(|e| {
+        eprintln!("Refusing to start plugged-in-bench kvm-recv while another seat owner is active: {e}");
+        eprintln!("Stop the active owner (or pass --takeover to plugged-in-agent) to avoid port/injector collisions.");
+        std::process::exit(1);
+    });
     let cfg = ReceiverConfig::new(bind_addr, policy, return_edge, screen_width, screen_height);
     let engine = Engine::spawn_receiver(cfg, Arc::new(StdoutHost))
         .await
@@ -159,6 +164,11 @@ pub async fn run_kvm_send(
     trigger_edge: Edge,
     source_owned_trajectory: bool,
 ) {
+    let _lease = plugged_in_platform::SeatLease::acquire("plugged-in-bench-send").unwrap_or_else(|e| {
+        eprintln!("Refusing to start plugged-in-bench kvm-send while another seat owner is active: {e}");
+        eprintln!("Stop the active owner (or pass --takeover to plugged-in-agent) to avoid CGEventTap collisions.");
+        std::process::exit(1);
+    });
     let mut cfg = SenderConfig::new(target_addr, path, trigger_edge);
     cfg.auto_reconnect = true;
     cfg.source_owned_trajectory = source_owned_trajectory;

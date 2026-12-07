@@ -19,7 +19,8 @@ use quinn::{
 use socket2::{Domain, Protocol, Socket, Type};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -40,6 +41,34 @@ impl NodeId {
     /// outbound connection when dialing `other` concurrently.
     pub fn wins_tie_breaker(&self, other: &Self) -> bool {
         self.0 < other.0
+    }
+
+    /// Encode all 32 bytes as a 64-character lowercase hex string for offer/answer signaling.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        let mut out = String::with_capacity(64);
+        for b in self.0 {
+            use fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    /// Decode a 64-character hex SHA-256 fingerprint back into a [`NodeId`].
+    pub fn from_hex(hex: &str) -> Result<Self, TransportError> {
+        let s = hex.trim();
+        if s.len() != 64 || !s.is_ascii() {
+            return Err(TransportError::Config(format!(
+                "invalid NodeId hex length {} (expected 64)",
+                s.len()
+            )));
+        }
+        let mut out = [0u8; 32];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
+                .map_err(|e| TransportError::Config(format!("invalid NodeId hex: {e}")))?;
+        }
+        Ok(Self(out))
     }
 }
 
@@ -250,6 +279,78 @@ impl ServerCertVerifier for PeerCertVerifier {
     }
 }
 
+/// Server-side client certificate verifier enforcing mutual TLS fingerprint pinning:
+/// rejects any client whose TLS 1.3 certificate SHA-256 does not equal `expected_client`.
+#[derive(Debug)]
+struct PeerClientCertVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    expected_client: NodeId,
+}
+
+impl ClientCertVerifier for PeerClientCertVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let actual = NodeId::from_cert_der(end_entity.as_ref());
+        if actual != self.expected_client {
+            return Err(rustls::Error::General(format!(
+                "client NodeId mismatch: expected {}, got {actual}",
+                self.expected_client
+            )));
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 fn bind_udp_socket(
     addr: SocketAddr,
     traffic_class: TrafficClass,
@@ -273,6 +374,8 @@ fn bind_udp_socket(
 pub struct QuicPeer {
     endpoint: Endpoint,
     node_id: NodeId,
+    cert_der: CertificateDer<'static>,
+    key_der_bytes: Vec<u8>,
     bind_addr: SocketAddr,
     traffic_class: TrafficClass,
     buffer_profile: BufferProfile,
@@ -310,18 +413,58 @@ impl QuicPeer {
         traffic_class: TrafficClass,
         buffer_profile: BufferProfile,
     ) -> Result<Self, TransportError> {
+        Self::bind_internal(bind_addr, server_path, traffic_class, buffer_profile, None)
+    }
+
+    /// Bind a mutually-authenticated QUIC listener that rejects any connecting client whose
+    /// TLS 1.3 certificate fingerprint does not match `expected_client`.
+    pub fn bind_mutual_pinned(
+        bind_addr: SocketAddr,
+        server_path: PathKind,
+        traffic_class: TrafficClass,
+        buffer_profile: BufferProfile,
+        expected_client: NodeId,
+    ) -> Result<Self, TransportError> {
+        Self::bind_internal(
+            bind_addr,
+            server_path,
+            traffic_class,
+            buffer_profile,
+            Some(expected_client),
+        )
+    }
+
+    fn bind_internal(
+        bind_addr: SocketAddr,
+        server_path: PathKind,
+        traffic_class: TrafficClass,
+        buffer_profile: BufferProfile,
+        expected_client: Option<NodeId>,
+    ) -> Result<Self, TransportError> {
         ensure_crypto_provider();
 
         let cert = rcgen::generate_simple_self_signed(vec!["plugged-in.local".to_string()])?;
         let cert_der = CertificateDer::from(cert.cert);
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let key_der_bytes = cert.key_pair.serialize_der();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der_bytes.clone()));
         let node_id = NodeId::from_cert_der(cert_der.as_ref());
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)?;
+        let server_builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?;
+        let mut server_tls = if let Some(expected_client) = expected_client {
+            let client_verifier = Arc::new(PeerClientCertVerifier {
+                provider: Arc::clone(&provider),
+                expected_client,
+            });
+            server_builder
+                .with_client_cert_verifier(client_verifier)
+                .with_single_cert(vec![cert_der.clone()], key_der)?
+        } else {
+            server_builder
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)?
+        };
         server_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
         // Disable 0-RTT early data: input/control messages lack application-level replay semantics.
         server_tls.max_early_data_size = 0;
@@ -343,14 +486,40 @@ impl QuicPeer {
         )?;
         let actual_addr = endpoint.local_addr()?;
 
-        let client_lan_input = Self::make_client_config(PathKind::DirectLan, SessionRole::Input, None)?;
-        let client_lan_media = Self::make_client_config(PathKind::DirectLan, SessionRole::Media, None)?;
-        let client_ts_input = Self::make_client_config(PathKind::Tailscale, SessionRole::Input, None)?;
-        let client_ts_media = Self::make_client_config(PathKind::Tailscale, SessionRole::Media, None)?;
+        let client_lan_input = Self::make_client_config(
+            PathKind::DirectLan,
+            SessionRole::Input,
+            None,
+            &cert_der,
+            &key_der_bytes,
+        )?;
+        let client_lan_media = Self::make_client_config(
+            PathKind::DirectLan,
+            SessionRole::Media,
+            None,
+            &cert_der,
+            &key_der_bytes,
+        )?;
+        let client_ts_input = Self::make_client_config(
+            PathKind::Tailscale,
+            SessionRole::Input,
+            None,
+            &cert_der,
+            &key_der_bytes,
+        )?;
+        let client_ts_media = Self::make_client_config(
+            PathKind::Tailscale,
+            SessionRole::Media,
+            None,
+            &cert_der,
+            &key_der_bytes,
+        )?;
 
         Ok(Self {
             endpoint,
             node_id,
+            cert_der,
+            key_der_bytes,
             bind_addr: actual_addr,
             traffic_class,
             buffer_profile,
@@ -370,17 +539,20 @@ impl QuicPeer {
         path: PathKind,
         role: SessionRole,
         expected_peer: Option<NodeId>,
+        cert_der: &CertificateDer<'static>,
+        key_der_bytes: &[u8],
     ) -> Result<ClientConfig, TransportError> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = Arc::new(PeerCertVerifier {
             provider: Arc::clone(&provider),
             expected_peer,
         });
+        let client_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der_bytes.to_vec()));
         let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
+            .with_client_auth_cert(vec![cert_der.clone()], client_key)?;
         client_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
         // Disable 0-RTT early data (retain TLS 1.3 1-RTT session resumption).
         client_tls.enable_early_data = false;
@@ -472,7 +644,8 @@ impl QuicPeer {
         Ok(PeerSession { conn })
     }
 
-    /// Dial a remote peer and pin its TLS certificate to an independently trusted [`NodeId`].
+    /// Dial a remote peer and pin its TLS certificate to an independently trusted [`NodeId`]
+    /// while presenting this peer's own certificate for mutual TLS authentication.
     pub async fn connect_pinned_with_role(
         &self,
         addr: SocketAddr,
@@ -480,7 +653,13 @@ impl QuicPeer {
         role: SessionRole,
         expected_peer: NodeId,
     ) -> Result<PeerSession, TransportError> {
-        let cfg = Self::make_client_config(path, role, Some(expected_peer))?;
+        let cfg = Self::make_client_config(
+            path,
+            role,
+            Some(expected_peer),
+            &self.cert_der,
+            &self.key_der_bytes,
+        )?;
         let connecting = self.endpoint.connect_with(cfg, addr, "plugged-in.local")?;
         let conn = connecting.await?;
         Ok(PeerSession { conn })
@@ -516,7 +695,7 @@ impl QuicPeer {
 }
 
 /// An active authenticated QUIC session to a single peer.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PeerSession {
     conn: Connection,
 }
@@ -999,8 +1178,7 @@ mod tests {
         let err = client
             .connect_pinned_with_role(addr, PathKind::DirectLan, SessionRole::Input, wrong_id)
             .await
-            .err()
-            .expect("mismatched pinned NodeId must be rejected");
+            .expect_err("mismatched pinned NodeId must be rejected");
         assert!(
             matches!(err, TransportError::Connection(_)),
             "expected QUIC connection rejection on NodeId mismatch, got: {err:?}"
@@ -1008,6 +1186,77 @@ mod tests {
 
         client.close();
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn quic_mutual_pinned_accepts_matching_client_and_rejects_impostor() {
+        let trusted_client =
+            QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let impostor_client =
+            QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let trusted_hex = trusted_client.node_id().to_hex();
+        let parsed_id = NodeId::from_hex(&trusted_hex).expect("hex roundtrip");
+        assert_eq!(parsed_id, trusted_client.node_id());
+
+        let server = QuicPeer::bind_mutual_pinned(
+            "127.0.0.1:0".parse().unwrap(),
+            PathKind::DirectLan,
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+            trusted_client.node_id(),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_id = server.node_id();
+
+        let srv = tokio::spawn(async move {
+            let first = server.accept().await;
+            assert!(first.is_ok(), "trusted client must be accepted");
+            if let Ok(Some(sess)) = first {
+                sess.close();
+            }
+            let second = server.accept().await;
+            assert!(
+                second.is_err(),
+                "impostor client must be rejected by server mutual TLS verifier, got {second:?}"
+            );
+        });
+
+        let ok_session = trusted_client
+            .connect_pinned_with_role(addr, PathKind::DirectLan, SessionRole::Input, server_id)
+            .await
+            .expect("mutually pinned trusted client must succeed");
+        ok_session.close();
+
+        // In TLS 1.3 QUIC, the client finishes handshake after sending its client cert and
+        // receives the server's TLS alert CONNECTION_CLOSE immediately afterward on first I/O.
+        let impostor_res = impostor_client
+            .connect_pinned_with_role(addr, PathKind::DirectLan, SessionRole::Input, server_id)
+            .await;
+        match impostor_res {
+            Err(TransportError::Connection(_)) => {}
+            Ok(sess) => {
+                let io_err = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    sess.recv_raw_datagram(),
+                )
+                .await
+                .expect("impostor session must be closed promptly by server alert")
+                .expect_err("impostor recv must fail after TLS client-cert rejection");
+                assert!(
+                    matches!(io_err, TransportError::Connection(_)),
+                    "expected Connection error on impostor session, got: {io_err:?}"
+                );
+            }
+            Err(other) => panic!("unexpected error on impostor client: {other:?}"),
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("server task completed")
+            .expect("server assertions passed");
+        trusted_client.close();
+        impostor_client.close();
     }
 
     #[tokio::test]

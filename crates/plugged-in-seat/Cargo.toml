@@ -1,0 +1,21 @@
+[package]
+name = "plugged-in-seat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Single-owner graphical seat controller and peer-UID-verified Unix socket server for plugged-in-agent."
+
+[dependencies]
+plugged-in-core = { path = "../plugged-in-core" }
+plugged-in-platform = { path = "../plugged-in-platform" }
+plugged-in-protocol = { path = "../plugged-in-protocol" }
+plugged-in-transport = { path = "../plugged-in-transport" }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+plugged-in-seat-client = { path = "../plugged-in-seat-client" }
+
+[lints]
+workspace = true

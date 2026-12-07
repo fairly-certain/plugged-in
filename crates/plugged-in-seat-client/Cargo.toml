@@ -1,0 +1,14 @@
+[package]
+name = "plugged-in-seat-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight, runtime-free Unix socket client and FakeSeat test double for plugged-in-agent."
+
+[dependencies]
+plugged-in-protocol = { path = "../plugged-in-protocol" }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

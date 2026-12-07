@@ -1,11 +1,14 @@
 //! Extensible, UI-agnostic OS permission descriptors and status report types shared across
 //! `plugged-in-platform`, `Plugged-In.app`, `Somewhere.app`, and CLI `doctor` tools.
 
+use serde::{Deserialize, Serialize};
+
 /// Typed OS-level privacy / capability permission required by Plugged-In & Somewhere features.
 ///
 /// Add new variants here as future capabilities land (e.g. `InputMonitoring`, `LocalNetwork`)
 /// so every UI shell and CLI `doctor` inherits them automatically.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PermissionKind {
     /// macOS Accessibility (`CGEventTap`/`CGEventPost`) or Linux `/dev/uinput` / RemoteDesktop EIS.
     Accessibility,
@@ -95,7 +98,8 @@ impl PermissionKind {
 }
 
 /// Live probe result for a single [`PermissionKind`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PermissionStatus {
     Granted,
     Missing,
@@ -124,7 +128,7 @@ impl PermissionStatus {
 }
 
 /// One row in a [`PermissionReport`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionEntry {
     pub kind: PermissionKind,
     /// OS-version-aware display label (e.g. `Device Control and Data Access (Accessibility)` on macOS 27+).
@@ -165,7 +169,7 @@ impl PermissionEntry {
 }
 
 /// Full cross-platform OS permission snapshot consumed by desktop apps and CLI `doctor`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionReport {
     pub os_label: String,
     /// Detected `.app` bundle path on macOS when running from a bundled app (used for Reveal in Finder & Relaunch).

@@ -8,6 +8,7 @@ pub mod net_qos;
 pub mod permissions;
 #[cfg(unix)]
 pub(crate) mod portal_token;
+pub mod seat_lease;
 pub mod traits;
 
 #[cfg(target_os = "macos")]
@@ -22,6 +23,14 @@ pub use permissions::{
     PermissionEntry, PermissionKind, PermissionReport, PermissionStatus, check_permission,
     current_app_bundle_path, detect_responsible_app, open_permission_settings, probe_permissions,
     relaunch_current_app, request_and_open_settings, reveal_current_app_in_finder,
+};
+pub use seat_lease::{
+    SeatHolderInfo, SeatLease, SeatLockError, cleanup_stale_bench_processes, ensure_private_dir,
+    seat_lock_path, seat_runtime_dir, seat_socket_path,
+};
+#[cfg(unix)]
+pub use seat_lease::{
+    bind_private_unix_listener, take_systemd_unix_listener, verify_unix_peer_uid,
 };
 pub use traits::{
     ClipboardMeta, ClipboardProvider, DisplayBounds, InputInjector, NoopInjector,
@@ -93,6 +102,14 @@ pub fn native_display_topology() -> plugged_in_protocol::DisplayTopology {
             displays: Vec::new(),
         }
     }
+}
+
+/// Create the native OS [`InputInjector`] while proving single-owner seat custody via [`SeatLease`].
+pub fn native_injector_with_lease(
+    _lease: &SeatLease,
+    policy: ModifierPolicy,
+) -> Result<Box<dyn InputInjector>, PlatformError> {
+    native_injector(policy)
 }
 
 /// Create the native OS [`InputInjector`] for the current platform.

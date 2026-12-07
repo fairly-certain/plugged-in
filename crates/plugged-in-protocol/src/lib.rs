@@ -10,6 +10,7 @@ pub mod hid;
 pub mod input;
 pub mod key_state;
 pub mod permissions;
+pub mod seat;
 
 pub use barrier::{Edge, EdgeBarrier, EdgeBarrierConfig};
 pub use control::{
@@ -19,3 +20,8 @@ pub use control::{
 pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow};
 pub use key_state::{KeyTransition, PressedKeys, ReceiverKeyState};
 pub use permissions::{PermissionEntry, PermissionKind, PermissionReport, PermissionStatus};
+pub use seat::{
+    ActiveSeatSession, CandidateAddr, CandidateKind, FormFactor, SEAT_PROTOCOL_VERSION,
+    SeatAnswer, SeatDescriptor, SeatOffer, SeatReadiness, SeatRequest, SeatResponse, SeatRole,
+    SeatSummary,
+};

@@ -8,6 +8,8 @@ license.workspace = true
 libc.workspace = true
 plugged-in-protocol = { path = "../plugged-in-protocol" }
 rtrb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -953,6 +953,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plugged-in-agent"
+version = "0.1.0"
+dependencies = [
+ "plugged-in-platform",
+ "plugged-in-seat",
+ "plugged-in-seat-client",
+ "tokio",
+]
+
+[[package]]
 name = "plugged-in-bench"
 version = "0.1.0"
 dependencies = [
@@ -1011,6 +1021,8 @@ dependencies = [
  "plugged-in-protocol",
  "reis",
  "rtrb",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -1021,6 +1033,29 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
+]
+
+[[package]]
+name = "plugged-in-seat"
+version = "0.1.0"
+dependencies = [
+ "plugged-in-core",
+ "plugged-in-platform",
+ "plugged-in-protocol",
+ "plugged-in-seat-client",
+ "plugged-in-transport",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "plugged-in-seat-client"
+version = "0.1.0"
+dependencies = [
+ "plugged-in-protocol",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

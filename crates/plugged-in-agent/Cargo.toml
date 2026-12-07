@@ -1,0 +1,15 @@
+[package]
+name = "plugged-in-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Single-owner user-session Plugged-In graphical seat agent (macOS LSUIElement LaunchAgent & Linux systemd socket-activated service)."
+
+[dependencies]
+plugged-in-platform = { path = "../plugged-in-platform" }
+plugged-in-seat = { path = "../plugged-in-seat" }
+plugged-in-seat-client = { path = "../plugged-in-seat-client" }
+tokio.workspace = true
+
+[lints]
+workspace = true
