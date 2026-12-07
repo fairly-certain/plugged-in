@@ -22,13 +22,19 @@ use quinn::{
     RecvStream, SendStream, ServerConfig, TransportConfig, VarInt,
 };
 use socket2::{Domain, Protocol, Socket, Type};
+use rustls::client::AlwaysResolvesClientRawPublicKeys;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
+use rustls::server::AlwaysResolvesServerRawPublicKeys;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::identity::{DeviceIdentity, is_valid_ml_dsa_65_spki_der};
+// Linked only to feature-unify `__rustls-post-quantum-test` onto quinn's `quinn-proto`
+// (exposes `HandshakeData::negotiated_key_exchange_group`; see Cargo.toml).
+use quinn_proto as _;
 use crate::traits::{
     TransportEndpoint, TransportIncoming, TransportPathStats, TransportSession, TransportStats,
     TransportUdpStats,
@@ -36,14 +42,26 @@ use crate::traits::{
 
 const ALPN_PLUGGED_IN: &[u8] = b"plugged-in/1";
 
-/// Cryptographic peer identity derived as SHA-256 of the peer's ECDSA P-256 TLS certificate DER.
+/// Cryptographic peer identity: SHA-256 over the peer's RFC 7250 `ML-DSA-65`
+/// `SubjectPublicKeyInfoDer` (pin scheme `spki-v2`, ADR-005).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub [u8; 32]);
 
+/// Constant-time (data-independent) equality for 32-byte digests (100% safe Rust).
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 impl NodeId {
-    pub fn from_cert_der(der: &[u8]) -> Self {
+    /// SHA-256 over an RFC 7250 `SubjectPublicKeyInfoDer` (`spki-v2`).
+    #[must_use]
+    pub fn from_spki_der(spki_der: &[u8]) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(der);
+        hasher.update(spki_der);
         Self(hasher.finalize().into())
     }
 
@@ -326,8 +344,8 @@ pub enum TransportError {
     Io(#[from] std::io::Error),
     #[error("TLS error: {0}")]
     Tls(#[from] rustls::Error),
-    #[error("certificate generation error: {0}")]
-    Cert(#[from] rcgen::Error),
+    #[error("identity error: {0}")]
+    Identity(String),
     #[error("QUIC connect error: {0}")]
     Connect(ConnectFailure),
     #[error("QUIC connection error: {0}")]
@@ -492,12 +510,47 @@ fn build_transport_config(path: PathKind, role: SessionRole) -> Arc<TransportCon
     Arc::new(cfg)
 }
 
-/// Self-signed peer certificate verifier that validates TLS 1.3 handshake signatures
-/// while authenticating peers via their ECDSA P-256 certificate fingerprint (`NodeId`) or
-/// Tailscale `whois` trust (rather than WebPKI CA roots).
+const RETIRED_CERT_V1: &str =
+    "pin scheme cert-v1 (X.509) is retired; spki-v2 RFC 7250 ML-DSA-65 RPK is required";
+
+fn verify_ml_dsa_65_tls13_signature(
+    provider: &rustls::crypto::CryptoProvider,
+    message: &[u8],
+    spki: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, rustls::Error> {
+    if dss.scheme != SignatureScheme::ML_DSA_65 {
+        return Err(rustls::Error::General(format!(
+            "TLS 1.3 handshake signature scheme {:?} rejected: only ML_DSA_65 is accepted",
+            dss.scheme
+        )));
+    }
+    if !is_valid_ml_dsa_65_spki_der(spki.as_ref()) {
+        return Err(rustls::Error::General(
+            "peer credential is not a valid ML-DSA-65 SubjectPublicKeyInfoDer".into(),
+        ));
+    }
+    rustls::crypto::verify_tls13_signature_with_raw_key(
+        message,
+        &SubjectPublicKeyInfoDer::from(spki.as_ref()),
+        dss,
+        &provider.signature_verification_algorithms,
+    )
+}
+
+fn tls12_disabled() -> rustls::Error {
+    rustls::Error::General("TLS 1.2 is disabled on plugged-in transport".into())
+}
+
+/// Client-side verifier for the server's RFC 7250 `ML-DSA-65` Raw Public Key.
+///
+/// Accepts only an exact `ML-DSA-65` `SubjectPublicKeyInfoDer` (X.509 certificates and chains are
+/// rejected), optionally pins it in constant time to `expected_peer` (`spki-v2`), and verifies
+/// TLS 1.3 `CertificateVerify` signatures with `ML_DSA_65` only. TLS 1.2 always fails closed.
 #[derive(Debug)]
 struct PeerCertVerifier {
     provider: Arc<rustls::crypto::CryptoProvider>,
+    pin_scheme: PinScheme,
     expected_peer: Option<NodeId>,
 }
 
@@ -505,16 +558,30 @@ impl ServerCertVerifier for PeerCertVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        if self.pin_scheme != PinScheme::SpkiDerSha256V2 {
+            return Err(rustls::Error::General(RETIRED_CERT_V1.into()));
+        }
+        if !intermediates.is_empty() {
+            return Err(rustls::Error::General(
+                "RFC 7250 RPK must not include intermediate certificates".into(),
+            ));
+        }
+        if !is_valid_ml_dsa_65_spki_der(end_entity.as_ref()) {
+            return Err(rustls::Error::General(
+                "peer credential is not a valid ML-DSA-65 SubjectPublicKeyInfoDer (X.509 certs are rejected)"
+                    .into(),
+            ));
+        }
         if let Some(expected) = self.expected_peer {
-            let actual = NodeId::from_cert_der(end_entity.as_ref());
-            if actual != expected {
+            let actual = NodeId::from_spki_der(end_entity.as_ref());
+            if !ct_eq_32(&actual.0, &expected.0) {
                 return Err(rustls::Error::General(format!(
-                    "peer NodeId mismatch: expected {expected}, got {actual}"
+                    "peer spki-v2 NodeId mismatch: expected {expected}, got {actual}"
                 )));
             }
         }
@@ -523,16 +590,11 @@ impl ServerCertVerifier for PeerCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        Err(tls12_disabled())
     }
 
     fn verify_tls13_signature(
@@ -541,18 +603,15 @@ impl ServerCertVerifier for PeerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        verify_ml_dsa_65_tls13_signature(&self.provider, message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![SignatureScheme::ML_DSA_65]
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        true
     }
 }
 
@@ -604,8 +663,13 @@ impl LateArmedPinHandle {
     }
 }
 
+/// Server-side client credential policy. Every `QuicPeer` listener requires an RFC 7250
+/// `ML-DSA-65` client RPK (rustls aborts RPK clients against `with_no_client_auth()` servers with
+/// `IncorrectCertificateTypeExtension`), so "unpinned" listeners use [`ClientPinPolicy::AnyRpk`].
 #[derive(Debug)]
 enum ClientPinPolicy {
+    /// Accept any valid `ML-DSA-65` RPK (identity is authenticated later, e.g. via Tailscale).
+    AnyRpk,
     Fixed {
         pin_scheme: PinScheme,
         expected_client: NodeId,
@@ -613,9 +677,9 @@ enum ClientPinPolicy {
     LateArmed(Arc<OnceLock<ArmedPin>>),
 }
 
-/// Server-side client certificate verifier enforcing mutual TLS fingerprint pinning:
-/// rejects any client whose TLS 1.3 certificate SHA-256 does not equal `expected_client`,
-/// and fails closed if a late-armed verifier has not yet been armed.
+/// Server-side client verifier enforcing RFC 7250 `ML-DSA-65` RPK client authentication with
+/// optional constant-time `spki-v2` pinning; fails closed when a late-armed pin is not yet armed
+/// or when the retired `cert-v1` scheme is requested.
 #[derive(Debug)]
 struct PeerClientCertVerifier {
     provider: Arc<rustls::crypto::CryptoProvider>,
@@ -623,15 +687,16 @@ struct PeerClientCertVerifier {
 }
 
 impl PeerClientCertVerifier {
-    fn resolve_expected_pin(&self) -> Result<(PinScheme, NodeId), rustls::Error> {
+    fn resolve_expected_pin(&self) -> Result<Option<(PinScheme, NodeId)>, rustls::Error> {
         match &self.policy {
+            ClientPinPolicy::AnyRpk => Ok(None),
             ClientPinPolicy::Fixed {
                 pin_scheme,
                 expected_client,
-            } => Ok((*pin_scheme, *expected_client)),
+            } => Ok(Some((*pin_scheme, *expected_client))),
             ClientPinPolicy::LateArmed(lock) => lock
                 .get()
-                .map(|p| (p.pin_scheme, p.expected_client))
+                .map(|p| Some((p.pin_scheme, p.expected_client)))
                 .ok_or_else(|| {
                     rustls::Error::General(
                         "late-armed client verifier rejected handshake before arming".into(),
@@ -657,38 +722,42 @@ impl ClientCertVerifier for PeerClientCertVerifier {
     fn verify_client_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let (pin_scheme, expected_client) = self.resolve_expected_pin()?;
-        match pin_scheme {
-            PinScheme::CertDerSha256V1 => {
-                let actual = NodeId::from_cert_der(end_entity.as_ref());
-                if actual != expected_client {
-                    return Err(rustls::Error::General(format!(
-                        "client NodeId mismatch: expected {expected_client}, got {actual}"
-                    )));
-                }
-                Ok(ClientCertVerified::assertion())
-            }
-            PinScheme::SpkiDerSha256V2 => Err(rustls::Error::General(
-                "client pin scheme spki-v2 requires RFC 7250 RPK credentials (not X.509)".into(),
-            )),
+        if !intermediates.is_empty() {
+            return Err(rustls::Error::General(
+                "RFC 7250 RPK must not include intermediate certificates".into(),
+            ));
         }
+        if !is_valid_ml_dsa_65_spki_der(end_entity.as_ref()) {
+            return Err(rustls::Error::General(
+                "client credential is not a valid ML-DSA-65 SubjectPublicKeyInfoDer (X.509 certs are rejected)"
+                    .into(),
+            ));
+        }
+        let Some((pin_scheme, expected_client)) = self.resolve_expected_pin()? else {
+            return Ok(ClientCertVerified::assertion());
+        };
+        if pin_scheme != PinScheme::SpkiDerSha256V2 {
+            return Err(rustls::Error::General(RETIRED_CERT_V1.into()));
+        }
+        let actual = NodeId::from_spki_der(end_entity.as_ref());
+        if !ct_eq_32(&actual.0, &expected_client.0) {
+            return Err(rustls::Error::General(format!(
+                "client spki-v2 NodeId mismatch: expected {expected_client}, got {actual}"
+            )));
+        }
+        Ok(ClientCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        Err(tls12_disabled())
     }
 
     fn verify_tls13_signature(
@@ -697,19 +766,67 @@ impl ClientCertVerifier for PeerClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        verify_ml_dsa_65_tls13_signature(&self.provider, message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![SignatureScheme::ML_DSA_65]
     }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+/// Production TLS 1.3-only server config: RFC 7250 `ML-DSA-65` RPK server credential, mandatory
+/// RPK client auth, `plugged-in/1` ALPN, and 0-RTT disabled.
+fn build_server_tls_config(
+    identity: &DeviceIdentity,
+    client_pin_policy: ClientPinPolicy,
+) -> Result<rustls::ServerConfig, TransportError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let certified_key = identity.certified_key(&provider)?;
+    let client_verifier = Arc::new(PeerClientCertVerifier {
+        provider: Arc::clone(&provider),
+        policy: client_pin_policy,
+    });
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(client_verifier)
+        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
+            certified_key,
+        )));
+    server_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
+    // Disable 0-RTT early data: input/control messages lack application-level replay semantics.
+    server_tls.max_early_data_size = 0;
+    Ok(server_tls)
+}
+
+/// Production TLS 1.3-only client config: RFC 7250 `ML-DSA-65` RPK client credential, RPK-only
+/// server verification (optionally pinned), `plugged-in/1` ALPN, and 0-RTT disabled.
+fn build_client_tls_config(
+    identity: &DeviceIdentity,
+    pin_scheme: PinScheme,
+    expected_peer: Option<NodeId>,
+) -> Result<rustls::ClientConfig, TransportError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let certified_key = identity.certified_key(&provider)?;
+    let verifier = Arc::new(PeerCertVerifier {
+        provider: Arc::clone(&provider),
+        pin_scheme,
+        expected_peer,
+    });
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
+            certified_key,
+        )));
+    client_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
+    // Disable 0-RTT early data (retain TLS 1.3 1-RTT session resumption).
+    client_tls.enable_early_data = false;
+    Ok(client_tls)
 }
 
 fn bind_udp_socket(
@@ -847,11 +964,12 @@ impl TransportIncoming for IncomingPeer {
 }
 
 /// Symmetric dual-role QUIC endpoint (can accept and dial peers on the same UDP port).
+///
+/// Every endpoint authenticates with a native RFC 7250 `ML-DSA-65` Raw Public Key
+/// ([`DeviceIdentity`]); private key bytes live in zeroizing memory owned by the identity.
 pub struct QuicPeer {
     endpoint: Endpoint,
-    node_id: NodeId,
-    cert_der: CertificateDer<'static>,
-    key_der_bytes: Vec<u8>,
+    identity: DeviceIdentity,
     bind_addr: SocketAddr,
     server_path: PathKind,
     traffic_class: TrafficClass,
@@ -864,18 +982,16 @@ pub struct QuicPeer {
     client_ts_media: ClientConfig,
 }
 
-impl Drop for QuicPeer {
-    fn drop(&mut self) {
-        // Best-effort zeroize of ephemeral private key material on drop (100% safe Rust).
-        self.key_der_bytes.fill(0);
-        std::hint::black_box(&self.key_der_bytes);
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+const fn role_for_profile(buffer_profile: BufferProfile) -> SessionRole {
+    match buffer_profile {
+        BufferProfile::Media => SessionRole::Media,
+        BufferProfile::Input => SessionRole::Input,
     }
 }
 
 impl QuicPeer {
-    /// Bind a client-only QUIC endpoint (no inbound server listener) with a fresh ECDSA P-256
-    /// ephemeral client certificate identity suitable for mutually-authenticated dialing.
+    /// Bind a client-only QUIC endpoint (no inbound server listener) with a fresh ephemeral
+    /// `ML-DSA-65` RPK identity suitable for mutually-authenticated dialing.
     pub fn bind_client_only(
         bind_addr: SocketAddr,
         traffic_class: TrafficClass,
@@ -886,13 +1002,14 @@ impl QuicPeer {
             PathKind::DirectLan,
             traffic_class,
             buffer_profile,
-            None,
+            ClientPinPolicy::AnyRpk,
             SessionRole::Input,
             false,
+            DeviceIdentity::generate_ml_dsa_65()?,
         )
     }
 
-    /// Bind a new symmetric QUIC endpoint with a fresh ECDSA P-256 self-signed identity.
+    /// Bind a new symmetric QUIC endpoint with a fresh ephemeral `ML-DSA-65` RPK identity.
     pub fn bind(bind_addr: SocketAddr, server_path: PathKind) -> Result<Self, TransportError> {
         Self::bind_with_traffic_class(bind_addr, server_path, TrafficClass::BestEffort)
     }
@@ -918,23 +1035,38 @@ impl QuicPeer {
         traffic_class: TrafficClass,
         buffer_profile: BufferProfile,
     ) -> Result<Self, TransportError> {
-        let role = match buffer_profile {
-            BufferProfile::Media => SessionRole::Media,
-            BufferProfile::Input => SessionRole::Input,
-        };
+        Self::bind_with_identity(
+            bind_addr,
+            server_path,
+            traffic_class,
+            buffer_profile,
+            DeviceIdentity::generate_ml_dsa_65()?,
+        )
+    }
+
+    /// Bind a symmetric QUIC endpoint presenting a caller-supplied (e.g. persisted
+    /// [`crate::IdentityStore`]) `ML-DSA-65` identity. Accepts any valid `ML-DSA-65` RPK client.
+    pub fn bind_with_identity(
+        bind_addr: SocketAddr,
+        server_path: PathKind,
+        traffic_class: TrafficClass,
+        buffer_profile: BufferProfile,
+        identity: DeviceIdentity,
+    ) -> Result<Self, TransportError> {
         Self::bind_internal(
             bind_addr,
             server_path,
             traffic_class,
             buffer_profile,
-            None,
-            role,
+            ClientPinPolicy::AnyRpk,
+            role_for_profile(buffer_profile),
             true,
+            identity,
         )
     }
 
     /// Bind a mutually-authenticated QUIC listener that rejects any connecting client whose
-    /// TLS 1.3 certificate fingerprint does not match `expected_client`.
+    /// RFC 7250 `ML-DSA-65` SPKI digest (`spki-v2`) does not match `expected_client`.
     pub fn bind_mutual_pinned(
         bind_addr: SocketAddr,
         server_path: PathKind,
@@ -942,21 +1074,37 @@ impl QuicPeer {
         buffer_profile: BufferProfile,
         expected_client: NodeId,
     ) -> Result<Self, TransportError> {
-        let role = match buffer_profile {
-            BufferProfile::Media => SessionRole::Media,
-            BufferProfile::Input => SessionRole::Input,
-        };
+        Self::bind_mutual_pinned_with_identity(
+            bind_addr,
+            server_path,
+            traffic_class,
+            buffer_profile,
+            expected_client,
+            DeviceIdentity::generate_ml_dsa_65()?,
+        )
+    }
+
+    /// [`Self::bind_mutual_pinned`] presenting a caller-supplied `ML-DSA-65` identity.
+    pub fn bind_mutual_pinned_with_identity(
+        bind_addr: SocketAddr,
+        server_path: PathKind,
+        traffic_class: TrafficClass,
+        buffer_profile: BufferProfile,
+        expected_client: NodeId,
+        identity: DeviceIdentity,
+    ) -> Result<Self, TransportError> {
         Self::bind_internal(
             bind_addr,
             server_path,
             traffic_class,
             buffer_profile,
-            Some(ClientPinPolicy::Fixed {
-                pin_scheme: PinScheme::CertDerSha256V1,
+            ClientPinPolicy::Fixed {
+                pin_scheme: PinScheme::SpkiDerSha256V2,
                 expected_client,
-            }),
-            role,
+            },
+            role_for_profile(buffer_profile),
             true,
+            identity,
         )
     }
 
@@ -966,16 +1114,13 @@ impl QuicPeer {
     /// Any incoming QUIC `Initial` / TLS handshake arriving before
     /// [`LateArmedPinHandle::arm`] is called is immediately refused (`incoming.refuse()`
     /// plus verifier fail-closed rejection) so zero unauthenticated handshakes can complete.
+    /// Arming with the retired `cert-v1` scheme fails every handshake closed.
     pub fn bind_late_armed_mutual_pinned(
         bind_addr: SocketAddr,
         server_path: PathKind,
         traffic_class: TrafficClass,
         buffer_profile: BufferProfile,
     ) -> Result<(Self, LateArmedPinHandle), TransportError> {
-        let role = match buffer_profile {
-            BufferProfile::Media => SessionRole::Media,
-            BufferProfile::Input => SessionRole::Input,
-        };
         let state = Arc::new(OnceLock::new());
         let handle = LateArmedPinHandle {
             state: Arc::clone(&state),
@@ -985,9 +1130,10 @@ impl QuicPeer {
             server_path,
             traffic_class,
             buffer_profile,
-            Some(ClientPinPolicy::LateArmed(state)),
-            role,
+            ClientPinPolicy::LateArmed(state),
+            role_for_profile(buffer_profile),
             true,
+            DeviceIdentity::generate_ml_dsa_65()?,
         )?;
         Ok((peer, handle))
     }
@@ -1001,49 +1147,26 @@ impl QuicPeer {
             .is_none_or(|gate| gate.get().is_some())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_internal(
         bind_addr: SocketAddr,
         server_path: PathKind,
         traffic_class: TrafficClass,
         buffer_profile: BufferProfile,
-        client_pin_policy: Option<ClientPinPolicy>,
+        client_pin_policy: ClientPinPolicy,
         server_role: SessionRole,
         enable_server: bool,
+        identity: DeviceIdentity,
     ) -> Result<Self, TransportError> {
         ensure_crypto_provider();
 
         let late_arm_gate = match &client_pin_policy {
-            Some(ClientPinPolicy::LateArmed(state)) => Some(Arc::clone(state)),
+            ClientPinPolicy::LateArmed(state) => Some(Arc::clone(state)),
             _ => None,
         };
 
-        let cert = rcgen::generate_simple_self_signed(vec!["plugged-in.local".to_string()])?;
-        let cert_der = CertificateDer::from(cert.cert);
-        let key_der_bytes = cert.key_pair.serialize_der();
-        let node_id = NodeId::from_cert_der(cert_der.as_ref());
-
         let server_cfg = if enable_server {
-            let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der_bytes.clone()));
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let server_builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-                .with_protocol_versions(&[&rustls::version::TLS13])?;
-            let mut server_tls = if let Some(policy) = client_pin_policy {
-                let client_verifier = Arc::new(PeerClientCertVerifier {
-                    provider: Arc::clone(&provider),
-                    policy,
-                });
-                server_builder
-                    .with_client_cert_verifier(client_verifier)
-                    .with_single_cert(vec![cert_der.clone()], key_der)?
-            } else {
-                server_builder
-                    .with_no_client_auth()
-                    .with_single_cert(vec![cert_der.clone()], key_der)?
-            };
-            server_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
-            // Disable 0-RTT early data: input/control messages lack application-level replay semantics.
-            server_tls.max_early_data_size = 0;
-
+            let server_tls = build_server_tls_config(&identity, client_pin_policy)?;
             let quic_server_tls = QuicServerConfig::try_from(server_tls)
                 .map_err(|e| TransportError::Config(e.to_string()))?;
             let mut cfg = ServerConfig::with_crypto(Arc::new(quic_server_tls));
@@ -1065,40 +1188,17 @@ impl QuicPeer {
         )?;
         let actual_addr = endpoint.local_addr()?;
 
-        let client_lan_input = Self::make_client_config(
-            PathKind::DirectLan,
-            SessionRole::Input,
-            None,
-            &cert_der,
-            &key_der_bytes,
-        )?;
-        let client_lan_media = Self::make_client_config(
-            PathKind::DirectLan,
-            SessionRole::Media,
-            None,
-            &cert_der,
-            &key_der_bytes,
-        )?;
-        let client_ts_input = Self::make_client_config(
-            PathKind::Tailscale,
-            SessionRole::Input,
-            None,
-            &cert_der,
-            &key_der_bytes,
-        )?;
-        let client_ts_media = Self::make_client_config(
-            PathKind::Tailscale,
-            SessionRole::Media,
-            None,
-            &cert_der,
-            &key_der_bytes,
-        )?;
+        let unpinned = |path, role| {
+            Self::make_client_config(path, role, PinScheme::SpkiDerSha256V2, None, &identity)
+        };
+        let client_lan_input = unpinned(PathKind::DirectLan, SessionRole::Input)?;
+        let client_lan_media = unpinned(PathKind::DirectLan, SessionRole::Media)?;
+        let client_ts_input = unpinned(PathKind::Tailscale, SessionRole::Input)?;
+        let client_ts_media = unpinned(PathKind::Tailscale, SessionRole::Media)?;
 
         Ok(Self {
             endpoint,
-            node_id,
-            cert_der,
-            key_der_bytes,
+            identity,
             bind_addr: actual_addr,
             server_path,
             traffic_class,
@@ -1119,25 +1219,11 @@ impl QuicPeer {
     fn make_client_config(
         path: PathKind,
         role: SessionRole,
+        pin_scheme: PinScheme,
         expected_peer: Option<NodeId>,
-        cert_der: &CertificateDer<'static>,
-        key_der_bytes: &[u8],
+        identity: &DeviceIdentity,
     ) -> Result<ClientConfig, TransportError> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let verifier = Arc::new(PeerCertVerifier {
-            provider: Arc::clone(&provider),
-            expected_peer,
-        });
-        let client_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der_bytes.to_vec()));
-        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_client_auth_cert(vec![cert_der.clone()], client_key)?;
-        client_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
-        // Disable 0-RTT early data (retain TLS 1.3 1-RTT session resumption).
-        client_tls.enable_early_data = false;
-
+        let client_tls = build_client_tls_config(identity, pin_scheme, expected_peer)?;
         let quic_client_tls = QuicClientConfig::try_from(client_tls)
             .map_err(|e| TransportError::Config(e.to_string()))?;
         let mut client_cfg = ClientConfig::new(Arc::new(quic_client_tls));
@@ -1145,8 +1231,27 @@ impl QuicPeer {
         Ok(client_cfg)
     }
 
+    /// SHA-256 over this endpoint's `ML-DSA-65` `SubjectPublicKeyInfoDer` (`spki-v2`).
     pub const fn node_id(&self) -> NodeId {
-        self.node_id
+        self.identity.node_id()
+    }
+
+    /// Pin scheme of this endpoint's [`NodeId`] (always `spki-v2`).
+    #[must_use]
+    pub const fn pin_scheme(&self) -> PinScheme {
+        self.identity.pin_scheme()
+    }
+
+    /// Exact 1974-byte RFC 7250 `ML-DSA-65` `SubjectPublicKeyInfoDer` presented to peers.
+    #[must_use]
+    pub fn spki_der(&self) -> &[u8] {
+        self.identity.spki_der()
+    }
+
+    /// Key generation counter of the presented identity.
+    #[must_use]
+    pub const fn rotation_epoch(&self) -> u64 {
+        self.identity.rotation_epoch()
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
@@ -1272,8 +1377,8 @@ impl QuicPeer {
         Ok(PeerSession::from_connection(conn, network_path))
     }
 
-    /// Dial a remote peer and pin its TLS certificate to an independently trusted [`NodeId`]
-    /// while presenting this peer's own certificate for mutual TLS authentication.
+    /// Dial a remote peer and pin its RFC 7250 `ML-DSA-65` SPKI to an independently trusted
+    /// [`NodeId`] (`spki-v2`) while presenting this peer's own RPK for mutual authentication.
     pub async fn connect_pinned_with_role(
         &self,
         addr: SocketAddr,
@@ -1281,12 +1386,28 @@ impl QuicPeer {
         role: SessionRole,
         expected_peer: NodeId,
     ) -> Result<PeerSession, TransportError> {
+        self.connect_pinned_with_scheme(addr, path, role, PinScheme::SpkiDerSha256V2, expected_peer)
+            .await
+    }
+
+    /// Dial a remote peer pinned to `expected_peer` under an explicit [`PinScheme`].
+    ///
+    /// Only [`PinScheme::SpkiDerSha256V2`] can succeed: the retired `cert-v1` X.509 scheme fails
+    /// closed during the handshake.
+    pub async fn connect_pinned_with_scheme(
+        &self,
+        addr: SocketAddr,
+        path: PathKind,
+        role: SessionRole,
+        pin_scheme: PinScheme,
+        expected_peer: NodeId,
+    ) -> Result<PeerSession, TransportError> {
         let cfg = Self::make_client_config(
             path,
             role,
+            pin_scheme,
             Some(expected_peer),
-            &self.cert_der,
-            &self.key_der_bytes,
+            &self.identity,
         )?;
         let connecting = self
             .endpoint
@@ -1410,6 +1531,28 @@ impl PeerSession {
 
     pub fn rtt(&self) -> Duration {
         self.conn.rtt()
+    }
+
+    /// TLS 1.3 key exchange group negotiated for this session (expected:
+    /// [`rustls::NamedGroup::X25519MLKEM768`]).
+    #[must_use]
+    pub fn negotiated_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        self.conn
+            .handshake_data()?
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .ok()
+            .map(|data| data.negotiated_key_exchange_group)
+    }
+
+    /// `spki-v2` [`NodeId`] of the peer's authenticated RFC 7250 `ML-DSA-65` Raw Public Key.
+    #[must_use]
+    pub fn peer_spki_node_id(&self) -> Option<NodeId> {
+        let certs = self
+            .conn
+            .peer_identity()?
+            .downcast::<Vec<CertificateDer<'static>>>()
+            .ok()?;
+        certs.first().map(|c| NodeId::from_spki_der(c.as_ref()))
     }
 
     pub fn max_datagram_size(&self) -> Option<usize> {
@@ -2383,17 +2526,17 @@ mod tests {
 
         // Arm the listener once ViewerSessionGrant arrives.
         arm_handle
-            .arm(PinScheme::CertDerSha256V1, trusted_client.node_id())
+            .arm(PinScheme::SpkiDerSha256V2, trusted_client.node_id())
             .expect("first arm must succeed");
         assert!(arm_handle.is_armed());
         assert_eq!(
             arm_handle.armed_pin(),
-            Some((PinScheme::CertDerSha256V1, trusted_client.node_id()))
+            Some((PinScheme::SpkiDerSha256V2, trusted_client.node_id()))
         );
         // Single-use: second arm attempt must fail closed.
         assert!(
             arm_handle
-                .arm(PinScheme::CertDerSha256V1, impostor_client.node_id())
+                .arm(PinScheme::SpkiDerSha256V2, impostor_client.node_id())
                 .is_err()
         );
 
@@ -2439,7 +2582,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_armed_spki_v2_fails_closed_against_x509_client() {
+    async fn late_armed_cert_v1_fails_closed_against_rpk_client() {
         let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
         let (server, arm_handle) = QuicPeer::bind_late_armed_mutual_pinned(
             "127.0.0.1:0".parse().unwrap(),
@@ -2448,8 +2591,9 @@ mod tests {
             BufferProfile::Input,
         )
         .unwrap();
+        // The retired X.509 `cert-v1` scheme can never match an RFC 7250 ML-DSA-65 RPK client.
         arm_handle
-            .arm(PinScheme::SpkiDerSha256V2, client.node_id())
+            .arm(PinScheme::CertDerSha256V1, client.node_id())
             .unwrap();
         let addr = server.local_addr().unwrap();
         let server_id = server.node_id();
@@ -2458,7 +2602,7 @@ mod tests {
             let res = server.accept().await;
             assert!(
                 res.is_err(),
-                "spki-v2 pin must fail closed on X.509 handshake, got {res:?}"
+                "cert-v1 pin must fail closed against an RPK client, got {res:?}"
             );
         });
 
@@ -2481,6 +2625,865 @@ mod tests {
             .await
             .expect("server task completed")
             .expect("server assertions passed");
+        client.close();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // W3-01 Slice 2: native RFC 7250 ML-DSA-65 RPK + X25519MLKEM768 end-to-end verification.
+    // ---------------------------------------------------------------------------------------
+
+    use rustls::internal::msgs::codec::{Codec, Reader};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SNI: &str = "plugged-in.local";
+
+    fn dss(scheme: SignatureScheme, sig: &[u8]) -> DigitallySignedStruct {
+        let mut enc = Vec::with_capacity(4 + sig.len());
+        enc.extend_from_slice(&u16::from(scheme).to_be_bytes());
+        enc.extend_from_slice(&u16::try_from(sig.len()).unwrap().to_be_bytes());
+        enc.extend_from_slice(sig);
+        DigitallySignedStruct::read(&mut Reader::init(&enc)).unwrap()
+    }
+
+    fn x509_fixture() -> CertificateDer<'static> {
+        CertificateDer::from(include_bytes!("testdata/x509_ecdsa_p256_selfsigned.der").to_vec())
+    }
+
+    /// Drive an in-memory rustls handshake; returns which side failed and why.
+    fn drive_tls(
+        client: &mut rustls::ClientConnection,
+        server: &mut rustls::ServerConnection,
+    ) -> Result<(), (&'static str, rustls::Error)> {
+        for _ in 0..32 {
+            let mut buf = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+            }
+            // ML-DSA-65 flights span several records: keep feeding until the buffer drains.
+            let mut rd = buf.as_slice();
+            while !rd.is_empty() {
+                server.read_tls(&mut rd).unwrap();
+                server.process_new_packets().map_err(|e| ("server", e))?;
+            }
+            let mut buf = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = buf.as_slice();
+            while !rd.is_empty() {
+                client.read_tls(&mut rd).unwrap();
+                client.process_new_packets().map_err(|e| ("client", e))?;
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+        }
+        panic!("in-memory TLS handshake did not converge");
+    }
+
+    /// Classic WebPKI-style X.509 verifier stand-in that does NOT negotiate RFC 7250 RPKs.
+    #[derive(Debug)]
+    struct X509OnlyVerifier(Arc<rustls::crypto::CryptoProvider>);
+
+    impl ServerCertVerifier for X509OnlyVerifier {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_handshake_negotiates_x25519mlkem768_and_ml_dsa_65_rpk() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (server_id, client_id) = (server.node_id(), client.node_id());
+        assert_eq!(server.spki_der().len(), 1974);
+        assert_eq!(client.spki_der().len(), ML_DSA_65_SPKI_DER_LEN_FOR_TESTS);
+        assert_eq!(server.pin_scheme(), PinScheme::SpkiDerSha256V2);
+        assert_eq!(server.rotation_epoch(), 1);
+        assert_eq!(server_id, NodeId::from_spki_der(server.spki_der()));
+
+        let srv = tokio::spawn(async move {
+            let sess = server.accept().await.unwrap().unwrap();
+            let kex = sess.negotiated_key_exchange_group();
+            let peer = sess.peer_spki_node_id();
+            let ev = sess.recv_input_datagram().await.unwrap();
+            sess.send_input_datagram(&ev).unwrap();
+            sess.closed().await;
+            (kex, peer, ev)
+        });
+
+        let sess = client
+            .connect_pinned_with_role(addr, PathKind::DirectLan, SessionRole::Input, server_id)
+            .await
+            .expect("ML-DSA-65 RPK handshake must succeed");
+        assert_eq!(
+            sess.negotiated_key_exchange_group(),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "client must negotiate hybrid PQ X25519MLKEM768"
+        );
+        assert_eq!(sess.peer_spki_node_id(), Some(server_id));
+
+        let ping = InputEvent::new(5, 4242, InputKind::Ping, 0, 9, -9);
+        sess.send_input_datagram(&ping).unwrap();
+        assert_eq!(sess.recv_input_datagram().await.unwrap(), ping);
+        sess.close();
+
+        let (srv_kex, srv_peer, srv_ev) = tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("server finished")
+            .unwrap();
+        assert_eq!(
+            srv_kex,
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "server must negotiate hybrid PQ X25519MLKEM768"
+        );
+        assert_eq!(srv_peer, Some(client_id), "server sees client's ML-DSA-65 SPKI NodeId");
+        assert_eq!(srv_ev, ping);
+        client.close();
+
+        // Cross-check with rustls' own per-connection accounting over the production configs.
+        let server_identity = DeviceIdentity::generate_ml_dsa_65().unwrap();
+        let client_identity = DeviceIdentity::generate_ml_dsa_65().unwrap();
+        let server_tls = build_server_tls_config(
+            &server_identity,
+            ClientPinPolicy::Fixed {
+                pin_scheme: PinScheme::SpkiDerSha256V2,
+                expected_client: client_identity.node_id(),
+            },
+        )
+        .unwrap();
+        let client_tls = build_client_tls_config(
+            &client_identity,
+            PinScheme::SpkiDerSha256V2,
+            Some(server_identity.node_id()),
+        )
+        .unwrap();
+        let mut c = rustls::ClientConnection::new(
+            Arc::new(client_tls),
+            ServerName::try_from(SNI).unwrap(),
+        )
+        .unwrap();
+        let mut s = rustls::ServerConnection::new(Arc::new(server_tls)).unwrap();
+        drive_tls(&mut c, &mut s).expect("in-memory RPK handshake");
+        for (side, group, version, certs) in [
+            (
+                "client",
+                c.negotiated_key_exchange_group().map(|g| g.name()),
+                c.protocol_version(),
+                c.peer_certificates().map(<[_]>::to_vec),
+            ),
+            (
+                "server",
+                s.negotiated_key_exchange_group().map(|g| g.name()),
+                s.protocol_version(),
+                s.peer_certificates().map(<[_]>::to_vec),
+            ),
+        ] {
+            assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768), "{side} kex");
+            assert_eq!(version, Some(rustls::ProtocolVersion::TLSv1_3), "{side} version");
+            let certs = certs.expect("peer RPK present");
+            assert_eq!(certs.len(), 1, "{side}: RPK carries exactly one SPKI");
+            assert_eq!(certs[0].as_ref().len(), 1974, "{side}: ML-DSA-65 SPKI length");
+        }
+        assert_eq!(
+            NodeId::from_spki_der(c.peer_certificates().unwrap()[0].as_ref()),
+            server_identity.node_id()
+        );
+        assert_eq!(
+            NodeId::from_spki_der(s.peer_certificates().unwrap()[0].as_ref()),
+            client_identity.node_id()
+        );
+    }
+
+    const ML_DSA_65_SPKI_DER_LEN_FOR_TESTS: usize = crate::identity::ML_DSA_65_SPKI_DER_LEN;
+
+    #[tokio::test]
+    async fn rpk_rejects_wrong_pin_cert_v1_scheme_and_non_rpk_x509_peer() {
+        // (a) Client dialing with the retired cert-v1 scheme fails closed (even with the right id).
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_id = server.node_id();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let srv = tokio::spawn(async move {
+            let mut results = Vec::new();
+            for _ in 0..3 {
+                results.push(server.accept().await.map(|s| s.is_some()).is_ok());
+            }
+            results
+        });
+        let err = client
+            .connect_pinned_with_scheme(
+                addr,
+                PathKind::DirectLan,
+                SessionRole::Input,
+                PinScheme::CertDerSha256V1,
+                server_id,
+            )
+            .await
+            .expect_err("cert-v1 pin must fail closed");
+        assert!(matches!(err, TransportError::Connection(_)), "{err:?}");
+        let err = client
+            .connect_pinned_with_scheme(
+                addr,
+                PathKind::DirectLan,
+                SessionRole::Input,
+                PinScheme::SpkiDerSha256V2,
+                NodeId([0xA5; 32]),
+            )
+            .await
+            .expect_err("wrong spki-v2 pin must fail closed");
+        assert!(matches!(err, TransportError::Connection(_)), "{err:?}");
+        let ok = client
+            .connect_pinned_with_scheme(
+                addr,
+                PathKind::DirectLan,
+                SessionRole::Input,
+                PinScheme::SpkiDerSha256V2,
+                server_id,
+            )
+            .await
+            .expect("correct spki-v2 pin succeeds");
+        ok.close();
+        let results = tokio::time::timeout(Duration::from_secs(3), srv)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(results, [false, false, true], "server sees two failed + one good handshake");
+        client.close();
+
+        // (b) Late-armed cert-v1: covered end-to-end by
+        //     `late_armed_cert_v1_fails_closed_against_rpk_client`.
+
+        // (c) Real rustls handshake: standard X.509 (non-RPK) client vs production server config.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_identity = DeviceIdentity::generate_ml_dsa_65().unwrap();
+        let server_tls = build_server_tls_config(&server_identity, ClientPinPolicy::AnyRpk).unwrap();
+        let mut x509_client_tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(X509OnlyVerifier(Arc::clone(&provider))))
+            .with_no_client_auth();
+        x509_client_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
+        let mut c = rustls::ClientConnection::new(
+            Arc::new(x509_client_tls),
+            ServerName::try_from(SNI).unwrap(),
+        )
+        .unwrap();
+        let mut s = rustls::ServerConnection::new(Arc::new(server_tls)).unwrap();
+        let (side, err) = drive_tls(&mut c, &mut s).expect_err("X.509 client must be rejected");
+        assert_eq!(side, "server");
+        assert_eq!(
+            err,
+            rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::IncorrectCertificateTypeExtension
+            )
+        );
+
+        // (d) Verifier units: X.509 / non-ML-DSA-65 blobs, chains, pins, schemes, TLS 1.2.
+        let id = DeviceIdentity::generate_ml_dsa_65().unwrap();
+        let other = DeviceIdentity::generate_ml_dsa_65().unwrap();
+        let spki = CertificateDer::from(id.spki_der().to_vec());
+        let x509 = x509_fixture();
+        let mut wrong_oid = id.spki_der().to_vec();
+        wrong_oid[16] = 0x11; // id-ml-dsa-44
+        let wrong_oid = CertificateDer::from(wrong_oid);
+        let name = ServerName::try_from(SNI).unwrap();
+        let now = UnixTime::now();
+
+        let sv = PeerCertVerifier {
+            provider: Arc::clone(&provider),
+            pin_scheme: PinScheme::SpkiDerSha256V2,
+            expected_peer: Some(id.node_id()),
+        };
+        assert!(sv.requires_raw_public_keys());
+        assert_eq!(sv.supported_verify_schemes(), [SignatureScheme::ML_DSA_65]);
+        assert!(sv.verify_server_cert(&spki, &[], &name, &[], now).is_ok());
+        for bad in [&x509, &wrong_oid] {
+            assert!(sv.verify_server_cert(bad, &[], &name, &[], now).is_err());
+        }
+        assert!(
+            sv.verify_server_cert(&spki, std::slice::from_ref(&spki), &name, &[], now)
+                .is_err(),
+            "RPK with intermediates"
+        );
+        let sv_other = PeerCertVerifier {
+            provider: Arc::clone(&provider),
+            pin_scheme: PinScheme::SpkiDerSha256V2,
+            expected_peer: Some(other.node_id()),
+        };
+        assert!(sv_other.verify_server_cert(&spki, &[], &name, &[], now).is_err());
+        let sv_v1 = PeerCertVerifier {
+            provider: Arc::clone(&provider),
+            pin_scheme: PinScheme::CertDerSha256V1,
+            expected_peer: None,
+        };
+        let v1_err = sv_v1
+            .verify_server_cert(&spki, &[], &name, &[], now)
+            .unwrap_err();
+        assert!(v1_err.to_string().contains("retired"), "{v1_err}");
+
+        let cv_any = PeerClientCertVerifier {
+            provider: Arc::clone(&provider),
+            policy: ClientPinPolicy::AnyRpk,
+        };
+        assert!(cv_any.requires_raw_public_keys());
+        assert!(cv_any.client_auth_mandatory() && cv_any.offer_client_auth());
+        assert_eq!(cv_any.supported_verify_schemes(), [SignatureScheme::ML_DSA_65]);
+        assert!(cv_any.verify_client_cert(&spki, &[], now).is_ok());
+        for bad in [&x509, &wrong_oid] {
+            assert!(cv_any.verify_client_cert(bad, &[], now).is_err());
+        }
+        assert!(
+            cv_any
+                .verify_client_cert(&spki, std::slice::from_ref(&spki), now)
+                .is_err()
+        );
+        for policy in [
+            ClientPinPolicy::Fixed {
+                pin_scheme: PinScheme::CertDerSha256V1,
+                expected_client: id.node_id(),
+            },
+            ClientPinPolicy::Fixed {
+                pin_scheme: PinScheme::SpkiDerSha256V2,
+                expected_client: other.node_id(),
+            },
+            ClientPinPolicy::LateArmed(Arc::new(OnceLock::new())),
+        ] {
+            let cv = PeerClientCertVerifier {
+                provider: Arc::clone(&provider),
+                policy,
+            };
+            assert!(cv.verify_client_cert(&spki, &[], now).is_err(), "{cv:?}");
+        }
+        let cv_fixed = PeerClientCertVerifier {
+            provider: Arc::clone(&provider),
+            policy: ClientPinPolicy::Fixed {
+                pin_scheme: PinScheme::SpkiDerSha256V2,
+                expected_client: id.node_id(),
+            },
+        };
+        assert!(cv_fixed.verify_client_cert(&spki, &[], now).is_ok());
+
+        // Real ML-DSA-65 CertificateVerify signatures: accepted only under ML_DSA_65 for this key.
+        let ck = id.certified_key(&provider).unwrap();
+        let msg = b"TLS 1.3, server CertificateVerify\x00transcript-hash";
+        let sig = ck
+            .key
+            .choose_scheme(&[SignatureScheme::ML_DSA_65])
+            .unwrap()
+            .sign(msg)
+            .unwrap();
+        let good = dss(SignatureScheme::ML_DSA_65, &sig);
+        let ecdsa = dss(SignatureScheme::ECDSA_NISTP256_SHA256, &sig);
+        let other_spki = CertificateDer::from(other.spki_der().to_vec());
+        assert!(sv.verify_tls13_signature(msg, &spki, &good).is_ok());
+        assert!(cv_any.verify_tls13_signature(msg, &spki, &good).is_ok());
+        assert!(sv.verify_tls13_signature(b"tampered", &spki, &good).is_err());
+        assert!(sv.verify_tls13_signature(msg, &other_spki, &good).is_err());
+        assert!(sv.verify_tls13_signature(msg, &x509, &good).is_err());
+        for v in [
+            &sv as &dyn ServerCertVerifierProbe,
+            &cv_any as &dyn ServerCertVerifierProbe,
+        ] {
+            let e = v.tls13(msg, &spki, &ecdsa).unwrap_err();
+            assert!(e.to_string().contains("ML_DSA_65"), "{e}");
+            let e = v.tls12(msg, &spki, &good).unwrap_err();
+            assert!(e.to_string().contains("TLS 1.2"), "{e}");
+        }
+    }
+
+    /// Uniform view over both verifier traits for the signature-scheme assertions above.
+    trait ServerCertVerifierProbe {
+        fn tls13(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error>;
+        fn tls12(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error>;
+    }
+
+    impl ServerCertVerifierProbe for PeerCertVerifier {
+        fn tls13(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.verify_tls13_signature(m, c, d)
+        }
+        fn tls12(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.verify_tls12_signature(m, c, d)
+        }
+    }
+
+    impl ServerCertVerifierProbe for PeerClientCertVerifier {
+        fn tls13(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.verify_tls13_signature(m, c, d)
+        }
+        fn tls12(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.verify_tls12_signature(m, c, d)
+        }
+    }
+
+    /// RFC 5246 TLS 1.2 ClientHello record: legacy_version 0x0303, ECDHE-ECDSA/RSA AES-128-GCM
+    /// suites, x25519 + ecdsa_secp256r1_sha256, ALPN `plugged-in/1`, no `supported_versions`.
+    fn raw_tls12_client_hello() -> Vec<u8> {
+        fn ext(out: &mut Vec<u8>, ty: u16, body: &[u8]) {
+            out.extend_from_slice(&ty.to_be_bytes());
+            out.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(body);
+        }
+        let mut alpn = vec![0x00, 13, 12];
+        alpn.extend_from_slice(ALPN_PLUGGED_IN);
+        let mut exts = Vec::new();
+        ext(&mut exts, 0x000a, &[0x00, 0x02, 0x00, 0x1d]); // supported_groups: x25519
+        ext(&mut exts, 0x000b, &[0x01, 0x00]); // ec_point_formats: uncompressed
+        ext(&mut exts, 0x000d, &[0x00, 0x02, 0x04, 0x03]); // signature_algorithms
+        ext(&mut exts, 0x0010, &alpn);
+
+        let mut body = vec![0x03, 0x03]; // client_version = TLS 1.2
+        body.extend_from_slice(&[0x5a; 32]); // random
+        body.push(0x00); // empty legacy_session_id
+        body.extend_from_slice(&[0x00, 0x04, 0xc0, 0x2b, 0xc0, 0x2f]); // cipher_suites
+        body.extend_from_slice(&[0x01, 0x00]); // compression_methods: null
+        body.extend_from_slice(&u16::try_from(exts.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+        let mut handshake = vec![0x01, len[1], len[2], len[3]]; // ClientHello + uint24 length
+        handshake.extend_from_slice(&body);
+        let mut record = vec![0x16, 0x03, 0x01]; // handshake record, legacy record version
+        record.extend_from_slice(&u16::try_from(handshake.len()).unwrap().to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[test]
+    fn server_tls_config_rejects_raw_tls12_client_hello() {
+        let identity = DeviceIdentity::generate_ml_dsa_65().unwrap();
+        let server_tls = build_server_tls_config(&identity, ClientPinPolicy::AnyRpk).unwrap();
+        assert_eq!(server_tls.max_early_data_size, 0);
+        let mut server = rustls::ServerConnection::new(Arc::new(server_tls)).unwrap();
+
+        let hello = raw_tls12_client_hello();
+        assert_eq!(&hello[..3], &[0x16, 0x03, 0x01]);
+        assert_eq!(&hello[9..11], &[0x03, 0x03], "ClientHello.client_version = TLS 1.2");
+        assert_eq!(server.read_tls(&mut hello.as_slice()).unwrap(), hello.len());
+        let err = server
+            .process_new_packets()
+            .expect_err("TLS 1.3-only server must reject a TLS 1.2 ClientHello");
+        assert!(
+            matches!(err, rustls::Error::PeerIncompatible(_)),
+            "expected a version incompatibility (not a parse error), got {err:?}"
+        );
+        // The server answers with a fatal TLS alert record and never reaches a handshake state.
+        let mut out = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut out).unwrap();
+        }
+        assert_eq!(out.first(), Some(&0x15), "fatal alert record expected, got {out:02x?}");
+        assert!(server.protocol_version().is_none() || !server.is_handshaking());
+    }
+
+    /// Counts TLS 1.3 tickets stored / taken by the client (proves resumption was offered).
+    #[derive(Debug)]
+    struct CountingSessionStore {
+        inner: rustls::client::ClientSessionMemoryCache,
+        inserted: AtomicUsize,
+        taken: AtomicUsize,
+    }
+
+    impl CountingSessionStore {
+        fn new() -> Self {
+            Self {
+                inner: rustls::client::ClientSessionMemoryCache::new(16),
+                inserted: AtomicUsize::new(0),
+                taken: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl rustls::client::ClientSessionStore for CountingSessionStore {
+        fn set_kx_hint(&self, n: ServerName<'static>, g: rustls::NamedGroup) {
+            self.inner.set_kx_hint(n, g);
+        }
+        fn kx_hint(&self, n: &ServerName<'_>) -> Option<rustls::NamedGroup> {
+            self.inner.kx_hint(n)
+        }
+        fn set_tls12_session(
+            &self,
+            n: ServerName<'static>,
+            v: rustls::client::Tls12ClientSessionValue,
+        ) {
+            self.inner.set_tls12_session(n, v);
+        }
+        fn tls12_session(
+            &self,
+            n: &ServerName<'_>,
+        ) -> Option<rustls::client::Tls12ClientSessionValue> {
+            self.inner.tls12_session(n)
+        }
+        fn remove_tls12_session(&self, n: &ServerName<'static>) {
+            self.inner.remove_tls12_session(n);
+        }
+        fn insert_tls13_ticket(
+            &self,
+            n: ServerName<'static>,
+            v: rustls::client::Tls13ClientSessionValue,
+        ) {
+            self.inserted.fetch_add(1, Ordering::SeqCst);
+            self.inner.insert_tls13_ticket(n, v);
+        }
+        fn take_tls13_ticket(
+            &self,
+            n: &ServerName<'static>,
+        ) -> Option<rustls::client::Tls13ClientSessionValue> {
+            let v = self.inner.take_tls13_ticket(n);
+            if v.is_some() {
+                self.taken.fetch_add(1, Ordering::SeqCst);
+            }
+            v
+        }
+    }
+
+    /// Wraps the production [`PeerCertVerifier`], counting full certificate verifications
+    /// (a resumed TLS 1.3 PSK handshake carries no server Certificate, so the count stays put).
+    #[derive(Debug)]
+    struct CountingServerVerifier {
+        inner: PeerCertVerifier,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ServerCertVerifier for CountingServerVerifier {
+        fn verify_server_cert(
+            &self,
+            e: &CertificateDer<'_>,
+            i: &[CertificateDer<'_>],
+            n: &ServerName<'_>,
+            o: &[u8],
+            t: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.verify_server_cert(e, i, n, o, t)
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.inner.verify_tls12_signature(m, c, d)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.inner.verify_tls13_signature(m, c, d)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.inner.supported_verify_schemes()
+        }
+        fn requires_raw_public_keys(&self) -> bool {
+            self.inner.requires_raw_public_keys()
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_0rtt_early_data_disabled_and_rejected() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_id = server.node_id();
+
+        // Production configs: 0-RTT is off on both sides.
+        let server_tls = build_server_tls_config(&server.identity, ClientPinPolicy::AnyRpk).unwrap();
+        assert_eq!(server_tls.max_early_data_size, 0);
+        let client_tls = build_client_tls_config(
+            &client.identity,
+            PinScheme::SpkiDerSha256V2,
+            Some(server_id),
+        )
+        .unwrap();
+        assert!(!client_tls.enable_early_data);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                match server.accept().await {
+                    Ok(Some(sess)) => {
+                        tokio::spawn(async move {
+                            while let Ok(ev) = sess.recv_input_datagram().await {
+                                if sess.send_input_datagram(&ev).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(_) => {}
+                }
+            }
+        });
+
+        // `rogue_client_early_data = true` models a peer that wants 0-RTT: our server's tickets
+        // advertise `max_early_data_size = 0`, so it still cannot send early data.
+        for rogue_client_early_data in [false, true] {
+            let store = Arc::new(CountingSessionStore::new());
+            let full_verifications = Arc::new(AtomicUsize::new(0));
+            let mut tls = build_client_tls_config(
+                &client.identity,
+                PinScheme::SpkiDerSha256V2,
+                Some(server_id),
+            )
+            .unwrap();
+            tls.resumption = rustls::client::Resumption::store(store.clone());
+            tls.dangerous()
+                .set_certificate_verifier(Arc::new(CountingServerVerifier {
+                    inner: PeerCertVerifier {
+                        provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+                        pin_scheme: PinScheme::SpkiDerSha256V2,
+                        expected_peer: Some(server_id),
+                    },
+                    calls: Arc::clone(&full_verifications),
+                }));
+            tls.enable_early_data = rogue_client_early_data;
+            let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+            cfg.transport_config(build_transport_config(PathKind::DirectLan, SessionRole::Input));
+
+            // 1st connection: full 1-RTT handshake, then wait for the NewSessionTicket.
+            let conn1 = client
+                .endpoint
+                .connect_with(cfg.clone(), addr, SNI)
+                .unwrap()
+                .await
+                .expect("cold 1-RTT handshake");
+            let s1 = PeerSession::from_connection(conn1, NetworkPath::DirectLan);
+            let p1 = InputEvent::new(1, 10, InputKind::Ping, 0, 1, 1);
+            s1.send_input_datagram(&p1).unwrap();
+            assert_eq!(s1.recv_input_datagram().await.unwrap(), p1);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while store.inserted.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("server must issue a TLS 1.3 NewSessionTicket");
+            assert_eq!(full_verifications.load(Ordering::SeqCst), 1);
+            s1.close();
+
+            // 2nd connection: 0-RTT must be refused; the 1-RTT resumption must still succeed.
+            let connecting = client.endpoint.connect_with(cfg, addr, SNI).unwrap();
+            let connecting = match connecting.into_0rtt() {
+                Ok(_) => panic!(
+                    "0-RTT must be rejected (client enable_early_data = {rogue_client_early_data})"
+                ),
+                Err(connecting) => connecting,
+            };
+            let conn2 = connecting.await.expect("1-RTT resumption handshake");
+            assert_eq!(
+                store.taken.load(Ordering::SeqCst),
+                1,
+                "client must offer the stored resumption ticket"
+            );
+            assert_eq!(
+                full_verifications.load(Ordering::SeqCst),
+                1,
+                "resumed PSK handshake must not need a second full RPK verification"
+            );
+            let s2 = PeerSession::from_connection(conn2, NetworkPath::DirectLan);
+            assert_eq!(s2.peer_spki_node_id(), Some(server_id));
+            assert_eq!(
+                s2.negotiated_key_exchange_group(),
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            );
+            let p2 = InputEvent::new(2, 20, InputKind::Ping, 0, 2, 2);
+            s2.send_input_datagram(&p2).unwrap();
+            assert_eq!(s2.recv_input_datagram().await.unwrap(), p2);
+            s2.close();
+        }
+
+        client.close();
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_identity_store_reload_and_rotation_over_real_quic_handshake() {
+        use crate::identity::tests::fs_fixture::ScratchDir;
+        use crate::{FileIdentityStore, IdentityStore};
+
+        let scratch = ScratchDir::new("quic");
+        let server_dir = scratch.path().join("server");
+        let client_dir = scratch.path().join("client");
+
+        // First "process": mint and persist both identities; the client pins the server NodeId.
+        let pinned_server_id = FileIdentityStore::new(server_dir.clone())
+            .load_or_generate_ml_dsa_65()
+            .unwrap()
+            .node_id();
+        let client_identity = FileIdentityStore::new(client_dir.clone())
+            .load_or_generate_ml_dsa_65()
+            .unwrap();
+        let client_id = client_identity.node_id();
+
+        // Restart: reload from disk and complete a mutually pinned handshake with the old pins.
+        let server_identity = FileIdentityStore::new(server_dir.clone())
+            .load_or_generate_ml_dsa_65()
+            .unwrap();
+        assert_eq!(server_identity.node_id(), pinned_server_id);
+        let reloaded_client = FileIdentityStore::new(client_dir)
+            .load_or_generate_ml_dsa_65()
+            .unwrap();
+        assert_eq!(reloaded_client.node_id(), client_id);
+
+        let server = QuicPeer::bind_mutual_pinned_with_identity(
+            "127.0.0.1:0".parse().unwrap(),
+            PathKind::DirectLan,
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+            client_id,
+            server_identity,
+        )
+        .unwrap();
+        assert_eq!(server.node_id(), pinned_server_id);
+        let addr = server.local_addr().unwrap();
+        let client = QuicPeer::bind_with_identity(
+            "127.0.0.1:0".parse().unwrap(),
+            PathKind::DirectLan,
+            TrafficClass::BestEffort,
+            BufferProfile::Input,
+            reloaded_client,
+        )
+        .unwrap();
+        assert_eq!(client.node_id(), client_id);
+
+        let srv = tokio::spawn(async move {
+            let sess = server.accept().await.unwrap().unwrap();
+            let peer = sess.peer_spki_node_id();
+            let ev = sess.recv_input_datagram().await.unwrap();
+            sess.send_input_datagram(&ev).unwrap();
+            sess.closed().await;
+            server.close();
+            peer
+        });
+        let sess = client
+            .connect_pinned_with_role(
+                addr,
+                PathKind::DirectLan,
+                SessionRole::Input,
+                pinned_server_id,
+            )
+            .await
+            .expect("reloaded identities must satisfy pre-restart pins");
+        let ping = InputEvent::new(9, 900, InputKind::Ping, 0, 3, 3);
+        sess.send_input_datagram(&ping).unwrap();
+        assert_eq!(sess.recv_input_datagram().await.unwrap(), ping);
+        sess.close();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), srv)
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(client_id)
+        );
+
+        // Rotation: the server's epoch-2 key no longer satisfies the epoch-1 pin.
+        let rotated = FileIdentityStore::new(server_dir)
+            .rotate_ml_dsa_65()
+            .unwrap();
+        assert_eq!(rotated.rotation_epoch(), 2);
+        assert_ne!(rotated.node_id(), pinned_server_id);
+        let rotated_id = rotated.node_id();
+        let server2 = QuicPeer::bind_mutual_pinned_with_identity(
+            "127.0.0.1:0".parse().unwrap(),
+            PathKind::DirectLan,
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+            client_id,
+            rotated,
+        )
+        .unwrap();
+        assert_eq!(server2.rotation_epoch(), 2);
+        let addr2 = server2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let stale = server2.accept().await;
+            let fresh = server2.accept().await;
+            (stale.is_err(), matches!(fresh, Ok(Some(_))))
+        });
+        let stale = client
+            .connect_pinned_with_role(
+                addr2,
+                PathKind::DirectLan,
+                SessionRole::Input,
+                pinned_server_id,
+            )
+            .await;
+        assert!(stale.is_err(), "stale epoch-1 pin must fail closed after rotation");
+        let fresh = client
+            .connect_pinned_with_role(addr2, PathKind::DirectLan, SessionRole::Input, rotated_id)
+            .await
+            .expect("re-pinned epoch-2 NodeId succeeds");
+        fresh.close();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), srv2)
+                .await
+                .unwrap()
+                .unwrap(),
+            (true, true)
+        );
         client.close();
     }
 }

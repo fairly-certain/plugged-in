@@ -227,7 +227,7 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             } else {
                 ScreenPermission::ViewOnly
             }),
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             viewer_node_id,
             viewer_media_node_id: None,
             direction: ScreenDialDirection::ViewerDialsHost,
@@ -238,8 +238,8 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
 
     /// Seat Wire Protocol v2 (`ADR-004`) screen-viewer preparation.
     ///
-    /// Fails closed when the agent does not echo the requested viewer identities, answers
-    /// with a non-v2 offer, or omits a well-formed `session_binding_token`.
+    /// Fails closed when the agent does not echo the requested viewer identities or pin scheme,
+    /// answers with a non-v2 offer, or omits a well-formed `session_binding_token`.
     fn prepare_screen_viewer_v2(
         &self,
         params: PrepareScreenViewerParams,
@@ -285,6 +285,13 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             return Err(version_skew(format!(
                 "plugged-in-agent returned screen offer protocol_version {} (expected {})",
                 offer.protocol_version, SEAT_PROTOCOL_VERSION
+            )));
+        }
+        if offer.pin_scheme != pin_scheme {
+            return Err(version_skew(format!(
+                "plugged-in-agent answered with pin scheme {} (requested {})",
+                offer.pin_scheme.prefix(),
+                pin_scheme.prefix()
             )));
         }
         if let Some(expected) = expected_node
@@ -341,14 +348,15 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
 
     /// Commits a screen viewer and returns `(message, viewer_grant)` (Seat Wire Protocol v2).
     ///
-    /// A returned grant is checked for a matching `session_id` and a well-formed
-    /// `session_binding_token`.
+    /// A returned grant is checked for a matching `session_id` and `pin_scheme` and a
+    /// well-formed `session_binding_token`.
     fn commit_screen_viewer_with_grant(
         &self,
         session_id: impl Into<String>,
         answer: ScreenShareAnswer,
     ) -> Result<(String, Option<ViewerSessionGrant>), SeatClientError> {
         let session_id = session_id.into();
+        let answer_pin_scheme = answer.pin_scheme;
         let req = SeatRequest::CommitScreenViewer {
             session_id: session_id.clone(),
             answer,
@@ -364,6 +372,13 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
                         return Err(version_skew(format!(
                             "plugged-in-agent returned viewer_grant for session {} (expected {})",
                             grant.session_id, session_id
+                        )));
+                    }
+                    if grant.pin_scheme != answer_pin_scheme {
+                        return Err(version_skew(format!(
+                            "plugged-in-agent returned viewer_grant with pin scheme {} (answer used {})",
+                            grant.pin_scheme.prefix(),
+                            answer_pin_scheme.prefix()
                         )));
                     }
                     if !is_valid_session_binding_token(&grant.session_binding_token) {
@@ -597,6 +612,7 @@ impl SeatClient for FakeSeatClient {
                 offer: SeatOffer {
                     protocol_version: SEAT_PROTOCOL_VERSION,
                     session_id: session_id.clone(),
+                    pin_scheme: PinScheme::SpkiDerSha256V2,
                     sender_node_id: "00".repeat(32),
                     sender_label: desc.host_name.clone(),
                     trigger_edge: *trigger_edge,
@@ -611,6 +627,7 @@ impl SeatClient for FakeSeatClient {
                 answer: SeatAnswer {
                     protocol_version: SEAT_PROTOCOL_VERSION,
                     session_id: offer.session_id.clone(),
+                    pin_scheme: offer.pin_scheme,
                     receiver_node_id: "11".repeat(32),
                     receiver_label: desc.host_name.clone(),
                     return_edge: match offer.trigger_edge {
@@ -786,7 +803,7 @@ mod tests {
         ScreenShareOffer {
             protocol_version: SEAT_PROTOCOL_VERSION,
             session_id: "scr-v2".into(),
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             direction: ScreenDialDirection::ViewerDialsHost,
             viewer_node_id: "aa".repeat(32),
             viewer_media_node_id: None,
@@ -811,7 +828,7 @@ mod tests {
             source_mode: "display".into(),
             allow_input: false,
             permissions: None,
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             viewer_node_id: None,
             viewer_media_node_id: None,
             direction: ScreenDialDirection::ViewerDialsHost,
@@ -867,7 +884,7 @@ mod tests {
         let answer = ScreenShareAnswer {
             protocol_version: SEAT_PROTOCOL_VERSION,
             session_id: "scr-v2".into(),
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             direction: ScreenDialDirection::HostDialsViewer,
             host_node_id: "bb".repeat(32),
             host_media_node_id: Some("cc".repeat(32)),
@@ -895,7 +912,7 @@ mod tests {
         assert_eq!(f_offer.protocol_version, SEAT_PROTOCOL_VERSION);
         assert_eq!(f_offer.permissions, ScreenPermission::Interactive);
         assert_eq!(f_offer.direction, ScreenDialDirection::ViewerDialsHost);
-        assert_eq!(f_offer.pin_scheme, PinScheme::CertDerSha256V1);
+        assert_eq!(f_offer.pin_scheme, PinScheme::SpkiDerSha256V2);
         assert!(is_valid_session_binding_token(
             &f_offer.session_binding_token
         ));
@@ -934,7 +951,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*permissions, Some(ScreenPermission::ViewOnly));
-                assert_eq!(*pin_scheme, PinScheme::CertDerSha256V1);
+                assert_eq!(*pin_scheme, PinScheme::SpkiDerSha256V2);
                 assert_eq!(*direction, ScreenDialDirection::ViewerDialsHost);
             }
             other => panic!("unexpected recorded request {other:?}"),
@@ -1003,6 +1020,49 @@ mod tests {
             again,
             Err(SeatClientError::Remote { ref code, .. }) if code == "unknown_session"
         ));
+    }
+
+    #[test]
+    fn fake_defaults_to_spki_v2_and_preserves_explicit_pin_scheme() {
+        let fake = FakeSeatClient::new(SeatDescriptor::default());
+
+        // KVM: the fake sender offers ML-DSA-65 RPK and the receiver echoes the offer's scheme.
+        let offer = fake
+            .prepare_sender("kvm-1", "linux", Edge::Right, false)
+            .expect("prepare sender");
+        assert_eq!(offer.pin_scheme, PinScheme::SpkiDerSha256V2);
+        let answer = fake.accept_offer(offer, "physical").expect("accept offer");
+        assert_eq!(answer.pin_scheme, PinScheme::SpkiDerSha256V2);
+        let legacy = fake
+            .accept_offer(
+                SeatOffer {
+                    pin_scheme: PinScheme::CertDerSha256V1,
+                    ..fake
+                        .prepare_sender("kvm-2", "linux", Edge::Left, false)
+                        .expect("prepare sender")
+                },
+                "physical",
+            )
+            .expect("accept legacy offer");
+        assert_eq!(legacy.pin_scheme, PinScheme::CertDerSha256V1);
+
+        // Screen: an explicit scheme survives prepare -> accept -> commit -> grant unchanged.
+        for scheme in [PinScheme::SpkiDerSha256V2, PinScheme::CertDerSha256V1] {
+            let sid = format!("scr-{}", scheme.prefix());
+            let offer = fake
+                .prepare_screen_viewer_v2(PrepareScreenViewerParams {
+                    pin_scheme: scheme,
+                    ..v2_params(&sid)
+                })
+                .expect("prepare v2");
+            assert_eq!(offer.pin_scheme, scheme);
+            let answer = fake.accept_screen_offer(offer).expect("accept v2");
+            assert_eq!(answer.pin_scheme, scheme);
+            let (_, grant) = fake
+                .commit_screen_viewer_with_grant(&sid, answer)
+                .expect("commit with grant");
+            assert_eq!(grant.expect("viewer grant").pin_scheme, scheme);
+        }
     }
 
     #[test]
@@ -1097,6 +1157,15 @@ mod tests {
             "agent_version_skew",
         );
 
+        expect_code(
+            ScreenShareOffer {
+                pin_scheme: PinScheme::CertDerSha256V1,
+                ..v2_offer()
+            },
+            v2_params("scr-v2"),
+            "agent_version_skew",
+        );
+
         let ok = CannedSeatClient(SeatResponse::ScreenOffer { offer: v2_offer() })
             .prepare_screen_viewer_v2(PrepareScreenViewerParams {
                 viewer_node_id: Some(format!(" {} ", "AA".repeat(32))),
@@ -1113,7 +1182,7 @@ mod tests {
             host_label: "linux".into(),
             host_node_id: "dd".repeat(32),
             host_media_node_id: None,
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             direction: ScreenDialDirection::ViewerDialsHost,
             permissions: ScreenPermission::ViewOnly,
             control_candidates: vec![lan("127.0.0.1:41000")],
@@ -1124,7 +1193,7 @@ mod tests {
         let answer = ScreenShareAnswer {
             protocol_version: SEAT_PROTOCOL_VERSION,
             session_id: "scr-v2".into(),
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             direction: ScreenDialDirection::ViewerDialsHost,
             host_node_id: "dd".repeat(32),
             host_media_node_id: None,
@@ -1163,6 +1232,14 @@ mod tests {
                 .commit_screen_viewer_with_grant("scr-other", answer.clone())
                 .is_err()
         );
+        assert!(matches!(
+            committed(Some(ViewerSessionGrant {
+                pin_scheme: PinScheme::CertDerSha256V1,
+                ..grant.clone()
+            }))
+            .commit_screen_viewer_with_grant("scr-v2", answer.clone()),
+            Err(SeatClientError::Remote { ref code, .. }) if code == "agent_version_skew"
+        ));
         assert!(
             committed(Some(ViewerSessionGrant {
                 session_binding_token: "short".into(),

@@ -11,8 +11,13 @@ rand.workspace = true
 rand_chacha.workspace = true
 tokio.workspace = true
 quinn.workspace = true
+# Feature-unified onto `quinn`'s own `quinn-proto`: the (semver-exempt, empty) quinn-proto
+# `__rustls-post-quantum-test` feature only adds `HandshakeData::negotiated_key_exchange_group`.
+# Do NOT enable quinn's feature of the same name: it turns on quinn's `rustls` -> `rustls-ring`.
+quinn-proto = { workspace = true, features = ["__rustls-post-quantum-test"] }
 rustls.workspace = true
-rcgen.workspace = true
+aws-lc-rs.workspace = true
+zeroize.workspace = true
 sha2.workspace = true
 bytes.workspace = true
 socket2.workspace = true
@@ -30,6 +35,6 @@ allowed_external_types = [
     "plugged_in_platform::*",
     "plugged_in_protocol::*",
     "postcard::*",
-    "rcgen::*",
     "rustls::*",
+    "zeroize::*",
 ]

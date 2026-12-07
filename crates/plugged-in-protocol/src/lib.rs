@@ -7,6 +7,7 @@
 pub mod barrier;
 pub mod control;
 pub mod hid;
+pub mod identity;
 pub mod input;
 pub mod key_state;
 pub mod permissions;
@@ -16,6 +17,10 @@ pub use barrier::{Edge, EdgeBarrier, EdgeBarrierConfig};
 pub use control::{
     ControlMessage, CursorShapeData, DisplayRect, DisplayTopology, MAX_CURSOR_DIM,
     PeerCapabilities, ReceiverTelemetry, VideoAckData,
+};
+pub use identity::{
+    ML_DSA_65_ALGORITHM, PEER_TRUST_RECORD_SCHEMA_VERSION, PeerTrustRecord, PeerTrustStore,
+    TrustAuthority, is_valid_sha256_hex,
 };
 pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow};
 pub use key_state::{KeyTransition, PressedKeys, ReceiverKeyState};

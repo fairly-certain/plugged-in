@@ -897,7 +897,7 @@ def build_viewer_session_grant(
         "host_label": host_label,
         "host_node_id": host_ready["control_node_id"],
         "host_media_node_id": host_ready["media_node_id"],
-        "pin_scheme": "cert_der_sha256_v1",
+        "pin_scheme": "spki_der_sha256_v2",
         "direction": direction.replace("-", "_"),
         "permissions": "interactive",
         "control_candidates": control_candidates,
@@ -2292,7 +2292,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("     -> waits for: PINNED_READY {role:host, control/media node ids + addrs}")
                 print(
                     "  3. GRANT -> viewer stdin: ViewerSessionGrant{session_id, host_node_id, "
-                    "host_media_node_id, pin_scheme=cert_der_sha256_v1, "
+                    "host_media_node_id, pin_scheme=spki_der_sha256_v2, "
                     f"direction={direction.replace('-', '_')}, permissions=interactive, "
                     f"candidates={'host VO/VI' if direction == 'viewer-dials-host' else '[]'}, "
                     "session_binding_token=<secrets.token_hex(16)>}"

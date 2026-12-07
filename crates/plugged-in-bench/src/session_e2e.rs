@@ -1719,7 +1719,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         host_label: "loopback-host".to_owned(),
         host_node_id: host.control.node_id().to_hex(),
         host_media_node_id: Some(host.media.node_id().to_hex()),
-        pin_scheme: PinScheme::CertDerSha256V1,
+        pin_scheme: PinScheme::SpkiDerSha256V2,
         direction,
         permissions: ScreenPermission::Interactive,
         control_candidates,

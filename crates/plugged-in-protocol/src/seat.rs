@@ -196,6 +196,34 @@ impl PinScheme {
             Self::SpkiDerSha256V2 => "spki-v2",
         }
     }
+
+    /// Stable snake_case wire identifier (matches the serde JSON form).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CertDerSha256V1 => "cert_der_sha256_v1",
+            Self::SpkiDerSha256V2 => "spki_der_sha256_v2",
+        }
+    }
+
+    /// Format a pin URI (`cert-v1:<64-hex>` / `spki-v2:<64-hex>`). Does not validate `hex_64`.
+    #[must_use]
+    pub fn format_pin(self, hex_64: &str) -> String {
+        format!("{}:{hex_64}", self.prefix())
+    }
+
+    /// Parse a pin URI into its scheme and 64 lowercase hex digest, rejecting unknown prefixes
+    /// and malformed digests.
+    #[must_use]
+    pub fn parse_pin(uri: &str) -> Option<(Self, &str)> {
+        let (prefix, hex) = uri.split_once(':')?;
+        let scheme = match prefix {
+            "cert-v1" => Self::CertDerSha256V1,
+            "spki-v2" => Self::SpkiDerSha256V2,
+            _ => return None,
+        };
+        crate::identity::is_valid_sha256_hex(hex).then_some((scheme, hex))
+    }
 }
 
 /// Explicit dial direction for Seat Wire Protocol v2 dual-channel screen sessions (ADR-004 `W0-02`).
@@ -325,7 +353,11 @@ impl SeatDescriptor {
 pub struct SeatOffer {
     pub protocol_version: u32,
     pub session_id: String,
-    /// 64-hex SHA-256 fingerprint of the sender's ephemeral TLS 1.3 client certificate.
+    /// Versioned pin scheme for `sender_node_id` (ADR-005). Defaults to `CertDerSha256V1`
+    /// when a legacy v1 payload omits it.
+    #[serde(default)]
+    pub pin_scheme: PinScheme,
+    /// 64-hex SHA-256 fingerprint of the sender's TLS 1.3 client identity under `pin_scheme`.
     pub sender_node_id: String,
     pub sender_label: String,
     pub trigger_edge: Edge,
@@ -345,7 +377,11 @@ pub struct SeatOffer {
 pub struct SeatAnswer {
     pub protocol_version: u32,
     pub session_id: String,
-    /// 64-hex SHA-256 fingerprint of the receiver's ephemeral TLS 1.3 server certificate.
+    /// Versioned pin scheme for `receiver_node_id` (ADR-005). Defaults to `CertDerSha256V1`
+    /// when a legacy v1 payload omits it.
+    #[serde(default)]
+    pub pin_scheme: PinScheme,
+    /// 64-hex SHA-256 fingerprint of the receiver's TLS 1.3 server identity under `pin_scheme`.
     pub receiver_node_id: String,
     pub receiver_label: String,
     pub return_edge: Edge,
@@ -520,8 +556,9 @@ pub enum SeatRequest {
         /// Optional explicit interaction scope (`ViewOnly` | `Interactive`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permissions: Option<ScreenPermission>,
-        /// Versioned cryptographic pin scheme (defaults to `CertDerSha256V1`).
-        #[serde(default)]
+        /// Versioned cryptographic pin scheme. Local requests that omit it default to
+        /// `SpkiDerSha256V2`; an explicit `"cert_der_sha256_v1"` still selects v1.
+        #[serde(default = "default_pin_scheme_v2")]
         pin_scheme: PinScheme,
         /// Optional 64-hex SHA-256 TLS certificate fingerprint (`NodeId`) for client-owned
         /// zero-copy GUI viewers that bind their own `VO` control `QuicPeer`.
@@ -582,6 +619,10 @@ fn default_screen_source() -> String {
 
 fn default_offer_ttl() -> u64 {
     30
+}
+
+fn default_pin_scheme_v2() -> PinScheme {
+    PinScheme::SpkiDerSha256V2
 }
 
 /// Newline-delimited JSON response envelope returned over the local `seat.sock` Unix socket.
@@ -758,6 +799,112 @@ mod tests {
                 viewer_node_id: Some(_),
                 viewer_media_node_id: Some(_),
                 direction: ScreenDialDirection::HostDialsViewer,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pin_scheme_as_str_and_pin_uri_roundtrip() {
+        for scheme in [PinScheme::CertDerSha256V1, PinScheme::SpkiDerSha256V2] {
+            assert_eq!(
+                serde_json::to_value(scheme).expect("serialize scheme"),
+                scheme.as_str()
+            );
+            let hex = "0123456789abcdef".repeat(4);
+            let uri = scheme.format_pin(&hex);
+            assert_eq!(uri, format!("{}:{hex}", scheme.prefix()));
+            assert_eq!(PinScheme::parse_pin(&uri), Some((scheme, hex.as_str())));
+        }
+        assert_eq!(PinScheme::CertDerSha256V1.as_str(), "cert_der_sha256_v1");
+        assert_eq!(PinScheme::SpkiDerSha256V2.as_str(), "spki_der_sha256_v2");
+
+        let hex = "a".repeat(64);
+        assert_eq!(PinScheme::parse_pin(&hex), None, "missing prefix");
+        assert_eq!(PinScheme::parse_pin(&format!("rpk-v3:{hex}")), None, "unknown prefix");
+        assert_eq!(PinScheme::parse_pin(&format!("spki_der_sha256_v2:{hex}")), None);
+        assert_eq!(PinScheme::parse_pin(&format!("spki-v2:{}", "A".repeat(64))), None);
+        assert_eq!(PinScheme::parse_pin(&format!("spki-v2:{}", "a".repeat(63))), None);
+        assert_eq!(PinScheme::parse_pin(&format!("spki-v2:{hex}:extra")), None);
+    }
+
+    #[test]
+    fn seat_offer_answer_pin_scheme_defaults_to_v1_and_roundtrips_v2() {
+        let legacy_offer = serde_json::json!({
+            "protocol_version": 1,
+            "session_id": "kvm-1",
+            "sender_node_id": "aa".repeat(32),
+            "sender_label": "mac",
+            "trigger_edge": "right",
+            "enable_clipboard": true,
+            "topology": { "generation": 1, "displays": [] },
+            "expires_at_unix_s": 1_800_000_000u64
+        });
+        let offer: SeatOffer = serde_json::from_value(legacy_offer).expect("legacy v1 offer");
+        assert_eq!(offer.pin_scheme, PinScheme::CertDerSha256V1);
+        assert_eq!(offer.ttl_secs, 30);
+
+        let legacy_answer = serde_json::json!({
+            "protocol_version": 1,
+            "session_id": "kvm-1",
+            "receiver_node_id": "bb".repeat(32),
+            "receiver_label": "maybe",
+            "return_edge": "left",
+            "topology": { "generation": 1, "displays": [] },
+            "readiness": "ready",
+            "permissions": PermissionReport::default()
+        });
+        let answer: SeatAnswer = serde_json::from_value(legacy_answer).expect("legacy v1 answer");
+        assert_eq!(answer.pin_scheme, PinScheme::CertDerSha256V1);
+
+        let offer_v2 = SeatOffer {
+            pin_scheme: PinScheme::SpkiDerSha256V2,
+            protocol_version: SEAT_PROTOCOL_VERSION,
+            ..offer
+        };
+        let val = serde_json::to_value(&offer_v2).expect("serialize v2 offer");
+        assert_eq!(val["pin_scheme"], "spki_der_sha256_v2");
+        let back: SeatOffer = serde_json::from_value(val).expect("deserialize v2 offer");
+        assert_eq!(back, offer_v2);
+
+        let answer_v2 = SeatAnswer {
+            pin_scheme: PinScheme::SpkiDerSha256V2,
+            protocol_version: SEAT_PROTOCOL_VERSION,
+            ..answer
+        };
+        let val = serde_json::to_value(&answer_v2).expect("serialize v2 answer");
+        assert_eq!(val["pin_scheme"], "spki_der_sha256_v2");
+        let back: SeatAnswer = serde_json::from_value(val).expect("deserialize v2 answer");
+        assert_eq!(back, answer_v2);
+    }
+
+    #[test]
+    fn prepare_screen_viewer_pin_scheme_defaults_to_v2() {
+        let omitted = serde_json::json!({
+            "op": "prepare_screen_viewer",
+            "session_id": "scr-1",
+            "peer_label": "maybe"
+        });
+        let req: SeatRequest = serde_json::from_value(omitted).expect("omitted pin_scheme");
+        assert!(matches!(
+            req,
+            SeatRequest::PrepareScreenViewer {
+                pin_scheme: PinScheme::SpkiDerSha256V2,
+                ..
+            }
+        ));
+
+        let explicit_v1 = serde_json::json!({
+            "op": "prepare_screen_viewer",
+            "session_id": "scr-1",
+            "peer_label": "maybe",
+            "pin_scheme": "cert_der_sha256_v1"
+        });
+        let req: SeatRequest = serde_json::from_value(explicit_v1).expect("explicit v1");
+        assert!(matches!(
+            req,
+            SeatRequest::PrepareScreenViewer {
+                pin_scheme: PinScheme::CertDerSha256V1,
                 ..
             }
         ));

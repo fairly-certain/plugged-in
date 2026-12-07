@@ -196,7 +196,7 @@ mod tests {
             host_label: "unit-host".into(),
             host_node_id: host_control.to_hex(),
             host_media_node_id: Some(host_media.to_hex()),
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             direction,
             permissions,
             control_candidates,

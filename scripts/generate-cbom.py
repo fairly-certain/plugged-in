@@ -944,7 +944,7 @@ def _fixture_cargo_lock(crates: dict[str, str]) -> str:
 
 _SELF_TEST_CASES: list[dict[str, Any]] = [
     {
-        "name": "a: quinn + rcgen + rustls + aws-lc-rs (current plugged-in)",
+        "name": "a: quinn + rcgen + rustls + aws-lc-rs (pre-W3-01 plugged-in, X.509 cert-v1)",
         "crates": {"quinn": "0.11.12", "rcgen": "0.13.2", "rustls": "0.23.48", "aws-lc-rs": "1.19.0"},
         "sources": {
             "crates/plugged-in-transport/src/quic.rs": (
@@ -1010,6 +1010,39 @@ _SELF_TEST_CASES: list[dict[str, Any]] = [
         },
         "tls_locs": ["crates/plugged-in-transport-iroh/src/lib.rs"],
     },
+    {
+        "name": "d: quinn + rustls + aws-lc-rs, rcgen absent, ML-DSA-65 + RPK (current plugged-in, W3-01)",
+        "crates": {"quinn": "0.11.12", "rustls": "0.23.48", "aws-lc-rs": "1.19.0"},
+        "sources": {
+            "crates/plugged-in-transport/src/quic.rs": (
+                "use quinn::Endpoint;\n"
+                "use rustls::client::AlwaysResolvesClientRawPublicKeys;\n"
+                "use rustls::server::AlwaysResolvesServerRawPublicKeys;\n"
+                "fn tls() { server_tls.max_early_data_size = 0;\n"
+                "  let _ = rustls::NamedGroup::X25519MLKEM768;\n"
+                "  let _ = rustls::SignatureScheme::ML_DSA_65;\n"
+                "  let _ = verifier.requires_raw_public_keys(); }\n"
+            ),
+            "crates/plugged-in-transport/src/identity.rs": (
+                "use rustls::pki_types::SubjectPublicKeyInfoDer;\n"
+                "const SCHEME: rustls::SignatureScheme = rustls::SignatureScheme::ML_DSA_65;\n"
+            ),
+        },
+        "expect": {
+            "crypto:tls13-x25519mlkem768-rustls": ("configured", "hybrid-pqc", ["aws-lc-rs"]),
+            "crypto:kem-x25519mlkem768-aws-lc": ("configured", "hybrid-pqc", ["aws-lc-rs"]),
+            "crypto:quic-tls13-plugged-in": ("configured", "hybrid-pqc", ["quinn"]),
+            "crypto:sig-mldsa65-rustls": ("configured", "post-quantum", ["aws-lc-rs", "rustls"]),
+            "crypto:rpk-rfc7250-spki-mldsa65": ("configured", "post-quantum", ["aws-lc-rs", "rustls"]),
+        },
+        "names": {
+            "crypto:quic-tls13-plugged-in": "QUIC v1 (RFC 9000 / TLS 1.3 only, 0-RTT disabled)",
+        },
+        "tls_locs": [
+            "crates/plugged-in-transport/src/identity.rs",
+            "crates/plugged-in-transport/src/quic.rs",
+        ],
+    },
 ]
 
 
@@ -1064,6 +1097,10 @@ def self_test() -> int:
                     case_fail.append(f"{ref}: dependsOn {deps.get(ref)} != {want}")
                 if ref not in deps.get(root_ref, []):
                     case_fail.append(f"{ref}: not linked from root component")
+            for ref, name in case.get("names", {}).items():
+                got = crypto.get(ref, {}).get("name")
+                if got != name:
+                    case_fail.append(f"{ref}: name {got!r} != {name!r}")
 
             tls = crypto.get("crypto:tls13-x25519mlkem768-rustls")
             if tls is not None:
@@ -1092,7 +1129,7 @@ def main() -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="run synthetic Cargo.lock + source fixtures (quinn / noq / iroh) and exit",
+        help="run synthetic Cargo.lock + source fixtures (quinn / quinn+RPK / noq / iroh) and exit",
     )
     args = parser.parse_args()
 

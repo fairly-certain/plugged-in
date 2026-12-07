@@ -3,6 +3,8 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+#[cfg(unix)]
+pub mod identity_store;
 pub mod keymap;
 pub mod net_qos;
 pub mod permissions;
@@ -17,6 +19,11 @@ pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(unix)]
+pub use identity_store::{
+    MAX_SECRET_FILE_BYTES, default_identity_dir, ensure_private_identity_dir,
+    read_private_secret_file, remove_private_secret_file, write_private_secret_file,
+};
 pub use keymap::{ModifierPolicy, evdev_to_hid, hid_to_evdev, hid_to_macos, macos_to_hid};
 pub use net_qos::{BufferProfile, GrantedBuffers, TrafficClass, apply_udp_qos, tune_udp_buffers};
 pub use permissions::{

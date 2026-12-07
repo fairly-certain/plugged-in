@@ -496,10 +496,11 @@ struct EstablishedLegs {
 
 /// Establish + bind BOTH legs for the configured direction.
 async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, String> {
-    if cfg.pin_scheme != PinScheme::CertDerSha256V1 {
+    if cfg.pin_scheme != PinScheme::SpkiDerSha256V2 {
         return Err(format!(
-            "pin scheme {} is not supported by the QUIC transport yet",
-            cfg.pin_scheme.prefix()
+            "pin scheme {} is not supported by the ML-DSA-65 RPK QUIC transport (requires {})",
+            cfg.pin_scheme.prefix(),
+            PinScheme::SpkiDerSha256V2.prefix()
         ));
     }
     if cfg.transport.direction() != cfg.direction {
@@ -1255,4 +1256,52 @@ async fn run_pinned_viewer(
     })
     .await;
     host.on_peer_disconnected(label_addr);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    fn lan(addr: &str) -> CandidateAddr {
+        CandidateAddr {
+            addr: addr.parse().expect("addr"),
+            kind: CandidateKind::DirectLan,
+        }
+    }
+
+    #[tokio::test]
+    async fn establish_legs_fails_closed_on_retired_cert_v1_pin_scheme() {
+        for direction in [
+            ScreenDialDirection::ViewerDialsHost,
+            ScreenDialDirection::HostDialsViewer,
+        ] {
+            let (transport, advert) =
+                PinnedViewerTransport::bind_for_direction(LOOPBACK, direction).expect("bind");
+            let grant = ViewerSessionGrant {
+                session_id: "scr-cert-v1".into(),
+                host_label: "unit-host".into(),
+                host_node_id: advert.control_node_id.to_hex(),
+                host_media_node_id: Some(advert.media_node_id.to_hex()),
+                pin_scheme: PinScheme::CertDerSha256V1,
+                direction,
+                permissions: ScreenPermission::ViewOnly,
+                control_candidates: vec![lan("127.0.0.1:41000")],
+                media_candidates: vec![lan("127.0.0.1:41001")],
+                session_binding_token: "ab".repeat(16),
+                expires_at_unix_s: 0,
+            };
+            let cfg = PinnedViewerConfig::from_grant(&grant, transport).expect("grant shape ok");
+            let Err(err) = establish_legs(&cfg).await else {
+                panic!("{direction:?}: cert-v1 must not establish legs");
+            };
+            assert!(
+                err.contains("cert-v1") && err.contains("spki-v2"),
+                "{direction:?}: {err}"
+            );
+            cfg.transport.close();
+        }
+    }
 }

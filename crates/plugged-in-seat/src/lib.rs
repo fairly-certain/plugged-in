@@ -276,6 +276,26 @@ fn error_response(code: &'static str, message: impl Into<String>) -> SeatRespons
     reject((code, message.into()))
 }
 
+/// Pin scheme every KVM and screen session must use (ADR-005 `W3-01`): SHA-256 over the
+/// `ML-DSA-65` RFC 7250 Raw Public Key `SubjectPublicKeyInfo`.
+const ACTIVE_PIN_SCHEME: PinScheme = PinScheme::SpkiDerSha256V2;
+
+/// Fails closed on any pin scheme other than [`ACTIVE_PIN_SCHEME`], including the retired
+/// X.509 `cert-v1` scheme the transport no longer verifies.
+fn require_active_pin_scheme(scheme: PinScheme) -> Result<(), Reject> {
+    if scheme == ACTIVE_PIN_SCHEME {
+        return Ok(());
+    }
+    Err((
+        "unsupported_pin_scheme",
+        format!(
+            "pin scheme {} is retired; ML-DSA-65 RPK ({}) is required",
+            scheme.prefix(),
+            ACTIVE_PIN_SCHEME.prefix()
+        ),
+    ))
+}
+
 type OrderedCandidates = Vec<(SocketAddr, PathKind)>;
 
 /// Validated v2 screen-offer fields the host needs after [`validate_screen_offer`].
@@ -677,6 +697,7 @@ impl SeatService {
         let offer = SeatOffer {
             protocol_version: SEAT_PROTOCOL_VERSION,
             session_id: session_id.clone(),
+            pin_scheme: ACTIVE_PIN_SCHEME,
             sender_node_id,
             sender_label: self.host_name.clone(),
             trigger_edge,
@@ -722,6 +743,9 @@ impl SeatService {
                 message: "offer session_id must not be empty".into(),
             };
         }
+        if let Err(e) = require_active_pin_scheme(offer.pin_scheme) {
+            return reject(e);
+        }
         if offer.expires_at_unix_s > 0
             && now_unix_secs()
                 > offer
@@ -754,6 +778,7 @@ impl SeatService {
                 answer: SeatAnswer {
                     protocol_version: SEAT_PROTOCOL_VERSION,
                     session_id: offer.session_id,
+                    pin_scheme: ACTIVE_PIN_SCHEME,
                     receiver_node_id: String::new(),
                     receiver_label: self.host_name.clone(),
                     return_edge,
@@ -825,6 +850,7 @@ impl SeatService {
             answer: SeatAnswer {
                 protocol_version: SEAT_PROTOCOL_VERSION,
                 session_id: offer.session_id,
+                pin_scheme: ACTIVE_PIN_SCHEME,
                 receiver_node_id,
                 receiver_label: self.host_name.clone(),
                 return_edge,
@@ -854,6 +880,9 @@ impl SeatService {
                     answer.session_id
                 ),
             };
+        }
+        if let Err(e) = require_active_pin_scheme(answer.pin_scheme) {
+            return reject(e);
         }
         if answer.readiness != SeatReadiness::Ready {
             return SeatResponse::Error {
@@ -1074,14 +1103,8 @@ impl SeatService {
         if session_id.trim().is_empty() {
             return error_response("invalid_request", "screen session_id must not be empty");
         }
-        if pin_scheme != PinScheme::CertDerSha256V1 {
-            return error_response(
-                "unsupported_pin_scheme",
-                format!(
-                    "pin scheme {} is not supported by the X.509 QUIC transport yet",
-                    pin_scheme.prefix()
-                ),
-            );
+        if let Err(e) = require_active_pin_scheme(pin_scheme) {
+            return reject(e);
         }
         let permissions = permissions.unwrap_or(if allow_input {
             ScreenPermission::Interactive
@@ -1942,15 +1965,7 @@ impl SeatService {
             .transpose()
             .map_err(|e| ("invalid_answer", format!("invalid host_media_node_id: {e}")))?
             .unwrap_or(host_control);
-        if answer.pin_scheme != PinScheme::CertDerSha256V1 {
-            return Err((
-                "unsupported_pin_scheme",
-                format!(
-                    "pin scheme {} is not supported by the X.509 QUIC transport yet",
-                    answer.pin_scheme.prefix()
-                ),
-            ));
-        }
+        require_active_pin_scheme(answer.pin_scheme)?;
         if answer.permissions == ScreenPermission::Interactive && !answer.allow_input {
             return Err((
                 "invalid_answer",
@@ -2259,15 +2274,7 @@ fn validate_screen_offer(offer: &ScreenShareOffer) -> Result<ValidatedScreenOffe
             "screen offer expired before acceptance".into(),
         ));
     }
-    if offer.pin_scheme != PinScheme::CertDerSha256V1 {
-        return Err((
-            "unsupported_pin_scheme",
-            format!(
-                "pin scheme {} is not supported by the X.509 QUIC transport yet",
-                offer.pin_scheme.prefix()
-            ),
-        ));
-    }
+    require_active_pin_scheme(offer.pin_scheme)?;
     if offer.permissions == ScreenPermission::Interactive && !offer.allow_input {
         return Err((
             "invalid_offer",
@@ -2958,7 +2965,7 @@ mod tests {
                 source_mode: "synthetic".into(),
                 allow_input: interactive,
                 permissions: Some(scope(interactive)),
-                pin_scheme: PinScheme::CertDerSha256V1,
+                pin_scheme: PinScheme::SpkiDerSha256V2,
                 viewer_node_id: Some(advert.control_node_id.to_hex()),
                 viewer_media_node_id: Some(advert.media_node_id.to_hex()),
                 direction,
@@ -3647,7 +3654,7 @@ mod tests {
         ScreenShareOffer {
             protocol_version: SEAT_PROTOCOL_VERSION,
             session_id: "scr-validate".into(),
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             direction,
             viewer_node_id: "aa".repeat(32),
             viewer_media_node_id: Some("bb".repeat(32)),
@@ -3675,7 +3682,7 @@ mod tests {
         ScreenShareAnswer {
             protocol_version: SEAT_PROTOCOL_VERSION,
             session_id: sid.into(),
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             direction,
             host_node_id: "cc".repeat(32),
             host_media_node_id: Some("dd".repeat(32)),
@@ -3696,6 +3703,7 @@ mod tests {
         SeatOffer {
             protocol_version: version,
             session_id: sid.into(),
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             sender_node_id: "ab".repeat(32),
             sender_label: "kvm-peer".into(),
             trigger_edge: Edge::Left,
@@ -3704,6 +3712,21 @@ mod tests {
             topology: DisplayTopology::default(),
             expires_at_unix_s: now_unix_secs() + 30,
             ttl_secs: 30,
+        }
+    }
+
+    fn kvm_answer(version: u32, pin_scheme: PinScheme) -> SeatAnswer {
+        SeatAnswer {
+            protocol_version: version,
+            session_id: "kvm-none".into(),
+            pin_scheme,
+            receiver_node_id: "cd".repeat(32),
+            receiver_label: "peer".into(),
+            return_edge: Edge::Right,
+            candidates: vec![lan("127.0.0.1:43000".parse().expect("addr"))],
+            topology: DisplayTopology::default(),
+            readiness: SeatReadiness::Ready,
+            permissions: PermissionReport::default(),
         }
     }
 
@@ -3761,10 +3784,41 @@ mod tests {
             };
             assert_eq!(answer.protocol_version, SEAT_PROTOCOL_VERSION);
             assert_eq!(answer.session_id, sid);
+            assert_eq!(answer.pin_scheme, PinScheme::SpkiDerSha256V2);
             assert_eq!(answer.readiness, SeatReadiness::Ready);
             assert_eq!(answer.receiver_node_id.len(), 64);
             assert!(!answer.candidates.is_empty());
         }
+        // A KVM offer pinned under the retired X.509 `cert-v1` scheme fails closed, as does a
+        // legacy payload that omits `pin_scheme` (serde defaults it to `cert-v1`).
+        let resp = seat
+            .svc
+            .handle_request(SeatRequest::AcceptOffer {
+                offer: SeatOffer {
+                    pin_scheme: PinScheme::CertDerSha256V1,
+                    ..kvm_offer(SEAT_PROTOCOL_VERSION, "kvm-cert-v1")
+                },
+                peer_daemon_id: None,
+                modifier_policy: "physical".into(),
+            })
+            .await;
+        assert_eq!(error_code(&resp), "unsupported_pin_scheme", "{resp:?}");
+        let mut legacy = serde_json::to_value(kvm_offer(1, "kvm-legacy")).expect("serialize");
+        legacy
+            .as_object_mut()
+            .expect("offer object")
+            .remove("pin_scheme");
+        let legacy: SeatOffer = serde_json::from_value(legacy).expect("legacy offer");
+        assert_eq!(legacy.pin_scheme, PinScheme::CertDerSha256V1);
+        let resp = seat
+            .svc
+            .handle_request(SeatRequest::AcceptOffer {
+                offer: legacy,
+                peer_daemon_id: None,
+                modifier_policy: "physical".into(),
+            })
+            .await;
+        assert_eq!(error_code(&resp), "unsupported_pin_scheme", "{resp:?}");
         // KVM v3 is still rejected.
         let resp = seat
             .svc
@@ -3780,20 +3834,19 @@ mod tests {
             .svc
             .handle_request(SeatRequest::CommitSender {
                 session_id: "kvm-none".into(),
-                answer: SeatAnswer {
-                    protocol_version: 1,
-                    session_id: "kvm-none".into(),
-                    receiver_node_id: "cd".repeat(32),
-                    receiver_label: "peer".into(),
-                    return_edge: Edge::Right,
-                    candidates: vec![lan("127.0.0.1:43000".parse().expect("addr"))],
-                    topology: DisplayTopology::default(),
-                    readiness: SeatReadiness::Ready,
-                    permissions: PermissionReport::default(),
-                },
+                answer: kvm_answer(1, PinScheme::SpkiDerSha256V2),
             })
             .await;
         assert_eq!(error_code(&resp), "no_pending_offer", "{resp:?}");
+        // A KVM answer pinned under the retired `cert-v1` scheme fails closed before any dial.
+        let resp = seat
+            .svc
+            .handle_request(SeatRequest::CommitSender {
+                session_id: "kvm-none".into(),
+                answer: kvm_answer(SEAT_PROTOCOL_VERSION, PinScheme::CertDerSha256V1),
+            })
+            .await;
+        assert_eq!(error_code(&resp), "unsupported_pin_scheme", "{resp:?}");
 
         assert_eq!(status(&seat).await.protocol_version, SEAT_PROTOCOL_VERSION);
         let _ = seat
@@ -3840,8 +3893,12 @@ mod tests {
             "interactive without allow_input"
         );
         let mut o = v2_offer(ScreenDialDirection::ViewerDialsHost);
-        o.pin_scheme = PinScheme::SpkiDerSha256V2;
-        assert_eq!(accept_code(o).await, "unsupported_pin_scheme");
+        o.pin_scheme = PinScheme::CertDerSha256V1;
+        assert_eq!(
+            accept_code(o).await,
+            "unsupported_pin_scheme",
+            "retired cert-v1"
+        );
         let mut o = v2_offer(ScreenDialDirection::ViewerDialsHost);
         o.viewer_media_node_id = Some("zz".into());
         assert_eq!(accept_code(o).await, "invalid_offer", "bad media node id");
@@ -3908,31 +3965,38 @@ mod tests {
         let hdv = ScreenDialDirection::HostDialsViewer;
         let c = || vec![lan("127.0.0.1:44000".parse().expect("addr"))];
         let m = || vec![lan("127.0.0.1:44001".parse().expect("addr"))];
-        let r = prepare(None, false, PinScheme::SpkiDerSha256V2, vdh, vec![], vec![]).await;
-        assert_eq!(error_code(&r), "unsupported_pin_scheme");
+        let r = prepare(None, false, PinScheme::CertDerSha256V1, vdh, vec![], vec![]).await;
+        assert_eq!(error_code(&r), "unsupported_pin_scheme", "retired cert-v1");
+        let SeatResponse::Error { message, .. } = &r else {
+            panic!("cert-v1 prepare must fail: {r:?}");
+        };
+        assert!(
+            message.contains("cert-v1") && message.contains("spki-v2"),
+            "{message}"
+        );
         let r = prepare(
             Some(ScreenPermission::Interactive),
             false,
-            PinScheme::CertDerSha256V1,
+            PinScheme::SpkiDerSha256V2,
             vdh,
             vec![],
             vec![],
         )
         .await;
         assert_eq!(error_code(&r), "invalid_request");
-        let r = prepare(None, false, PinScheme::CertDerSha256V1, vdh, c(), m()).await;
+        let r = prepare(None, false, PinScheme::SpkiDerSha256V2, vdh, c(), m()).await;
         assert_eq!(
             error_code(&r),
             "invalid_request",
             "VDH delegated viewer with candidates"
         );
-        let r = prepare(None, false, PinScheme::CertDerSha256V1, hdv, c(), c()).await;
+        let r = prepare(None, false, PinScheme::SpkiDerSha256V2, hdv, c(), c()).await;
         assert_eq!(
             error_code(&r),
             "invalid_request",
             "HDV overlapping candidates"
         );
-        let r = prepare(None, false, PinScheme::CertDerSha256V1, hdv, c(), vec![]).await;
+        let r = prepare(None, false, PinScheme::SpkiDerSha256V2, hdv, c(), vec![]).await;
         assert_eq!(
             error_code(&r),
             "invalid_request",
@@ -3942,7 +4006,7 @@ mod tests {
         let r = prepare(
             Some(ScreenPermission::ViewOnly),
             true,
-            PinScheme::CertDerSha256V1,
+            PinScheme::SpkiDerSha256V2,
             vdh,
             vec![],
             vec![],
@@ -3953,7 +4017,7 @@ mod tests {
         };
         assert!(!offer.allow_input && offer.permissions == ScreenPermission::ViewOnly);
         assert!(is_valid_session_binding_token(&offer.session_binding_token));
-        let r2 = prepare(None, false, PinScheme::CertDerSha256V1, vdh, vec![], vec![]).await;
+        let r2 = prepare(None, false, PinScheme::SpkiDerSha256V2, vdh, vec![], vec![]).await;
         let SeatResponse::ScreenOffer { offer: offer2 } = r2 else {
             panic!("re-prepare: {r2:?}");
         };
@@ -3997,6 +4061,13 @@ mod tests {
             commit_code(v2_answer("scr-prep", hdv)).await,
             "invalid_answer",
             "direction"
+        );
+        let mut a = v2_answer("scr-prep", vdh);
+        a.pin_scheme = PinScheme::CertDerSha256V1;
+        assert_eq!(
+            commit_code(a).await,
+            "unsupported_pin_scheme",
+            "retired cert-v1 answer"
         );
         let mut a = v2_answer("scr-prep", vdh);
         a.media_candidates = a.control_candidates.clone();
@@ -4174,6 +4245,7 @@ mod tests {
                 .expect("prepare sender");
             assert_eq!(offer.sender_node_id.len(), 64);
             assert_eq!(offer.protocol_version, SEAT_PROTOCOL_VERSION);
+            assert_eq!(offer.pin_scheme, PinScheme::SpkiDerSha256V2);
 
             let answer = client_b
                 .accept_offer(offer, "physical")
@@ -4181,6 +4253,7 @@ mod tests {
             assert_eq!(answer.readiness, SeatReadiness::Ready);
             assert_eq!(answer.return_edge, Edge::Right);
             assert_eq!(answer.receiver_node_id.len(), 64);
+            assert_eq!(answer.pin_scheme, PinScheme::SpkiDerSha256V2);
             assert!(!answer.candidates.is_empty());
 
             client_a
@@ -4256,7 +4329,7 @@ mod tests {
                         source_mode: "display".into(),
                         allow_input: true,
                         permissions: None,
-                        pin_scheme: PinScheme::CertDerSha256V1,
+                        pin_scheme: PinScheme::SpkiDerSha256V2,
                         viewer_node_id: None,
                         viewer_media_node_id: None,
                         direction,
