@@ -16,7 +16,8 @@ use plugged_in_core::{
     Engine, EngineCommand, FocusOwner, ReceiverConfig, SenderConfig, SilentHost, opposite_edge,
 };
 use plugged_in_platform::{
-    DisplayBounds, ModifierPolicy, SyntheticMouseDriver, native_synthetic_driver, now_monotonic_us,
+    DisplayBounds, ModifierPolicy, SeatLease, SyntheticMouseDriver, native_synthetic_driver,
+    now_monotonic_us,
 };
 use plugged_in_protocol::{
     Edge, InputEvent, InputKind, MouseAccumulator, ReceiverTelemetry, hid,
@@ -282,6 +283,78 @@ async fn drive_return_from_remote(
 pub async fn run_kvm_e2e(opts: KvmE2eOptions) -> KvmE2eReport {
     let host = Arc::new(SilentHost);
     let mut notes = Vec::new();
+    let mode_label = if opts.real_mouse {
+        if cfg!(target_os = "macos") {
+            "real-os-macos-cgevent"
+        } else {
+            "real-os-linux-uinput"
+        }
+    } else {
+        "virtual-core-command"
+    };
+
+    // Real-hardware OS capture/injection MUST hold the single-owner SeatLease so it cannot
+    // collide with `plugged-in-agent`'s CGEventTap/uinput; `--virtual` never needs a lease.
+    let _seat_lease = if opts.real_mouse {
+        match SeatLease::acquire("plugged-in-bench-e2e") {
+            Ok(lease) => Some(lease),
+            Err(e) => {
+                return KvmE2eReport {
+                    suite: format!("kvm-e2e-{mode_label}"),
+                    mode: mode_label.to_string(),
+                    target: opts
+                        .target
+                        .map_or_else(|| "loopback".to_string(), |a| a.to_string()),
+                    hz: opts.hz,
+                    trigger_edge: format!("{:?}", opts.trigger_edge),
+                    source_owned_trajectory: opts.source_owned_trajectory,
+                    passed: false,
+                    human_override: false,
+                    dead_corner_rejected: false,
+                    enter_norm_expected: 0.35,
+                    enter_norm_actual: 0.0,
+                    enter_norm_err: 1.0,
+                    return_norm_expected: 0.65,
+                    return_norm_actual: 0.0,
+                    return_norm_err: 1.0,
+                    reentry_bounce_free: false,
+                    figure8_drift_dx: 0,
+                    figure8_drift_dy: 0,
+                    stuck_keys_after_handoff: 0,
+                    stuck_buttons_after_handoff: 0,
+                    cursor_hidden_while_remote: false,
+                    mac_cursor_drift_while_remote_px: 0.0,
+                    warp_spikes_suppressed: 0,
+                    last_cursor_cg_error: 0,
+                    tap_overhead_p50_us: 0,
+                    tap_overhead_p99_us: 0,
+                    wakeup_send_p50_us: 0,
+                    wakeup_send_p99_us: 0,
+                    return_dead_p50_us: 0,
+                    return_dead_p99_us: 0,
+                    return_actor_p50_us: 0,
+                    return_actor_p99_us: 0,
+                    wire_rtt_p50_us: 0,
+                    wire_rtt_p99_us: 0,
+                    receiver_inject_p50_us: 0,
+                    receiver_inject_p99_us: 0,
+                    handoff_enter_p50_ms: 0.0,
+                    handoff_return_p50_ms: 0.0,
+                    handoff_rtt_p50_ms: 0.0,
+                    handoff_rtt_p99_ms: 0.0,
+                    events_forwarded: 0,
+                    events_injected: 0,
+                    abs_events: 0,
+                    stale_epoch_dropped: 0,
+                    notes: vec![format!(
+                        "refusing real-mouse kvm-e2e while another seat owner holds the lease: {e}"
+                    )],
+                };
+            }
+        }
+    } else {
+        None
+    };
 
     // Start local loopback receiver if no remote `--target` was specified.
     let (local_receiver, target_addr, target_label) = if let Some(addr) = opts.target {
@@ -310,16 +383,6 @@ pub async fn run_kvm_e2e(opts: KvmE2eOptions) -> KvmE2eReport {
     let sender = Engine::spawn_sender(scfg, host)
         .await
         .expect("spawn sender engine");
-
-    let mode_label = if opts.real_mouse {
-        if cfg!(target_os = "macos") {
-            "real-os-macos-cgevent"
-        } else {
-            "real-os-linux-uinput"
-        }
-    } else {
-        "virtual-core-command"
-    };
 
     let mut report = KvmE2eReport {
         suite: format!("kvm-e2e-{mode_label}"),
@@ -1157,6 +1220,11 @@ pub async fn run_kvm_border_bench(
     trigger_edge: Edge,
     idle_ms: u64,
 ) {
+    let _seat_lease = SeatLease::acquire("plugged-in-bench-border").unwrap_or_else(|e| {
+        eprintln!("Refusing to start kvm-border-bench while another seat owner is active: {e}");
+        eprintln!("Stop the active owner (or yield plugged-in-agent) to avoid CGEventTap collisions.");
+        std::process::exit(1);
+    });
     let host = Arc::new(SilentHost);
     let mut scfg = SenderConfig::new(target, path, trigger_edge);
     scfg.capture_os = true;

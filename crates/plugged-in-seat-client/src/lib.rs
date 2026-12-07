@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use plugged_in_protocol::{
-    Edge, PermissionKind, SeatAnswer, SeatDescriptor, SeatOffer, SeatRequest, SeatResponse,
+    Edge, PermissionKind, ScreenShareAnswer, ScreenShareOffer, SeatAnswer, SeatDescriptor,
+    SeatOffer, SeatRequest, SeatResponse,
 };
 use thiserror::Error;
 
@@ -147,6 +148,68 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
 
     fn stop_session(&self, session_id: Option<String>) -> Result<String, SeatClientError> {
         match self.request(&SeatRequest::StopSession { session_id })? {
+            SeatResponse::Ok { message } => Ok(message),
+            SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
+            other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    fn prepare_screen_viewer(
+        &self,
+        session_id: impl Into<String>,
+        peer_label: impl Into<String>,
+        source_mode: impl Into<String>,
+        allow_input: bool,
+    ) -> Result<ScreenShareOffer, SeatClientError> {
+        let req = SeatRequest::PrepareScreenViewer {
+            session_id: session_id.into(),
+            peer_daemon_id: None,
+            peer_label: peer_label.into(),
+            source_mode: source_mode.into(),
+            allow_input,
+        };
+        match self.request(&req)? {
+            SeatResponse::ScreenOffer { offer } => Ok(offer),
+            SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
+            other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    fn accept_screen_offer(
+        &self,
+        offer: ScreenShareOffer,
+    ) -> Result<ScreenShareAnswer, SeatClientError> {
+        let req = SeatRequest::AcceptScreenOffer {
+            offer,
+            peer_daemon_id: None,
+        };
+        match self.request(&req)? {
+            SeatResponse::ScreenAnswer { answer } => Ok(answer),
+            SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
+            other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    fn commit_screen_viewer(
+        &self,
+        session_id: impl Into<String>,
+        answer: ScreenShareAnswer,
+    ) -> Result<String, SeatClientError> {
+        let req = SeatRequest::CommitScreenViewer {
+            session_id: session_id.into(),
+            answer,
+        };
+        match self.request(&req)? {
+            SeatResponse::ScreenCommitted { message, .. } | SeatResponse::Ok { message } => {
+                Ok(message)
+            }
+            SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
+            other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    fn stop_screen_session(&self, session_id: Option<String>) -> Result<String, SeatClientError> {
+        match self.request(&SeatRequest::StopScreenSession { session_id })? {
             SeatResponse::Ok { message } => Ok(message),
             SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
             other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
@@ -352,13 +415,135 @@ impl SeatClient for FakeSeatClient {
                     permissions: desc.permissions,
                 },
             }),
+            SeatRequest::PrepareScreenViewer {
+                session_id,
+                source_mode,
+                allow_input,
+                ..
+            } => Ok(SeatResponse::ScreenOffer {
+                offer: ScreenShareOffer {
+                    protocol_version: plugged_in_protocol::SEAT_PROTOCOL_VERSION,
+                    session_id: session_id.clone(),
+                    viewer_node_id: "22".repeat(32),
+                    viewer_label: desc.host_name.clone(),
+                    source_mode: source_mode.clone(),
+                    allow_input: *allow_input,
+                    candidates: Vec::new(),
+                    expires_at_unix_s: u64::MAX,
+                    ttl_secs: 30,
+                },
+            }),
+            SeatRequest::AcceptScreenOffer { offer, .. } => Ok(SeatResponse::ScreenAnswer {
+                answer: ScreenShareAnswer {
+                    protocol_version: plugged_in_protocol::SEAT_PROTOCOL_VERSION,
+                    session_id: offer.session_id.clone(),
+                    host_node_id: "33".repeat(32),
+                    host_label: desc.host_name.clone(),
+                    source_mode: offer.source_mode.clone(),
+                    candidates: Vec::new(),
+                    topology: desc.topology.clone(),
+                    readiness: desc.readiness,
+                    permissions: desc.permissions,
+                },
+            }),
+            SeatRequest::CommitScreenViewer { .. } => Ok(SeatResponse::ScreenCommitted {
+                connected: true,
+                message: "ok".into(),
+            }),
             SeatRequest::CommitSender { .. }
             | SeatRequest::RequestFocus { .. }
             | SeatRequest::StopSession { .. }
+            | SeatRequest::StopScreenSession { .. }
             | SeatRequest::RevealAgentInFinder
             | SeatRequest::Yield => Ok(SeatResponse::Ok {
                 message: "ok".into(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugged_in_protocol::{
+        CandidateAddr, CandidateKind, DisplayTopology, PermissionReport, SEAT_PROTOCOL_VERSION,
+        SeatReadiness,
+    };
+
+    #[test]
+    fn phase1_seat_descriptor_json_remains_v1_compatible() {
+        let phase1_json = serde_json::json!({
+            "protocol_version": 1,
+            "os": "macos",
+            "host_name": "macbook",
+            "form_factor": "desktop",
+            "roles": ["input_source", "input_sink"],
+            "readiness": "ready",
+            "permissions": {
+                "os_label": "macOS 27",
+                "responsible_app": "Plugged-In Agent.app",
+                "entries": []
+            },
+            "topology": { "generation": 1, "displays": [] },
+            "owner_pid": 42,
+            "owner_generation": 1
+        });
+        let parsed: SeatDescriptor =
+            serde_json::from_value(phase1_json).expect("Phase 1 SeatDescriptor must deserialize");
+        assert_eq!(parsed.protocol_version, 1);
+        assert!(parsed.active_session.is_none());
+        assert!(parsed.active_screen_session.is_none());
+    }
+
+    #[test]
+    fn screen_share_seat_messages_round_trip_and_fake_client_handles_them() {
+        let offer = ScreenShareOffer {
+            protocol_version: SEAT_PROTOCOL_VERSION,
+            session_id: "scr-1".into(),
+            viewer_node_id: "aa".repeat(32),
+            viewer_label: "macbook".into(),
+            source_mode: "display".into(),
+            allow_input: true,
+            candidates: vec![CandidateAddr {
+                addr: "127.0.0.1:41234".parse().unwrap(),
+                kind: CandidateKind::DirectLan,
+            }],
+            expires_at_unix_s: 1_800_000_000,
+            ttl_secs: 30,
+        };
+        let req = SeatRequest::AcceptScreenOffer {
+            offer: offer.clone(),
+            peer_daemon_id: Some("daemon-1".into()),
+        };
+        let encoded = serde_json::to_string(&req).expect("serialize");
+        let decoded: SeatRequest = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, req);
+
+        let answer = ScreenShareAnswer {
+            protocol_version: SEAT_PROTOCOL_VERSION,
+            session_id: "scr-1".into(),
+            host_node_id: "bb".repeat(32),
+            host_label: "linux-box".into(),
+            source_mode: "display".into(),
+            candidates: offer.candidates.clone(),
+            topology: DisplayTopology::default(),
+            readiness: SeatReadiness::Ready,
+            permissions: PermissionReport::default(),
+        };
+        let resp = SeatResponse::ScreenAnswer { answer };
+        let resp_json = serde_json::to_string(&resp).expect("serialize resp");
+        let resp_dec: SeatResponse = serde_json::from_str(&resp_json).expect("deserialize resp");
+        assert_eq!(resp_dec, resp);
+
+        let fake = FakeSeatClient::new(SeatDescriptor::default());
+        let f_offer = fake
+            .prepare_screen_viewer("scr-2", "linux", "virtual", true)
+            .expect("prepare screen viewer");
+        let f_answer = fake.accept_screen_offer(f_offer).expect("accept screen offer");
+        fake.commit_screen_viewer("scr-2", f_answer)
+            .expect("commit screen viewer");
+        fake.stop_screen_session(Some("scr-2".into()))
+            .expect("stop screen session");
+        assert_eq!(fake.recorded_requests().len(), 4);
     }
 }

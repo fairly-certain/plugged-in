@@ -6,7 +6,9 @@
 //! - Closed-loop `TelemetryRequest`/`TelemetryReport` and live `Ping`/`Pong` probing
 //! - Symmetric `FocusEnter`/`FocusLeave { edge_normalized }` handoff + Zero-Stuck-Keys
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -141,6 +143,9 @@ pub enum EngineCommand {
     RequestTelemetry(oneshot::Sender<Option<ReceiverTelemetry>>),
     /// Send a live `Ping` datagram through the active KVM session and return RTT in microseconds.
     MeasurePing(oneshot::Sender<Option<u64>>),
+    /// Push a refreshed receiver [`DisplayTopology`] (bumps `generation`, updates `FocusStateMachine`
+    /// dimensions, and sends `ControlMessage::TopologyUpdate` to any connected sender).
+    UpdateTopology(DisplayTopology),
     /// Gracefully stop the engine, release held keys, and restore local cursor state.
     Shutdown,
 }
@@ -156,6 +161,15 @@ pub struct Engine {
     mac_capture_control: Option<Arc<plugged_in_platform::macos::CaptureControl>>,
 }
 
+const HAPPY_EYEBALLS_HEADSTART: Duration = Duration::from_millis(120);
+const DIAL_OVERALL_TIMEOUT: Duration = Duration::from_secs(2);
+const SLEEP_WAKE_REBIND_THRESHOLD: Duration = Duration::from_secs(5);
+const RECEIVER_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+type DialFuture<'a> = Pin<
+    Box<dyn Future<Output = (SocketAddr, Result<PeerSession, TransportError>)> + Send + 'a>,
+>;
+
 async fn dial_single_candidate(
     peer: &QuicPeer,
     addr: SocketAddr,
@@ -170,8 +184,44 @@ async fn dial_single_candidate(
     }
 }
 
-/// Dial primary + fallback candidates with mutual pinning when `expected_server_node_id` is set.
-/// Returns `(PeerSession, winning_addr)` so Direct LAN is preferred with automatic Tailscale failover.
+fn make_dial_future<'a>(
+    peer: &'a QuicPeer,
+    addr: SocketAddr,
+    path: PathKind,
+    expected_server: Option<NodeId>,
+) -> DialFuture<'a> {
+    Box::pin(async move {
+        let res = dial_single_candidate(peer, addr, path, expected_server).await;
+        (addr, res)
+    })
+}
+
+async fn poll_next_dial(
+    active: &mut Vec<DialFuture<'_>>,
+) -> Result<(PeerSession, SocketAddr), TransportError> {
+    std::future::poll_fn(|cx| {
+        for idx in 0..active.len() {
+            if let std::task::Poll::Ready((addr, res)) = active[idx].as_mut().poll(cx) {
+                let _completed = active.swap_remove(idx);
+                return std::task::Poll::Ready(res.map(|s| (s, addr)));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+fn is_network_rebind_error(err: &TransportError) -> bool {
+    err.is_network_rebind_candidate()
+}
+
+/// Dial primary + fallback candidates using staggered Happy-Eyeballs parallel racing with strict
+/// mutual TLS `NodeId` pinning (`expected_server_node_id` enforced on every racing task).
+///
+/// Direct LAN candidate(s) start immediately; if LAN has not connected after 120 ms (or fails
+/// immediately), Tailscale / secondary fallback candidate(s) start concurrently while keeping
+/// the LAN handshake alive. The first mutually-pinned TLS 1.3 handshake to complete wins and
+/// all losing handshakes are cleanly dropped/closed.
 async fn dial_sender_session(
     peer: &QuicPeer,
     cfg: &SenderConfig,
@@ -179,34 +229,93 @@ async fn dial_sender_session(
     let mut candidates = Vec::with_capacity(1 + cfg.fallback_addrs.len());
     candidates.push((cfg.target_addr, cfg.path));
     for &(addr, path) in &cfg.fallback_addrs {
-        if addr != cfg.target_addr {
+        if !candidates.iter().any(|(a, _)| *a == addr) {
             candidates.push((addr, path));
         }
     }
-    let mut last_err: Option<TransportError> = None;
-    let total = candidates.len();
-    for (idx, (addr, path)) in candidates.into_iter().enumerate() {
-        let per_attempt = if total > 1 && idx == 0 && path == PathKind::DirectLan {
-            Duration::from_millis(750)
-        } else {
-            Duration::from_secs(2)
-        };
-        match tokio::time::timeout(
-            per_attempt,
+    if candidates.is_empty() {
+        return Err(TransportError::Config("no dial candidates provided".into()));
+    }
+    if candidates.len() == 1 {
+        let (addr, path) = candidates[0];
+        return match tokio::time::timeout(
+            DIAL_OVERALL_TIMEOUT,
             dial_single_candidate(peer, addr, path, cfg.expected_server_node_id),
         )
         .await
         {
-            Ok(Ok(session)) => return Ok((session, addr)),
-            Ok(Err(e)) => last_err = Some(e),
-            Err(_) => {
-                last_err = Some(TransportError::Config(format!(
-                    "dial candidate {addr} timed out"
-                )));
+            Ok(Ok(session)) => Ok((session, addr)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(TransportError::Config(format!(
+                "dial candidate {addr} timed out"
+            ))),
+        };
+    }
+
+    let has_lan = candidates.iter().any(|(_, p)| *p == PathKind::DirectLan);
+    let has_ts = candidates.iter().any(|(_, p)| *p == PathKind::Tailscale);
+    let (wave_primary, mut wave_fallback): (Vec<_>, Vec<_>) = if has_lan && has_ts {
+        candidates
+            .into_iter()
+            .partition(|(_, p)| *p == PathKind::DirectLan)
+    } else {
+        let mut iter = candidates.into_iter();
+        let first = iter.next().into_iter().collect();
+        (first, iter.collect())
+    };
+
+    let expected = cfg.expected_server_node_id;
+    let mut active: Vec<DialFuture<'_>> = wave_primary
+        .into_iter()
+        .map(|(addr, path)| make_dial_future(peer, addr, path, expected))
+        .collect();
+
+    let race = async {
+        let mut last_err: Option<TransportError> = None;
+        let stagger = tokio::time::sleep(HAPPY_EYEBALLS_HEADSTART);
+        tokio::pin!(stagger);
+
+        loop {
+            if active.is_empty() {
+                if !wave_fallback.is_empty() {
+                    for (addr, path) in wave_fallback.drain(..) {
+                        active.push(make_dial_future(peer, addr, path, expected));
+                    }
+                } else {
+                    return Err(last_err.unwrap_or_else(|| {
+                        TransportError::Config("all dial candidates failed".into())
+                    }));
+                }
+            }
+
+            tokio::select! {
+                biased;
+                res = poll_next_dial(&mut active) => match res {
+                    Ok(winner) => {
+                        // Dropping `active` cancels/closes all losing in-flight QUIC handshakes.
+                        drop(active);
+                        return Ok(winner);
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                },
+                _ = &mut stagger, if !wave_fallback.is_empty() => {
+                    for (addr, path) in wave_fallback.drain(..) {
+                        active.push(make_dial_future(peer, addr, path, expected));
+                    }
+                }
             }
         }
+    };
+
+    match tokio::time::timeout(DIAL_OVERALL_TIMEOUT, race).await {
+        Ok(res) => res,
+        Err(_) => Err(TransportError::Config(format!(
+            "parallel dial to {} timed out",
+            cfg.target_addr
+        ))),
     }
-    Err(last_err.unwrap_or_else(|| TransportError::Config("no dial candidates provided".into())))
 }
 
 impl Engine {
@@ -714,15 +823,17 @@ async fn run_receiver_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
 ) -> Result<(), EngineError> {
     let local_addr = server.local_addr()?;
-    let (initial_topo, initial_w, initial_h) = resolve_receiver_topology(&cfg);
+    let (mut current_topo, mut screen_w, mut screen_h) = resolve_receiver_topology(&cfg);
+    let mut topo_generation: u32 = current_topo.generation.max(1);
+    current_topo.generation = topo_generation;
     host.on_log(&format!(
         "plugged-in-core receiver listening on {} (NodeId={}, return_edge={:?}, screen={}x{}, displays={}, policy={:?}, inject_to_os={}, clipboard={})",
         local_addr,
         server.node_id(),
         cfg.return_edge,
-        initial_w as u32,
-        initial_h as u32,
-        initial_topo.displays.len(),
+        screen_w as u32,
+        screen_h as u32,
+        current_topo.displays.len(),
         cfg.policy,
         cfg.inject_to_os,
         cfg.enable_clipboard
@@ -746,8 +857,21 @@ async fn run_receiver_loop(
             tokio::select! {
                 biased;
                 cmd = cmd_rx.recv() => {
-                    if matches!(cmd, None | Some(EngineCommand::Shutdown)) {
-                        break None;
+                    match cmd {
+                        None | Some(EngineCommand::Shutdown) => break None,
+                        Some(EngineCommand::UpdateTopology(mut next_topo))
+                            if !next_topo.displays.is_empty() =>
+                        {
+                            topo_generation = topo_generation
+                                .saturating_add(1)
+                                .max(next_topo.generation);
+                            next_topo.generation = topo_generation;
+                            let (w, h) = next_topo.bounding_size();
+                            screen_w = w as f64;
+                            screen_h = h as f64;
+                            current_topo = next_topo;
+                        }
+                        _ => {}
                     }
                 }
                 _ = timeout_fut => {
@@ -782,14 +906,22 @@ async fn run_receiver_loop(
         };
         ever_connected = true;
 
-        // Refresh topology on each connection so monitor changes take effect on reconnect.
-        let (topology, screen_w, screen_h) = if cfg.inject_to_os && cfg.screen_width <= 0.0 {
-            let topo = native_display_topology();
-            let (w, h) = topo.bounding_size();
-            (topo, w as f64, h as f64)
-        } else {
-            resolve_receiver_topology(&cfg)
-        };
+        // Refresh live OS display topology on every connect/reconnect so monitor hot-plug or
+        // wake changes take effect immediately without restarting the receiver.
+        if cfg.inject_to_os
+            && let Ok(mut fresh) = tokio::task::spawn_blocking(native_display_topology).await
+            && !fresh.displays.is_empty()
+        {
+            if fresh.displays != current_topo.displays {
+                topo_generation = topo_generation.saturating_add(1);
+            }
+            fresh.generation = topo_generation;
+            let (w, h) = fresh.bounding_size();
+            screen_w = w as f64;
+            screen_h = h as f64;
+            current_topo = fresh;
+        }
+        let topology = current_topo.clone();
 
         let peer_addr = session.remote_addr();
         host.on_log(&format!("peer connected from {peer_addr}"));
@@ -938,6 +1070,10 @@ async fn run_receiver_loop(
         let mut edge_returns = 0u64;
         let mut rev_seq = 1u64;
         let mut shutdown_requested = false;
+        let mut topo_poll = tokio::time::interval(RECEIVER_TOPOLOGY_POLL_INTERVAL);
+        topo_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so we only poll after the interval elapses.
+        topo_poll.tick().await;
 
         loop {
             let deadman = async {
@@ -947,14 +1083,49 @@ async fn run_receiver_loop(
                     std::future::pending::<()>().await;
                 }
             };
+            let topo_tick = async {
+                if cfg.inject_to_os {
+                    topo_poll.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
 
             tokio::select! {
                 biased;
                 cmd = cmd_rx.recv() => {
-                    if matches!(cmd, None | Some(EngineCommand::Shutdown)) {
-                        let _ = injector.release_all(&mut key_state);
-                        shutdown_requested = true;
-                        break;
+                    match cmd {
+                        None | Some(EngineCommand::Shutdown) => {
+                            let _ = injector.release_all(&mut key_state);
+                            shutdown_requested = true;
+                            break;
+                        }
+                        Some(EngineCommand::UpdateTopology(mut next_topo))
+                            if !next_topo.displays.is_empty() =>
+                        {
+                            topo_generation = topo_generation
+                                .saturating_add(1)
+                                .max(next_topo.generation);
+                            next_topo.generation = topo_generation;
+                            let (w, h) = next_topo.bounding_size();
+                            screen_w = w as f64;
+                            screen_h = h as f64;
+                            current_topo = next_topo;
+                            fsm.tracker_mut().set_dimensions(screen_w, screen_h);
+                            host.on_log(&format!(
+                                "  [topology] refreshed receiver geometry to {}x{} ({} displays, gen={})",
+                                w,
+                                h,
+                                current_topo.displays.len(),
+                                current_topo.generation
+                            ));
+                            let _ = ctrl_tx
+                                .lock()
+                                .await
+                                .send(&ControlMessage::TopologyUpdate(current_topo.clone()))
+                                .await;
+                        }
+                        _ => {}
                     }
                 }
                 sig = sig_rx.recv() => {
@@ -1293,6 +1464,33 @@ async fn run_receiver_loop(
                 _ = deadman => {
                     let _ = injector.release_all(&mut key_state);
                 }
+                _ = topo_tick => {
+                    if let Ok(mut fresh) =
+                        tokio::task::spawn_blocking(native_display_topology).await
+                        && !fresh.displays.is_empty()
+                        && fresh.displays != current_topo.displays
+                    {
+                        topo_generation = topo_generation.saturating_add(1);
+                        fresh.generation = topo_generation;
+                        let (w, h) = fresh.bounding_size();
+                        screen_w = w as f64;
+                        screen_h = h as f64;
+                        current_topo = fresh;
+                        fsm.tracker_mut().set_dimensions(screen_w, screen_h);
+                        host.on_log(&format!(
+                            "  [topology] display change detected -> {}x{} ({} displays, gen={})",
+                            w,
+                            h,
+                            current_topo.displays.len(),
+                            current_topo.generation
+                        ));
+                        let _ = ctrl_tx
+                            .lock()
+                            .await
+                            .send(&ControlMessage::TopologyUpdate(current_topo.clone()))
+                            .await;
+                    }
+                }
             }
         }
 
@@ -1430,6 +1628,8 @@ async fn run_sender_supervisor(
     cbs: &CaptureCallbacks<'_>,
 ) {
     let mut consecutive_failures: u32 = 0;
+    let mut last_dial_failed_net = false;
+    let mut disconnected_at: Option<Instant> = None;
     loop {
         let (session, active_addr) = match current_session.take() {
             Some(s) => (s, current_addr.take().unwrap_or(cfg.target_addr)),
@@ -1478,6 +1678,20 @@ async fn run_sender_supervisor(
                 if should_shutdown {
                     break;
                 }
+                let prolonged_disconnect = disconnected_at
+                    .is_some_and(|t| t.elapsed() >= SLEEP_WAKE_REBIND_THRESHOLD);
+                if last_dial_failed_net || prolonged_disconnect {
+                    match peer.rebind_ephemeral() {
+                        Ok(()) => {
+                            host.on_log(
+                                "  [net] rebound ephemeral UDP socket for sleep/wake recovery",
+                            );
+                        }
+                        Err(e) => {
+                            host.on_log(&format!("  [net] ephemeral UDP rebind failed: {e}"));
+                        }
+                    }
+                }
                 let dial_res = tokio::select! {
                     biased;
                     cmd = cmd_rx.recv() => {
@@ -1491,11 +1705,13 @@ async fn run_sender_supervisor(
                 match dial_res {
                     Ok((s, addr)) => {
                         consecutive_failures = 0;
+                        last_dial_failed_net = false;
                         host.on_log(&format!("  [net] reconnected to {addr}"));
                         (s, addr)
                     }
-                    Err(_) => {
+                    Err(e) => {
                         consecutive_failures = consecutive_failures.saturating_add(1);
+                        last_dial_failed_net = is_network_rebind_error(&e);
                         continue;
                     }
                 }
@@ -1507,6 +1723,7 @@ async fn run_sender_supervisor(
 
         let exit = run_sender_pump_core(
             session,
+            peer.local_addr().ok(),
             active_addr,
             cons,
             host,
@@ -1521,6 +1738,7 @@ async fn run_sender_supervisor(
         if exit == PumpExit::Shutdown || !cfg.auto_reconnect {
             break;
         }
+        disconnected_at = Some(Instant::now());
     }
 
     (cbs.set_peer_connected)(false);
@@ -1540,6 +1758,7 @@ struct PendingPing {
 #[allow(clippy::too_many_arguments)]
 async fn run_sender_pump_core(
     session: PeerSession,
+    local_addr: Option<SocketAddr>,
     target_addr: SocketAddr,
     cons: &mut rtrb::Consumer<InputEvent>,
     host: &Arc<dyn EngineHost>,
@@ -1558,6 +1777,9 @@ async fn run_sender_pump_core(
     let mut conn_snap = (*snapshot.load_full()).clone();
     conn_snap.running = true;
     conn_snap.peer_connected = true;
+    if local_addr.is_some() {
+        conn_snap.local_addr = local_addr;
+    }
     conn_snap.peer_addr = Some(target_addr);
     conn_snap.focus = FocusOwner::Local;
     publish_snapshot(snapshot, host, conn_snap);
@@ -1582,6 +1804,23 @@ async fn run_sender_pump_core(
                 break;
             }
         }
+    });
+
+    // Materialize the `+10` bidirectional QUIC control stream immediately on connect so the
+    // receiver leaves `accept_control_channel()` and pushes its live `TopologyUpdate` before
+    // the first edge crossing (QUIC `open_bi` is lazy until the first byte is written).
+    let _ = ctrl_send_tx.send(ControlMessage::Hello {
+        protocol_version: 1,
+        device_name: "plugged-in-sender".into(),
+        capabilities: plugged_in_protocol::PeerCapabilities {
+            input_capture: true,
+            input_emulate: false,
+            screen_capture: false,
+            virtual_display: false,
+            hevc_444: false,
+            clipboard: enable_clipboard,
+            biometric_auth: false,
+        },
     });
 
     // Dedicated event-driven reverse datagram listener: handles `Pong`, symmetric 0-RTT
@@ -1638,6 +1877,10 @@ async fn run_sender_pump_core(
                 ControlMessage::TopologyUpdate(topo) => {
                     let (w, h) = topo.bounding_size();
                     dims_cb(w, h);
+                    let mut next = (*snap_r.load_full()).clone();
+                    next.remote_display_size = Some((w, h));
+                    next.remote_topology_generation = topo.generation;
+                    publish_snapshot(&snap_r, &host_r, next);
                     host_r.on_log(&format!(
                         "  [topology] remote display bounding={}x{} ({} displays, gen={})",
                         w,
@@ -1932,6 +2175,7 @@ async fn run_sender_pump_core(
                                 disconnected = true;
                             }
                         }
+                        Some(EngineCommand::UpdateTopology(_)) => {}
                     }
                 }
                 _ = session.closed() => {
@@ -2612,6 +2856,232 @@ mod tests {
         assert_eq!(
             tel2_after.held_keys, 1,
             "delayed FocusLeave(1) must NOT release a key held in epoch 2"
+        );
+
+        sender.shutdown().await.unwrap();
+        receiver.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_races_fallback_under_600ms_when_primary_blackholed() {
+        let host = Arc::new(SilentHost);
+        // Bind a UDP socket that never replies to simulate a dead/blackholed Direct LAN candidate.
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind blackhole");
+        let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
+
+        let sender_peer = QuicPeer::bind_client_only(
+            "127.0.0.1:0".parse().unwrap(),
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+        )
+        .expect("bind client peer");
+
+        let mut rcfg = ReceiverConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ModifierPolicy::Physical,
+            Edge::Right,
+            1920.0,
+            1080.0,
+        );
+        rcfg.inject_to_os = false;
+        rcfg.expected_client_node_id = Some(sender_peer.node_id());
+        let receiver = Engine::spawn_receiver(rcfg, host.clone()).await.unwrap();
+        let recv_addr = receiver.local_addr().unwrap();
+
+        let mut scfg = SenderConfig::new(blackhole_addr, PathKind::DirectLan, Edge::Left);
+        scfg.capture_os = false;
+        scfg.enable_clipboard = false;
+        scfg.expected_server_node_id = Some(receiver.node_id());
+        scfg.fallback_addrs = vec![(recv_addr, PathKind::Tailscale)];
+
+        let t0 = Instant::now();
+        let sender = Engine::spawn_sender_with_peer(scfg, host, Some(sender_peer))
+            .await
+            .expect("Happy Eyeballs must connect via fallback");
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "Happy Eyeballs failover took {:?} (expected < 600ms)",
+            elapsed
+        );
+        let snap = sender.snapshot();
+        assert!(snap.peer_connected);
+        assert_eq!(snap.peer_addr, Some(recv_addr));
+
+        sender.shutdown().await.unwrap();
+        receiver.shutdown().await.unwrap();
+        drop(blackhole);
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_certificate_pinning_rejects_impostor_during_parallel_race() {
+        let host = Arc::new(SilentHost);
+
+        // Impostor receiver (unpinned server cert, different NodeId than expected).
+        let mut imp_cfg = ReceiverConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ModifierPolicy::Physical,
+            Edge::Right,
+            1920.0,
+            1080.0,
+        );
+        imp_cfg.inject_to_os = false;
+        let impostor = Engine::spawn_receiver(imp_cfg, host.clone()).await.unwrap();
+        let impostor_addr = impostor.local_addr().unwrap();
+
+        // Case A: Impostor primary + second impostor fallback, pinned to an unrelated NodeId -> MUST reject.
+        let fake_expected = NodeId([0xAB; 32]);
+        let mut reject_cfg = SenderConfig::new(impostor_addr, PathKind::DirectLan, Edge::Left);
+        reject_cfg.capture_os = false;
+        reject_cfg.enable_clipboard = false;
+        reject_cfg.expected_server_node_id = Some(fake_expected);
+        reject_cfg.fallback_addrs = vec![(impostor_addr, PathKind::Tailscale)];
+        let res = Engine::spawn_sender(reject_cfg, host.clone()).await;
+        assert!(
+            res.is_err(),
+            "certificate pinning must reject impostor during parallel racing"
+        );
+
+        // Case B: Impostor on DirectLan + genuine mutually-pinned receiver on Tailscale ->
+        // impostor is rejected and genuine pinned receiver wins!
+        let sender_peer = QuicPeer::bind_client_only(
+            "127.0.0.1:0".parse().unwrap(),
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+        )
+        .expect("bind client peer");
+
+        let mut real_cfg = ReceiverConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ModifierPolicy::Physical,
+            Edge::Right,
+            1920.0,
+            1080.0,
+        );
+        real_cfg.inject_to_os = false;
+        real_cfg.expected_client_node_id = Some(sender_peer.node_id());
+        let genuine = Engine::spawn_receiver(real_cfg, host.clone()).await.unwrap();
+        let genuine_addr = genuine.local_addr().unwrap();
+
+        let mut race_cfg = SenderConfig::new(impostor_addr, PathKind::DirectLan, Edge::Left);
+        race_cfg.capture_os = false;
+        race_cfg.enable_clipboard = false;
+        race_cfg.expected_server_node_id = Some(genuine.node_id());
+        race_cfg.fallback_addrs = vec![(genuine_addr, PathKind::Tailscale)];
+
+        let sender = Engine::spawn_sender_with_peer(race_cfg, host, Some(sender_peer))
+            .await
+            .expect("genuine pinned fallback must win when primary is an impostor");
+        assert_eq!(sender.snapshot().peer_addr, Some(genuine_addr));
+        assert!(sender.snapshot().peer_connected);
+
+        sender.shutdown().await.unwrap();
+        genuine.shutdown().await.unwrap();
+        impostor.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn receiver_topology_update_bumps_generation_and_refreshes_fsm_geometry() {
+        let host = Arc::new(SilentHost);
+        let mut rcfg = ReceiverConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ModifierPolicy::Physical,
+            Edge::Right,
+            1920.0,
+            1080.0,
+        );
+        rcfg.inject_to_os = false;
+        let receiver = Engine::spawn_receiver(rcfg, host.clone()).await.unwrap();
+        let addr = receiver.local_addr().unwrap();
+
+        let mut scfg = SenderConfig::new(addr, PathKind::DirectLan, Edge::Left);
+        scfg.capture_os = false;
+        scfg.enable_clipboard = false;
+        let sender = Engine::spawn_sender(scfg, host).await.unwrap();
+
+        // Wait for initial TopologyUpdate (gen=1, 1920x1080).
+        let mut saw_initial = false;
+        for _ in 0..40 {
+            let s = sender.snapshot();
+            if s.remote_topology_generation == 1 && s.remote_display_size == Some((1920, 1080)) {
+                saw_initial = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_initial, "sender must receive initial TopologyUpdate");
+
+        sender.send_command(EngineCommand::FocusToRemote {
+            edge_normalized: 0.5,
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        sender.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+            10,
+            now_monotonic_us(),
+            1,
+            InputKind::MouseAbs,
+            0,
+            32_768,
+            32_768,
+        )));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let tel_before = sender
+            .request_telemetry(Duration::from_millis(500))
+            .await
+            .expect("telemetry before topology update");
+        assert!((tel_before.cursor_x - 959.5).abs() < 2.0);
+        assert!((tel_before.cursor_y - 539.5).abs() < 2.0);
+
+        // Push a hot-plugged display topology (2560x1440) -> generation must bump to 2 and
+        // FocusStateMachine geometry must refresh live!
+        receiver.send_command(EngineCommand::UpdateTopology(DisplayTopology {
+            generation: 1,
+            displays: vec![DisplayRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_milli: 2000,
+            }],
+        }));
+
+        let mut saw_updated = false;
+        for _ in 0..40 {
+            let s = sender.snapshot();
+            if s.remote_topology_generation >= 2 && s.remote_display_size == Some((2560, 1440)) {
+                saw_updated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            saw_updated,
+            "sender must receive bumped TopologyUpdate (got gen={}, size={:?})",
+            sender.snapshot().remote_topology_generation,
+            sender.snapshot().remote_display_size
+        );
+
+        sender.send_command(EngineCommand::InjectEvent(InputEvent::new_in_epoch(
+            11,
+            now_monotonic_us(),
+            1,
+            InputKind::MouseAbs,
+            0,
+            32_768,
+            32_768,
+        )));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let tel_after = sender
+            .request_telemetry(Duration::from_millis(500))
+            .await
+            .expect("telemetry after topology update");
+        assert!(
+            (tel_after.cursor_x - 1279.5).abs() < 2.0 && (tel_after.cursor_y - 719.5).abs() < 2.0,
+            "expected refreshed 2560x1440 center ~(1279.5, 719.5), got ({}, {})",
+            tel_after.cursor_x,
+            tel_after.cursor_y
         );
 
         sender.shutdown().await.unwrap();

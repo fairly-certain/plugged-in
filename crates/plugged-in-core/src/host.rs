@@ -70,6 +70,10 @@ pub struct EngineSnapshot {
     pub warp_spikes_suppressed: u64,
     /// True if physical human input aborted an active synthetic probe run.
     pub human_override: bool,
+    /// Latest remote display topology bounding size `(width, height)` received via `TopologyUpdate`.
+    pub remote_display_size: Option<(u32, u32)>,
+    /// Latest remote `DisplayTopology::generation` received via `TopologyUpdate`.
+    pub remote_topology_generation: u32,
     /// Last received closed-loop receiver telemetry report (if queried).
     pub remote_telemetry: Option<ReceiverTelemetry>,
 }
@@ -101,6 +105,8 @@ impl Default for EngineSnapshot {
             last_cursor_cg_error: 0,
             warp_spikes_suppressed: 0,
             human_override: false,
+            remote_display_size: None,
+            remote_topology_generation: 0,
             remote_telemetry: None,
         }
     }

@@ -137,6 +137,8 @@ pub struct SeatDescriptor {
     pub owner_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_session: Option<ActiveSeatSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_screen_session: Option<ActiveScreenSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_logs: Vec<String>,
 }
@@ -191,6 +193,67 @@ pub struct SeatAnswer {
     pub permissions: PermissionReport,
 }
 
+/// Live telemetry & metadata for the currently active mutually-pinned screen-sharing session.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ActiveScreenSession {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_daemon_id: Option<String>,
+    pub peer_label: String,
+    /// `"viewer"` or `"host"`.
+    pub role: String,
+    /// `"display"`, `"virtual"`, or `"synthetic"`.
+    #[serde(default = "default_screen_source")]
+    pub source_mode: String,
+    pub local_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_addr: Option<String>,
+    pub connected: bool,
+    #[serde(default)]
+    pub allow_input: bool,
+}
+
+/// Ephemeral screen-sharing offer created by a viewing seat and carried over an authenticated
+/// control plane (e.g. `swd` Tailscale HTTPS federation) to the screen-source host seat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenShareOffer {
+    pub protocol_version: u32,
+    pub session_id: String,
+    /// 64-hex SHA-256 fingerprint of the viewer's ephemeral TLS 1.3 client certificate.
+    pub viewer_node_id: String,
+    pub viewer_label: String,
+    /// `"display"`, `"virtual"`, or `"synthetic"`.
+    #[serde(default = "default_screen_source")]
+    pub source_mode: String,
+    #[serde(default = "default_true")]
+    pub allow_input: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<CandidateAddr>,
+    pub expires_at_unix_s: u64,
+    /// Relative validity window in seconds (immune to cross-machine wall-clock skew).
+    #[serde(default = "default_offer_ttl")]
+    pub ttl_secs: u64,
+}
+
+/// Ephemeral screen-sharing answer returned by the screen-source host seat after binding a
+/// mutually pinned ephemeral UDP listener (`0.0.0.0:0`) pinned strictly to `offer.viewer_node_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenShareAnswer {
+    pub protocol_version: u32,
+    pub session_id: String,
+    /// 64-hex SHA-256 fingerprint of the host's ephemeral TLS 1.3 server certificate.
+    pub host_node_id: String,
+    pub host_label: String,
+    /// `"display"`, `"virtual"`, or `"synthetic"`.
+    #[serde(default = "default_screen_source")]
+    pub source_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<CandidateAddr>,
+    pub topology: DisplayTopology,
+    pub readiness: SeatReadiness,
+    pub permissions: PermissionReport,
+}
+
 /// Newline-delimited JSON request envelope spoken over the local `seat.sock` Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -224,6 +287,30 @@ pub enum SeatRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    PrepareScreenViewer {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_daemon_id: Option<String>,
+        peer_label: String,
+        /// `"display"`, `"virtual"`, or `"synthetic"`.
+        #[serde(default = "default_screen_source")]
+        source_mode: String,
+        #[serde(default = "default_true")]
+        allow_input: bool,
+    },
+    AcceptScreenOffer {
+        offer: ScreenShareOffer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_daemon_id: Option<String>,
+    },
+    CommitScreenViewer {
+        session_id: String,
+        answer: ScreenShareAnswer,
+    },
+    StopScreenSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
     RequestPermission {
         kind: PermissionKind,
     },
@@ -239,6 +326,10 @@ fn default_policy() -> String {
     "physical".to_owned()
 }
 
+fn default_screen_source() -> String {
+    "display".to_owned()
+}
+
 fn default_offer_ttl() -> u64 {
     30
 }
@@ -246,11 +337,15 @@ fn default_offer_ttl() -> u64 {
 /// Newline-delimited JSON response envelope returned over the local `seat.sock` Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum SeatResponse {
     Status { descriptor: SeatDescriptor },
     Offer { offer: SeatOffer },
     Answer { answer: SeatAnswer },
     Committed { connected: bool, message: String },
+    ScreenOffer { offer: ScreenShareOffer },
+    ScreenAnswer { answer: ScreenShareAnswer },
+    ScreenCommitted { connected: bool, message: String },
     Ok { message: String },
     Error { code: String, message: String },
 }

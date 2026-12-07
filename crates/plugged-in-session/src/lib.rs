@@ -20,7 +20,7 @@ use plugged_in_media::{
     ColorMatrix, CursorDatagram, CursorDatagramFilter, EncodedFrame, FrameReassembler,
     LiveVideoAbr, PixelFormat, SliceConfig, VideoFrame, now_monotonic_us, slice_encoded_frame_cb,
 };
-use plugged_in_platform::{BufferProfile, InputInjector, ModifierPolicy, NoopInjector};
+use plugged_in_platform::{BufferProfile, InputInjector, ModifierPolicy, NoopInjector, SeatLease};
 use plugged_in_protocol::{
     ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, ReceiverKeyState, VideoAckData,
 };
@@ -1120,19 +1120,31 @@ async fn run_host_streamer(
     let ctrl_watch = ctrl_session.clone();
     let ctrl_host = Arc::clone(&host);
     let ack_task = tokio::spawn(async move {
-        let mut injector: Box<dyn InputInjector> = if use_noop_injector {
-            Box::new(NoopInjector)
-        } else {
-            match plugged_in_platform::native_injector(ModifierPolicy::Physical) {
-                Ok(inj) => inj,
-                Err(e) => {
-                    ctrl_host.on_notice(format!(
-                        "Host input injection unavailable ({e}); continuing video-only"
-                    ));
-                    Box::new(NoopInjector)
+        let (_seat_lease, mut injector): (Option<SeatLease>, Box<dyn InputInjector>) =
+            if use_noop_injector {
+                (None, Box::new(NoopInjector))
+            } else {
+                match SeatLease::acquire("plugged-in-session-host") {
+                    Ok(lease) => match plugged_in_platform::native_injector_with_lease(
+                        &lease,
+                        ModifierPolicy::Physical,
+                    ) {
+                        Ok(inj) => (Some(lease), inj),
+                        Err(e) => {
+                            ctrl_host.on_notice(format!(
+                                "Host input injection unavailable ({e}); continuing video-only"
+                            ));
+                            (None, Box::new(NoopInjector))
+                        }
+                    },
+                    Err(e) => {
+                        ctrl_host.on_notice(format!(
+                            "Host OS input injection skipped ({e}); continuing video-only without colliding with active seat owner"
+                        ));
+                        (None, Box::new(NoopInjector))
+                    }
                 }
-            }
-        };
+            };
         let mut key_state = ReceiverKeyState::default();
         let mut injected_count: u64 = 0;
 

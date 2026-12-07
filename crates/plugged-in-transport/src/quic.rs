@@ -136,6 +136,27 @@ pub enum TransportError {
     Config(String),
 }
 
+impl TransportError {
+    /// Returns `true` when this failure indicates a stale socket, network change, sleep/wake
+    /// blackhole, or unreachable route where calling [`QuicPeer::rebind_ephemeral`] can recover
+    /// connectivity without tearing down the peer's TLS identity.
+    #[must_use]
+    pub fn is_network_rebind_candidate(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::Connect(_) => true,
+            Self::Connection(conn_err) => matches!(
+                conn_err,
+                quinn::ConnectionError::TimedOut
+                    | quinn::ConnectionError::Reset
+                    | quinn::ConnectionError::LocallyClosed
+                    | quinn::ConnectionError::TransportError(_)
+            ),
+            Self::Config(msg) => msg.contains("timed out"),
+            _ => false,
+        }
+    }
+}
+
 fn ensure_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
