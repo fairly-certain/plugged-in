@@ -1470,6 +1470,8 @@ fn pinned_host_config(
         telemetry: Some(telemetry),
         shutdown,
         stats,
+        power: None,
+        physical_wake_policy: plugged_in_platform::PhysicalWakePolicy::default(),
     }
 }
 

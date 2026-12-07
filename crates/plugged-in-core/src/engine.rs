@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use arc_swap::ArcSwap;
+use plugged_in_platform::power::{
+    DisplaySleepAssertionGuard, GenerationFencedTeardown, PowerCoordinator, PowerEvent,
+    PowerListenerGuard, SleepAck, TeardownReason, TeardownReport,
+};
 use plugged_in_platform::{
     BufferProfile, InputInjector, ModifierPolicy, NoopInjector, PlatformError, TrafficClass,
     native_clipboard, native_display_topology, native_injector, now_monotonic_us,
@@ -67,6 +71,10 @@ pub struct ReceiverConfig {
     pub accept_timeout: Option<Duration>,
     /// Optional explicit multi-monitor [`DisplayTopology`] override (avoids flattening to 1 rect).
     pub topology: Option<DisplayTopology>,
+    /// Optional [`PowerCoordinator`]: when `Some`, the receiver holds a display-sleep assertion
+    /// while a peer is connected and runs the generation-fenced ordered teardown on
+    /// `SystemWillSleep` (release input -> cancel clipboard -> release display -> ack sleep).
+    pub power: Option<Arc<PowerCoordinator>>,
 }
 
 impl ReceiverConfig {
@@ -89,7 +97,16 @@ impl ReceiverConfig {
             enable_clipboard: true,
             accept_timeout: None,
             topology: None,
+            power: None,
         }
+    }
+
+    /// Attach a [`PowerCoordinator`] for sleep-aware ordered teardown and display-sleep
+    /// prevention while a peer is connected.
+    #[must_use]
+    pub fn with_power(mut self, power: Arc<PowerCoordinator>) -> Self {
+        self.power = Some(power);
+        self
     }
 }
 
@@ -117,6 +134,9 @@ pub struct SenderConfig {
     pub expected_server_node_id: Option<NodeId>,
     /// Optional ordered fallback endpoints (e.g. Tailscale after Direct LAN).
     pub fallback_addrs: Vec<(SocketAddr, PathKind)>,
+    /// Optional [`PowerCoordinator`]: when `Some`, the sender holds a display-sleep assertion
+    /// while connected and runs the generation-fenced ordered teardown on `SystemWillSleep`.
+    pub power: Option<Arc<PowerCoordinator>>,
 }
 
 impl SenderConfig {
@@ -132,7 +152,16 @@ impl SenderConfig {
             barrier_config: EdgeBarrierConfig::default(),
             expected_server_node_id: None,
             fallback_addrs: Vec::new(),
+            power: None,
         }
+    }
+
+    /// Attach a [`PowerCoordinator`] for sleep-aware ordered teardown and display-sleep
+    /// prevention while connected.
+    #[must_use]
+    pub fn with_power(mut self, power: Arc<PowerCoordinator>) -> Self {
+        self.power = Some(power);
+        self
     }
 }
 
@@ -339,6 +368,16 @@ impl Engine {
         } else {
             Box::new(NoopInjector)
         };
+        Self::spawn_receiver_with_injector(cfg, host, injector).await
+    }
+
+    /// [`Engine::spawn_receiver`] with an explicit [`InputInjector`] (hermetic tests inject a
+    /// recording injector to observe the Zero-Stuck-Keys teardown order).
+    pub(crate) async fn spawn_receiver_with_injector(
+        cfg: ReceiverConfig,
+        host: Arc<dyn EngineHost>,
+        injector: Box<dyn InputInjector>,
+    ) -> Result<Self, EngineError> {
         let server = if let Some(expected_client) = cfg.expected_client_node_id {
             QuicPeer::bind_mutual_pinned(
                 cfg.bind_addr,
@@ -775,6 +814,113 @@ pub async fn run_sender(cfg: SenderConfig, host: Arc<dyn EngineHost>) -> Result<
     Engine::spawn_sender(cfg, host).await?.wait().await
 }
 
+/// Engine-side bridge onto an optional [`PowerCoordinator`].
+///
+/// Forwards `SystemWillSleep` into a tokio channel so `select!` loops wake immediately, hands out
+/// display-sleep assertions for connected sessions, and owns the generation fence that makes each
+/// session's ordered teardown run exactly once.
+struct EnginePower {
+    coordinator: Option<Arc<PowerCoordinator>>,
+    sleep_rx: Option<mpsc::UnboundedReceiver<SleepAck>>,
+    teardown: GenerationFencedTeardown,
+    _listener: Option<PowerListenerGuard>,
+}
+
+impl EnginePower {
+    fn new(coordinator: Option<&Arc<PowerCoordinator>>) -> Self {
+        let (listener, sleep_rx) = match coordinator {
+            Some(power) => {
+                let (tx, rx) = mpsc::unbounded_channel::<SleepAck>();
+                let guard = power.register_listener(move |event| {
+                    if let PowerEvent::SystemWillSleep { ack } = event {
+                        // A closed channel drops `ack`, which releases this holder's share.
+                        let _ = tx.send(ack);
+                    }
+                });
+                (Some(guard), Some(rx))
+            }
+            None => (None, None),
+        };
+        Self {
+            coordinator: coordinator.cloned(),
+            sleep_rx,
+            teardown: GenerationFencedTeardown::new(0),
+            _listener: listener,
+        }
+    }
+
+    /// Resolves with the next `SystemWillSleep` barrier; pends forever without a coordinator.
+    async fn next_sleep(&mut self) -> SleepAck {
+        if let Some(rx) = self.sleep_rx.as_mut() {
+            if let Some(ack) = rx.recv().await {
+                return ack;
+            }
+            self.sleep_rx = None;
+        }
+        std::future::pending().await
+    }
+
+    /// Prevent idle display sleep while a peer session is active (no-op without a coordinator).
+    fn hold_display(&self, host: &Arc<dyn EngineHost>) -> Option<DisplaySleepAssertionGuard> {
+        let power = self.coordinator.as_ref()?;
+        match power.acquire_display_sleep_assertion("plugged-in KVM session active") {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                host.on_log(&format!("  [power] display-sleep assertion unavailable: {e}"));
+                None
+            }
+        }
+    }
+
+    /// The active (not yet torn down) session generation.
+    fn session_generation(&self) -> u64 {
+        self.teardown.current_generation()
+    }
+}
+
+fn log_teardown(host: &Arc<dyn EngineHost>, report: &TeardownReport) {
+    if !report.executed {
+        host.on_log(&format!(
+            "  [power] stale teardown ignored (gen={}, reason={:?})",
+            report.generation, report.reason
+        ));
+    }
+    for (step, err) in &report.errors {
+        host.on_log(&format!("  [power] teardown step {step:?} failed: {err}"));
+    }
+}
+
+/// Why an active session ended.
+enum SessionEnd {
+    Disconnect,
+    Shutdown,
+    Sleep(SleepAck),
+}
+
+impl SessionEnd {
+    const fn teardown_reason(&self) -> TeardownReason {
+        match self {
+            Self::Disconnect => TeardownReason::Disconnect,
+            Self::Shutdown => TeardownReason::Shutdown,
+            Self::Sleep(_) => TeardownReason::SystemWillSleep,
+        }
+    }
+
+    const fn clipboard_reason(&self) -> ClipboardCancelReason {
+        match self {
+            Self::Disconnect => ClipboardCancelReason::Disconnect,
+            Self::Shutdown | Self::Sleep(_) => ClipboardCancelReason::Shutdown,
+        }
+    }
+
+    fn into_ack(self) -> Option<SleepAck> {
+        match self {
+            Self::Sleep(ack) => Some(ack),
+            Self::Disconnect | Self::Shutdown => None,
+        }
+    }
+}
+
 enum ReceiverSignal {
     Enter { epoch: u32, edge_normalized: f32 },
     Leave { epoch: u32 },
@@ -856,6 +1002,7 @@ async fn run_receiver_loop(
     // (never overwrite explicit screen_width/screen_height or caller-supplied topology).
     let auto_topology =
         cfg.inject_to_os && cfg.topology.is_none() && cfg.screen_width <= 0.0 && cfg.screen_height <= 0.0;
+    let mut power = EnginePower::new(cfg.power.as_ref());
 
     loop {
         let session = loop {
@@ -870,6 +1017,11 @@ async fn run_receiver_loop(
             };
             tokio::select! {
                 biased;
+                ack = power.next_sleep() => {
+                    // No active session: nothing to tear down, let the OS sleep immediately.
+                    host.on_log("  [power] system will sleep (no active peer) -> acknowledged");
+                    ack.acknowledge();
+                }
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         None | Some(EngineCommand::Shutdown) => break None,
@@ -953,6 +1105,9 @@ async fn run_receiver_loop(
             ..EngineSnapshot::default()
         };
         publish_snapshot(&snapshot, &host, snap.clone());
+        // Keep the display awake only while a peer is actively connected.
+        let session_gen = power.session_generation();
+        let display_guard = power.hold_display(&host);
 
         // Decoupled, bounded, cancellable `-10` bulk clipboard receiver: authorizes exactly the
         // requested `(offer_id, mime)`, spools file/image payloads into exclusive private staged
@@ -967,14 +1122,19 @@ async fn run_receiver_loop(
             host_observer(host.clone()),
         );
 
-        let mut shutdown_before_ctrl = false;
+        let mut end_before_ctrl: Option<SessionEnd> = None;
         let ctrl_res = loop {
             tokio::select! {
                 biased;
+                ack = power.next_sleep() => {
+                    host.on_log("  [power] system will sleep -> ordered session teardown");
+                    end_before_ctrl = Some(SessionEnd::Sleep(ack));
+                    break Err(TransportError::Config("system will sleep".into()));
+                }
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         None | Some(EngineCommand::Shutdown) => {
-                            shutdown_before_ctrl = true;
+                            end_before_ctrl = Some(SessionEnd::Shutdown);
                             break Err(TransportError::Config("shutdown requested".into()));
                         }
                         Some(EngineCommand::RevokeClipboard { reason }) => clip_rx.cancel(reason),
@@ -996,19 +1156,52 @@ async fn run_receiver_loop(
                 res = session.accept_control_channel() => break res,
             }
         };
-        if shutdown_before_ctrl {
-            clip_rx.cancel(ClipboardCancelReason::Shutdown);
-            break;
-        }
-        let topology = current_topo.clone();
+        let ctrl_res = match (end_before_ctrl, ctrl_res) {
+            (None, Ok(ch)) => Ok(ch),
+            (end, res) => {
+                if let Err(e) = &res
+                    && end.is_none()
+                {
+                    host.on_log(&format!("control channel failed: {e}"));
+                }
+                Err(end.unwrap_or(SessionEnd::Disconnect))
+            }
+        };
         let (ctrl_tx_raw, mut ctrl_rx) = match ctrl_res {
             Ok(ch) => ch.split(),
-            Err(e) => {
-                host.on_log(&format!("control channel failed: {e}"));
-                clip_rx.cancel(ClipboardCancelReason::Disconnect);
+            Err(end) => {
+                // No input was injected yet (no control channel), so step 1 is a no-op; the
+                // clipboard workers, display assertion and sleep ack still follow the fixed order.
+                let shutdown = matches!(end, SessionEnd::Shutdown);
+                let clip_reason = end.clipboard_reason();
+                let reason = end.teardown_reason();
+                let report = power.teardown.execute_ordered(
+                    session_gen,
+                    reason,
+                    || Ok(()),
+                    || {
+                        clip_rx.cancel(clip_reason);
+                        session.close();
+                        let _ = std::fs::remove_dir(&rx_staging);
+                        Ok(())
+                    },
+                    || {
+                        drop(display_guard);
+                        Ok(())
+                    },
+                    end.into_ack(),
+                );
+                log_teardown(&host, &report);
+                if shutdown {
+                    break;
+                }
+                snap.peer_connected = false;
+                snap.peer_addr = None;
+                publish_snapshot(&snapshot, &host, snap);
                 continue;
             }
         };
+        let topology = current_topo.clone();
         let ctrl_tx = Arc::new(Mutex::new(ctrl_tx_raw));
 
         // Publish our live display topology immediately so the sender's unified desktop
@@ -1087,7 +1280,7 @@ async fn run_receiver_loop(
         let mut acc_dy = 0i64;
         let mut edge_returns = 0u64;
         let mut rev_seq = 1u64;
-        let mut shutdown_requested = false;
+        let mut session_end = SessionEnd::Disconnect;
         // Poll OS display topology strictly off the hot receive loop (only when auto-resolved)
         // so slow Linux `gdbus` queries can never hitch datagram injection.
         let (topo_tx, mut topo_rx) = mpsc::channel::<DisplayTopology>(2);
@@ -1128,11 +1321,15 @@ async fn run_receiver_loop(
 
             tokio::select! {
                 biased;
+                ack = power.next_sleep() => {
+                    host.on_log("  [power] system will sleep -> ordered session teardown");
+                    session_end = SessionEnd::Sleep(ack);
+                    break;
+                }
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         None | Some(EngineCommand::Shutdown) => {
-                            let _ = injector.release_all(&mut key_state);
-                            shutdown_requested = true;
+                            session_end = SessionEnd::Shutdown;
                             break;
                         }
                         Some(EngineCommand::RevokeClipboard { reason }) => clip_rx.cancel(reason),
@@ -1249,15 +1446,11 @@ async fn run_receiver_loop(
                                 .send(&ControlMessage::TelemetryReport(report))
                                 .await;
                         }
-                        None => {
-                            let _ = injector.release_all(&mut key_state);
-                            break;
-                        }
+                        None => break,
                     }
                 }
                 dgram = session.recv_raw_datagram() => {
                     let Ok(bytes) = dgram else {
-                        let _ = injector.release_all(&mut key_state);
                         break;
                     };
                     let len = bytes.len();
@@ -1534,19 +1727,41 @@ async fn run_receiver_loop(
             }
         }
 
-        if let Some(t) = topo_poll_task {
-            t.abort();
-        }
-        // Cancel queued/in-flight clipboard transfers and unlink staged temp files BEFORE
-        // tearing down the control task (disconnect or shutdown).
-        clip_rx.cancel(if shutdown_requested {
-            ClipboardCancelReason::Shutdown
-        } else {
-            ClipboardCancelReason::Disconnect
-        });
-        ctrl_task.abort();
-        let _ = std::fs::remove_dir(&rx_staging);
-        let _ = injector.release_all(&mut key_state);
+        // Generation-fenced ordered teardown (sleep, shutdown or disconnect), exactly once:
+        //   1. release every held key/button (Zero-Stuck-Keys) BEFORE anything else,
+        //   2. cancel clipboard workers, stop control/topology tasks, close the session,
+        //   3. release the display-sleep assertion,
+        //   4. acknowledge sleep to the OS (only for `SystemWillSleep`) strictly last.
+        let shutdown_requested = matches!(session_end, SessionEnd::Shutdown);
+        let clip_reason = session_end.clipboard_reason();
+        let teardown_reason = session_end.teardown_reason();
+        let report = power.teardown.execute_ordered(
+            session_gen,
+            teardown_reason,
+            || {
+                injector
+                    .release_all(&mut key_state)
+                    .map_err(|e| e.to_string())
+            },
+            || {
+                if let Some(t) = topo_poll_task {
+                    t.abort();
+                }
+                // Cancel queued/in-flight clipboard transfers and unlink staged temp files
+                // BEFORE tearing down the control task.
+                clip_rx.cancel(clip_reason);
+                ctrl_task.abort();
+                session.close();
+                let _ = std::fs::remove_dir(&rx_staging);
+                Ok(())
+            },
+            || {
+                drop(display_guard);
+                Ok(())
+            },
+            session_end.into_ack(),
+        );
+        log_teardown(&host, &report);
         let held_after = key_state.pressed_keys().count();
         host.on_log(&format!(
             "peer {peer_addr} disconnected (injected {injected} events, abs={abs_events}, stale_dropped={}, held_keys={held_after})",
@@ -1596,6 +1811,8 @@ struct CaptureCallbacks<'a> {
 enum PumpExit {
     Disconnected,
     Shutdown,
+    /// `SystemWillSleep` tore the session down; reconnect (if enabled) after wake.
+    Sleep,
 }
 
 struct RemoteReturnSignal {
@@ -1681,6 +1898,7 @@ async fn run_sender_supervisor(
     let mut last_dial_failed_net = false;
     let mut rebound_this_outage = false;
     let mut disconnected_at: Option<(Instant, SystemTime)> = None;
+    let mut power = EnginePower::new(cfg.power.as_ref());
     loop {
         let (session, active_addr) = match current_session.take() {
             Some(s) => (s, current_addr.take().unwrap_or(cfg.target_addr)),
@@ -1721,6 +1939,10 @@ async fn run_sender_supervisor(
                 loop {
                     tokio::select! {
                         biased;
+                        ack = power.next_sleep() => {
+                            // Not connected: nothing to tear down.
+                            ack.acknowledge();
+                        }
                         cmd = cmd_rx.recv() => {
                             match cmd {
                                 Some(EngineCommand::Shutdown) | None => {
@@ -1761,6 +1983,12 @@ async fn run_sender_supervisor(
                 }
                 let dial_res = tokio::select! {
                     biased;
+                    ack = power.next_sleep() => {
+                        // Abandon the in-flight dial and let the OS sleep; redial after wake.
+                        ack.acknowledge();
+                        disconnected_at.get_or_insert_with(|| (Instant::now(), SystemTime::now()));
+                        continue;
+                    }
                     cmd = cmd_rx.recv() => {
                         if matches!(cmd, Some(EngineCommand::Shutdown) | None) {
                             break;
@@ -1801,6 +2029,7 @@ async fn run_sender_supervisor(
             cmd_rx,
             cfg.enable_clipboard,
             cbs,
+            &mut power,
         )
         .await;
 
@@ -1919,6 +2148,7 @@ async fn run_sender_pump_core(
     cmd_rx: &mut mpsc::UnboundedReceiver<EngineCommand>,
     enable_clipboard: bool,
     cbs: &CaptureCallbacks<'_>,
+    power: &mut EnginePower,
 ) -> PumpExit {
     let Ok(ctrl_raw) = session.open_control_channel().await else {
         host.on_log("  [net] failed to open control channel -> restoring local focus");
@@ -1935,6 +2165,9 @@ async fn run_sender_pump_core(
     conn_snap.peer_addr = Some(target_addr);
     conn_snap.focus = FocusOwner::Local;
     publish_snapshot(snapshot, host, conn_snap);
+    // Keep the display awake only while connected to a peer.
+    let session_gen = power.session_generation();
+    let display_guard = power.hold_display(host);
     let (mut ctrl_tx_raw, ctrl_rx) = ctrl_raw.split();
     let (ctrl_send_tx, mut ctrl_send_rx) = mpsc::unbounded_channel::<ControlMessage>();
 
@@ -2115,16 +2348,20 @@ async fn run_sender_pump_core(
         *forwarded += 1;
     };
 
-    let exit_reason;
+    let session_end;
 
     loop {
         let mut shutdown = false;
+        let mut sleep_ack: Option<SleepAck> = None;
         let mut state_changed = false;
         let mut disconnected = peer_disconnected.load(Ordering::Relaxed) || session.is_closed();
 
         if !disconnected {
             tokio::select! {
                 biased;
+                ack = power.next_sleep() => {
+                    sleep_ack = Some(ack);
+                }
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(EngineCommand::Shutdown) | None => {
@@ -2269,39 +2506,19 @@ async fn run_sender_pump_core(
             }
         }
 
+        if let Some(ack) = sleep_ack {
+            host.on_log("  [power] system will sleep -> ordered session teardown");
+            session_end = SessionEnd::Sleep(ack);
+            break;
+        }
+
         if shutdown {
-            exit_reason = PumpExit::Shutdown;
-            if was_streaming {
-                let epoch = current_epoch;
-                (cbs.set_streaming)(false, 0.5, 0.0, 0.0);
-                control_seq = control_seq.wrapping_add(1);
-                let rel = InputEvent::new_in_epoch(
-                    control_seq,
-                    now_monotonic_us(),
-                    epoch,
-                    InputKind::ReleaseAll,
-                    0,
-                    0,
-                    0,
-                );
-                let _ = sender.send_bundle(&[rel]);
-                let _ = ctrl_send_tx.send(ControlMessage::FocusLeave {
-                    epoch,
-                    edge_normalized: 0.5,
-                    applied_acc_x: 0,
-                    applied_acc_y: 0,
-                });
-            }
+            session_end = SessionEnd::Shutdown;
             break;
         }
 
         if disconnected {
-            exit_reason = PumpExit::Disconnected;
-            host.on_log("  [net] peer disconnected -> restoring local mouse & keyboard control");
-            (cbs.set_peer_connected)(false);
-            if was_streaming {
-                (cbs.set_streaming)(false, 0.5, 0.0, 0.0);
-            }
+            session_end = SessionEnd::Disconnect;
             break;
         }
 
@@ -2581,17 +2798,90 @@ async fn run_sender_pump_core(
         }
     }
 
-    // Cancel every queued/in-flight clipboard transfer immediately on disconnect/shutdown.
-    clip_tx.cancel(match exit_reason {
-        PumpExit::Shutdown => ClipboardCancelReason::Shutdown,
-        PumpExit::Disconnected => ClipboardCancelReason::Disconnect,
-    });
-    reader_task.abort();
-    reverse_dgram_task.abort();
-    ctrl_writer_task.abort();
-    if let Some(t) = cb_task {
-        t.abort();
-    }
+    let exit_reason = match session_end {
+        SessionEnd::Disconnect => PumpExit::Disconnected,
+        SessionEnd::Shutdown => PumpExit::Shutdown,
+        SessionEnd::Sleep(_) => PumpExit::Sleep,
+    };
+    let clip_reason = session_end.clipboard_reason();
+    let teardown_reason = session_end.teardown_reason();
+    // Generation-fenced ordered teardown, exactly once per session:
+    //   1. release held input (`ReleaseAll`) and restore local focus,
+    //   2. cancel clipboard workers, stop control/reader/clipboard tasks, close the session,
+    //   3. release the display-sleep assertion,
+    //   4. acknowledge sleep to the OS (only for `SystemWillSleep`) strictly last.
+    let report = power.teardown.execute_ordered(
+        session_gen,
+        teardown_reason,
+        || {
+            match exit_reason {
+                PumpExit::Disconnected => {
+                    host.on_log(
+                        "  [net] peer disconnected -> restoring local mouse & keyboard control",
+                    );
+                    (cbs.set_peer_connected)(false);
+                    if was_streaming {
+                        (cbs.set_streaming)(false, 0.5, 0.0, 0.0);
+                    }
+                }
+                PumpExit::Shutdown | PumpExit::Sleep => {
+                    // On sleep always emit `ReleaseAll` (the peer may still hold keys even if
+                    // focus already returned); on shutdown only while streaming remote.
+                    if was_streaming || exit_reason == PumpExit::Sleep {
+                        let epoch = current_epoch;
+                        control_seq = control_seq.wrapping_add(1).max(1);
+                        let rel = InputEvent::new_in_epoch(
+                            control_seq,
+                            now_monotonic_us(),
+                            epoch,
+                            InputKind::ReleaseAll,
+                            0,
+                            0,
+                            0,
+                        );
+                        let _ = sender.send_bundle(&[rel]);
+                        host.on_log(&format!(
+                            "  [power] released held input (ReleaseAll seq={control_seq:#x}, epoch={epoch})"
+                        ));
+                    }
+                    if was_streaming {
+                        (cbs.set_streaming)(false, 0.5, 0.0, 0.0);
+                        let _ = ctrl_send_tx.send(ControlMessage::FocusLeave {
+                            epoch: current_epoch,
+                            edge_normalized: 0.5,
+                            applied_acc_x: 0,
+                            applied_acc_y: 0,
+                        });
+                    }
+                    if exit_reason == PumpExit::Sleep {
+                        (cbs.set_peer_connected)(false);
+                    }
+                }
+            }
+            Ok(())
+        },
+        || {
+            // Cancel every queued/in-flight clipboard transfer immediately.
+            clip_tx.cancel(clip_reason);
+            host.on_log(&format!(
+                "  [power] cancelled clipboard transfer workers ({clip_reason})"
+            ));
+            reader_task.abort();
+            reverse_dgram_task.abort();
+            ctrl_writer_task.abort();
+            if let Some(t) = cb_task {
+                t.abort();
+            }
+            session.close();
+            Ok(())
+        },
+        || {
+            drop(display_guard);
+            Ok(())
+        },
+        session_end.into_ack(),
+    );
+    log_teardown(host, &report);
     // Fail any in-flight telemetry/ping waiters immediately rather than hanging until timeout.
     for tx in std::mem::take(&mut *telemetry_waiters.lock().await) {
         let _ = tx.send(None);
@@ -2603,7 +2893,6 @@ async fn run_sender_pump_core(
     disc_snap.peer_connected = false;
     disc_snap.focus = FocusOwner::Local;
     publish_snapshot(snapshot, host, disc_snap);
-    session.close();
     exit_reason
 }
 
@@ -2820,6 +3109,409 @@ mod tests {
             events: &Arc<std::sync::Mutex<Vec<ClipboardTransferEvent>>>,
         ) -> std::sync::MutexGuard<'_, Vec<ClipboardTransferEvent>> {
             events.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    mod power_teardown {
+        use super::*;
+        use plugged_in_platform::power::{MockPowerBackend, MockPowerOp, PowerBackend, PowerEventSink};
+        use std::collections::BTreeSet;
+        use std::sync::Mutex as StdMutex;
+
+        type Timeline = Arc<StdMutex<Vec<String>>>;
+
+        fn push(timeline: &Timeline, entry: String) {
+            timeline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(entry);
+        }
+
+        fn entries(timeline: &Timeline) -> Vec<String> {
+            timeline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        /// Records every log line into the shared timeline.
+        struct RecordingHost(Timeline);
+
+        impl EngineHost for RecordingHost {
+            fn on_snapshot(&self, _snapshot: EngineSnapshot) {}
+            fn on_log(&self, line: &str) {
+                push(&self.0, format!("log:{line}"));
+            }
+        }
+
+        /// Records key transitions into the timeline and tracks currently held keys.
+        struct RecordingInjector {
+            timeline: Timeline,
+            held: Arc<StdMutex<BTreeSet<u16>>>,
+        }
+
+        impl InputInjector for RecordingInjector {
+            fn inject(&mut self, event: &InputEvent) -> Result<(), PlatformError> {
+                let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                match event.kind {
+                    InputKind::KeyDown => {
+                        held.insert(event.code);
+                        push(&self.timeline, format!("inject:KeyDown:{}", event.code));
+                    }
+                    InputKind::KeyUp => {
+                        held.remove(&event.code);
+                        push(&self.timeline, format!("inject:KeyUp:{}", event.code));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+
+            fn warp_normalized(&mut self, _x: f64, _y: f64) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        /// Delegates to [`MockPowerBackend`] while stamping display-assertion transitions into
+        /// the shared timeline (with the OS sleep-ack count observed at that instant).
+        struct TimelineBackend {
+            mock: Arc<MockPowerBackend>,
+            timeline: Timeline,
+        }
+
+        impl PowerBackend for TimelineBackend {
+            fn begin_latency_critical(&self) -> Result<(), PlatformError> {
+                self.mock.begin_latency_critical()
+            }
+            fn end_latency_critical(&self) {
+                self.mock.end_latency_critical();
+            }
+            fn create_display_sleep_assertion(&self, reason: &str) -> Result<(), PlatformError> {
+                push(&self.timeline, "power:create_display".into());
+                self.mock.create_display_sleep_assertion(reason)
+            }
+            fn release_display_sleep_assertion(&self) {
+                push(
+                    &self.timeline,
+                    format!("power:release_display(acks={})", self.mock.sleep_acks()),
+                );
+                self.mock.release_display_sleep_assertion();
+            }
+            fn declare_user_activity(&self, reason: &str) -> Result<(), PlatformError> {
+                self.mock.declare_user_activity(reason)
+            }
+            fn start_monitor(&self, sink: PowerEventSink) -> Result<(), PlatformError> {
+                self.mock.start_monitor(sink)
+            }
+            fn stop_monitor(&self) {
+                self.mock.stop_monitor();
+            }
+        }
+
+        struct PowerRig {
+            mock: Arc<MockPowerBackend>,
+            power: Arc<PowerCoordinator>,
+            timeline: Timeline,
+        }
+
+        fn power_rig() -> PowerRig {
+            let mock = MockPowerBackend::new();
+            let timeline: Timeline = Arc::new(StdMutex::new(Vec::new()));
+            let power = PowerCoordinator::with_backend(Arc::new(TimelineBackend {
+                mock: mock.clone(),
+                timeline: timeline.clone(),
+            }));
+            PowerRig {
+                mock,
+                power,
+                timeline,
+            }
+        }
+
+        async fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if cond() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cond()
+        }
+
+        fn index_of(events: &[String], what: &str, pred: impl Fn(&str) -> bool) -> usize {
+            events
+                .iter()
+                .position(|e| pred(e))
+                .unwrap_or_else(|| panic!("missing {what} in timeline: {events:#?}"))
+        }
+
+        fn op_index(ops: &[MockPowerOp], op: &MockPowerOp) -> usize {
+            ops.iter()
+                .position(|o| o == op)
+                .unwrap_or_else(|| panic!("missing {op:?} in mock ops: {ops:?}"))
+        }
+
+        fn receiver_cfg() -> ReceiverConfig {
+            let mut rcfg = ReceiverConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                ModifierPolicy::Physical,
+                Edge::Left,
+                1920.0,
+                1080.0,
+            );
+            rcfg.inject_to_os = false;
+            rcfg
+        }
+
+        fn sender_cfg(addr: SocketAddr) -> SenderConfig {
+            let mut scfg = SenderConfig::new(addr, PathKind::DirectLan, Edge::Right);
+            scfg.capture_os = false;
+            // Never touch the developer's real OS clipboard from tests.
+            scfg.enable_clipboard = false;
+            scfg
+        }
+
+        async fn hold_shift(sender: &Engine) {
+            sender.send_command(EngineCommand::FocusToRemote {
+                edge_normalized: 0.5,
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sender.send_command(EngineCommand::InjectEvent(InputEvent::new(
+                1,
+                now_monotonic_us(),
+                InputKind::KeyDown,
+                hid::KEY_LEFT_SHIFT as u16,
+                0,
+                0,
+            )));
+            let tel = sender
+                .request_telemetry(Duration::from_millis(500))
+                .await
+                .expect("telemetry while holding shift");
+            assert!(tel.focus_active);
+            assert_eq!(tel.held_keys, 1, "shift must be held before sleep");
+        }
+
+        #[test]
+        fn config_builders_default_to_no_power_and_attach_coordinator() {
+            let rig = power_rig();
+            let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+            assert!(receiver_cfg().power.is_none());
+            assert!(SenderConfig::new(addr, PathKind::DirectLan, Edge::Left).power.is_none());
+            let rcfg = receiver_cfg().with_power(rig.power.clone());
+            let scfg = SenderConfig::new(addr, PathKind::DirectLan, Edge::Left)
+                .with_power(rig.power.clone());
+            assert!(Arc::ptr_eq(rcfg.power.as_ref().unwrap(), &rig.power));
+            assert!(Arc::ptr_eq(scfg.power.as_ref().unwrap(), &rig.power));
+            let _ = format!("{rcfg:?} {scfg:?}");
+        }
+
+        #[tokio::test]
+        async fn receiver_system_will_sleep_runs_strict_four_step_teardown() {
+            let rig = power_rig();
+            let held = Arc::new(StdMutex::new(BTreeSet::new()));
+            let host = Arc::new(RecordingHost(rig.timeline.clone()));
+            let receiver = Engine::spawn_receiver_with_injector(
+                receiver_cfg().with_power(rig.power.clone()),
+                host,
+                Box::new(RecordingInjector {
+                    timeline: rig.timeline.clone(),
+                    held: held.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+            let addr = receiver.local_addr().unwrap();
+            let sender = Engine::spawn_sender(sender_cfg(addr), Arc::new(SilentHost))
+                .await
+                .unwrap();
+
+            assert!(
+                wait_for(Duration::from_secs(2), || rig.power.is_display_sleep_prevented()).await,
+                "receiver must hold the display-sleep assertion while a peer is connected"
+            );
+            assert_eq!(rig.power.display_sleep_assertion_count(), 1);
+            hold_shift(&sender).await;
+            assert_eq!(held.lock().unwrap().len(), 1);
+
+            let mark = entries(&rig.timeline).len();
+            let acked = rig.mock.trigger_will_sleep();
+            assert!(
+                wait_for(Duration::from_secs(2), || acked.load(Ordering::Acquire)).await,
+                "receiver must acknowledge sleep after teardown"
+            );
+
+            let events = entries(&rig.timeline)[mark..].to_vec();
+            let shift_up = format!("inject:KeyUp:{}", hid::KEY_LEFT_SHIFT);
+            let release_input = index_of(&events, "ReleaseAll KeyUp", |e| e == shift_up);
+            let clipboard = index_of(&events, "clipboard cancel", |e| {
+                e.contains("[clipboard] transfers cancelled (shutdown)")
+            });
+            let display = index_of(&events, "display release", |e| {
+                e.starts_with("power:release_display")
+            });
+            assert!(release_input < clipboard, "ReleaseAll must precede clipboard cancel: {events:#?}");
+            assert!(clipboard < display, "clipboard cancel must precede display release: {events:#?}");
+            assert_eq!(
+                events[display], "power:release_display(acks=0)",
+                "display assertion must be released BEFORE the sleep ack"
+            );
+
+            let ops = rig.mock.ops();
+            let release_op = op_index(&ops, &MockPowerOp::ReleaseDisplayAssertion);
+            let ack_op = op_index(&ops, &MockPowerOp::SleepAcknowledged);
+            assert!(release_op < ack_op, "SleepAck must fire last: {ops:?}");
+            assert_eq!(ops.last(), Some(&MockPowerOp::SleepAcknowledged));
+            assert_eq!(rig.mock.sleep_acks(), 1);
+            assert!(held.lock().unwrap().is_empty(), "zero stuck keys after sleep");
+            assert_eq!(rig.power.display_sleep_assertion_count(), 0);
+            assert!(!rig.power.is_display_sleep_prevented());
+            assert!(
+                wait_for(Duration::from_secs(1), || !receiver.snapshot().peer_connected).await
+            );
+
+            sender.shutdown().await.unwrap();
+            receiver.shutdown().await.unwrap();
+            assert_eq!(rig.mock.display_assertion_releases(), 1);
+        }
+
+        #[tokio::test]
+        async fn sender_system_will_sleep_releases_input_clipboard_display_then_acks() {
+            let rig = power_rig();
+            let remote_tl: Timeline = Arc::new(StdMutex::new(Vec::new()));
+            let remote_held = Arc::new(StdMutex::new(BTreeSet::new()));
+            let receiver = Engine::spawn_receiver_with_injector(
+                receiver_cfg(),
+                Arc::new(SilentHost),
+                Box::new(RecordingInjector {
+                    timeline: remote_tl,
+                    held: remote_held.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+            let addr = receiver.local_addr().unwrap();
+            let host = Arc::new(RecordingHost(rig.timeline.clone()));
+            let sender = Engine::spawn_sender(sender_cfg(addr).with_power(rig.power.clone()), host)
+                .await
+                .unwrap();
+
+            assert!(
+                wait_for(Duration::from_secs(2), || rig.power.is_display_sleep_prevented()).await,
+                "sender must hold the display-sleep assertion while connected"
+            );
+            hold_shift(&sender).await;
+
+            let mark = entries(&rig.timeline).len();
+            let acked = rig.mock.trigger_will_sleep();
+            assert!(
+                wait_for(Duration::from_secs(2), || acked.load(Ordering::Acquire)).await,
+                "sender must acknowledge sleep after teardown"
+            );
+
+            let events = entries(&rig.timeline)[mark..].to_vec();
+            let release_input = index_of(&events, "ReleaseAll", |e| {
+                e.contains("[power] released held input (ReleaseAll seq=")
+            });
+            let clipboard = index_of(&events, "clipboard cancel", |e| {
+                e.contains("[power] cancelled clipboard transfer workers (shutdown)")
+            });
+            let display = index_of(&events, "display release", |e| {
+                e.starts_with("power:release_display")
+            });
+            assert!(release_input < clipboard, "ReleaseAll must precede clipboard cancel: {events:#?}");
+            assert!(clipboard < display, "clipboard cancel must precede display release: {events:#?}");
+            assert_eq!(events[display], "power:release_display(acks=0)");
+            assert!(
+                !events.iter().any(|e| e.contains("ReleaseAll seq=0x0,")),
+                "ReleaseAll seq must be non-zero"
+            );
+
+            let ops = rig.mock.ops();
+            let release_op = op_index(&ops, &MockPowerOp::ReleaseDisplayAssertion);
+            let ack_op = op_index(&ops, &MockPowerOp::SleepAcknowledged);
+            assert!(release_op < ack_op, "SleepAck must fire last: {ops:?}");
+            assert_eq!(rig.mock.sleep_acks(), 1);
+            assert_eq!(rig.power.display_sleep_assertion_count(), 0);
+
+            // Local focus restored and the remote ends with zero stuck keys.
+            assert!(
+                wait_for(Duration::from_secs(1), || {
+                    let s = sender.snapshot();
+                    !s.peer_connected && matches!(s.focus, FocusOwner::Local)
+                })
+                .await
+            );
+            assert!(
+                wait_for(Duration::from_secs(1), || remote_held.lock().unwrap().is_empty()).await,
+                "remote must end with zero stuck keys"
+            );
+
+            sender.shutdown().await.unwrap();
+            receiver.shutdown().await.unwrap();
+            assert_eq!(rig.mock.display_assertion_releases(), 1);
+        }
+
+        #[tokio::test]
+        async fn final_disconnect_and_shutdown_release_display_assertion_without_sleep_ack() {
+            let rx_rig = power_rig();
+            let tx_rig = power_rig();
+            let receiver = Engine::spawn_receiver(
+                receiver_cfg().with_power(rx_rig.power.clone()),
+                Arc::new(SilentHost),
+            )
+            .await
+            .unwrap();
+            let addr = receiver.local_addr().unwrap();
+
+            // Session 1: both sides hold exactly one assertion while connected.
+            let sender = Engine::spawn_sender(
+                sender_cfg(addr).with_power(tx_rig.power.clone()),
+                Arc::new(SilentHost),
+            )
+            .await
+            .unwrap();
+            assert!(
+                wait_for(Duration::from_secs(2), || {
+                    rx_rig.power.display_sleep_assertion_count() == 1
+                        && tx_rig.power.display_sleep_assertion_count() == 1
+                })
+                .await
+            );
+
+            // Sender shutdown releases its assertion; the receiver's disconnect releases its own.
+            sender.shutdown().await.unwrap();
+            assert_eq!(tx_rig.power.display_sleep_assertion_count(), 0);
+            assert!(
+                wait_for(Duration::from_secs(2), || {
+                    rx_rig.power.display_sleep_assertion_count() == 0
+                })
+                .await,
+                "receiver disconnect must release the display-sleep assertion"
+            );
+            assert_eq!(rx_rig.mock.display_assertion_releases(), 1);
+
+            // Session 2 (next generation) re-acquires, and receiver shutdown releases it again.
+            let sender2 = Engine::spawn_sender(sender_cfg(addr), Arc::new(SilentHost))
+                .await
+                .unwrap();
+            assert!(
+                wait_for(Duration::from_secs(2), || {
+                    rx_rig.power.display_sleep_assertion_count() == 1
+                })
+                .await
+            );
+            receiver.shutdown().await.unwrap();
+            assert_eq!(rx_rig.power.display_sleep_assertion_count(), 0);
+            assert_eq!(rx_rig.mock.display_assertion_creates(), 2);
+            assert_eq!(rx_rig.mock.display_assertion_releases(), 2);
+            sender2.shutdown().await.unwrap();
+
+            for rig in [&rx_rig, &tx_rig] {
+                assert_eq!(rig.mock.sleep_acks(), 0, "no sleep ack without SystemWillSleep");
+                assert!(!rig.power.is_display_sleep_prevented());
+            }
         }
     }
 

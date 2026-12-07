@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 
 use plugged_in_platform::seat_lease::{SeatAuthPolicy, resolve_agent_auth_policy};
 use plugged_in_platform::{
-    SeatLease, SeatLockError, bind_private_unix_listener, take_systemd_unix_listener,
+    PowerCoordinator, SeatLease, SeatLockError, bind_private_unix_listener,
+    take_systemd_unix_listener,
 };
-use plugged_in_seat::{SeatOptions, SeatService, serve_seat_unix};
+use plugged_in_seat::{DisplayRestoreHook, SeatOptions, SeatService, serve_seat_unix};
 use plugged_in_seat_client::{SeatClient, UnixSeatClient};
 
 const EXIT_LEASE_HELD: i32 = if cfg!(target_os = "macos") { 0 } else { 75 };
@@ -77,6 +78,57 @@ fn describe_auth_policy(policy: &SeatAuthPolicy) -> String {
     }
 }
 
+/// Log line for a display-mode restore outcome; `None` stays silent (`NoRecord`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn describe_restore_outcome(
+    context: &str,
+    outcome: &plugged_in_platform::DisplayModeRestoreOutcome,
+) -> Option<String> {
+    use plugged_in_platform::DisplayModeRestoreOutcome as Outcome;
+    match outcome {
+        Outcome::NoRecord => None,
+        Outcome::Restored { display_id, mode } => Some(format!(
+            "{context}: restored display {display_id} to {mode:?}"
+        )),
+        Outcome::SkippedUserModified {
+            display_id,
+            current,
+            ..
+        } => Some(format!(
+            "{context}: display {display_id} was changed by the user ({current:?}); keeping it"
+        )),
+        Outcome::DisplayNotFound { display_id } => Some(format!(
+            "{context}: display {display_id} is no longer attached; discarded restore record"
+        )),
+    }
+}
+
+/// Conditionally restore a session-applied display mode (silent when nothing is recorded or the
+/// native backend is unavailable).
+fn restore_display_mode(context: &str) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use plugged_in_platform::PlatformError;
+        let outcome = match plugged_in_platform::native_display_mode_manager() {
+            Ok(manager) => manager.restore_if_unchanged(),
+            Err(e) => Err(e),
+        };
+        match outcome {
+            Ok(outcome) => {
+                if let Some(line) = describe_restore_outcome(context, &outcome) {
+                    eprintln!("[plugged-in-agent] {line}");
+                }
+            }
+            Err(PlatformError::Unavailable(_)) => {}
+            Err(e) => eprintln!("[plugged-in-agent] {context}: display mode restore failed: {e}"),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = context;
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -113,6 +165,9 @@ async fn run_agent(takeover: bool) -> i32 {
         }
     };
 
+    // Reboot / crash recovery: a previous agent may have died with a session display mode applied.
+    restore_display_mode("startup recovery");
+
     let listener = if let Some(sd_listener) = take_systemd_unix_listener() {
         eprintln!(
             "[plugged-in-agent] activated via systemd socket (pid={}, gen={})",
@@ -142,9 +197,15 @@ async fn run_agent(takeover: bool) -> i32 {
     eprintln!("[plugged-in-agent] {}", describe_auth_policy(&auth_policy));
     let opts = SeatOptions {
         enforce_peer_allowlist: enforce_peer_allowlist_for(&auth_policy),
+        auth_policy: Some(auth_policy.clone()),
         ..SeatOptions::default()
     };
-    let service = Arc::new(SeatService::new(lease, opts));
+    let restore_hook: DisplayRestoreHook = Arc::new(|| restore_display_mode("session end"));
+    let service = Arc::new(
+        SeatService::new(lease, opts)
+            .with_power_coordinator(PowerCoordinator::system())
+            .with_display_restore_hook(restore_hook),
+    );
     let shutdown_tx = service.shutdown_sender();
 
     tokio::spawn(async move {

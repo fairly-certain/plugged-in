@@ -4,10 +4,13 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 #[cfg(unix)]
+pub mod display_mode;
+#[cfg(unix)]
 pub mod identity_store;
 pub mod keymap;
 pub mod net_qos;
 pub mod permissions;
+pub mod power;
 #[cfg(unix)]
 pub(crate) mod portal_token;
 pub mod seat_lease;
@@ -24,6 +27,15 @@ pub use identity_store::{
     MAX_SECRET_FILE_BYTES, default_identity_dir, ensure_private_identity_dir,
     read_private_secret_file, remove_private_secret_file, write_private_secret_file,
 };
+#[cfg(unix)]
+pub use display_mode::{
+    DISPLAY_MODE_RECORD_FILE, DISPLAY_MODE_RECORD_SCHEMA_VERSION, DisplayModeBackend,
+    DisplayModeManager, DisplayModeRestoreOutcome, DisplayModeRestoreRecord, DisplayModeSnapshot,
+    DisplayModeStore, MockDisplayModeBackend, REFRESH_TOLERANCE_MILLI_HZ,
+    normalize_orientation_deg,
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use display_mode::{NativeDisplayModeBackend, native_display_mode_manager};
 pub use keymap::{ModifierPolicy, evdev_to_hid, hid_to_evdev, hid_to_macos, macos_to_hid};
 pub use net_qos::{BufferProfile, GrantedBuffers, TrafficClass, apply_udp_qos, tune_udp_buffers};
 pub use permissions::{
@@ -31,12 +43,19 @@ pub use permissions::{
     current_app_bundle_path, detect_responsible_app, open_permission_settings, probe_permissions,
     relaunch_current_app, request_and_open_settings, reveal_current_app_in_finder,
 };
+pub use power::{
+    DisplaySleepAssertionGuard, GenerationFencedTeardown, LatencyCriticalGuard, MockPowerBackend,
+    MockPowerOp, PhysicalWakePolicy, PowerBackend, PowerCoordinator, PowerEvent, PowerEventSink,
+    PowerListenerGuard, PowerSubscription, SleepAck, TeardownReason, TeardownReport, TeardownStep,
+    native_power_backend,
+};
 pub use seat_lease::{
     ALLOWED_MACOS_SEAT_IDENTIFIERS, AgentAuthPolicyInputs, AuditToken, PeerCodeIdentity,
     SEC_CODE_SIGNATURE_ADHOC, SeatAuthPolicy, SeatHolderInfo, SeatLease, SeatLockError,
     VerifiedUnixPeer, cleanup_stale_bench_processes, current_process_team_identifier,
     ensure_private_dir, evaluate_macos_seat_auth_policy, is_allowed_macos_seat_identifier,
-    macos_release_requirement_text, resolve_agent_auth_policy, resolve_auth_policy_from,
+    macos_release_requirement_text, resolve_agent_auth_policy, resolve_auth_policy_for_allowlist,
+    resolve_auth_policy_for_allowlist_from, resolve_auth_policy_from,
     seat_lock_path, seat_runtime_dir, seat_socket_path,
 };
 #[cfg(unix)]

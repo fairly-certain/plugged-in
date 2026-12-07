@@ -25,6 +25,7 @@ use crate::macos::cursor_actor::{CursorActor, CursorReturnResult};
 use crate::macos::ffi::*;
 use crate::macos::inject::{has_accessibility_permission, main_display_bounds};
 use crate::now_monotonic_us;
+use crate::power::LatencyCriticalGuard;
 use crate::traits::{DisplayBounds, PLUGGED_IN_PROBE_TAG, PLUGGED_IN_SELF_TAG, PlatformError};
 
 /// Returns all online macOS display rectangles in logical desktop points.
@@ -1047,7 +1048,7 @@ pub struct MacInputCapture {
     pub control: Arc<CaptureControl>,
     run_loop: usize,
     reconfig_user_info: usize,
-    _latency_guard: Option<LatencyCriticalGuard>,
+    _latency_guard: LatencyCriticalGuard,
     handle: Option<JoinHandle<()>>,
 }
 

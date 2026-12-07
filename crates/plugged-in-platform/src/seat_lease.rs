@@ -546,6 +546,54 @@ pub fn resolve_agent_auth_policy() -> SeatAuthPolicy {
     })
 }
 
+/// Pure form of [`resolve_auth_policy_for_allowlist`], testable without touching the environment.
+///
+/// - `!enforce_binary_allowlist` or `allow_same_uid_env == "1"` -> [`SeatAuthPolicy::DevSameUid`].
+/// - otherwise [`SeatAuthPolicy::Release`] with the first non-empty of `team_id_env` and
+///   `self_team_id`, else an empty Team ID (which fails closed on macOS).
+#[must_use]
+pub fn resolve_auth_policy_for_allowlist_from(
+    enforce_binary_allowlist: bool,
+    allow_same_uid_env: Option<&str>,
+    team_id_env: Option<&str>,
+    self_team_id: Option<&str>,
+) -> SeatAuthPolicy {
+    if !enforce_binary_allowlist || allow_same_uid_env.map(str::trim) == Some("1") {
+        return SeatAuthPolicy::DevSameUid;
+    }
+    let team_id = team_id_env
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| self_team_id.map(str::trim).filter(|t| !t.is_empty()))
+        .unwrap_or_default()
+        .to_owned();
+    SeatAuthPolicy::Release { team_id }
+}
+
+/// Resolve the `seat.sock` auth policy **once at startup** for a caller that knows whether the
+/// client binary allowlist is enforced, so per-connection checks can use
+/// [`verify_unix_peer_with_policy`] without re-reading the environment.
+///
+/// - `!enforce_binary_allowlist` or `PLUGGED_IN_SEAT_ALLOW_SAME_UID=1` -> `DevSameUid`.
+/// - otherwise `Release { team_id }` from `PLUGGED_IN_SEAT_TEAM_ID`, else this process's own
+///   verified Team ID, else `""` (which fails closed on macOS).
+#[must_use]
+pub fn resolve_auth_policy_for_allowlist(enforce_binary_allowlist: bool) -> SeatAuthPolicy {
+    let allow = std::env::var("PLUGGED_IN_SEAT_ALLOW_SAME_UID").ok();
+    let team_env = std::env::var("PLUGGED_IN_SEAT_TEAM_ID").ok();
+    let self_team = if enforce_binary_allowlist {
+        current_process_team_identifier()
+    } else {
+        None
+    };
+    resolve_auth_policy_for_allowlist_from(
+        enforce_binary_allowlist,
+        allow.as_deref(),
+        team_env.as_deref(),
+        self_team.as_deref(),
+    )
+}
+
 /// Team ID of the current process's own valid, non-ad-hoc code signature (cached).
 #[cfg(target_os = "macos")]
 #[must_use]
@@ -1474,6 +1522,47 @@ pub fn cleanup_stale_bench_processes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowlist_policy_resolution_precedence() {
+        assert_eq!(
+            resolve_auth_policy_for_allowlist_from(false, None, Some("ABCDE12345"), None),
+            SeatAuthPolicy::DevSameUid
+        );
+        assert_eq!(
+            resolve_auth_policy_for_allowlist_from(true, Some(" 1 "), Some("ABCDE12345"), None),
+            SeatAuthPolicy::DevSameUid
+        );
+        assert_eq!(
+            resolve_auth_policy_for_allowlist_from(
+                true,
+                Some("0"),
+                Some(" ABCDE12345 "),
+                Some("ZZZZZ99999")
+            ),
+            SeatAuthPolicy::Release {
+                team_id: "ABCDE12345".into()
+            }
+        );
+        assert_eq!(
+            resolve_auth_policy_for_allowlist_from(true, None, Some("  "), Some("ZZZZZ99999")),
+            SeatAuthPolicy::Release {
+                team_id: "ZZZZZ99999".into()
+            }
+        );
+        let fail_closed = resolve_auth_policy_for_allowlist_from(true, None, None, None);
+        assert_eq!(
+            fail_closed,
+            SeatAuthPolicy::Release {
+                team_id: String::new()
+            }
+        );
+        assert!(fail_closed.enforces_client_allowlist());
+        assert_eq!(
+            resolve_auth_policy_for_allowlist(false),
+            SeatAuthPolicy::DevSameUid
+        );
+    }
 
     #[test]
     fn seat_lease_enforces_single_owner_and_increments_generation() {

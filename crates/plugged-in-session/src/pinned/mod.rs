@@ -258,6 +258,8 @@ mod tests {
             telemetry: None,
             shutdown,
             stats,
+            power: None,
+            physical_wake_policy: plugged_in_platform::PhysicalWakePolicy::default(),
         }
     }
 
@@ -843,6 +845,702 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(20), media_rx.recv_raw_datagram()).await
         {
             assert!(d.len() <= 1200);
+        }
+    }
+
+    /// `W3-02`: strict input -> media -> display -> sleep-ack teardown, the Wave-2 P2 traced
+    /// drain regression, opt-in physical wake, and viewer display-sleep assertion lifecycle.
+    mod power_teardown {
+        use super::*;
+        use plugged_in_platform::{
+            MockPowerBackend, MockPowerOp, PhysicalWakePolicy, PowerBackend, PowerCoordinator,
+            PowerEventSink,
+        };
+
+        /// One chronological teardown observation, captured synchronously at the instant the
+        /// injector releases input or the power backend releases the display assertion.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum TeardownEvent {
+            ReleaseAll {
+                held: usize,
+                legs_open: bool,
+                display_held: bool,
+                acked: bool,
+            },
+            DisplayReleased {
+                legs_closed: bool,
+                acked: bool,
+                frames_sent: u64,
+            },
+        }
+
+        /// Shared observation point for the injector and the power backend.
+        struct TeardownProbe {
+            mock: Arc<MockPowerBackend>,
+            events: Mutex<Vec<TeardownEvent>>,
+            /// Host-side `(control, media)` legs.
+            legs: Mutex<Option<(PeerSession, PeerSession)>>,
+            stats: Mutex<Option<Arc<PinnedHostStats>>>,
+            held: Mutex<BTreeSet<u16>>,
+            injected: AtomicU64,
+            first_release_at: Mutex<Option<Instant>>,
+        }
+
+        impl TeardownProbe {
+            fn new(mock: Arc<MockPowerBackend>) -> Arc<Self> {
+                Arc::new(Self {
+                    mock,
+                    events: Mutex::new(Vec::new()),
+                    legs: Mutex::new(None),
+                    stats: Mutex::new(None),
+                    held: Mutex::new(BTreeSet::new()),
+                    injected: AtomicU64::new(0),
+                    first_release_at: Mutex::new(None),
+                })
+            }
+
+            /// `(control_closed, media_closed)` for the host legs (`(false, false)` if unset).
+            fn legs_closed(&self) -> (bool, bool) {
+                self.legs
+                    .lock()
+                    .expect("legs")
+                    .as_ref()
+                    .map_or((false, false), |(c, m)| (c.is_closed(), m.is_closed()))
+            }
+
+            fn events(&self) -> Vec<TeardownEvent> {
+                self.events.lock().expect("events").clone()
+            }
+
+            fn held(&self) -> BTreeSet<u16> {
+                self.held.lock().expect("held").clone()
+            }
+
+            fn release_events(&self) -> Vec<TeardownEvent> {
+                self.events()
+                    .into_iter()
+                    .filter(|e| matches!(e, TeardownEvent::ReleaseAll { .. }))
+                    .collect()
+            }
+        }
+
+        struct ProbeInjector(Arc<TeardownProbe>);
+
+        impl InputInjector for ProbeInjector {
+            fn inject(&mut self, event: &InputEvent) -> Result<(), PlatformError> {
+                self.0.injected.fetch_add(1, Ordering::SeqCst);
+                let mut held = self.0.held.lock().expect("held");
+                match event.kind {
+                    InputKind::KeyDown => {
+                        held.insert(event.code);
+                    }
+                    InputKind::KeyUp => {
+                        held.remove(&event.code);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+
+            fn warp_normalized(&mut self, _x: f64, _y: f64) -> Result<(), PlatformError> {
+                Ok(())
+            }
+
+            fn release_all(&mut self, key_state: &mut ReceiverKeyState) -> Result<(), PlatformError> {
+                let now = Instant::now();
+                key_state.release_all(|_| {});
+                let held = {
+                    let mut held = self.0.held.lock().expect("held");
+                    let n = held.len();
+                    held.clear();
+                    n
+                };
+                let (control_closed, media_closed) = self.0.legs_closed();
+                let mock = &self.0.mock;
+                let ev = TeardownEvent::ReleaseAll {
+                    held,
+                    legs_open: !control_closed && !media_closed,
+                    display_held: mock.display_assertion_creates()
+                        > mock.display_assertion_releases(),
+                    acked: mock.sleep_acks() > 0,
+                };
+                self.0.first_release_at.lock().expect("at").get_or_insert(now);
+                self.0.events.lock().expect("events").push(ev);
+                Ok(())
+            }
+        }
+
+        /// Delegates to [`MockPowerBackend`] and records the host's state at display release.
+        struct ProbePowerBackend(Arc<TeardownProbe>);
+
+        impl PowerBackend for ProbePowerBackend {
+            fn begin_latency_critical(&self) -> Result<(), PlatformError> {
+                self.0.mock.begin_latency_critical()
+            }
+
+            fn end_latency_critical(&self) {
+                self.0.mock.end_latency_critical();
+            }
+
+            fn create_display_sleep_assertion(&self, reason: &str) -> Result<(), PlatformError> {
+                self.0.mock.create_display_sleep_assertion(reason)
+            }
+
+            fn release_display_sleep_assertion(&self) {
+                let (control_closed, media_closed) = self.0.legs_closed();
+                let frames_sent = self
+                    .0
+                    .stats
+                    .lock()
+                    .expect("stats")
+                    .as_ref()
+                    .map_or(0, |s| s.frames_sent());
+                let ev = TeardownEvent::DisplayReleased {
+                    legs_closed: control_closed && media_closed,
+                    acked: self.0.mock.sleep_acks() > 0,
+                    frames_sent,
+                };
+                self.0.events.lock().expect("events").push(ev);
+                self.0.mock.release_display_sleep_assertion();
+            }
+
+            fn declare_user_activity(&self, reason: &str) -> Result<(), PlatformError> {
+                self.0.mock.declare_user_activity(reason)
+            }
+
+            fn start_monitor(&self, sink: PowerEventSink) -> Result<(), PlatformError> {
+                self.0.mock.start_monitor(sink)
+            }
+
+            fn stop_monitor(&self) {
+                self.0.mock.stop_monitor();
+            }
+        }
+
+        /// Both legs of a raw-dialed pinned session (test plays the viewer by hand).
+        struct RawPinned {
+            peers: [QuicPeer; 4],
+            host_control: PeerSession,
+            host_media: PeerSession,
+            viewer_control: PeerSession,
+            /// Held so the viewer media connection stays open (dropping it closes the leg).
+            _viewer_media: PeerSession,
+        }
+
+        impl RawPinned {
+            fn close(&self) {
+                for p in &self.peers {
+                    p.close();
+                }
+            }
+        }
+
+        async fn raw_pinned_session(sid: &str) -> RawPinned {
+            let viewer_ctrl = QuicPeer::bind_client_only(
+                SocketAddr::new(LOOPBACK, 0),
+                TrafficClass::InteractiveVoice,
+                BufferProfile::Input,
+            )
+            .expect("bind viewer control");
+            let viewer_media = QuicPeer::bind_client_only(
+                SocketAddr::new(LOOPBACK, 0),
+                TrafficClass::InteractiveVideo,
+                BufferProfile::Media,
+            )
+            .expect("bind viewer media");
+            let (host_ctrl, host_media) =
+                bind_host_listeners(viewer_ctrl.node_id(), viewer_media.node_id());
+            let ctrl_cands = [(host_ctrl.local_addr().expect("addr"), PathKind::DirectLan)];
+            let media_cands = [(host_media.local_addr().expect("addr"), PathKind::DirectLan)];
+            let token = generate_session_binding_token().expect("token");
+            let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+            let ((host_control, host_media_s), dialed) = tokio::join!(
+                accept_both(&host_ctrl, &host_media, &slot),
+                async {
+                    tokio::try_join!(
+                        dial_pinned_leg(
+                            &viewer_ctrl,
+                            &ctrl_cands,
+                            SessionRole::Input,
+                            host_ctrl.node_id(),
+                            sid,
+                            BindLegRole::Control,
+                            &token,
+                            Duration::from_secs(5),
+                        ),
+                        dial_pinned_leg(
+                            &viewer_media,
+                            &media_cands,
+                            SessionRole::Media,
+                            host_media.node_id(),
+                            sid,
+                            BindLegRole::Media,
+                            &token,
+                            Duration::from_secs(5),
+                        ),
+                    )
+                }
+            );
+            let ((viewer_control, _, _), (viewer_media_s, _, _)) =
+                dialed.expect("viewer binds both legs");
+            RawPinned {
+                peers: [viewer_ctrl, viewer_media, host_ctrl, host_media],
+                host_control,
+                host_media: host_media_s,
+                viewer_control,
+                _viewer_media: viewer_media_s,
+            }
+        }
+
+        fn send_clkp(control: &PeerSession) {
+            let mut ping = [0u8; 12];
+            ping[0..4].copy_from_slice(&MAGIC_CLKP);
+            ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
+            control
+                .send_raw_datagram(Bytes::copy_from_slice(&ping))
+                .expect("send CLKP");
+        }
+
+        /// Start an interactive synthetic host on `raw`, wait for media, and hold key `0x04`.
+        async fn start_streaming_with_held_key(
+            raw: &RawPinned,
+            probe: &Arc<TeardownProbe>,
+            power: Option<Arc<PowerCoordinator>>,
+            telemetry: Option<Arc<crate::TelemetryHub>>,
+        ) -> (
+            tokio::task::JoinHandle<Result<(), String>>,
+            tokio::sync::watch::Sender<bool>,
+            Arc<PinnedHostStats>,
+        ) {
+            *probe.legs.lock().expect("legs") =
+                Some((raw.host_control.clone(), raw.host_media.clone()));
+            let stats = Arc::new(PinnedHostStats::new());
+            *probe.stats.lock().expect("stats") = Some(Arc::clone(&stats));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let mut cfg = host_cfg(
+                raw.host_control.clone(),
+                raw.host_media.clone(),
+                ScreenPermission::Interactive,
+                Arc::new(Mutex::new(InjectorState::default())),
+                shutdown_rx,
+                Arc::clone(&stats),
+            );
+            cfg.custom_injector = Some(Box::new(ProbeInjector(Arc::clone(probe))));
+            cfg.power = power;
+            cfg.telemetry = telemetry;
+            let host_task = tokio::spawn(run_pinned_host_streamer(cfg));
+
+            send_clkp(&raw.viewer_control);
+            assert!(
+                wait_until(Duration::from_secs(5), || stats.frames_sent() > 0).await,
+                "synthetic media must flow before teardown"
+            );
+            send_clkp(&raw.viewer_control);
+            raw.viewer_control
+                .send_raw_datagram(encode_pinned_input(&key(0x04, 1, InputKind::KeyDown)))
+                .expect("send PIIN");
+            assert!(
+                wait_until(Duration::from_secs(3), || probe.held().contains(&0x04)).await,
+                "KeyDown(0x04) must be injected and held"
+            );
+            (host_task, shutdown_tx, stats)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn host_system_will_sleep_tears_down_in_strict_four_step_order() {
+            let mock = MockPowerBackend::new();
+            let probe = TeardownProbe::new(Arc::clone(&mock));
+            let power = PowerCoordinator::with_backend(Arc::new(ProbePowerBackend(Arc::clone(&probe))));
+            let raw = raw_pinned_session("scr-sleep-order").await;
+            let (host_task, _shutdown_tx, stats) =
+                start_streaming_with_held_key(&raw, &probe, Some(Arc::clone(&power)), None).await;
+
+            assert_eq!(mock.display_assertion_creates(), 1, "assertion held while active");
+            assert!(power.is_display_sleep_prevented());
+            assert_eq!(mock.physical_wake_calls(), 0, "default policy never wakes");
+
+            let acked = mock.trigger_will_sleep();
+            let host_res = tokio::time::timeout(Duration::from_secs(3), host_task)
+                .await
+                .expect("host must tear down on SystemWillSleep")
+                .expect("join");
+            assert!(host_res.is_ok(), "{host_res:?}");
+            assert!(acked.load(Ordering::SeqCst), "sleep acknowledged once teardown finished");
+            assert_eq!(mock.sleep_acks(), 1);
+            assert!(!power.is_display_sleep_prevented());
+            assert_eq!(power.subscriber_count(), 0, "sleep listener unregistered");
+
+            let events = probe.events();
+            assert_eq!(events.len(), 2, "{events:?}");
+            // Step 1: input released first, while media legs, display assertion and the
+            // pending sleep are all still untouched.
+            assert_eq!(
+                events[0],
+                TeardownEvent::ReleaseAll {
+                    held: 1,
+                    legs_open: true,
+                    display_held: true,
+                    acked: false,
+                },
+                "0 stuck keys, released before anything else"
+            );
+            // Steps 2 + 3: both legs closed and capture stopped before the display assertion is
+            // released, and the OS was not yet acknowledged.
+            let TeardownEvent::DisplayReleased {
+                legs_closed,
+                acked: acked_at_release,
+                frames_sent,
+            } = events[1].clone()
+            else {
+                panic!("expected DisplayReleased, got {events:?}");
+            };
+            assert!(legs_closed, "media + control closed before display release");
+            assert!(!acked_at_release, "sleep ack strictly after display release");
+            assert_eq!(stats.frames_sent(), frames_sent, "media stopped before display release");
+            assert!(probe.held().is_empty());
+            // Step 4: the OS ack is the very last power operation.
+            let ops = mock.ops();
+            let release_idx = ops
+                .iter()
+                .position(|op| *op == MockPowerOp::ReleaseDisplayAssertion)
+                .expect("display released");
+            let ack_idx = ops
+                .iter()
+                .position(|op| *op == MockPowerOp::SleepAcknowledged)
+                .expect("sleep acked");
+            assert!(release_idx < ack_idx, "{ops:?}");
+            assert_eq!(ack_idx, ops.len() - 1, "{ops:?}");
+            raw.close();
+        }
+
+        /// Returns `(shutdown -> release_all latency, shutdown -> host exit)`.
+        async fn graceful_shutdown_case(sid: &str, with_writer: bool) -> (Duration, Duration) {
+            let probe = TeardownProbe::new(MockPowerBackend::new());
+            let trace_path = std::env::temp_dir().join(format!(
+                "plugged-in-pinned-p2-{}-{}.jsonl",
+                std::process::id(),
+                now_monotonic_us()
+            ));
+            let hub = if with_writer {
+                crate::TelemetryHub::with_trace_out(&trace_path).expect("trace writer")
+            } else {
+                crate::TelemetryHub::in_memory()
+            };
+            assert_eq!(hub.has_writer(), with_writer);
+            let raw = raw_pinned_session(sid).await;
+            let (host_task, shutdown_tx, _stats) =
+                start_streaming_with_held_key(&raw, &probe, None, Some(Arc::new(hub))).await;
+            let injected_before = probe.injected.load(Ordering::SeqCst);
+
+            let t0 = Instant::now();
+            let _ = shutdown_tx.send(true);
+            assert!(
+                wait_until(Duration::from_secs(1), || !probe.release_events().is_empty()).await,
+                "release_all must fire on shutdown"
+            );
+            let release_latency = probe
+                .first_release_at
+                .lock()
+                .expect("at")
+                .expect("release time")
+                .saturating_duration_since(t0);
+
+            // Input arriving after shutdown (legs may still be draining) is never injected.
+            raw.viewer_control
+                .send_raw_datagram(encode_pinned_input(&key(0x05, 2, InputKind::KeyDown)))
+                .ok();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                probe.injected.load(Ordering::SeqCst),
+                injected_before,
+                "no PIIN injected after shutdown"
+            );
+            assert!(probe.held().is_empty(), "0 stuck keys");
+
+            let host_res = tokio::time::timeout(Duration::from_secs(3), host_task)
+                .await
+                .expect("host exit")
+                .expect("join");
+            let total = t0.elapsed();
+            assert!(host_res.is_ok(), "{host_res:?}");
+            assert_eq!(
+                probe.release_events()[0],
+                TeardownEvent::ReleaseAll {
+                    held: 1,
+                    legs_open: true,
+                    display_held: false,
+                    acked: false,
+                },
+                "input released before the media drain/close"
+            );
+            raw.close();
+            let _ = std::fs::remove_file(&trace_path);
+            (release_latency, total)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn traced_shutdown_releases_input_before_bounded_media_drain() {
+            let (release_latency, total) = graceful_shutdown_case("scr-p2-traced", true).await;
+            assert!(
+                release_latency < Duration::from_millis(100),
+                "release_all must not wait for the 400 ms drain: {release_latency:?}"
+            );
+            assert!(
+                total >= Duration::from_millis(350),
+                "traced graceful shutdown still drains media: {total:?}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn untraced_shutdown_never_sleeps_for_media_drain() {
+            let (release_latency, total) = graceful_shutdown_case("scr-p2-untraced", false).await;
+            assert!(release_latency < Duration::from_millis(100), "{release_latency:?}");
+            // `total` includes the 60 ms post-shutdown PIIN probe above.
+            assert!(
+                total < Duration::from_millis(300),
+                "in-memory telemetry must not trigger the 400 ms drain: {total:?}"
+            );
+        }
+
+        /// Runs a host up to (but not past) the first-viewer-activity gate, so no capture or
+        /// virtual display is ever created, and returns the physical-wake call count.
+        async fn physical_wake_calls(
+            sid: &str,
+            source: HostSourceMode,
+            policy: PhysicalWakePolicy,
+        ) -> usize {
+            let mock = MockPowerBackend::new();
+            let power = PowerCoordinator::with_backend(Arc::clone(&mock) as Arc<dyn PowerBackend>);
+            let raw = raw_pinned_session(sid).await;
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let mut cfg = host_cfg(
+                raw.host_control.clone(),
+                raw.host_media.clone(),
+                ScreenPermission::ViewOnly,
+                Arc::new(Mutex::new(InjectorState::default())),
+                shutdown_rx,
+                Arc::new(PinnedHostStats::new()),
+            );
+            cfg.source = source;
+            cfg.power = Some(Arc::clone(&power));
+            cfg.physical_wake_policy = policy;
+            let host_task = tokio::spawn(run_pinned_host_streamer(cfg));
+            assert!(
+                wait_until(Duration::from_secs(3), || power.subscriber_count() == 1).await,
+                "host must subscribe to power events"
+            );
+            assert_eq!(mock.display_assertion_creates(), 1);
+            let calls = mock.physical_wake_calls();
+
+            let _ = shutdown_tx.send(true);
+            let res = tokio::time::timeout(Duration::from_secs(3), host_task)
+                .await
+                .expect("host exit")
+                .expect("join");
+            assert!(res.is_ok(), "{res:?}");
+            assert!(!power.is_display_sleep_prevented(), "assertion released on revocation");
+            assert_eq!(power.subscriber_count(), 0);
+            assert_eq!(mock.sleep_acks(), 0);
+            raw.close();
+            calls
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn host_physical_wake_is_strictly_opt_in_and_never_virtual() {
+            let allow = PhysicalWakePolicy {
+                allow_physical_wake: true,
+            };
+            assert_eq!(
+                physical_wake_calls("scr-wake-virtual", HostSourceMode::Virtual, allow).await,
+                0,
+                "virtual display never wakes a physical monitor"
+            );
+            assert_eq!(
+                physical_wake_calls(
+                    "scr-wake-default",
+                    HostSourceMode::Display,
+                    PhysicalWakePolicy::default()
+                )
+                .await,
+                0,
+                "default policy is OFF"
+            );
+            assert_eq!(
+                physical_wake_calls("scr-wake-optin", HostSourceMode::Display, allow).await,
+                1,
+                "explicit opt-in on a physical display wakes exactly once"
+            );
+        }
+
+        struct ViewerRig {
+            handle: PinnedViewerHandle,
+            sink: Arc<PinnedUnitSink>,
+            host_task: tokio::task::JoinHandle<Result<(), String>>,
+            host_shutdown: tokio::sync::watch::Sender<bool>,
+            host_probe: Arc<TeardownProbe>,
+            host_stats: Arc<PinnedHostStats>,
+        }
+
+        /// Synthetic interactive host (no power) + a pinned viewer holding `viewer_power`.
+        async fn start_viewer_with_power(sid: &str, viewer_power: Arc<PowerCoordinator>) -> ViewerRig {
+            let (transport, advert) =
+                PinnedViewerTransport::bind_for_direction(LOOPBACK, ScreenDialDirection::ViewerDialsHost)
+                    .expect("bind viewer legs");
+            let (host_ctrl, host_media) =
+                bind_host_listeners(advert.control_node_id, advert.media_node_id);
+            let host_ctrl_addr = host_ctrl.local_addr().expect("addr");
+            let host_media_addr = host_media.local_addr().expect("addr");
+            let (host_ctrl_id, host_media_id) = (host_ctrl.node_id(), host_media.node_id());
+            let token = generate_session_binding_token().expect("token");
+            let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+
+            let host_probe = TeardownProbe::new(MockPowerBackend::new());
+            let host_stats = Arc::new(PinnedHostStats::new());
+            let (host_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+            let host_task = {
+                let (slot, stats, probe) =
+                    (Arc::clone(&slot), Arc::clone(&host_stats), Arc::clone(&host_probe));
+                tokio::spawn(async move {
+                    let (cs, ms) = accept_both(&host_ctrl, &host_media, &slot).await;
+                    *probe.legs.lock().expect("legs") = Some((cs.clone(), ms.clone()));
+                    let mut cfg = host_cfg(
+                        cs,
+                        ms,
+                        ScreenPermission::Interactive,
+                        Arc::new(Mutex::new(InjectorState::default())),
+                        shutdown_rx,
+                        stats,
+                    );
+                    cfg.custom_injector = Some(Box::new(ProbeInjector(probe)));
+                    let res = run_pinned_host_streamer(cfg).await;
+                    host_ctrl.close();
+                    host_media.close();
+                    res
+                })
+            };
+            let g = grant(
+                sid,
+                &token,
+                ScreenDialDirection::ViewerDialsHost,
+                ScreenPermission::Interactive,
+                host_ctrl_id,
+                host_media_id,
+                vec![lan(host_ctrl_addr)],
+                vec![lan(host_media_addr)],
+            );
+            let cfg = PinnedViewerConfig::from_grant(&g, transport)
+                .expect("config from grant")
+                .with_decoder_factory(Arc::new(NullDecoderFactory))
+                .with_power(viewer_power);
+            let sink = PinnedUnitSink::new();
+            let handle = spawn_pinned_viewer(cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
+            assert!(
+                wait_until(Duration::from_secs(8), || sink.connected.load(Ordering::SeqCst)).await,
+                "viewer must bind both legs"
+            );
+            ViewerRig {
+                handle,
+                sink,
+                host_task,
+                host_shutdown,
+                host_probe,
+                host_stats,
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn viewer_system_will_sleep_releases_input_then_display_then_acks() {
+            let mock = MockPowerBackend::new();
+            let power = PowerCoordinator::with_backend(Arc::clone(&mock) as Arc<dyn PowerBackend>);
+            let rig = start_viewer_with_power("scr-viewer-sleep", Arc::clone(&power)).await;
+            assert!(
+                wait_until(Duration::from_secs(3), || power.is_display_sleep_prevented()).await,
+                "viewer holds the display-sleep assertion while active"
+            );
+            assert_eq!(mock.display_assertion_creates(), 1);
+            assert!(
+                wait_until(Duration::from_secs(5), || rig.host_stats.frames_sent() > 0).await,
+                "media must flow before sleep"
+            );
+
+            rig.handle.forward_input(key(0x04, 1, InputKind::KeyDown));
+            assert!(
+                wait_until(Duration::from_secs(5), || rig.host_probe.held().contains(&0x04)).await,
+                "host must inject the viewer's KeyDown"
+            );
+
+            let acked = mock.trigger_will_sleep();
+            assert!(
+                wait_until(Duration::from_secs(3), || acked.load(Ordering::SeqCst)).await,
+                "viewer must acknowledge sleep after teardown"
+            );
+            assert!(rig.sink.disconnected.load(Ordering::SeqCst) || {
+                wait_until(Duration::from_secs(1), || rig.sink.disconnected.load(Ordering::SeqCst))
+                    .await
+            });
+            assert!(!power.is_display_sleep_prevented());
+            assert_eq!(power.subscriber_count(), 0);
+            let ops = mock.ops();
+            let release_idx = ops
+                .iter()
+                .position(|op| *op == MockPowerOp::ReleaseDisplayAssertion)
+                .expect("display released");
+            let ack_idx = ops
+                .iter()
+                .position(|op| *op == MockPowerOp::SleepAcknowledged)
+                .expect("sleep acked");
+            assert!(release_idx < ack_idx, "display released before SleepAck: {ops:?}");
+            assert_eq!(mock.physical_wake_calls(), 0, "viewer never wakes a physical host monitor");
+
+            // Host: the viewer's ungated ReleaseAll arrived while both legs were still open
+            // (step 1 before step 2), then the host exited on the viewer's close.
+            let host_res = tokio::time::timeout(Duration::from_secs(3), rig.host_task)
+                .await
+                .expect("host observes viewer teardown")
+                .expect("join");
+            assert!(host_res.is_ok(), "{host_res:?}");
+            let releases = rig.host_probe.release_events();
+            assert!(
+                matches!(releases.first(), Some(TeardownEvent::ReleaseAll { held: 1, legs_open: true, .. })),
+                "viewer ReleaseAll must precede leg close: {releases:?}"
+            );
+            assert!(rig.host_probe.held().is_empty(), "0 stuck keys");
+            drop(rig.handle);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn viewer_display_assertion_released_on_shutdown_and_host_disconnect() {
+            // Viewer shutdown.
+            let mock = MockPowerBackend::new();
+            let power = PowerCoordinator::with_backend(Arc::clone(&mock) as Arc<dyn PowerBackend>);
+            let rig = start_viewer_with_power("scr-viewer-shutdown", Arc::clone(&power)).await;
+            assert!(wait_until(Duration::from_secs(3), || power.is_display_sleep_prevented()).await);
+            rig.handle.shutdown();
+            assert!(
+                wait_until(Duration::from_secs(3), || !power.is_display_sleep_prevented()).await,
+                "assertion released on viewer shutdown"
+            );
+            assert_eq!(mock.display_assertion_releases(), 1);
+            assert_eq!(mock.sleep_acks(), 0);
+            let _ = tokio::time::timeout(Duration::from_secs(3), rig.host_task).await;
+            drop(rig.host_shutdown);
+
+            // Host-side disconnect.
+            let mock = MockPowerBackend::new();
+            let power = PowerCoordinator::with_backend(Arc::clone(&mock) as Arc<dyn PowerBackend>);
+            let rig = start_viewer_with_power("scr-viewer-disconnect", Arc::clone(&power)).await;
+            assert!(wait_until(Duration::from_secs(3), || power.is_display_sleep_prevented()).await);
+            let _ = rig.host_shutdown.send(true);
+            assert!(
+                wait_until(Duration::from_secs(3), || rig.sink.disconnected.load(Ordering::SeqCst))
+                    .await,
+                "viewer observes host disconnect"
+            );
+            assert!(!power.is_display_sleep_prevented(), "assertion released on disconnect");
+            assert_eq!(mock.display_assertion_releases(), 1);
+            assert_eq!(power.subscriber_count(), 0);
+            let _ = tokio::time::timeout(Duration::from_secs(3), rig.host_task).await;
+            drop(rig.handle);
         }
     }
 }

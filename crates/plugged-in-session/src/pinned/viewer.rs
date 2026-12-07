@@ -11,7 +11,10 @@ use plugged_in_media::{
     ColorMatrix, CursorDatagram, CursorDatagramFilter, DecoderFactory, FrameReassembler,
     NativeDecoderFactory, PixelFormat, ReassemblerDropReason, VideoDecoder, now_monotonic_us,
 };
-use plugged_in_platform::{BufferProfile, TrafficClass};
+use plugged_in_platform::{
+    BufferProfile, DisplaySleepAssertionGuard, PowerCoordinator, PowerEvent, PowerListenerGuard,
+    SleepAck, TrafficClass,
+};
 use plugged_in_protocol::{
     CandidateAddr, CandidateKind, ControlMessage, InputEvent, InputKind, PinScheme, ScreenDialDirection,
     ScreenPermission, ViewerSessionGrant, is_valid_session_binding_token,
@@ -230,6 +233,11 @@ pub struct PinnedViewerConfig {
     /// Optional shared telemetry hub (e.g. one with a JSONL trace writer). Defaults to a
     /// private in-memory flight recorder.
     pub telemetry: Option<Arc<TelemetryHub>>,
+    /// Optional process power coordinator. When set, the viewer holds a local display-sleep
+    /// assertion while the session is active and tears down (`ReleaseAll` -> media ->
+    /// display -> sleep ack) on [`PowerEvent::SystemWillSleep`]. The viewer never wakes a
+    /// physical host monitor.
+    pub power: Option<Arc<PowerCoordinator>>,
 }
 
 impl fmt::Debug for PinnedViewerConfig {
@@ -246,6 +254,7 @@ impl fmt::Debug for PinnedViewerConfig {
             .field("permissions", &self.permissions)
             .field("has_decoder_factory", &self.decoder_factory.is_some())
             .field("has_telemetry", &self.telemetry.is_some())
+            .field("has_power", &self.power.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -322,6 +331,7 @@ impl PinnedViewerConfig {
             permissions: grant.permissions,
             decoder_factory: None,
             telemetry: None,
+            power: None,
         })
     }
 
@@ -336,6 +346,13 @@ impl PinnedViewerConfig {
     #[must_use]
     pub fn with_telemetry(mut self, telemetry: Arc<TelemetryHub>) -> Self {
         self.telemetry = Some(telemetry);
+        self
+    }
+
+    /// Hold a display-sleep assertion while active and tear down on system sleep.
+    #[must_use]
+    pub fn with_power(mut self, power: Arc<PowerCoordinator>) -> Self {
+        self.power = Some(power);
         self
     }
 
@@ -620,6 +637,58 @@ fn release_all_traced(
     record_viewer_input_trace(telemetry, prod, &ev, 0, tx_us);
 }
 
+/// Viewer-side `SystemWillSleep` subscription (inert without a coordinator).
+struct ViewerSleepListener {
+    listener: Option<PowerListenerGuard>,
+    tx: tokio::sync::mpsc::UnboundedSender<SleepAck>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<SleepAck>,
+}
+
+impl ViewerSleepListener {
+    fn register(power: Option<&Arc<PowerCoordinator>>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SleepAck>();
+        let listener = power.map(|p| {
+            let tx = tx.clone();
+            p.register_listener(move |ev| {
+                if let PowerEvent::SystemWillSleep { ack } = ev {
+                    // A closed channel drops `ack`, releasing this share of the barrier.
+                    let _ = tx.send(ack);
+                }
+            })
+        });
+        Self { listener, tx, rx }
+    }
+
+    /// Next `SystemWillSleep` barrier share (pends forever without a coordinator).
+    async fn next_will_sleep(&mut self) -> SleepAck {
+        loop {
+            // `tx` is owned by `self`, so `recv` never yields `None`.
+            if let Some(ack) = self.rx.recv().await {
+                return ack;
+            }
+        }
+    }
+
+    /// Teardown steps 3 + 4: release the display-sleep assertion, then acknowledge the
+    /// triggering sleep (and any that raced in during teardown) strictly last.
+    fn finish(self, display_assertion: Option<DisplaySleepAssertionGuard>, ack: Option<SleepAck>) {
+        drop(display_assertion);
+        let Self {
+            listener,
+            tx,
+            mut rx,
+        } = self;
+        drop(listener);
+        drop(tx);
+        if let Some(ack) = ack {
+            ack.acknowledge();
+        }
+        while let Ok(ack) = rx.try_recv() {
+            ack.acknowledge();
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_pinned_viewer(
     cfg: PinnedViewerConfig,
@@ -633,6 +702,8 @@ async fn run_pinned_viewer(
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     let allow_input = cfg.allow_input();
+    let mut sleep_listener = ViewerSleepListener::register(cfg.power.as_ref());
+    let mut sleep_ack: Option<SleepAck> = None;
 
     let setup = {
         let setup_fut = establish_legs(&cfg);
@@ -644,6 +715,10 @@ async fn run_pinned_viewer(
                     Some(PinnedViewerCommand::Shutdown) | None => break None,
                     Some(_) => {}
                 },
+                ack = sleep_listener.next_will_sleep() => {
+                    sleep_ack = Some(ack);
+                    break None;
+                }
                 res = &mut setup_fut => break Some(res),
             }
         }
@@ -653,11 +728,13 @@ async fn run_pinned_viewer(
         Some(Err(e)) => {
             host.on_notice(format!("Pinned screen viewer setup failed: {e}"));
             cfg.transport.close();
+            sleep_listener.finish(None, sleep_ack);
             host.on_peer_disconnected(local_addr);
             return;
         }
         None => {
             cfg.transport.close();
+            sleep_listener.finish(None, sleep_ack);
             host.on_peer_disconnected(local_addr);
             return;
         }
@@ -681,6 +758,17 @@ async fn run_pinned_viewer(
     };
     host.on_transport_discovered(transport_kind, transport_label);
     host.on_peer_connected(label_addr);
+
+    // Keep the local display awake strictly while this session is active.
+    let display_assertion = cfg.power.as_ref().and_then(|p| {
+        p.acquire_display_sleep_assertion("plugged-in pinned viewer session")
+            .map_err(|e| {
+                eprintln!(
+                    "[plugged-in-session] pinned viewer display-sleep assertion unavailable ({e})"
+                );
+            })
+            .ok()
+    });
 
     // Immediate RTT probe on `VO` so the host sees viewer activity and starts capture.
     {
@@ -806,6 +894,15 @@ async fn run_pinned_viewer(
                     break;
                 }
             },
+            // System sleep, step 1: ungated `ReleaseAll` before anything else is torn down.
+            ack = sleep_listener.next_will_sleep() => {
+                if allow_input {
+                    release_all_traced(&control, &telemetry, &mut flight_prod);
+                    sent_release_on_exit = true;
+                }
+                sleep_ack = Some(ack);
+                break;
+            }
             _ = ack_tick.tick() => {
                 let min_interval = if reassembler.needs_keyframe() || manual_keyframe_req {
                     0
@@ -1238,12 +1335,15 @@ async fn run_pinned_viewer(
         }
     }
 
-    // Either leg closing or Shutdown: redundant ReleaseAll on `VO` (interactive only), then
-    // flush briefly and close BOTH legs so the host learns of disconnect immediately.
+    // Step 1 (either leg closing, Shutdown, or system sleep): redundant ReleaseAll on `VO`
+    // (interactive only).
     if allow_input && !sent_release_on_exit && !control.is_closed() {
         release_all_traced(&control, &telemetry, &mut flight_prod);
     }
     telemetry.drain_producers();
+    // Step 2: stop the decoder, flush briefly, and close BOTH legs so the host learns of the
+    // disconnect immediately.
+    drop(decoder.take());
     if allow_input {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1255,6 +1355,8 @@ async fn run_pinned_viewer(
         tokio::join!(control_peer.wait_idle(), media_peer.wait_idle());
     })
     .await;
+    // Steps 3 + 4: release the display-sleep assertion, then acknowledge sleep strictly last.
+    sleep_listener.finish(display_assertion, sleep_ack);
     host.on_peer_disconnected(label_addr);
 }
 

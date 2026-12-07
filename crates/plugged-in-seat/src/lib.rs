@@ -25,9 +25,10 @@ use plugged_in_core::{
     opposite_edge,
 };
 use plugged_in_platform::{
-    BufferProfile, InputInjector, ModifierPolicy, SeatLease, TrafficClass, native_display_topology,
-    probe_permissions, request_and_open_settings, reveal_current_app_in_finder,
-    verify_unix_peer_authorized,
+    BufferProfile, InputInjector, ModifierPolicy, PhysicalWakePolicy, PowerCoordinator, PowerEvent,
+    SeatAuthPolicy, SeatLease, SleepAck, TrafficClass, native_display_topology, probe_permissions,
+    request_and_open_settings, resolve_auth_policy_for_allowlist, reveal_current_app_in_finder,
+    verify_unix_peer_with_policy,
 };
 use plugged_in_protocol::{
     ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, Edge, FormFactor,
@@ -44,7 +45,7 @@ use plugged_in_session::{
 use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 
 const OFFER_TTL_SECS: u64 = 30;
 const OFFER_CLOCK_SKEW_SECS: u64 = 300;
@@ -64,8 +65,15 @@ const COMMIT_DIAL_DEADLINE: Duration = Duration::from_secs(10);
 /// (e.g. a recording injector in tests, or an embedder-provided injector).
 pub type InjectorFactory = Arc<dyn Fn() -> Box<dyn InputInjector> + Send + Sync>;
 
+/// Hook that conditionally restores a session-applied display mode (production wires
+/// `native_display_mode_manager().restore_if_unchanged()`; tests inject a recording hook).
+///
+/// Runs on a blocking thread after a pinned host streamer exits and on every
+/// [`SeatService::shutdown_active`]. It must be idempotent (a second call finds no record).
+pub type DisplayRestoreHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Runtime options for [`SeatService`] (production defaults enable real OS capture/injection).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatOptions {
     pub inject_to_os: bool,
     pub capture_os: bool,
@@ -73,7 +81,13 @@ pub struct SeatOptions {
     pub loopback_only: bool,
     /// Restrict `seat.sock` callers to verified trusted local executables (`swd`, `Somewhere.app`,
     /// `Plugged-In.app`, `plugged-in-agent`) in addition to same-UID enforcement.
+    ///
+    /// Only consulted when [`auth_policy`](Self::auth_policy) is `None`: the policy is then
+    /// derived once at [`SeatService::new`] via [`resolve_auth_policy_for_allowlist`].
     pub enforce_peer_allowlist: bool,
+    /// Explicit `seat.sock` peer authorization policy. When set it is used verbatim (no
+    /// environment reads); resolved once at startup and immutable for the service lifetime.
+    pub auth_policy: Option<SeatAuthPolicy>,
 }
 
 impl Default for SeatOptions {
@@ -83,6 +97,7 @@ impl Default for SeatOptions {
             capture_os: true,
             loopback_only: false,
             enforce_peer_allowlist: false,
+            auth_policy: None,
         }
     }
 }
@@ -315,12 +330,22 @@ pub struct SeatService {
     probe_cache: Mutex<Option<CachedProbe>>,
     shutdown_tx: watch::Sender<bool>,
     injector_factory: Option<InjectorFactory>,
+    /// Effective `seat.sock` peer policy, resolved once in [`SeatService::new`].
+    auth_policy: SeatAuthPolicy,
+    power: Option<Arc<PowerCoordinator>>,
+    display_restore_hook: Option<DisplayRestoreHook>,
 }
 
 impl SeatService {
+    /// Build the seat runtime. The effective [`SeatAuthPolicy`] is resolved here exactly once:
+    /// `options.auth_policy` verbatim, else derived from `options.enforce_peer_allowlist`.
     #[must_use]
     pub fn new(lease: SeatLease, options: SeatOptions) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let auth_policy = options
+            .auth_policy
+            .clone()
+            .unwrap_or_else(|| resolve_auth_policy_for_allowlist(options.enforce_peer_allowlist));
         Self {
             lease: Arc::new(lease),
             options,
@@ -337,7 +362,38 @@ impl SeatService {
             probe_cache: Mutex::new(None),
             shutdown_tx,
             injector_factory: None,
+            auth_policy,
+            power: None,
+            display_restore_hook: None,
         }
+    }
+
+    /// The immutable `seat.sock` peer authorization policy resolved at startup.
+    #[must_use]
+    pub fn auth_policy(&self) -> &SeatAuthPolicy {
+        &self.auth_policy
+    }
+
+    /// Attach a process [`PowerCoordinator`]: KVM and pinned screen sessions receive it, and
+    /// [`serve_seat_unix`] tears active sessions down before acknowledging system sleep.
+    #[must_use]
+    pub fn with_power_coordinator(mut self, power: Arc<PowerCoordinator>) -> Self {
+        self.power = Some(power);
+        self
+    }
+
+    /// The attached [`PowerCoordinator`], if any.
+    #[must_use]
+    pub fn power_coordinator(&self) -> Option<&Arc<PowerCoordinator>> {
+        self.power.as_ref()
+    }
+
+    /// Run `hook` after each pinned host streamer exits and on every
+    /// [`shutdown_active`](Self::shutdown_active) to restore a session-applied display mode.
+    #[must_use]
+    pub fn with_display_restore_hook(mut self, hook: DisplayRestoreHook) -> Self {
+        self.display_restore_hook = Some(hook);
+        self
     }
 
     /// Use `factory` to build the host-side [`InputInjector`] for every `Interactive` screen
@@ -403,7 +459,7 @@ impl SeatService {
     }
 
     /// Gracefully stop any active KVM or screen-sharing session (releasing held keys &
-    /// restoring local focus).
+    /// restoring local focus), then run the display restore hook (if configured).
     pub async fn shutdown_active(&self) {
         let (prev_kvm, prev_screen) = {
             let mut st = self.state.lock().await;
@@ -419,6 +475,7 @@ impl SeatService {
         if let Some(screen) = prev_screen {
             screen.shutdown().await;
         }
+        run_display_restore(self.display_restore_hook.as_ref()).await;
     }
 
     /// Handle one decoded [`SeatRequest`] from an authenticated same-UID client.
@@ -808,6 +865,7 @@ impl SeatService {
         cfg.enable_clipboard = offer.enable_clipboard;
         cfg.accept_timeout = Some(Duration::from_secs(ttl.saturating_add(15)));
         cfg.topology = Some(topology.clone());
+        cfg.power = self.power.clone();
 
         // Shut down any previous session outside the state lock to avoid blocking Status/Yield.
         let prev = {
@@ -954,6 +1012,7 @@ impl SeatService {
         cfg.auto_reconnect = true;
         cfg.expected_server_node_id = Some(expected_server);
         cfg.fallback_addrs = fallback_addrs;
+        cfg.power = self.power.clone();
 
         let host = Arc::new(SeatEngineHost::new());
         let engine = match tokio::time::timeout(
@@ -1605,6 +1664,8 @@ impl SeatService {
         let conn_task = Arc::clone(&connected);
         let run_task = Arc::clone(&running);
         let stats_task = Arc::clone(&stats);
+        let power_task = self.power.clone();
+        let restore_task = self.display_restore_hook.clone();
         let task = tokio::spawn(async move {
             let established = {
                 let establish = legs.establish();
@@ -1639,6 +1700,8 @@ impl SeatService {
                     telemetry: None,
                     shutdown: shutdown_rx.clone(),
                     stats: Arc::clone(&stats_task),
+                    power: power_task,
+                    physical_wake_policy: PhysicalWakePolicy::default(),
                 })
                 .await;
                 if let Err(err) = res {
@@ -1646,6 +1709,7 @@ impl SeatService {
                 }
                 control_session.close();
                 media_session.close();
+                run_display_restore(restore_task.as_ref()).await;
             }
             conn_task.store(false, Ordering::Release);
             run_task.store(false, Ordering::Release);
@@ -2471,8 +2535,32 @@ fn is_direct_lan_ipv6(ip: Ipv6Addr) -> bool {
     ula || link_local || gua
 }
 
-/// Serve [`SeatService`] over a user-private Unix domain socket, verifying peer credentials on
-/// every connection and exiting cleanly on `Yield` or `SIGTERM`/`SIGINT`.
+/// Run the display restore hook (if any) on a blocking thread, waiting for it to finish.
+async fn run_display_restore(hook: Option<&DisplayRestoreHook>) {
+    let Some(hook) = hook else {
+        return;
+    };
+    let hook = Arc::clone(hook);
+    if let Err(e) = tokio::task::spawn_blocking(move || hook()).await {
+        eprintln!("[plugged-in-seat] display restore hook failed: {e}");
+    }
+}
+
+/// Next forwarded `SystemWillSleep` ack, or pending forever when no coordinator is attached.
+async fn next_sleep_ack(rx: &mut Option<mpsc::UnboundedReceiver<SleepAck>>) -> Option<SleepAck> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Serve [`SeatService`] over a user-private Unix domain socket, verifying every peer against the
+/// startup [`SeatService::auth_policy`] (no environment reads per connection) and exiting cleanly
+/// on `Yield` or `SIGTERM`/`SIGINT`.
+///
+/// With a [`PowerCoordinator`] attached, each `SystemWillSleep` stops active sessions and runs
+/// the display restore hook via [`SeatService::shutdown_active`] before releasing this server's
+/// [`SleepAck`] share.
 pub async fn serve_seat_unix(
     service: Arc<SeatService>,
     std_listener: std::os::unix::net::UnixListener,
@@ -2481,6 +2569,21 @@ pub async fn serve_seat_unix(
     let listener = UnixListener::from_std(std_listener)?;
     let mut shutdown_rx = service.subscribe_shutdown();
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_UNIX_CLIENTS));
+
+    // Keep the guard alive for the whole loop; dropping it (and the receiver) on exit releases
+    // any still-queued acks so the OS is never left waiting.
+    let (mut sleep_rx, _power_guard) = match service.power_coordinator() {
+        Some(power) => {
+            let (tx, rx) = mpsc::unbounded_channel::<SleepAck>();
+            let guard = power.register_listener(move |event| {
+                if let PowerEvent::SystemWillSleep { ack } = event {
+                    let _ = tx.send(ack);
+                }
+            });
+            (Some(rx), Some(guard))
+        }
+        None => (None, None),
+    };
 
     loop {
         if *shutdown_rx.borrow() {
@@ -2493,6 +2596,14 @@ pub async fn serve_seat_unix(
                     break;
                 }
             }
+            ack = next_sleep_ack(&mut sleep_rx) => {
+                let Some(ack) = ack else {
+                    sleep_rx = None;
+                    continue;
+                };
+                service.shutdown_active().await;
+                ack.acknowledge();
+            }
             accept_res = listener.accept() => {
                 let (stream, _) = match accept_res {
                     Ok(pair) => pair,
@@ -2501,9 +2612,9 @@ pub async fn serve_seat_unix(
                         continue;
                     }
                 };
-                if let Err(err) = verify_unix_peer_authorized(
+                if let Err(err) = verify_unix_peer_with_policy(
                     stream.as_raw_fd(),
-                    service.options.enforce_peer_allowlist,
+                    service.auth_policy(),
                 ) {
                     eprintln!("[plugged-in-seat] rejected unauthorized Unix peer: {err}");
                     continue;
@@ -2705,6 +2816,7 @@ mod tests {
             capture_os: false,
             loopback_only: true,
             enforce_peer_allowlist: false,
+            auth_policy: Some(SeatAuthPolicy::DevSameUid),
         }
     }
 
@@ -4420,5 +4532,248 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_v).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_h).await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ---------------------------------------------------------------------------------------- //
+    // `seat.sock` auth policy + power teardown at the `serve_seat_unix` boundary
+    // ---------------------------------------------------------------------------------------- //
+
+    /// A served `seat.sock` with its own lease dir, cleaned up on drop.
+    struct ServedSeat {
+        svc: Arc<SeatService>,
+        sock: PathBuf,
+        dir: PathBuf,
+        server: Option<tokio::task::JoinHandle<Result<(), std::io::Error>>>,
+    }
+
+    impl ServedSeat {
+        async fn stop(mut self) {
+            let _ = self.svc.shutdown_sender().send(true);
+            if let Some(server) = self.server.take() {
+                let res = tokio::time::timeout(Duration::from_secs(5), server)
+                    .await
+                    .expect("serve_seat_unix exits after shutdown")
+                    .expect("serve_seat_unix task");
+                res.expect("serve_seat_unix result");
+            }
+        }
+    }
+
+    impl Drop for ServedSeat {
+        fn drop(&mut self) {
+            if let Some(server) = self.server.take() {
+                server.abort();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn serve_seat(
+        tag: &str,
+        auth_policy: SeatAuthPolicy,
+        configure: impl FnOnce(SeatService) -> SeatService,
+    ) -> ServedSeat {
+        let dir = std::env::temp_dir().join(format!("pi-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lease = SeatLease::acquire_in(&dir, &format!("test-{tag}")).expect("seat lease");
+        let sock = lease.socket_path().to_path_buf();
+        let listener = bind_private_unix_listener(&lease).expect("seat listener");
+        let opts = SeatOptions {
+            auth_policy: Some(auth_policy),
+            ..loopback_opts()
+        };
+        let svc = Arc::new(configure(SeatService::new(lease, opts)));
+        let server = tokio::spawn(serve_seat_unix(Arc::clone(&svc), listener));
+        ServedSeat {
+            svc,
+            sock,
+            dir,
+            server: Some(server),
+        }
+    }
+
+    /// How a raw one-shot `seat.sock` exchange ended.
+    #[derive(Debug)]
+    enum RawEnd {
+        /// The server closed the connection (EOF or reset) after sending these bytes.
+        Closed(Vec<u8>),
+        /// The read timed out: the server neither answered nor closed.
+        TimedOut,
+    }
+
+    /// Send one newline-delimited [`SeatRequest::Status`] over a raw std Unix stream and read
+    /// until the server closes (blocking; run on `spawn_blocking`).
+    fn raw_status_exchange(sock: &std::path::Path) -> RawEnd {
+        use std::io::{ErrorKind, Read, Write};
+        let mut stream = std::os::unix::net::UnixStream::connect(sock).expect("connect seat.sock");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let mut req = serde_json::to_vec(&SeatRequest::Status).expect("encode Status");
+        req.push(b'\n');
+        // A rejected peer may see EPIPE here; the read below classifies the outcome.
+        let _ = stream.write_all(&req);
+        let mut buf = Vec::new();
+        match stream.read_to_end(&mut buf) {
+            Ok(_) => RawEnd::Closed(buf),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                RawEnd::TimedOut
+            }
+            Err(_) => RawEnd::Closed(buf),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_seat_unix_dev_same_uid_policy_answers_status() {
+        let seat = serve_seat("auth-dev", SeatAuthPolicy::DevSameUid, |svc| svc);
+        assert_eq!(seat.svc.auth_policy(), &SeatAuthPolicy::DevSameUid);
+
+        let sock = seat.sock.clone();
+        let end = tokio::task::spawn_blocking(move || raw_status_exchange(&sock))
+            .await
+            .expect("raw client");
+        let RawEnd::Closed(bytes) = end else {
+            panic!("same-UID dev peer must be answered, got {end:?}");
+        };
+        let line = std::str::from_utf8(&bytes).expect("utf8 response");
+        let resp: SeatResponse = serde_json::from_str(line.trim()).expect("decode response");
+        let SeatResponse::Status { descriptor } = resp else {
+            panic!("expected SeatResponse::Status, got {resp:?}");
+        };
+        assert_eq!(descriptor.protocol_version, SEAT_PROTOCOL_VERSION);
+
+        seat.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_seat_unix_release_policy_rejects_unsigned_test_peer() {
+        // macOS: the ad-hoc `cargo test` binary has no Apple-anchored `ZZZZZ99999` signature.
+        // Linux: the test binary is not an installed trusted client executable.
+        let release = SeatAuthPolicy::Release {
+            team_id: "ZZZZZ99999".into(),
+        };
+        let seat = serve_seat("auth-rel", release.clone(), |svc| svc);
+        assert_eq!(seat.svc.auth_policy(), &release);
+
+        for _ in 0..2 {
+            let sock = seat.sock.clone();
+            let end = tokio::task::spawn_blocking(move || raw_status_exchange(&sock))
+                .await
+                .expect("raw client");
+            match end {
+                RawEnd::Closed(bytes) => assert!(
+                    bytes.is_empty(),
+                    "rejected peer must receive zero bytes, got {:?}",
+                    String::from_utf8_lossy(&bytes)
+                ),
+                RawEnd::TimedOut => panic!("rejected peer must be disconnected, not left open"),
+            }
+        }
+
+        seat.stop().await;
+    }
+
+    #[test]
+    fn seat_service_resolves_auth_policy_once_at_startup() {
+        let dir = std::env::temp_dir().join(format!("pi-auth-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let custom = SeatAuthPolicy::Release {
+            team_id: "CUSTOM1234".into(),
+        };
+        let lease = SeatLease::acquire_in(&dir.join("a"), "test-auth-a").expect("lease a");
+        let svc = SeatService::new(
+            lease,
+            SeatOptions {
+                auth_policy: Some(custom.clone()),
+                enforce_peer_allowlist: false,
+                ..loopback_opts()
+            },
+        );
+        assert_eq!(
+            svc.auth_policy(),
+            &custom,
+            "explicit policy is kept verbatim"
+        );
+        drop(svc);
+
+        // No explicit policy and no allowlist enforcement always resolves to development mode.
+        let lease = SeatLease::acquire_in(&dir.join("b"), "test-auth-b").expect("lease b");
+        let svc = SeatService::new(
+            lease,
+            SeatOptions {
+                auth_policy: None,
+                enforce_peer_allowlist: false,
+                ..loopback_opts()
+            },
+        );
+        assert_eq!(svc.auth_policy(), &SeatAuthPolicy::DevSameUid);
+        assert_eq!(SeatOptions::default().auth_policy, None);
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_seat_unix_sleep_runs_teardown_and_display_restore_before_ack() {
+        use plugged_in_platform::{MockPowerBackend, MockPowerOp};
+
+        let mock = MockPowerBackend::new();
+        let power = PowerCoordinator::with_backend(mock.clone());
+        // Each hook run records how many OS sleep acks had fired at that moment.
+        let restore_runs: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook: DisplayRestoreHook = {
+            let runs = Arc::clone(&restore_runs);
+            let mock = Arc::clone(&mock);
+            Arc::new(move || runs.lock().expect("runs").push(mock.sleep_acks()))
+        };
+        let seat = serve_seat("power-sleep", SeatAuthPolicy::DevSameUid, |svc| {
+            svc.with_power_coordinator(Arc::clone(&power))
+                .with_display_restore_hook(hook)
+        });
+        assert!(seat.svc.power_coordinator().is_some());
+
+        assert!(
+            wait_until(Duration::from_secs(5), || power.subscriber_count() == 1
+                && mock.is_monitor_started())
+            .await,
+            "serve_seat_unix must register a power listener"
+        );
+
+        let acked = mock.trigger_will_sleep();
+        assert!(
+            wait_until(Duration::from_secs(5), || acked.load(Ordering::Acquire)).await,
+            "seat teardown must release its SleepAck"
+        );
+        assert_eq!(mock.sleep_acks(), 1);
+        assert_eq!(
+            *restore_runs.lock().expect("runs"),
+            vec![0],
+            "display restore must run exactly once, before the OS sleep ack"
+        );
+        assert_eq!(
+            mock.ops()
+                .iter()
+                .filter(|op| **op == MockPowerOp::SleepAcknowledged)
+                .count(),
+            1
+        );
+
+        // The server survives sleep teardown and keeps answering.
+        let sock = seat.sock.clone();
+        let end = tokio::task::spawn_blocking(move || raw_status_exchange(&sock))
+            .await
+            .expect("raw client");
+        let RawEnd::Closed(bytes) = end else {
+            panic!("server must still answer after sleep teardown, got {end:?}");
+        };
+        let resp: SeatResponse =
+            serde_json::from_slice(bytes.trim_ascii()).expect("decode response");
+        assert!(matches!(resp, SeatResponse::Status { .. }), "{resp:?}");
+
+        seat.stop().await;
+        // Clean shutdown drops the listener and runs restore once more (idempotent hook).
+        assert_eq!(power.subscriber_count(), 0);
+        assert_eq!(mock.sleep_acks(), 1);
+        assert_eq!(*restore_runs.lock().expect("runs"), vec![0, 1]);
     }
 }

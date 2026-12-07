@@ -10,7 +10,10 @@ use bytes::Bytes;
 #[cfg(target_os = "macos")]
 use plugged_in_media::CursorDatagram;
 use plugged_in_media::{EncodedFrame, now_monotonic_us};
-use plugged_in_platform::{InputInjector, ModifierPolicy, NoopInjector, SeatLease};
+use plugged_in_platform::{
+    DisplaySleepAssertionGuard, InputInjector, ModifierPolicy, NoopInjector, PhysicalWakePolicy,
+    PowerCoordinator, PowerEvent, PowerListenerGuard, SeatLease, SleepAck,
+};
 use plugged_in_protocol::{
     ControlMessage, InputEvent, InputKind, KeyTransition, ReceiverKeyState, ScreenPermission,
     SeqWindow,
@@ -114,6 +117,13 @@ pub struct PinnedHostConfig {
     pub telemetry: Option<Arc<TelemetryHub>>,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     pub stats: Arc<PinnedHostStats>,
+    /// Optional process power coordinator. When set, the session holds a display-sleep
+    /// assertion while active and tears down (input -> media -> display -> sleep ack) on
+    /// [`PowerEvent::SystemWillSleep`].
+    pub power: Option<Arc<PowerCoordinator>>,
+    /// Strictly opt-in physical monitor wake on attach (default OFF; never for
+    /// [`HostSourceMode::Virtual`]). Only consulted when `power` is set.
+    pub physical_wake_policy: PhysicalWakePolicy,
 }
 
 impl fmt::Debug for PinnedHostConfig {
@@ -127,6 +137,8 @@ impl fmt::Debug for PinnedHostConfig {
             .field("use_noop_injector", &self.use_noop_injector)
             .field("has_custom_injector", &self.custom_injector.is_some())
             .field("has_telemetry", &self.telemetry.is_some())
+            .field("has_power", &self.power.is_some())
+            .field("physical_wake_policy", &self.physical_wake_policy)
             .finish_non_exhaustive()
     }
 }
@@ -422,19 +434,13 @@ fn build_pinned_input_guard(
     }
 }
 
-/// Close both legs, stop capture, and await the control task so `InputInjectorGuard::drop`
-/// deterministically runs `release_all()`.
-async fn stop_and_join_ctrl(
-    stop_flag: &AtomicBool,
+/// Teardown step 1: stop `PIIN` intake and await the control task (bounded, abort fallback) so
+/// `InputInjectorGuard::drop` runs `release_all()` before any media drain or session close.
+async fn stop_ctrl_and_release_input(
     internal_shutdown_tx: &tokio::sync::watch::Sender<bool>,
-    control_session: &PeerSession,
-    media_session: &PeerSession,
     ctrl_task: tokio::task::JoinHandle<()>,
 ) {
-    stop_flag.store(true, Ordering::SeqCst);
     let _ = internal_shutdown_tx.send(true);
-    media_session.close();
-    control_session.close();
     let mut ctrl_handle = ctrl_task;
     if tokio::time::timeout(Duration::from_millis(500), &mut ctrl_handle)
         .await
@@ -445,6 +451,90 @@ async fn stop_and_join_ctrl(
     }
 }
 
+/// Per-session power state: display-sleep assertion, sleep listener, and the `SleepAck` queue.
+struct HostPowerSession {
+    display_assertion: Option<DisplaySleepAssertionGuard>,
+    listener: Option<PowerListenerGuard>,
+    sleep_tx: tokio::sync::mpsc::UnboundedSender<SleepAck>,
+    sleep_rx: tokio::sync::mpsc::UnboundedReceiver<SleepAck>,
+}
+
+impl HostPowerSession {
+    /// Optionally wake a physical monitor (opt-in, never virtual), hold the display-sleep
+    /// assertion, and subscribe to `SystemWillSleep`.
+    fn start(
+        power: Option<&Arc<PowerCoordinator>>,
+        policy: PhysicalWakePolicy,
+        source: HostSourceMode,
+    ) -> Self {
+        const REASON: &str = "plugged-in pinned host session";
+        let (sleep_tx, sleep_rx) = tokio::sync::mpsc::unbounded_channel::<SleepAck>();
+        let Some(power) = power else {
+            return Self {
+                display_assertion: None,
+                listener: None,
+                sleep_tx,
+                sleep_rx,
+            };
+        };
+        let _ = power.declare_user_activity(policy, source == HostSourceMode::Virtual, REASON);
+        let display_assertion = match power.acquire_display_sleep_assertion(REASON) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                eprintln!(
+                    "[plugged-in-session] pinned host display-sleep assertion unavailable ({e})"
+                );
+                None
+            }
+        };
+        let tx = sleep_tx.clone();
+        let listener = power.register_listener(move |ev| {
+            if let PowerEvent::SystemWillSleep { ack } = ev {
+                // A closed channel drops `ack`, releasing this share of the barrier.
+                let _ = tx.send(ack);
+            }
+        });
+        Self {
+            display_assertion,
+            listener: Some(listener),
+            sleep_tx,
+            sleep_rx,
+        }
+    }
+
+    /// Next `SystemWillSleep` barrier share (pends forever without a coordinator).
+    async fn next_will_sleep(&mut self) -> SleepAck {
+        loop {
+            // `sleep_tx` is owned by `self`, so `recv` never yields `None`.
+            if let Some(ack) = self.sleep_rx.recv().await {
+                return ack;
+            }
+        }
+    }
+
+    /// Teardown steps 3 + 4: release the display-sleep assertion, then acknowledge the
+    /// triggering sleep (and any that raced in during teardown) strictly last.
+    fn finish(self, sleep_ack: Option<SleepAck>) {
+        let Self {
+            display_assertion,
+            listener,
+            sleep_tx,
+            mut sleep_rx,
+        } = self;
+        // Step 3: release display-sleep assertion (no display-mode restore is owned here).
+        drop(display_assertion);
+        drop(listener);
+        drop(sleep_tx);
+        // Step 4: acknowledge sleep.
+        if let Some(ack) = sleep_ack {
+            ack.acknowledge();
+        }
+        while let Ok(ack) = sleep_rx.try_recv() {
+            ack.acknowledge();
+        }
+    }
+}
+
 /// Run the dual-channel (`VO` control + `VI` media) mutually-pinned screen-sharing host.
 ///
 /// Hardware capture and HEVC encode run exclusively on a dedicated OS thread
@@ -452,8 +542,14 @@ async fn stop_and_join_ctrl(
 /// go strictly on `media_session`, sliced per frame against its live `max_datagram_size()`;
 /// a mid-session MTU shrink aborts only the affected frame and requests an IDR.
 ///
-/// Exits when `cfg.shutdown` becomes `true` or EITHER session closes: stops capture, drops all
-/// queued media, closes both sessions, and unconditionally releases held keys/buttons.
+/// Exits when `cfg.shutdown` becomes `true`, EITHER session closes, or (with `cfg.power`) the
+/// system is about to sleep. Teardown follows the canonical strict order:
+/// 1. stop `PIIN` intake and release held keys/buttons immediately,
+/// 2. stop capture, drop queued media, close both sessions (a bounded 400 ms drain only on a
+///    graceful shutdown with a trace writer, after input is already released),
+/// 3. release the display-sleep assertion,
+/// 4. acknowledge `SystemWillSleep` to the OS.
+#[allow(clippy::too_many_lines)]
 pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), String> {
     let control_session = cfg.control_session;
     let media_session = cfg.media_session;
@@ -464,6 +560,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     }
 
     let source = cfg.source;
+    let mut power = HostPowerSession::start(cfg.power.as_ref(), cfg.physical_wake_policy, source);
     // Host-authoritative: input is permitted strictly for `Interactive` sessions.
     let allow_input = cfg.permissions == ScreenPermission::Interactive;
     let stats = cfg.stats;
@@ -746,10 +843,15 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         let notified = first_viewer_activity.notified();
         tokio::pin!(notified);
         if stats.control_packets_rx() == 0 {
+            let mut gate_sleep_ack = None;
             let active = tokio::select! {
                 biased;
                 changed = cfg.shutdown.changed() => {
                     let _ = changed;
+                    false
+                }
+                ack = power.next_will_sleep() => {
+                    gate_sleep_ack = Some(ack);
                     false
                 }
                 () = control_session.closed() => false,
@@ -757,15 +859,12 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 () = notified => true,
             };
             if !active {
-                stop_and_join_ctrl(
-                    &stop_flag,
-                    &internal_shutdown_tx,
-                    &control_session,
-                    &media_session,
-                    ctrl_task,
-                )
-                .await;
+                stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
+                stop_flag.store(true, Ordering::SeqCst);
+                media_session.close();
+                control_session.close();
                 media_rx_task.abort();
+                power.finish(gate_sleep_ack);
                 return Ok(());
             }
         }
@@ -848,17 +947,14 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         }) {
         Ok(t) => t,
         Err(e) => {
-            stop_and_join_ctrl(
-                &stop_flag,
-                &internal_shutdown_tx,
-                &control_session,
-                &media_session,
-                ctrl_task,
-            )
-            .await;
+            stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
+            stop_flag.store(true, Ordering::SeqCst);
+            media_session.close();
+            control_session.close();
             media_rx_task.abort();
             #[cfg(target_os = "macos")]
             let _ = tokio::time::timeout(Duration::from_millis(500), cursor_task).await;
+            power.finish(None);
             return Err(format!(
                 "failed to spawn plugged-in-screen-host thread: {e}"
             ));
@@ -867,6 +963,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
 
     let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
     let mut shutdown_requested = false;
+    let mut sleep_ack: Option<SleepAck> = None;
     loop {
         tokio::select! {
             biased;
@@ -875,6 +972,10 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                     shutdown_requested = true;
                     break;
                 }
+            }
+            ack = power.next_will_sleep() => {
+                sleep_ack = Some(ack);
+                break;
             }
             () = control_session.closed() => break,
             () = media_session.closed() => break,
@@ -986,31 +1087,30 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         }
     }
 
-    // Stop capture, drop every queued media slice, close BOTH legs, and wait for the control
-    // task so `InputInjectorGuard::drop` runs `release_all()` deterministically.
+    // Step 1: stop `PIIN` intake and release held input with zero delay (`ctrl_task` exits and
+    // `InputInjectorGuard::drop` runs `release_all()` before any media drain).
+    stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
+
+    // Step 2: stop capture and drop every queued media slice.
     drop(frame_rx);
     stop_flag.store(true, Ordering::SeqCst);
-    // On graceful host-initiated shutdown with active trace telemetry, give in-flight `FrameHost`
-    // slices a bounded drain window (covering wireless/AWDL jitter bursts up to ~350 ms) before
-    // `CONNECTION_CLOSE` aborts delivery; exit immediately if the viewer already closed.
-    if shutdown_requested && telemetry.is_some() {
+    // Only a graceful host-initiated shutdown with a JSONL trace writer gives in-flight
+    // `FrameHost` slices a bounded drain window (covering wireless/AWDL jitter bursts up to
+    // ~350 ms) before `CONNECTION_CLOSE`; exit immediately if the viewer already closed. Sleep,
+    // disconnect, and untraced revocation close at once.
+    let traced_drain = shutdown_requested
+        && sleep_ack.is_none()
+        && telemetry.as_ref().is_some_and(|t| t.has_writer());
+    if traced_drain {
         tokio::select! {
             biased;
             () = control_session.closed() => {}
             () = media_session.closed() => {}
             () = tokio::time::sleep(Duration::from_millis(400)) => {}
         }
-    } else if shutdown_requested {
-        tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    stop_and_join_ctrl(
-        &stop_flag,
-        &internal_shutdown_tx,
-        &control_session,
-        &media_session,
-        ctrl_task,
-    )
-    .await;
+    media_session.close();
+    control_session.close();
     media_rx_task.abort();
 
     #[cfg(target_os = "macos")]
@@ -1036,7 +1136,14 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         tele.drain_producers();
     }
 
-    if !shutdown_requested && let Ok(err) = err_rx.try_recv() {
+    // Steps 3 + 4: release the display-sleep assertion, then acknowledge sleep strictly last.
+    let sleep_triggered = sleep_ack.is_some();
+    power.finish(sleep_ack);
+
+    if !shutdown_requested
+        && !sleep_triggered
+        && let Ok(err) = err_rx.try_recv()
+    {
         return Err(err);
     }
     Ok(())
