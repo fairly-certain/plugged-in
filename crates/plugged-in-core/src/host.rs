@@ -13,6 +13,26 @@ use plugged_in_protocol::ReceiverTelemetry;
 
 use crate::focus::FocusOwner;
 
+/// Operating role for standalone KVM mouse/keyboard sharing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvmRole {
+    /// This computer's physical mouse & keyboard control a remote peer across a screen edge.
+    #[default]
+    Sender,
+    /// This computer listens for incoming control from another machine's mouse & keyboard.
+    Receiver,
+}
+
+impl KvmRole {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sender => "Control Peer (Sender)",
+            Self::Receiver => "Receive Control (Receiver)",
+        }
+    }
+}
+
 /// Immutable telemetry snapshot pushed to host UIs on state changes and exposed
 /// wait-free via [`crate::Engine::snapshot`] (`ArcSwap<EngineSnapshot>`).
 #[derive(Clone, Debug, PartialEq)]
