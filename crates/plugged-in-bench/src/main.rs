@@ -504,7 +504,7 @@ async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, tc: Tr
     }
     let rebind_ms = rebind_t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Measure QUIC 0-RTT session resumption reconnect + first pong (10ms probe cadence).
+    // Measure TLS 1.3 1-RTT reconnect + first pong (0-RTT early data disabled for replay safety).
     session.close();
     let z_t0 = Instant::now();
     let (z_ms, used_0rtt, z_ok) = match client
@@ -564,7 +564,7 @@ async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, tc: Tr
         p99 / 2.0
     );
     println!(
-        "Wake rebind() + first acked datagram: {:.2}ms (ok={}) | 0-RTT reconnect+pong: {:.2}ms (0rtt={} ok={})",
+        "Wake rebind() + first acked datagram: {:.2}ms (ok={}) | 1-RTT reconnect+pong: {:.2}ms (0rtt={} ok={})",
         rebind_ms, wake_ok, z_ms, used_0rtt, z_ok
     );
 
@@ -1352,6 +1352,10 @@ fn main() {
             let source_owned = !args.iter().any(|a| a == "--relative");
             let rt = interactive_current_thread_rt();
             rt.block_on(kvm::run_kvm_send(target, path, edge, source_owned));
+        }
+        "doctor" | "permissions" => {
+            let fix = args.iter().any(|a| a == "--fix" || a == "--open");
+            kvm::run_doctor(fix);
         }
         "kvm-e2e" => {
             let opts = kvm_e2e::parse_kvm_e2e_args(&args[2..]);

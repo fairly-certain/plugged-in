@@ -4,7 +4,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod cursor_actor;
 pub mod driver;
-mod ffi;
+pub(crate) mod ffi;
 pub mod inject;
 
 pub use capture::{CaptureControl, MacInputCapture, edge_display_bounds, online_display_rects};

@@ -24,6 +24,70 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+/// Unified OS permission & capability doctor (`plugged-in-bench doctor [--fix]`).
+pub fn run_doctor(fix: bool) {
+    use plugged_in_platform::{
+        PermissionStatus, probe_permissions, request_and_open_settings,
+        reveal_current_app_in_finder,
+    };
+
+    let report = probe_permissions();
+    println!("=== Plugged-In Permission & Capability Doctor ===");
+    println!("  OS:              {}", report.os_label);
+    println!("  Responsible app: {}", report.responsible_app);
+    if let Some(ref bundle) = report.app_bundle_path {
+        println!("  App bundle:      {bundle}");
+    } else if cfg!(target_os = "macos") {
+        println!(
+            "  Note (CLI):      macOS TCC inherits from your terminal ({}).\n                   For app-scoped permissions, grant them to /Applications/Plugged-In.app or /Applications/Somewhere.app.",
+            report.responsible_app
+        );
+    }
+    println!();
+
+    let mut missing = Vec::new();
+    for entry in &report.entries {
+        let tag = match entry.status {
+            PermissionStatus::Granted => "OK     ",
+            PermissionStatus::Missing => {
+                missing.push(entry.kind);
+                "MISSING"
+            }
+            PermissionStatus::NotApplicable => "N/A    ",
+        };
+        let relaunch = if entry.requires_relaunch && entry.status.is_missing() {
+            " [requires app relaunch]"
+        } else {
+            ""
+        };
+        println!("  [{tag}] {}{relaunch}", entry.kind.title());
+        println!("            {}", entry.detail);
+    }
+
+    if fix && !missing.is_empty() {
+        println!();
+        for kind in missing {
+            println!(
+                "  -> Requesting & opening System Settings for {}...",
+                kind.title()
+            );
+            if let Err(e) = request_and_open_settings(kind) {
+                println!("     ({e})");
+            }
+            if !kind.auto_registers_on_macos() {
+                let _ = reveal_current_app_in_finder();
+            }
+        }
+    } else if !missing.is_empty() && cfg!(target_os = "macos") {
+        println!(
+            "\nTip: run `plugged-in-bench doctor --fix` to register and open System Settings for missing permissions."
+        );
+    }
+
+    println!();
+    run_kvm_probe();
+}
+
 /// Non-destructive OS capability probe for macOS (TCC + DisplayBounds) and Linux (`/dev/uinput`).
 pub fn run_kvm_probe() {
     println!("=== plugged-in Phase 2/3 Platform Probe ===");

@@ -5,6 +5,9 @@ use std::time::Instant;
 
 pub mod keymap;
 pub mod net_qos;
+pub mod permissions;
+#[cfg(unix)]
+pub(crate) mod portal_token;
 pub mod traits;
 
 #[cfg(target_os = "macos")]
@@ -15,6 +18,11 @@ pub mod linux;
 
 pub use keymap::{ModifierPolicy, evdev_to_hid, hid_to_evdev, hid_to_macos, macos_to_hid};
 pub use net_qos::{BufferProfile, GrantedBuffers, TrafficClass, apply_udp_qos, tune_udp_buffers};
+pub use permissions::{
+    PermissionEntry, PermissionKind, PermissionReport, PermissionStatus, check_permission,
+    current_app_bundle_path, detect_responsible_app, open_permission_settings, probe_permissions,
+    relaunch_current_app, request_and_open_settings, reveal_current_app_in_finder,
+};
 pub use traits::{
     ClipboardMeta, ClipboardProvider, DisplayBounds, InputInjector, NoopInjector,
     PLUGGED_IN_PROBE_TAG, PLUGGED_IN_SELF_TAG, PlatformError, SyntheticMouseDriver,

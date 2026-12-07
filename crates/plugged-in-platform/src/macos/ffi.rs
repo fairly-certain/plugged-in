@@ -184,13 +184,25 @@ unsafe extern "C" {
         user_info: *mut c_void,
     ) -> CFMachPortRef;
     pub fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    pub fn CGPreflightScreenCaptureAccess() -> bool;
+    pub fn CGRequestScreenCaptureAccess() -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     pub static kCFRunLoopCommonModes: CFStringRef;
     pub static kCFBooleanTrue: CFTypeRef;
+    pub static kCFTypeDictionaryKeyCallBacks: c_void;
+    pub static kCFTypeDictionaryValueCallBacks: c_void;
     pub fn CFRelease(cf: CFTypeRef);
+    pub fn CFDictionaryCreate(
+        allocator: CFAllocatorRef,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFTypeRef;
     pub fn CFStringCreateWithCString(
         alloc: CFAllocatorRef,
         c_str: *const libc::c_char,
@@ -211,7 +223,9 @@ pub const kCFStringEncodingUTF8: u32 = 0x0800_0100;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    pub static kAXTrustedCheckOptionPrompt: CFStringRef;
     pub fn AXIsProcessTrusted() -> bool;
+    pub fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
 }
 
 /// Apple `<sys/qos.h>` `QOS_CLASS_USER_INTERACTIVE`.
