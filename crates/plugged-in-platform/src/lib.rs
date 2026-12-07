@@ -82,13 +82,7 @@ pub fn native_display_topology() -> plugged_in_protocol::DisplayTopology {
     {
         plugged_in_protocol::DisplayTopology {
             generation: 1,
-            displays: vec![plugged_in_protocol::DisplayRect {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                scale_milli: 1000,
-            }],
+            displays: Vec::new(),
         }
     }
 }

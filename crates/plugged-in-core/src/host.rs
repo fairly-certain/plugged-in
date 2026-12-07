@@ -160,11 +160,12 @@ where
     /// Note: `log_window` returns the bounded rolling window of up to `max_logs` recent lines
     /// (replace-window semantics, not destructive consume). Callers whose `notify` schedules an
     /// asynchronous UI task must ensure every notification eventually leads to a `drain()` or
-    /// `pending.swap(false, AcqRel)` clear.
+    /// `pending.swap(false, SeqCst)` clear.
     pub fn drain(&self) -> (Arc<EngineSnapshot>, Vec<String>) {
-        // Use AcqRel RMW so the clear forms a strict release-acquire edge with producer
-        // `swap(true, AcqRel)` before reading `latest` and `logs`.
-        let _ = self.pending.swap(false, Ordering::AcqRel);
+        // Use SeqCst RMW so the Dekker store-buffering pattern (producer stores `latest` then
+        // swaps `pending=true`; consumer swaps `pending=false` then loads `latest`) is formally
+        // sound on all memory models without relying on `arc-swap` internals.
+        let _ = self.pending.swap(false, Ordering::SeqCst);
         let snap = self.latest.load_full();
         let logs = self
             .logs
@@ -192,7 +193,7 @@ where
     }
 
     fn trigger_notify(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) {
+        if !self.pending.swap(true, Ordering::SeqCst) {
             (self.notify)();
         }
     }
@@ -208,12 +209,15 @@ where
     }
 
     fn on_log(&self, line: &str) {
-        if let Ok(mut q) = self.logs.lock() {
-            if q.len() >= self.max_logs {
-                q.pop_front();
-            }
-            q.push_back(line.to_owned());
+        let mut q = self
+            .logs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.len() >= self.max_logs {
+            q.pop_front();
         }
+        q.push_back(line.to_owned());
+        drop(q);
         self.trigger_notify();
     }
 }
@@ -254,5 +258,39 @@ mod tests {
         assert_eq!(logs.len(), 50);
         assert_eq!(logs.first().map(String::as_str), Some("line-25"));
         assert_eq!(logs.last().map(String::as_str), Some("line-74"));
+    }
+
+    #[test]
+    fn coalescing_host_never_loses_final_snapshot_under_concurrent_drain() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let host = Arc::new(CoalescingHost::new(16, move || {
+            let _ = tx.send(());
+        }));
+        let producer_host = Arc::clone(&host);
+        let producer = std::thread::spawn(move || {
+            for i in 1..=5_000u64 {
+                producer_host.on_snapshot(EngineSnapshot {
+                    running: true,
+                    peer_connected: true,
+                    events_forwarded: i,
+                    ..EngineSnapshot::default()
+                });
+            }
+        });
+
+        let mut last_seen = 0u64;
+        while last_seen < 5_000 {
+            if rx
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .is_err()
+            {
+                break;
+            }
+            let (snap, _) = host.drain();
+            assert!(snap.events_forwarded >= last_seen);
+            last_seen = snap.events_forwarded;
+        }
+        producer.join().expect("producer join");
+        assert_eq!(last_seen, 5_000);
     }
 }
