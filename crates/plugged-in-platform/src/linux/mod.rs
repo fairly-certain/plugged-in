@@ -12,6 +12,7 @@ pub use clipboard::LinuxClipboard;
 pub use driver::LinuxSyntheticDriver;
 pub use remote_desktop::{
     LinuxRemoteDesktopInjector, has_persisted_remote_desktop_token, query_mutter_displays,
+    try_query_mutter_displays,
 };
 pub use screencast::{
     LinuxScreenCastSession, PipeWireStreamInfo, ScreenCastMode, has_persisted_screencast_token,
