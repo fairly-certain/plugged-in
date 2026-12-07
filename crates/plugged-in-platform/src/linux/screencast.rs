@@ -6,7 +6,6 @@
 //! (`PersistMode::ExplicitlyRevoked`) so reconnects attach silently without re-prompting.
 
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
@@ -29,21 +28,10 @@ pub enum ScreenCastMode {
     Virtual,
 }
 
-fn screencast_token_path_for(mode: ScreenCastMode) -> PathBuf {
-    let filename = match mode {
+fn screencast_token_filename_for(mode: ScreenCastMode) -> &'static str {
+    match mode {
         ScreenCastMode::Monitor => "screencast_token.txt",
         ScreenCastMode::Virtual => "screencast_virtual_token.txt",
-    };
-    if let Ok(state) = std::env::var("XDG_STATE_HOME") {
-        PathBuf::from(state).join("plugged-in").join(filename)
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("plugged-in")
-            .join(filename)
-    } else {
-        PathBuf::from(format!("/tmp/plugged-in-{filename}"))
     }
 }
 
@@ -55,11 +43,7 @@ pub fn has_persisted_screencast_token() -> bool {
 
 /// Returns `true` if a persisted `ScreenCast` portal restore token exists on disk for `mode`.
 pub fn has_persisted_screencast_token_for(mode: ScreenCastMode) -> bool {
-    let p = screencast_token_path_for(mode);
-    p.is_file()
-        && std::fs::read_to_string(p)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
+    crate::portal_token::has_token(screencast_token_filename_for(mode))
 }
 
 /// Active PipeWire stream parameters returned by `xdg-desktop-portal` `ScreenCast`.
@@ -219,11 +203,8 @@ async fn run_screencast_session(
             .await
             .map_err(|e| PlatformError::PermissionDenied(format!("Screencast create_session: {e}")))?;
 
-        let token_file = screencast_token_path_for(mode);
-        let existing_token = std::fs::read_to_string(&token_file)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let token_filename = screencast_token_filename_for(mode);
+        let existing_token = crate::portal_token::read_token(token_filename);
 
         let mut opts = SelectSourcesOptions::default()
             .set_sources(requested_source)
@@ -244,7 +225,7 @@ async fn run_screencast_session(
                 Ok(resp) => resp,
                 Err(e) => {
                     if existing_token.is_some() {
-                        let _ = std::fs::remove_file(&token_file);
+                        crate::portal_token::remove_token(token_filename);
                     }
                     return Err(PlatformError::PermissionDenied(format!(
                         "Screencast start response: {e}"
@@ -253,7 +234,7 @@ async fn run_screencast_session(
             },
             Err(e) => {
                 if existing_token.is_some() {
-                    let _ = std::fs::remove_file(&token_file);
+                    crate::portal_token::remove_token(token_filename);
                 }
                 return Err(PlatformError::PermissionDenied(format!(
                     "Screencast start: {e}"
@@ -262,26 +243,7 @@ async fn run_screencast_session(
         };
 
         if let Some(new_tok) = started.restore_token() {
-            use std::io::Write;
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-
-            if let Some(parent) = token_file.parent() {
-                let _ = std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent);
-            }
-            let tmp = token_file.with_extension("tmp");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)
-                && f.write_all(new_tok.as_bytes()).is_ok()
-            {
-                let _ = std::fs::rename(&tmp, &token_file);
-            }
+            crate::portal_token::write_token(token_filename, new_tok);
         }
 
         let stream = started.streams().first().ok_or_else(|| {

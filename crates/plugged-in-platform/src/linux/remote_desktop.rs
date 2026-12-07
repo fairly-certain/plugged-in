@@ -7,7 +7,6 @@
 //! cursor-vs-model divergence at every speed (300–6000 px/s).
 
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
@@ -27,30 +26,12 @@ use crate::keymap::{ModifierPolicy, hid_to_evdev};
 use crate::now_monotonic_us;
 use crate::traits::{InputInjector, PlatformError};
 
-fn remote_desktop_token_path() -> PathBuf {
-    if let Ok(state) = std::env::var("XDG_STATE_HOME") {
-        PathBuf::from(state)
-            .join("plugged-in")
-            .join("remote_desktop_token.txt")
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("plugged-in")
-            .join("remote_desktop_token.txt")
-    } else {
-        PathBuf::from("/tmp/plugged-in-rd-token.txt")
-    }
-}
+const REMOTE_DESKTOP_TOKEN_FILE: &str = "remote_desktop_token.txt";
 
 /// Returns `true` if a persisted `RemoteDesktop` portal restore token exists on disk
 /// (so headless/SSH startup can attach silently without blocking on a GNOME confirmation dialog).
 pub fn has_persisted_remote_desktop_token() -> bool {
-    remote_desktop_token_path()
-        .is_file()
-        && std::fs::read_to_string(remote_desktop_token_path())
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
+    crate::portal_token::has_token(REMOTE_DESKTOP_TOKEN_FILE)
 }
 
 /// Query GNOME Mutter's active logical display layout via `org.gnome.Mutter.DisplayConfig`.
@@ -409,11 +390,7 @@ async fn setup_eis_sender() -> Result<EisSetupTuple, PlatformError> {
         .await
         .map_err(|e| PlatformError::PermissionDenied(format!("RemoteDesktop create_session: {e}")))?;
 
-    let token_file = remote_desktop_token_path();
-    let existing_token = std::fs::read_to_string(&token_file)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let existing_token = crate::portal_token::read_token(REMOTE_DESKTOP_TOKEN_FILE);
 
     let mut sel_opts = SelectDevicesOptions::default()
         .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
@@ -434,10 +411,7 @@ async fn setup_eis_sender() -> Result<EisSetupTuple, PlatformError> {
         .map_err(|e| PlatformError::PermissionDenied(format!("RemoteDesktop start response: {e}")))?;
 
     if let Some(new_tok) = started.restore_token() {
-        if let Some(parent) = token_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&token_file, new_tok);
+        crate::portal_token::write_token(REMOTE_DESKTOP_TOKEN_FILE, new_tok);
     }
 
     let eis_fd = portal
