@@ -7,12 +7,15 @@
 //!   plugged-in-bench serve [bind_addr]                    # Run QUIC datagram echo server (default 0.0.0.0:24900)
 //!   plugged-in-bench client <addr> [lan|tailscale] [n]    # Benchmark live peer over LAN or Tailscale
 
+mod analyze;
 mod diagnose;
 mod kvm;
 mod kvm_e2e;
 mod netem;
+mod oracles;
 mod sim_gen;
 mod trace;
+#[cfg(feature = "gpu-bench")]
 mod video_e2e;
 mod workloads;
 
@@ -1403,6 +1406,7 @@ fn main() {
             assert!(elev.unrecovered_loss_pct <= 1.00);
             println!("ALL OPTv4 GATES PASSED.");
         }
+        #[cfg(feature = "gpu-bench")]
         "video-e2e" => {
             let cfg = video_e2e::parse_args(&args[2..]);
             #[cfg(target_os = "macos")]
@@ -1423,6 +1427,7 @@ fn main() {
                 .unwrap();
             rt.block_on(video_e2e::run_video_e2e(cfg));
         }
+        #[cfg(feature = "gpu-bench")]
         "video-serve" => {
             let bind_str = args
                 .get(2)
@@ -1442,6 +1447,7 @@ fn main() {
                 .unwrap();
             rt.block_on(video_e2e::run_video_serve(bind_addr, cfg));
         }
+        #[cfg(feature = "gpu-bench")]
         "video-send" => {
             let target_str = args
                 .get(2)
@@ -1465,6 +1471,11 @@ fn main() {
                 .build()
                 .unwrap();
             rt.block_on(video_e2e::run_video_send(target_addr, cfg));
+        }
+        #[cfg(not(feature = "gpu-bench"))]
+        "video-e2e" | "video-serve" | "video-send" => {
+            eprintln!("error: '{cmd}' requires the `gpu-bench` feature (disabled for headless/mobile builds)");
+            std::process::exit(2);
         }
         "suite" => {
             run_sim();
@@ -1751,9 +1762,20 @@ fn main() {
                 }
             }
         }
+        "analyze-trace" => match analyze::run_analyze_cli(&args[2..]) {
+            Ok(code) => {
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            Err(err) => {
+                eprintln!("analyze-trace failed: {err}");
+                std::process::exit(2);
+            }
+        },
         other => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|fuzz-netem|record-trace|replay-trace|export-dataset|video-e2e|video-serve|video-send|suite]");
+            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|fuzz-netem|record-trace|replay-trace|export-dataset|analyze-trace|video-e2e|video-serve|video-send|suite]");
             std::process::exit(2);
         }
     }

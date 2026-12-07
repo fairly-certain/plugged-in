@@ -11,6 +11,9 @@ plugged-in-media = { path = "../plugged-in-media" }
 plugged-in-platform = { path = "../plugged-in-platform" }
 plugged-in-protocol = { path = "../plugged-in-protocol" }
 plugged-in-transport = { path = "../plugged-in-transport" }
+rtrb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [lints]
