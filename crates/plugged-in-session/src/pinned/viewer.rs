@@ -1185,6 +1185,58 @@ async fn run_pinned_viewer(
         }
     }
 
+    // Drain any already-decoded frames and queued `FramePresented` timestamps before closing so
+    // telemetry conservation never sees a frame decoded right at EOF without its `FramePresent`.
+    if let Some(ref mut dec) = decoder {
+        let _ = drain_decoder_outputs(
+            dec.as_mut(),
+            host.as_ref(),
+            &telemetry,
+            &mut flight_prod,
+            &mut anomaly_detector,
+            &mut pending_meta,
+            &control,
+            &mut reassembler,
+            &mut last_decoded_frame,
+            &mut last_presented_frame,
+            &mut frames_rendered,
+            &mut win_frames,
+            &mut last_dec_ms,
+            &mut last_gpu_ms,
+            &mut last_zero_copy,
+            &mut last_nv12_renderer,
+            &mut last_dims,
+            &mut prev_viewer_present_us,
+            &mut prev_host_capture_us,
+        );
+    }
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let PinnedViewerCommand::FramePresented(frame_id, present_ts_us) = cmd {
+            last_presented_frame = last_presented_frame.max(frame_id);
+            let present_call_us = pending_meta
+                .remove(&frame_id)
+                .map_or(0, |m| m.present_call_us);
+            let call_to_vsync_us = if present_call_us > 0 {
+                present_ts_us.saturating_sub(present_call_us)
+            } else {
+                0
+            };
+            let rec = telemetry::FlightRecord::frame_present(
+                present_ts_us,
+                frame_id,
+                present_call_us,
+                present_ts_us,
+                call_to_vsync_us,
+                false,
+            );
+            if !flight_prod.record(rec) {
+                telemetry.record_flight(rec);
+            }
+            telemetry.emit_record_if_tracing(rec);
+            host.on_frame_presented(frame_id, present_ts_us);
+        }
+    }
+
     // Either leg closing or Shutdown: redundant ReleaseAll on `VO` (interactive only), then
     // flush briefly and close BOTH legs so the host learns of disconnect immediately.
     if allow_input && !sent_release_on_exit && !control.is_closed() {

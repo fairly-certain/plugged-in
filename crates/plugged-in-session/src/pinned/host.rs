@@ -990,9 +990,19 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     // task so `InputInjectorGuard::drop` runs `release_all()` deterministically.
     drop(frame_rx);
     stop_flag.store(true, Ordering::SeqCst);
-    // Brief QUIC flush window so the final logged `FrameHost` slices leave the socket before
-    // `media_session.close()` sends `CONNECTION_CLOSE` (no spurious trailing drops).
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // On graceful host-initiated shutdown with active trace telemetry, give in-flight `FrameHost`
+    // slices a bounded drain window (covering wireless/AWDL jitter bursts up to ~350 ms) before
+    // `CONNECTION_CLOSE` aborts delivery; exit immediately if the viewer already closed.
+    if shutdown_requested && telemetry.is_some() {
+        tokio::select! {
+            biased;
+            () = control_session.closed() => {}
+            () = media_session.closed() => {}
+            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+    } else if shutdown_requested {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
     stop_and_join_ctrl(
         &stop_flag,
         &internal_shutdown_tx,
