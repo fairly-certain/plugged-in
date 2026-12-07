@@ -999,6 +999,15 @@ dependencies = [
 [[package]]
 name = "plugged-in-ffi"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "plugged-in-media",
+ "plugged-in-protocol",
+ "plugged-in-session",
+ "plugged-in-transport",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "plugged-in-media"

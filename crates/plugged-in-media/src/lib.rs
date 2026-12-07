@@ -18,6 +18,9 @@ pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(target_os = "android")]
+pub mod android;
+
 /// Process-global monotonic microsecond clock for zero-alloc pipeline stage timing.
 #[inline]
 pub fn now_monotonic_us() -> u64 {

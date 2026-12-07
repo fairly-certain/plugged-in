@@ -4,5 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+libc.workspace = true
+plugged-in-media = { path = "../plugged-in-media" }
+plugged-in-protocol = { path = "../plugged-in-protocol" }
+plugged-in-session = { path = "../plugged-in-session" }
+plugged-in-transport = { path = "../plugged-in-transport" }
+serde.workspace = true
+serde_json.workspace = true
+
 [lints]
 workspace = true
