@@ -2,19 +2,20 @@
 //! `/dev/dri/renderD128`) using in-process `GstApi` (`dlopen`), supporting both live Wayland
 //! `ScreenCast` PipeWire (`pipewiresrc`) and headless NV12 `appsrc` test-card injection.
 
-use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::linux::gst_ffi::{
-    GST_CLOCK_TIME_NONE, GST_FLOW_OK, GST_MAP_READ, GST_STATE_CHANGE_FAILURE, GST_STATE_NULL,
-    GST_STATE_PLAYING, GstApi, GstBufferHeader, GstMapInfo,
+    GST_CLOCK_TIME_NONE, GST_FLOW_OK, GST_MAP_READ, GST_PAD_PROBE_OK, GST_PAD_PROBE_TYPE_BUFFER,
+    GST_STATE_CHANGE_FAILURE, GST_STATE_NULL, GST_STATE_PLAYING, GstApi, GstBufferHeader,
+    GstMapInfo, GstPadProbeInfo,
 };
 use crate::now_monotonic_us;
 use crate::types::{EncodedFrame, EncoderConfig, MediaError, Nv12PlanesRef};
@@ -29,7 +30,127 @@ pub enum LinuxEncoderSource {
 
 struct SubmittedEncMeta {
     frame_id: u32,
+    capture_seq: u64,
     capture_ts_us: u64,
+    source_pts_us: u64,
+    last_injected_input_seq: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PipeWireCaptureMeta {
+    capture_seq: u64,
+    capture_ts_us: u64,
+    source_pts_us: u64,
+    last_injected_input_seq: u64,
+}
+
+struct PipeWireIngressState {
+    capture_seq: AtomicU64,
+    input_seq_source: Mutex<Option<Arc<AtomicU64>>>,
+    by_pts: Mutex<HashMap<u64, PipeWireCaptureMeta>>,
+    fifo: Mutex<VecDeque<PipeWireCaptureMeta>>,
+}
+
+impl PipeWireIngressState {
+    fn new() -> Self {
+        Self {
+            capture_seq: AtomicU64::new(0),
+            input_seq_source: Mutex::new(None),
+            by_pts: Mutex::new(HashMap::new()),
+            fifo: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn set_input_seq_source(&self, src: Arc<AtomicU64>) {
+        if let Ok(mut guard) = self.input_seq_source.lock() {
+            *guard = Some(src);
+        }
+    }
+
+    fn current_input_seq(&self) -> u64 {
+        self.input_seq_source
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.load(Ordering::Acquire)))
+            .unwrap_or(0)
+    }
+
+    fn take_for_pts(&self, pts: u64) -> Option<PipeWireCaptureMeta> {
+        let matched = if pts != GST_CLOCK_TIME_NONE {
+            self.by_pts.lock().ok().and_then(|mut map| map.remove(&pts))
+        } else {
+            None
+        };
+        if let Some(meta) = matched {
+            if let Ok(mut q) = self.fifo.lock() {
+                while q.front().is_some_and(|front| front.capture_seq <= meta.capture_seq) {
+                    q.pop_front();
+                }
+            }
+            return Some(meta);
+        }
+        self.fifo.lock().ok().and_then(|mut q| q.pop_front())
+    }
+}
+
+unsafe extern "C" fn pipewire_ingress_probe(
+    _pad: *mut c_void,
+    info: *mut GstPadProbeInfo,
+    user_data: *mut c_void,
+) -> c_int {
+    if user_data.is_null() {
+        return GST_PAD_PROBE_OK;
+    }
+    let ingress_us = now_monotonic_us();
+    // SAFETY: `user_data` is an `Arc::into_raw` pointer to `PipeWireIngressState` kept alive
+    // until GStreamer invokes `pipewire_ingress_destroy`.
+    let state = unsafe { &*(user_data as *const PipeWireIngressState) };
+    let seq = state.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
+
+    let buf_pts = if !info.is_null() {
+        // SAFETY: `info` is a valid `GstPadProbeInfo*` passed by GStreamer for a BUFFER probe.
+        let data_ptr = unsafe { (*info).data };
+        if !data_ptr.is_null() {
+            // SAFETY: For `GST_PAD_PROBE_TYPE_BUFFER`, `info->data` points to a valid `GstBuffer`.
+            unsafe { (*data_ptr.cast::<GstBufferHeader>()).pts }
+        } else {
+            GST_CLOCK_TIME_NONE
+        }
+    } else {
+        GST_CLOCK_TIME_NONE
+    };
+
+    let meta = PipeWireCaptureMeta {
+        capture_seq: seq,
+        capture_ts_us: ingress_us,
+        source_pts_us: ingress_us,
+        last_injected_input_seq: state.current_input_seq(),
+    };
+
+    if buf_pts != GST_CLOCK_TIME_NONE
+        && let Ok(mut map) = state.by_pts.lock()
+    {
+        if map.len() >= 64 {
+            map.retain(|_, v| seq.saturating_sub(v.capture_seq) < 32);
+        }
+        map.insert(buf_pts, meta);
+    }
+    if let Ok(mut q) = state.fifo.lock() {
+        while q.len() >= 64 {
+            q.pop_front();
+        }
+        q.push_back(meta);
+    }
+
+    GST_PAD_PROBE_OK
+}
+
+unsafe extern "C" fn pipewire_ingress_destroy(user_data: *mut c_void) {
+    if !user_data.is_null() {
+        // SAFETY: Reclaims the `Arc<PipeWireIngressState>` reference transferred via `Arc::into_raw`
+        // when registering `pipewire_ingress_probe`.
+        unsafe { drop(Arc::from_raw(user_data as *const PipeWireIngressState)) };
+    }
 }
 
 /// Persistent low-latency Linux VA-API hardware HEVC encoder (`vah265enc`) emitting HVCC
@@ -46,6 +167,8 @@ pub struct LinuxVaapiHevcEncoder {
     reader_thread: Option<JoinHandle<()>>,
     rx: mpsc::Receiver<Result<EncodedFrame, MediaError>>,
     pending_fifo: Arc<Mutex<VecDeque<SubmittedEncMeta>>>,
+    pw_ingress: Arc<PipeWireIngressState>,
+    appsrc_capture_seq: u64,
     width: u32,
     height: u32,
     bitrate_kbps: u32,
@@ -111,7 +234,7 @@ impl LinuxVaapiHevcEncoder {
                 let raw_fd = fd.as_raw_fd();
                 (
                     format!(
-                        "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 \
+                        "pipewiresrc name=pwsrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 \
                          ! vapostproc \
                          ! video/x-raw,format=NV12,width={},height={},colorimetry=bt709 \
                          ! vah265enc name=vaenc b-frames=0 rate-control=cbr bitrate={} key-int-max={} ref-frames=1 aud=true \
@@ -165,6 +288,40 @@ impl LinuxVaapiHevcEncoder {
             MediaError::Unavailable(e)
         })?;
 
+        let pw_ingress = Arc::new(PipeWireIngressState::new());
+        if !has_appsrc {
+            // Attach a buffer probe on `pipewiresrc`'s `src` pad to stamp true capture ingress
+            // time (`capture_ts_us` / `source_pts_us`) and monotonic `capture_seq` BEFORE
+            // `vapostproc` + `vah265enc`.
+            // SAFETY: `pipeline` is a live `GstPipeline` containing `pipewiresrc name=pwsrc`.
+            if let Ok(pwsrc) = unsafe { api.bin_get_by_name(pipeline, "pwsrc") } {
+                // SAFETY: `pwsrc` is a live `GstElement`; `"src"` is a valid NUL-terminated pad name.
+                let pad = unsafe { (api.gst_element_get_static_pad)(pwsrc, c"src".as_ptr()) };
+                if !pad.is_null() {
+                    let probe_ptr = Arc::into_raw(Arc::clone(&pw_ingress)) as *mut c_void;
+                    // SAFETY: Registers a `GST_PAD_PROBE_TYPE_BUFFER` probe on `pad`; GStreamer
+                    // invokes `pipewire_ingress_destroy` to drop the `Arc` when the pad is destroyed.
+                    let probe_id = unsafe {
+                        (api.gst_pad_add_probe)(
+                            pad,
+                            GST_PAD_PROBE_TYPE_BUFFER,
+                            pipewire_ingress_probe,
+                            probe_ptr,
+                            Some(pipewire_ingress_destroy),
+                        )
+                    };
+                    if probe_id == 0 {
+                        // SAFETY: Probe registration failed, so reclaim `probe_ptr` immediately.
+                        unsafe { drop(Arc::from_raw(probe_ptr as *const PipeWireIngressState)) };
+                    }
+                    // SAFETY: Release our temporary ref to `pad`.
+                    unsafe { (api.gst_object_unref)(pad) };
+                }
+                // SAFETY: Release our temporary ref to `pwsrc`.
+                unsafe { (api.gst_object_unref)(pwsrc) };
+            }
+        }
+
         // SAFETY: Transition newly built pipeline to PLAYING and fail cleanly on state error.
         let state_res = unsafe { (api.gst_element_set_state)(pipeline, GST_STATE_PLAYING) };
         if state_res == GST_STATE_CHANGE_FAILURE {
@@ -186,6 +343,7 @@ impl LinuxVaapiHevcEncoder {
         let (tx, rx) = mpsc::channel();
         let pending_fifo = Arc::new(Mutex::new(VecDeque::new()));
         let pending_rx = Arc::clone(&pending_fifo);
+        let pw_ingress_rx = Arc::clone(&pw_ingress);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_rx = Arc::clone(&stop_flag);
         let width = cfg.width;
@@ -218,6 +376,7 @@ impl LinuxVaapiHevcEncoder {
                             (api.gst_sample_unref)(sample_raw);
                             Err(MediaError::InvalidBitstream("encoder sample had null buffer".into()))
                         } else {
+                            let out_pts = (*buf.cast::<GstBufferHeader>()).pts;
                             let mut map: GstMapInfo = std::mem::zeroed();
                             if (api.gst_buffer_map)(buf, &mut map, GST_MAP_READ) == 0 {
                                 (api.gst_sample_unref)(sample_raw);
@@ -233,10 +392,23 @@ impl LinuxVaapiHevcEncoder {
                                     .ok()
                                     .and_then(|mut q| q.pop_front())
                                     .unwrap_or_else(|| {
-                                        auto_frame_id = auto_frame_id.wrapping_add(1);
-                                        SubmittedEncMeta {
-                                            frame_id: auto_frame_id,
-                                            capture_ts_us: encode_done_us,
+                                        auto_frame_id = auto_frame_id.wrapping_add(1).max(1);
+                                        if let Some(pw) = pw_ingress_rx.take_for_pts(out_pts) {
+                                            SubmittedEncMeta {
+                                                frame_id: auto_frame_id,
+                                                capture_seq: pw.capture_seq,
+                                                capture_ts_us: pw.capture_ts_us,
+                                                source_pts_us: pw.source_pts_us,
+                                                last_injected_input_seq: pw.last_injected_input_seq,
+                                            }
+                                        } else {
+                                            SubmittedEncMeta {
+                                                frame_id: auto_frame_id,
+                                                capture_seq: u64::from(auto_frame_id),
+                                                capture_ts_us: encode_done_us,
+                                                source_pts_us: encode_done_us,
+                                                last_injected_input_seq: 0,
+                                            }
                                         }
                                     });
                                 let res = EncodedFrame::from_annex_b(
@@ -246,7 +418,13 @@ impl LinuxVaapiHevcEncoder {
                                     encode_done_us,
                                     width,
                                     height,
-                                );
+                                )
+                                .map(|mut ef| {
+                                    ef.capture_seq = meta.capture_seq;
+                                    ef.source_pts_us = meta.source_pts_us;
+                                    ef.last_injected_input_seq = meta.last_injected_input_seq;
+                                    ef
+                                });
                                 (api.gst_buffer_unmap)(buf, &mut map);
                                 (api.gst_sample_unref)(sample_raw);
                                 res
@@ -285,12 +463,26 @@ impl LinuxVaapiHevcEncoder {
             reader_thread: Some(reader_thread),
             rx,
             pending_fifo,
+            pw_ingress,
+            appsrc_capture_seq: 0,
             width,
             height,
             bitrate_kbps,
             frame_staging: vec![0u8; frame_bytes],
             hw_accelerated: true,
         })
+    }
+
+    /// Attach a shared host `last_injected_input_seq` counter sampled at PipeWire buffer
+    /// ingress (before `vapostproc` + `vah265enc`) rather than post-encode.
+    pub fn set_input_seq_source(&self, src: Arc<AtomicU64>) {
+        self.pw_ingress.set_input_seq_source(src);
+    }
+
+    /// Cumulative count of PipeWire buffers observed entering the encoder pipeline before
+    /// `vapostproc` + `vah265enc`.
+    pub fn capture_seq_count(&self) -> u64 {
+        self.pw_ingress.capture_seq.load(Ordering::Relaxed)
     }
 
     pub fn is_hardware_accelerated(&self) -> bool {
@@ -366,6 +558,23 @@ impl LinuxVaapiHevcEncoder {
         frame_id: u32,
         capture_ts_us: u64,
     ) -> Result<EncodedFrame, MediaError> {
+        self.appsrc_capture_seq = self.appsrc_capture_seq.wrapping_add(1);
+        let seq = self.appsrc_capture_seq;
+        self.encode_nv12_with_meta(planes, frame_id, seq, capture_ts_us, capture_ts_us, 0)
+    }
+
+    /// Push one NV12 frame into `appsrc` with explicit capture sequence, OS source timestamp,
+    /// and latest host-injected input sequence metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_nv12_with_meta(
+        &mut self,
+        planes: Nv12PlanesRef<'_>,
+        frame_id: u32,
+        capture_seq: u64,
+        capture_ts_us: u64,
+        source_pts_us: u64,
+        last_injected_input_seq: u64,
+    ) -> Result<EncodedFrame, MediaError> {
         let Some(appsrc) = self.appsrc else {
             return Err(MediaError::Unavailable(
                 "encode_nv12 called on PipeWire-sourced encoder".into(),
@@ -400,7 +609,10 @@ impl LinuxVaapiHevcEncoder {
         if let Ok(mut q) = self.pending_fifo.lock() {
             q.push_back(SubmittedEncMeta {
                 frame_id,
+                capture_seq,
                 capture_ts_us,
+                source_pts_us,
+                last_injected_input_seq,
             });
         }
 

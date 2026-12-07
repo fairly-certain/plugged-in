@@ -169,6 +169,9 @@ pub const VIDEO_SLICE_HDR_LEN: usize = 32;
 pub const FLAG_KEYFRAME: u16 = 1 << 0;
 pub const FLAG_HAS_PARAM_SETS: u16 = 1 << 1;
 pub const FLAG_IDLE_HEARTBEAT: u16 = 1 << 2;
+/// Indicates the assembled frame payload begins with a 24-byte extended metadata prefix
+/// (`capture_seq: u64`, `source_pts_us: u64`, `last_injected_input_seq: u64`, little-endian).
+pub const FLAG_HAS_EXT_META: u16 = 1 << 3;
 
 /// Upper 8 bits of `VideoSliceHeader::flags` carry the exact `fec_group_size` (`0..=255`)
 /// used by the sender so non-multiple slice counts (e.g. `11` slices with `group = 8`)
@@ -263,11 +266,31 @@ pub fn slice_encoded_frame_cb<F>(
     frame: &EncodedFrame,
     max_datagram_size: usize,
     cfg: SliceConfig,
+    emit: F,
+) where
+    F: FnMut(Bytes),
+{
+    slice_encoded_frame_cb_with_ext(frame, max_datagram_size, cfg, frame.has_ext_meta(), emit);
+}
+
+/// Stream MTU-clamped QUIC datagrams with explicit control over whether the 32-byte
+/// `FLAG_HAS_EXT_META` header is prepended (pass `false` when talking to legacy peers that
+/// have not negotiated extended metadata).
+pub fn slice_encoded_frame_cb_with_ext<F>(
+    frame: &EncodedFrame,
+    max_datagram_size: usize,
+    cfg: SliceConfig,
+    include_ext_meta: bool,
     mut emit: F,
 ) where
     F: FnMut(Bytes),
 {
-    let wire = frame.to_wire_payload();
+    let has_ext_meta = include_ext_meta && frame.has_ext_meta();
+    let wire = if has_ext_meta {
+        frame.to_wire_payload_ext()
+    } else {
+        frame.to_wire_payload()
+    };
     let max_dgram = max_datagram_size
         .saturating_sub(16)
         .max(VIDEO_SLICE_HDR_LEN + 64);
@@ -287,6 +310,9 @@ pub fn slice_encoded_frame_cb<F>(
     }
     if frame.param_sets.as_ref().is_some_and(|ps| !ps.is_empty()) {
         flags |= FLAG_HAS_PARAM_SETS;
+    }
+    if has_ext_meta {
+        flags |= FLAG_HAS_EXT_META;
     }
     flags = pack_fec_group_flag(flags, group);
 
@@ -367,6 +393,25 @@ pub fn slice_encoded_frame(
     out
 }
 
+/// Reason why a frame was dropped or suppressed inside [`FrameReassembler`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReassemblerDropReason {
+    /// Partial frame evicted before all data slices arrived (and unrecoverable via FEC).
+    IncompleteEvicted,
+    /// Entire frame missing from the wire between consecutive completed frame IDs.
+    WholeFrameLost,
+    /// Complete dependent P-frame suppressed while waiting for a recovery keyframe (IDR).
+    SuppressedAwaitingKeyframe,
+}
+
+/// Exact frame-level drop record emitted by [`FrameReassembler`] so telemetry never double-counts
+/// or loses track of `frame_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReassemblerDrop {
+    pub frame_id: u32,
+    pub reason: ReassemblerDropReason,
+}
+
 /// Summary counters for receiver-side video reassembly & FEC recovery.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReassemblerStats {
@@ -375,11 +420,15 @@ pub struct ReassemblerStats {
     pub frames_completed: u64,
     pub frames_fec_recovered: u64,
     pub frames_dropped_incomplete: u64,
+    pub frames_lost_whole: u64,
+    pub frames_suppressed_awaiting_keyframe: u64,
     pub duplicate_slices: u64,
 }
 
 struct InFlightFrame {
     header: VideoSliceHeader,
+    /// Local monotonic timestamp when the first slice of this frame arrived.
+    first_slice_rx_us: u64,
     /// Inferred uniform slice capacity from slice 0 (or parity slice length).
     slot_len: usize,
     data: Vec<Option<Bytes>>,
@@ -392,6 +441,7 @@ impl InFlightFrame {
     fn new(header: VideoSliceHeader, slot_len: usize) -> Self {
         Self {
             header,
+            first_slice_rx_us: crate::now_monotonic_us(),
             slot_len,
             data: vec![None; header.data_slices as usize],
             received_data: 0,
@@ -483,15 +533,19 @@ impl InFlightFrame {
                 expected_len
             )));
         }
-        EncodedFrame::from_wire_payload(
+        let mut frame = EncodedFrame::from_wire_payload_ext(
             self.header.frame_id,
             self.header.capture_ts_us,
             self.header.width as u32,
             self.header.height as u32,
             (self.header.flags & FLAG_KEYFRAME) != 0,
             (self.header.flags & FLAG_HAS_PARAM_SETS) != 0,
+            (self.header.flags & FLAG_HAS_EXT_META) != 0,
             &wire,
-        )
+        )?;
+        frame.first_slice_rx_us = self.first_slice_rx_us;
+        frame.fec_recovered = self.fec_recovered;
+        Ok(frame)
     }
 }
 
@@ -503,6 +557,7 @@ pub struct FrameReassembler {
     max_in_flight: usize,
     needs_keyframe: bool,
     stats: ReassemblerStats,
+    pending_drops: Vec<ReassemblerDrop>,
 }
 
 impl Default for FrameReassembler {
@@ -523,11 +578,17 @@ impl FrameReassembler {
             max_in_flight: max_in_flight.max(2),
             needs_keyframe: false,
             stats: ReassemblerStats::default(),
+            pending_drops: Vec::new(),
         }
     }
 
     pub fn stats(&self) -> ReassemblerStats {
         self.stats
+    }
+
+    /// Drain all frame-exact drop records accumulated since the previous call.
+    pub fn drain_drops(&mut self) -> Vec<ReassemblerDrop> {
+        std::mem::take(&mut self.pending_drops)
     }
 
     pub fn last_completed_frame(&self) -> Option<u32> {
@@ -639,9 +700,8 @@ impl FrameReassembler {
             }
 
             // Detect entire-frame gaps (e.g., all slices of an intervening P-frame lost).
-            let had_gap = self
-                .last_completed_frame
-                .is_some_and(|prev| frame_id > prev.saturating_add(1));
+            let prev_completed = self.last_completed_frame;
+            let had_gap = prev_completed.is_some_and(|prev| frame_id > prev.saturating_add(1));
 
             // Evict any older incomplete frames so decoder latency never snowballs.
             let stale_ids: Vec<u32> = self
@@ -651,9 +711,31 @@ impl FrameReassembler {
                 .filter(|&id| id < frame_id)
                 .collect();
             let had_evictions = !stale_ids.is_empty();
-            for stale in stale_ids {
+            for &stale in &stale_ids {
                 self.in_flight.remove(&stale);
                 self.stats.frames_dropped_incomplete += 1;
+                self.pending_drops.push(ReassemblerDrop {
+                    frame_id: stale,
+                    reason: ReassemblerDropReason::IncompleteEvicted,
+                });
+            }
+
+            // Record any completely missing frame IDs (zero slices received) between
+            // `prev_completed` and `frame_id` that were not already accounted for as stale.
+            if let Some(prev) = prev_completed
+                && frame_id > prev.saturating_add(1)
+            {
+                let span = (frame_id - prev - 1).min(64);
+                for offset in 1..=span {
+                    let missing_id = prev.saturating_add(offset);
+                    if !stale_ids.contains(&missing_id) {
+                        self.stats.frames_lost_whole += 1;
+                        self.pending_drops.push(ReassemblerDrop {
+                            frame_id: missing_id,
+                            reason: ReassemblerDropReason::WholeFrameLost,
+                        });
+                    }
+                }
             }
 
             self.last_completed_frame = Some(frame_id);
@@ -665,6 +747,11 @@ impl FrameReassembler {
                 // Reference chain broken: latch IDR request and suppress dependent P-frames
                 // until a fresh keyframe arrives.
                 self.needs_keyframe = true;
+                self.stats.frames_suppressed_awaiting_keyframe += 1;
+                self.pending_drops.push(ReassemblerDrop {
+                    frame_id,
+                    reason: ReassemblerDropReason::SuppressedAwaitingKeyframe,
+                });
                 None
             } else {
                 Some(assembled)
@@ -676,6 +763,10 @@ impl FrameReassembler {
                     self.in_flight.remove(&oldest);
                     self.stats.frames_dropped_incomplete += 1;
                     self.needs_keyframe = true;
+                    self.pending_drops.push(ReassemblerDrop {
+                        frame_id: oldest,
+                        reason: ReassemblerDropReason::IncompleteEvicted,
+                    });
                 }
             }
             None
@@ -702,8 +793,14 @@ mod tests {
             .collect();
         EncodedFrame {
             frame_id,
+            capture_seq: 0,
             capture_ts_us: 123_456 + frame_id as u64 * 8333,
+            source_pts_us: 0,
             encode_done_us: 124_000,
+            last_injected_input_seq: 0,
+            send_ts_us: 0,
+            first_slice_rx_us: 0,
+            fec_recovered: false,
             width: 1920,
             height: 1080,
             codec: VideoCodec::Hevc,
@@ -898,5 +995,37 @@ mod tests {
         }
         let rec = out.expect("17-slice tail-parity-first must recover byte-exact");
         assert_eq!(rec.hvcc_payload, frame.hvcc_payload);
+    }
+
+    #[test]
+    fn ext_meta_roundtrips_through_slicing_and_fec_recovery() {
+        let mut frame = sample_frame(12, 8_192, true);
+        frame.capture_seq = 987;
+        frame.source_pts_us = 42_000_123;
+        frame.last_injected_input_seq = 55_443;
+
+        let slices = slice_encoded_frame(&frame, 1200, SliceConfig { fec_group_size: 4 });
+        let hdr0 = VideoSliceHeader::decode(&slices[0]).unwrap();
+        assert_ne!(hdr0.flags & FLAG_HAS_EXT_META, 0);
+
+        // Drop slice 0 (carrying the extended metadata prefix!) and recover via XOR parity.
+        let mut reasm = FrameReassembler::default();
+        let mut out = None;
+        for s in &slices {
+            let h = VideoSliceHeader::decode(s).unwrap();
+            if h.slice_idx == 0 {
+                continue;
+            }
+            if let Some(f) = reasm.push_datagram_bytes(s.clone()).unwrap() {
+                out = Some(f);
+            }
+        }
+        let rec = out.expect("FEC must recover slice 0 with extended metadata intact");
+        assert_eq!(rec.capture_seq, 987);
+        assert_eq!(rec.source_pts_us, 42_000_123);
+        assert_eq!(rec.last_injected_input_seq, 55_443);
+        assert_eq!(rec.param_sets, frame.param_sets);
+        assert_eq!(rec.hvcc_payload, frame.hvcc_payload);
+        assert_eq!(reasm.stats().frames_fec_recovered, 1);
     }
 }

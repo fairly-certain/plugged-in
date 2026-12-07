@@ -7,11 +7,48 @@ pub mod ffi;
 pub use capture::{
     CapturedMacFrame, MacCaptureConfig, MacCaptureStats, MacScreenCapturer, MacVirtualDisplay,
     ScFrameStatus, VirtualDisplayConfig, extract_sc_pixel_buffer, has_screen_capture_permission,
-    inspect_sc_frame_status, online_display_ids, preflight_screen_capture,
+    inspect_sc_display_time_us, inspect_sc_frame_status, online_display_ids,
+    preflight_screen_capture,
 };
 pub use codec::{MacHevcDecoder, MacHevcEncoder, MacPixelBuffer};
 
 use std::ffi::{c_char, c_void};
+
+/// Convert an Apple `CACurrentMediaTime()` / `CAMetalDrawable.presentedTime` timestamp (seconds
+/// on the Mach monotonic clock) into [`crate::now_monotonic_us`] microseconds so compositor
+/// presentation callbacks align cleanly with viewer-domain telemetry.
+#[must_use]
+pub fn ca_media_time_to_monotonic_us(ca_time_secs: f64) -> u64 {
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_absolute_time() -> u64;
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    }
+    let now_us = crate::now_monotonic_us();
+    if !ca_time_secs.is_finite() || ca_time_secs <= 0.0 {
+        return now_us;
+    }
+    // SAFETY: Standard read-only Mach kernel monotonic clock queries.
+    let now_mach_secs = unsafe {
+        let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
+        if mach_timebase_info(&mut tb) != 0 || tb.denom == 0 {
+            return now_us;
+        }
+        let ticks = mach_absolute_time() as u128;
+        let ns = (ticks * tb.numer as u128) / tb.denom as u128;
+        ns as f64 / 1_000_000_000.0
+    };
+    let delta_us = ((ca_time_secs - now_mach_secs) * 1_000_000.0).round();
+    if delta_us >= 0.0 {
+        now_us.saturating_add(delta_us as u64)
+    } else {
+        now_us.saturating_sub((-delta_us) as u64)
+    }
+}
 
 /// Elevate the calling thread to `QOS_CLASS_USER_INTERACTIVE` (P-cores, lowest wakeup jitter)
 /// matching `plugged-in`'s real-time input capture thread invariant.

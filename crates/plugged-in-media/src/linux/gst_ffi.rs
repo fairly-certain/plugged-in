@@ -7,7 +7,7 @@
 
 #![allow(non_camel_case_types, dead_code)]
 
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
@@ -66,6 +66,25 @@ pub struct GstMapInfo {
 }
 
 pub const GST_MAP_READ: c_int = 1;
+pub const GST_PAD_PROBE_TYPE_BUFFER: c_uint = 1 << 4;
+pub const GST_PAD_PROBE_OK: c_int = 1;
+
+#[repr(C)]
+pub struct GstPadProbeInfo {
+    pub probe_type: c_uint,
+    pub id: c_ulong,
+    pub data: *mut c_void,
+    pub offset: u64,
+    pub size: c_uint,
+}
+
+pub type GstPadProbeCallback = unsafe extern "C" fn(
+    pad: *mut c_void,
+    info: *mut GstPadProbeInfo,
+    user_data: *mut c_void,
+) -> c_int;
+
+pub type GDestroyNotify = unsafe extern "C" fn(data: *mut c_void);
 
 pub type ProposeAllocationCb =
     unsafe extern "C" fn(sink: *mut c_void, query: *mut c_void, user_data: *mut c_void) -> c_int;
@@ -93,6 +112,14 @@ pub struct GstApi {
     pub gst_bin_get_by_name: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     pub gst_element_set_state: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
     pub gst_element_send_event: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    pub gst_element_get_static_pad: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    pub gst_pad_add_probe: unsafe extern "C" fn(
+        *mut c_void,
+        c_uint,
+        GstPadProbeCallback,
+        *mut c_void,
+        Option<GDestroyNotify>,
+    ) -> c_ulong,
     pub gst_object_unref: unsafe extern "C" fn(*mut c_void),
     pub gst_mini_object_unref: unsafe extern "C" fn(*mut c_void),
 
@@ -209,6 +236,22 @@ impl GstApi {
                 lib_gst,
                 b"gst_element_send_event\0",
                 unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int
+            ),
+            gst_element_get_static_pad: load_sym!(
+                lib_gst,
+                b"gst_element_get_static_pad\0",
+                unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void
+            ),
+            gst_pad_add_probe: load_sym!(
+                lib_gst,
+                b"gst_pad_add_probe\0",
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    c_uint,
+                    GstPadProbeCallback,
+                    *mut c_void,
+                    Option<GDestroyNotify>,
+                ) -> c_ulong
             ),
             gst_object_unref: load_sym!(
                 lib_gst,

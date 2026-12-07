@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use crate::now_monotonic_us;
@@ -317,27 +318,34 @@ struct EncodeContext {
     tx: mpsc::Sender<Result<EncodedFrame, MediaError>>,
     width: u32,
     height: u32,
+    dropped_frames: AtomicU64,
 }
 
 struct EncodeFrameTag {
     frame_id: u32,
+    capture_seq: u64,
     capture_ts_us: u64,
+    source_pts_us: u64,
+    last_injected_input_seq: u64,
 }
 
 unsafe extern "C" fn vt_encode_callback(
     output_callback_ref_con: *mut c_void,
     source_frame_ref_con: *mut c_void,
     status: ffi::OSStatus,
-    _info_flags: ffi::VTEncodeInfoFlags,
+    info_flags: ffi::VTEncodeInfoFlags,
     sample_buffer: ffi::CMSampleBufferRef,
 ) {
     let tag = if source_frame_ref_con.is_null() {
         EncodeFrameTag {
             frame_id: 0,
+            capture_seq: 0,
             capture_ts_us: 0,
+            source_pts_us: 0,
+            last_injected_input_seq: 0,
         }
     } else {
-        // SAFETY: `source_frame_ref_con` was allocated via `Box::into_raw` in `encode_pixel_buffer`.
+        // SAFETY: `source_frame_ref_con` was allocated via `Box::into_raw` in `encode_pixel_buffer_with_meta`.
         let boxed = unsafe { Box::from_raw(source_frame_ref_con.cast::<EncodeFrameTag>()) };
         *boxed
     };
@@ -348,6 +356,15 @@ unsafe extern "C" fn vt_encode_callback(
     // SAFETY: `output_callback_ref_con` points to the pinned `EncodeContext` owned by `MacHevcEncoder`,
     // which invalidates & flushes the session before dropping the box.
     let ctx = unsafe { &*output_callback_ref_con.cast::<EncodeContext>() };
+
+    if (info_flags & ffi::kVTEncodeInfo_FrameDropped) != 0 {
+        ctx.dropped_frames.fetch_add(1, Ordering::Relaxed);
+        let _ = ctx.tx.send(Err(MediaError::FrameDropped(format!(
+            "VideoToolbox encoder dropped frame_id={} capture_seq={} (status={status}, info_flags={info_flags:#x})",
+            tag.frame_id, tag.capture_seq
+        ))));
+        return;
+    }
 
     if status != 0 || sample_buffer.is_null() {
         let _ = ctx.tx.send(Err(MediaError::OsStatus {
@@ -425,8 +442,14 @@ unsafe extern "C" fn vt_encode_callback(
 
     let _ = ctx.tx.send(Ok(EncodedFrame {
         frame_id: tag.frame_id,
+        capture_seq: tag.capture_seq,
         capture_ts_us: tag.capture_ts_us,
+        source_pts_us: tag.source_pts_us,
         encode_done_us,
+        last_injected_input_seq: tag.last_injected_input_seq,
+        send_ts_us: 0,
+        first_slice_rx_us: 0,
+        fec_recovered: false,
         width: ctx.width,
         height: ctx.height,
         codec: VideoCodec::Hevc,
@@ -511,6 +534,7 @@ impl MacHevcEncoder {
             tx,
             width: config.width,
             height: config.height,
+            dropped_frames: AtomicU64::new(0),
         });
         let ctx_ptr: *mut c_void = (&raw mut *ctx).cast::<c_void>();
 
@@ -697,12 +721,41 @@ impl MacHevcEncoder {
         Ok(())
     }
 
+    /// Cumulative count of frames dropped by VideoToolbox (`kVTEncodeInfo_FrameDropped`).
+    pub fn dropped_frames(&self) -> u64 {
+        self._ctx.dropped_frames.load(Ordering::Relaxed)
+    }
+
     /// Encode an `IOSurface`-backed [`MacPixelBuffer`] into a low-latency HEVC [`EncodedFrame`].
     pub fn encode_pixel_buffer(
         &mut self,
         buffer: &MacPixelBuffer,
         frame_id: u32,
         capture_ts_us: u64,
+        force_keyframe: bool,
+    ) -> Result<EncodedFrame, MediaError> {
+        self.encode_pixel_buffer_with_meta(
+            buffer,
+            frame_id,
+            0,
+            capture_ts_us,
+            capture_ts_us,
+            0,
+            force_keyframe,
+        )
+    }
+
+    /// Encode an `IOSurface`-backed [`MacPixelBuffer`] with explicit capture sequence, OS source
+    /// presentation timestamp, and latest host-injected input sequence metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_pixel_buffer_with_meta(
+        &mut self,
+        buffer: &MacPixelBuffer,
+        frame_id: u32,
+        capture_seq: u64,
+        capture_ts_us: u64,
+        source_pts_us: u64,
+        last_injected_input_seq: u64,
         force_keyframe: bool,
     ) -> Result<EncodedFrame, MediaError> {
         let pts = ffi::CMTime::new(self.frame_counter, self.config.fps as i32);
@@ -730,9 +783,13 @@ impl MacHevcEncoder {
 
         let tag = Box::into_raw(Box::new(EncodeFrameTag {
             frame_id,
+            capture_seq,
             capture_ts_us,
+            source_pts_us,
+            last_injected_input_seq,
         }));
 
+        let mut encode_info_flags: ffi::VTEncodeInfoFlags = 0;
         // SAFETY: `self.session` and `buffer.raw_pixel_buffer()` are live; `tag` is freed inside
         // `vt_encode_callback` (or below if `EncodeFrame` fails synchronously).
         let status = unsafe {
@@ -743,21 +800,27 @@ impl MacHevcEncoder {
                 dur,
                 frame_props,
                 tag.cast::<c_void>(),
-                ptr::null_mut(),
+                &mut encode_info_flags,
             )
         };
         if status != 0 {
             // SAFETY: Callback will not run on synchronous error, so reclaim `tag` here.
             unsafe { drop(Box::from_raw(tag)) };
+            if (encode_info_flags & ffi::kVTEncodeInfo_FrameDropped) != 0 {
+                self._ctx.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                return Err(MediaError::FrameDropped(format!(
+                    "VTCompressionSessionEncodeFrame dropped frame_id={frame_id} capture_seq={capture_seq} (status={status})"
+                )));
+            }
             return Err(MediaError::OsStatus {
                 context: "VTCompressionSessionEncodeFrame",
                 status,
             });
         }
 
-        // With `AllowFrameReordering = false`, `RealTime = true`, and `EnableLowLatencyRateControl`,
-        // Apple Silicon's hardware Media Engine invokes `vt_encode_callback` immediately upon frame
-        // completion without needing a full `VTCompressionSessionCompleteFrames` pipeline drain.
+        // With `AllowFrameReordering = false`, Apple Silicon's hardware Media Engine invokes
+        // `vt_encode_callback` immediately upon frame completion without needing a full
+        // `VTCompressionSessionCompleteFrames` pipeline drain.
         self.rx
             .recv()
             .map_err(|_| MediaError::InvalidBitstream("encoder callback channel closed".into()))?
@@ -784,7 +847,7 @@ unsafe extern "C" fn vt_decode_callback(
     decompression_output_ref_con: *mut c_void,
     _source_frame_ref_con: *mut c_void,
     status: ffi::OSStatus,
-    _info_flags: ffi::VTDecodeInfoFlags,
+    info_flags: ffi::VTDecodeInfoFlags,
     image_buffer: ffi::CVImageBufferRef,
     _pts: ffi::CMTime,
     _duration: ffi::CMTime,
@@ -795,7 +858,11 @@ unsafe extern "C" fn vt_decode_callback(
     // SAFETY: `decompression_output_ref_con` points to the pinned `DecodeContext` owned by
     // `MacHevcDecoder`, which invalidates the session before dropping the box.
     let ctx = unsafe { &*decompression_output_ref_con.cast::<DecodeContext>() };
-    let res = if status != 0 || image_buffer.is_null() {
+    let res = if (info_flags & ffi::kVTDecodeInfo_FrameDropped) != 0 {
+        Err(MediaError::FrameDropped(format!(
+            "VideoToolbox decoder dropped frame (status={status}, info_flags={info_flags:#x})"
+        )))
+    } else if status != 0 || image_buffer.is_null() {
         Err(MediaError::OsStatus {
             context: "VTDecompressionOutputCallback",
             status,
@@ -836,6 +903,11 @@ pub struct MacHevcDecoder {
     pixel_format: PixelFormat,
     matrix: ColorMatrix,
 }
+
+// SAFETY: `VTDecompressionSessionRef` and `CMFormatDescriptionRef` are exclusively owned by
+// `MacHevcDecoder` (all decode/reconfigure operations require `&mut self`, callbacks synchronize
+// via `Mutex`, and `Drop` invalidates the session before releasing `ctx`).
+unsafe impl Send for MacHevcDecoder {}
 
 impl MacHevcDecoder {
     pub fn new(matrix: ColorMatrix) -> Self {
@@ -1278,7 +1350,12 @@ mod tests {
 
         for (label, codec, rt, max_pwr_false, speed, pass_src_attrs, sleep_ms) in variants {
             let (tx, rx) = mpsc::channel();
-            let mut ctx = Box::new(EncodeContext { tx, width, height });
+            let mut ctx = Box::new(EncodeContext {
+                tx,
+                width,
+                height,
+                dropped_frames: AtomicU64::new(0),
+            });
             let ctx_ptr: *mut c_void = (&raw mut *ctx).cast::<c_void>();
 
             let enc_spec = new_cf_dict(2);
@@ -1389,7 +1466,10 @@ mod tests {
                 let t0 = now_monotonic_us();
                 let tag = Box::into_raw(Box::new(EncodeFrameTag {
                     frame_id: f,
+                    capture_seq: u64::from(f),
                     capture_ts_us: t0,
+                    source_pts_us: t0,
+                    last_injected_input_seq: 0,
                 }));
                 let pts = ffi::CMTime::new(f as i64, 60);
                 let dur = ffi::CMTime::new(1, 60);

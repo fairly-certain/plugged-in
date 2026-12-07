@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 pub mod abr;
+pub mod decoder;
 pub mod idle;
 pub mod pattern;
 pub mod types;
@@ -25,6 +26,10 @@ pub fn now_monotonic_us() -> u64 {
 }
 
 pub use abr::{LiveAbrAction, LiveVideoAbr, VirtualAbrV4};
+pub use decoder::{
+    DecodedOutput, DecoderFactory, NativeDecoderFactory, NullDecoderFactory, NullVideoDecoder,
+    VideoDecoder,
+};
 pub use idle::{IdleDecision, IdleDetector};
 pub use pattern::{
     BARCODE_HEIGHT, COLOR_BARS, OracleReport, amplified_diff_rgba, decode_barcode_rgba,
@@ -33,12 +38,13 @@ pub use pattern::{
     verify_rendered_rgba, yuv_to_rgb_bt709_full,
 };
 pub use types::{
-    ColorMatrix, EncodedFrame, EncoderConfig, FrameBacking, HevcParamSets, MediaError, Nv12Buffer,
-    Nv12PlanesRef, PixelFormat, VideoCodec, VideoFrame,
+    ColorMatrix, EXT_META_WIRE_LEN, EncodedFrame, EncoderConfig, FrameBacking, HevcParamSets,
+    MediaError, Nv12Buffer, Nv12PlanesRef, PixelFormat, VideoCodec, VideoFrame,
 };
 pub use wire::{
     CURSOR_DATAGRAM_LEN, CURSOR_DATAGRAM_MAGIC, CURSOR_FLAG_VISIBLE, CursorDatagram,
-    CursorDatagramFilter, FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT, FLAG_KEYFRAME,
-    FrameReassembler, ReassemblerStats, SliceConfig, VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC,
-    VideoSliceHeader, slice_encoded_frame, slice_encoded_frame_cb,
+    CursorDatagramFilter, FLAG_HAS_EXT_META, FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT,
+    FLAG_KEYFRAME, FrameReassembler, ReassemblerDrop, ReassemblerDropReason, ReassemblerStats,
+    SliceConfig, VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC, VideoSliceHeader, slice_encoded_frame,
+    slice_encoded_frame_cb, slice_encoded_frame_cb_with_ext,
 };

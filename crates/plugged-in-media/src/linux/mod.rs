@@ -240,6 +240,11 @@ impl LinuxVaapiHevcDecoder {
         self
     }
 
+    /// Update the readiness callback (effective on subsequent pipeline spawn / reset).
+    pub fn set_on_frame(&mut self, on_frame: Arc<dyn Fn() + Send + Sync>) {
+        self.on_frame = Some(on_frame);
+    }
+
     pub fn is_hardware_accelerated(&self) -> bool {
         self.hw_accelerated
     }

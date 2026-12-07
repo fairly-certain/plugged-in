@@ -16,6 +16,13 @@ pub type VTDecodeFrameFlags = u32;
 pub type VTDecodeInfoFlags = u32;
 pub type CMBlockBufferFlags = u32;
 
+/// Official Apple `VideoToolbox/VTErrors.h` `VTEncodeInfoFlags` bitmasks.
+pub const kVTEncodeInfo_Asynchronous: VTEncodeInfoFlags = 1 << 0;
+pub const kVTEncodeInfo_FrameDropped: VTEncodeInfoFlags = 1 << 1;
+
+/// Official Apple `VideoToolbox/VTErrors.h` `VTDecodeInfoFlags` bitmask.
+pub const kVTDecodeInfo_FrameDropped: VTDecodeInfoFlags = 1 << 1;
+
 pub type CFTypeRef = *const c_void;
 pub type CFAllocatorRef = *const c_void;
 pub type CFStringRef = *const c_void;

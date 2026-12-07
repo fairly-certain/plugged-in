@@ -356,6 +356,131 @@ impl Default for MacCaptureConfig {
     }
 }
 
+/// Cached `(numer, denom)` from `mach_timebase_info` for converting `mach_absolute_time` ticks
+/// into nanoseconds/microseconds.
+fn mach_timebase() -> (u64, u64) {
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    }
+    static TB: OnceLock<(u64, u64)> = OnceLock::new();
+    *TB.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+        // SAFETY: Standard macOS Mach kernel query writing into valid stack struct.
+        let rc = unsafe { mach_timebase_info(&mut info) };
+        if rc == 0 && info.numer > 0 && info.denom > 0 {
+            (u64::from(info.numer), u64::from(info.denom))
+        } else {
+            (1, 1)
+        }
+    })
+}
+
+/// Convert a `mach_absolute_time` display timestamp into the [`now_monotonic_us`] clock domain
+/// using the current `(now_mach, now_us)` anchor and `(numer, denom)` timebase.
+fn mach_ticks_to_monotonic_us(
+    display_time_mach: u64,
+    now_mach: u64,
+    now_us: u64,
+    numer: u64,
+    denom: u64,
+) -> u64 {
+    if display_time_mach == 0 || denom == 0 {
+        return now_us;
+    }
+    let denom_us = u128::from(denom).saturating_mul(1_000);
+    if display_time_mach <= now_mach {
+        let delta_ticks = u128::from(now_mach - display_time_mach);
+        let age_us = ((delta_ticks.saturating_mul(u128::from(numer))) / denom_us) as u64;
+        // Guard against bogus/uninitialized timestamps (> 10 s stale).
+        if age_us <= 10_000_000 {
+            now_us.saturating_sub(age_us)
+        } else {
+            now_us
+        }
+    } else {
+        let delta_ticks = u128::from(display_time_mach - now_mach);
+        let ahead_us = ((delta_ticks.saturating_mul(u128::from(numer))) / denom_us) as u64;
+        if ahead_us <= 1_000_000 {
+            now_us.saturating_add(ahead_us)
+        } else {
+            now_us
+        }
+    }
+}
+
+/// Extract the true WindowServer display time (`SCStreamFrameInfoDisplayTime`, in `mach_absolute_time`
+/// ticks) from a `ScreenCaptureKit` `CMSampleBufferRef` and convert it into the [`now_monotonic_us`]
+/// clock domain.
+///
+/// # Safety
+/// `sample_buffer` must be a valid `CMSampleBufferRef` delivered by `SCStreamOutput`.
+pub unsafe fn inspect_sc_display_time_us(
+    sample_buffer: ffi::CMSampleBufferRef,
+    now_us: u64,
+) -> Option<u64> {
+    if sample_buffer.is_null() {
+        return None;
+    }
+    #[link(name = "ScreenCaptureKit", kind = "framework")]
+    unsafe extern "C" {
+        static SCStreamFrameInfoDisplayTime: ffi::CFStringRef;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFNumberGetValue(
+            number: ffi::CFNumberRef,
+            the_type: ffi::CFIndex,
+            value_ptr: *mut c_void,
+        ) -> u8;
+    }
+    unsafe extern "C" {
+        fn mach_absolute_time() -> u64;
+    }
+
+    // SAFETY: Caller guarantees `sample_buffer` is a valid `CMSampleBufferRef`.
+    unsafe {
+        let attachments = ffi::CMSampleBufferGetSampleAttachmentsArray(sample_buffer, 0);
+        if attachments.is_null() || ffi::CFArrayGetCount(attachments) == 0 {
+            return None;
+        }
+        let dict = ffi::CFArrayGetValueAtIndex(attachments, 0);
+        if dict.is_null() {
+            return None;
+        }
+        let num = ffi::CFDictionaryGetValue(dict, SCStreamFrameInfoDisplayTime.cast());
+        if num.is_null() {
+            return None;
+        }
+        let mut raw_ticks: i64 = 0;
+        if CFNumberGetValue(
+            num,
+            ffi::kCFNumberSInt64Type,
+            (&raw mut raw_ticks).cast::<c_void>(),
+        ) == 0
+        {
+            return None;
+        }
+        let display_mach = raw_ticks as u64;
+        if display_mach == 0 {
+            return None;
+        }
+        let now_mach = mach_absolute_time();
+        let (numer, denom) = mach_timebase();
+        Some(mach_ticks_to_monotonic_us(
+            display_mach,
+            now_mach,
+            now_us,
+            numer,
+            denom,
+        ))
+    }
+}
+
 /// Inspect a `ScreenCaptureKit` `CMSampleBufferRef`'s `SCStreamFrameInfoStatus` attachment.
 ///
 /// # Safety
@@ -468,7 +593,15 @@ pub fn preflight_screen_capture(cfg: MacCaptureConfig) -> Result<MacCaptureConfi
 /// Captured live frame delivered by [`MacScreenCapturer`] (`ScreenCaptureKit` zero-copy `IOSurface`).
 pub struct CapturedMacFrame {
     pub pixel_buffer: MacPixelBuffer,
+    /// Monotonic source capture sequence counter (incremented on every non-idle SCK callback,
+    /// before latest-wins slot overwrite, so overwrites surface cleanly in conservation checks).
+    pub capture_seq: u64,
+    /// True capture timestamp in the [`now_monotonic_us`] domain (`SCStreamFrameInfoDisplayTime`
+    /// when available, falling back to callback ingress time).
     pub capture_ts_us: u64,
+    /// True OS WindowServer display timestamp (`SCStreamFrameInfoDisplayTime` converted to
+    /// [`now_monotonic_us`] domain).
+    pub source_pts_us: u64,
     pub width: u32,
     pub height: u32,
 }
@@ -485,6 +618,7 @@ pub struct MacCaptureStats {
 struct ScStreamSharedState {
     stopping: AtomicBool,
     stopped: AtomicBool,
+    capture_seq: AtomicU64,
     frames_captured: AtomicU64,
     idle_frames_skipped: AtomicU64,
     frames_overwritten: AtomicU64,
@@ -500,6 +634,7 @@ impl ScStreamSharedState {
         Self {
             stopping: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            capture_seq: AtomicU64::new(0),
             frames_captured: AtomicU64::new(0),
             idle_frames_skipped: AtomicU64::new(0),
             frames_overwritten: AtomicU64::new(0),
@@ -545,12 +680,18 @@ unsafe extern "C" fn sc_output_did_output_sample(
     // SAFETY: `sample_buffer` is a valid `CMSampleBufferRef` for the duration of this callback.
     match unsafe { extract_sc_pixel_buffer(sample_buffer) } {
         Ok(Some(pb)) => {
-            let ts = now_monotonic_us();
+            let now_us = now_monotonic_us();
+            // SAFETY: `sample_buffer` is a valid `CMSampleBufferRef` for this callback's duration.
+            let source_pts_us =
+                unsafe { inspect_sc_display_time_us(sample_buffer, now_us) }.unwrap_or(now_us);
+            let capture_seq = state.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let frame = CapturedMacFrame {
                 width: pb.width(),
                 height: pb.height(),
                 pixel_buffer: pb.clone(),
-                capture_ts_us: ts,
+                capture_seq,
+                capture_ts_us: now_us,
+                source_pts_us,
             };
             if let Ok(mut lc) = state.last_complete.lock() {
                 *lc = Some(pb);
@@ -1086,6 +1227,12 @@ impl MacScreenCapturer {
         }
     }
 
+    /// Cumulative number of captured frames overwritten in the latest-wins slot before the
+    /// encoder thread could dequeue them (pre-`frame_id` drops).
+    pub fn frames_overwritten(&self) -> u64 {
+        self.state.frames_overwritten.load(Ordering::Relaxed)
+    }
+
     pub fn config(&self) -> MacCaptureConfig {
         self.cfg
     }
@@ -1220,5 +1367,24 @@ mod tests {
         } else {
             assert!(matches!(res, Err(MediaError::PermissionDenied(_))));
         }
+    }
+
+    #[test]
+    fn mach_ticks_conversion_maps_apple_silicon_24mhz_and_1ghz_timebases() {
+        // Apple Silicon timebase: numer = 125, denom = 3 (~41.6667 ns/tick, 24 MHz).
+        // 24_000 ticks == 1_000 us == 1 ms.
+        let now_mach = 10_000_000u64;
+        let now_us = 500_000u64;
+        let past_2ms_mach = now_mach - 48_000;
+        let converted = mach_ticks_to_monotonic_us(past_2ms_mach, now_mach, now_us, 125, 3);
+        assert_eq!(converted, now_us - 2_000);
+
+        // Intel 1 GHz timebase: numer = 1, denom = 1 (1 ns/tick).
+        let past_3ms_ns = now_mach - 3_000_000;
+        let converted_x86 = mach_ticks_to_monotonic_us(past_3ms_ns, now_mach, now_us, 1, 1);
+        assert_eq!(converted_x86, now_us - 3_000);
+
+        // Zero timestamp falls back safely to now_us.
+        assert_eq!(mach_ticks_to_monotonic_us(0, now_mach, now_us, 125, 3), now_us);
     }
 }

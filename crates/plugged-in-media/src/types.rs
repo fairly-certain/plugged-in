@@ -267,8 +267,27 @@ impl HevcParamSets {
 #[derive(Clone, Debug)]
 pub struct EncodedFrame {
     pub frame_id: u32,
+    /// Monotonic source capture sequence counter (distinct from `frame_id` so idle-skips
+    /// and pre-encode drops are cleanly separated in conservation audits).
+    pub capture_seq: u64,
     pub capture_ts_us: u64,
+    /// True OS capture timestamp (`SCStreamFrameInfoDisplayTime` on macOS, PipeWire buffer
+    /// ingress on Linux) mapped into the local monotonic microsecond clock domain.
+    pub source_pts_us: u64,
     pub encode_done_us: u64,
+    /// Sequence number of the latest viewer `InputEvent` injected by the host prior to this
+    /// frame (echoed over the wire for offset-free viewer-clock input-to-display measurement).
+    pub last_injected_input_seq: u64,
+    /// Host-domain monotonic send timestamp stamped right before QUIC slicing/tx (used as
+    /// the pure-network ABR probe instead of `capture_ts_us` so encode/queue jitter never
+    /// pollutes RTT estimates).
+    pub send_ts_us: u64,
+    /// Receiver-local monotonic timestamp when the first slice of this frame arrived
+    /// (populated by [`crate::FrameReassembler`]; `0` on host).
+    pub first_slice_rx_us: u64,
+    /// Receiver-local flag indicating whether XOR FEC recovered at least one missing slice
+    /// for this frame (populated by [`crate::FrameReassembler`]).
+    pub fec_recovered: bool,
     pub width: u32,
     pub height: u32,
     pub codec: VideoCodec,
@@ -278,7 +297,21 @@ pub struct EncodedFrame {
     pub hvcc_payload: Vec<u8>,
 }
 
+/// Fixed wire size of the optional extended metadata block (`capture_seq`, `source_pts_us`,
+/// `last_injected_input_seq`, `send_ts_us`, each `u64` little-endian) carried when
+/// `FLAG_HAS_EXT_META` is set.
+pub const EXT_META_WIRE_LEN: usize = 32;
+
 impl EncodedFrame {
+    /// Returns `true` when any extended telemetry/measurement metadata field is non-zero.
+    #[inline]
+    pub const fn has_ext_meta(&self) -> bool {
+        self.capture_seq != 0
+            || self.source_pts_us != 0
+            || self.last_injected_input_seq != 0
+            || self.send_ts_us != 0
+    }
+
     /// Pack parameter sets (if present) + HVCC NALUs into a single contiguous wire frame buffer.
     pub fn to_wire_payload(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.hvcc_payload.len() + 128);
@@ -291,7 +324,29 @@ impl EncodedFrame {
         out
     }
 
-    /// Unpack a reassembled wire frame buffer back into an [`EncodedFrame`].
+    /// Pack optional 32-byte extended metadata (when [`Self::has_ext_meta`] is true) +
+    /// parameter sets + HVCC NALUs into a single contiguous wire frame buffer.
+    pub fn to_wire_payload_ext(&self) -> Vec<u8> {
+        let has_ext = self.has_ext_meta();
+        let extra = if has_ext { EXT_META_WIRE_LEN } else { 0 };
+        let mut out = Vec::with_capacity(self.hvcc_payload.len() + 128 + extra);
+        if has_ext {
+            out.extend_from_slice(&self.capture_seq.to_le_bytes());
+            out.extend_from_slice(&self.source_pts_us.to_le_bytes());
+            out.extend_from_slice(&self.last_injected_input_seq.to_le_bytes());
+            out.extend_from_slice(&self.send_ts_us.to_le_bytes());
+        }
+        if let Some(ps) = &self.param_sets
+            && !ps.is_empty()
+        {
+            ps.encode(&mut out);
+        }
+        out.extend_from_slice(&self.hvcc_payload);
+        out
+    }
+
+    /// Unpack a reassembled wire frame buffer back into an [`EncodedFrame`] (legacy header
+    /// without extended metadata).
     #[allow(clippy::too_many_arguments)]
     pub fn from_wire_payload(
         frame_id: u32,
@@ -302,8 +357,56 @@ impl EncodedFrame {
         has_param_sets: bool,
         wire: &[u8],
     ) -> Result<Self, MediaError> {
+        Self::from_wire_payload_ext(
+            frame_id,
+            capture_ts_us,
+            width,
+            height,
+            is_keyframe,
+            has_param_sets,
+            false,
+            wire,
+        )
+    }
+
+    /// Unpack a reassembled wire frame buffer back into an [`EncodedFrame`], decoding the
+    /// optional 24-byte extended metadata prefix when `has_ext_meta` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_wire_payload_ext(
+        frame_id: u32,
+        capture_ts_us: u64,
+        width: u32,
+        height: u32,
+        is_keyframe: bool,
+        has_param_sets: bool,
+        has_ext_meta: bool,
+        wire: &[u8],
+    ) -> Result<Self, MediaError> {
+        let (capture_seq, source_pts_us, last_injected_input_seq, send_ts_us, rest) = if has_ext_meta
+        {
+            if wire.len() < EXT_META_WIRE_LEN {
+                return Err(MediaError::InvalidBitstream(
+                    "truncated extended frame metadata header".into(),
+                ));
+            }
+            let capture_seq = u64::from_le_bytes(wire[0..8].try_into().unwrap_or([0; 8]));
+            let source_pts_us = u64::from_le_bytes(wire[8..16].try_into().unwrap_or([0; 8]));
+            let last_injected_input_seq =
+                u64::from_le_bytes(wire[16..24].try_into().unwrap_or([0; 8]));
+            let send_ts_us = u64::from_le_bytes(wire[24..32].try_into().unwrap_or([0; 8]));
+            (
+                capture_seq,
+                source_pts_us,
+                last_injected_input_seq,
+                send_ts_us,
+                &wire[EXT_META_WIRE_LEN..],
+            )
+        } else {
+            (0, 0, 0, 0, wire)
+        };
+
         let (param_sets, payload_offset) = if has_param_sets {
-            let (ps, consumed) = HevcParamSets::decode(wire).ok_or_else(|| {
+            let (ps, consumed) = HevcParamSets::decode(rest).ok_or_else(|| {
                 MediaError::InvalidBitstream("truncated HEVC parameter sets header".into())
             })?;
             (Some(ps), consumed)
@@ -313,14 +416,20 @@ impl EncodedFrame {
 
         Ok(Self {
             frame_id,
+            capture_seq,
             capture_ts_us,
+            source_pts_us,
             encode_done_us: 0,
+            last_injected_input_seq,
+            send_ts_us,
+            first_slice_rx_us: 0,
+            fec_recovered: false,
             width,
             height,
             codec: VideoCodec::Hevc,
             is_keyframe,
             param_sets,
-            hvcc_payload: wire[payload_offset..].to_vec(),
+            hvcc_payload: rest[payload_offset..].to_vec(),
         })
     }
 
@@ -465,8 +574,14 @@ impl EncodedFrame {
 
         Ok(Self {
             frame_id,
+            capture_seq: 0,
             capture_ts_us,
+            source_pts_us: capture_ts_us,
             encode_done_us,
+            last_injected_input_seq: 0,
+            send_ts_us: 0,
+            first_slice_rx_us: 0,
+            fec_recovered: false,
             width,
             height,
             codec: VideoCodec::Hevc,
@@ -517,6 +632,8 @@ pub enum MediaError {
     AwaitingKeyframe,
     #[error("OS capture permission denied: {0}")]
     PermissionDenied(String),
+    #[error("hardware codec dropped frame: {0}")]
+    FrameDropped(String),
 }
 
 #[cfg(test)]
@@ -527,8 +644,14 @@ mod tests {
     fn annex_b_to_hvcc_roundtrip_extracts_param_sets_and_keyframe() {
         let orig = EncodedFrame {
             frame_id: 42,
+            capture_seq: 0,
             capture_ts_us: 123_456,
+            source_pts_us: 123_456,
             encode_done_us: 124_000,
+            last_injected_input_seq: 0,
+            send_ts_us: 0,
+            first_slice_rx_us: 0,
+            fec_recovered: false,
             width: 1920,
             height: 1080,
             codec: VideoCodec::Hevc,
