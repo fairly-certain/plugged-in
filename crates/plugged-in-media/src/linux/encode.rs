@@ -718,6 +718,7 @@ mod tests {
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: None,
         };
         let mut enc = match LinuxVaapiHevcEncoder::new(cfg, LinuxEncoderSource::AppSrcNv12) {
             Ok(e) => e,
