@@ -1404,14 +1404,14 @@ fn main() {
             let rt = tokio::runtime::Runtime::new().unwrap();
             let (lte, wifi, chan, elev) = rt.block_on(diagnose::run_diagnose_suite());
             println!("\n=== OPTv4 TIGHTENED GATE CHECK ===");
-            println!("  lte_4g:         vid={:.1}M (>= 5.0M), loss={:.2}% (<= 0.50%), bw_drops={}, P99={:.1}ms", lte.vid_mbps, lte.unrecovered_loss_pct, lte.bw_drops, lte.p99_ms);
-            println!("  wifi+15M_bg:    vid={:.1}M (>= 4.5M), loss={:.2}% (<= 0.25%), bw_drops={}, P99={:.1}ms", wifi.vid_mbps, wifi.unrecovered_loss_pct, wifi.bw_drops, wifi.p99_ms);
-            println!("  shared_ch_awdl: vid={:.1}M (>= 12.0M), loss={:.2}% (<= 0.25%), bw_drops={}, P99={:.1}ms", chan.vid_mbps, chan.unrecovered_loss_pct, chan.bw_drops, chan.p99_ms);
-            println!("  elevator:       vid={:.1}M, loss={:.2}% (<= 1.00%), bw_drops={}, P99={:.1}ms", elev.vid_mbps, elev.unrecovered_loss_pct, elev.bw_drops, elev.p99_ms);
-            assert!(lte.vid_mbps >= 5.0 && lte.unrecovered_loss_pct <= 0.50);
-            assert!(wifi.vid_mbps >= 4.5 && wifi.unrecovered_loss_pct <= 0.25);
-            assert!(chan.vid_mbps >= 12.0 && chan.unrecovered_loss_pct <= 0.25);
-            assert!(elev.unrecovered_loss_pct <= 1.00);
+            println!("  lte_4g:         vid={:.1}M (>= 5.4M), loss={:.2}% (<= 0.40%), bw_drops={}, P99={:.1}ms", lte.vid_mbps, lte.unrecovered_loss_pct, lte.bw_drops, lte.p99_ms);
+            println!("  wifi+15M_bg:    vid={:.1}M (>= 5.2M), loss={:.2}% (<= 0.10%), bw_drops={}, P99={:.1}ms", wifi.vid_mbps, wifi.unrecovered_loss_pct, wifi.bw_drops, wifi.p99_ms);
+            println!("  shared_ch_awdl: vid={:.1}M (>= 17.5M), loss={:.2}% (<= 0.10%), bw_drops={}, P99={:.1}ms", chan.vid_mbps, chan.unrecovered_loss_pct, chan.bw_drops, chan.p99_ms);
+            println!("  elevator:       vid={:.1}M, loss={:.2}% (<= 0.25%), bw_drops={}, P99={:.1}ms", elev.vid_mbps, elev.unrecovered_loss_pct, elev.bw_drops, elev.p99_ms);
+            assert!(lte.vid_mbps >= 5.4 && lte.unrecovered_loss_pct <= 0.40);
+            assert!(wifi.vid_mbps >= 5.2 && wifi.unrecovered_loss_pct <= 0.10);
+            assert!(chan.vid_mbps >= 17.5 && chan.unrecovered_loss_pct <= 0.10);
+            assert!(elev.unrecovered_loss_pct <= 0.25);
             println!("ALL OPTv4 GATES PASSED.");
         }
         #[cfg(feature = "gpu-bench")]
@@ -1498,7 +1498,7 @@ fn main() {
             let tg = rt.block_on(transport_gate::run_transport_gate());
             println!("\n=== REGRESSION BUDGET GATE SUMMARY ===");
             println!(
-                "  Clipboard split P99: {:.3}ms (budget < 5.0ms) -> PASS",
+                "  Clipboard split P99: {:.3}ms (budget < 1.0ms) -> PASS",
                 res.clipboard_split_p99_ms
             );
             println!(
@@ -1510,19 +1510,19 @@ fn main() {
                 res.idle_bw_saved_pct, res.idle_wake_ms
             );
             println!(
-                "  Blackhole roam rebind(): {:.2}ms (budget < 250ms) -> PASS",
+                "  Blackhole roam rebind(): {:.2}ms (budget < 60ms) -> PASS",
                 res.roam_rebind_ms
             );
             println!(
-                "  Phone LTE Biometric Auth RTT: {:.2}ms (budget < 250ms) -> PASS",
+                "  Phone LTE Biometric Auth RTT: {:.2}ms (budget < 230ms) -> PASS",
                 res.phone_auth_rtt_ms
             );
             println!(
-                "  Border Crossing (300/600px/s, 0-RTT): {:.1}ms / {:.1}ms / {:.2}ms (budgets <=30 / <=8 / <5ms) -> PASS",
+                "  Border Crossing (300/600px/s, 0-RTT): {:.1}ms / {:.1}ms / {:.2}ms (budgets <=18 / <=4 / <4ms) -> PASS",
                 res.border_slow_300_ms, res.border_norm_600_ms, res.border_fast_enter_ms
             );
             println!(
-                "  Epoch Fencing & Transition Fuzz ({} cycles, 0-RTT ret={:.2}ms < 3ms): stale={} phantom={} dwarp={} rel_miss={} -> PASS",
+                "  Epoch Fencing & Transition Fuzz ({} cycles, 0-RTT ret={:.2}ms < 1.5ms): stale={} phantom={} dwarp={} rel_miss={} -> PASS",
                 res.epoch_oracle.transitions_tested,
                 res.epoch_oracle.fast_return_ms,
                 res.epoch_oracle.stale_injected,
@@ -1531,7 +1531,7 @@ fn main() {
                 res.epoch_oracle.release_all_missed,
             );
             println!(
-                "  Two-Lane Packing & MouseAbs Order: avg_mouse={:.1}B (<=36B), evictions={}, backward_snaps={} -> PASS",
+                "  Two-Lane Packing & MouseAbs Order: avg_mouse={:.1}B (<=35.2B), evictions={}, backward_snaps={} -> PASS",
                 res.packing_oracle.avg_mouse_wire_bytes,
                 res.packing_oracle.discrete_fec_evictions,
                 res.packing_oracle.abs_backward_snaps,
@@ -1549,22 +1549,22 @@ fn main() {
                 tg.lifecycle.kbps_after_stale,
                 tg.total_stuck(),
             );
-            assert!(res.clipboard_split_p99_ms < 5.0);
+            assert!(res.clipboard_split_p99_ms < 1.0);
             assert_eq!(res.coalesce_drift, (0, 0));
             assert!(tg.mtu_path.frames_dropped <= 1);
             assert!(tg.cliff.peak_media_queue_bytes <= transport_gate::MAX_MEDIA_QUEUE_BYTES);
             assert_eq!(tg.total_stuck(), 0);
-            assert!(res.roam_rebind_ms < 250.0);
-            assert!(res.phone_auth_rtt_ms < 250.0);
-            assert!(res.border_slow_300_ms <= 30.0);
-            assert!(res.border_norm_600_ms <= 8.0);
-            assert!(res.border_fast_enter_ms < 5.0);
+            assert!(res.roam_rebind_ms < 60.0);
+            assert!(res.phone_auth_rtt_ms < 230.0);
+            assert!(res.border_slow_300_ms <= 18.0);
+            assert!(res.border_norm_600_ms <= 4.0);
+            assert!(res.border_fast_enter_ms < 4.0);
             assert_eq!(res.epoch_oracle.stale_injected, 0);
             assert_eq!(res.epoch_oracle.phantom_jumps, 0);
             assert_eq!(res.epoch_oracle.double_warps, 0);
             assert_eq!(res.epoch_oracle.release_all_missed, 0);
-            assert!(res.epoch_oracle.fast_return_ms < 3.0);
-            assert!(res.packing_oracle.avg_mouse_wire_bytes <= 36.0);
+            assert!(res.epoch_oracle.fast_return_ms < 1.5);
+            assert!(res.packing_oracle.avg_mouse_wire_bytes <= 35.2);
             assert_eq!(res.packing_oracle.discrete_fec_evictions, 0);
             assert_eq!(res.packing_oracle.abs_backward_snaps, 0);
             println!("\nALL REGRESSION BUDGETS PASSED.");

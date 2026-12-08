@@ -794,13 +794,13 @@ pub async fn run_all_workloads() -> WorkloadResults {
 
     let roam_rebind_ms = bench_roam_recovery().await;
     println!(
-        "[4] 500ms Sleep/Roam Blackhole + rebind() Recovery: {roam_rebind_ms:.2}ms (budget < 250ms)"
+        "[4] 500ms Sleep/Roam Blackhole + rebind() Recovery: {roam_rebind_ms:.2}ms (budget < 60ms)"
     );
-    assert!(roam_rebind_ms < 250.0, "FAIL: roam recovery exceeded 250ms budget!");
+    assert!(roam_rebind_ms < 60.0, "FAIL: roam recovery exceeded 60ms budget!");
 
     let phone_auth_rtt_ms = bench_phone_hybrid().await;
     println!(
-        "[5] Phone 120Hz Touch + Biometric Auth RPC over 4G LTE: auth_rtt={phone_auth_rtt_ms:.2}ms (budget < 250ms)"
+        "[5] Phone 120Hz Touch + Biometric Auth RPC over 4G LTE: auth_rtt={phone_auth_rtt_ms:.2}ms (budget < 230ms)"
     );
 
     let (border_slow_300_ms, border_norm_600_ms, border_fast_enter_ms) =
@@ -834,7 +834,7 @@ pub async fn run_all_workloads() -> WorkloadResults {
         packing_oracle.abs_backward_snaps,
         packing_oracle.reordered_dropped
     );
-    assert!(packing_oracle.avg_mouse_wire_bytes <= 36.0);
+    assert!(packing_oracle.avg_mouse_wire_bytes <= 35.2);
     assert_eq!(packing_oracle.discrete_fec_evictions, 0);
     assert_eq!(packing_oracle.abs_backward_snaps, 0);
 

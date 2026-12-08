@@ -48,6 +48,7 @@ DESKTOP_REPO = MONOREPO_ROOT / "plugged-in-desktop"
 INTERNAL_BENCH_DIR = MONOREPO_ROOT / "plugged-in-internal" / "benchmarks"
 RUNS_DIR = INTERNAL_BENCH_DIR / "runs"
 RESULTS_JSONL = INTERNAL_BENCH_DIR / "results.jsonl"
+RATCHETS_JSON = INTERNAL_BENCH_DIR / "ratchets.json"
 
 DEFAULT_ANDROID_BIN = (
     PLUGGED_IN_REPO
@@ -1547,6 +1548,75 @@ def compare_scorecards(
     }
 
 
+def evaluate_ratchets(
+    scorecard: dict[str, Any],
+    *,
+    ratchets_path: Path,
+    transport: str,
+    source: str,
+    viewer_os: str = "",
+) -> list[str]:
+    """Check median scorecard against monotonically tightened ratchets.json ceilings."""
+    if not ratchets_path.is_file():
+        return []
+    doc = json.loads(ratchets_path.read_text(encoding="utf-8"))
+    profiles = doc.get("profiles") or {}
+    is_linux_viewer = "linux" in viewer_os.lower()
+    if source == "display" and transport == "lan":
+        profile_name = "direct_lan_display"
+    elif transport == "tailscale" and source != "display":
+        profile_name = "tailscale_direct_synthetic"
+    elif transport == "lan" and source != "display":
+        profile_name = (
+            "direct_lan_synthetic_linux_viewer" if is_linux_viewer else "direct_lan_synthetic"
+        )
+    else:
+        return []
+    limits = profiles.get(profile_name)
+    if not isinstance(limits, dict):
+        return []
+
+    violations: list[str] = []
+
+    def check_max(actual: float | None, cap_key: str, label: str) -> None:
+        cap = limits.get(cap_key)
+        if actual is not None and isinstance(cap, (int, float)) and float(actual) > float(cap):
+            violations.append(f"{profile_name}.{label}: {actual:.2f} > ratchet {float(cap):.2f}")
+
+    def check_min(actual: float | None, floor_key: str, label: str) -> None:
+        floor = limits.get(floor_key)
+        if actual is not None and isinstance(floor, (int, float)) and float(actual) < float(floor):
+            violations.append(f"{profile_name}.{label}: {actual:.4f} < ratchet {float(floor):.4f}")
+
+    check_max(_pick(scorecard, "to_vsync_ms", "p95_ms"), "max_to_vsync_p95_ms", "to_vsync_p95_ms")
+    check_max(
+        _pick(scorecard, "hover_oracle", "reaction_p95_ms"),
+        "max_hover_p95_ms",
+        "hover_p95_ms",
+    )
+    ttff = scorecard.get("time_to_first_frame_ms")
+    if isinstance(ttff, (int, float)):
+        check_max(float(ttff), "max_ttff_ms", "ttff_ms")
+    check_max(
+        _pick(scorecard, "pacing_jitter_ms", "p99_ms"),
+        "max_pacing_jitter_p99_ms",
+        "pacing_jitter_p99_ms",
+    )
+    max_freeze = scorecard.get("max_freeze_ms")
+    if isinstance(max_freeze, (int, float)):
+        check_max(float(max_freeze), "max_freeze_ms", "max_freeze_ms")
+    drop_pct = scorecard.get("true_drop_rate_pct")
+    if isinstance(drop_pct, (int, float)):
+        check_max(float(drop_pct), "max_drop_rate_pct", "drop_rate_pct")
+
+    recv_frames = int((scorecard.get("domain_audit") or {}).get("viewer_received_frames", 0) or 0)
+    if recv_frames > 0 and isinstance(scorecard.get("zero_copy_pct"), (int, float)):
+        check_min(float(scorecard["zero_copy_pct"]), "min_zero_copy_pct", "zero_copy_pct")
+    check_min(_pick(scorecard, "static_visual", "psnr_db"), "min_psnr_db", "psnr_db")
+    check_min(_pick(scorecard, "static_visual", "ssim", 6), "min_ssim", "ssim")
+    return violations
+
+
 def gate_failures(scorecard: dict[str, Any], allow_gap: bool) -> list[str]:
     """Hard Neon-Measurement gate reasons (empty list = gate passes)."""
     reasons: list[str] = []
@@ -2103,6 +2173,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable --noop-injector in desktop-app mode (WARNING: drives real OS input)",
     )
     p.add_argument(
+        "--ratchets",
+        default=str(RATCHETS_JSON),
+        help="Path to monotonic ratchets.json (default: plugged-in-internal/benchmarks/ratchets.json)",
+    )
+    p.add_argument(
+        "--no-ratchets",
+        action="store_true",
+        help="Disable monotonic ratchets.json ceiling check",
+    )
+    p.add_argument(
         "--dry-run",
         action="store_true",
         help="Print resolved nodes, addresses, and launch commands without executing",
@@ -2534,6 +2614,26 @@ def main(argv: list[str] | None = None) -> int:
 
     diff_result: dict[str, Any] | None = None
     gate_reasons = gate_failures(median_scorecard, args.allow_gap)
+    enforce_ratchets = (
+        not args.no_ratchets
+        and not args.netem
+        and args.bulk_paste_mib == 0
+        and host_node.kind != "adb"
+        and viewer_node.kind != "adb"
+    )
+    if enforce_ratchets and args.ratchets:
+        ratchet_violations = evaluate_ratchets(
+            median_scorecard,
+            ratchets_path=Path(args.ratchets),
+            transport=args.transport,
+            source=args.source,
+            viewer_os=str(viewer_snap_pre.get("os") or ""),
+        )
+        if ratchet_violations:
+            print("\n=== Ratchet Violations ===", file=sys.stderr)
+            for item in ratchet_violations:
+                print(f"  - {item}", file=sys.stderr)
+            gate_reasons.append("RATCHET_EXCEEDED")
     gate_failed = bool(gate_reasons)
 
     if args.compare:
