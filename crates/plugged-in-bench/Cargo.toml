@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = ["gpu-bench"]
 gpu-bench = ["dep:plugged-in-wgpu", "dep:png"]
+macos-fast-udp = ["plugged-in-transport/macos-fast-udp"]
 
 [dependencies]
 plugged-in-core = { path = "../plugged-in-core" }

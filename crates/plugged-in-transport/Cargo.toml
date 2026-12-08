@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Opt-in Developer-ID notarized macOS fast UDP datapath (`sendmsg_x`/`recvmsg_x`,
+# up to 32-segment user-space batching). Default OFF; compile-time forbidden on iOS
+# and Mac App Store (`--cfg plugged_in_app_store`) builds because `sendmsg_x`/`recvmsg_x`
+# are private Darwin symbols.
+macos-fast-udp = ["dep:quinn-udp", "quinn-udp/fast-apple-datapath"]
+
 [dependencies]
 plugged-in-protocol = { path = "../plugged-in-protocol" }
 plugged-in-platform = { path = "../plugged-in-platform" }
@@ -15,6 +23,8 @@ quinn.workspace = true
 # `__rustls-post-quantum-test` feature only adds `HandshakeData::negotiated_key_exchange_group`.
 # Do NOT enable quinn's feature of the same name: it turns on quinn's `rustls` -> `rustls-ring`.
 quinn-proto = { workspace = true, features = ["__rustls-post-quantum-test"] }
+# Feature-unified onto `quinn`'s `quinn-udp 0.5.16` strictly behind `macos-fast-udp`.
+quinn-udp = { workspace = true, optional = true }
 rustls.workspace = true
 aws-lc-rs.workspace = true
 zeroize.workspace = true

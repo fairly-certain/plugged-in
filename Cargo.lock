@@ -1311,6 +1311,7 @@ dependencies = [
  "postcard",
  "quinn",
  "quinn-proto",
+ "quinn-udp",
  "rand 0.9.5",
  "rand_chacha",
  "rustls",

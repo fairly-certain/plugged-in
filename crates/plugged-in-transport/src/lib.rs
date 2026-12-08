@@ -9,6 +9,14 @@
 //! - `lifecycle`: ~75 ms debounced `RebindCoordinator` over sleep/wake and network changes
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "macos-fast-udp", any(target_os = "ios", plugged_in_app_store)))]
+compile_error!("`macos-fast-udp` (`quinn-udp/fast-apple-datapath`) uses private Darwin `sendmsg_x`/`recvmsg_x` symbols and is forbidden on iOS and App Store builds.");
+
+// Linked only behind `macos-fast-udp` to feature-unify `fast-apple-datapath` onto
+// `quinn`'s own `quinn-udp 0.5.16` dependency (see Cargo.toml).
+#[cfg(feature = "macos-fast-udp")]
+use quinn_udp as _;
+
 pub mod bulk;
 pub mod candidates;
 pub mod identity;
@@ -57,3 +65,15 @@ pub use traits::{
     TransportEndpoint, TransportIncoming, TransportPathStats, TransportPeer, TransportSession,
     TransportStats, TransportUdpStats,
 };
+
+#[cfg(all(test, target_os = "macos", feature = "macos-fast-udp"))]
+mod macos_fast_udp_tests {
+    #[test]
+    fn quinn_udp_apple_fast_datapath_enables_batch_32() {
+        assert_eq!(quinn_udp::BATCH_SIZE, 32);
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+        let state = quinn_udp::UdpSocketState::new((&sock).into()).expect("init UdpSocketState");
+        assert_eq!(state.max_gso_segments(), 32);
+        assert_eq!(state.gro_segments(), 1);
+    }
+}

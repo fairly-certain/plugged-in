@@ -14,6 +14,8 @@ engine = [
     "dep:tokio",
 ]
 fake-engine = []
+# Opt-in Developer-ID notarized macOS fast UDP datapath (`sendmsg_x`/`recvmsg_x`), default OFF.
+macos-fast-udp = ["plugged-in-transport?/macos-fast-udp"]
 
 [dependencies]
 arc-swap.workspace = true

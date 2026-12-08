@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "UI-agnostic live screen-sharing and input-over-video session engine for Plugged-In (macOS & Linux)."
 
+[features]
+default = []
+# Opt-in Developer-ID notarized macOS fast UDP datapath (`sendmsg_x`/`recvmsg_x`), default OFF.
+macos-fast-udp = ["plugged-in-transport/macos-fast-udp"]
+
 [dependencies]
 bytes.workspace = true
 plugged-in-media = { path = "../plugged-in-media" }
