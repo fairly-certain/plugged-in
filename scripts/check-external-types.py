@@ -37,6 +37,7 @@ FORBIDDEN_METADATA_PREFIXES = frozenset(
 
 METADATA_MANIFESTS = (
     "crates/plugged-in-transport/Cargo.toml",
+    "crates/plugged-in-transport-iroh/Cargo.toml",
     "crates/plugged-in-protocol/Cargo.toml",
 )
 
@@ -69,6 +70,12 @@ TARGETS = (
     Target(
         name="plugged-in-transport",
         src="crates/plugged-in-transport/src",
+        forbidden=frozenset({"quinn", "noq", "noq_proto", "iroh", "tokio"}),
+        cfg_strip=is_test_cfg,
+    ),
+    Target(
+        name="plugged-in-transport-iroh",
+        src="crates/plugged-in-transport-iroh/src",
         forbidden=frozenset({"quinn", "noq", "noq_proto", "iroh", "tokio"}),
         cfg_strip=is_test_cfg,
     ),

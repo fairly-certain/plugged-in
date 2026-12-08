@@ -11,6 +11,7 @@ pub mod hid;
 pub mod identity;
 pub mod input;
 pub mod key_state;
+pub mod mobile;
 pub mod permissions;
 pub mod seat;
 
@@ -32,6 +33,10 @@ pub use identity::{
 };
 pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow};
 pub use key_state::{KeyTransition, PressedKeys, ReceiverKeyState};
+pub use mobile::{
+    DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, MobileNetworkAction, MobileNetworkKind,
+    MobileNetworkStateMachine, MobileNetworkTransition,
+};
 pub use permissions::{PermissionEntry, PermissionKind, PermissionReport, PermissionStatus};
 pub use seat::{
     ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, FormFactor, NetworkPath,

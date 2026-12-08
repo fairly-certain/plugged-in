@@ -1,0 +1,1040 @@
+//! Authenticated `iroh 1.6` peer session implementing [`TransportSession`] with:
+//! - Mandatory post-handshake 1-RTT [`SessionGrant`] gate (rejects pre-grant & 0-RTT traffic)
+//! - Direct-path media gating via `conn.paths()` / `conn.paths_stream()` (`DirectOnlyPause`
+//!   default, optional clamped `ExplicitLowRateFallback`)
+//! - Hard no-relay enforcement for `-10` bulk clipboard (`HardNoRelay` requires a relay-disabled
+//!   direct transport; `SoftDirectSticky` pins streams with `StreamAffinity::Sticky` / `Block`)
+
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use iroh::TransportAddr;
+use iroh::endpoint::{Connection, ConnectionError, PathId, PathList, RecvStream, SendDatagramError};
+use noq_proto::StreamAffinity;
+use plugged_in_protocol::{ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, NetworkPath};
+use plugged_in_transport::{
+    BulkTransferStats, BulkYieldPolicy, ConnectionFailure, DatagramSendFailure, PathKind,
+    PerPathBulkYielder, SessionRole, StreamReadFailure, StreamWriteFailure, TransportError,
+    TransportPathStats, TransportSession, TransportStats, TransportUdpStats,
+};
+
+use crate::config::{ClipboardRelayPolicy, IrohEndpointId, MediaRelayPolicy};
+use crate::crypto::negotiated_key_exchange_group;
+use crate::grant::{SessionGrant, exchange_grant_client, verify_grant_server};
+
+/// Cap on a received bulk clipboard payload (matching `plugged-in-transport`).
+const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
+/// Cap on a received bulk clipboard MIME type.
+const MAX_CLIPBOARD_MIME_BYTES: usize = 256;
+
+/// Typed result for media datagram emission under [`MediaRelayPolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaDatagramOutcome {
+    /// Emitted immediately over an active direct UDP path.
+    SentDirect,
+    /// Emitted over a user-approved low-rate custom relay fallback (`1–2 Mbps`, `<= 30 fps`).
+    SentRelayLowRate {
+        max_bitrate_bps: u32,
+        max_fps: u8,
+    },
+    /// Gated/dropped cleanly because no direct UDP path is active (session stays alive).
+    PausedNoDirectPath,
+}
+
+/// Live counters for media gating, restricted clipboard policy, and pre-grant/0-RTT rejections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionGateStats {
+    pub media_direct_sent: u64,
+    pub media_relay_low_rate_sent: u64,
+    pub media_paused_no_direct_path: u64,
+    pub clipboard_direct_transfers: u64,
+    pub clipboard_blocked_no_direct_path: u64,
+    pub pre_grant_rejections: u64,
+    pub zero_rtt_rejections: u64,
+    pub direct_path_transitions: u64,
+}
+
+#[derive(Debug, Default)]
+struct GateCounters {
+    media_direct_sent: AtomicU64,
+    media_relay_low_rate_sent: AtomicU64,
+    media_paused_no_direct_path: AtomicU64,
+    clipboard_direct_transfers: AtomicU64,
+    clipboard_blocked_no_direct_path: AtomicU64,
+    pre_grant_rejections: AtomicU64,
+    zero_rtt_rejections: AtomicU64,
+    direct_path_transitions: AtomicU64,
+}
+
+impl GateCounters {
+    fn snapshot(&self) -> SessionGateStats {
+        SessionGateStats {
+            media_direct_sent: self.media_direct_sent.load(Ordering::Relaxed),
+            media_relay_low_rate_sent: self.media_relay_low_rate_sent.load(Ordering::Relaxed),
+            media_paused_no_direct_path: self.media_paused_no_direct_path.load(Ordering::Relaxed),
+            clipboard_direct_transfers: self.clipboard_direct_transfers.load(Ordering::Relaxed),
+            clipboard_blocked_no_direct_path: self
+                .clipboard_blocked_no_direct_path
+                .load(Ordering::Relaxed),
+            pre_grant_rejections: self.pre_grant_rejections.load(Ordering::Relaxed),
+            zero_rtt_rejections: self.zero_rtt_rejections.load(Ordering::Relaxed),
+            direct_path_transitions: self.direct_path_transitions.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LowRateLimiter {
+    window_start: Instant,
+    bytes_in_window: u64,
+    datagrams_in_window: u32,
+}
+
+impl Default for LowRateLimiter {
+    fn default() -> Self {
+        Self {
+            window_start: Instant::now(),
+            bytes_in_window: 0,
+            datagrams_in_window: 0,
+        }
+    }
+}
+
+impl LowRateLimiter {
+    fn admit(&mut self, payload_bytes: usize, max_bitrate_bps: u32, max_fps: u8) -> bool {
+        let now = Instant::now();
+        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.bytes_in_window = 0;
+            self.datagrams_in_window = 0;
+        }
+        let max_bytes_per_sec = u64::from(max_bitrate_bps) / 8;
+        // Budget at most ~8 MTU slices per frame at max_fps as a hard datagram rate ceiling.
+        let max_dgrams_per_sec = u32::from(max_fps).saturating_mul(8).max(1);
+        let next_bytes = self.bytes_in_window.saturating_add(payload_bytes as u64);
+        let next_dgrams = self.datagrams_in_window.saturating_add(1);
+        if next_bytes > max_bytes_per_sec || next_dgrams > max_dgrams_per_sec {
+            return false;
+        }
+        self.bytes_in_window = next_bytes;
+        self.datagrams_in_window = next_dgrams;
+        true
+    }
+}
+
+#[derive(Debug)]
+struct PathGateState {
+    has_selected_direct: AtomicBool,
+    mobile_offline: AtomicBool,
+    direct_path_lost_override: AtomicBool,
+    last_direct_socket_addr: Mutex<Option<SocketAddr>>,
+    selected_direct_path_id: Mutex<Option<PathId>>,
+}
+
+impl PathGateState {
+    fn new(mobile_offline: bool) -> Self {
+        Self {
+            has_selected_direct: AtomicBool::new(false),
+            mobile_offline: AtomicBool::new(mobile_offline),
+            direct_path_lost_override: AtomicBool::new(false),
+            last_direct_socket_addr: Mutex::new(None),
+            selected_direct_path_id: Mutex::new(None),
+        }
+    }
+
+    fn refresh_from_paths(&self, paths: &PathList<'_>, counters: &GateCounters) -> bool {
+        let mut selected_direct_id: Option<PathId> = None;
+        let mut any_direct_addr: Option<SocketAddr> = None;
+
+        for path in paths.iter() {
+            if path.is_ip() {
+                if let TransportAddr::Ip(sock) = path.remote_addr()
+                    && (path.is_selected() || any_direct_addr.is_none())
+                {
+                    any_direct_addr = Some(*sock);
+                }
+                if path.is_selected() {
+                    selected_direct_id = Some(path.id());
+                }
+            }
+        }
+
+        let is_direct = selected_direct_id.is_some();
+        let prev = self.has_selected_direct.swap(is_direct, Ordering::AcqRel);
+        if prev != is_direct {
+            counters
+                .direct_path_transitions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        *self
+            .selected_direct_path_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = selected_direct_id;
+        if let Some(addr) = any_direct_addr {
+            *self
+                .last_direct_socket_addr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(addr);
+        }
+        is_direct
+    }
+
+    fn is_direct_allowed(&self) -> bool {
+        self.has_selected_direct.load(Ordering::Acquire)
+            && !self.mobile_offline.load(Ordering::Acquire)
+            && !self.direct_path_lost_override.load(Ordering::Acquire)
+    }
+
+    fn selected_direct_path_id(&self) -> Option<PathId> {
+        if !self.is_direct_allowed() {
+            return None;
+        }
+        *self
+            .selected_direct_path_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct AbortGuard {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AbortGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+#[derive(Debug)]
+struct SessionInner {
+    conn: Connection,
+    local_id: IrohEndpointId,
+    role: SessionRole,
+    relay_configured: bool,
+    media_relay_policy: MediaRelayPolicy,
+    clipboard_relay_policy: ClipboardRelayPolicy,
+    grant_verified: AtomicBool,
+    verified_grant: Mutex<Option<SessionGrant>>,
+    path_gate: Arc<PathGateState>,
+    counters: Arc<GateCounters>,
+    low_rate_limiter: Mutex<LowRateLimiter>,
+}
+
+/// Active `iroh 1.6` peer session implementing [`TransportSession`].
+///
+/// Enforces:
+/// 1. Mandatory 1-RTT post-handshake [`SessionGrant`] before any application data flows.
+/// 2. Live direct-UDP path tracking (`conn.paths()` / `conn.paths_stream()`) gating video
+///    datagrams under [`MediaRelayPolicy`].
+/// 3. Hard no-relay enforcement for `-10` bulk clipboard streams under [`ClipboardRelayPolicy`].
+#[derive(Clone, Debug)]
+pub struct IrohSession {
+    inner: Arc<SessionInner>,
+}
+
+impl IrohSession {
+    pub(crate) fn from_connection(
+        conn: Connection,
+        local_id: IrohEndpointId,
+        role: SessionRole,
+        relay_configured: bool,
+        media_relay_policy: MediaRelayPolicy,
+        clipboard_relay_policy: ClipboardRelayPolicy,
+        mobile_offline: bool,
+    ) -> Self {
+        let path_gate = Arc::new(PathGateState::new(mobile_offline));
+        let counters = Arc::new(GateCounters::default());
+        path_gate.refresh_from_paths(&conn.paths(), &counters);
+
+        // Spawn reactive path-watcher task subscribed to `conn.paths_stream()`.
+        // Exits automatically when the connection closes.
+        let watch_conn = conn.clone();
+        let watch_gate = Arc::clone(&path_gate);
+        let watch_counters = Arc::clone(&counters);
+        tokio::spawn(async move {
+            let mut stream = watch_conn.paths_stream();
+            loop {
+                let is_direct = watch_gate.refresh_from_paths(&watch_conn.paths(), &watch_counters);
+                if is_direct {
+                    if stream
+                        .wait_none(|p| p.is_ip() && p.is_selected())
+                        .await
+                        .is_none()
+                    {
+                        break;
+                    }
+                } else if stream
+                    .wait_any(|p| p.is_ip() && p.is_selected())
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
+            }
+            watch_gate
+                .has_selected_direct
+                .store(false, Ordering::Release);
+        });
+
+        Self {
+            inner: Arc::new(SessionInner {
+                conn,
+                local_id,
+                role,
+                relay_configured,
+                media_relay_policy,
+                clipboard_relay_policy,
+                grant_verified: AtomicBool::new(false),
+                verified_grant: Mutex::new(None),
+                path_gate,
+                counters,
+                low_rate_limiter: Mutex::new(LowRateLimiter::default()),
+            }),
+        }
+    }
+
+    /// Role bound to this session (`SessionRole::Input` for `VO` or `SessionRole::Media` for `VI`).
+    #[must_use]
+    pub fn role(&self) -> SessionRole {
+        self.inner.role
+    }
+
+    /// Ed25519 [`IrohEndpointId`] of the remote peer authenticated during the TLS 1.3 handshake.
+    #[must_use]
+    pub fn remote_endpoint_id(&self) -> IrohEndpointId {
+        IrohEndpointId::from_iroh(self.inner.conn.remote_id())
+    }
+
+    /// Negotiated ALPN protocol bytes (`b"plugged-in-vo/2"` or `b"plugged-in-vi/2"`).
+    #[must_use]
+    pub fn alpn(&self) -> Vec<u8> {
+        self.inner.conn.alpn().to_vec()
+    }
+
+    /// Negotiated TLS 1.3 key exchange group (expected: [`rustls::NamedGroup::X25519MLKEM768`]).
+    #[must_use]
+    pub fn negotiated_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        negotiated_key_exchange_group(&self.inner.conn)
+    }
+
+    /// Returns `true` when the parent endpoint was configured with a custom relay transport.
+    #[must_use]
+    pub fn has_relay_transport(&self) -> bool {
+        self.inner.relay_configured
+    }
+
+    /// Returns `true` once the mandatory post-handshake [`SessionGrant`] exchange succeeded.
+    #[must_use]
+    pub fn is_grant_verified(&self) -> bool {
+        self.inner.grant_verified.load(Ordering::Acquire)
+    }
+
+    /// Return the verified [`SessionGrant`], if already bound.
+    #[must_use]
+    pub fn verified_grant(&self) -> Option<SessionGrant> {
+        self.inner
+            .verified_grant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Complete the client/initiator side of the mandatory post-handshake [`SessionGrant`] bind.
+    pub async fn exchange_post_handshake_grant(
+        &self,
+        session_binding_token: &str,
+        now_unix_secs: u64,
+        expires_at_unix_secs: u64,
+    ) -> Result<SessionGrant, TransportError> {
+        let grant = exchange_grant_client(
+            &self.inner.conn,
+            self.inner.local_id,
+            self.inner.role,
+            session_binding_token,
+            now_unix_secs,
+            expires_at_unix_secs,
+        )
+        .await?;
+        *self
+            .inner
+            .verified_grant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grant.clone());
+        self.inner.grant_verified.store(true, Ordering::Release);
+        Ok(grant)
+    }
+
+    /// Complete the server/acceptor side of the mandatory post-handshake [`SessionGrant`] bind.
+    pub async fn verify_post_handshake_grant(
+        &self,
+        expected_token: &str,
+        expected_peer: Option<IrohEndpointId>,
+        now_unix_secs: u64,
+    ) -> Result<SessionGrant, TransportError> {
+        let grant = verify_grant_server(
+            &self.inner.conn,
+            self.inner.local_id,
+            self.inner.role,
+            expected_token,
+            expected_peer,
+            now_unix_secs,
+        )
+        .await?;
+        *self
+            .inner
+            .verified_grant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grant.clone());
+        self.inner.grant_verified.store(true, Ordering::Release);
+        Ok(grant)
+    }
+
+    /// Returns `true` when an active direct UDP IP path is currently selected (and neither
+    /// mobile offline nor simulated direct-path loss is active).
+    #[must_use]
+    pub fn has_active_direct_path(&self) -> bool {
+        self.inner
+            .path_gate
+            .refresh_from_paths(&self.inner.conn.paths(), &self.inner.counters);
+        self.inner.path_gate.is_direct_allowed()
+    }
+
+    /// Live snapshot of media/clipboard/grant gate counters.
+    #[must_use]
+    pub fn gate_stats(&self) -> SessionGateStats {
+        self.inner.counters.snapshot()
+    }
+
+    /// Force or clear a simulated direct-path loss (e.g. relay-only state during failover
+    /// or deterministic exit-gate testing) without closing the session.
+    pub fn set_direct_path_lost(&self, lost: bool) {
+        self.inner
+            .path_gate
+            .direct_path_lost_override
+            .store(lost, Ordering::Release);
+    }
+
+    pub(crate) fn set_mobile_offline(&self, offline: bool) {
+        self.inner
+            .path_gate
+            .mobile_offline
+            .store(offline, Ordering::Release);
+    }
+
+    fn require_grant_verified(&self) -> Result<(), TransportError> {
+        if !self.is_grant_verified() {
+            self.inner
+                .counters
+                .pre_grant_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(TransportError::Identity(
+                "session grant not verified: pre-grant / 0-RTT traffic rejected".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Send a media datagram with explicit direct-path gating per [`MediaRelayPolicy`].
+    ///
+    /// Under the default [`MediaRelayPolicy::DirectOnlyPause`], returns
+    /// `Ok(MediaDatagramOutcome::PausedNoDirectPath)` whenever no direct UDP path is active,
+    /// without terminating the session or disrupting `VO` input/control.
+    pub fn send_media_datagram(&self, payload: Bytes) -> Result<MediaDatagramOutcome, TransportError> {
+        self.require_grant_verified()?;
+        if self.has_active_direct_path() {
+            send_datagram_checked(&self.inner.conn, payload)?;
+            self.inner
+                .counters
+                .media_direct_sent
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(MediaDatagramOutcome::SentDirect);
+        }
+
+        if self.inner.path_gate.mobile_offline.load(Ordering::Acquire) {
+            self.inner
+                .counters
+                .media_paused_no_direct_path
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(MediaDatagramOutcome::PausedNoDirectPath);
+        }
+
+        match self.inner.media_relay_policy {
+            MediaRelayPolicy::DirectOnlyPause => {
+                self.inner
+                    .counters
+                    .media_paused_no_direct_path
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(MediaDatagramOutcome::PausedNoDirectPath)
+            }
+            MediaRelayPolicy::ExplicitLowRateFallback {
+                max_bitrate_bps,
+                max_fps,
+            } => {
+                if !self.inner.relay_configured {
+                    self.inner
+                        .counters
+                        .media_paused_no_direct_path
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(MediaDatagramOutcome::PausedNoDirectPath);
+                }
+                let admitted = self
+                    .inner
+                    .low_rate_limiter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .admit(payload.len(), max_bitrate_bps, max_fps);
+                if !admitted {
+                    self.inner
+                        .counters
+                        .media_paused_no_direct_path
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(MediaDatagramOutcome::PausedNoDirectPath);
+                }
+                send_datagram_checked(&self.inner.conn, payload)?;
+                self.inner
+                    .counters
+                    .media_relay_low_rate_sent
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(MediaDatagramOutcome::SentRelayLowRate {
+                    max_bitrate_bps,
+                    max_fps,
+                })
+            }
+        }
+    }
+
+    fn verify_clipboard_admission(&self) -> Result<PathId, TransportError> {
+        self.require_grant_verified()?;
+        self.inner
+            .path_gate
+            .refresh_from_paths(&self.inner.conn.paths(), &self.inner.counters);
+
+        match self.inner.clipboard_relay_policy {
+            ClipboardRelayPolicy::HardNoRelay => {
+                if self.inner.relay_configured {
+                    self.inner
+                        .counters
+                        .clipboard_blocked_no_direct_path
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(TransportError::Config(
+                        "restricted clipboard refused under HardNoRelay policy: endpoint has relay transport attached; use a relay-disabled (IrohRelayConfig::Disabled) endpoint"
+                            .into(),
+                    ));
+                }
+                let Some(path_id) = self.inner.path_gate.selected_direct_path_id() else {
+                    self.inner
+                        .counters
+                        .clipboard_blocked_no_direct_path
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(TransportError::Config(
+                        "restricted clipboard refused under HardNoRelay policy: no active direct IP path"
+                            .into(),
+                    ));
+                };
+                Ok(path_id)
+            }
+            ClipboardRelayPolicy::SoftDirectSticky => {
+                let Some(path_id) = self.inner.path_gate.selected_direct_path_id() else {
+                    self.inner
+                        .counters
+                        .clipboard_blocked_no_direct_path
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(TransportError::Config(
+                        "clipboard paused under SoftDirectSticky policy: no active direct IP path"
+                            .into(),
+                    ));
+                };
+                Ok(path_id)
+            }
+        }
+    }
+
+    /// Send a low-priority (`-10`) bulk clipboard transfer paced by `yielder`, enforcing
+    /// [`ClipboardRelayPolicy`] before opening any stream or writing any bytes.
+    pub async fn send_clipboard_bulk_paced(
+        &self,
+        offer_id: u64,
+        mime_type: &str,
+        data: &[u8],
+        yielder: &mut PerPathBulkYielder,
+    ) -> Result<BulkTransferStats, TransportError> {
+        let initial_direct_path = self.verify_clipboard_admission()?;
+        let header = encode_bulk_header(offer_id, mime_type, data.len())?;
+        let started = Instant::now();
+
+        let mut stream = self
+            .inner
+            .conn
+            .open_uni()
+            .await
+            .map_err(connection_error_to_transport)?;
+        let _ = stream.set_priority(-10);
+
+        // Pin stream to the verified direct IP path BEFORE writing a single byte.
+        let _affinity_guard = if self.inner.clipboard_relay_policy
+            == ClipboardRelayPolicy::SoftDirectSticky
+        {
+            stream
+                .set_affinity(StreamAffinity::Sticky(initial_direct_path))
+                .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
+
+            let watch_conn = self.inner.conn.clone();
+            let watch_stream = stream.clone();
+            let watch_gate = Arc::clone(&self.inner.path_gate);
+            let handle = tokio::spawn(async move {
+                let mut current_direct = initial_direct_path;
+                let mut paths_watcher = watch_conn.paths_stream();
+                while let Some(paths) = paths_watcher.wait_closed(current_direct).await {
+                    if let Some(next_ip) = paths
+                        .iter()
+                        .find(|p| p.is_ip() && !watch_gate.direct_path_lost_override.load(Ordering::Acquire))
+                    {
+                        current_direct = next_ip.id();
+                        if watch_stream
+                            .set_affinity(StreamAffinity::Sticky(current_direct))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        if watch_stream.set_affinity(StreamAffinity::Block).is_err() {
+                            break;
+                        }
+                        let Some(recovered) = paths_watcher.wait_any(|p| p.is_ip()).await else {
+                            break;
+                        };
+                        current_direct = recovered.id();
+                        if watch_stream
+                            .set_affinity(StreamAffinity::Sticky(current_direct))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+            Some(AbortGuard { handle })
+        } else {
+            stream
+                .set_affinity(StreamAffinity::Sticky(initial_direct_path))
+                .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
+            None
+        };
+
+        stream
+            .write_all(&header)
+            .await
+            .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
+
+        let mut transfer = BulkTransferStats::default();
+        let mut offset = 0usize;
+        while offset < data.len() {
+            if !self.has_active_direct_path() {
+                let _ = stream.set_affinity(StreamAffinity::Block);
+                let _ = stream.reset(1u32.into());
+                self.inner
+                    .counters
+                    .clipboard_blocked_no_direct_path
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(TransportError::Config(
+                    "clipboard transfer aborted: direct IP path lost mid-stream (zero relay spill)"
+                        .into(),
+                ));
+            }
+
+            let decision = yielder.decide_next_chunk(
+                yielder.now_us(),
+                &self.stats(),
+                self.datagram_send_buffer_space(),
+                None,
+            );
+            if !decision.yield_delay.is_zero() {
+                tokio::time::sleep(decision.yield_delay).await;
+            }
+            let end = offset
+                .saturating_add(decision.chunk_bytes.max(1))
+                .min(data.len());
+            let chunk = &data[offset..end];
+            stream
+                .write_all(chunk)
+                .await
+                .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
+            yielder.record_chunk_sent(chunk.len(), &decision);
+            transfer.record_chunk(chunk.len(), &decision);
+            offset = end;
+        }
+
+        stream
+            .finish()
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        transfer.duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.inner
+            .counters
+            .clipboard_direct_transfers
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(transfer)
+    }
+}
+
+impl TransportSession for IrohSession {
+    fn remote_addr(&self) -> SocketAddr {
+        let paths = self.inner.conn.paths();
+        for path in paths.iter() {
+            if path.is_selected()
+                && let TransportAddr::Ip(addr) = path.remote_addr()
+            {
+                return *addr;
+            }
+        }
+        for path in paths.iter() {
+            if let TransportAddr::Ip(addr) = path.remote_addr() {
+                return *addr;
+            }
+        }
+        self.inner
+            .path_gate
+            .last_direct_socket_addr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+    }
+
+    fn rtt(&self) -> Duration {
+        let paths = self.inner.conn.paths();
+        paths
+            .iter()
+            .find(|p| p.is_selected())
+            .or_else(|| paths.iter().next())
+            .map_or(Duration::ZERO, |p| p.rtt())
+    }
+
+    fn max_datagram_size(&self) -> Option<usize> {
+        self.inner.conn.max_datagram_size()
+    }
+
+    fn datagram_send_buffer_space(&self) -> usize {
+        self.inner.conn.datagram_send_buffer_space()
+    }
+
+    fn stats(&self) -> TransportStats {
+        let raw = self.inner.conn.stats();
+        let paths = self.inner.conn.paths();
+        let selected_path = paths
+            .iter()
+            .find(|p| p.is_selected())
+            .or_else(|| paths.iter().next())
+            .map(|p| p.stats());
+
+        let path_stats = match selected_path {
+            Some(ps) => TransportPathStats {
+                rtt: ps.rtt,
+                cwnd: ps.cwnd,
+                congestion_events: ps.congestion_events,
+                lost_packets: raw.lost_packets,
+                lost_bytes: raw.lost_bytes,
+                sent_packets: raw.sent_packets,
+                current_mtu: ps.current_mtu,
+            },
+            None => TransportPathStats {
+                lost_packets: raw.lost_packets,
+                lost_bytes: raw.lost_bytes,
+                sent_packets: raw.sent_packets,
+                ..TransportPathStats::default()
+            },
+        };
+
+        TransportStats {
+            path: path_stats,
+            udp_tx: TransportUdpStats {
+                datagrams: raw.udp_tx.datagrams,
+                bytes: raw.udp_tx.bytes,
+            },
+            udp_rx: TransportUdpStats {
+                datagrams: raw.udp_rx.datagrams,
+                bytes: raw.udp_rx.bytes,
+            },
+            network_path: self.network_path(),
+        }
+    }
+
+    fn network_path(&self) -> NetworkPath {
+        if self.inner.path_gate.mobile_offline.load(Ordering::Acquire) {
+            return NetworkPath::Unavailable;
+        }
+        if self
+            .inner
+            .path_gate
+            .direct_path_lost_override
+            .load(Ordering::Acquire)
+        {
+            return if self.inner.relay_configured {
+                NetworkPath::TailscaleDerp {
+                    region: "iroh-custom-relay".into(),
+                }
+            } else {
+                NetworkPath::Unavailable
+            };
+        }
+
+        let paths = self.inner.conn.paths();
+        if let Some(selected) = paths.iter().find(|p| p.is_selected()) {
+            match selected.remote_addr() {
+                TransportAddr::Ip(sock) => {
+                    if PathKind::classify_ip(sock.ip()) == PathKind::Tailscale {
+                        NetworkPath::TailscaleDirect
+                    } else {
+                        NetworkPath::DirectLan
+                    }
+                }
+                TransportAddr::Relay(url) => NetworkPath::TailscaleDerp {
+                    region: format!("iroh-relay:{url}"),
+                },
+                _ => NetworkPath::Idle,
+            }
+        } else if paths.is_empty() {
+            NetworkPath::Unavailable
+        } else {
+            NetworkPath::Idle
+        }
+    }
+
+    fn send_raw_datagram(&self, payload: Bytes) -> Result<(), TransportError> {
+        match self.inner.role {
+            SessionRole::Media => self.send_media_datagram(payload).map(|_| ()),
+            SessionRole::Input => {
+                self.require_grant_verified()?;
+                send_datagram_checked(&self.inner.conn, payload)
+            }
+        }
+    }
+
+    fn recv_raw_datagram(&self) -> impl Future<Output = Result<Bytes, TransportError>> + Send {
+        let this = self.clone();
+        async move {
+            this.require_grant_verified()?;
+            this.inner
+                .conn
+                .read_datagram()
+                .await
+                .map_err(connection_error_to_transport)
+        }
+    }
+
+    fn send_input_datagram(&self, event: &InputEvent) -> Result<(), TransportError> {
+        self.require_grant_verified()?;
+        let mut buf = [0u8; INPUT_EVENT_WIRE_LEN];
+        event.encode(&mut buf);
+        send_datagram_checked(&self.inner.conn, Bytes::copy_from_slice(&buf))
+    }
+
+    fn recv_input_datagram(
+        &self,
+    ) -> impl Future<Output = Result<InputEvent, TransportError>> + Send {
+        let this = self.clone();
+        async move {
+            this.require_grant_verified()?;
+            let bytes = this
+                .inner
+                .conn
+                .read_datagram()
+                .await
+                .map_err(connection_error_to_transport)?;
+            InputEvent::decode(&bytes).ok_or(TransportError::InvalidDatagram)
+        }
+    }
+
+    async fn send_control(&self, msg: &ControlMessage) -> Result<(), TransportError> {
+        self.require_grant_verified()?;
+        let mut stream = self
+            .inner
+            .conn
+            .open_uni()
+            .await
+            .map_err(connection_error_to_transport)?;
+        let _ = stream.set_priority(10);
+        let payload = msg.to_bytes()?;
+        stream
+            .write_all(&payload)
+            .await
+            .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
+        stream
+            .finish()
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        Ok(())
+    }
+
+    fn recv_control(&self) -> impl Future<Output = Result<ControlMessage, TransportError>> + Send {
+        let this = self.clone();
+        async move {
+            this.require_grant_verified()?;
+            let mut stream = this
+                .inner
+                .conn
+                .accept_uni()
+                .await
+                .map_err(connection_error_to_transport)?;
+            if stream.is_0rtt() {
+                this.inner
+                    .counters
+                    .zero_rtt_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(TransportError::Identity(
+                    "0-RTT early data rejected on control stream".into(),
+                ));
+            }
+            let payload = stream
+                .read_to_end(256 * 1024)
+                .await
+                .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+            Ok(ControlMessage::from_bytes(&payload)?)
+        }
+    }
+
+    async fn send_clipboard_bulk(
+        &self,
+        offer_id: u64,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<(), TransportError> {
+        let mut yielder = PerPathBulkYielder::new(BulkYieldPolicy::default());
+        self.send_clipboard_bulk_paced(offer_id, mime_type, data, &mut yielder)
+            .await
+            .map(|_| ())
+    }
+
+    fn send_clipboard_bulk_paced<'a>(
+        &'a self,
+        offer_id: u64,
+        mime_type: &'a str,
+        data: &'a [u8],
+        yielder: &'a mut PerPathBulkYielder,
+    ) -> impl Future<Output = Result<BulkTransferStats, TransportError>> + Send + 'a {
+        IrohSession::send_clipboard_bulk_paced(self, offer_id, mime_type, data, yielder)
+    }
+
+    fn recv_clipboard_bulk(
+        &self,
+    ) -> impl Future<Output = Result<(u64, String, Vec<u8>), TransportError>> + Send {
+        let this = self.clone();
+        async move {
+            this.require_grant_verified()?;
+            let mut stream = this
+                .inner
+                .conn
+                .accept_uni()
+                .await
+                .map_err(connection_error_to_transport)?;
+            if stream.is_0rtt() {
+                this.inner
+                    .counters
+                    .zero_rtt_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(TransportError::Identity(
+                    "0-RTT early data rejected on clipboard bulk stream".into(),
+                ));
+            }
+            let (offer_id, mime, data_len) = read_bulk_header(&mut stream).await?;
+            let mut data = vec![0u8; data_len];
+            stream
+                .read_exact(&mut data)
+                .await
+                .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+            Ok((offer_id, mime, data))
+        }
+    }
+
+    fn close(&self) {
+        self.inner.conn.close(0u32.into(), b"bye");
+    }
+
+    fn closed(&self) -> impl Future<Output = ()> + Send {
+        let conn = self.inner.conn.clone();
+        async move {
+            let _ = conn.closed().await;
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.conn.close_reason().is_some()
+    }
+}
+
+pub(crate) fn connection_error_to_transport(err: ConnectionError) -> TransportError {
+    let rebind_candidate = matches!(
+        err,
+        ConnectionError::TimedOut | ConnectionError::Reset | ConnectionError::LocallyClosed
+    );
+    TransportError::Connection(ConnectionFailure::new(err.to_string(), rebind_candidate))
+}
+
+fn send_datagram_checked(conn: &Connection, payload: Bytes) -> Result<(), TransportError> {
+    let attempted = payload.len();
+    conn.send_datagram(payload).map_err(|err| match err {
+        SendDatagramError::TooLarge => TransportError::OversizedDatagram {
+            attempted,
+            max_allowed: conn.max_datagram_size(),
+        },
+        SendDatagramError::ConnectionLost(conn_err) => connection_error_to_transport(conn_err),
+        other => TransportError::Datagram(DatagramSendFailure::new(other.to_string())),
+    })
+}
+
+/// `[offer_id: u64 LE][mime_len: u32 LE][mime][data_len: u32 LE]`.
+fn encode_bulk_header(
+    offer_id: u64,
+    mime_type: &str,
+    data_len: usize,
+) -> Result<Vec<u8>, TransportError> {
+    let mime_bytes = mime_type.as_bytes();
+    let mime_len = u32::try_from(mime_bytes.len())
+        .map_err(|_| TransportError::Config("clipboard mime_type exceeds u32".into()))?;
+    let data_len = u32::try_from(data_len)
+        .map_err(|_| TransportError::Config("clipboard payload exceeds u32 length".into()))?;
+    let mut header = Vec::with_capacity(16 + mime_bytes.len());
+    header.extend_from_slice(&offer_id.to_le_bytes());
+    header.extend_from_slice(&mime_len.to_le_bytes());
+    header.extend_from_slice(mime_bytes);
+    header.extend_from_slice(&data_len.to_le_bytes());
+    Ok(header)
+}
+
+async fn read_bulk_header(stream: &mut RecvStream) -> Result<(u64, String, usize), TransportError> {
+    let mut head = [0u8; 12];
+    stream
+        .read_exact(&mut head)
+        .await
+        .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+    let mut offer_bytes = [0u8; 8];
+    offer_bytes.copy_from_slice(&head[0..8]);
+    let mut mime_len_bytes = [0u8; 4];
+    mime_len_bytes.copy_from_slice(&head[8..12]);
+    let offer_id = u64::from_le_bytes(offer_bytes);
+    let mime_len = u32::from_le_bytes(mime_len_bytes) as usize;
+    if mime_len > MAX_CLIPBOARD_MIME_BYTES {
+        return Err(TransportError::Config("clipboard mime_type > 256B".into()));
+    }
+    let mut mime_buf = vec![0u8; mime_len];
+    stream
+        .read_exact(&mut mime_buf)
+        .await
+        .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+    let mime = String::from_utf8(mime_buf)
+        .map_err(|e| TransportError::Config(format!("invalid clipboard mime utf8: {e}")))?;
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+    let data_len = u32::from_le_bytes(len_buf) as usize;
+    if data_len > MAX_CLIPBOARD_BYTES {
+        return Err(TransportError::Config(
+            "clipboard payload exceeds 32 MiB cap".into(),
+        ));
+    }
+    Ok((offer_id, mime, data_len))
+}

@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+plugged-in-protocol = { path = "../plugged-in-protocol" }
+
 [lints]
 workspace = true

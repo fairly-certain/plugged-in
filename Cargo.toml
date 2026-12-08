@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/plugged-in-protocol",
     "crates/plugged-in-transport",
+    "crates/plugged-in-transport-iroh",
     "crates/plugged-in-platform",
     "crates/plugged-in-media",
     "crates/plugged-in-core",
@@ -33,6 +34,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11.19", default-features = false }
 quinn-udp = { version = "0.5.16", default-features = false }
+iroh = { version = "1.6", default-features = false, features = ["tls-aws-lc-rs"] }
+noq-proto = { version = "1.6", default-features = false, features = ["rustls-aws-lc-rs"] }
+url = { version = "2", features = ["serde"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs"] }
 sha2 = "0.10"
 bytes = "1"

@@ -1,0 +1,588 @@
+//! Sovereign configuration, validated relay policy, dual-leg tickets, and privacy
+//! policies for `plugged-in-transport-iroh`.
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+
+use plugged_in_protocol::{
+    DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, is_valid_session_binding_token,
+};
+use plugged_in_transport::{NodeId, PathKind, SessionRole, TransportError};
+use serde::{Deserialize, Serialize};
+use url::Url;
+use zeroize::Zeroizing;
+
+/// Dedicated ALPN for the `SessionRole::Input` (`VO`) iroh endpoint.
+pub const ALPN_VO: &[u8] = b"plugged-in-vo/2";
+
+/// Dedicated ALPN for the `SessionRole::Media` (`VI`) iroh endpoint.
+pub const ALPN_VI: &[u8] = b"plugged-in-vi/2";
+
+/// Current version for [`IrohPeerTicket`].
+pub const IROH_TICKET_VERSION: u8 = 2;
+
+/// Minimum allowed bitrate for [`MediaRelayPolicy::ExplicitLowRateFallback`] (1 Mbps).
+pub const LOW_RATE_RELAY_MIN_BITRATE_BPS: u32 = 1_000_000;
+
+/// Maximum allowed bitrate for [`MediaRelayPolicy::ExplicitLowRateFallback`] (2 Mbps).
+pub const LOW_RATE_RELAY_MAX_BITRATE_BPS: u32 = 2_000_000;
+
+/// Maximum allowed frame rate for [`MediaRelayPolicy::ExplicitLowRateFallback`] (30 fps).
+pub const LOW_RATE_RELAY_MAX_FPS: u8 = 30;
+
+/// Forbidden public Number 0 / iroh infrastructure domain suffixes.
+///
+/// `plugged-in-transport-iroh` is strictly sovereign (`Builder::empty()`): traffic to
+/// public `*.relay.iroh.network`, `*.iroh.link`, `*.iroh.network`, or `*.n0.computer`
+/// infrastructure is unconditionally rejected.
+const FORBIDDEN_PUBLIC_N0_DOMAINS: &[&str] = &[
+    "relay.iroh.network",
+    "iroh.network",
+    "iroh.link",
+    "n0.computer",
+];
+
+/// Return the canonical ALPN bytes for a [`SessionRole`].
+#[must_use]
+pub const fn alpn_for_role(role: SessionRole) -> &'static [u8] {
+    match role {
+        SessionRole::Input => ALPN_VO,
+        SessionRole::Media => ALPN_VI,
+    }
+}
+
+/// Crate-owned 32-byte Ed25519 `iroh` endpoint identifier (`PI-PQC-003`).
+///
+/// Wraps the raw 32-byte Ed25519 public key without leaking `iroh::*` types across the
+/// public API boundary.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IrohEndpointId(pub [u8; 32]);
+
+impl IrohEndpointId {
+    /// Construct from a 32-byte Ed25519 public key.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the raw 32-byte Ed25519 public key.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Encode all 32 bytes as 64 lowercase ASCII hex digits.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        let mut out = String::with_capacity(64);
+        for b in self.0 {
+            use fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    /// Decode a 64-character ASCII hex string into an [`IrohEndpointId`].
+    pub fn from_hex(hex: &str) -> Result<Self, TransportError> {
+        let node = NodeId::from_hex(hex)?;
+        Ok(Self(node.0))
+    }
+
+    /// Project this 32-byte identifier into a [`NodeId`] for [`plugged_in_transport::TransportEndpoint`].
+    #[must_use]
+    pub const fn to_node_id(&self) -> NodeId {
+        NodeId(self.0)
+    }
+
+    /// Recover an [`IrohEndpointId`] from a [`NodeId`] produced by [`Self::to_node_id`].
+    #[must_use]
+    pub const fn from_node_id(node_id: NodeId) -> Self {
+        Self(node_id.0)
+    }
+
+    pub(crate) fn from_iroh(id: iroh::EndpointId) -> Self {
+        Self(*id.as_bytes())
+    }
+
+    pub(crate) fn to_iroh(self) -> Result<iroh::EndpointId, TransportError> {
+        iroh::EndpointId::from_bytes(&self.0)
+            .map_err(|e| TransportError::Identity(format!("invalid Ed25519 iroh EndpointId: {e}")))
+    }
+}
+
+impl fmt::Debug for IrohEndpointId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IrohEndpointId(")?;
+        for b in &self.0[..8] {
+            write!(f, "{b:02x}")?;
+        }
+        write!(f, ")")
+    }
+}
+
+impl fmt::Display for IrohEndpointId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in &self.0[..8] {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Zeroized 32-byte Ed25519 secret key for an [`crate::IrohEndpoint`].
+#[derive(Clone)]
+pub struct IrohSecretKey {
+    bytes: Zeroizing<[u8; 32]>,
+}
+
+impl IrohSecretKey {
+    /// Generate a fresh random Ed25519 secret key using the OS CSPRNG.
+    #[must_use]
+    pub fn generate() -> Self {
+        let mut raw = Zeroizing::new([0u8; 32]);
+        rand::fill(&mut *raw);
+        Self { bytes: raw }
+    }
+
+    /// Construct from 32 secret key bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self {
+            bytes: Zeroizing::new(bytes),
+        }
+    }
+
+    /// Derive the public [`IrohEndpointId`] for this secret key.
+    #[must_use]
+    pub fn endpoint_id(&self) -> IrohEndpointId {
+        IrohEndpointId::from_iroh(self.to_iroh().public())
+    }
+
+    pub(crate) fn to_iroh(&self) -> iroh::SecretKey {
+        iroh::SecretKey::from_bytes(&self.bytes)
+    }
+}
+
+impl fmt::Debug for IrohSecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IrohSecretKey")
+            .field("endpoint_id", &self.endpoint_id())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Operator/user-configured relay policy for [`crate::IrohEndpoint`].
+///
+/// Defaults to [`Self::Disabled`] (zero relay connections; pure direct UDP / hole-punching).
+/// Public Number 0 relay infrastructure (`*.relay.iroh.network`, `*.iroh.link`) is never
+/// permitted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrohRelayConfig {
+    /// Default: no relay transport is attached to the endpoint (`RelayMode::Disabled`).
+    #[default]
+    Disabled,
+    /// Explicitly configured self-hosted / operator relay URLs (validated to reject all
+    /// public `*.relay.iroh.network`, `*.iroh.link`, and `*.n0.computer` domains).
+    Custom(Vec<String>),
+}
+
+impl IrohRelayConfig {
+    /// Returns `true` when at least one custom relay URL is configured.
+    #[must_use]
+    pub fn is_relay_enabled(&self) -> bool {
+        matches!(self, Self::Custom(urls) if !urls.is_empty())
+    }
+
+    /// Validate all configured relay URLs without constructing an endpoint.
+    pub fn validate(&self) -> Result<(), TransportError> {
+        let _ = self.to_iroh_relay_mode()?;
+        Ok(())
+    }
+
+    pub(crate) fn to_iroh_relay_mode(&self) -> Result<iroh::RelayMode, TransportError> {
+        match self {
+            Self::Disabled => Ok(iroh::RelayMode::Disabled),
+            Self::Custom(urls) => {
+                if urls.is_empty() {
+                    return Err(TransportError::Config(
+                        "IrohRelayConfig::Custom requires at least one sovereign relay URL".into(),
+                    ));
+                }
+                let mut parsed = Vec::with_capacity(urls.len());
+                for raw in urls {
+                    parsed.push(validate_sovereign_relay_url(raw)?);
+                }
+                Ok(iroh::RelayMode::Custom(iroh::RelayMap::from_iter(parsed)))
+            }
+        }
+    }
+}
+
+/// Returns `true` if `host` belongs to forbidden public Number 0 / `iroh` infrastructure.
+#[must_use]
+pub fn is_forbidden_public_n0_host(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    FORBIDDEN_PUBLIC_N0_DOMAINS.iter().any(|suffix| {
+        normalized == *suffix || normalized.ends_with(&format!(".{suffix}"))
+    })
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// Validate a sovereign relay URL string, rejecting public `*.relay.iroh.network` /
+/// `*.iroh.link` / `*.n0.computer` domains and non-loopback plaintext HTTP.
+pub fn validate_sovereign_relay_url_str(raw: &str) -> Result<String, TransportError> {
+    let url = validate_sovereign_relay_url(raw)?;
+    Ok(url.to_string())
+}
+
+pub(crate) fn validate_sovereign_relay_url(raw: &str) -> Result<iroh::RelayUrl, TransportError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TransportError::Config("relay URL must not be empty".into()));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| TransportError::Config(format!("invalid relay URL '{trimmed}': {e}")))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(&parsed) => {}
+        "http" => {
+            return Err(TransportError::Config(format!(
+                "insecure http:// relay URL '{trimmed}' is only permitted for loopback hosts"
+            )));
+        }
+        other => {
+            return Err(TransportError::Config(format!(
+                "unsupported relay URL scheme '{other}' in '{trimmed}' (expected https://)"
+            )));
+        }
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        TransportError::Config(format!("relay URL '{trimmed}' is missing a host"))
+    })?;
+    if is_forbidden_public_n0_host(host) {
+        return Err(TransportError::Config(format!(
+            "forbidden public N0 relay domain '{host}' in '{trimmed}': sovereign operator relay or Disabled required"
+        )));
+    }
+    if parsed.username() != "" || parsed.password().is_some() {
+        return Err(TransportError::Config(
+            "relay URL must not embed credentials".into(),
+        ));
+    }
+    let relay_url: iroh::RelayUrl = parsed.into();
+    Ok(relay_url)
+}
+
+/// Policy governing RFC 9221 video datagrams on [`SessionRole::Media`] connections
+/// when no direct UDP path is currently active (`IROH-AND-TRANSPORT-MODERNIZATION.md` §5.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaRelayPolicy {
+    /// Default: immediately pause/gate video datagrams whenever no direct UDP path is
+    /// selected, without terminating the session or disrupting `VO` input/control.
+    /// Resumes automatically as soon as a direct UDP path returns.
+    #[default]
+    DirectOnlyPause,
+    /// Explicitly user-opted low-rate fallback over an operator-configured custom relay,
+    /// strictly clamped to `1–2 Mbps` and `<= 30 fps`.
+    ExplicitLowRateFallback {
+        max_bitrate_bps: u32,
+        max_fps: u8,
+    },
+}
+
+impl MediaRelayPolicy {
+    /// Construct an [`Self::ExplicitLowRateFallback`] clamped to `1–2 Mbps` and `1–30 fps`.
+    #[must_use]
+    pub const fn explicit_low_rate_fallback(max_bitrate_bps: u32, max_fps: u8) -> Self {
+        let clamped_bitrate = if max_bitrate_bps < LOW_RATE_RELAY_MIN_BITRATE_BPS {
+            LOW_RATE_RELAY_MIN_BITRATE_BPS
+        } else if max_bitrate_bps > LOW_RATE_RELAY_MAX_BITRATE_BPS {
+            LOW_RATE_RELAY_MAX_BITRATE_BPS
+        } else {
+            max_bitrate_bps
+        };
+        let clamped_fps = if max_fps == 0 {
+            1
+        } else if max_fps > LOW_RATE_RELAY_MAX_FPS {
+            LOW_RATE_RELAY_MAX_FPS
+        } else {
+            max_fps
+        };
+        Self::ExplicitLowRateFallback {
+            max_bitrate_bps: clamped_bitrate,
+            max_fps: clamped_fps,
+        }
+    }
+}
+
+/// Policy governing `-10` bulk clipboard streams (`IROH-AND-TRANSPORT-MODERNIZATION.md` §5.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardRelayPolicy {
+    /// Default for restricted privacy policies: requires a **relay-disabled** transport
+    /// instance (`IrohRelayConfig::Disabled`) AND an active direct IP path before opening
+    /// any bulk clipboard stream. Refuses immediately whenever any relay transport is
+    /// attached or no direct path is verified, eliminating any fallback race for queued bytes.
+    #[default]
+    HardNoRelay,
+    /// Soft cost-control policy: pins `-10` bulk streams to an active direct IP path with
+    /// `StreamAffinity::Sticky(direct_path_id)` and switches to `StreamAffinity::Block` on
+    /// direct-path loss so queued bytes pause rather than spilling onto a relay.
+    SoftDirectSticky,
+}
+
+/// Authenticated out-of-band pairing ticket / Seat offer for a dual `VO` + `VI` iroh pair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrohPeerTicket {
+    /// Wire ticket schema version (must equal [`IROH_TICKET_VERSION`] = `2`).
+    pub version: u8,
+    /// Ed25519 identity of the peer's `SessionRole::Input` (`VO`, `plugged-in-vo/2`) endpoint.
+    pub vo_endpoint_id: IrohEndpointId,
+    /// Ed25519 identity of the peer's `SessionRole::Media` (`VI`, `plugged-in-vi/2`) endpoint.
+    pub vi_endpoint_id: IrohEndpointId,
+    /// Direct UDP socket candidates for the `VO` endpoint.
+    pub vo_direct_addrs: Vec<SocketAddr>,
+    /// Direct UDP socket candidates for the `VI` endpoint.
+    pub vi_direct_addrs: Vec<SocketAddr>,
+    /// Optional operator-configured sovereign relay URL (must never be public N0).
+    pub relay_url: Option<String>,
+    /// Single-use 16-byte (32-hex) session binding token exchanged post-handshake.
+    pub session_binding_token: String,
+    /// Unix epoch seconds after which this ticket is rejected fail-closed.
+    pub expires_at_unix_secs: u64,
+}
+
+impl IrohPeerTicket {
+    /// Validate ticket structure, dual-endpoint split, expiry, token format, and relay sovereignty.
+    pub fn validate(&self, now_unix_secs: u64) -> Result<(), TransportError> {
+        if self.version != IROH_TICKET_VERSION {
+            return Err(TransportError::Config(format!(
+                "unsupported IrohPeerTicket version {} (expected {IROH_TICKET_VERSION})",
+                self.version
+            )));
+        }
+        if self.vo_endpoint_id == self.vi_endpoint_id {
+            return Err(TransportError::Config(
+                "VO and VI endpoints must use distinct iroh::Endpoints (Invariant #1)".into(),
+            ));
+        }
+        if now_unix_secs >= self.expires_at_unix_secs {
+            return Err(TransportError::Identity(format!(
+                "IrohPeerTicket expired at {} (now={now_unix_secs})",
+                self.expires_at_unix_secs
+            )));
+        }
+        if !is_valid_session_binding_token(&self.session_binding_token) {
+            return Err(TransportError::Identity(
+                "invalid session_binding_token (expected 32 hex chars)".into(),
+            ));
+        }
+        if let Some(relay) = &self.relay_url {
+            let _ = validate_sovereign_relay_url(relay)?;
+        }
+        if self.vo_direct_addrs.is_empty() && self.relay_url.is_none() {
+            return Err(TransportError::Config(
+                "IrohPeerTicket has no VO direct addresses and no sovereign relay URL".into(),
+            ));
+        }
+        if self.vi_direct_addrs.is_empty() && self.relay_url.is_none() {
+            return Err(TransportError::Config(
+                "IrohPeerTicket has no VI direct addresses and no sovereign relay URL".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check that all direct addresses on both legs are loopback-only (useful for offline tests).
+    #[must_use]
+    pub fn is_loopback_only(&self) -> bool {
+        let all_loopback = |addrs: &[SocketAddr]| addrs.iter().all(|a| is_loopback_ip(a.ip()));
+        all_loopback(&self.vo_direct_addrs) && all_loopback(&self.vi_direct_addrs)
+    }
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+/// Configuration for binding one single-role [`crate::IrohEndpoint`].
+#[derive(Clone, Debug)]
+pub struct IrohEndpointConfig {
+    /// Mandatory single role (`SessionRole::Input` for `VO` or `SessionRole::Media` for `VI`).
+    pub role: SessionRole,
+    /// MTU / RTT tuning profile (`DirectLan` vs `Tailscale`).
+    pub path_kind: PathKind,
+    /// Sovereign relay configuration (default: [`IrohRelayConfig::Disabled`]).
+    pub relay_config: IrohRelayConfig,
+    /// Explicit local UDP bind addresses. When non-empty, replaces default wildcard binds
+    /// (e.g. `vec!["127.0.0.1:0".parse().unwrap()]` for loopback-only tests).
+    pub bind_addrs: Vec<SocketAddr>,
+    /// Optional caller-supplied secret key; generated fresh when `None`.
+    pub secret_key: Option<IrohSecretKey>,
+    /// Policy gating RFC 9221 video datagrams when no direct UDP path is selected.
+    pub media_relay_policy: MediaRelayPolicy,
+    /// Policy gating `-10` bulk clipboard streams.
+    pub clipboard_relay_policy: ClipboardRelayPolicy,
+    /// Opt-in UPnP/PCP/NAT-PMP portmapper probing (default: `false`).
+    pub enable_portmapper: bool,
+    /// Debounce window for mobile network callbacks (default: `75 ms`).
+    pub mobile_debounce_ms: u64,
+}
+
+impl IrohEndpointConfig {
+    /// Create a default sovereign configuration for `role` with relays disabled,
+    /// portmapper disabled, `DirectOnlyPause` media gating, and `HardNoRelay` clipboard gating.
+    #[must_use]
+    pub fn new(role: SessionRole) -> Self {
+        Self {
+            role,
+            path_kind: PathKind::DirectLan,
+            relay_config: IrohRelayConfig::Disabled,
+            bind_addrs: Vec::new(),
+            secret_key: None,
+            media_relay_policy: MediaRelayPolicy::DirectOnlyPause,
+            clipboard_relay_policy: ClipboardRelayPolicy::HardNoRelay,
+            enable_portmapper: false,
+            mobile_debounce_ms: DEFAULT_MOBILE_REBIND_DEBOUNCE_MS,
+        }
+    }
+
+    #[must_use]
+    pub fn with_path_kind(mut self, path_kind: PathKind) -> Self {
+        self.path_kind = path_kind;
+        self
+    }
+
+    #[must_use]
+    pub fn with_relay_config(mut self, relay_config: IrohRelayConfig) -> Self {
+        self.relay_config = relay_config;
+        self
+    }
+
+    #[must_use]
+    pub fn with_bind_addrs(mut self, bind_addrs: Vec<SocketAddr>) -> Self {
+        self.bind_addrs = bind_addrs;
+        self
+    }
+
+    #[must_use]
+    pub fn with_secret_key(mut self, secret_key: IrohSecretKey) -> Self {
+        self.secret_key = Some(secret_key);
+        self
+    }
+
+    #[must_use]
+    pub fn with_media_relay_policy(mut self, policy: MediaRelayPolicy) -> Self {
+        self.media_relay_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub fn with_clipboard_relay_policy(mut self, policy: ClipboardRelayPolicy) -> Self {
+        self.clipboard_relay_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub fn with_mobile_debounce_ms(mut self, debounce_ms: u64) -> Self {
+        self.mobile_debounce_ms = debounce_ms;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_validator_rejects_public_n0_domains_and_allows_sovereign_urls() {
+        for bad in [
+            "https://use1-1.relay.iroh.network",
+            "https://euw1-1.relay.iroh.network/",
+            "https://RELAY.IROH.NETWORK.",
+            "https://dns.iroh.link",
+            "https://iroh.link",
+            "https://staging.n0.computer",
+            "http://relay.example.com",
+            "ftp://relay.example.com",
+            "",
+        ] {
+            assert!(
+                validate_sovereign_relay_url_str(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        for good in [
+            "https://relay.fairlycertain.internal",
+            "https://relay.example.org:8443",
+            "http://127.0.0.1:43210",
+            "http://[::1]:43210",
+            "http://localhost:43210",
+        ] {
+            assert!(
+                validate_sovereign_relay_url_str(good).is_ok(),
+                "expected acceptance for {good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_low_rate_fallback_clamps_to_spec_bounds() {
+        assert_eq!(
+            MediaRelayPolicy::explicit_low_rate_fallback(100_000, 0),
+            MediaRelayPolicy::ExplicitLowRateFallback {
+                max_bitrate_bps: 1_000_000,
+                max_fps: 1,
+            }
+        );
+        assert_eq!(
+            MediaRelayPolicy::explicit_low_rate_fallback(10_000_000, 120),
+            MediaRelayPolicy::ExplicitLowRateFallback {
+                max_bitrate_bps: 2_000_000,
+                max_fps: 30,
+            }
+        );
+    }
+
+    #[test]
+    fn ticket_validation_rejects_merged_vo_vi_and_expiry() {
+        let vo = IrohSecretKey::generate().endpoint_id();
+        let vi = IrohSecretKey::generate().endpoint_id();
+        let addr: SocketAddr = "127.0.0.1:40000".parse().expect("addr");
+        let valid = IrohPeerTicket {
+            version: IROH_TICKET_VERSION,
+            vo_endpoint_id: vo,
+            vi_endpoint_id: vi,
+            vo_direct_addrs: vec![addr],
+            vi_direct_addrs: vec![addr],
+            relay_url: None,
+            session_binding_token: "0123456789abcdef0123456789abcdef".into(),
+            expires_at_unix_secs: 200,
+        };
+        assert!(valid.validate(100).is_ok());
+        assert!(valid.validate(200).is_err());
+
+        let merged = IrohPeerTicket {
+            vi_endpoint_id: vo,
+            ..valid.clone()
+        };
+        assert!(merged.validate(100).is_err());
+
+        let n0_relay = IrohPeerTicket {
+            relay_url: Some("https://use1-1.relay.iroh.network".into()),
+            ..valid
+        };
+        assert!(n0_relay.validate(100).is_err());
+    }
+}

@@ -302,7 +302,7 @@ pub struct BulkTransferStats {
 
 impl BulkTransferStats {
     /// Fold one sent chunk into the transfer summary.
-    pub(crate) fn record_chunk(&mut self, bytes: usize, decision: &BulkChunkDecision) {
+    pub fn record_chunk(&mut self, bytes: usize, decision: &BulkChunkDecision) {
         self.bytes_sent = self.bytes_sent.saturating_add(bytes as u64);
         self.min_chunk_bytes = if self.chunks_sent == 0 {
             decision.chunk_bytes

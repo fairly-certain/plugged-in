@@ -189,7 +189,7 @@ pub struct ConnectFailure {
 }
 
 impl ConnectFailure {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -217,7 +217,7 @@ pub struct ConnectionFailure {
 }
 
 impl ConnectionFailure {
-    pub(crate) fn new(message: impl Into<String>, rebind_candidate: bool) -> Self {
+    pub fn new(message: impl Into<String>, rebind_candidate: bool) -> Self {
         Self {
             message: message.into(),
             rebind_candidate,
@@ -265,7 +265,7 @@ pub struct DatagramSendFailure {
 }
 
 impl DatagramSendFailure {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -292,7 +292,7 @@ pub struct StreamWriteFailure {
 }
 
 impl StreamWriteFailure {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -319,7 +319,7 @@ pub struct StreamReadFailure {
 }
 
 impl StreamReadFailure {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }

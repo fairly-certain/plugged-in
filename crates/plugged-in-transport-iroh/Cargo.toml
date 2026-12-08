@@ -1,0 +1,43 @@
+[package]
+name = "plugged-in-transport-iroh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional standalone sovereign WAN and mobile iroh 1.6 transport backend for plugged-in (never linked by default desktop builds)"
+
+[features]
+default = []
+# Strictly opt-in UPnP/PCP/NAT-PMP gateway probing (default OFF).
+portmapper = ["iroh/portmapper"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+bytes.workspace = true
+iroh.workspace = true
+noq-proto.workspace = true
+plugged-in-protocol = { path = "../plugged-in-protocol" }
+plugged-in-transport = { path = "../plugged-in-transport" }
+postcard.workspace = true
+rand.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+plugged-in-uniffi = { path = "../plugged-in-uniffi" }
+
+[package.metadata.cargo_check_external_types]
+allowed_external_types = [
+    "bytes::*",
+    "plugged_in_protocol::*",
+    "plugged_in_transport::*",
+    "rustls::*",
+]

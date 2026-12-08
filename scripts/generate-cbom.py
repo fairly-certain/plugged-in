@@ -329,6 +329,11 @@ RPK_MARKERS = (
 NOQ_USE_RE = re.compile(r"\bnoq(?:_proto)?::|\bextern\s+crate\s+noq\b")
 MULTIPATH_RE = re.compile(r"multipath", re.I)
 EARLY_DATA_DISABLED = "max_early_data_size = 0"
+IROH_EARLY_DATA_DISABLED_MARKERS = (
+    EARLY_DATA_DISABLED,
+    "max_tls_tickets(0)",
+    "is_0rtt()",
+)
 
 
 def read_rust_sources(root: pathlib.Path, rel_dirs: tuple[str, ...]) -> dict[str, str]:
@@ -521,7 +526,8 @@ def detect_crypto_assets(
     # 1c. iroh QUIC transport + its classical Ed25519 EndpointId identity
     if iroh_ref:
         iroh_kem_files = files_with(iroh_src, ("X25519MLKEM768",))
-        iroh_cfg_files = sorted(set(iroh_kem_files) | set(files_with(iroh_src, (EARLY_DATA_DISABLED,))))
+        iroh_early_files = files_with(iroh_src, IROH_EARLY_DATA_DISABLED_MARKERS)
+        iroh_cfg_files = sorted(set(iroh_kem_files) | set(iroh_early_files))
         # Honest status: if iroh source exists but never selects the hybrid group, it is classical.
         iroh_pqc = hybrid_or_classical if (iroh_kem_files or not iroh_src) else "classical-wave2"
         add(
@@ -529,7 +535,7 @@ def detect_crypto_assets(
                 "crypto:quic-tls13-iroh",
                 "QUIC v1 via iroh (RFC 9000 / TLS 1.3"
                 + (", X25519MLKEM768" if iroh_kem_files else "")
-                + (", 0-RTT disabled" if files_with(iroh_src, (EARLY_DATA_DISABLED,)) else "")
+                + (", 0-RTT disabled" if iroh_early_files else "")
                 + ")",
                 "protocol",
                 iroh_pqc,
@@ -1040,6 +1046,57 @@ _SELF_TEST_CASES: list[dict[str, Any]] = [
         },
         "tls_locs": [
             "crates/plugged-in-transport/src/identity.rs",
+            "crates/plugged-in-transport/src/quic.rs",
+        ],
+    },
+    {
+        "name": "e: quinn + iroh 1.6.0 + noq 1.6.0 + ed25519-dalek 3.0.0 + ML-DSA-65 RPK + PI-PQC-003 (W4-05)",
+        "crates": {
+            "quinn": "0.11.12",
+            "iroh": "1.6.0",
+            "noq": "1.6.0",
+            "noq-proto": "1.6.0",
+            "ed25519-dalek": "3.0.0",
+            "rustls": "0.23.48",
+            "aws-lc-rs": "1.19.0",
+        },
+        "sources": {
+            "crates/plugged-in-transport/src/quic.rs": (
+                "use quinn::Endpoint;\n"
+                "use rustls::server::AlwaysResolvesServerRawPublicKeys;\n"
+                "fn tls() { server_tls.max_early_data_size = 0;\n"
+                "  let _ = rustls::NamedGroup::X25519MLKEM768;\n"
+                "  let _ = rustls::SignatureScheme::ML_DSA_65;\n"
+                "  let _ = verifier.requires_raw_public_keys(); }\n"
+            ),
+            "crates/plugged-in-transport-iroh/src/crypto.rs": (
+                "use rustls::crypto::aws_lc_rs::kx_group;\n"
+                "fn pq() { let _ = kx_group::X25519MLKEM768; }\n"
+            ),
+            "crates/plugged-in-transport-iroh/src/endpoint.rs": (
+                "fn bind() { let _ = Builder::empty().max_tls_tickets(0); }\n"
+            ),
+            "crates/plugged-in-transport-iroh/src/grant.rs": (
+                "fn check(r: &RecvStream) -> bool { !r.is_0rtt() }\n"
+            ),
+        },
+        "expect": {
+            "crypto:tls13-x25519mlkem768-rustls": ("configured", "hybrid-pqc", ["aws-lc-rs"]),
+            "crypto:kem-x25519mlkem768-aws-lc": ("configured", "hybrid-pqc", ["aws-lc-rs"]),
+            "crypto:quic-tls13-plugged-in": ("configured", "hybrid-pqc", ["quinn"]),
+            "crypto:quic-tls13-noq": ("supported", "hybrid-pqc", ["noq", "noq-proto"]),
+            "crypto:quic-tls13-iroh": ("configured", "hybrid-pqc", ["iroh"]),
+            "crypto:identity-ed25519-iroh": ("configured", "classical-wave2", ["ed25519-dalek", "iroh"]),
+            "crypto:sig-ed25519-dalek": ("supported", "classical-wave2", ["ed25519-dalek"]),
+            "crypto:sig-mldsa65-rustls": ("configured", "post-quantum", ["aws-lc-rs", "rustls"]),
+            "crypto:rpk-rfc7250-spki-mldsa65": ("configured", "post-quantum", ["aws-lc-rs", "rustls"]),
+        },
+        "names": {
+            "crypto:quic-tls13-iroh": "QUIC v1 via iroh (RFC 9000 / TLS 1.3, X25519MLKEM768, 0-RTT disabled)",
+            "crypto:identity-ed25519-iroh": "Ed25519 iroh EndpointId (classical peer identity)",
+        },
+        "tls_locs": [
+            "crates/plugged-in-transport-iroh/src/crypto.rs",
             "crates/plugged-in-transport/src/quic.rs",
         ],
     },

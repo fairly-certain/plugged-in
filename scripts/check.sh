@@ -9,6 +9,8 @@ grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-protocol/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-core/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-session/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-transport/src/lib.rs
+grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-transport-iroh/src/lib.rs
+grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-uniffi/src/lib.rs
 # Offline public-API leak guard (no quinn/noq/iroh/tokio types in transport/protocol/lean-core signatures)
 python3 scripts/check-external-types.py
 if cargo tree -p plugged-in-core --edges normal | grep -Eq '\b(wgpu|winit|rune)\b'; then
@@ -19,8 +21,12 @@ if cargo tree -p plugged-in-core --no-default-features --edges normal | grep -Eq
   echo "FAIL: plugged-in-core --no-default-features must stay lightweight (no quinn/tokio/wgpu/rune)" >&2
   exit 1
 fi
-if cargo tree -p plugged-in-session --edges normal | grep -Eq '\b(wgpu|winit|rune)\b'; then
-  echo "FAIL: plugged-in-session must stay UI/GPU-framework-agnostic (no wgpu/winit/rune)" >&2
+if cargo tree -p plugged-in-session --edges normal | grep -Eq '\b(wgpu|winit|rune|iroh)\b'; then
+  echo "FAIL: plugged-in-session must stay UI/GPU/iroh-agnostic (no wgpu/winit/rune/iroh)" >&2
+  exit 1
+fi
+if cargo tree -p plugged-in-transport -p plugged-in-core -p plugged-in-wgpu -p plugged-in-uniffi --edges normal | grep -Eq '\biroh v'; then
+  echo "FAIL: default desktop/core/transport/uniffi crates must never depend on iroh" >&2
   exit 1
 fi
 # Ensure no non-test code in crates/ uses `seq = 0` for ReleaseAll or skips epoch fencing
