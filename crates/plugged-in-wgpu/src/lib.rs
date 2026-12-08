@@ -518,6 +518,7 @@ pub struct HeadlessVideoRenderer {
     queue: wgpu::Queue,
     adapter_name: String,
     backend_name: String,
+    target_format: wgpu::TextureFormat,
     nv12: Nv12Renderer,
     target_dims: (u32, u32),
     target_tex: Option<wgpu::Texture>,
@@ -527,8 +528,24 @@ pub struct HeadlessVideoRenderer {
 }
 
 impl HeadlessVideoRenderer {
-    /// Initialize a headless GPU device (Metal on macOS, Vulkan on Linux) with no window.
+    /// Initialize a headless GPU device (Metal on macOS, Vulkan on Linux) with no window,
+    /// rendering into `Rgba8Unorm`.
     pub async fn new() -> Result<Self, WgpuMediaError> {
+        Self::new_with_format(wgpu::TextureFormat::Rgba8Unorm).await
+    }
+
+    /// Initialize a headless GPU device rendering directly into `Bgra8Unorm` so callers targeting
+    /// BGRA8 surfaces (e.g. Rune `NativeSurface`) skip the per-frame CPU RGBA→BGRA pixel swap.
+    pub async fn new_bgra() -> Result<Self, WgpuMediaError> {
+        Self::new_with_format(wgpu::TextureFormat::Bgra8Unorm).await
+    }
+
+    /// Initialize a headless GPU device targeting an explicit 4-byte packed color format
+    /// (e.g. `Rgba8Unorm` for oracle verification or `Bgra8Unorm` for direct Rune BGRA upload
+    /// without a CPU RGBA↔BGRA channel swap).
+    pub async fn new_with_format(
+        target_format: wgpu::TextureFormat,
+    ) -> Result<Self, WgpuMediaError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -560,13 +577,14 @@ impl HeadlessVideoRenderer {
             .await
             .map_err(|e| WgpuMediaError::RequestDevice(e.to_string()))?;
 
-        let nv12 = Nv12Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let nv12 = Nv12Renderer::new(&device, target_format);
 
         Ok(Self {
             device,
             queue,
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
+            target_format,
             nv12,
             target_dims: (0, 0),
             target_tex: None,
@@ -584,12 +602,16 @@ impl HeadlessVideoRenderer {
         &self.backend_name
     }
 
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.target_format
+    }
+
     fn ensure_target(&mut self, width: u32, height: u32) {
         if self.target_dims == (width, height) && self.target_tex.is_some() {
             return;
         }
         let target_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("plugged-in-headless-rgba-target"),
+            label: Some("plugged-in-headless-target"),
             size: wgpu::Extent3d {
                 width,
                 height,
@@ -598,7 +620,7 @@ impl HeadlessVideoRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: self.target_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -655,9 +677,9 @@ impl HeadlessVideoRenderer {
         })
     }
 
-    /// Read the most recently rendered offscreen `Rgba8Unorm` frame back to CPU RGBA8 bytes
-    /// (for barcode verification, PSNR/SSIM oracle checks, and PNG visual dumps).
-    pub fn readback_rgba(&self) -> Result<Vec<u8>, WgpuMediaError> {
+    /// Read the most recently rendered offscreen frame back to CPU in the renderer's native
+    /// `target_format` (packed 4 bytes/pixel, e.g. `Rgba8Unorm` or `Bgra8Unorm`).
+    pub fn readback_bytes(&self) -> Result<Vec<u8>, WgpuMediaError> {
         let (width, height) = self.target_dims;
         let tex = self.target_tex.as_ref().expect("render_frame called first");
         let buf = self.readback_buf.as_ref().expect("readback buffer");
@@ -700,16 +722,22 @@ impl HeadlessVideoRenderer {
             .map_err(|e| WgpuMediaError::BufferMap(format!("{e:?}")))?;
         let row_bytes = (width * 4) as usize;
         let stride = self.padded_bytes_per_row as usize;
-        let mut rgba = vec![0u8; row_bytes * height as usize];
+        let mut pixels = vec![0u8; row_bytes * height as usize];
         for row in 0..height as usize {
             let src_start = row * stride;
             let dst_start = row * row_bytes;
-            rgba[dst_start..dst_start + row_bytes]
+            pixels[dst_start..dst_start + row_bytes]
                 .copy_from_slice(&mapped[src_start..src_start + row_bytes]);
         }
         drop(mapped);
         buf.unmap();
-        Ok(rgba)
+        Ok(pixels)
+    }
+
+    /// Read the most recently rendered offscreen `Rgba8Unorm` frame back to CPU RGBA8 bytes
+    /// (for barcode verification, PSNR/SSIM oracle checks, and PNG visual dumps).
+    pub fn readback_rgba(&self) -> Result<Vec<u8>, WgpuMediaError> {
+        self.readback_bytes()
     }
 }
 
@@ -796,6 +824,51 @@ mod tests {
         assert!(
             report.max_colorbar_err <= 4,
             "GPU P422_10 color bar err too high: {}",
+            report.max_colorbar_err
+        );
+    }
+
+    #[test]
+    fn headless_wgpu_bgra8_target_matches_bt709_oracle_without_cpu_swap() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new_with_format(
+                wgpu::TextureFormat::Bgra8Unorm,
+            ))
+            .expect("init headless wgpu BGRA8 renderer");
+        assert_eq!(renderer.target_format(), wgpu::TextureFormat::Bgra8Unorm);
+
+        let (nv12, ref_rgba) = generate_test_card(640, 360, 0x3579);
+        let frame = VideoFrame {
+            frame_id: 0x3579,
+            width: 640,
+            height: 360,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12),
+        };
+
+        let timing = renderer.render_frame(&frame).expect("render NV12 to BGRA8");
+        let mut bgra = renderer.readback_bytes().expect("readback BGRA8");
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        let report = verify_rendered_rgba(&ref_rgba, &bgra, 640, 360, 0x3579);
+        assert!(report.barcode_ok, "GPU BGRA8 barcode mismatch: {report:?}");
+        assert!(
+            report.psnr_db > 36.0,
+            "GPU BGRA8 PSNR too low: {:.2} dB (timing={timing:?})",
+            report.psnr_db
+        );
+        assert!(
+            report.max_colorbar_err <= 4,
+            "GPU BGRA8 color bar err too high: {}",
             report.max_colorbar_err
         );
     }

@@ -125,6 +125,7 @@ pub(crate) async fn send_encoded_frame_sliced<S: TransportSession>(
     }
     for slice in pending {
         let wait_deadline = Instant::now() + SLICE_BACKPRESSURE_WAIT;
+        let mut yielded = false;
         while session.datagram_send_buffer_space() < slice.len() + SEND_BUFFER_HEADROOM {
             if session.is_closed() {
                 return Err(FrameSendError::Disconnected);
@@ -132,7 +133,12 @@ pub(crate) async fn send_encoded_frame_sliced<S: TransportSession>(
             if Instant::now() >= wait_deadline {
                 return Err(FrameSendError::Backpressure);
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            if !yielded {
+                yielded = true;
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_micros(250)).await;
+            }
         }
         if let Err(e) = session.send_raw_datagram(slice) {
             return Err(classify_send_error(session, &e));

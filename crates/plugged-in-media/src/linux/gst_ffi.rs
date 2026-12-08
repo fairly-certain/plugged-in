@@ -75,6 +75,7 @@ pub struct GstMapInfo {
 }
 
 pub const GST_MAP_READ: c_int = 1;
+pub const GST_MAP_WRITE: c_int = 2;
 pub const GST_PAD_PROBE_TYPE_BUFFER: c_uint = 1 << 4;
 pub const GST_PAD_PROBE_OK: c_int = 1;
 

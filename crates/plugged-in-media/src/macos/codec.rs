@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 
 use crate::apple::codec::{
     CfGuard, cf_number_f64, cf_number_i32, cf_number_i64, cv_pixel_format_for, new_cf_dict,
@@ -275,6 +275,11 @@ pub struct MacHevcEncoder {
     data_rate_limits_initial_status: Option<ffi::OSStatus>,
     data_rate_limits_last_status: Option<ffi::OSStatus>,
 }
+
+// SAFETY: `VTCompressionSessionRef` and its pinned `EncodeContext` are accessed exclusively
+// under `&mut self`; moving an idle encoder between threads (e.g. from the one-shot prewarm
+// thread to the dedicated host encoder thread after frame #0 completes) has no concurrent access.
+unsafe impl Send for MacHevcEncoder {}
 
 impl MacHevcEncoder {
     pub fn new(config: EncoderConfig) -> Result<Self, MediaError> {
@@ -724,6 +729,113 @@ impl Drop for MacHevcEncoder {
             }
         }
     }
+}
+
+enum PrewarmEncState {
+    NotStarted,
+    InProgress,
+    Ready(Option<MacHevcEncoder>),
+}
+
+fn prewarm_enc_slot() -> &'static (Mutex<PrewarmEncState>, Condvar) {
+    static SLOT: OnceLock<(Mutex<PrewarmEncState>, Condvar)> = OnceLock::new();
+    SLOT.get_or_init(|| (Mutex::new(PrewarmEncState::NotStarted), Condvar::new()))
+}
+
+impl MacHevcEncoder {
+    /// Take the ready-to-encode 1080p session warmed by [`prewarm_hevc_encoder_service`] if its
+    /// stream geometry/format/rate-limit config matches `config`, avoiding a duplicate
+    /// `VTCompressionSessionCreate` and cold Frame #1 IDR on TTFF; otherwise create a fresh one.
+    pub fn take_prewarmed_or_new(config: EncoderConfig) -> Result<Self, MediaError> {
+        let (lock, cv) = prewarm_enc_slot();
+        let taken = {
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, PrewarmEncState::InProgress) {
+                let (g, _) = cv
+                    .wait_timeout_while(guard, std::time::Duration::from_secs(2), |s| {
+                        matches!(*s, PrewarmEncState::InProgress)
+                    })
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = g;
+            }
+            match &mut *guard {
+                PrewarmEncState::Ready(slot) => {
+                    let matches = slot.as_ref().is_some_and(|enc| {
+                        enc.config.width == config.width
+                            && enc.config.height == config.height
+                            && enc.config.fps == config.fps
+                            && enc.config.codec == config.codec
+                            && enc.config.pixel_format == config.pixel_format
+                            && enc.config.matrix == config.matrix
+                            && enc.config.data_rate_limit_multiplier
+                                == config.data_rate_limit_multiplier
+                    });
+                    if matches { slot.take() } else { None }
+                }
+                _ => None,
+            }
+        };
+        if let Some(mut enc) = taken {
+            let target_kbps = (config.target_bitrate_bps / 1_000).clamp(750, 120_000);
+            if enc.config.target_bitrate_bps != target_kbps.saturating_mul(1_000) {
+                let _ = enc.set_bitrate_kbps(target_kbps);
+            }
+            return Ok(enc);
+        }
+        Self::new(config)
+    }
+}
+
+/// Pre-warm Apple's `VTEncoderXPCService` / hardware HEVC encode service once per process.
+///
+/// The first `VTCompressionSessionCreate` + Frame #1 IDR encode in a macOS process pays ~220 ms
+/// launching `VTEncoderXPCService` and warming the hardware Media Engine. Warming a `1920x1080`
+/// session asynchronously during QUIC handshake/rendezvous and stashing it for
+/// [`MacHevcEncoder::take_prewarmed_or_new`] eliminates both the duplicate session creation and
+/// the cold 1080p Frame #1 IDR penalty off the TTFF critical path.
+pub fn prewarm_hevc_encoder_service() {
+    let (lock, cv) = prewarm_enc_slot();
+    {
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(*guard, PrewarmEncState::NotStarted) {
+            return;
+        }
+        *guard = PrewarmEncState::InProgress;
+    }
+
+    let cfg = EncoderConfig {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        target_bitrate_bps: 20_000_000,
+        codec: VideoCodec::Hevc,
+        pixel_format: PixelFormat::Nv12,
+        matrix: crate::types::ColorMatrix::Bt709Full,
+        data_rate_limit_multiplier: EncoderConfig::default_vt_data_rate_limit_multiplier(),
+    };
+    let warmed = match (
+        MacHevcEncoder::new(cfg),
+        MacPixelBuffer::new_nv12(1920, 1080, crate::types::ColorMatrix::Bt709Full),
+    ) {
+        (Ok(mut enc), Ok(pb)) => {
+            if enc.encode_pixel_buffer(&pb, 0, 0, true).is_ok() {
+                Some(enc)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = PrewarmEncState::Ready(warmed);
+    cv.notify_all();
 }
 
 #[cfg(test)]

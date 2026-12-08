@@ -22,8 +22,14 @@ pub fn prewarm_vaapi_decoder_plugins() {
             return;
         };
         if let Ok(pipeline) = api.parse_launch("h265parse ! vah265dec ! fakesink") {
-            // SAFETY: `pipeline` is an owned `GstPipeline` in `NULL` state from `parse_launch`.
-            unsafe { (api.gst_object_unref)(pipeline) };
+            // SAFETY: `pipeline` is an owned `GstPipeline` from `parse_launch`. Transitioning
+            // `NULL -> READY -> NULL` opens `/dev/dri/renderD128` and executes `vaInitialize()`
+            // asynchronously off the TTFF critical path before releasing the pipeline.
+            unsafe {
+                let _ = (api.gst_element_set_state)(pipeline, GST_STATE_READY);
+                let _ = (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
+                (api.gst_object_unref)(pipeline);
+            }
         }
     });
 }
@@ -43,8 +49,8 @@ use std::time::Duration;
 
 use crate::linux::gst_ffi::{
     GST_CLOCK_TIME_NONE, GST_FLOW_OK, GST_STATE_CHANGE_FAILURE, GST_STATE_NULL, GST_STATE_PLAYING,
-    GstApi, GstBufferHeader, OwnedGstSample, parse_drm_format_caps, propose_video_meta_allocation,
-    wait_dmabuf_read_ready,
+    GST_STATE_READY, GstApi, GstBufferHeader, OwnedGstSample, parse_drm_format_caps,
+    propose_video_meta_allocation, wait_dmabuf_read_ready,
 };
 use crate::now_monotonic_us;
 use crate::types::{

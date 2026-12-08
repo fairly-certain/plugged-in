@@ -13,9 +13,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::linux::gst_ffi::{
-    GST_CLOCK_TIME_NONE, GST_FLOW_OK, GST_MAP_READ, GST_PAD_PROBE_OK, GST_PAD_PROBE_TYPE_BUFFER,
-    GST_STATE_CHANGE_FAILURE, GST_STATE_NULL, GST_STATE_PLAYING, GstApi, GstBufferHeader,
-    GstMapInfo, GstPadProbeInfo,
+    GST_CLOCK_TIME_NONE, GST_FLOW_OK, GST_MAP_READ, GST_MAP_WRITE, GST_PAD_PROBE_OK,
+    GST_PAD_PROBE_TYPE_BUFFER, GST_STATE_CHANGE_FAILURE, GST_STATE_NULL, GST_STATE_PLAYING, GstApi,
+    GstBufferHeader, GstMapInfo, GstPadProbeInfo,
 };
 use crate::now_monotonic_us;
 use crate::types::{EncodedFrame, EncoderConfig, MediaError, Nv12PlanesRef};
@@ -172,7 +172,6 @@ pub struct LinuxVaapiHevcEncoder {
     width: u32,
     height: u32,
     bitrate_kbps: u32,
-    frame_staging: Vec<u8>,
     hw_accelerated: bool,
 }
 
@@ -201,7 +200,9 @@ impl LinuxVaapiHevcEncoder {
 
         let api = GstApi::get().map_err(MediaError::Unavailable)?;
         let bitrate_kbps = (cfg.target_bitrate_bps / 1_000).clamp(750, 120_000);
-        let gop = (cfg.fps.max(30) * 2).min(1024);
+        // Max allowed by `vah265enc`'s `GParamSpecUInt` (`1024`); avoids unforced periodic
+        // 2-second 235 KB IDRs while on-demand `force_keyframe()` still handles instant recovery.
+        let gop = 1024u32;
 
         let colorimetry = match cfg.matrix {
             crate::types::ColorMatrix::Bt709Full => "1:3:5:1",
@@ -460,7 +461,6 @@ impl LinuxVaapiHevcEncoder {
                 MediaError::Unavailable(format!("spawn encoder reader: {e}"))
             })?;
 
-        let frame_bytes = (width as usize * height as usize * 3) / 2;
         Ok(Self {
             api,
             pipeline,
@@ -477,7 +477,6 @@ impl LinuxVaapiHevcEncoder {
             width,
             height,
             bitrate_kbps,
-            frame_staging: vec![0u8; frame_bytes],
             hw_accelerated: true,
         })
     }
@@ -593,26 +592,8 @@ impl LinuxVaapiHevcEncoder {
         let h = self.height as usize;
         let y_bytes = w * h;
         let uv_h = h / 2;
-        if self.frame_staging.len() != y_bytes + w * uv_h {
-            self.frame_staging.resize(y_bytes + w * uv_h, 0);
-        }
-        if planes.y_stride == w && planes.y_plane.len() >= y_bytes {
-            self.frame_staging[..y_bytes].copy_from_slice(&planes.y_plane[..y_bytes]);
-        } else {
-            for row in 0..h {
-                let src = &planes.y_plane[row * planes.y_stride..row * planes.y_stride + w];
-                self.frame_staging[row * w..(row + 1) * w].copy_from_slice(src);
-            }
-        }
-        if planes.uv_stride == w && planes.uv_plane.len() >= w * uv_h {
-            self.frame_staging[y_bytes..].copy_from_slice(&planes.uv_plane[..w * uv_h]);
-        } else {
-            for row in 0..uv_h {
-                let src = &planes.uv_plane[row * planes.uv_stride..row * planes.uv_stride + w];
-                let dst_off = y_bytes + row * w;
-                self.frame_staging[dst_off..dst_off + w].copy_from_slice(src);
-            }
-        }
+        let uv_bytes = w * uv_h;
+        let frame_bytes = y_bytes + uv_bytes;
 
         let pts = (frame_id as u64).saturating_mul(16_666_667);
         if let Ok(mut q) = self.pending_fifo.lock() {
@@ -625,11 +606,12 @@ impl LinuxVaapiHevcEncoder {
             });
         }
 
-        // SAFETY: Allocate a `GstBuffer` for this NV12 frame, copy staged bytes, tag PTS, and push.
+        // SAFETY: Allocate a `GstBuffer` for this NV12 frame, map it write-only to copy Y and UV
+        // directly without an intermediate 3.11 MB staging copy, tag PTS, and push to `appsrc`.
         let flow = unsafe {
             let gbuf = (self.api.gst_buffer_new_allocate)(
                 ptr::null_mut(),
-                self.frame_staging.len(),
+                frame_bytes,
                 ptr::null_mut(),
             );
             if gbuf.is_null() {
@@ -638,12 +620,41 @@ impl LinuxVaapiHevcEncoder {
                 }
                 return Err(MediaError::Unavailable("gst_buffer_new_allocate failed".into()));
             }
-            let _ = (self.api.gst_buffer_fill)(
-                gbuf,
-                0,
-                self.frame_staging.as_ptr().cast(),
-                self.frame_staging.len(),
-            );
+            let mut map: GstMapInfo = std::mem::zeroed();
+            if (self.api.gst_buffer_map)(gbuf, &mut map, GST_MAP_WRITE) == 0
+                || map.data.is_null()
+                || map.size < frame_bytes
+            {
+                if !map.memory.is_null() {
+                    (self.api.gst_buffer_unmap)(gbuf, &mut map);
+                }
+                (self.api.gst_mini_object_unref)(gbuf);
+                if let Ok(mut q) = self.pending_fifo.lock() {
+                    let _ = q.pop_back();
+                }
+                return Err(MediaError::Unavailable(
+                    "gst_buffer_map(WRITE) failed for appsrc NV12".into(),
+                ));
+            }
+            let dst = std::slice::from_raw_parts_mut(map.data, frame_bytes);
+            if planes.y_stride == w && planes.y_plane.len() >= y_bytes {
+                dst[..y_bytes].copy_from_slice(&planes.y_plane[..y_bytes]);
+            } else {
+                for row in 0..h {
+                    let src = &planes.y_plane[row * planes.y_stride..row * planes.y_stride + w];
+                    dst[row * w..(row + 1) * w].copy_from_slice(src);
+                }
+            }
+            if planes.uv_stride == w && planes.uv_plane.len() >= uv_bytes {
+                dst[y_bytes..frame_bytes].copy_from_slice(&planes.uv_plane[..uv_bytes]);
+            } else {
+                for row in 0..uv_h {
+                    let src = &planes.uv_plane[row * planes.uv_stride..row * planes.uv_stride + w];
+                    let dst_off = y_bytes + row * w;
+                    dst[dst_off..dst_off + w].copy_from_slice(src);
+                }
+            }
+            (self.api.gst_buffer_unmap)(gbuf, &mut map);
             let hdr = &mut *gbuf.cast::<GstBufferHeader>();
             hdr.pts = pts;
             hdr.dts = pts;

@@ -1209,7 +1209,24 @@ fn spawn_pinned_decoder_thread(
             let mut anomaly_detector = telemetry::AnomalyDetector::new();
             let mut pending_meta: HashMap<u32, PendingViewerFrameMeta> =
                 HashMap::with_capacity(64);
+            #[cfg(target_os = "linux")]
+            let mut decoder: Option<Box<dyn VideoDecoder>> = {
+                let q_cb = Arc::clone(&queue);
+                decoder_factory
+                    .create(
+                        1920,
+                        1080,
+                        PixelFormat::Nv12,
+                        ColorMatrix::Bt709Full,
+                        Some(Arc::new(move || q_cb.notify_decoder_ready())),
+                    )
+                    .ok()
+            };
+            #[cfg(target_os = "linux")]
+            let mut decoder_dims: Option<(u32, u32)> = decoder.as_ref().map(|_| (1920, 1080));
+            #[cfg(not(target_os = "linux"))]
             let mut decoder: Option<Box<dyn VideoDecoder>> = None;
+            #[cfg(not(target_os = "linux"))]
             let mut decoder_dims: Option<(u32, u32)> = None;
 
             let mut last_decoded_frame: u32 = 0;
@@ -1351,7 +1368,11 @@ fn spawn_pinned_decoder_thread(
 
                 if let Some(DecodeFrameJob { encoded, reasm_us }) = job {
                     let dims = (encoded.width.max(16), encoded.height.max(16));
-                    if decoder.is_none() || decoder_dims != Some(dims) {
+                    let need_recreate = match decoder.as_ref() {
+                        None => true,
+                        Some(d) => decoder_dims != Some(dims) && d.backend_name() != "vaapi-dmabuf",
+                    };
+                    if need_recreate {
                         let q_cb = Arc::clone(&queue);
                         match decoder_factory.create(
                             dims.0,
@@ -1391,6 +1412,8 @@ fn spawn_pinned_decoder_thread(
                                 );
                             }
                         }
+                    } else {
+                        decoder_dims = Some(dims);
                     }
                     if let Some(ref mut dec) = decoder {
                         if pending_meta.len() >= 128 {

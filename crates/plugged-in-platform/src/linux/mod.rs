@@ -19,7 +19,7 @@ pub use remote_desktop::{
     try_query_mutter_displays,
 };
 pub use screencast::{
-    LinuxScreenCastSession, PipeWireStreamInfo, ScreenCastMode, has_persisted_screencast_token,
-    has_persisted_screencast_token_for,
+    LinuxScreenCastSession, PendingLinuxScreenCast, PipeWireStreamInfo, ScreenCastMode,
+    has_persisted_screencast_token, has_persisted_screencast_token_for,
 };
 pub use uinput::LinuxUinputInjector;

@@ -42,7 +42,7 @@ pub(crate) fn run_blocking_host_encoder(
             MacCaptureConfig, MacHevcEncoder, MacPixelBuffer, MacScreenCapturer, MacVirtualDisplay,
             VirtualDisplayConfig,
         };
-        use plugged_in_media::{EncoderConfig, VideoCodec, generate_test_card_with_format};
+        use plugged_in_media::{EncoderConfig, FastTestCardNv12Generator, VideoCodec};
 
         let req_mode = requested_video_mode.unwrap_or(VideoModeRequest {
             width: 1920,
@@ -138,13 +138,14 @@ pub(crate) fn run_blocking_host_encoder(
         };
 
         // Emit frame #0 real-AU warm-up so viewer initializes VT/VA session before frame #1.
-        let (warm_yuv, _) = generate_test_card_with_format(width, height, 0, PixelFormat::Nv12);
+        let mut fast_test_card = FastTestCardNv12Generator::new(width, height);
+        let warm_planes = fast_test_card.render(0);
         if let Ok(mut pb) = MacPixelBuffer::new_with_format(
             width,
             height,
             PixelFormat::Nv12,
             ColorMatrix::Bt709Full,
-        ) && pb.copy_from_nv12(warm_yuv.planes()).is_ok()
+        ) && pb.copy_from_nv12(warm_planes).is_ok()
             && let Ok(warm) = encoder.encode_pixel_buffer(&pb, 0, now_monotonic_us(), true)
             && frame_tx.blocking_send((warm, 8, now_monotonic_us())).is_err()
         {
@@ -233,15 +234,14 @@ pub(crate) fn run_blocking_host_encoder(
                 } else {
                     synth_capture_seq = synth_capture_seq.wrapping_add(1);
                     let cap_ts = now_monotonic_us();
-                    let (yuv, _) =
-                        generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12);
+                    let planes = fast_test_card.render(frame_id);
                     match MacPixelBuffer::new_with_format(
                         width,
                         height,
                         PixelFormat::Nv12,
                         ColorMatrix::Bt709Full,
                     ) {
-                        Ok(mut pb) => match pb.copy_from_nv12(yuv.planes()) {
+                        Ok(mut pb) => match pb.copy_from_nv12(planes) {
                             Ok(()) => Some((
                                 synth_capture_seq,
                                 encoder.encode_pixel_buffer_with_meta(
@@ -315,7 +315,7 @@ pub(crate) fn run_blocking_host_encoder(
     #[cfg(target_os = "linux")]
     {
         use plugged_in_media::linux::{LinuxEncoderSource, LinuxVaapiHevcEncoder};
-        use plugged_in_media::{EncoderConfig, VideoCodec, generate_test_card_with_format};
+        use plugged_in_media::{EncoderConfig, FastTestCardNv12Generator, VideoCodec};
         use plugged_in_platform::linux::{LinuxScreenCastSession, ScreenCastMode};
 
         // Linux cursor sampling always targets the default display.
@@ -411,6 +411,7 @@ pub(crate) fn run_blocking_host_encoder(
             return;
         }
 
+        let mut fast_test_card = (!is_pipewire).then(|| FastTestCardNv12Generator::new(width, height));
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_pw_capture_seq: u64 = 0;
@@ -427,10 +428,12 @@ pub(crate) fn run_blocking_host_encoder(
                 }
                 synth_capture_seq = synth_capture_seq.wrapping_add(1);
                 let cap_ts = now_monotonic_us();
-                let (yuv, _) =
-                    generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12);
+                let planes = fast_test_card
+                    .as_mut()
+                    .expect("fast test card initialized for synthetic mode")
+                    .render(frame_id);
                 Some(encoder.encode_nv12_with_meta(
-                    yuv.planes(),
+                    planes,
                     frame_id,
                     synth_capture_seq,
                     cap_ts,

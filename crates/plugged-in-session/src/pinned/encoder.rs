@@ -119,9 +119,9 @@ fn should_reconfigure_vaapi_vbr_bitrate(
 }
 
 /// Minimum inter-frame interval honored when waking early on fresh host input injection
-/// (caps transient input-driven re-phasing bursts at 120 Hz while steady state stays 60 Hz).
+/// (caps transient input-driven re-phasing bursts at 240 Hz while steady state stays 60 Hz).
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
-const MIN_INPUT_WAKE_INTERVAL: Duration = Duration::from_micros(8_333);
+const MIN_INPUT_WAKE_INTERVAL: Duration = Duration::from_micros(4_166);
 
 /// Sleep out the remainder of `frame_period`, waking early (once `min_wake_interval` has elapsed)
 /// when a fresh `PIIN` input event advances `input_wake` past `observed_input_seq` or `stop_flag`
@@ -181,6 +181,7 @@ pub(super) fn run_pinned_blocking_encoder(
     initial_bitrate_kbps: u32,
     high_entropy_synthetic: bool,
     vt_data_rate_limits_mode: VtDataRateLimitsMode,
+    prestarted_capture: Option<super::host::PrestartedMonitorCapture>,
 ) -> Result<(), String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let tele = telemetry.as_deref();
@@ -197,6 +198,7 @@ pub(super) fn run_pinned_blocking_encoder(
             generate_high_entropy_test_card_with_format,
         };
 
+        let _ = prestarted_capture;
         let _latency_guard = plugged_in_platform::LatencyCriticalGuard::acquire();
         plugged_in_media::apple::elevate_media_thread_qos();
 
@@ -218,6 +220,30 @@ pub(super) fn run_pinned_blocking_encoder(
             .store(initial_bitrate_kbps, Ordering::Release);
 
         let drl_mult = vt_data_rate_limits_mode.resolve();
+        // Overlap synthetic test-card + IOSurface ring setup with any in-flight background
+        // `prewarm_hevc_encoder_service` before taking the warmed 1080p VTCompressionSession.
+        let mut fast_test_card = (source == HostSourceMode::Synthetic && !high_entropy_synthetic)
+            .then(|| FastTestCardNv12Generator::new(width, height));
+        let mut synth_pb_ring = if source == HostSourceMode::Synthetic {
+            Some([
+                MacPixelBuffer::new_with_format(
+                    width,
+                    height,
+                    PixelFormat::Nv12,
+                    ColorMatrix::Bt709Full,
+                )
+                .map_err(|e| format!("macOS synthetic pixel buffer[0] alloc failed: {e}"))?,
+                MacPixelBuffer::new_with_format(
+                    width,
+                    height,
+                    PixelFormat::Nv12,
+                    ColorMatrix::Bt709Full,
+                )
+                .map_err(|e| format!("macOS synthetic pixel buffer[1] alloc failed: {e}"))?,
+            ])
+        } else {
+            None
+        };
         let enc_cfg = EncoderConfig {
             width,
             height,
@@ -228,7 +254,7 @@ pub(super) fn run_pinned_blocking_encoder(
             matrix: ColorMatrix::Bt709Full,
             data_rate_limit_multiplier: drl_mult,
         };
-        let mut encoder = MacHevcEncoder::new(enc_cfg)
+        let mut encoder = MacHevcEncoder::take_prewarmed_or_new(enc_cfg)
             .map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
         stats
             .vt_hw_accel
@@ -302,8 +328,6 @@ pub(super) fn run_pinned_blocking_encoder(
         // Emit real frame #1 directly as the initial IDR instead of an unpresented dummy frame #0
         // so TTFF does not pay for encoding, sending, and discarding a throwaway warm-up AU.
         let mut idle_detector = IdleDetector::new();
-        let mut fast_test_card = (capturer.is_none() && !high_entropy_synthetic)
-            .then(|| FastTestCardNv12Generator::new(width, height));
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_overwritten: u64 = 0;
@@ -414,16 +438,14 @@ pub(super) fn run_pinned_blocking_encoder(
                         let cap_ts = now_monotonic_us();
                         input_seq = last_injected_input_seq.load(Ordering::Acquire);
                         enc_start_us = cap_ts;
-                        let encoded = MacPixelBuffer::new_with_format(
-                            width,
-                            height,
-                            PixelFormat::Nv12,
-                            ColorMatrix::Bt709Full,
-                        )
-                        .and_then(|mut pb| {
-                            pb.copy_from_nv12(planes)?;
+                        let pb = &mut synth_pb_ring
+                            .as_mut()
+                            .expect("synthetic pixel buffer ring initialized")[
+                            (synth_capture_seq as usize) & 1
+                        ];
+                        let encoded = pb.copy_from_nv12(planes).and_then(|()| {
                             encoder.encode_pixel_buffer_with_meta(
-                                &pb,
+                                pb,
                                 frame_id,
                                 synth_capture_seq,
                                 cap_ts,
@@ -494,14 +516,22 @@ pub(super) fn run_pinned_blocking_encoder(
             };
             // Single cursor owner: `EMBEDDED` when embedded in video, `HIDDEN`/`METADATA` only
             // when the `PICR` overlay owns the cursor.
-            let mut sc = LinuxScreenCastSession::start_with_cursor_owner_cancelable(
-                mode,
-                cursor_decision.owner,
-                false,
-                cursor_decision.owner.picr_renders_overlay(),
-                Some(stop_flag.as_ref()),
-            )
-            .map_err(|e| format!("Linux ScreenCast failed: {e}"))?;
+            let mut sc = if mode == ScreenCastMode::Monitor
+                && let Some(pending) = prestarted_capture.and_then(|p| p.into_linux_pending())
+            {
+                pending
+                    .finish(Some(stop_flag.as_ref()))
+                    .map_err(|e| format!("Linux ScreenCast failed: {e}"))?
+            } else {
+                LinuxScreenCastSession::start_with_cursor_owner_cancelable(
+                    mode,
+                    cursor_decision.owner,
+                    false,
+                    cursor_decision.owner.picr_renders_overlay(),
+                    Some(stop_flag.as_ref()),
+                )
+                .map_err(|e| format!("Linux ScreenCast failed: {e}"))?
+            };
             let (sw, sh) = sc.size();
             let node_id = sc.node_id();
             let fd = sc
@@ -740,6 +770,7 @@ pub(super) fn run_pinned_blocking_encoder(
             initial_bitrate_kbps,
             high_entropy_synthetic,
             vt_data_rate_limits_mode,
+            prestarted_capture,
         );
         Err("Host streaming requires macOS or Linux".to_owned())
     }

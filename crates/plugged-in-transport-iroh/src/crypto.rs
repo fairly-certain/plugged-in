@@ -99,8 +99,12 @@ pub(crate) fn build_iroh_transport_config(
             ack.ack_eliciting_threshold(VarInt::from_u32(8));
             ack.max_ack_delay(Some(Duration::from_millis(10)));
             ack.reordering_threshold(VarInt::from_u32(0));
+            let media_send_buf = match path {
+                PathKind::DirectLan => 128 * 1024,
+                PathKind::Tailscale => 48 * 1024,
+            };
             builder
-                .datagram_send_buffer_size(48 * 1024)
+                .datagram_send_buffer_size(media_send_buf)
                 .packet_threshold(24)
                 .time_threshold(1.75)
                 .ack_frequency_config(Some(ack))

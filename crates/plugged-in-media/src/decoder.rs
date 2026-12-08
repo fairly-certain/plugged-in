@@ -226,6 +226,7 @@ impl LinuxVaapiDecoderAdapter {
         if let Some(ref cb) = notify {
             dec = dec.with_on_frame(Arc::clone(cb));
         }
+        let _ = dec.prewarm();
         Ok(Self {
             inner: dec,
             width,
@@ -351,10 +352,23 @@ pub fn prewarm_platform_decoder_async() {
     }
 }
 
-/// Trigger one-shot asynchronous warmup of platform hardware encoder plugins (Linux GStreamer
-/// `vapostproc`/`vah265enc` VA display registry) in `NULL` state so cold-start latency overlaps
-/// with QUIC handshake and rendezvous rather than stalling Frame #1 TTFF.
+/// Trigger one-shot asynchronous warmup of platform hardware encoder services (macOS
+/// `VTEncoderXPCService` 64×64 IDR prewarm; Linux GStreamer `vapostproc`/`vah265enc` VA display
+/// registry in `NULL` state) so cold-start latency overlaps with QUIC handshake and rendezvous
+/// rather than stalling Frame #1 TTFF.
 pub fn prewarm_platform_encoder_async() {
+    #[cfg(target_os = "macos")]
+    {
+        static SPAWNED: std::sync::Once = std::sync::Once::new();
+        SPAWNED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("pi-vt-enc-prewarm".into())
+                .spawn(|| {
+                    crate::apple::elevate_media_thread_qos();
+                    crate::macos::codec::prewarm_hevc_encoder_service();
+                });
+        });
+    }
     #[cfg(target_os = "linux")]
     {
         static SPAWNED: std::sync::Once = std::sync::Once::new();

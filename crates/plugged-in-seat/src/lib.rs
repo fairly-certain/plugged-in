@@ -39,9 +39,9 @@ use plugged_in_protocol::{
 };
 use plugged_in_session::{
     BindLegRole, HostSourceMode, PinnedHostConfig, PinnedHostStats, PinnedViewerTransport,
-    VtDataRateLimitsMode,
-    SingleUseBindSlot, accept_pinned_leg, dial_pinned_leg_with_scope_ids,
-    generate_session_binding_token, run_pinned_host_streamer,
+    PrestartedMonitorCapture, SingleUseBindSlot, VtDataRateLimitsMode, accept_pinned_leg,
+    dial_pinned_leg_with_scope_ids, generate_session_binding_token,
+    run_pinned_host_streamer_prestarted,
 };
 use plugged_in_transport::{
     NodeId, PathKind, PeerSession, QuicPeer, SessionRole, SocketAddressFamily,
@@ -1707,6 +1707,7 @@ impl SeatService {
         let (control_handle, media_handle) = legs.peer_handles();
         let restore_task = self.display_restore_hook.clone();
         let task = tokio::spawn(async move {
+            let prestarted_capture = PrestartedMonitorCapture::try_start(host_source, None);
             let established = {
                 let establish = legs.establish(network_task.as_ref());
                 tokio::pin!(establish);
@@ -1729,30 +1730,33 @@ impl SeatService {
                     Some(control_session.remote_addr());
                 conn_task.store(true, Ordering::Release);
                 let custom_injector = injector_factory.as_ref().map(|make| make());
-                let res = run_pinned_host_streamer(PinnedHostConfig {
-                    control_session: control_session.clone(),
-                    media_session: media_session.clone(),
-                    source: host_source,
-                    permissions: granted_permissions,
-                    seat_lease: Some(Arc::clone(&host_lease)),
-                    use_noop_injector,
-                    custom_injector,
-                    telemetry: None,
-                    shutdown: shutdown_rx.clone(),
-                    stats: Arc::clone(&stats_task),
-                    power: power_task,
-                    physical_wake_policy: PhysicalWakePolicy::default(),
-                    network: network_task,
-                    control_peer: Some(control_handle),
-                    media_peer: Some(media_handle),
-                    cursor_owner: None,
-                    cursor_sampler: None,
-                    bulk_pressure_feed: None,
-                    bulk_workload: None,
-                    target_bitrate_kbps: None,
-                    high_entropy_synthetic: false,
-                    vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
-                })
+                let res = run_pinned_host_streamer_prestarted(
+                    PinnedHostConfig {
+                        control_session: control_session.clone(),
+                        media_session: media_session.clone(),
+                        source: host_source,
+                        permissions: granted_permissions,
+                        seat_lease: Some(Arc::clone(&host_lease)),
+                        use_noop_injector,
+                        custom_injector,
+                        telemetry: None,
+                        shutdown: shutdown_rx.clone(),
+                        stats: Arc::clone(&stats_task),
+                        power: power_task,
+                        physical_wake_policy: PhysicalWakePolicy::default(),
+                        network: network_task,
+                        control_peer: Some(control_handle),
+                        media_peer: Some(media_handle),
+                        cursor_owner: None,
+                        cursor_sampler: None,
+                        bulk_pressure_feed: None,
+                        bulk_workload: None,
+                        target_bitrate_kbps: None,
+                        high_entropy_synthetic: false,
+                        vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
+                    },
+                    prestarted_capture,
+                )
                 .await;
                 if let Err(err) = res {
                     eprintln!("[plugged-in-seat] pinned host streamer error: {err}");

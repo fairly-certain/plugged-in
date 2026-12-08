@@ -968,6 +968,86 @@ async fn rebind_host_endpoints(
     }
 }
 
+/// Opaque RAII handle for a persisted Linux Wayland `Monitor` `ScreenCast` setup overlapped with
+/// QUIC handshake / `CLKP` (`W3-03`).
+///
+/// Only starts on Linux when `source == HostSourceMode::Display` AND a persisted restore token
+/// already exists on disk (never prompts on tokenless hosts and never starts for `Virtual`).
+/// On non-Linux platforms this is a zero-sized no-op.
+pub struct PrestartedMonitorCapture {
+    #[cfg(target_os = "linux")]
+    owner: CursorOwner,
+    #[cfg(target_os = "linux")]
+    pending: Option<plugged_in_platform::linux::PendingLinuxScreenCast>,
+}
+
+impl fmt::Debug for PrestartedMonitorCapture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(target_os = "linux")]
+        {
+            f.debug_struct("PrestartedMonitorCapture")
+                .field("owner", &self.owner)
+                .field("active", &self.pending.is_some())
+                .finish()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            f.debug_struct("PrestartedMonitorCapture").finish()
+        }
+    }
+}
+
+impl PrestartedMonitorCapture {
+    /// Start persisted `Monitor` `ScreenCast` setup in the background when eligible.
+    #[must_use]
+    pub fn try_start(source: HostSourceMode, cursor_owner: Option<CursorOwner>) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            if source != HostSourceMode::Display {
+                return None;
+            }
+            let (_, decision) = resolve_host_cursor(cursor_owner, None);
+            let owner = decision.owner;
+            let pending = plugged_in_platform::linux::PendingLinuxScreenCast::start_monitor_if_persisted(
+                owner,
+                false,
+                owner.picr_renders_overlay(),
+            )?;
+            Some(Self {
+                owner,
+                pending: Some(pending),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (source, cursor_owner);
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn matches_owner(&self, owner: CursorOwner) -> bool {
+        self.owner == owner
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn into_linux_pending(
+        mut self,
+    ) -> Option<plugged_in_platform::linux::PendingLinuxScreenCast> {
+        self.pending.take()
+    }
+}
+
+impl Drop for PrestartedMonitorCapture {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(pending) = self.pending.take() {
+            pending.cancel();
+            drop(pending);
+        }
+    }
+}
+
 /// Run the dual-channel (`VO` control + `VI` media) mutually-pinned screen-sharing host.
 ///
 /// Hardware capture and HEVC encode run exclusively on a dedicated OS thread
@@ -982,8 +1062,18 @@ async fn rebind_host_endpoints(
 ///    graceful shutdown with a trace writer, after input is already released),
 /// 3. release the display-sleep assertion,
 /// 4. acknowledge `SystemWillSleep` to the OS.
+pub async fn run_pinned_host_streamer(cfg: PinnedHostConfig) -> Result<(), String> {
+    run_pinned_host_streamer_prestarted(cfg, None).await
+}
+
+/// Variant of [`run_pinned_host_streamer`] that accepts a [`PrestartedMonitorCapture`] initiated
+/// during QUIC handshake/accept so persisted Linux `Display` sessions overlap portal D-Bus setup
+/// with QUIC establishment (`W3-03`).
 #[allow(clippy::too_many_lines)]
-pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), String> {
+pub async fn run_pinned_host_streamer_prestarted(
+    mut cfg: PinnedHostConfig,
+    prestarted_capture: Option<PrestartedMonitorCapture>,
+) -> Result<(), String> {
     plugged_in_media::prewarm_platform_encoder_async();
     // Resolve the single cursor owner once, before anything else, and publish it.
     let (cursor_sampler, cursor_decision) =
@@ -994,12 +1084,33 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let control_session = cfg.control_session;
     let media_session = cfg.media_session;
     if *cfg.shutdown.borrow() || control_session.is_closed() || media_session.is_closed() {
+        drop(prestarted_capture);
         media_session.close();
         control_session.close();
         return Ok(());
     }
 
     let source = cfg.source;
+    // Overlap persisted Linux `Monitor` ScreenCast setup with `CLKP` / `first_viewer_activity`
+    // (keep `Virtual` and tokenless `Monitor` strictly gated on `first_viewer_activity`).
+    #[cfg(target_os = "linux")]
+    let prestarted_capture = prestarted_capture
+        .filter(|p| source == HostSourceMode::Display && p.matches_owner(cursor_decision.owner))
+        .or_else(|| {
+            if source == HostSourceMode::Display {
+                plugged_in_platform::linux::PendingLinuxScreenCast::start_monitor_if_persisted(
+                    cursor_decision.owner,
+                    false,
+                    cursor_decision.owner.picr_renders_overlay(),
+                )
+                .map(|pending| PrestartedMonitorCapture {
+                    owner: cursor_decision.owner,
+                    pending: Some(pending),
+                })
+            } else {
+                None
+            }
+        });
     let mut power = HostPowerSession::start(cfg.power.as_ref(), cfg.physical_wake_policy, source);
     // ~75 ms debounced wake / network-change rebind (inert without `power` and `network`).
     let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
@@ -1351,6 +1462,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 () = notified => true,
             };
             if !active {
+                drop(prestarted_capture);
                 stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
                 stop_flag.store(true, Ordering::SeqCst);
                 media_session.close();
@@ -1407,6 +1519,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 initial_kbps,
                 high_entropy_synthetic,
                 vt_data_rate_limits_mode,
+                prestarted_capture,
             ) {
                 let _ = err_tx.send(err);
             }

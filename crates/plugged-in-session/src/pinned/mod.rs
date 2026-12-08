@@ -17,8 +17,8 @@ mod legs;
 mod viewer;
 
 pub use host::{
-    PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, VtDataRateLimitsMode,
-    run_pinned_host_streamer,
+    PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, PrestartedMonitorCapture,
+    VtDataRateLimitsMode, run_pinned_host_streamer, run_pinned_host_streamer_prestarted,
 };
 pub use legs::{accept_pinned_leg, dial_pinned_leg, dial_pinned_leg_with_scope_ids};
 pub use viewer::{

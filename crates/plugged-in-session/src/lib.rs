@@ -40,10 +40,10 @@ pub use plugged_in_media::{prewarm_platform_decoder_async, prewarm_platform_enco
 pub use pinned::{
     PINNED_BULK_WORKLOAD_MIME, PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE,
     PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, PinnedViewerBulkStats,
-    PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, ViewerEndpointAdvertisement,
-    VtDataRateLimitsMode, accept_pinned_leg, dial_pinned_leg, dial_pinned_leg_with_scope_ids,
-    expected_bulk_workload_sha256_hex, fill_bulk_workload_chunk, run_pinned_host_streamer,
-    spawn_pinned_viewer,
+    PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, PrestartedMonitorCapture,
+    ViewerEndpointAdvertisement, VtDataRateLimitsMode, accept_pinned_leg, dial_pinned_leg,
+    dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, fill_bulk_workload_chunk,
+    run_pinned_host_streamer, run_pinned_host_streamer_prestarted, spawn_pinned_viewer,
 };
 pub use plugged_in_transport::{BulkPressureFeed, BulkYieldMode, BulkYieldPolicy};
 pub use plugged_in_platform::{

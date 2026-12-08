@@ -41,11 +41,11 @@ use plugged_in_session::telemetry::{TraceEvent, TraceEventKind, TraceRole};
 use plugged_in_session::{
     BindLegRole, BulkYieldMode, CursorUpdate, FramePresentation, HostSourceMode,
     PINNED_VIEWER_DIAL_DEADLINE, PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats,
-    PinnedViewerBulkStats, PinnedViewerConfig, PinnedViewerHandle,
-    PinnedViewerTransport, ScreenShareHandle, ScreenShareHost, SessionCommand, SessionConfig,
+    PinnedViewerBulkStats, PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport,
+    PrestartedMonitorCapture, ScreenShareHandle, ScreenShareHost, SessionCommand, SessionConfig,
     SessionStats, SingleUseBindSlot, StaticPeerDirectory, TelemetryHub, VtDataRateLimitsMode,
     accept_pinned_leg, dial_pinned_leg, generate_session_binding_token, run_pinned_host_streamer,
-    spawn_pinned_viewer,
+    run_pinned_host_streamer_prestarted, spawn_pinned_viewer,
 };
 use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole};
 
@@ -2402,6 +2402,7 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     );
 
     let handshake_start_us = now_monotonic_us();
+    let prestarted_capture = PrestartedMonitorCapture::try_start(cfg.source, None);
     let legs = rt.block_on(host.establish(
         direction,
         &session_id,
@@ -2414,6 +2415,7 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     let (cs, ms) = match legs {
         Ok(v) => v,
         Err(e) => {
+            drop(prestarted_capture);
             host.close();
             return Err(format!("host failed to bind both pinned legs: {e}"));
         }
@@ -2423,19 +2425,22 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     let tele = open_trace_hub(cfg.trace_out.as_deref())?;
     let stats = Arc::new(PinnedHostStats::new());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let task = rt.spawn(run_pinned_host_streamer(pinned_host_config(
-        cs,
-        ms,
-        cfg.source,
-        cfg.source == HostSourceMode::Synthetic,
-        Arc::clone(&tele),
-        shutdown_rx,
-        Arc::clone(&stats),
-        cfg.bulk_workload_config(),
-        cfg.bitrate_kbps,
-        cfg.high_entropy_synthetic,
-        cfg.vt_data_rate_limits_mode,
-    )));
+    let task = rt.spawn(run_pinned_host_streamer_prestarted(
+        pinned_host_config(
+            cs,
+            ms,
+            cfg.source,
+            cfg.source == HostSourceMode::Synthetic,
+            Arc::clone(&tele),
+            shutdown_rx,
+            Arc::clone(&stats),
+            cfg.bulk_workload_config(),
+            cfg.bitrate_kbps,
+            cfg.high_entropy_synthetic,
+            cfg.vt_data_rate_limits_mode,
+        ),
+        prestarted_capture,
+    ));
 
     let started = wait_until(Duration::from_secs(30), || {
         stats.frames_sent() >= 1 || task.is_finished()

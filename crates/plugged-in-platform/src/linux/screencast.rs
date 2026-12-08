@@ -7,7 +7,7 @@
 
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,8 @@ use ashpd::desktop::screencast::{
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use plugged_in_protocol::CursorOwner;
+
+static PORTAL_CAPS: OnceLock<(SourceType, CursorMode)> = OnceLock::new();
 
 use crate::cursor::{LinuxPortalCursorChoice, select_linux_portal_cursor_mode};
 use crate::traits::PlatformError;
@@ -250,6 +252,91 @@ impl LinuxScreenCastSession {
     }
 }
 
+/// Non-blocking RAII handle for a persisted `Monitor` `ScreenCast` portal setup overlapped with
+/// QUIC handshake / `CLKP`. Dropping before completion cancels the pending portal call cleanly.
+pub struct PendingLinuxScreenCast {
+    stop_flag: Arc<AtomicBool>,
+    handle: Option<JoinHandle<Result<LinuxScreenCastSession, PlatformError>>>,
+}
+
+impl PendingLinuxScreenCast {
+    /// Spawn background `ScreenCastMode::Monitor` portal setup ONLY when a persisted restore token
+    /// already exists on disk (never prompts on tokenless hosts and never starts for `Virtual`).
+    #[must_use]
+    pub fn start_monitor_if_persisted(
+        requested: CursorOwner,
+        has_metadata_consumer: bool,
+        has_external_sampler: bool,
+    ) -> Option<Self> {
+        if !has_persisted_screencast_token_for(ScreenCastMode::Monitor) {
+            return None;
+        }
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop_flag);
+        let handle = thread::Builder::new()
+            .name("plugged-in-screencast-prestart".into())
+            .spawn(move || {
+                LinuxScreenCastSession::start_with_cursor_owner_cancelable(
+                    ScreenCastMode::Monitor,
+                    requested,
+                    has_metadata_consumer,
+                    has_external_sampler,
+                    Some(thread_stop.as_ref()),
+                )
+            })
+            .ok()?;
+        Some(Self {
+            stop_flag,
+            handle: Some(handle),
+        })
+    }
+
+    /// Signal cancellation of any still-in-flight portal setup.
+    pub fn cancel(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Consume this handle and wait for the pre-started [`LinuxScreenCastSession`], propagating
+    /// `external_stop` cancellation if provided.
+    pub fn finish(
+        mut self,
+        external_stop: Option<&AtomicBool>,
+    ) -> Result<LinuxScreenCastSession, PlatformError> {
+        if external_stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            self.stop_flag.store(true, Ordering::SeqCst);
+        }
+        let Some(handle) = self.handle.take() else {
+            return Err(PlatformError::Unavailable(
+                "pre-started ScreenCast handle already consumed".into(),
+            ));
+        };
+        if let Some(ext) = external_stop {
+            let stop_flag = Arc::clone(&self.stop_flag);
+            // Poll `external_stop` briefly if the prestart thread hasn't already completed so
+            // cancellation while `finish()` waits wakes `stop_flag` promptly.
+            while !handle.is_finished() {
+                if ext.load(Ordering::Relaxed) {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        handle.join().map_err(|_| {
+            PlatformError::Unavailable("pre-started ScreenCast thread panicked".into())
+        })?
+    }
+}
+
+impl Drop for PendingLinuxScreenCast {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.stop_flag.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CursorPolicy {
     requested: CursorOwner,
@@ -279,7 +366,56 @@ async fn run_screencast_session(
             PlatformError::Unavailable(format!("xdg-desktop-portal Screencast: {e}"))
         })?;
 
-        let avail_sources = portal.available_source_types().await.unwrap_or(SourceType::MONITOR);
+        let (avail_sources, avail_cursors, session) = if let Some(&(sources, cursors)) =
+            PORTAL_CAPS.get()
+        {
+            if mode == ScreenCastMode::Virtual && !sources.contains(SourceType::VIRTUAL) {
+                return Err(PlatformError::Unavailable(
+                    "xdg-desktop-portal ScreenCast does not advertise SourceType::VIRTUAL".into(),
+                ));
+            }
+            let session = portal
+                .create_session(CreateSessionOptions::default())
+                .await
+                .map_err(|e| {
+                    PlatformError::PermissionDenied(format!("Screencast create_session: {e}"))
+                })?;
+            (sources, cursors, session)
+        } else if mode == ScreenCastMode::Monitor {
+            // Cold Monitor path: overlap capability queries and `create_session` in 1 D-Bus RTT.
+            let (src_res, cur_res, sess_res) = tokio::join!(
+                portal.available_source_types(),
+                portal.available_cursor_modes(),
+                portal.create_session(CreateSessionOptions::default()),
+            );
+            let sources = src_res.unwrap_or(SourceType::MONITOR);
+            let cursors = cur_res.unwrap_or(CursorMode::HIDDEN | CursorMode::EMBEDDED);
+            let _ = PORTAL_CAPS.set((sources, cursors));
+            let session = sess_res.map_err(|e| {
+                PlatformError::PermissionDenied(format!("Screencast create_session: {e}"))
+            })?;
+            (sources, cursors, session)
+        } else {
+            // Cold Virtual path: validate `SourceType::VIRTUAL` before opening a portal session.
+            let (src_res, cur_res) =
+                tokio::join!(portal.available_source_types(), portal.available_cursor_modes());
+            let sources = src_res.unwrap_or(SourceType::MONITOR);
+            let cursors = cur_res.unwrap_or(CursorMode::HIDDEN | CursorMode::EMBEDDED);
+            let _ = PORTAL_CAPS.set((sources, cursors));
+            if !sources.contains(SourceType::VIRTUAL) {
+                return Err(PlatformError::Unavailable(
+                    "xdg-desktop-portal ScreenCast does not advertise SourceType::VIRTUAL".into(),
+                ));
+            }
+            let session = portal
+                .create_session(CreateSessionOptions::default())
+                .await
+                .map_err(|e| {
+                    PlatformError::PermissionDenied(format!("Screencast create_session: {e}"))
+                })?;
+            (sources, cursors, session)
+        };
+
         let requested_source = match mode {
             ScreenCastMode::Monitor => SourceType::MONITOR,
             ScreenCastMode::Virtual => {
@@ -293,10 +429,6 @@ async fn run_screencast_session(
             }
         };
 
-        let avail_cursors = portal
-            .available_cursor_modes()
-            .await
-            .unwrap_or(CursorMode::HIDDEN | CursorMode::EMBEDDED);
         let (choice, cursor_owner, cursor_metadata) = select_linux_portal_cursor_mode(
             avail_cursors.contains(CursorMode::METADATA),
             avail_cursors.contains(CursorMode::HIDDEN),
@@ -310,13 +442,6 @@ async fn run_screencast_session(
             LinuxPortalCursorChoice::Hidden => CursorMode::HIDDEN,
             LinuxPortalCursorChoice::Embedded => CursorMode::EMBEDDED,
         };
-
-        let session = portal
-            .create_session(CreateSessionOptions::default())
-            .await
-            .map_err(|e| {
-                PlatformError::PermissionDenied(format!("Screencast create_session: {e}"))
-            })?;
 
         Ok((portal, session, requested_source, cursor_mode, cursor_owner, cursor_metadata))
     };
