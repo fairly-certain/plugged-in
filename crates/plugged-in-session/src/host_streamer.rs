@@ -27,7 +27,9 @@ use crate::directory::{PeerDirectory, spawn_transport_probe};
 use crate::recovery::{
     FirstPictureRecoveryConfig, GenerationFencedAbrGate, next_stream_generation, wire_stream_gen,
 };
-use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_sliced};
+use crate::media_send::{
+    FrameSendError, SlicedSendReport, effective_max_dgram, send_encoded_frame_sliced,
+};
 use crate::pairing::{MEDIA_PAIRING_TIMEOUT, dialer_pair_media, listener_pair_media};
 use crate::runtime::{
     HostEndpointMode, RebindSources, emit_rebind_trace, network_path_code, rebind_endpoints,
@@ -43,14 +45,14 @@ use crate::{
 /// generic over [`TransportSession`] so deterministic `SimSession` tests run the exact same code.
 ///
 /// `max_dgram` must be queried per frame via [`effective_max_dgram`] right before calling.
-/// Returns `Ok(slice_count)` on success.
+/// Returns `Ok(SlicedSendReport)` on success.
 pub(crate) async fn send_encoded_frame_backpressured<S: TransportSession>(
     media_session: &S,
     frame: &EncodedFrame,
     max_dgram: usize,
     fec_group_size: usize,
     include_ext_meta: bool,
-) -> Result<u16, FrameSendError> {
+) -> Result<SlicedSendReport, FrameSendError> {
     send_encoded_frame_sliced(
         media_session,
         frame,
@@ -712,7 +714,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 )
                 .await
                 {
-                    Ok(slice_count) => {
+                    Ok(send_report) => {
                         backpressure_since = None;
                         let tx_done_us = now_monotonic_us();
                         if ef.frame_id > 0 {
@@ -745,7 +747,8 @@ pub(crate) async fn run_host_streamer_with_cursor(
                                 ef.is_keyframe,
                                 false,
                                 wire_bytes,
-                                slice_count,
+                                send_report.wire_with_fec_bytes,
+                                send_report.slice_count,
                                 fec_group as u32,
                                 abr_kbps,
                                 ef.last_injected_input_seq,
@@ -1019,7 +1022,8 @@ mod tests {
         let sent1 = send_encoded_frame_backpressured(&media_tx, &f1, max1, 8, true)
             .await
             .expect("frame 1 sends cleanly at 1452");
-        assert!(sent1 > 1);
+        assert!(sent1.slice_count > 1);
+        assert!(sent1.wire_with_fec_bytes >= f1.hvcc_payload.len() as u32);
         let (max_len1, done1) = drain_media(&media_rx, &mut reasm).await;
         assert!(max_len1 <= 1452, "slice {max_len1} B exceeds 1452");
         assert_eq!(done1, vec![1]);

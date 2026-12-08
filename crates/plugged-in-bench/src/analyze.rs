@@ -355,6 +355,37 @@ pub struct BulkTransferScore {
     pub bulk_digest_ok: bool,
 }
 
+/// Separate raw-encoded (`hvcc_payload`) vs post-packetizer wire-with-FEC throughput & burst peaks
+/// (per Apple QA1958 / `SEAT-AND-MEDIA-HARDENING.md` §3.2).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BitratePeaks {
+    pub frames: usize,
+    pub encoded_frame_bytes_mean: f64,
+    pub encoded_frame_bytes_p95: f64,
+    pub encoded_frame_bytes_max: u32,
+    pub encoded_avg_mbps: f64,
+    pub encoded_peak_1s_mbps: f64,
+    pub encoded_peak_100ms_mbps: f64,
+    pub wire_with_fec_frame_bytes_mean: f64,
+    pub wire_with_fec_frame_bytes_p95: f64,
+    pub wire_with_fec_frame_bytes_max: u32,
+    pub wire_with_fec_avg_mbps: f64,
+    pub wire_with_fec_peak_1s_mbps: f64,
+    pub wire_with_fec_peak_100ms_mbps: f64,
+}
+
+/// Optional macOS VideoToolbox encoder diagnostics (`WX-02b`), extracted from host `SessionMeta`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VtEncoderMeta {
+    pub hw_accel: Option<bool>,
+    pub data_rate_limits_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_rate_limits_mult: Option<f64>,
+    pub data_rate_limits_os_status: Option<i32>,
+    pub data_rate_limits_readback_bytes: Option<i64>,
+    pub data_rate_limits_readback_window_ms: Option<u32>,
+}
+
 /// Complete session analysis scorecard serialized as `scorecard.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scorecard {
@@ -401,6 +432,12 @@ pub struct Scorecard {
     /// Concurrent bulk clipboard workload result (present only when a bulk workload ran).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bulk_transfer: Option<BulkTransferScore>,
+    /// Separate raw encoded (`hvcc_payload`) vs post-packetizer wire-with-FEC burst peaks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_peaks: Option<BitratePeaks>,
+    /// Optional VideoToolbox rate-control diagnostics from host `SessionMeta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vt_encoder: Option<VtEncoderMeta>,
 }
 
 /// Tag keys that carry `env_state` fields on `SessionMeta` / `DeviceWindow` events.
@@ -745,6 +782,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
     let mut host_capture_seqs_sent: BTreeSet<u64> = BTreeSet::new();
     let mut host_capture_seqs_dropped: BTreeSet<u64> = BTreeSet::new();
     let mut host_frame_meta: BTreeMap<u32, (u64, u64)> = BTreeMap::new(); // frame_id -> (source_pts_us, host_total_us)
+    let mut host_frame_sizes: Vec<(u64, u32, u32)> = Vec::new(); // (ts_us, encoded_bytes, wire_with_fec_bytes)
     let mut host_idle_wire_bytes: u64 = 0;
     let mut host_first_ts: Option<u64> = None;
     let mut host_last_ts: Option<u64> = None;
@@ -779,6 +817,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
                 frame_id,
                 is_idle_keepalive,
                 wire_bytes,
+                wire_with_fec_bytes,
                 source_pts_us,
                 host_total_us,
                 ..
@@ -792,6 +831,12 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
                 } else {
                     host_sent_active.insert(*frame_id);
                     host_frame_meta.insert(*frame_id, (*source_pts_us, *host_total_us));
+                    let wire_fec = if *wire_with_fec_bytes > 0 {
+                        *wire_with_fec_bytes
+                    } else {
+                        *wire_bytes
+                    };
+                    host_frame_sizes.push((ev.ts_us, *wire_bytes, wire_fec));
                     host_totals_ms.push(*host_total_us as f64 / 1_000.0);
 
                     let mut stage_sum_us: u64 = 0;
@@ -1420,7 +1465,107 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         motion_cadence,
         env_state: meta.env_state,
         bulk_transfer: extract_bulk_transfer(host_events, viewer_events),
+        bitrate_peaks: compute_bitrate_peaks(&mut host_frame_sizes),
+        vt_encoder: extract_vt_encoder_meta(host_events),
     }
+}
+
+fn compute_bitrate_peaks(samples: &mut [(u64, u32, u32)]) -> Option<BitratePeaks> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_by_key(|&(ts_us, _, _)| ts_us);
+    let frames = samples.len();
+    let mut enc_bytes: Vec<f64> = Vec::with_capacity(frames);
+    let mut wire_bytes: Vec<f64> = Vec::with_capacity(frames);
+    let mut enc_sum: u64 = 0;
+    let mut wire_sum: u64 = 0;
+    let mut enc_max: u32 = 0;
+    let mut wire_max: u32 = 0;
+    for &(_, enc, wire) in samples.iter() {
+        enc_bytes.push(f64::from(enc));
+        wire_bytes.push(f64::from(wire));
+        enc_sum = enc_sum.saturating_add(u64::from(enc));
+        wire_sum = wire_sum.saturating_add(u64::from(wire));
+        enc_max = enc_max.max(enc);
+        wire_max = wire_max.max(wire);
+    }
+    enc_bytes.sort_by(f64::total_cmp);
+    wire_bytes.sort_by(f64::total_cmp);
+
+    let first_ts = samples[0].0;
+    let last_ts = samples[frames - 1].0;
+    let span_s = if frames >= 2 && last_ts > first_ts {
+        // Add one average frame interval so `N` frames cover `N` frame periods.
+        let avg_dt_us = (last_ts - first_ts) as f64 / (frames - 1) as f64;
+        ((last_ts - first_ts) as f64 + avg_dt_us) / 1_000_000.0
+    } else {
+        1.0 / 60.0
+    };
+
+    let peak_window_mbps = |window_us: u64, pick: fn((u64, u32, u32)) -> u64| -> f64 {
+        let mut left = 0usize;
+        let mut running: u64 = 0;
+        let mut best: u64 = 0;
+        for right in 0..samples.len() {
+            running = running.saturating_add(pick(samples[right]));
+            while left < right && samples[right].0.saturating_sub(samples[left].0) >= window_us {
+                running = running.saturating_sub(pick(samples[left]));
+                left += 1;
+            }
+            best = best.max(running);
+        }
+        let win_s = window_us as f64 / 1_000_000.0;
+        (best as f64 * 8.0) / (win_s * 1_000_000.0)
+    };
+
+    Some(BitratePeaks {
+        frames,
+        encoded_frame_bytes_mean: enc_sum as f64 / frames as f64,
+        encoded_frame_bytes_p95: percentile_sorted(&enc_bytes, 0.95),
+        encoded_frame_bytes_max: enc_max,
+        encoded_avg_mbps: (enc_sum as f64 * 8.0) / (span_s * 1_000_000.0),
+        encoded_peak_1s_mbps: peak_window_mbps(1_000_000, |s| u64::from(s.1)),
+        encoded_peak_100ms_mbps: peak_window_mbps(100_000, |s| u64::from(s.1)),
+        wire_with_fec_frame_bytes_mean: wire_sum as f64 / frames as f64,
+        wire_with_fec_frame_bytes_p95: percentile_sorted(&wire_bytes, 0.95),
+        wire_with_fec_frame_bytes_max: wire_max,
+        wire_with_fec_avg_mbps: (wire_sum as f64 * 8.0) / (span_s * 1_000_000.0),
+        wire_with_fec_peak_1s_mbps: peak_window_mbps(1_000_000, |s| u64::from(s.2)),
+        wire_with_fec_peak_100ms_mbps: peak_window_mbps(100_000, |s| u64::from(s.2)),
+    })
+}
+
+fn extract_vt_encoder_meta(host_events: &[TraceEvent]) -> Option<VtEncoderMeta> {
+    let mut meta = VtEncoderMeta::default();
+    let mut found = false;
+    for ev in host_events.iter().filter(|e| e.role == TraceRole::Host) {
+        if let Some(v) = parse_tag::<bool>(ev, "vt_hw_accel") {
+            meta.hw_accel = Some(v);
+            found = true;
+        }
+        if let Some(v) = parse_tag::<bool>(ev, "vt_data_rate_limits_enabled") {
+            meta.data_rate_limits_enabled = Some(v);
+            found = true;
+        }
+        if let Some(v) = parse_tag::<f64>(ev, "vt_data_rate_limits_mult") {
+            meta.data_rate_limits_mult = Some(v);
+            found = true;
+        }
+        if let Some(v) = parse_tag::<i32>(ev, "vt_data_rate_limits_os_status") {
+            meta.data_rate_limits_os_status = Some(v);
+            found = true;
+        }
+        if let Some(v) = parse_tag::<i64>(ev, "vt_data_rate_limits_readback_bytes") {
+            meta.data_rate_limits_readback_bytes = Some(v);
+            found = true;
+        }
+        if let Some(v) = parse_tag::<u32>(ev, "vt_data_rate_limits_readback_window_ms") {
+            meta.data_rate_limits_readback_window_ms = Some(v);
+            found = true;
+        }
+    }
+    found.then_some(meta)
 }
 
 fn classify_bottlenecks(
@@ -1836,6 +1981,35 @@ pub fn format_scorecard_report(sc: &Scorecard) -> String {
             bt.bulk_total_yield_ms,
         ));
     }
+    if let Some(bp) = &sc.bitrate_peaks {
+        out.push_str(&format!(
+            "Encoded Bitrate:       avg={:.3} Mbps, peak1s={:.3} Mbps, peak100ms={:.3} Mbps (frame p95={:.0} B, max={} B)\n",
+            bp.encoded_avg_mbps,
+            bp.encoded_peak_1s_mbps,
+            bp.encoded_peak_100ms_mbps,
+            bp.encoded_frame_bytes_p95,
+            bp.encoded_frame_bytes_max,
+        ));
+        out.push_str(&format!(
+            "Wire+FEC Bitrate:      avg={:.3} Mbps, peak1s={:.3} Mbps, peak100ms={:.3} Mbps (frame p95={:.0} B, max={} B)\n",
+            bp.wire_with_fec_avg_mbps,
+            bp.wire_with_fec_peak_1s_mbps,
+            bp.wire_with_fec_peak_100ms_mbps,
+            bp.wire_with_fec_frame_bytes_p95,
+            bp.wire_with_fec_frame_bytes_max,
+        ));
+    }
+    if let Some(vt) = &sc.vt_encoder {
+        out.push_str(&format!(
+            "VT Encoder:            hw_accel={:?}, data_rate_limits={:?}, mult={:?}, os_status={:?}, readback={:?} B / {:?} ms\n",
+            vt.hw_accel,
+            vt.data_rate_limits_enabled,
+            vt.data_rate_limits_mult,
+            vt.data_rate_limits_os_status,
+            vt.data_rate_limits_readback_bytes,
+            vt.data_rate_limits_readback_window_ms,
+        ));
+    }
     if sc.telemetry_gap {
         out.push_str(&format!("TELEMETRY_GAP: {}\n", sc.gap_reasons.join("; ")));
     } else {
@@ -2019,6 +2193,7 @@ mod tests {
                     is_keyframe: f == 1,
                     is_idle_keepalive: false,
                     wire_bytes: 16_000,
+                    wire_with_fec_bytes: 18_400,
                     slice_count: 14,
                     fec_group: f,
                     abr_kbps: 15_000,
@@ -2582,6 +2757,7 @@ mod tests {
                 is_keyframe: false,
                 is_idle_keepalive: true,
                 wire_bytes: 0,
+                wire_with_fec_bytes: 0,
                 slice_count: 0,
                 fec_group: 0,
                 abr_kbps: 0,
@@ -2622,6 +2798,7 @@ mod tests {
                 is_keyframe: false,
                 is_idle_keepalive: true,
                 wire_bytes: 0,
+                wire_with_fec_bytes: 0,
                 slice_count: 0,
                 fec_group: 0,
                 abr_kbps: 0,

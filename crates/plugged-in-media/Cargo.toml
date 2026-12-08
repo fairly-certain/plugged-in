@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Opt-in WX-02b VideoToolbox `kVTCompressionPropertyKey_DataRateLimits` hard window cap (default OFF).
+vt-data-rate-limits = []
+
 [dependencies]
 bytes.workspace = true
 plugged-in-protocol = { path = "../plugged-in-protocol" }

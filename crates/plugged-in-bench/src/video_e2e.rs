@@ -272,6 +272,7 @@ pub async fn run_video_e2e(cfg: VideoE2eConfig) {
         codec: VideoCodec::Hevc,
         pixel_format: cfg.pixel_format,
         matrix: ColorMatrix::Bt709Full,
+        data_rate_limit_multiplier: EncoderConfig::default_vt_data_rate_limit_multiplier(),
     };
     let mut encoder = MacHevcEncoder::new(enc_cfg).expect("create MacHevcEncoder");
     let hw_accel = encoder.is_hardware_accelerated();
@@ -1242,6 +1243,7 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
         codec: VideoCodec::Hevc,
         pixel_format: cfg.pixel_format,
         matrix: ColorMatrix::Bt709Full,
+        data_rate_limit_multiplier: EncoderConfig::default_vt_data_rate_limit_multiplier(),
     };
     let mut encoder = MacHevcEncoder::new(enc_cfg).expect("create MacHevcEncoder");
     assert!(encoder.is_hardware_accelerated(), "must use Apple Silicon HW HEVC");
@@ -1516,6 +1518,7 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Video,
+            data_rate_limit_multiplier: None,
         };
         let encoder = LinuxVaapiHevcEncoder::new(
             enc_cfg,
@@ -1570,6 +1573,7 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
         codec: VideoCodec::Hevc,
         pixel_format: PixelFormat::Nv12,
         matrix: ColorMatrix::Bt709Full,
+        data_rate_limit_multiplier: None,
     };
     let mut encoder = LinuxVaapiHevcEncoder::new(enc_cfg, LinuxEncoderSource::AppSrcNv12)
         .expect("create LinuxVaapiHevcEncoder");

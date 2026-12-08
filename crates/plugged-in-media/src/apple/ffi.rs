@@ -114,6 +114,7 @@ unsafe extern "C" {
     pub static kCFBooleanFalse: CFBooleanRef;
     pub static kCFTypeDictionaryKeyCallBacks: c_void;
     pub static kCFTypeDictionaryValueCallBacks: c_void;
+    pub static kCFTypeArrayCallBacks: c_void;
 
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFRelease(cf: CFTypeRef);
@@ -138,6 +139,19 @@ unsafe extern "C" {
         the_type: CFIndex,
         value_ptr: *const c_void,
     ) -> CFNumberRef;
+
+    pub fn CFNumberGetValue(
+        number: CFNumberRef,
+        the_type: CFIndex,
+        value_ptr: *mut c_void,
+    ) -> u8;
+
+    pub fn CFArrayCreate(
+        allocator: CFAllocatorRef,
+        values: *const *const c_void,
+        num_values: CFIndex,
+        call_backs: *const c_void,
+    ) -> CFArrayRef;
 
     pub fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;

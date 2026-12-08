@@ -39,6 +39,7 @@ use plugged_in_protocol::{
 };
 use plugged_in_session::{
     BindLegRole, HostSourceMode, PinnedHostConfig, PinnedHostStats, PinnedViewerTransport,
+    VtDataRateLimitsMode,
     SingleUseBindSlot, accept_pinned_leg, dial_pinned_leg_with_scope_ids,
     generate_session_binding_token, run_pinned_host_streamer,
 };
@@ -1746,6 +1747,9 @@ impl SeatService {
                     cursor_sampler: None,
                     bulk_pressure_feed: None,
                     bulk_workload: None,
+                    target_bitrate_kbps: None,
+                    high_entropy_synthetic: false,
+                    vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
                 })
                 .await;
                 if let Err(err) = res {

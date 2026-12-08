@@ -40,7 +40,7 @@ pub use pinned::{
     PINNED_BULK_WORKLOAD_MIME, PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE,
     PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, PinnedViewerBulkStats,
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, ViewerEndpointAdvertisement,
-    accept_pinned_leg, dial_pinned_leg, dial_pinned_leg_with_scope_ids,
+    VtDataRateLimitsMode, accept_pinned_leg, dial_pinned_leg, dial_pinned_leg_with_scope_ids,
     expected_bulk_workload_sha256_hex, fill_bulk_workload_chunk, run_pinned_host_streamer,
     spawn_pinned_viewer,
 };

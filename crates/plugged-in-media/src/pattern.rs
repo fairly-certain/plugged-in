@@ -65,14 +65,8 @@ pub fn generate_test_card(width: u32, height: u32, frame_id: u32) -> (Nv12Buffer
     generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12)
 }
 
-/// Generate a deterministic RGBA8 test card and convert it to the requested biplanar format
-/// (`PixelFormat::Nv12` 8-bit 4:2:0 or `PixelFormat::P422_10` 10-bit 4:2:2 `'xf22'`).
-pub fn generate_test_card_with_format(
-    width: u32,
-    height: u32,
-    frame_id: u32,
-    pixel_format: PixelFormat,
-) -> (Nv12Buffer, Vec<u8>) {
+/// Render the base deterministic RGBA8 test card pixels.
+fn render_test_card_rgba(width: u32, height: u32, frame_id: u32) -> Vec<u8> {
     assert!(width >= 320 && height >= 240 && width.is_multiple_of(2) && height.is_multiple_of(2));
     let mut rgba = vec![0u8; (width * height * 4) as usize];
 
@@ -172,7 +166,88 @@ pub fn generate_test_card_with_format(
         }
     }
 
+    rgba
+}
+
+/// Generate a deterministic RGBA8 test card and convert it to the requested biplanar format
+/// (`PixelFormat::Nv12` 8-bit 4:2:0 or `PixelFormat::P422_10` 10-bit 4:2:2 `'xf22'`).
+pub fn generate_test_card_with_format(
+    width: u32,
+    height: u32,
+    frame_id: u32,
+    pixel_format: PixelFormat,
+) -> (Nv12Buffer, Vec<u8>) {
+    let rgba = render_test_card_rgba(width, height, frame_id);
     // Convert RGBA → requested biplanar YUV format (`Bt709Full`).
+    let yuv = match pixel_format {
+        PixelFormat::Nv12 => rgba_to_nv12_bt709_full(&rgba, width, height),
+        PixelFormat::P422_10 => rgba_to_p422_10_bt709_full(&rgba, width, height),
+    };
+    (yuv, rgba)
+}
+
+#[inline]
+const fn splitmix64_pattern(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Deterministic high-entropy variant of [`generate_test_card_with_format`].
+///
+/// Preserves the top `frame_id` barcode, BT.709 color bars, syntax-highlighted code block, and
+/// bottom motion sweep bar verbatim (so barcode, color-bar, and text-region oracles still work),
+/// while painting the lower dark canvas (`y = code_end..sweep_y0`) with deterministic per-frame
+/// 4×4 textured spatial-temporal noise so hardware HEVC encoders produce genuine multi-megabit
+/// bursts (used to exercise rate-limiters such as `WX-02b` `DataRateLimits`).
+pub fn generate_high_entropy_test_card_with_format(
+    width: u32,
+    height: u32,
+    frame_id: u32,
+    pixel_format: PixelFormat,
+) -> (Nv12Buffer, Vec<u8>) {
+    let mut rgba = render_test_card_rgba(width, height, frame_id);
+
+    let bar_h = (height / 5).max(64);
+    let bar_y1 = BARCODE_HEIGHT + bar_h;
+    let scale = if width >= 1280 { 3 } else { 2 };
+    let code_end = bar_y1 + 24 + 6 * (10 * scale + 8) + 16;
+    let sweep_y0 = height.saturating_sub(40 + 24);
+    let noise_y0 = code_end.min(sweep_y0);
+    let noise_y1 = sweep_y0.saturating_sub(8).max(noise_y0);
+
+    // Paint 4×4 deterministic pseudo-random textured blocks across the lower canvas.
+    let block = 4u32;
+    let frame_seed = u64::from(frame_id).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    let mut by = noise_y0;
+    while by < noise_y1 {
+        let row_end = (by + block).min(noise_y1);
+        let mut bx = 32u32;
+        let x_limit = width.saturating_sub(32);
+        while bx < x_limit {
+            let col_end = (bx + block).min(x_limit);
+            let h = splitmix64_pattern(
+                frame_seed ^ ((u64::from(by) << 16) | u64::from(bx)),
+            );
+            let r = 32u8.wrapping_add((h & 0xBF) as u8);
+            let g = 32u8.wrapping_add(((h >> 8) & 0xBF) as u8);
+            let b = 32u8.wrapping_add(((h >> 16) & 0xBF) as u8);
+            for y in by..row_end {
+                let row_off = (y * width) as usize;
+                for x in bx..col_end {
+                    let off = (row_off + x as usize) * 4;
+                    rgba[off] = r;
+                    rgba[off + 1] = g;
+                    rgba[off + 2] = b;
+                    rgba[off + 3] = 255;
+                }
+            }
+            bx += block;
+        }
+        by += block;
+    }
+
     let yuv = match pixel_format {
         PixelFormat::Nv12 => rgba_to_nv12_bt709_full(&rgba, width, height),
         PixelFormat::P422_10 => rgba_to_p422_10_bt709_full(&rgba, width, height),

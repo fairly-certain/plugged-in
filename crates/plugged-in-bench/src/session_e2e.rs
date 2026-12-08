@@ -29,8 +29,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use plugged_in_media::{
-    FrameBacking, NullDecoderFactory, PixelFormat, VideoFrame, generate_test_card_with_format,
-    now_monotonic_us,
+    FrameBacking, NullDecoderFactory, PixelFormat, VideoFrame,
+    generate_high_entropy_test_card_with_format, generate_test_card_with_format, now_monotonic_us,
 };
 use plugged_in_platform::{BufferProfile, TrafficClass};
 use plugged_in_protocol::{
@@ -43,8 +43,8 @@ use plugged_in_session::{
     PINNED_VIEWER_DIAL_DEADLINE, PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats,
     PinnedViewerBulkStats, PinnedViewerConfig, PinnedViewerHandle,
     PinnedViewerTransport, ScreenShareHandle, ScreenShareHost, SessionCommand, SessionConfig,
-    SessionStats, SingleUseBindSlot, StaticPeerDirectory, TelemetryHub, accept_pinned_leg,
-    dial_pinned_leg, generate_session_binding_token, run_pinned_host_streamer,
+    SessionStats, SingleUseBindSlot, StaticPeerDirectory, TelemetryHub, VtDataRateLimitsMode,
+    accept_pinned_leg, dial_pinned_leg, generate_session_binding_token, run_pinned_host_streamer,
     spawn_pinned_viewer,
 };
 use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole};
@@ -66,6 +66,9 @@ Usage: plugged-in-bench session-e2e --role <host|viewer|loopback>
   [--hover-interval-ms <N>] [--hover-timeout-ms <ms>]
   Concurrent bulk clipboard workload over the VO leg (W3-05, pinned only):
   [--bulk-paste-mib <0..=32>] [--bulk-yielding <on|off>]
+  VideoToolbox DataRateLimits headroom sweep (WX-02b):
+  [--bitrate-kbps <750..=120000>] [--high-entropy-synthetic]
+  [--vt-data-rate-limit-mult <off|1.25|1.5|1.75|2.0>]
   Pinned remote rendezvous: each role prints one `PINNED_READY {json}` line on stdout; the
   pinned viewer then reads one `ViewerSessionGrant` JSON line from stdin.";
 
@@ -209,6 +212,14 @@ pub struct SessionE2eConfig {
     pub bulk_paste_mib: u32,
     /// Per-path bulk yielding controller toggle (`--bulk-yielding on|off`).
     pub bulk_yielding: bool,
+    /// Optional explicit initial/max encoder target bitrate in kbps (`--bitrate-kbps`).
+    pub bitrate_kbps: Option<u32>,
+    /// Use deterministic high-entropy synthetic frames (`--high-entropy-synthetic`) to stress
+    /// encoder rate control over live Wi-Fi.
+    pub high_entropy_synthetic: bool,
+    /// Optional runtime override for macOS VideoToolbox `DataRateLimits` headroom multiplier
+    /// (`--vt-data-rate-limit-mult <off|1.25|1.5|1.75|2.0>`).
+    pub vt_data_rate_limits_mode: VtDataRateLimitsMode,
 }
 
 fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str, hint: &str) -> Result<&'a str, String> {
@@ -259,6 +270,9 @@ impl SessionE2eConfig {
             hover_timeout_ms: oracles::DEFAULT_HOVER_TIMEOUT_MS,
             bulk_paste_mib: 0,
             bulk_yielding: true,
+            bitrate_kbps: None,
+            high_entropy_synthetic: false,
+            vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
         }
     }
 
@@ -470,6 +484,38 @@ impl SessionE2eConfig {
                         }
                     };
                 }
+                "--bitrate-kbps" => {
+                    let val = take_value(args, &mut i, "--bitrate-kbps", "an integer 750..=120000")?;
+                    let parsed: u32 = val
+                        .parse()
+                        .map_err(|_| format!("invalid --bitrate-kbps '{val}'"))?;
+                    if !(750..=120_000).contains(&parsed) {
+                        return Err("--bitrate-kbps must be in 750..=120000".to_owned());
+                    }
+                    cfg.bitrate_kbps = Some(parsed);
+                }
+                "--high-entropy-synthetic" => {
+                    cfg.high_entropy_synthetic = true;
+                }
+                "--vt-data-rate-limit-mult" => {
+                    let val = take_value(
+                        args,
+                        &mut i,
+                        "--vt-data-rate-limit-mult",
+                        "off or a multiplier in 1.0..=4.0 (e.g. 1.5, 1.75, 2.0)",
+                    )?;
+                    cfg.vt_data_rate_limits_mode = if val.eq_ignore_ascii_case("off") {
+                        VtDataRateLimitsMode::Off
+                    } else {
+                        let parsed: f64 = val.parse().map_err(|_| {
+                            format!("invalid --vt-data-rate-limit-mult '{val}' (expected off or 1.0..=4.0)")
+                        })?;
+                        if !parsed.is_finite() || !(1.0..=4.0).contains(&parsed) {
+                            return Err("--vt-data-rate-limit-mult must be 'off' or in 1.0..=4.0".to_owned());
+                        }
+                        VtDataRateLimitsMode::Multiplier(parsed)
+                    };
+                }
                 other => {
                     return Err(format!("unknown flag '{other}'\n{USAGE}"));
                 }
@@ -614,6 +660,7 @@ struct HeadlessSessionSink {
     last_notice: Mutex<Option<String>>,
     last_host_status: Mutex<Option<String>>,
     readback_mode: ReadbackMode,
+    high_entropy_synthetic: bool,
     capture_golden_now: AtomicBool,
     golden_captured: AtomicBool,
     readback_overhead_us: AtomicU64,
@@ -716,6 +763,7 @@ impl HeadlessSessionSink {
             last_notice: Mutex::new(None),
             last_host_status: Mutex::new(None),
             readback_mode: ReadbackMode::Off,
+            high_entropy_synthetic: false,
             capture_golden_now: AtomicBool::new(false),
             golden_captured: AtomicBool::new(false),
             readback_overhead_us: AtomicU64::new(0),
@@ -732,6 +780,11 @@ impl HeadlessSessionSink {
         let mut sink = Self::new();
         sink.readback_mode = readback_mode;
         sink
+    }
+
+    fn with_high_entropy_synthetic(mut self, enabled: bool) -> Self {
+        self.high_entropy_synthetic = enabled;
+        self
     }
 
     /// Initialize the headless GPU renderer ONCE before the session starts so device creation
@@ -855,8 +908,11 @@ impl HeadlessSessionSink {
             .fetch_max(overhead_us, Ordering::Relaxed);
         match rgba {
             Ok(test_rgba) => {
-                let (_, ref_rgba) =
-                    generate_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12);
+                let (_, ref_rgba) = if self.high_entropy_synthetic {
+                    generate_high_entropy_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12)
+                } else {
+                    generate_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12)
+                };
                 match oracles::score_static_visual_quality(&ref_rgba, &test_rgba, w, h, frame.frame_id)
                 {
                     Ok(score) => {
@@ -1530,6 +1586,56 @@ fn emit_host_session_meta(
 ) {
     let mut ev = session_meta_event(cfg, TraceRole::Host, timing)
         .with_tag("host_thermal", oracles::probe_local_thermal_state());
+    #[cfg(target_os = "macos")]
+    {
+        ev = ev
+            .with_tag(
+                "vt_hw_accel",
+                if stats.vt_hw_accel.load(Ordering::Acquire) {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .with_tag(
+                "vt_data_rate_limits_enabled",
+                if stats.vt_data_rate_limits_enabled.load(Ordering::Acquire) {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+        let mult_milli = stats.vt_data_rate_limit_mult_milli.load(Ordering::Acquire);
+        if mult_milli > 0 {
+            ev = ev.with_tag(
+                "vt_data_rate_limits_mult",
+                format!("{:.3}", f64::from(mult_milli) / 1_000.0),
+            );
+        }
+        if stats.vt_data_rate_limits_has_status.load(Ordering::Acquire) {
+            ev = ev.with_tag(
+                "vt_data_rate_limits_os_status",
+                stats
+                    .vt_data_rate_limits_os_status
+                    .load(Ordering::Acquire)
+                    .to_string(),
+            );
+        }
+        let rb_bytes = stats
+            .vt_data_rate_limits_readback_bytes
+            .load(Ordering::Acquire);
+        if rb_bytes > 0 {
+            ev = ev
+                .with_tag("vt_data_rate_limits_readback_bytes", rb_bytes.to_string())
+                .with_tag(
+                    "vt_data_rate_limits_readback_window_ms",
+                    stats
+                        .vt_data_rate_limits_readback_window_ms
+                        .load(Ordering::Acquire)
+                        .to_string(),
+                );
+        }
+    }
     if cfg.bulk_target_bytes() > 0 {
         ev = with_bulk_common_tags(ev, cfg, stats.bulk_completed())
             .with_counter("bulk_bytes_sent", stats.bulk_bytes_sent())
@@ -1710,6 +1816,9 @@ fn pinned_host_config(
     shutdown: tokio::sync::watch::Receiver<bool>,
     stats: Arc<PinnedHostStats>,
     bulk_workload: Option<PinnedBulkWorkloadConfig>,
+    target_bitrate_kbps: Option<u32>,
+    high_entropy_synthetic: bool,
+    vt_data_rate_limits_mode: VtDataRateLimitsMode,
 ) -> PinnedHostConfig {
     PinnedHostConfig {
         control_session,
@@ -1732,6 +1841,9 @@ fn pinned_host_config(
         // `None`: the streamer creates a strictly per-session feed fed by its own ABR + stats.
         bulk_pressure_feed: None,
         bulk_workload,
+        target_bitrate_kbps,
+        high_entropy_synthetic,
+        vt_data_rate_limits_mode,
     }
 }
 
@@ -1885,7 +1997,8 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
     let direction = cfg.direction();
     let bind_ip = cfg.pinned_bind_ip();
 
-    let sink = HeadlessSessionSink::new_viewer(cfg.readback_mode);
+    let sink = HeadlessSessionSink::new_viewer(cfg.readback_mode)
+        .with_high_entropy_synthetic(cfg.high_entropy_synthetic);
     #[cfg(feature = "gpu-bench")]
     let sink = if cfg.wants_gpu_readback() { sink.with_gpu(&rt) } else { sink };
     let sink = Arc::new(sink);
@@ -1941,6 +2054,9 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         let stats = Arc::clone(&stats);
         let (sid, tok, source) = (session_id.clone(), token.clone(), cfg.source);
         let bulk_workload = cfg.bulk_workload_config();
+        let bitrate_kbps = cfg.bitrate_kbps;
+        let high_entropy_synthetic = cfg.high_entropy_synthetic;
+        let vt_data_rate_limits_mode = cfg.vt_data_rate_limits_mode;
         let peer_ctrl = (advert.control_node_id, Some(advert.control_addr));
         let peer_media = (advert.media_node_id, Some(advert.media_addr));
         rt.spawn(async move {
@@ -1965,6 +2081,9 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
                     shutdown_rx,
                     stats,
                     bulk_workload,
+                    bitrate_kbps,
+                    high_entropy_synthetic,
+                    vt_data_rate_limits_mode,
                 ))
                 .await
             }
@@ -2312,6 +2431,9 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         shutdown_rx,
         Arc::clone(&stats),
         cfg.bulk_workload_config(),
+        cfg.bitrate_kbps,
+        cfg.high_entropy_synthetic,
+        cfg.vt_data_rate_limits_mode,
     )));
 
     let started = wait_until(Duration::from_secs(30), || {
@@ -2380,7 +2502,8 @@ fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     let rt = build_runtime()?;
     let direction = cfg.direction();
 
-    let sink = HeadlessSessionSink::new_viewer(cfg.readback_mode);
+    let sink = HeadlessSessionSink::new_viewer(cfg.readback_mode)
+        .with_high_entropy_synthetic(cfg.high_entropy_synthetic);
     #[cfg(feature = "gpu-bench")]
     let sink = if cfg.wants_gpu_readback() { sink.with_gpu(&rt) } else { sink };
     let sink = Arc::new(sink);
@@ -3009,6 +3132,48 @@ mod tests {
             );
         }
         assert!(SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-yielding"])).is_err());
+    }
+
+    #[test]
+    fn session_e2e_cli_parsing_vt_data_rate_limit_mult() {
+        let def = SessionE2eConfig::parse(&to_args(&["--role", "loopback"])).expect("default");
+        assert_eq!(def.vt_data_rate_limits_mode, VtDataRateLimitsMode::Default);
+
+        let off = SessionE2eConfig::parse(&to_args(&[
+            "--role",
+            "loopback",
+            "--vt-data-rate-limit-mult",
+            "off",
+        ]))
+        .expect("off");
+        assert_eq!(off.vt_data_rate_limits_mode, VtDataRateLimitsMode::Off);
+
+        for (arg, expected) in [("1.5", 1.5), ("1.75", 1.75), ("2.0", 2.0)] {
+            let parsed = SessionE2eConfig::parse(&to_args(&[
+                "--role",
+                "loopback",
+                "--vt-data-rate-limit-mult",
+                arg,
+            ]))
+            .expect(arg);
+            assert_eq!(
+                parsed.vt_data_rate_limits_mode,
+                VtDataRateLimitsMode::Multiplier(expected)
+            );
+        }
+
+        for bad in ["0.5", "4.5", "nan", "abc"] {
+            assert!(
+                SessionE2eConfig::parse(&to_args(&[
+                    "--role",
+                    "loopback",
+                    "--vt-data-rate-limit-mult",
+                    bad,
+                ]))
+                .is_err(),
+                "must reject {bad}"
+            );
+        }
     }
 
     #[test]

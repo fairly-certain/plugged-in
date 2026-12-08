@@ -6,13 +6,70 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
-use crate::apple::codec::{CfGuard, cf_number_i32, cv_pixel_format_for, new_cf_dict};
+use crate::apple::codec::{
+    CfGuard, cf_number_f64, cf_number_i32, cf_number_i64, cv_pixel_format_for, new_cf_dict,
+};
 pub use crate::apple::codec::{AppleHevcDecoder, ApplePixelBuffer, MacHevcDecoder, MacPixelBuffer};
 use crate::macos::ffi;
 use crate::now_monotonic_us;
 use crate::types::{
     EncodedFrame, EncoderConfig, HevcParamSets, MediaError, PixelFormat, VideoCodec,
 };
+
+/// `WX-02b`: Sliding window duration (seconds) for `kVTCompressionPropertyKey_DataRateLimits`.
+/// Derived strictly from official Apple `VideoToolbox/VTCompressionProperties.h` and QA1958.
+pub const VT_DATA_RATE_LIMIT_WINDOW_SECS: f64 = 1.0;
+
+/// Compute the 1-second byte ceiling (`headroom_mult × bps / 8`) for
+/// `kVTCompressionPropertyKey_DataRateLimits` (`[CFNumber(SInt64: bytes), CFNumber(Float64: 1.0)]`).
+#[inline]
+#[must_use]
+pub fn vt_data_rate_limit_bytes_for_bps(bps: u32, headroom_mult: f64) -> i64 {
+    let mult = if headroom_mult.is_finite() && headroom_mult > 0.0 {
+        headroom_mult
+    } else {
+        1.0
+    };
+    let bytes = ((f64::from(bps) * mult) / 8.0).round();
+    if !bytes.is_finite() || bytes < 1.0 {
+        1
+    } else {
+        bytes as i64
+    }
+}
+
+/// Apply `kVTCompressionPropertyKey_DataRateLimits` as `[bytes_limit_i64, window_secs_f64]`
+/// per official Apple `VideoToolbox/VTCompressionProperties.h` and QA1958.
+unsafe fn apply_vt_data_rate_limits(
+    session: ffi::VTCompressionSessionRef,
+    bps: u32,
+    headroom_mult: f64,
+) -> ffi::OSStatus {
+    let bytes_limit = vt_data_rate_limit_bytes_for_bps(bps, headroom_mult);
+    let bytes_num = cf_number_i64(bytes_limit);
+    let _bytes_guard = CfGuard(bytes_num.cast());
+    let secs_num = cf_number_f64(VT_DATA_RATE_LIMIT_WINDOW_SECS);
+    let _secs_guard = CfGuard(secs_num.cast());
+    let values: [*const c_void; 2] = [bytes_num.cast(), secs_num.cast()];
+    // SAFETY: `values` holds two valid `CFNumberRef` pointers; `kCFTypeArrayCallBacks` retains them.
+    let limits_arr = unsafe {
+        ffi::CFArrayCreate(
+            ptr::null(),
+            values.as_ptr(),
+            2,
+            &raw const ffi::kCFTypeArrayCallBacks,
+        )
+    };
+    let _arr_guard = CfGuard(limits_arr.cast());
+    // SAFETY: `session` is live and `limits_arr` is a valid CFArray of 2 CFNumbers `[bytes, secs]`.
+    unsafe {
+        ffi::VTSessionSetProperty(
+            session.cast(),
+            ffi::kVTCompressionPropertyKey_DataRateLimits,
+            limits_arr.cast(),
+        )
+    }
+}
 
 struct EncodeContext {
     tx: mpsc::Sender<Result<EncodedFrame, MediaError>>,
@@ -214,6 +271,9 @@ pub struct MacHevcEncoder {
     _ctx: Box<EncodeContext>,
     config: EncoderConfig,
     frame_counter: i64,
+    data_rate_limits_active: bool,
+    data_rate_limits_initial_status: Option<ffi::OSStatus>,
+    data_rate_limits_last_status: Option<ffi::OSStatus>,
 }
 
 impl MacHevcEncoder {
@@ -361,6 +421,25 @@ impl MacHevcEncoder {
                 ffi::kVTCompressionPropertyKey_MaxKeyFrameInterval,
                 max_gop_num.cast(),
             );
+        }
+
+        // `WX-02b`: Configurable `kVTCompressionPropertyKey_DataRateLimits` ALONE.
+        // Never touch `MaxFrameDelayCount` or `EnableLowLatencyRateControl`.
+        // Explicitly falls back to unconstrained if `VTSessionSetProperty` returns `OSStatus != 0`.
+        let (data_rate_limits_initial_status, data_rate_limits_active) =
+            if let Some(mult) = config
+                .data_rate_limit_multiplier
+                .filter(|m| m.is_finite() && *m > 0.0)
+            {
+                // SAFETY: `session` is a live `VTCompressionSessionRef`.
+                let st = unsafe { apply_vt_data_rate_limits(session, clamped_bps, mult) };
+                (Some(st), st == 0)
+            } else {
+                (None, false)
+            };
+
+        // SAFETY: `session` is a live `VTCompressionSessionRef`.
+        unsafe {
             let _ = ffi::VTCompressionSessionPrepareToEncodeFrames(session);
         }
 
@@ -370,6 +449,9 @@ impl MacHevcEncoder {
             _ctx: ctx,
             config,
             frame_counter: 0,
+            data_rate_limits_active,
+            data_rate_limits_initial_status,
+            data_rate_limits_last_status: data_rate_limits_initial_status,
         })
     }
 
@@ -418,7 +500,112 @@ impl MacHevcEncoder {
             });
         }
         self.config.target_bitrate_bps = bps;
+        // Coherently update `kVTCompressionPropertyKey_DataRateLimits` whenever ABR moves
+        // `AverageBitRate` so ABR ramp-up/ramp-down never leaves a stale burst ceiling.
+        // Falls back cleanly to unconstrained if VideoToolbox returns `OSStatus != 0`.
+        if self.data_rate_limits_active
+            && let Some(mult) = self
+                .config
+                .data_rate_limit_multiplier
+                .filter(|m| m.is_finite() && *m > 0.0)
+        {
+            // SAFETY: `self.session` is live.
+            let drl_st = unsafe { apply_vt_data_rate_limits(self.session, bps, mult) };
+            self.data_rate_limits_last_status = Some(drl_st);
+            if drl_st != 0 {
+                self.data_rate_limits_active = false;
+            }
+        }
         Ok(())
+    }
+
+    /// Whether `kVTCompressionPropertyKey_DataRateLimits` is currently active on this session
+    /// (`false` when unconfigured or after fallback on non-zero `OSStatus`).
+    #[must_use]
+    pub fn data_rate_limits_active(&self) -> bool {
+        self.data_rate_limits_active
+    }
+
+    /// Configured `DataRateLimits` headroom multiplier (`None` when disabled).
+    #[must_use]
+    pub fn data_rate_limit_multiplier(&self) -> Option<f64> {
+        self.config
+            .data_rate_limit_multiplier
+            .filter(|m| m.is_finite() && *m > 0.0)
+    }
+
+    /// Exact `OSStatus` returned by `VTSessionSetProperty(kVTCompressionPropertyKey_DataRateLimits)`
+    /// at session creation (`None` when `data_rate_limit_multiplier` is `None`).
+    #[must_use]
+    pub fn data_rate_limits_initial_status(&self) -> Option<i32> {
+        self.data_rate_limits_initial_status
+    }
+
+    /// Exact `OSStatus` returned by the most recent `VTSessionSetProperty(DataRateLimits)` call
+    /// (session creation or dynamic [`Self::set_bitrate_kbps`]; `None` when disabled).
+    #[must_use]
+    pub fn data_rate_limits_last_status(&self) -> Option<i32> {
+        self.data_rate_limits_last_status
+    }
+
+    /// Query `VTSessionCopyProperty(kVTCompressionPropertyKey_DataRateLimits)` and decode any
+    /// `[bytes_i64, window_secs_f64, ...]` pairs currently active on the `VTCompressionSession`.
+    pub fn data_rate_limits_readback(&self) -> Result<Option<Vec<(i64, f64)>>, i32> {
+        let mut val: ffi::CFTypeRef = ptr::null();
+        // SAFETY: `self.session` is live; `VTSessionCopyProperty` allocates/retains `val` on success.
+        let st = unsafe {
+            ffi::VTSessionCopyProperty(
+                self.session.cast(),
+                ffi::kVTCompressionPropertyKey_DataRateLimits,
+                ptr::null(),
+                &mut val,
+            )
+        };
+        if st != 0 {
+            return Err(st);
+        }
+        if val.is_null() {
+            return Ok(None);
+        }
+        let _guard = CfGuard(val);
+        // SAFETY: `val` is a `CFArrayRef` of alternating `CFNumber` `(bytes, seconds)` pairs.
+        let count = unsafe { ffi::CFArrayGetCount(val) };
+        if count <= 0 {
+            return Ok(None);
+        }
+        let mut pairs = Vec::with_capacity((count / 2) as usize);
+        let mut idx: ffi::CFIndex = 0;
+        while idx + 1 < count {
+            // SAFETY: `idx` is in bounds of `val`.
+            let bytes_ref = unsafe { ffi::CFArrayGetValueAtIndex(val, idx) };
+            // SAFETY: `idx + 1` is in bounds of `val`.
+            let secs_ref = unsafe { ffi::CFArrayGetValueAtIndex(val, idx + 1) };
+            let mut bytes_val: i64 = 0;
+            let mut secs_val: f64 = 0.0;
+            if !bytes_ref.is_null() && !secs_ref.is_null() {
+                // SAFETY: `bytes_ref` is a `CFNumberRef` per `VTCompressionProperties.h`.
+                let ok_b = unsafe {
+                    ffi::CFNumberGetValue(
+                        bytes_ref,
+                        ffi::kCFNumberSInt64Type,
+                        (&raw mut bytes_val).cast::<c_void>(),
+                    )
+                };
+                // SAFETY: `secs_ref` is a `CFNumberRef` per `VTCompressionProperties.h`.
+                let ok_s = unsafe {
+                    ffi::CFNumberGetValue(
+                        secs_ref,
+                        ffi::kCFNumberFloat64Type,
+                        (&raw mut secs_val).cast::<c_void>(),
+                    )
+                };
+                if ok_b != 0 && ok_s != 0 {
+                    pairs.push((bytes_val, secs_val));
+                }
+            }
+            idx += 2;
+        }
+        Ok(Some(pairs))
     }
 
     /// Cumulative count of frames dropped by VideoToolbox (`kVTEncodeInfo_FrameDropped`).
@@ -560,6 +747,7 @@ mod tests {
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: None,
         };
         let mut enc = MacHevcEncoder::new(cfg).expect("create VT HEVC encoder");
         let mut dec = MacHevcDecoder::new(ColorMatrix::Bt709Full);
@@ -635,6 +823,7 @@ mod tests {
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::P422_10,
             matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: None,
         };
         let mut enc = MacHevcEncoder::new(cfg).expect("create VT HEVC Main42210 encoder");
         assert!(
@@ -854,6 +1043,186 @@ mod tests {
                 ffi::VTCompressionSessionInvalidate(session);
                 ffi::CFRelease(session.cast());
             }
+        }
+    }
+
+    #[test]
+    fn macos_videotoolbox_data_rate_limits_os_status_readback_and_headroom_sweep() {
+        use crate::pattern::generate_high_entropy_test_card_with_format;
+
+        let width = 1920u32;
+        let height = 1080u32;
+        let fps = 60u32;
+        let target_bps = 20_000_000u32;
+        let multipliers: [Option<f64>; 4] = [None, Some(1.5), Some(1.75), Some(2.0)];
+
+        // 1. Verify OSStatus == noErr, hardware acceleration intact, and coherent readback across
+        //    session creation + dynamic ABR step-down & step-up for every headroom multiplier.
+        for mult in [1.5_f64, 1.75_f64, 2.0_f64] {
+            let on_cfg = EncoderConfig {
+                width,
+                height,
+                fps,
+                target_bitrate_bps: target_bps,
+                codec: VideoCodec::Hevc,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                data_rate_limit_multiplier: Some(mult),
+            };
+            let mut enc =
+                MacHevcEncoder::new(on_cfg).expect("create VT encoder with DataRateLimits");
+            assert!(enc.data_rate_limits_active());
+            assert_eq!(
+                enc.data_rate_limits_initial_status(),
+                Some(0),
+                "VTSessionSetProperty(DataRateLimits {mult}x) must return noErr (0)"
+            );
+            assert!(
+                enc.is_hardware_accelerated(),
+                "DataRateLimits {mult}x must keep Apple Silicon hardware Media Engine active"
+            );
+            let rb_init = enc
+                .data_rate_limits_readback()
+                .expect("VTSessionCopyProperty(DataRateLimits) initial readback");
+            let expected_init = vt_data_rate_limit_bytes_for_bps(target_bps, mult);
+            assert_eq!(
+                rb_init,
+                Some(vec![(expected_init, VT_DATA_RATE_LIMIT_WINDOW_SECS)]),
+                "initial DataRateLimits {mult}x readback mismatch"
+            );
+
+            enc.set_bitrate_kbps(10_000)
+                .expect("dynamic bitrate step-down with DataRateLimits");
+            assert_eq!(
+                enc.data_rate_limits_last_status(),
+                Some(0),
+                "dynamic DataRateLimits {mult}x update on step-down must return noErr"
+            );
+            assert!(enc.is_hardware_accelerated());
+            let rb_down = enc
+                .data_rate_limits_readback()
+                .expect("readback after step-down");
+            assert_eq!(
+                rb_down,
+                Some(vec![(
+                    vt_data_rate_limit_bytes_for_bps(10_000_000, mult),
+                    VT_DATA_RATE_LIMIT_WINDOW_SECS
+                )])
+            );
+
+            enc.set_bitrate_kbps(20_000)
+                .expect("dynamic bitrate restore with DataRateLimits");
+            assert_eq!(enc.data_rate_limits_last_status(), Some(0));
+            assert!(enc.is_hardware_accelerated());
+            let rb_up = enc
+                .data_rate_limits_readback()
+                .expect("readback after restore");
+            assert_eq!(
+                rb_up,
+                Some(vec![(expected_init, VT_DATA_RATE_LIMIT_WINDOW_SECS)])
+            );
+        }
+
+        // 2. High-entropy 1080p60 20 Mbps headroom sweep (120 frames = 2.0 s, IDR at frame 1 and 61)
+        //    measuring encode time P50/P95, AverageBitRate delivery, 1s/100ms peaks, and decoded PSNR.
+        let mut pb = MacPixelBuffer::new_nv12(width, height, ColorMatrix::Bt709Full)
+            .expect("create 1080p IOSurface pixel buffer");
+        let total_frames = 120u32;
+        let frames: Vec<(crate::Nv12Buffer, Vec<u8>)> = (1..=total_frames)
+            .map(|f| generate_high_entropy_test_card_with_format(width, height, f, PixelFormat::Nv12))
+            .collect();
+
+        let avg_mbps = |sizes: &[usize]| -> f64 {
+            let bytes: usize = sizes.iter().sum();
+            let secs = sizes.len() as f64 / f64::from(fps);
+            (bytes as f64 * 8.0) / (secs * 1_000_000.0)
+        };
+        let peak_window_mbps = |sizes: &[usize], win_frames: usize| -> f64 {
+            let win = win_frames.min(sizes.len()).max(1);
+            let mut sum: usize = sizes[..win].iter().sum();
+            let mut best = sum;
+            for i in win..sizes.len() {
+                sum = sum + sizes[i] - sizes[i - win];
+                best = best.max(sum);
+            }
+            let secs = win as f64 / f64::from(fps);
+            (best as f64 * 8.0) / (secs * 1_000_000.0)
+        };
+
+        println!(
+            "[WX-02b headroom sweep] 1080p60 high-entropy target={:.1}Mbps ({total_frames} frames)",
+            f64::from(target_bps) / 1_000_000.0
+        );
+        for mult in multipliers {
+            let cfg = EncoderConfig {
+                width,
+                height,
+                fps,
+                target_bitrate_bps: target_bps,
+                codec: VideoCodec::Hevc,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                data_rate_limit_multiplier: mult,
+            };
+            let mut enc = MacHevcEncoder::new(cfg).expect("create sweep VT encoder");
+            let mut dec = MacHevcDecoder::new(ColorMatrix::Bt709Full);
+            assert!(enc.is_hardware_accelerated());
+            if mult.is_some() {
+                assert_eq!(enc.data_rate_limits_initial_status(), Some(0));
+            } else {
+                assert_eq!(enc.data_rate_limits_initial_status(), None);
+            }
+
+            let mut sizes = Vec::with_capacity(total_frames as usize);
+            let mut enc_us = Vec::with_capacity(total_frames as usize);
+            let mut idr_max = 0usize;
+            let mut p_max = 0usize;
+            let mut last_psnr = 0.0_f64;
+
+            for (idx, (nv12, ref_rgba)) in frames.iter().enumerate() {
+                let f = (idx + 1) as u32;
+                pb.copy_from_nv12(nv12.planes()).unwrap();
+                let force_idr = f == 1 || f == 61;
+                let t0 = now_monotonic_us();
+                let ef = enc
+                    .encode_pixel_buffer(&pb, f, t0, force_idr)
+                    .expect("encode high-entropy frame");
+                let dt_us = ef.encode_done_us.saturating_sub(t0);
+                if f > 5 {
+                    enc_us.push(dt_us);
+                }
+                let sz = ef.hvcc_payload.len();
+                sizes.push(sz);
+                if ef.is_keyframe {
+                    idr_max = idr_max.max(sz);
+                } else {
+                    p_max = p_max.max(sz);
+                }
+                let decoded = dec.decode(&ef).expect("decode high-entropy frame");
+                if f == total_frames {
+                    let dec_rgba = decoded
+                        .with_nv12_planes(nv12_to_rgba_bt709_full)
+                        .expect("readback final frame");
+                    last_psnr = verify_rendered_rgba(ref_rgba, &dec_rgba, width, height, f).psnr_db;
+                }
+            }
+
+            enc_us.sort_unstable();
+            let p50_ms = enc_us[enc_us.len() / 2] as f64 / 1000.0;
+            let p95_ms = enc_us[(enc_us.len() * 95) / 100] as f64 / 1000.0;
+            let label = match mult {
+                None => "OFF  ".to_owned(),
+                Some(m) => format!("{m:.2}x"),
+            };
+            println!(
+                "[WX-02b headroom] {label} | enc P50={p50_ms:.2}ms P95={p95_ms:.2}ms | avg={:.2}Mbps peak1s={:.2}Mbps peak100ms={:.2}Mbps | max_idr={idr_max}B max_p={p_max}B | psnr={last_psnr:.2}dB | drops={}",
+                avg_mbps(&sizes),
+                peak_window_mbps(&sizes, 60),
+                peak_window_mbps(&sizes, 6),
+                enc.dropped_frames(),
+            );
+            assert_eq!(enc.dropped_frames(), 0, "DataRateLimits {label} must not drop frames");
+            assert!(enc.is_hardware_accelerated());
         }
     }
 }

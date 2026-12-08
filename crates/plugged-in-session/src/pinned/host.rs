@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -82,6 +82,20 @@ pub struct PinnedHostStats {
     pub bulk_completed: AtomicBool,
     /// Whether the bulk workload ran with adaptive yielding enabled.
     pub bulk_yielding_enabled: AtomicBool,
+    /// Whether Apple Silicon VideoToolbox hardware acceleration was active (`WX-02b`).
+    pub vt_hw_accel: AtomicBool,
+    /// Whether `kVTCompressionPropertyKey_DataRateLimits` was enabled on the encoder (`WX-02b`).
+    pub vt_data_rate_limits_enabled: AtomicBool,
+    /// Active headroom multiplier in milli-units (e.g. `1750` = `1.75×`; `0` when OFF).
+    pub vt_data_rate_limit_mult_milli: AtomicU32,
+    /// Whether `vt_data_rate_limits_os_status` was populated by a `VTSessionSetProperty` call.
+    pub vt_data_rate_limits_has_status: AtomicBool,
+    /// Exact `OSStatus` returned by `VTSessionSetProperty(kVTCompressionPropertyKey_DataRateLimits)`.
+    pub vt_data_rate_limits_os_status: AtomicI32,
+    /// Readback byte ceiling from `VTSessionCopyProperty(DataRateLimits)` (`0` if unset/none).
+    pub vt_data_rate_limits_readback_bytes: AtomicI64,
+    /// Readback window duration in milliseconds (`1000` for `1.0 s`, `0` if unset/none).
+    pub vt_data_rate_limits_readback_window_ms: AtomicU32,
 }
 
 impl PinnedHostStats {
@@ -251,6 +265,33 @@ impl PinnedBulkWorkloadConfig {
     }
 }
 
+/// Per-session policy for macOS VideoToolbox `kVTCompressionPropertyKey_DataRateLimits`
+/// (`[mult * bps / 8, 1.0]`, updated coherently on `set_bitrate_kbps`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum VtDataRateLimitsMode {
+    /// Inherit [`plugged_in_media::EncoderConfig::default_vt_data_rate_limit_multiplier`].
+    #[default]
+    Default,
+    /// Explicitly disable `DataRateLimits` (unconstrained).
+    Off,
+    /// Explicitly enable `DataRateLimits` with the specified 1-second headroom multiplier
+    /// (e.g., `1.5`, `1.75`, `2.0`).
+    Multiplier(f64),
+}
+
+impl VtDataRateLimitsMode {
+    /// Resolve this override to the concrete `EncoderConfig::data_rate_limit_multiplier` value.
+    #[must_use]
+    pub fn resolve(self) -> Option<f64> {
+        match self {
+            Self::Default => plugged_in_media::EncoderConfig::default_vt_data_rate_limit_multiplier(),
+            Self::Off => None,
+            Self::Multiplier(m) if m.is_finite() && m > 0.0 => Some(m),
+            Self::Multiplier(_) => None,
+        }
+    }
+}
+
 /// Configuration for [`run_pinned_host_streamer`] operating over two already-bound
 /// mutually-pinned sessions: `control_session` (`VO`) and `media_session` (`VI`).
 pub struct PinnedHostConfig {
@@ -303,6 +344,14 @@ pub struct PinnedHostConfig {
     pub bulk_pressure_feed: Option<BulkPressureFeed>,
     /// Optional synthetic bulk workload streamed on `VO` concurrently with video.
     pub bulk_workload: Option<PinnedBulkWorkloadConfig>,
+    /// Optional explicit initial/max encoder target bitrate in kbps (`None` = default 20 Mbps init,
+    /// 35 Mbps max). Used by high-rate benchmark suites so ABR targets a reproducible ceiling.
+    pub target_bitrate_kbps: Option<u32>,
+    /// When `true` with `HostSourceMode::Synthetic`, generate deterministic high-entropy frames
+    /// (`generate_high_entropy_test_card_with_format`) to exercise encoder rate control.
+    pub high_entropy_synthetic: bool,
+    /// Optional per-session override for macOS VideoToolbox `kVTCompressionPropertyKey_DataRateLimits`.
+    pub vt_data_rate_limits_mode: VtDataRateLimitsMode,
 }
 
 impl PinnedHostConfig {
@@ -428,14 +477,14 @@ pub(crate) async fn send_encoded_frame_pinned<S: TransportSession>(
         .0
 }
 
-/// [`send_encoded_frame_pinned`] plus the number of slices handed to QUIC (`0` unless `Sent`),
-/// used for `FrameHost` telemetry.
+/// [`send_encoded_frame_pinned`] plus the slice count and total wire-with-FEC bytes handed to
+/// QUIC (`0` unless `Sent`), used for `FrameHost` telemetry.
 async fn send_encoded_frame_pinned_counted<S: TransportSession>(
     media_session: &S,
     frame: &EncodedFrame,
     max_dgram: usize,
     fec_group_size: usize,
-) -> (PinnedSendOutcome, u16) {
+) -> (PinnedSendOutcome, u16, u32) {
     let outcome = match send_encoded_frame_sliced(
         media_session,
         frame,
@@ -445,7 +494,13 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
     )
     .await
     {
-        Ok(slice_count) => return (PinnedSendOutcome::Sent, slice_count),
+        Ok(report) => {
+            return (
+                PinnedSendOutcome::Sent,
+                report.slice_count,
+                report.wire_with_fec_bytes,
+            );
+        }
         Err(FrameSendError::OversizedDatagram {
             attempted,
             max_allowed,
@@ -462,7 +517,7 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
         }
         Err(FrameSendError::Disconnected) => PinnedSendOutcome::Closed,
     };
-    (outcome, 0)
+    (outcome, 0, 0)
 }
 
 /// Recover from a mid-session media path-MTU shrink without touching either session: count the
@@ -530,6 +585,7 @@ struct HostSendTiming {
     /// All slices handed to QUIC.
     tx_done_us: u64,
     slice_count: u16,
+    wire_with_fec_bytes: u32,
     fec_group: usize,
     abr_kbps: u32,
 }
@@ -571,6 +627,7 @@ fn record_pinned_frame_host(
         ef.is_keyframe,
         false,
         wire_bytes,
+        t.wire_with_fec_bytes,
         t.slice_count,
         t.fec_group as u32,
         t.abr_kbps,
@@ -960,14 +1017,18 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let stream_generation = next_stream_generation();
     let wire_gen = wire_stream_gen(stream_generation);
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let initial_kbps = cfg.target_bitrate_kbps.unwrap_or(20_000).clamp(750, 120_000);
+    let max_kbps = cfg.target_bitrate_kbps.map_or(35_000, |k| k.clamp(750, 120_000));
+    let high_entropy_synthetic = cfg.high_entropy_synthetic;
+    let vt_data_rate_limits_mode = cfg.vt_data_rate_limits_mode;
     let abr = Arc::new(std::sync::Mutex::new(GenerationFencedAbrGate::new(
         stream_generation,
-        20_000,
+        initial_kbps,
         750,
-        35_000,
+        max_kbps,
         FirstPictureRecoveryConfig::default(),
     )));
-    stats.bitrate_kbps.store(20_000, Ordering::Release);
+    stats.bitrate_kbps.store(initial_kbps, Ordering::Release);
 
     let (internal_shutdown_tx, internal_shutdown_rx) = tokio::sync::watch::channel(false);
     let _host_stop_guard = HostStopGuard {
@@ -1306,6 +1367,9 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 enc_display_id,
                 cursor_decision,
                 enc_bulk_feed,
+                initial_kbps,
+                high_entropy_synthetic,
+                vt_data_rate_limits_mode,
             ) {
                 let _ = err_tx.send(err);
             }
@@ -1412,13 +1476,14 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                         }
                         // Query the live `VI` datagram ceiling per frame (never cached).
                         let max_dgram = effective_max_dgram(&media_session, remote_ip);
-                        let (outcome, slice_count) = send_encoded_frame_pinned_counted(
-                            &media_session,
-                            &ef,
-                            max_dgram,
-                            fec_group,
-                        )
-                        .await;
+                        let (outcome, slice_count, wire_with_fec_bytes) =
+                            send_encoded_frame_pinned_counted(
+                                &media_session,
+                                &ef,
+                                max_dgram,
+                                fec_group,
+                            )
+                            .await;
                         match outcome {
                             PinnedSendOutcome::Sent => {
                                 if ef.frame_id > 0 {
@@ -1435,6 +1500,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                                                 send_us,
                                                 tx_done_us: now_monotonic_us(),
                                                 slice_count,
+                                                wire_with_fec_bytes,
                                                 fec_group,
                                                 abr_kbps,
                                             },

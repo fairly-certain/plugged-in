@@ -46,6 +46,28 @@ pub(crate) fn cf_number_i32(val: i32) -> ffi::CFNumberRef {
     }
 }
 
+pub(crate) fn cf_number_i64(val: i64) -> ffi::CFNumberRef {
+    // SAFETY: `val` is valid for the duration of `CFNumberCreate`, which copies the scalar.
+    unsafe {
+        ffi::CFNumberCreate(
+            ptr::null(),
+            ffi::kCFNumberSInt64Type,
+            (&raw const val).cast::<c_void>(),
+        )
+    }
+}
+
+pub(crate) fn cf_number_f64(val: f64) -> ffi::CFNumberRef {
+    // SAFETY: `val` is valid for the duration of `CFNumberCreate`, which copies the scalar.
+    unsafe {
+        ffi::CFNumberCreate(
+            ptr::null(),
+            ffi::kCFNumberFloat64Type,
+            (&raw const val).cast::<c_void>(),
+        )
+    }
+}
+
 pub(crate) fn cv_pixel_format_for(pixel_format: PixelFormat, matrix: ColorMatrix) -> ffi::OSType {
     match (pixel_format, matrix) {
         (PixelFormat::Nv12, ColorMatrix::Bt709Full) => {

@@ -8,6 +8,11 @@ license.workspace = true
 default = ["gpu-bench"]
 gpu-bench = ["dep:plugged-in-wgpu", "dep:png"]
 macos-fast-udp = ["plugged-in-transport/macos-fast-udp"]
+# Opt-in WX-02b VideoToolbox `kVTCompressionPropertyKey_DataRateLimits` hard window cap (default OFF).
+vt-data-rate-limits = [
+    "plugged-in-media/vt-data-rate-limits",
+    "plugged-in-session/vt-data-rate-limits",
+]
 
 [dependencies]
 plugged-in-core = { path = "../plugged-in-core" }

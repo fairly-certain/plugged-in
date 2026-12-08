@@ -15,7 +15,7 @@ use plugged_in_transport::BulkPressureFeed;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::host::publish_abr_pressure;
-use super::host::PinnedHostStats;
+use super::host::{PinnedHostStats, VtDataRateLimitsMode};
 use crate::config::HostSourceMode;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::recovery::GatePollAction;
@@ -112,6 +112,9 @@ pub(super) fn run_pinned_blocking_encoder(
     active_display_id: Arc<AtomicU32>,
     cursor_decision: CursorOwnershipDecision,
     bulk_pressure: Option<BulkPressureFeed>,
+    initial_bitrate_kbps: u32,
+    high_entropy_synthetic: bool,
+    vt_data_rate_limits_mode: VtDataRateLimitsMode,
 ) -> Result<(), String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let tele = telemetry.as_deref();
@@ -123,7 +126,10 @@ pub(super) fn run_pinned_blocking_encoder(
             MacCaptureConfig, MacHevcEncoder, MacPixelBuffer, MacScreenCapturer, MacVirtualDisplay,
             VirtualDisplayConfig,
         };
-        use plugged_in_media::{EncoderConfig, VideoCodec, generate_test_card_with_format};
+        use plugged_in_media::{
+            EncoderConfig, VideoCodec, generate_high_entropy_test_card_with_format,
+            generate_test_card_with_format,
+        };
 
         let clamped = clamp_negotiated_video_mode(
             VideoModeRequest {
@@ -138,19 +144,53 @@ pub(super) fn run_pinned_blocking_encoder(
         let fps = clamped.fps;
         stats.width.store(width, Ordering::Release);
         stats.height.store(height, Ordering::Release);
-        stats.bitrate_kbps.store(20_000, Ordering::Release);
+        stats
+            .bitrate_kbps
+            .store(initial_bitrate_kbps, Ordering::Release);
 
+        let drl_mult = vt_data_rate_limits_mode.resolve();
         let enc_cfg = EncoderConfig {
             width,
             height,
             fps,
-            target_bitrate_bps: 20_000_000,
+            target_bitrate_bps: initial_bitrate_kbps.saturating_mul(1_000),
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: drl_mult,
         };
         let mut encoder = MacHevcEncoder::new(enc_cfg)
             .map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
+        stats
+            .vt_hw_accel
+            .store(encoder.is_hardware_accelerated(), Ordering::Release);
+        stats
+            .vt_data_rate_limits_enabled
+            .store(encoder.data_rate_limits_active(), Ordering::Release);
+        if let Some(m) = drl_mult.filter(|_| encoder.data_rate_limits_active()) {
+            stats
+                .vt_data_rate_limit_mult_milli
+                .store((m * 1_000.0).round().max(0.0) as u32, Ordering::Release);
+        }
+        if let Some(st) = encoder.data_rate_limits_initial_status() {
+            stats
+                .vt_data_rate_limits_os_status
+                .store(st, Ordering::Release);
+            stats
+                .vt_data_rate_limits_has_status
+                .store(true, Ordering::Release);
+        }
+        if let Ok(Some(pairs)) = encoder.data_rate_limits_readback()
+            && let Some(&(bytes_limit, window_secs)) = pairs.first()
+        {
+            stats
+                .vt_data_rate_limits_readback_bytes
+                .store(bytes_limit, Ordering::Release);
+            stats.vt_data_rate_limits_readback_window_ms.store(
+                (window_secs * 1_000.0).round().max(0.0) as u32,
+                Ordering::Release,
+            );
+        }
 
         let _virtual_display = if source == HostSourceMode::Virtual {
             let vd = MacVirtualDisplay::new(VirtualDisplayConfig {
@@ -244,6 +284,14 @@ pub(super) fn run_pinned_blocking_encoder(
             {
                 let _ = encoder.set_bitrate_kbps(kbps);
                 stats.bitrate_kbps.store(kbps, Ordering::Release);
+                if let Some(st) = encoder.data_rate_limits_last_status() {
+                    stats
+                        .vt_data_rate_limits_os_status
+                        .store(st, Ordering::Release);
+                    stats
+                        .vt_data_rate_limits_has_status
+                        .store(true, Ordering::Release);
+                }
             }
             let force_kf = frame_id == 1 || action.is_some_and(|a| a.force_keyframe);
             let fec_group = action.map_or(8, |a| a.fec_group_size);
@@ -283,8 +331,16 @@ pub(super) fn run_pinned_blocking_encoder(
                     if force_kf {
                         idle_detector.invalidate();
                     }
-                    let (yuv, _) =
-                        generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12);
+                    let (yuv, _) = if high_entropy_synthetic {
+                        generate_high_entropy_test_card_with_format(
+                            width,
+                            height,
+                            frame_id,
+                            PixelFormat::Nv12,
+                        )
+                    } else {
+                        generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12)
+                    };
                     if idle_detector.inspect_nv12(yuv.planes(), force_kf) == IdleDecision::SkipIdle
                     {
                         None
@@ -353,7 +409,10 @@ pub(super) fn run_pinned_blocking_encoder(
     #[cfg(target_os = "linux")]
     {
         use plugged_in_media::linux::{LinuxEncoderSource, LinuxVaapiHevcEncoder};
-        use plugged_in_media::{EncoderConfig, VideoCodec, generate_test_card_with_format};
+        use plugged_in_media::{
+            EncoderConfig, VideoCodec, generate_high_entropy_test_card_with_format,
+            generate_test_card_with_format,
+        };
         use plugged_in_platform::linux::{LinuxScreenCastSession, ScreenCastMode};
 
         // Linux cursor sampling always targets the default display.
@@ -398,18 +457,22 @@ pub(super) fn run_pinned_blocking_encoder(
         let fps = clamped.fps;
         stats.width.store(width, Ordering::Release);
         stats.height.store(height, Ordering::Release);
-        stats.bitrate_kbps.store(20_000, Ordering::Release);
+        stats
+            .bitrate_kbps
+            .store(initial_bitrate_kbps, Ordering::Release);
 
         let is_pipewire = matches!(enc_source, LinuxEncoderSource::PipeWire { .. });
         let enc_cfg = EncoderConfig {
             width,
             height,
             fps,
-            target_bitrate_bps: 20_000_000,
+            target_bitrate_bps: initial_bitrate_kbps.saturating_mul(1_000),
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: None,
         };
+        let _ = vt_data_rate_limits_mode;
         let mut encoder = LinuxVaapiHevcEncoder::new(enc_cfg, enc_source)
             .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
         if is_pipewire {
@@ -442,8 +505,16 @@ pub(super) fn run_pinned_blocking_encoder(
                     idle_detector.invalidate();
                     let _ = encoder.force_keyframe();
                 }
-                let (yuv, _) =
-                    generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12);
+                let (yuv, _) = if high_entropy_synthetic {
+                    generate_high_entropy_test_card_with_format(
+                        width,
+                        height,
+                        frame_id,
+                        PixelFormat::Nv12,
+                    )
+                } else {
+                    generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12)
+                };
                 if idle_detector.inspect_nv12(yuv.planes(), force_kf) == IdleDecision::SkipIdle {
                     None
                 } else {
@@ -553,6 +624,9 @@ pub(super) fn run_pinned_blocking_encoder(
             active_display_id,
             cursor_decision,
             bulk_pressure,
+            initial_bitrate_kbps,
+            high_entropy_synthetic,
+            vt_data_rate_limits_mode,
         );
         Err("Host streaming requires macOS or Linux".to_owned())
     }

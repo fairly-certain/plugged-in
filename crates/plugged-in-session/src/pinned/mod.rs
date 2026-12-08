@@ -17,7 +17,8 @@ mod legs;
 mod viewer;
 
 pub use host::{
-    PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, run_pinned_host_streamer,
+    PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, VtDataRateLimitsMode,
+    run_pinned_host_streamer,
 };
 pub use legs::{accept_pinned_leg, dial_pinned_leg, dial_pinned_leg_with_scope_ids};
 pub use viewer::{
@@ -380,6 +381,9 @@ mod tests {
             cursor_sampler: None,
             bulk_pressure_feed: None,
             bulk_workload: None,
+            target_bitrate_kbps: None,
+            high_entropy_synthetic: false,
+            vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
         }
     }
 

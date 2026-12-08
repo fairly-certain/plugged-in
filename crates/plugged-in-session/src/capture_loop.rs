@@ -64,6 +64,7 @@ pub(crate) fn run_blocking_host_encoder(
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: EncoderConfig::default_vt_data_rate_limit_multiplier(),
         };
         let mut encoder = match MacHevcEncoder::new(enc_cfg) {
             Ok(enc) => enc,
@@ -385,6 +386,7 @@ pub(crate) fn run_blocking_host_encoder(
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: EncoderConfig::default_vt_data_rate_limit_multiplier(),
         };
         let mut encoder = match LinuxVaapiHevcEncoder::new(enc_cfg, enc_source) {
             Ok(enc) => enc,

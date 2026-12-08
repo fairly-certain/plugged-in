@@ -251,7 +251,12 @@ pub enum TraceEventKind {
         frame_id: u32,
         is_keyframe: bool,
         is_idle_keepalive: bool,
+        /// Raw encoded bitstream bytes (`hvcc_payload.len()` before slicing/FEC).
         wire_bytes: u32,
+        /// Total wire bytes handed to QUIC after packetizer framing + XOR FEC parity slices
+        /// (`0` in legacy pre-`WX-02b` traces).
+        #[serde(default)]
+        wire_with_fec_bytes: u32,
         slice_count: u16,
         fec_group: u32,
         abr_kbps: u32,
@@ -535,6 +540,7 @@ impl FlightRecord {
         is_keyframe: bool,
         is_idle_keepalive: bool,
         wire_bytes: u32,
+        wire_with_fec_bytes: u32,
         slice_count: u16,
         fec_group: u32,
         abr_kbps: u32,
@@ -549,16 +555,19 @@ impl FlightRecord {
         if is_idle_keepalive {
             flags |= flight_flags::IDLE_KEEPALIVE;
         }
-        // Pack `fec_group` (low 16) in `field_d`, `abr_kbps` in `field_b`, `wire_bytes` in `field_a`.
-        // Pack `frame_id` (low 32) and `host_total_us` (low 32) into `aux2`.
+        // Pack `fec_group` (low 32) and `wire_with_fec_bytes` (high 32) in `aux3`,
+        // `abr_kbps` in `field_b`, raw encoded `wire_bytes` in `field_a`.
+        // Pack `frame_id` (high 32) and `host_total_us` (low 32) into `aux2`.
         let aux2 = ((frame_id as u64) << 32) | (host_total_us & 0xFFFF_FFFF);
+        let aux3 = (((wire_with_fec_bytes as u64) << 32) | ((fec_group as u64) & 0xFFFF_FFFF))
+            as i64;
         Self {
             ts_us,
             seq_or_id: capture_seq,
             aux0: last_injected_input_seq,
             aux1: source_pts_us,
             aux2,
-            aux3: (fec_group as i64) & 0xFFFF_FFFF,
+            aux3,
             field_a: wire_bytes,
             field_b: abr_kbps,
             field_c: slice_count,
@@ -961,7 +970,9 @@ impl FlightRecord {
             FlightRecordKind::FrameHost => {
                 let frame_id = (self.aux2 >> 32) as u32;
                 let host_total_us = self.aux2 & 0xFFFF_FFFF;
-                let fec_group = (self.aux3 as u64 & 0xFFFF_FFFF) as u32;
+                let raw_aux3 = self.aux3 as u64;
+                let fec_group = (raw_aux3 & 0xFFFF_FFFF) as u32;
+                let wire_with_fec_bytes = (raw_aux3 >> 32) as u32;
                 Some(TraceEvent::new(
                     self.ts_us,
                     role,
@@ -971,6 +982,7 @@ impl FlightRecord {
                         is_keyframe: (self.flags & flight_flags::KEYFRAME) != 0,
                         is_idle_keepalive: (self.flags & flight_flags::IDLE_KEEPALIVE) != 0,
                         wire_bytes: self.field_a,
+                        wire_with_fec_bytes,
                         slice_count: self.field_c,
                         fec_group,
                         abr_kbps: self.field_b,
@@ -1841,6 +1853,7 @@ mod tests {
                     is_keyframe: true,
                     is_idle_keepalive: false,
                     wire_bytes: 18_400,
+                    wire_with_fec_bytes: 21_200,
                     slice_count: 16,
                     fec_group: 1,
                     abr_kbps: 15_000,

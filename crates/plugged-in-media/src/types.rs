@@ -602,9 +602,29 @@ pub struct EncoderConfig {
     pub codec: VideoCodec,
     pub pixel_format: PixelFormat,
     pub matrix: ColorMatrix,
+    /// Opt-in macOS VideoToolbox `kVTCompressionPropertyKey_DataRateLimits` hard 1-second window
+    /// headroom multiplier relative to `target_bitrate_bps` (`None` = unconstrained / OFF;
+    /// `Some(mult)` sets `[mult * bps / 8, 1.0]`, updated coherently on `set_bitrate_kbps`).
+    pub data_rate_limit_multiplier: Option<f64>,
 }
 
+/// Default macOS VideoToolbox `DataRateLimits` 1-second headroom multiplier when the opt-in
+/// `vt-data-rate-limits` feature is active.
+pub const VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER: f64 = 1.75;
+
 impl EncoderConfig {
+    /// Returns the default macOS VideoToolbox `DataRateLimits` headroom multiplier (`None` by
+    /// default unless the opt-in `vt-data-rate-limits` Cargo feature is enabled).
+    #[inline]
+    #[must_use]
+    pub const fn default_vt_data_rate_limit_multiplier() -> Option<f64> {
+        if cfg!(feature = "vt-data-rate-limits") {
+            Some(VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER)
+        } else {
+            None
+        }
+    }
+
     pub fn hevc_1080p(fps: u32, bitrate_mbps: u32) -> Self {
         Self {
             width: 1920,
@@ -614,6 +634,7 @@ impl EncoderConfig {
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: None,
         }
     }
 }
