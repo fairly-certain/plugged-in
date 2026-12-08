@@ -205,7 +205,7 @@ impl FastTestCardNv12Generator {
         let mut nv12 = Nv12Buffer::new(width, height, ColorMatrix::Bt709Full);
         let (bg_y, bg_u, bg_v) = rgb_to_yuv_bt709_full(24, 26, 32);
         nv12.y_plane.fill(bg_y);
-        for chunk in nv12.uv_plane.chunks_exact_mut(2) {
+        for chunk in nv12.uv_plane.as_chunks_mut::<2>().0 {
             chunk[0] = bg_u;
             chunk[1] = bg_v;
         }
