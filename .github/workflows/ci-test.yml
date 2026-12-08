@@ -41,7 +41,20 @@ jobs:
             libwayland-dev libxkbcommon-dev \
             libpipewire-0.3-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            libva-dev libdrm-dev libvulkan-dev
+            libva-dev libdrm-dev libvulkan-dev \
+            nftables iproute2 conntrack
+
+      # patchbay_roam (W3-06) builds real NAT/roaming topologies in unprivileged user + network
+      # namespaces. Ubuntu 24.04 blocks unprivileged userns via AppArmor by default. This runs
+      # BEFORE scripts/check.sh because `cargo test --workspace` also executes patchbay_roam,
+      # which fails loudly (never skips) when namespaces, nft, tc, ip or conntrack are missing.
+      - name: Allow unprivileged user namespaces (patchbay)
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare --user --map-current-user --net true
+          nft --version && tc -V && ip -V && conntrack --version
 
       - name: Offline external-types guard (self-test + repository scan)
         run: python3 scripts/check-external-types.py --self-test && python3 scripts/check-external-types.py
@@ -66,6 +79,9 @@ jobs:
 
       - name: Deterministic transport / MTU / lifecycle gate
         run: cargo run --release -p plugged-in-bench -- transport-gate
+
+      - name: Real-kernel NAT / roaming / MTU lab (patchbay, W3-06)
+        run: cargo test --release -p plugged-in-bench --test patchbay_roam -- --nocapture
 
   external-types-nightly:
     name: cargo-check-external-types (nightly)

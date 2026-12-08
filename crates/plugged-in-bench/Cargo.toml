@@ -25,5 +25,15 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
+# Real-kernel NAT / roaming lab (Linux network namespaces + nftables + tc netem).
+# MIT OR Apache-2.0; `dns-server` default feature dropped (unused).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+patchbay = { version = "0.8", default-features = false }
+
+[[test]]
+name = "patchbay_roam"
+path = "tests/patchbay_roam.rs"
+harness = false
+
 [lints]
 workspace = true

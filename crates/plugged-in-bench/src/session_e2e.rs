@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use plugged_in_media::{
-    NullDecoderFactory, PixelFormat, VideoFrame, generate_test_card_with_format,
+    FrameBacking, NullDecoderFactory, PixelFormat, VideoFrame, generate_test_card_with_format,
     now_monotonic_us,
 };
 use plugged_in_platform::{BufferProfile, TrafficClass};
@@ -77,6 +77,10 @@ const DEFAULT_HOVER_INTERVAL_MS: u32 = 150;
 pub const PINNED_READY_PREFIX: &str = "PINNED_READY ";
 /// `periodic_golden` captures one golden pair every N presented frames.
 const GOLDEN_PERIOD_FRAMES: u64 = 120;
+/// Cap on periodic golden frames held until the decode loop exits. When full, every other
+/// stashed frame is dropped and the sampling stride doubles, so the kept set stays evenly
+/// spread across the whole session while memory stays bounded.
+const MAX_PERIODIC_GOLDEN_STASH: usize = 8;
 /// Accept/dial window for remote pinned legs (covers the signaling round trip via the script).
 const PINNED_REMOTE_LEG_DEADLINE: Duration = Duration::from_secs(30);
 /// Accept/dial window for in-process loopback pinned legs.
@@ -546,8 +550,77 @@ struct HeadlessSessionSink {
     readback_overhead_us: AtomicU64,
     visual_score: Mutex<Option<StaticVisualScore>>,
     readback_error: Mutex<Option<String>>,
+    golden_stash: Mutex<GoldenStash>,
     #[cfg(feature = "gpu-bench")]
     gpu: Option<Mutex<plugged_in_wgpu::HeadlessVideoRenderer>>,
+}
+
+/// Golden frames held (by reference-counted handle or owned CPU planes) on the decode thread
+/// and scored only after the viewer decode loop exits, so readback + SSIM/PSNR never sits
+/// inside `on_video_frame`.
+#[derive(Default)]
+struct GoldenStash {
+    periodic: Vec<VideoFrame>,
+    /// Periodic sampling stride in units of `GOLDEN_PERIOD_FRAMES` (0 means 1).
+    periodic_stride: u64,
+    final_frame: Option<VideoFrame>,
+}
+
+impl GoldenStash {
+    fn push_periodic(&mut self, frames_received: u64, frame: &VideoFrame) {
+        let period_idx = frames_received / GOLDEN_PERIOD_FRAMES;
+        let stride = self.periodic_stride.max(1);
+        if !period_idx.is_multiple_of(stride) {
+            return;
+        }
+        if self.periodic.len() >= MAX_PERIODIC_GOLDEN_STASH {
+            // Stashed indices are stride, 2*stride, ...: keep the odd positions (the multiples
+            // of 2*stride) so the survivors line up with the doubled stride.
+            let mut pos = 0usize;
+            self.periodic.retain(|_| {
+                pos += 1;
+                pos.is_multiple_of(2)
+            });
+            self.periodic_stride = stride * 2;
+            if !period_idx.is_multiple_of(self.periodic_stride) {
+                return;
+            }
+        }
+        self.periodic.push(clone_golden_frame(frame));
+    }
+
+    /// Drain every stashed frame (periodic first, final last).
+    fn take_all(&mut self) -> Vec<VideoFrame> {
+        let mut frames = std::mem::take(&mut self.periodic);
+        frames.extend(self.final_frame.take());
+        frames
+    }
+}
+
+/// Snapshot a decoded frame so it outlives the decode callback. GPU backings are retained, not
+/// copied: a `CVPixelBuffer` is `CFRetain`ed (VideoToolbox's pool cannot recycle it while held,
+/// and the `IOSurface` stays valid after the decompression session is torn down) and a Linux
+/// `DMA-BUF` frame clones its `Arc` to the owning GStreamer sample. CPU NV12 planes are copied
+/// (one memcpy of ~1.5 bytes/pixel), still far cheaper than readback + scoring.
+fn clone_golden_frame(frame: &VideoFrame) -> VideoFrame {
+    let backing = match &frame.backing {
+        FrameBacking::CpuNv12(buf) => FrameBacking::CpuNv12(buf.clone()),
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        FrameBacking::MacPixelBuffer(pb) => FrameBacking::MacPixelBuffer(pb.clone()),
+        #[cfg(target_os = "linux")]
+        FrameBacking::LinuxDmabuf(dma) => FrameBacking::LinuxDmabuf(dma.clone()),
+    };
+    VideoFrame {
+        frame_id: frame.frame_id,
+        width: frame.width,
+        height: frame.height,
+        pixel_format: frame.pixel_format,
+        matrix: frame.matrix,
+        is_keyframe: frame.is_keyframe,
+        capture_ts_us: frame.capture_ts_us,
+        decode_done_us: frame.decode_done_us,
+        backing,
+    }
 }
 
 impl HeadlessSessionSink {
@@ -579,6 +652,7 @@ impl HeadlessSessionSink {
             readback_overhead_us: AtomicU64::new(0),
             visual_score: Mutex::new(None),
             readback_error: Mutex::new(None),
+            golden_stash: Mutex::new(GoldenStash::default()),
             #[cfg(feature = "gpu-bench")]
             gpu: None,
         }
@@ -668,12 +742,41 @@ impl HeadlessSessionSink {
             .map_err(|e| format!("NV12 readback failed: {e}"))
     }
 
-    /// Golden-pair readback + static visual score (called AFTER `frame_presented`).
-    fn capture_golden(&self, frame: &VideoFrame) {
+    /// Stash a golden frame on the decode thread (no readback, no scoring). A requested
+    /// final frame marks `golden_captured` immediately so the final-frame wait returns as soon
+    /// as the frame is held; scoring happens in [`Self::finalize_goldens`].
+    fn stash_golden(&self, frames_received: u64, frame: &VideoFrame) {
+        let final_requested = self.capture_golden_now.load(Ordering::Acquire)
+            && !self.golden_captured.load(Ordering::Acquire);
+        let Ok(mut stash) = self.golden_stash.lock() else {
+            return;
+        };
+        if final_requested {
+            stash.final_frame = Some(clone_golden_frame(frame));
+            drop(stash);
+            self.golden_captured.store(true, Ordering::Release);
+        } else if self.readback_mode == ReadbackMode::PeriodicGolden {
+            stash.push_periodic(frames_received, frame);
+        }
+    }
+
+    /// Score every stashed golden frame. Call only after the viewer decode loop has exited and
+    /// before viewer `SessionMeta` is emitted. Idempotent: the stash is drained.
+    fn finalize_goldens(&self) {
+        let frames = match self.golden_stash.lock() {
+            Ok(mut stash) => stash.take_all(),
+            Err(_) => return,
+        };
+        for frame in &frames {
+            self.score_golden(frame);
+        }
+    }
+
+    /// Golden-pair readback + static visual score for one stashed frame.
+    fn score_golden(&self, frame: &VideoFrame) {
         let (w, h) = (frame.width, frame.height);
         if w < 320 || h < 240 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
             self.set_readback_error(format!("frame {w}x{h} too small for golden-pair scoring"));
-            self.golden_captured.store(true, Ordering::Release);
             return;
         }
         let t0 = Instant::now();
@@ -701,7 +804,6 @@ impl HeadlessSessionSink {
             }
             Err(e) => self.set_readback_error(e),
         }
-        self.golden_captured.store(true, Ordering::Release);
     }
 
     fn visual_score(&self) -> Option<StaticVisualScore> {
@@ -716,7 +818,8 @@ impl ScreenShareHost for HeadlessSessionSink {
             // Steady state never reads pixels back: present immediately.
             self.report_presented(frame.frame_id, now_monotonic_us());
             if self.golden_due(n) {
-                self.capture_golden(frame);
+                // Stash only; readback + SSIM/PSNR run after the decode loop exits.
+                self.stash_golden(n, frame);
             }
         }
         FramePresentation {
@@ -1430,6 +1533,8 @@ fn finish_pinned_viewer(
     wait_until(HOST_DISCONNECT_WAIT, || sink.disconnected.load(Ordering::SeqCst));
     handle.shutdown();
     wait_until(Duration::from_secs(2), || sink.disconnected.load(Ordering::SeqCst));
+    // Decode loop has exited: score the stashed golden frames off the present path.
+    sink.finalize_goldens();
     emit_viewer_session_meta(
         &tele,
         cfg,
@@ -1929,6 +2034,8 @@ fn run_loopback_legacy(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
     viewer_handle.shutdown();
     host_handle.shutdown();
     std::thread::sleep(Duration::from_millis(180));
+    // Legacy sinks run with readback off today, so this is a no-op unless that changes.
+    viewer_sink.finalize_goldens();
 
     let host_events = analyze::load_trace_jsonl(&host_trace_tmp)?;
     let viewer_events = analyze::load_trace_jsonl(&viewer_trace_tmp)?;
@@ -2325,6 +2432,8 @@ fn run_viewer_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
 
     handle.shutdown();
     std::thread::sleep(Duration::from_millis(150));
+    // Legacy sinks run with readback off today, so this is a no-op unless that changes.
+    sink.finalize_goldens();
 
     let fps = f64::from_bits(sink.last_fps_bits.load(Ordering::Relaxed));
     let mbps = f64::from_bits(sink.last_mbps_bits.load(Ordering::Relaxed));
@@ -2350,10 +2459,20 @@ fn run_viewer_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Loopback verdict: fail on a telemetry gap, stuck keys, or a failed hover gate (wrong
+/// matches or `passes_gate == false`), matching `analyze` and `hillclimb-session.py`.
+fn loopback_scorecard_failed(scorecard: &Scorecard) -> bool {
+    let hover_failed = scorecard
+        .hover_oracle
+        .as_ref()
+        .is_some_and(|h| !h.passes_gate || h.wrong_matches > 0);
+    scorecard.telemetry_gap || scorecard.stuck_keys > 0 || hover_failed
+}
+
 /// CLI entrypoint for `plugged-in-bench session-e2e`.
 ///
-/// Returns `Ok(0)` on PASS, `Ok(1)` on `TELEMETRY_GAP`, `stuck_keys > 0`, or hover wrong
-/// matches, or `Err(msg)` on usage/IO errors.
+/// Returns `Ok(0)` on PASS, `Ok(1)` on `TELEMETRY_GAP`, `stuck_keys > 0`, or a failed hover
+/// gate (wrong matches or `passes_gate == false`), or `Err(msg)` on usage/IO errors.
 pub fn run_session_e2e_cli(args: &[String]) -> Result<i32, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
@@ -2380,13 +2499,7 @@ pub fn run_session_e2e_cli(args: &[String]) -> Result<i32, String> {
                 outcome.host_injected_inputs,
             );
             print!("{}", analyze::format_scorecard_report(&outcome.scorecard));
-            let hover_wrong = outcome
-                .scorecard
-                .hover_oracle
-                .as_ref()
-                .is_some_and(|h| h.wrong_matches > 0);
-            let failed =
-                outcome.scorecard.telemetry_gap || outcome.scorecard.stuck_keys > 0 || hover_wrong;
+            let failed = loopback_scorecard_failed(&outcome.scorecard);
             println!("Verdict: {}", if failed { "FAIL" } else { "PASS" });
             Ok(i32::from(failed))
         }
@@ -2660,5 +2773,134 @@ mod tests {
     #[test]
     fn session_e2e_pinned_host_dials_viewer_loopback_passes_hover_and_zero_gaps() {
         assert_pinned_hover_loopback(ScreenDialDirection::HostDialsViewer);
+    }
+
+    fn cpu_test_card_frame(width: u32, height: u32, frame_id: u32) -> VideoFrame {
+        let (buf, _) = generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12);
+        VideoFrame {
+            frame_id,
+            width,
+            height,
+            pixel_format: buf.pixel_format,
+            matrix: buf.matrix,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(buf),
+        }
+    }
+
+    #[test]
+    fn on_video_frame_stashes_golden_and_scores_only_after_finalize() {
+        let sink = HeadlessSessionSink::new_viewer(ReadbackMode::FinalFrameOnly);
+        let frame = cpu_test_card_frame(640, 360, 7);
+
+        // Not requested yet: nothing stashed.
+        sink.on_video_frame(&frame, false);
+        assert!(sink.golden_stash.lock().expect("stash").final_frame.is_none());
+
+        sink.capture_golden_now.store(true, Ordering::Release);
+        sink.on_video_frame(&frame, false);
+        // Held immediately (final-frame wait returns), but nothing scored on the decode path.
+        assert!(sink.golden_captured.load(Ordering::Acquire));
+        assert!(sink.golden_stash.lock().expect("stash").final_frame.is_some());
+        assert!(sink.visual_score().is_none());
+        assert_eq!(sink.readback_overhead_us.load(Ordering::Relaxed), 0);
+
+        // Later frames do not replace the stashed final frame.
+        sink.on_video_frame(&cpu_test_card_frame(640, 360, 8), false);
+        assert_eq!(
+            sink.golden_stash
+                .lock()
+                .expect("stash")
+                .final_frame
+                .as_ref()
+                .map(|f| f.frame_id),
+            Some(7)
+        );
+
+        sink.finalize_goldens();
+        let score = sink.visual_score().expect("visual score after finalize");
+        assert!(score.psnr_db > 40.0, "{score:?}");
+        assert!(score.ssim > 0.99, "{score:?}");
+        assert!(score.barcode_ok, "{score:?}");
+        assert!(sink.readback_overhead_us.load(Ordering::Relaxed) > 0);
+        assert!(sink.readback_error.lock().expect("err").is_none());
+        assert!(sink.golden_stash.lock().expect("stash").final_frame.is_none());
+
+        // Finalize is idempotent once drained.
+        sink.finalize_goldens();
+        assert!(sink.visual_score().is_some());
+    }
+
+    #[test]
+    fn periodic_golden_stash_is_bounded_and_evenly_spread() {
+        let sink = HeadlessSessionSink::new_viewer(ReadbackMode::PeriodicGolden);
+        let frame = cpu_test_card_frame(320, 240, 1);
+        let periods = 40u64;
+        for _ in 0..periods * GOLDEN_PERIOD_FRAMES {
+            sink.on_video_frame(&frame, false);
+        }
+        assert!(sink.visual_score().is_none(), "no scoring on the decode path");
+        assert_eq!(sink.readback_overhead_us.load(Ordering::Relaxed), 0);
+        assert!(!sink.golden_captured.load(Ordering::Acquire));
+        {
+            let stash = sink.golden_stash.lock().expect("stash");
+            assert!(!stash.periodic.is_empty());
+            assert!(stash.periodic.len() <= MAX_PERIODIC_GOLDEN_STASH, "{}", stash.periodic.len());
+            // 40 periods at cap 8 -> stride 8: periods 8, 16, 24, 32, 40.
+            assert_eq!(stash.periodic_stride, 8);
+            assert_eq!(stash.periodic.len(), 5);
+        }
+
+        // The final frame is still stashed in periodic mode and scored with the rest.
+        sink.capture_golden_now.store(true, Ordering::Release);
+        sink.on_video_frame(&frame, false);
+        assert!(sink.golden_captured.load(Ordering::Acquire));
+        sink.finalize_goldens();
+        assert!(sink.visual_score().is_some());
+        assert!(sink.readback_overhead_us.load(Ordering::Relaxed) > 0);
+        let stash = sink.golden_stash.lock().expect("stash");
+        assert!(stash.periodic.is_empty() && stash.final_frame.is_none());
+    }
+
+    #[test]
+    fn loopback_verdict_fails_when_hover_gate_fails_without_wrong_matches() {
+        let mut sc = Scorecard::default();
+        assert!(!loopback_scorecard_failed(&sc));
+
+        sc.hover_oracle = Some(oracles::HoverOracleReport {
+            stimuli_sent: 10,
+            matched: 10,
+            passes_gate: true,
+            ..Default::default()
+        });
+        assert!(!loopback_scorecard_failed(&sc));
+
+        // P95 censored by misses: gate fails with zero wrong matches.
+        sc.hover_oracle = Some(oracles::HoverOracleReport {
+            stimuli_sent: 10,
+            matched: 6,
+            misses: 4,
+            wrong_matches: 0,
+            p95_censored_by_misses: true,
+            passes_gate: false,
+            ..Default::default()
+        });
+        assert!(loopback_scorecard_failed(&sc));
+
+        sc.hover_oracle = Some(oracles::HoverOracleReport {
+            wrong_matches: 1,
+            passes_gate: true,
+            ..Default::default()
+        });
+        assert!(loopback_scorecard_failed(&sc));
+
+        sc.hover_oracle = None;
+        sc.stuck_keys = 1;
+        assert!(loopback_scorecard_failed(&sc));
+        sc.stuck_keys = 0;
+        sc.telemetry_gap = true;
+        assert!(loopback_scorecard_failed(&sc));
     }
 }

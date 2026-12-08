@@ -449,7 +449,7 @@ fn summarize_session_meta(host_events: &[TraceEvent], viewer_events: &[TraceEven
         .filter(|e| e.role == TraceRole::Viewer)
         .chain(host_events.iter().filter(|e| e.role == TraceRole::Host));
 
-    let mut env: Option<EnvState> = None;
+    let mut env = EnvAccumulator::default();
     let mut env_fields_seen = false;
     let mut net_window_path: Option<NetworkPath> = None;
 
@@ -493,16 +493,26 @@ fn summarize_session_meta(host_events: &[TraceEvent], viewer_events: &[TraceEven
         out.network_path = net_window_path;
     }
     if env_fields_seen {
-        out.env_state = env;
+        out.env_state = env.state;
     }
     out
 }
 
-/// Merge `env_state` tags from one event into `env` (first value wins per field). A
-/// `DeviceWindow.thermal_state` fills the emitting role's thermal field when no tag does.
-/// Returns `true` when this event carried any env field.
+/// `EnvState` under construction plus which non-string fields have already been set, so
+/// `foreground` and `readback_mode` are first-value-wins like the string fields.
+#[derive(Debug, Default)]
+struct EnvAccumulator {
+    state: Option<EnvState>,
+    foreground_set: bool,
+    readback_mode_set: bool,
+}
+
+/// Merge `env_state` tags from one event into `env` (first value wins per field, except
+/// `readback_overhead_us`, which keeps the max). A `DeviceWindow.thermal_state` fills the
+/// emitting role's thermal field when no tag does. Returns `true` when this event carried any
+/// env field.
 fn merge_env_tags(
-    env: &mut Option<EnvState>,
+    env: &mut EnvAccumulator,
     ev: &TraceEvent,
     device_thermal: Option<(TraceRole, String)>,
 ) -> bool {
@@ -511,7 +521,7 @@ fn merge_env_tags(
     if !has_tag && device_thermal.is_none() {
         return false;
     }
-    let state = env.get_or_insert_with(|| EnvState {
+    let state = env.state.get_or_insert_with(|| EnvState {
         awdl_state: "unknown".to_owned(),
         host_thermal: "unknown".to_owned(),
         viewer_thermal: "unknown".to_owned(),
@@ -535,11 +545,17 @@ fn merge_env_tags(
             TraceRole::Viewer => fill(&mut state.viewer_thermal, Some(thermal)),
         }
     }
-    if let Some(fg) = ev.tags.get("foreground") {
+    if !env.foreground_set
+        && let Some(fg) = ev.tags.get("foreground")
+    {
         state.foreground = matches!(fg.trim(), "true" | "1" | "yes");
+        env.foreground_set = true;
     }
-    if let Some(mode) = ev.tags.get("readback_mode").and_then(|m| ReadbackMode::parse(m)) {
+    if !env.readback_mode_set
+        && let Some(mode) = ev.tags.get("readback_mode").and_then(|m| ReadbackMode::parse(m))
+    {
         state.readback_mode = mode;
+        env.readback_mode_set = true;
     }
     if let Some(us) = parse_tag::<u64>(ev, "readback_overhead_us")
         .or_else(|| ev.counters.get("readback_overhead_us").copied())
@@ -2547,6 +2563,73 @@ mod tests {
         let report = format_scorecard_report(&sc2);
         assert!(report.contains("Static Visual Quality: PASS"), "{report}");
         assert!(report.contains("Motion & Cadence:      FAIL"), "{report}");
+    }
+
+    #[test]
+    fn env_state_foreground_and_readback_mode_are_first_value_wins() {
+        let meta = |ts| {
+            TraceEvent::new(ts, TraceRole::Viewer, TraceEventKind::SessionMeta {
+                git_sha: "abc".to_owned(),
+                os: "macos".to_owned(),
+                codec: "hevc".to_owned(),
+                source: "reactive".to_owned(),
+                width: 1920,
+                height: 1080,
+                target_fps: 60,
+                path_kind: "direct_lan".to_owned(),
+                hybrid_pq: true,
+                protocol: "seat-v2".to_owned(),
+                sndbuf_bytes: 0,
+                rcvbuf_bytes: 0,
+                handshake_ms: 1.0,
+                time_to_first_frame_ms: 1.0,
+            })
+        };
+
+        // Earlier values win over later contradicting ones.
+        let mut env = EnvAccumulator::default();
+        assert!(merge_env_tags(
+            &mut env,
+            &meta(1)
+                .with_tag("foreground", "true")
+                .with_tag("readback_mode", "final_frame_only")
+                .with_tag("awdl_state", "down"),
+            None,
+        ));
+        assert!(merge_env_tags(
+            &mut env,
+            &meta(2)
+                .with_tag("foreground", "false")
+                .with_tag("readback_mode", "off")
+                .with_tag("awdl_state", "up"),
+            None,
+        ));
+        let st = env.state.as_ref().expect("env");
+        assert!(st.foreground);
+        assert_eq!(st.readback_mode, ReadbackMode::FinalFrameOnly);
+        assert_eq!(st.awdl_state, "down");
+
+        // A first event that omits them leaves them open for a later event to fill.
+        let mut env = EnvAccumulator::default();
+        assert!(merge_env_tags(&mut env, &meta(1).with_tag("awdl_state", "down"), None));
+        assert!(!env.foreground_set && !env.readback_mode_set);
+        assert!(merge_env_tags(
+            &mut env,
+            &meta(2)
+                .with_tag("foreground", "true")
+                .with_tag("readback_mode", "periodic_golden"),
+            None,
+        ));
+        assert!(merge_env_tags(
+            &mut env,
+            &meta(3)
+                .with_tag("foreground", "false")
+                .with_tag("readback_mode", "off"),
+            None,
+        ));
+        let st = env.state.as_ref().expect("env");
+        assert!(st.foreground);
+        assert_eq!(st.readback_mode, ReadbackMode::PeriodicGolden);
     }
 
     #[test]
