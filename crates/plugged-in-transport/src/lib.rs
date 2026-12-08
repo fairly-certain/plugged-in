@@ -4,17 +4,32 @@
 //! - `quic`: Real `quinn` QUIC (TLS 1.3 RPK, BBR, RFC 9221 datagrams, 1232/1452 MTU, `rebind()`)
 //! - `tailscale`: Tailscale LocalAPI + CLI peer discovery & canonical 6-state `NetworkPath` truth
 //! - `sim`: Zero-allocation deterministic in-memory fault-injection simulator & `SimSession`
+//! - `candidates`: Multi-NIC dual-stack candidate gathering & dial-side `fe80::/10` scope expansion
+//! - `lifecycle`: ~75 ms debounced `RebindCoordinator` over sleep/wake and network changes
 #![forbid(unsafe_code)]
 
+pub mod candidates;
 pub mod identity;
+pub mod lifecycle;
 pub mod quic;
 pub mod sim;
 pub mod tailscale;
 pub mod traits;
 
+pub use candidates::{
+    MAX_GATHERED_CANDIDATES, TAILSCALE_GATHER_TIMEOUT, build_candidates_from_snapshot,
+    expand_dial_candidates, gather_candidates_for_peer, gather_local_candidates,
+    is_allowed_direct_lan_ipv4, is_allowed_direct_lan_ipv6, is_link_local_ipv6,
+    is_link_local_socket_addr, is_tailscale_ipv4, is_tailscale_ipv6,
+    normalize_wire_candidate_addr,
+};
 #[cfg(unix)]
 pub use identity::FileIdentityStore;
 pub use identity::{DeviceIdentity, EphemeralIdentityStore, IdentityStore, ML_DSA_65_SPKI_DER_LEN};
+pub use lifecycle::{
+    DEFAULT_REBIND_DEBOUNCE, DEFAULT_REBIND_MAX_COALESCE, RebindCoordinator, RebindDebounceConfig,
+    RebindEvent, RebindReason,
+};
 pub use plugged_in_platform::TrafficClass;
 pub use plugged_in_protocol::{
     ML_DSA_65_ALGORITHM, NetworkPath, PEER_TRUST_RECORD_SCHEMA_VERSION, PeerTrustRecord,
@@ -23,11 +38,15 @@ pub use plugged_in_protocol::{
 pub use quic::{
     ConnectFailure, ConnectionFailure, ControlChannel, ControlReceiver, ControlSender,
     DatagramSendFailure, IncomingPeer, IncomingPeerFuture, InputSender, LateArmedPinHandle,
-    NodeId, PathKind, PeerSession, QuicPeer, SessionRole, StreamReadFailure, StreamWriteFailure,
-    TransportError,
+    NodeId, PathKind, PeerSession, QuicPeer, SessionRole, SocketAddressFamily, StreamReadFailure,
+    StreamWriteFailure, TransportError, normalize_target_for_socket, preferred_wildcard_bind_ip,
 };
 pub use sim::{InMemoryLink, NetProfile, PacketDelivery, SimSession, SimStats};
-pub use tailscale::{TailscalePath, TailscalePeer, TailscaleStatus, discover_tailscale};
+pub use tailscale::{
+    IpnBusNotification, IpnBusStream, LocalApiClient, LocalApiEndpoint, TailscalePath,
+    TailscalePathTransition, TailscalePathWatcher, TailscalePeer, TailscaleStatus,
+    TailscaleStatusUpdate, TailscaleWatcherConfig, discover_tailscale,
+};
 pub use traits::{
     TransportEndpoint, TransportIncoming, TransportPathStats, TransportPeer, TransportSession,
     TransportStats, TransportUdpStats,

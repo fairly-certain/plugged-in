@@ -77,6 +77,27 @@ impl VirtualAbrV4 {
         self.ema_jitter_ms
     }
 
+    /// Explicit network path switch (e.g. `DirectLan` 5 ms -> `TailscaleDirect` 30 ms).
+    ///
+    /// Drops the old path's `min_rtt` window so the new base RTT is not read as standing
+    /// queue. A finite, positive `new_baseline_rtt_ms` seeds the window; otherwise the next
+    /// non-empty `on_tick` batch seeds it. Clears queue/elevation/clean-tick state and expires
+    /// any post-cut hold, but keeps `current_mbps` so normal ABR adapts to real congestion on
+    /// the new path. Callers that never invoke this keep the implicit re-anchor unchanged.
+    pub fn on_path_switch(&mut self, now_us: u64, new_baseline_rtt_ms: Option<f64>) {
+        self.min_rtt_window.clear();
+        if let Some(rtt) = new_baseline_rtt_ms
+            && rtt.is_finite()
+            && rtt > 0.0
+        {
+            self.min_rtt_window.push_back((now_us, rtt));
+        }
+        self.ema_queue_ms = 0.0;
+        self.elevated_since_us = None;
+        self.clean_ticks = 0;
+        self.hold_until_us = self.hold_until_us.min(now_us);
+    }
+
     /// 10 ms fast cliff detector shared by `diagnose.rs::VideoAbrV4`, `sim_gen`, and live video.
     pub fn check_fast_cliff(
         &mut self,
@@ -362,6 +383,20 @@ impl LiveVideoAbr {
 
     pub fn is_keyframe_pending(&self) -> bool {
         self.keyframe_latched
+    }
+
+    /// Explicit network path switch: re-anchor `min_rtt` on the new path (see
+    /// [`VirtualAbrV4::on_path_switch`]), drop old-path RTT samples and cliff/false-alarm
+    /// state, and open a 250 ms grace window against transient rebind jitter. Keeps the
+    /// current bitrate, keyframe latch, and anti-replay state.
+    pub fn on_path_switch(&mut self, now_us: u64, new_baseline_rtt_ms: Option<f64>) {
+        self.inner.on_path_switch(now_us, new_baseline_rtt_ms);
+        self.rtt_batch.clear();
+        self.consecutive_elevated = 0;
+        self.pending_false_alarm = None;
+        self.saw_loss_since_tick = false;
+        self.last_media_progress_us = now_us;
+        self.resume_grace_until_us = now_us.saturating_add(IDLE_RESUME_GRACE_US);
     }
 
     /// Record a QUIC congestion event counter snapshot (distinct from reassembly drops).
@@ -817,6 +852,241 @@ mod tests {
         abr.on_video_ack(280_000, 3, 2, 10, 0, 1, true, 96_000, 0);
         assert!(!abr.is_keyframe_pending());
         assert_eq!(abr.current_kbps(), kbps_before);
+    }
+
+    /// `VirtualAbrV4` driven like `transport_gate::abr_path_switch_reanchor`: 2 s on LAN
+    /// (5 ms), then 3 s on Tailscale (30 ms). Returns (phase-1 Mbps, phase-2 trough Mbps,
+    /// first phase-2 tick where `min_rtt ≈ 30 ms`, max phase-2 `ema_queue_ms`, any cliff cut).
+    fn drive_lan_to_tailscale(explicit_switch: bool) -> (f64, f64, Option<u64>, f64, bool) {
+        let mut abr = VirtualAbrV4::new(0.75, 35.0);
+        for tick in 1..=40u64 {
+            abr.on_tick(tick * 50_000, &[5.0, 5.3, 5.1], 0.0, 0);
+        }
+        assert!((abr.min_rtt() - 5.0).abs() < 0.01);
+        let phase1_mbps = abr.current_mbps;
+        if explicit_switch {
+            abr.on_path_switch(40 * 50_000 + 10_000, None);
+            assert!(abr.min_rtt().is_infinite());
+            assert_eq!(abr.ema_queue_ms(), 0.0);
+            assert_eq!(abr.current_mbps, phase1_mbps);
+        }
+        let mut trough = f64::INFINITY;
+        let mut reanchor_tick = None;
+        let mut max_queue = 0.0f64;
+        let mut cliff = false;
+        for tick in 41..=100u64 {
+            let now_us = tick * 50_000;
+            cliff |= abr.check_fast_cliff(now_us, Some(30.4), 0.0).is_some();
+            abr.on_tick(now_us, &[30.0, 30.4, 30.2], 0.0, 0);
+            trough = trough.min(abr.current_mbps);
+            max_queue = max_queue.max(abr.ema_queue_ms());
+            if reanchor_tick.is_none() && (abr.min_rtt() - 30.0).abs() < 1.0 {
+                reanchor_tick = Some(tick);
+            }
+        }
+        (phase1_mbps, trough, reanchor_tick, max_queue, cliff)
+    }
+
+    #[test]
+    fn virtual_abr_path_switch_reanchors_min_rtt_without_false_queue_clamp() {
+        // Control: without `on_path_switch`, the +25 ms base-RTT step reads as standing queue
+        // (`excess_q ≈ 25 ms > 22 ms`) and clamps bitrate down (implicit behaviour preserved).
+        let (p1_ctrl, trough_ctrl, reanchor_ctrl, queue_ctrl, _) = drive_lan_to_tailscale(false);
+        assert!(
+            p1_ctrl >= 30.0,
+            "LAN phase must ramp up (got {p1_ctrl} Mbps)"
+        );
+        assert!(
+            trough_ctrl < p1_ctrl * 0.5,
+            "control must show the false clamp (trough {trough_ctrl} from {p1_ctrl} Mbps)"
+        );
+        assert!(reanchor_ctrl.is_none());
+        assert!(queue_ctrl > 22.0);
+
+        // Explicit switch: re-anchors on the first Tailscale tick with zero false cuts.
+        let (p1, trough, reanchor, max_queue, cliff) = drive_lan_to_tailscale(true);
+        assert_eq!(p1, p1_ctrl);
+        assert_eq!(
+            reanchor,
+            Some(41),
+            "min_rtt must re-anchor on the first 30 ms tick"
+        );
+        assert!(
+            max_queue < 1.0,
+            "ema_queue_ms must stay ~0 ms (max {max_queue})"
+        );
+        assert!(!cliff, "no fast-cliff cut on a clean path switch");
+        assert!(
+            trough >= p1,
+            "bitrate must stay high across the switch (trough {trough} from {p1} Mbps)"
+        );
+    }
+
+    #[test]
+    fn virtual_abr_path_switch_seeds_explicit_baseline_and_ignores_invalid_values() {
+        let lan = |abr: &mut VirtualAbrV4| {
+            for tick in 1..=20u64 {
+                abr.on_tick(tick * 50_000, &[5.0, 5.2], 0.0, 0);
+            }
+            assert!((abr.min_rtt() - 5.0).abs() < 0.01);
+        };
+
+        // `Some(30.0)` seeds the window immediately.
+        let mut seeded = VirtualAbrV4::new(0.75, 35.0);
+        lan(&mut seeded);
+        let mbps = seeded.current_mbps;
+        seeded.on_path_switch(1_010_000, Some(30.0));
+        assert_eq!(seeded.min_rtt(), 30.0);
+        assert_eq!(seeded.ema_queue_ms(), 0.0);
+        assert_eq!(seeded.current_mbps, mbps);
+        seeded.on_tick(1_050_000, &[31.0, 31.4], 0.0, 0);
+        assert_eq!(seeded.min_rtt(), 30.0);
+        assert!(seeded.ema_queue_ms() < 1.0);
+        // A lower real sample still wins over the hint.
+        seeded.on_tick(1_100_000, &[28.0, 28.3], 0.0, 0);
+        assert_eq!(seeded.min_rtt(), 28.0);
+
+        // `None` leaves the window empty until the next non-empty batch seeds it.
+        let mut next_sample = VirtualAbrV4::new(0.75, 35.0);
+        lan(&mut next_sample);
+        next_sample.on_path_switch(1_010_000, None);
+        assert!(next_sample.min_rtt().is_infinite());
+        next_sample.on_tick(1_050_000, &[], 10.0, 0);
+        assert!(next_sample.min_rtt().is_infinite());
+        next_sample.on_tick(1_100_000, &[30.2, 30.6], 0.0, 0);
+        assert_eq!(next_sample.min_rtt(), 30.2);
+        assert_eq!(next_sample.ema_queue_ms(), 0.0);
+
+        // NaN, infinite, zero and negative hints behave like `None`.
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -5.0] {
+            let mut abr = VirtualAbrV4::new(0.75, 35.0);
+            lan(&mut abr);
+            abr.on_path_switch(1_010_000, Some(bad));
+            assert!(abr.min_rtt().is_infinite(), "hint {bad} must be ignored");
+            abr.on_tick(1_050_000, &[30.0], 0.0, 0);
+            assert_eq!(abr.min_rtt(), 30.0);
+        }
+
+        // The switch expires an outstanding post-cut hold so clean ticks resume at once.
+        let mut held = VirtualAbrV4::new(0.75, 35.0);
+        lan(&mut held);
+        held.on_tick(1_050_000, &[60.0, 60.2], 0.0, 0);
+        held.on_tick(1_100_000, &[60.0, 60.2], 0.0, 0);
+        held.on_tick(1_150_000, &[60.0, 60.2], 0.0, 0);
+        let cut = held.current_mbps;
+        assert!(cut < mbps, "queue build-up must cut ({cut} vs {mbps})");
+        assert!(held.hold_until_us > 1_160_000);
+        held.on_path_switch(1_160_000, Some(60.0));
+        assert_eq!(held.hold_until_us, 1_160_000);
+        assert_eq!(held.current_mbps, cut);
+    }
+
+    fn rtt_ack(abr: &mut LiveVideoAbr, now_us: u64, seq: u32, rtt_us: u64) -> Option<u64> {
+        abr.on_video_ack(now_us, 1, seq, seq, 0, 0, false, now_us - rtt_us, 0)
+    }
+
+    /// 60 Hz `LiveVideoAbr` ACKs: 2 s on LAN (5 ms), then 2 s on Tailscale (30 ms). Returns
+    /// (pre-switch kbps, phase-2 trough kbps, any drain pause, next ack seq, end time).
+    fn drive_live_lan_to_tailscale(
+        abr: &mut LiveVideoAbr,
+        switch: Option<Option<f64>>,
+    ) -> (u32, u32, bool, u32, u64) {
+        let step_us: u64 = 16_667;
+        let mut seq: u32 = 0;
+        for tick in 1..=120u64 {
+            let now_us = tick * step_us;
+            seq += 1;
+            rtt_ack(abr, now_us, seq, 5_000);
+            let _ = abr.poll_action(now_us, false);
+        }
+        assert!((abr.min_rtt_ms() - 5.0).abs() < 0.1);
+        let pre_kbps = abr.current_kbps();
+        let switch_us = 120 * step_us + 8_000;
+        if let Some(hint) = switch {
+            abr.on_path_switch(switch_us, hint);
+            assert_eq!(abr.current_kbps(), pre_kbps);
+        }
+        let mut trough = u32::MAX;
+        let mut drained = false;
+        let mut end_us = switch_us;
+        for tick in 121..=240u64 {
+            let now_us = tick * step_us;
+            seq += 1;
+            drained |= rtt_ack(abr, now_us, seq, 30_000).is_some();
+            drained |= abr.poll_action(now_us, false).drain_pause_ms.is_some();
+            trough = trough.min(abr.current_kbps());
+            end_us = now_us;
+        }
+        (pre_kbps, trough, drained, seq, end_us)
+    }
+
+    #[test]
+    fn live_abr_path_switch_keeps_bitrate_then_cuts_on_real_tailscale_congestion() {
+        // Control: no explicit switch -> false standing-queue clamp on the +25 ms step.
+        let mut ctrl = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        let (ctrl_pre, ctrl_trough, _, _, _) = drive_live_lan_to_tailscale(&mut ctrl, None);
+        assert!(
+            ctrl_trough < ctrl_pre / 2,
+            "control must show the false clamp (trough {ctrl_trough} from {ctrl_pre} kbps)"
+        );
+
+        for hint in [None, Some(30.0)] {
+            let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+            let (pre, trough, drained, mut seq, end_us) =
+                drive_live_lan_to_tailscale(&mut abr, Some(hint));
+            assert!(pre >= 30_000, "LAN phase must ramp up (got {pre} kbps)");
+            assert!(
+                !drained,
+                "no false cliff cut after the switch (hint {hint:?})"
+            );
+            assert!(
+                trough >= pre,
+                "bitrate preserved across switch (trough {trough} from {pre} kbps, hint {hint:?})"
+            );
+            assert!(
+                (abr.min_rtt_ms() - 30.0).abs() < 0.1,
+                "min_rtt must re-anchor to ~30 ms (got {}, hint {hint:?})",
+                abr.min_rtt_ms()
+            );
+
+            // Real congestion on Tailscale (95 ms RTT): 1st elevated sample waits for
+            // confirmation, 2nd cuts and emits a drain pause.
+            let t1 = end_us + 16_667;
+            seq += 1;
+            assert!(rtt_ack(&mut abr, t1, seq, 95_000).is_none());
+            let t2 = t1 + 16_667;
+            seq += 1;
+            assert!(
+                rtt_ack(&mut abr, t2, seq, 95_000).is_some(),
+                "real congestion after the switch must still trip the cliff (hint {hint:?})"
+            );
+            let act = abr.poll_action(t2, false);
+            assert!(act.set_bitrate_kbps.is_some());
+            assert!(abr.current_kbps() < pre / 2);
+        }
+    }
+
+    #[test]
+    fn live_abr_path_switch_opens_grace_and_resets_silence_clock() {
+        let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut abr, now, i as u32, 5_000);
+            let _ = abr.poll_action(now, false);
+        }
+        let pre = abr.current_kbps();
+        // Path switch after a 200 ms rebind gap: silence clock restarts at the switch.
+        abr.on_path_switch(500_000, Some(30.0));
+        let act = abr.poll_action(510_000, false);
+        assert!(act.drain_pause_ms.is_none());
+        assert_eq!(abr.current_kbps(), pre);
+        // Transient rebind jitter inside the 250 ms grace window does not cut.
+        assert!(rtt_ack(&mut abr, 600_000, 7, 120_000).is_none());
+        assert!(rtt_ack(&mut abr, 620_000, 8, 120_000).is_none());
+        let act = abr.poll_action(620_000, false);
+        assert!(act.drain_pause_ms.is_none());
+        assert_eq!(abr.current_kbps(), pre);
+        assert_eq!(abr.min_rtt_ms(), 30.0);
     }
 
     #[test]

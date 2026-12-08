@@ -12,26 +12,28 @@ use plugged_in_media::{
     NativeDecoderFactory, PixelFormat, ReassemblerDropReason, VideoDecoder, now_monotonic_us,
 };
 use plugged_in_platform::{
-    BufferProfile, DisplaySleepAssertionGuard, PowerCoordinator, PowerEvent, PowerListenerGuard,
-    SleepAck, TrafficClass,
+    BufferProfile, DisplaySleepAssertionGuard, NetworkCoordinator, PowerCoordinator, PowerEvent,
+    PowerListenerGuard, SleepAck, TrafficClass,
 };
 use plugged_in_protocol::{
     CandidateAddr, CandidateKind, ControlMessage, InputEvent, InputKind, PinScheme, ScreenDialDirection,
     ScreenPermission, ViewerSessionGrant, is_valid_session_binding_token,
 };
 use plugged_in_transport::{
-    LateArmedPinHandle, NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError,
+    LateArmedPinHandle, NodeId, PathKind, PeerSession, QuicPeer, RebindCoordinator, RebindEvent,
+    SessionRole, TransportError, expand_dial_candidates, normalize_wire_candidate_addr,
 };
 
-use super::legs::is_unscoped_link_local;
+use super::legs::local_scope_ids_for;
 use super::{
-    PINNED_VIEWER_DIAL_DEADLINE, accept_pinned_leg, dial_pinned_leg, send_pinned_input_datagram,
-    send_pinned_release_all,
+    PINNED_VIEWER_DIAL_DEADLINE, accept_pinned_leg, dial_pinned_leg_with_scope_ids,
+    send_pinned_input_datagram, send_pinned_release_all,
 };
 use crate::binding::{BindLegRole, SingleUseBindSlot, absorb_post_bind_datagram};
 use crate::config::{
     CursorUpdate, ScreenShareHost, SessionLinkStatus, SessionStats, SessionTransportKind,
 };
+use crate::runtime::{emit_rebind_trace, rebind_endpoints, rebind_notice};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::viewer::maybe_send_vack;
 use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs};
@@ -238,6 +240,11 @@ pub struct PinnedViewerConfig {
     /// display -> sleep ack) on [`PowerEvent::SystemWillSleep`]. The viewer never wakes a
     /// physical host monitor.
     pub power: Option<Arc<PowerCoordinator>>,
+    /// Optional network-change source. Together with `power` (`SystemDidWake`), it drives a
+    /// ~75 ms debounced port-preserving `rebind_and_flush()` of both viewer endpoints, and it
+    /// supplies the local interface indices that scope `fe80::/10` candidates (defaults to
+    /// [`NetworkCoordinator::system`] for scoping only).
+    pub network: Option<Arc<NetworkCoordinator>>,
 }
 
 impl fmt::Debug for PinnedViewerConfig {
@@ -255,31 +262,58 @@ impl fmt::Debug for PinnedViewerConfig {
             .field("has_decoder_factory", &self.decoder_factory.is_some())
             .field("has_telemetry", &self.telemetry.is_some())
             .field("has_power", &self.power.is_some())
+            .field("has_network", &self.network.is_some())
             .finish_non_exhaustive()
     }
 }
 
+/// Wire candidates -> `(addr, path)`, dropping `port == 0` and stripping every (untrusted,
+/// foreign) IPv6 `scope_id`. Unscoped `fe80::/10` candidates are kept for local expansion.
 fn grant_candidates(list: &[CandidateAddr]) -> Vec<(SocketAddr, PathKind)> {
     list.iter()
-        .filter(|c| !is_unscoped_link_local(c.addr) && c.addr.port() != 0)
+        .filter(|c| c.addr.port() != 0)
         .map(|c| {
             let path = match c.kind {
                 CandidateKind::Tailscale => PathKind::Tailscale,
                 CandidateKind::DirectLan => PathKind::DirectLan,
             };
-            (c.addr, path)
+            (normalize_wire_candidate_addr(c.addr), path)
         })
         .collect()
+}
+
+/// Rank grant candidates for `peer`: foreign scopes stripped, `fe80::/10` expanded across the
+/// local LAN IPv6 interfaces from `network` (or the system coordinator).
+fn expand_grant_candidates(
+    list: &[CandidateAddr],
+    peer: &QuicPeer,
+    network: Option<&Arc<NetworkCoordinator>>,
+) -> Vec<(SocketAddr, PathKind)> {
+    let raw = grant_candidates(list);
+    let scope_ids = local_scope_ids_for(&raw, network);
+    expand_dial_candidates(&raw, Some(peer.socket_family()), &scope_ids)
 }
 
 impl PinnedViewerConfig {
     /// Build a viewer config from a validated [`ViewerSessionGrant`] and the caller's bound
     /// [`PinnedViewerTransport`] (which must match `grant.direction`).
     ///
-    /// Unscoped IPv6 `fe80::/10` candidates are skipped (never dialed with a foreign scope).
+    /// Candidate `scope_id`s from the wire are never trusted: each `fe80::/10` candidate is
+    /// expanded once per active local LAN IPv6 interface of [`NetworkCoordinator::system`]
+    /// (dropped when there is none). See [`Self::from_grant_with_network`].
     pub fn from_grant(
         grant: &ViewerSessionGrant,
         transport: PinnedViewerTransport,
+    ) -> Result<Self, String> {
+        Self::from_grant_with_network(grant, transport, None)
+    }
+
+    /// [`Self::from_grant`] scoping `fe80::/10` candidates with `network`'s interfaces (the
+    /// system coordinator when `None`). A `Some(network)` is also kept as the rebind source.
+    pub fn from_grant_with_network(
+        grant: &ViewerSessionGrant,
+        transport: PinnedViewerTransport,
+        network: Option<Arc<NetworkCoordinator>>,
     ) -> Result<Self, String> {
         if grant.session_id.is_empty() {
             return Err("viewer grant has an empty session_id".into());
@@ -311,8 +345,11 @@ impl PinnedViewerConfig {
             }
             None => expected_host_control,
         };
-        let control_candidates = grant_candidates(&grant.control_candidates);
-        let media_candidates = grant_candidates(&grant.media_candidates);
+        let (control_peer, media_peer) = transport.peers();
+        let control_candidates =
+            expand_grant_candidates(&grant.control_candidates, control_peer, network.as_ref());
+        let media_candidates =
+            expand_grant_candidates(&grant.media_candidates, media_peer, network.as_ref());
         if grant.direction == ScreenDialDirection::ViewerDialsHost
             && (control_candidates.is_empty() || media_candidates.is_empty())
         {
@@ -332,6 +369,7 @@ impl PinnedViewerConfig {
             decoder_factory: None,
             telemetry: None,
             power: None,
+            network,
         })
     }
 
@@ -353,6 +391,14 @@ impl PinnedViewerConfig {
     #[must_use]
     pub fn with_power(mut self, power: Arc<PowerCoordinator>) -> Self {
         self.power = Some(power);
+        self
+    }
+
+    /// Rebind both endpoints (debounced ~75 ms) on network changes from `network`, and scope
+    /// later `fe80::/10` expansion with its interfaces.
+    #[must_use]
+    pub fn with_network(mut self, network: Arc<NetworkCoordinator>) -> Self {
+        self.network = Some(network);
         self
     }
 
@@ -530,8 +576,13 @@ async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, Str
             control_peer,
             media_peer,
         } => {
+            let scope_ids = {
+                let mut all = cfg.control_candidates.clone();
+                all.extend_from_slice(&cfg.media_candidates);
+                local_scope_ids_for(&all, cfg.network.as_ref())
+            };
             let ((control, ctrl_addr, ctrl_path), (media, _, _)) = tokio::try_join!(
-                dial_pinned_leg(
+                dial_pinned_leg_with_scope_ids(
                     control_peer,
                     &cfg.control_candidates,
                     SessionRole::Input,
@@ -540,8 +591,9 @@ async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, Str
                     BindLegRole::Control,
                     token,
                     PINNED_VIEWER_DIAL_DEADLINE,
+                    &scope_ids,
                 ),
-                dial_pinned_leg(
+                dial_pinned_leg_with_scope_ids(
                     media_peer,
                     &cfg.media_candidates,
                     SessionRole::Media,
@@ -550,6 +602,7 @@ async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, Str
                     BindLegRole::Media,
                     token,
                     PINNED_VIEWER_DIAL_DEADLINE,
+                    &scope_ids,
                 ),
             )?;
             Ok(EstablishedLegs {
@@ -689,6 +742,40 @@ impl ViewerSleepListener {
     }
 }
 
+/// Send one `CLKP` RTT probe on `VO`.
+fn send_clkp_probe(control: &PeerSession) {
+    let mut ping = [0u8; 12];
+    ping[0..4].copy_from_slice(&MAGIC_CLKP);
+    ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
+    let _ = control.send_raw_datagram(Bytes::copy_from_slice(&ping));
+}
+
+/// Debounced wake / network change: port-preserving `rebind_and_flush()` of both viewer
+/// endpoints, then an immediate `CLKP` so the host sees the (possibly migrated) path at once.
+async fn rebind_viewer_endpoints(
+    transport: &PinnedViewerTransport,
+    control: &PeerSession,
+    ev: &RebindEvent,
+    host: &dyn ScreenShareHost,
+    telemetry: &TelemetryHub,
+    path_code: telemetry::PathKindCode,
+) {
+    let started = Instant::now();
+    let (control_peer, media_peer) = transport.peers();
+    let failures = rebind_endpoints(&[control_peer, media_peer]).await;
+    send_clkp_probe(control);
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    emit_rebind_trace(
+        telemetry,
+        telemetry::TraceRole::Viewer,
+        path_code,
+        ev,
+        elapsed_us,
+        failures.len(),
+    );
+    host.on_notice(rebind_notice(ev, elapsed_us, &failures));
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_pinned_viewer(
     cfg: PinnedViewerConfig,
@@ -771,12 +858,9 @@ async fn run_pinned_viewer(
     });
 
     // Immediate RTT probe on `VO` so the host sees viewer activity and starts capture.
-    {
-        let mut ping = [0u8; 12];
-        ping[0..4].copy_from_slice(&MAGIC_CLKP);
-        ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
-        let _ = control.send_raw_datagram(Bytes::copy_from_slice(&ping));
-    }
+    send_clkp_probe(&control);
+    // ~75 ms debounced wake / network-change rebind of both viewer endpoints.
+    let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
 
     let decoder_factory: Arc<dyn DecoderFactory> = cfg
         .decoder_factory
@@ -1037,6 +1121,17 @@ async fn run_pinned_viewer(
                         PROMPT_VACK_MIN_INTERVAL_US,
                     );
                 }
+            }
+            ev = rebind.next_rebind() => {
+                rebind_viewer_endpoints(
+                    &cfg.transport,
+                    &control,
+                    &ev,
+                    host.as_ref(),
+                    &telemetry,
+                    media_path_code,
+                )
+                .await;
             }
             // `VO` control plane: CLKP/CLKR, SYNC, VCFG, PICR (+ late bind retransmits).
             res = control.recv_raw_datagram() => {
@@ -1335,6 +1430,8 @@ async fn run_pinned_viewer(
         }
     }
 
+    // No rebind may race teardown; also unregisters its power/network listeners.
+    drop(rebind);
     // Step 1 (either leg closing, Shutdown, or system sleep): redundant ReleaseAll on `VO`
     // (interactive only).
     if allow_input && !sent_release_on_exit && !control.is_closed() {

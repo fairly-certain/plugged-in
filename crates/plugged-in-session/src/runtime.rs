@@ -10,15 +10,108 @@ use plugged_in_media::{
 };
 #[cfg(target_os = "macos")]
 use plugged_in_media::clamp_negotiated_video_mode;
-use plugged_in_protocol::InputEvent;
-use plugged_in_transport::NodeId;
+use plugged_in_platform::{NetworkCoordinator, PowerCoordinator};
+use plugged_in_protocol::{InputEvent, NetworkPath};
+use plugged_in_transport::{NodeId, QuicPeer, RebindCoordinator, RebindEvent, RebindReason};
 
 use crate::config::{HostSourceMode, ScreenShareHost, SessionCommand, SessionConfig};
 use crate::directory::{PeerDirectory, TailscalePeerDirectory, spawn_transport_probe};
 use crate::host_streamer::run_host_streamer;
 use crate::recovery::FirstPictureRecoveryConfig;
+use crate::telemetry;
 use crate::telemetry_hub::TelemetryHub;
 use crate::viewer::run_receiver_loop;
+
+/// Wake / network-change sources for the ~75 ms debounced socket rebind (`W3-03`).
+#[derive(Clone, Default)]
+pub(crate) struct RebindSources {
+    pub(crate) power: Option<Arc<PowerCoordinator>>,
+    pub(crate) network: Option<Arc<NetworkCoordinator>>,
+}
+
+impl RebindSources {
+    /// A fresh 75 ms / 150 ms debounced coordinator over these sources (inert when both unset).
+    pub(crate) fn coordinator(&self) -> RebindCoordinator {
+        RebindCoordinator::default_window(self.power.clone(), self.network.clone())
+    }
+}
+
+/// Port-preserving `rebind_and_flush()` of every distinct endpoint in `peers` (an endpoint
+/// listed twice is rebound once). Returns one message per failed rebind.
+pub(crate) async fn rebind_endpoints(peers: &[&QuicPeer]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (idx, peer) in peers.iter().enumerate() {
+        if peers[..idx].iter().any(|seen| std::ptr::eq(*seen, *peer)) {
+            continue;
+        }
+        if let Err(e) = peer.rebind_and_flush().await {
+            failures.push(format!("endpoint {idx}: {e}"));
+        }
+    }
+    failures
+}
+
+fn rebind_reason_label(reason: RebindReason) -> &'static str {
+    match reason {
+        RebindReason::SystemWake => "system_wake",
+        RebindReason::NetworkChange => "network_change",
+        RebindReason::Combined { .. } => "wake_and_network_change",
+    }
+}
+
+/// Human-readable notice for one debounced rebind.
+pub(crate) fn rebind_notice(ev: &RebindEvent, elapsed_us: u64, failures: &[String]) -> String {
+    let mut msg = format!(
+        "network rebind #{} ({}, {} coalesced) in {:.1} ms",
+        ev.seq,
+        rebind_reason_label(ev.reason),
+        ev.coalesced_events,
+        elapsed_us as f64 / 1000.0
+    );
+    if !failures.is_empty() {
+        msg.push_str("; failed: ");
+        msg.push_str(&failures.join(", "));
+    }
+    msg
+}
+
+/// Telemetry path code for a canonical [`NetworkPath`].
+pub(crate) fn network_path_code(path: &NetworkPath) -> telemetry::PathKindCode {
+    match path {
+        NetworkPath::DirectLan => telemetry::PathKindCode::DirectLan,
+        NetworkPath::TailscaleDerp { .. } => telemetry::PathKindCode::DerpRelay,
+        _ => telemetry::PathKindCode::TailscaleDirect,
+    }
+}
+
+/// Emit a structured `rebind` trace event (a `NetWindow` tagged `event=rebind`) when a JSONL
+/// trace writer is attached.
+pub(crate) fn emit_rebind_trace(
+    telemetry: &TelemetryHub,
+    role: telemetry::TraceRole,
+    path_code: telemetry::PathKindCode,
+    ev: &RebindEvent,
+    elapsed_us: u64,
+    failures: usize,
+) {
+    if !telemetry.has_writer() {
+        return;
+    }
+    let ts_us = plugged_in_media::now_monotonic_us();
+    let rec = telemetry::FlightRecord::net_window(
+        ts_us, role, path_code, false, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0,
+    );
+    if let Some(tev) = rec.to_trace_event() {
+        telemetry.emit_trace(
+            tev.with_tag("event", "rebind")
+                .with_tag("reason", rebind_reason_label(ev.reason))
+                .with_counter("rebind_seq", ev.seq)
+                .with_counter("coalesced_events", u64::from(ev.coalesced_events))
+                .with_counter("rebind_failures", failures as u64)
+                .with_stage("rebind", elapsed_us),
+        );
+    }
+}
 
 /// Host streamer endpoint mode: `(control, optional explicit media)` addresses.
 ///
@@ -84,6 +177,11 @@ pub(crate) async fn run_session(
         initial_peer_ip,
     );
 
+    let rebind_sources = RebindSources {
+        power: cfg.power.clone(),
+        network: cfg.network.clone(),
+    };
+
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let (release_all_tx, release_all_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (force_kf_tx, force_kf_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -99,7 +197,8 @@ pub(crate) async fn run_session(
                            expected_client: Option<NodeId>,
                            requested_mode: Option<VideoModeRequest>,
                            receiver_cap: Option<ReceiverVideoCapability>,
-                           recovery_cfg: FirstPictureRecoveryConfig|
+                           recovery_cfg: FirstPictureRecoveryConfig,
+                           sources: RebindSources|
      -> ActiveHostTask {
         let local_stop = Arc::new(AtomicBool::new(false));
         let (kf_tx, kf_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -119,6 +218,7 @@ pub(crate) async fn run_session(
                 requested_mode,
                 receiver_cap,
                 recovery_cfg,
+                sources,
             )
             .await;
         });
@@ -149,6 +249,7 @@ pub(crate) async fn run_session(
             requested_video_mode,
             receiver_video_capability,
             first_picture_recovery,
+            rebind_sources.clone(),
         ))
     } else {
         cfg.host_listen_addr.map(|bind| {
@@ -167,6 +268,7 @@ pub(crate) async fn run_session(
                 requested_video_mode,
                 receiver_video_capability,
                 first_picture_recovery,
+                rebind_sources.clone(),
             )
         })
     };
@@ -178,6 +280,7 @@ pub(crate) async fn run_session(
     let cmd_stop = Arc::clone(&stop);
     let cmd_shutdown = Arc::clone(&shutdown_notify);
     let use_noop_injector = cfg.use_noop_injector;
+    let cmd_sources = rebind_sources.clone();
     let cmd_task = tokio::spawn(async move {
         let mut active_host: Option<ActiveHostTask> = initial_host;
         #[cfg(target_os = "macos")]
@@ -216,6 +319,7 @@ pub(crate) async fn run_session(
                         requested_video_mode,
                         receiver_video_capability,
                         first_picture_recovery,
+                        cmd_sources.clone(),
                     ));
                 }
                 SessionCommand::StopHost => {
@@ -344,11 +448,177 @@ pub(crate) async fn run_session(
         presented_rx,
         stop,
         shutdown_notify,
+        rebind_sources,
     )
     .await;
 
     cmd_task.abort();
     if let Some(ref w) = telemetry.writer {
         let _ = w.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    use plugged_in_media::{NullDecoderFactory, VideoFrame};
+    use plugged_in_platform::{
+        MockNetworkBackend, MockPowerBackend, NetworkChangeKind, PowerBackend,
+    };
+
+    use super::*;
+    use crate::config::{FramePresentation, ScreenShareHandle};
+    use crate::directory::StaticPeerDirectory;
+
+    /// Recovery budget after a wake + interface-flap burst.
+    const RECOVERY_BUDGET: Duration = Duration::from_millis(250);
+
+    #[derive(Default)]
+    struct RebindSink {
+        frames: AtomicU64,
+        notices: Mutex<Vec<String>>,
+    }
+
+    impl RebindSink {
+        fn rebind_notices(&self) -> Vec<String> {
+            self.notices
+                .lock()
+                .expect("notices")
+                .iter()
+                .filter(|n| n.contains("network rebind"))
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl ScreenShareHost for RebindSink {
+        fn on_video_frame(&self, _frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
+            if !is_warmup {
+                self.frames.fetch_add(1, Ordering::SeqCst);
+            }
+            FramePresentation::default()
+        }
+
+        fn on_surface_rendered(&self, _frame_id: u32, _w: u32, _h: u32, _decode_done_us: u64) {
+            self.frames.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_notice(&self, message: String) {
+            self.notices.lock().expect("notices").push(message);
+        }
+    }
+
+    fn free_loopback_addr() -> SocketAddr {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe");
+        probe.local_addr().expect("addr")
+    }
+
+    fn wait_fast(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + deadline;
+        while Instant::now() < end {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cond()
+    }
+
+    #[test]
+    fn screen_share_handle_recovers_from_wake_and_network_burst_within_250ms() {
+        let power_backend = MockPowerBackend::new();
+        let power =
+            PowerCoordinator::with_backend(Arc::clone(&power_backend) as Arc<dyn PowerBackend>);
+        let net_backend = MockNetworkBackend::new();
+        let network = NetworkCoordinator::with_backend(net_backend.clone());
+        let host_listen = free_loopback_addr();
+        let dummy_viewer_listen = free_loopback_addr();
+
+        let host_sink = Arc::new(RebindSink::default());
+        let mut host_cfg = SessionConfig::new(dummy_viewer_listen)
+            .with_host_listen_addr(host_listen)
+            .with_peer_directory(Arc::new(StaticPeerDirectory::default()))
+            .with_power(Arc::clone(&power))
+            .with_network(Arc::clone(&network));
+        host_cfg.initial_host_source = HostSourceMode::Synthetic;
+        host_cfg.use_noop_injector = true;
+        assert!(host_cfg.power.is_some() && host_cfg.network.is_some());
+        assert!(SessionConfig::new(host_listen).power.is_none());
+
+        let viewer_sink = Arc::new(RebindSink::default());
+        let mut viewer_cfg = SessionConfig::new(dummy_viewer_listen)
+            .with_viewer_dial_target(host_listen)
+            .with_decoder_factory(Arc::new(NullDecoderFactory))
+            .with_peer_directory(Arc::new(StaticPeerDirectory::default()))
+            .with_power(Arc::clone(&power))
+            .with_network(Arc::clone(&network));
+        viewer_cfg.use_noop_injector = true;
+
+        let host_handle =
+            ScreenShareHandle::spawn(host_cfg, Arc::clone(&host_sink) as Arc<dyn ScreenShareHost>);
+        std::thread::sleep(Duration::from_millis(120));
+        let viewer_handle = ScreenShareHandle::spawn(
+            viewer_cfg,
+            Arc::clone(&viewer_sink) as Arc<dyn ScreenShareHost>,
+        );
+        assert!(
+            wait_fast(Duration::from_secs(8), || {
+                viewer_sink.frames.load(Ordering::SeqCst) >= 3
+            }),
+            "initial frames must flow"
+        );
+
+        // Burst: SystemDidWake + 3 interface/route flaps inside one debounce window.
+        let t0 = Instant::now();
+        assert!(power_backend.trigger_did_wake() >= 2);
+        for kind in [
+            NetworkChangeKind::InterfaceOrAddressChanged,
+            NetworkChangeKind::RouteChanged,
+            NetworkChangeKind::InterfaceOrAddressChanged,
+        ] {
+            assert!(net_backend.emit_change(kind) >= 2, "host + viewer rebind listeners");
+        }
+        assert!(
+            wait_fast(Duration::from_secs(2), || {
+                !host_sink.rebind_notices().is_empty() && !viewer_sink.rebind_notices().is_empty()
+            }),
+            "host streamer and viewer receiver must both rebind"
+        );
+        let rebind_at = t0.elapsed();
+        let frames_at_rebind = viewer_sink.frames.load(Ordering::SeqCst);
+        assert!(
+            wait_fast(Duration::from_secs(2), || {
+                viewer_sink.frames.load(Ordering::SeqCst) > frames_at_rebind
+            }),
+            "frames must resume after the rebind"
+        );
+        let recovered_at = t0.elapsed();
+        eprintln!(
+            "[W3-03] ScreenShareHandle burst: rebind at {rebind_at:?}, frames resumed at {recovered_at:?}"
+        );
+
+        std::thread::sleep(Duration::from_millis(250));
+        let host_rebinds = host_sink.rebind_notices();
+        let viewer_rebinds = viewer_sink.rebind_notices();
+        viewer_handle.shutdown();
+        host_handle.shutdown();
+
+        assert!(
+            rebind_at >= Duration::from_millis(70),
+            "rebind must be debounced (~75 ms), fired at {rebind_at:?}"
+        );
+        assert!(
+            recovered_at < RECOVERY_BUDGET,
+            "frames must resume within {RECOVERY_BUDGET:?}, took {recovered_at:?}"
+        );
+        for rebinds in [&host_rebinds, &viewer_rebinds] {
+            assert_eq!(rebinds.len(), 1, "one coalesced rebind per end: {rebinds:?}");
+            assert!(rebinds[0].contains("4 coalesced"), "{rebinds:?}");
+            assert!(!rebinds[0].contains("failed"), "{rebinds:?}");
+        }
     }
 }

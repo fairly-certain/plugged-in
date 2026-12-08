@@ -1472,6 +1472,9 @@ fn pinned_host_config(
         stats,
         power: None,
         physical_wake_policy: plugged_in_platform::PhysicalWakePolicy::default(),
+        network: None,
+        control_peer: None,
+        media_peer: None,
     }
 }
 

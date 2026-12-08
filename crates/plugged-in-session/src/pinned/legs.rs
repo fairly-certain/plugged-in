@@ -1,30 +1,41 @@
 //! Dial / accept + single-use `MAGIC_BIND` proof for one pinned screen-session leg.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError};
+use plugged_in_platform::NetworkCoordinator;
+use plugged_in_transport::{
+    NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError, expand_dial_candidates,
+    is_link_local_socket_addr,
+};
 use tokio::time::Instant;
 
-use super::PINNED_HAPPY_EYEBALLS_HEADSTART;
+use super::{PINNED_HAPPY_EYEBALLS_HEADSTART, PINNED_LINK_LOCAL_HEADSTART};
 use crate::binding::{BindLegRole, SingleUseBindSlot, send_bind_proof};
 use crate::pairing::accept_bound_leg;
 
 /// Bounded reverse-dial retry schedule (ADR-004 §2): `0, 75, 200, 500, 1000 ms` then every 1 s.
 const DIAL_RETRY_BACKOFF_MS: [u64; 5] = [0, 75, 200, 500, 1000];
 
-/// Returns `true` for IPv6 link-local `fe80::/10` candidates without a local scope id.
+/// Local LAN IPv6 interface indices used to scope `fe80::/10` candidates, from `network` or
+/// the process-global [`NetworkCoordinator::system`].
 ///
-/// `SocketAddr` JSON omits `scope_id`, and a remote interface index is meaningless locally, so
-/// such candidates are not dialable as-is; they are skipped (never panicking).
-pub(crate) fn is_unscoped_link_local(addr: SocketAddr) -> bool {
-    match addr {
-        SocketAddr::V6(v6) => (v6.ip().segments()[0] & 0xffc0) == 0xfe80 && v6.scope_id() == 0,
-        SocketAddr::V4(_) => false,
+/// Only enumerates interfaces when a link-local candidate is actually present.
+pub(crate) fn local_scope_ids_for(
+    candidates: &[(SocketAddr, PathKind)],
+    network: Option<&Arc<NetworkCoordinator>>,
+) -> Vec<u32> {
+    if !candidates.iter().any(|(addr, _)| is_link_local_socket_addr(*addr)) {
+        return Vec::new();
     }
+    network.map_or_else(
+        || NetworkCoordinator::system().active_lan_ipv6_scope_ids(),
+        |n| n.active_lan_ipv6_scope_ids(),
+    )
 }
 
 type PinnedDialFuture<'a> = Pin<
@@ -34,6 +45,48 @@ type PinnedDialFuture<'a> = Pin<
             + 'a,
     >,
 >;
+
+/// Split an already expanded, ranked dial list into staggered Happy-Eyeballs waves.
+///
+/// 1. routable [`PathKind::DirectLan`] (IPv4, IPv6 ULA/GUA, loopback) starts at once;
+/// 2. locally scoped `fe80::/10` `DirectLan` starts [`PINNED_LINK_LOCAL_HEADSTART`] later, or
+///    at once when there is no routable LAN candidate;
+/// 3. [`PathKind::Tailscale`] starts [`PINNED_HAPPY_EYEBALLS_HEADSTART`] after the first wave.
+///
+/// A later wave also starts as soon as every attempt already in flight has failed. Returns
+/// `(start offset, candidates)` for every non-empty wave, in start order.
+pub(crate) fn pinned_dial_waves(
+    candidates: &[(SocketAddr, PathKind)],
+) -> Vec<(Duration, Vec<(SocketAddr, PathKind)>)> {
+    let mut routable = Vec::new();
+    let mut link_local = Vec::new();
+    let mut tailscale = Vec::new();
+    for &(addr, path) in candidates {
+        match path {
+            PathKind::Tailscale => tailscale.push((addr, path)),
+            PathKind::DirectLan if is_link_local_socket_addr(addr) => link_local.push((addr, path)),
+            PathKind::DirectLan => routable.push((addr, path)),
+        }
+    }
+    let link_local_at = if routable.is_empty() {
+        Duration::ZERO
+    } else {
+        PINNED_LINK_LOCAL_HEADSTART
+    };
+    let tailscale_at = if routable.is_empty() && link_local.is_empty() {
+        Duration::ZERO
+    } else {
+        PINNED_HAPPY_EYEBALLS_HEADSTART
+    };
+    [
+        (Duration::ZERO, routable),
+        (link_local_at, link_local),
+        (tailscale_at, tailscale),
+    ]
+    .into_iter()
+    .filter(|(_, wave)| !wave.is_empty())
+    .collect()
+}
 
 async fn dial_pinned_happy_eyeballs(
     peer: &QuicPeer,
@@ -54,17 +107,6 @@ async fn dial_pinned_happy_eyeballs(
         return Ok((sess, addr, path));
     }
 
-    let has_lan = candidates.iter().any(|(_, p)| *p == PathKind::DirectLan);
-    let has_ts = candidates.iter().any(|(_, p)| *p == PathKind::Tailscale);
-    let (wave_a, mut wave_b): (Vec<_>, Vec<_>) = if has_lan && has_ts {
-        candidates
-            .iter()
-            .copied()
-            .partition(|(_, p)| *p == PathKind::DirectLan)
-    } else {
-        (vec![candidates[0]], candidates[1..].to_vec())
-    };
-
     let make_fut = |addr: SocketAddr, path: PathKind| -> PinnedDialFuture<'_> {
         Box::pin(async move {
             let res = peer
@@ -74,23 +116,23 @@ async fn dial_pinned_happy_eyeballs(
         })
     };
 
-    let mut active: Vec<PinnedDialFuture<'_>> =
-        wave_a.into_iter().map(|(a, p)| make_fut(a, p)).collect();
+    let started = Instant::now();
+    let mut pending: VecDeque<(Duration, Vec<(SocketAddr, PathKind)>)> =
+        pinned_dial_waves(candidates).into();
+    let mut active: Vec<PinnedDialFuture<'_>> = Vec::new();
     let mut last_err: Option<TransportError> = None;
-    let stagger = tokio::time::sleep(PINNED_HAPPY_EYEBALLS_HEADSTART);
-    tokio::pin!(stagger);
 
     loop {
+        // Start the next wave early once every in-flight attempt has failed.
         if active.is_empty() {
-            if wave_b.is_empty() {
+            let Some((_, wave)) = pending.pop_front() else {
                 return Err(last_err.unwrap_or_else(|| {
                     TransportError::Config("all pinned screen dial candidates failed".into())
                 }));
-            }
-            for (a, p) in wave_b.drain(..) {
-                active.push(make_fut(a, p));
-            }
+            };
+            active.extend(wave.into_iter().map(|(a, p)| make_fut(a, p)));
         }
+        let next_wave_at = pending.front().map(|(at, _)| started + *at);
 
         let poll_next = std::future::poll_fn(|cx| {
             for idx in 0..active.len() {
@@ -112,20 +154,30 @@ async fn dial_pinned_happy_eyeballs(
                 }
                 Err(e) => last_err = Some(e),
             },
-            () = &mut stagger, if !wave_b.is_empty() => {
-                for (a, p) in wave_b.drain(..) {
-                    active.push(make_fut(a, p));
+            () = sleep_until_opt(next_wave_at) => {
+                if let Some((_, wave)) = pending.pop_front() {
+                    active.extend(wave.into_iter().map(|(a, p)| make_fut(a, p)));
                 }
             }
         }
     }
 }
 
-/// Dial one pinned leg (Happy-Eyeballs with a 120 ms LAN headstart, bounded retry backoff for
+/// Sleep until `at`, or forever when `None`.
+async fn sleep_until_opt(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Dial one pinned leg (staggered three-wave Happy-Eyeballs, bounded retry backoff for
 /// reverse-dial races against a not-yet-armed listener) and complete the single-use
 /// `MAGIC_BIND` proof for `leg` before returning the bound session.
 ///
-/// Unscoped IPv6 `fe80::/10` candidates are skipped. Bind-proof rejection is never retried.
+/// Every incoming IPv6 `scope_id` is discarded, and each `fe80::/10` candidate is re-scoped
+/// once per active local LAN IPv6 interface (from [`NetworkCoordinator::system`]); see
+/// [`dial_pinned_leg_with_scope_ids`]. Bind-proof rejection is never retried.
 #[allow(clippy::too_many_arguments)]
 pub async fn dial_pinned_leg(
     peer: &QuicPeer,
@@ -137,11 +189,40 @@ pub async fn dial_pinned_leg(
     token: &str,
     deadline: Duration,
 ) -> Result<(PeerSession, SocketAddr, PathKind), String> {
-    let dialable: Vec<(SocketAddr, PathKind)> = candidates
-        .iter()
-        .copied()
-        .filter(|(addr, _)| !is_unscoped_link_local(*addr) && addr.port() != 0)
-        .collect();
+    let scope_ids = local_scope_ids_for(candidates, None);
+    dial_pinned_leg_with_scope_ids(
+        peer,
+        candidates,
+        role,
+        expected_peer,
+        session_id,
+        leg,
+        token,
+        deadline,
+        &scope_ids,
+    )
+    .await
+}
+
+/// [`dial_pinned_leg`] with explicit local LAN IPv6 interface indices.
+///
+/// Candidates go through [`expand_dial_candidates`]: `port == 0` and addresses the endpoint's
+/// socket family cannot reach are dropped, any foreign `scope_id` is stripped, and each
+/// `fe80::/10` candidate is expanded once per non-zero index in `local_scope_ids` (dropped when
+/// there is none). Ranking is routable LAN, then scoped link-local, then Tailscale.
+#[allow(clippy::too_many_arguments)]
+pub async fn dial_pinned_leg_with_scope_ids(
+    peer: &QuicPeer,
+    candidates: &[(SocketAddr, PathKind)],
+    role: SessionRole,
+    expected_peer: NodeId,
+    session_id: &str,
+    leg: BindLegRole,
+    token: &str,
+    deadline: Duration,
+    local_scope_ids: &[u32],
+) -> Result<(PeerSession, SocketAddr, PathKind), String> {
+    let dialable = expand_dial_candidates(candidates, Some(peer.socket_family()), local_scope_ids);
     if dialable.is_empty() {
         return Err(format!("{leg} leg: no dialable candidates"));
     }

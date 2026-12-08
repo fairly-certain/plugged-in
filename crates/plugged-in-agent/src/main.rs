@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use plugged_in_platform::seat_lease::{SeatAuthPolicy, resolve_agent_auth_policy};
 use plugged_in_platform::{
-    PowerCoordinator, SeatLease, SeatLockError, bind_private_unix_listener,
+    NetworkCoordinator, PowerCoordinator, SeatLease, SeatLockError, bind_private_unix_listener,
     take_systemd_unix_listener,
 };
 use plugged_in_seat::{DisplayRestoreHook, SeatOptions, SeatService, serve_seat_unix};
@@ -204,6 +204,7 @@ async fn run_agent(takeover: bool) -> i32 {
     let service = Arc::new(
         SeatService::new(lease, opts)
             .with_power_coordinator(PowerCoordinator::system())
+            .with_network_coordinator(NetworkCoordinator::system())
             .with_display_restore_hook(restore_hook),
     );
     let shutdown_tx = service.shutdown_sender();

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use plugged_in_media::{DecoderFactory, ReceiverVideoCapability, VideoModeRequest};
+use plugged_in_platform::{NetworkCoordinator, PowerCoordinator};
 use plugged_in_protocol::InputEvent;
 use plugged_in_transport::NodeId;
 
@@ -158,6 +159,12 @@ pub struct SessionConfig {
     /// Bounded first-visible-picture retry deadline configuration for static-screen joins and
     /// initial IDR/ACK loss recovery.
     pub first_picture_recovery: FirstPictureRecoveryConfig,
+    /// Optional power source: `SystemDidWake` triggers a ~75 ms debounced port-preserving
+    /// `rebind_and_flush()` of the viewer and host endpoints (`W3-03`).
+    pub power: Option<Arc<PowerCoordinator>>,
+    /// Optional network-change source driving the same debounced rebind (plus an ABR
+    /// `min_rtt` re-anchor on the host).
+    pub network: Option<Arc<NetworkCoordinator>>,
 }
 
 impl fmt::Debug for SessionConfig {
@@ -180,6 +187,8 @@ impl fmt::Debug for SessionConfig {
             .field("requested_video_mode", &self.requested_video_mode)
             .field("receiver_video_capability", &self.receiver_video_capability)
             .field("first_picture_recovery", &self.first_picture_recovery)
+            .field("has_power", &self.power.is_some())
+            .field("has_network", &self.network.is_some())
             .finish()
     }
 }
@@ -205,6 +214,8 @@ impl SessionConfig {
             requested_video_mode: None,
             receiver_video_capability: None,
             first_picture_recovery: FirstPictureRecoveryConfig::default(),
+            power: None,
+            network: None,
         }
     }
 
@@ -287,6 +298,20 @@ impl SessionConfig {
     #[must_use]
     pub fn with_first_picture_recovery(mut self, recovery: FirstPictureRecoveryConfig) -> Self {
         self.first_picture_recovery = recovery;
+        self
+    }
+
+    /// Rebind both legs (debounced ~75 ms) when `power` reports `SystemDidWake`.
+    #[must_use]
+    pub fn with_power(mut self, power: Arc<PowerCoordinator>) -> Self {
+        self.power = Some(power);
+        self
+    }
+
+    /// Rebind both legs (debounced ~75 ms) on network changes from `network`.
+    #[must_use]
+    pub fn with_network(mut self, network: Arc<NetworkCoordinator>) -> Self {
+        self.network = Some(network);
         self
     }
 }

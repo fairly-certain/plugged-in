@@ -14,7 +14,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,10 +25,10 @@ use plugged_in_core::{
     opposite_edge,
 };
 use plugged_in_platform::{
-    BufferProfile, InputInjector, ModifierPolicy, PhysicalWakePolicy, PowerCoordinator, PowerEvent,
-    SeatAuthPolicy, SeatLease, SleepAck, TrafficClass, native_display_topology, probe_permissions,
-    request_and_open_settings, resolve_auth_policy_for_allowlist, reveal_current_app_in_finder,
-    verify_unix_peer_with_policy,
+    BufferProfile, InputInjector, ModifierPolicy, NetworkCoordinator, PhysicalWakePolicy,
+    PowerCoordinator, PowerEvent, SeatAuthPolicy, SeatLease, SleepAck, TrafficClass,
+    native_display_topology, probe_permissions, request_and_open_settings,
+    resolve_auth_policy_for_allowlist, reveal_current_app_in_finder, verify_unix_peer_with_policy,
 };
 use plugged_in_protocol::{
     ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, Edge, FormFactor,
@@ -39,10 +39,14 @@ use plugged_in_protocol::{
 };
 use plugged_in_session::{
     BindLegRole, HostSourceMode, PinnedHostConfig, PinnedHostStats, PinnedViewerTransport,
-    SingleUseBindSlot, accept_pinned_leg, dial_pinned_leg, generate_session_binding_token,
-    run_pinned_host_streamer,
+    SingleUseBindSlot, accept_pinned_leg, dial_pinned_leg_with_scope_ids,
+    generate_session_binding_token, run_pinned_host_streamer,
 };
-use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole};
+use plugged_in_transport::{
+    NodeId, PathKind, PeerSession, QuicPeer, SessionRole, SocketAddressFamily,
+    gather_candidates_for_peer, gather_local_candidates, is_link_local_socket_addr,
+    normalize_wire_candidate_addr, preferred_wildcard_bind_ip,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
@@ -56,7 +60,6 @@ const MAX_CONCURRENT_UNIX_CLIENTS: usize = 16;
 /// Per-role cap on validated dial candidates (ADR-004 §5 `MAX_VALIDATED_CANDIDATES`).
 const MAX_CANDIDATES: usize = 8;
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const CANDIDATE_GATHER_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Bound on dialing/accepting + binding both legs (ADR-004 §2, matches
 /// `plugged_in_session::PINNED_VIEWER_DIAL_DEADLINE`).
 const COMMIT_DIAL_DEADLINE: Duration = Duration::from_secs(10);
@@ -333,6 +336,10 @@ pub struct SeatService {
     /// Effective `seat.sock` peer policy, resolved once in [`SeatService::new`].
     auth_policy: SeatAuthPolicy,
     power: Option<Arc<PowerCoordinator>>,
+    /// Interface snapshots for candidate gathering, plus network-change rebinds of every
+    /// KVM / pinned screen endpoint. `None` falls back to [`NetworkCoordinator::system`] for
+    /// gathering and skips rebind wiring.
+    network: Option<Arc<NetworkCoordinator>>,
     display_restore_hook: Option<DisplayRestoreHook>,
 }
 
@@ -364,6 +371,7 @@ impl SeatService {
             injector_factory: None,
             auth_policy,
             power: None,
+            network: None,
             display_restore_hook: None,
         }
     }
@@ -386,6 +394,20 @@ impl SeatService {
     #[must_use]
     pub fn power_coordinator(&self) -> Option<&Arc<PowerCoordinator>> {
         self.power.as_ref()
+    }
+
+    /// Attach a process [`NetworkCoordinator`]: local candidates are gathered from its interface
+    /// snapshots, and KVM and pinned screen sessions rebind their endpoints on network changes.
+    #[must_use]
+    pub fn with_network_coordinator(mut self, network: Arc<NetworkCoordinator>) -> Self {
+        self.network = Some(network);
+        self
+    }
+
+    /// The attached [`NetworkCoordinator`], if any.
+    #[must_use]
+    pub fn network_coordinator(&self) -> Option<&Arc<NetworkCoordinator>> {
+        self.network.as_ref()
     }
 
     /// Run `hook` after each pinned host streamer exits and on every
@@ -430,12 +452,37 @@ impl SeatService {
         (permissions, topology)
     }
 
+    /// `127.0.0.1` when `loopback_only`, else the widest wildcard: `[::]` with
+    /// `IPV6_V6ONLY = false` when the OS supports dual-stack sockets, otherwise `0.0.0.0`.
     fn bind_ip(&self) -> IpAddr {
         if self.options.loopback_only {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         } else {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            preferred_wildcard_bind_ip()
         }
+    }
+
+    /// Candidates a remote peer may learn for `peer`'s bound socket (gathered, then gated).
+    async fn candidates_for_peer(&self, peer: &QuicPeer) -> Vec<CandidateAddr> {
+        let gathered =
+            gather_candidates_for_peer(peer, self.options.loopback_only, self.network.as_deref())
+                .await;
+        advertisable_candidates(gathered, self.options.loopback_only)
+    }
+
+    /// Candidates a remote peer may learn for a socket bound at `bound` (gathered, then gated).
+    async fn candidates_for_bound_addr(&self, bound: Option<SocketAddr>) -> Vec<CandidateAddr> {
+        let Some(bound) = bound.filter(|a| a.port() != 0) else {
+            return Vec::new();
+        };
+        let gathered = gather_local_candidates(
+            bound.port(),
+            bound_socket_family(bound),
+            self.options.loopback_only,
+            self.network.as_deref(),
+        )
+        .await;
+        advertisable_candidates(gathered, self.options.loopback_only)
     }
 
     async fn install_active_screen(&self, next: ActiveScreenSessionRuntime) {
@@ -725,13 +772,8 @@ impl SeatService {
             }
         }
 
-        let bind_ip = if self.options.loopback_only {
-            SocketAddr::from(([127, 0, 0, 1], 0))
-        } else {
-            SocketAddr::from(([0, 0, 0, 0], 0))
-        };
         let peer = match QuicPeer::bind_client_only(
-            bind_ip,
+            SocketAddr::new(self.bind_ip(), 0),
             TrafficClass::InteractiveVoice,
             BufferProfile::Input,
         ) {
@@ -744,9 +786,8 @@ impl SeatService {
             }
         };
 
-        let local_port = peer.local_addr().map_or(0, |a| a.port());
         let sender_node_id = peer.node_id().to_hex();
-        let candidates = gather_candidates_async(local_port, self.options.loopback_only).await;
+        let candidates = self.candidates_for_peer(&peer).await;
         let topology = native_display_topology();
         let now_unix = now_unix_secs();
         let expires_at_unix_s = now_unix.saturating_add(OFFER_TTL_SECS);
@@ -854,11 +895,7 @@ impl SeatService {
 
         let ttl = offer.ttl_secs.clamp(5, 60);
         let (screen_w, screen_h) = topology_dimensions(&topology);
-        let bind_addr = if self.options.loopback_only {
-            SocketAddr::from(([127, 0, 0, 1], 0))
-        } else {
-            SocketAddr::from(([0, 0, 0, 0], 0))
-        };
+        let bind_addr = SocketAddr::new(self.bind_ip(), 0);
         let mut cfg = ReceiverConfig::new(bind_addr, policy, return_edge, screen_w, screen_h);
         cfg.inject_to_os = self.options.inject_to_os;
         cfg.expected_client_node_id = Some(expected_client);
@@ -866,6 +903,7 @@ impl SeatService {
         cfg.accept_timeout = Some(Duration::from_secs(ttl.saturating_add(15)));
         cfg.topology = Some(topology.clone());
         cfg.power = self.power.clone();
+        cfg.network = self.network.clone();
 
         // Shut down any previous session outside the state lock to avoid blocking Status/Yield.
         let prev = {
@@ -889,9 +927,8 @@ impl SeatService {
             }
         };
 
-        let bound_port = engine.local_addr().map_or(0, |a| a.port());
         let receiver_node_id = engine.node_id().to_hex();
-        let candidates = gather_candidates_async(bound_port, self.options.loopback_only).await;
+        let candidates = self.candidates_for_bound_addr(engine.local_addr()).await;
 
         let mut st = self.state.lock().await;
         st.active = Some(ActiveSession {
@@ -1013,6 +1050,7 @@ impl SeatService {
         cfg.expected_server_node_id = Some(expected_server);
         cfg.fallback_addrs = fallback_addrs;
         cfg.power = self.power.clone();
+        cfg.network = self.network.clone();
 
         let host = Arc::new(SeatEngineHost::new());
         let engine = match tokio::time::timeout(
@@ -1231,10 +1269,10 @@ impl SeatService {
                     };
                 let (ctrl_cands, media_cands) = match direction {
                     ScreenDialDirection::HostDialsViewer => {
-                        let ips = gather_candidate_ips(self.options.loopback_only).await;
+                        let (c, m) = transport.peers();
                         (
-                            candidates_for_port(&ips, advert.control_addr.port()),
-                            candidates_for_port(&ips, advert.media_addr.port()),
+                            self.candidates_for_peer(c).await,
+                            self.candidates_for_peer(m).await,
                         )
                     }
                     ScreenDialDirection::ViewerDialsHost => (Vec::new(), Vec::new()),
@@ -1556,11 +1594,8 @@ impl SeatService {
                         ));
                     }
                 };
-                let ctrl_port = control.local_addr().map_or(0, |a| a.port());
-                let media_port = media.local_addr().map_or(0, |a| a.port());
-                let ips = gather_candidate_ips(self.options.loopback_only).await;
-                let ctrl_c = candidates_for_port(&ips, ctrl_port);
-                let media_c = candidates_for_port(&ips, media_port);
+                let ctrl_c = self.candidates_for_peer(&control).await;
+                let media_c = self.candidates_for_peer(&media).await;
                 let slot = SingleUseBindSlot::new(&offer.session_id, &offer.session_binding_token);
                 let (slot, ok_cands) = match slot {
                     Ok(s) => (s, !ctrl_c.is_empty() && !media_c.is_empty()),
@@ -1582,8 +1617,8 @@ impl SeatService {
                     Duration::from_secs(offer.ttl_secs.clamp(5, 60).saturating_add(15));
                 (
                     HostLegs::Listen {
-                        control,
-                        media,
+                        control: Arc::new(control),
+                        media: Arc::new(media),
                         slot: Arc::new(slot),
                         timeout: accept_timeout,
                     },
@@ -1619,8 +1654,8 @@ impl SeatService {
                 };
                 (
                     HostLegs::Dial {
-                        control,
-                        media,
+                        control: Arc::new(control),
+                        media: Arc::new(media),
                         control_candidates: viewer_control,
                         media_candidates: viewer_media,
                         expected_control: expected_viewer_control,
@@ -1665,10 +1700,12 @@ impl SeatService {
         let run_task = Arc::clone(&running);
         let stats_task = Arc::clone(&stats);
         let power_task = self.power.clone();
+        let network_task = self.network.clone();
+        let (control_handle, media_handle) = legs.peer_handles();
         let restore_task = self.display_restore_hook.clone();
         let task = tokio::spawn(async move {
             let established = {
-                let establish = legs.establish();
+                let establish = legs.establish(network_task.as_ref());
                 tokio::pin!(establish);
                 tokio::select! {
                     biased;
@@ -1702,6 +1739,9 @@ impl SeatService {
                     stats: Arc::clone(&stats_task),
                     power: power_task,
                     physical_wake_policy: PhysicalWakePolicy::default(),
+                    network: network_task,
+                    control_peer: Some(control_handle),
+                    media_peer: Some(media_handle),
                 })
                 .await;
                 if let Err(err) = res {
@@ -1893,7 +1933,7 @@ impl SeatService {
                     .map_or_else(|_| "unbound".to_owned(), |a| a.to_string());
                 let established = tokio::time::timeout(
                     COMMIT_DIAL_DEADLINE + Duration::from_secs(1),
-                    establish_viewer_legs(&transport, &grant, &validated),
+                    establish_viewer_legs(&transport, &grant, &validated, self.network.as_ref()),
                 )
                 .await;
                 let failure = match established {
@@ -2137,15 +2177,15 @@ struct ValidatedScreenAnswer {
 enum HostLegs {
     /// `ViewerDialsHost`: two mutually-pinned listeners verifying single-use bind proofs.
     Listen {
-        control: QuicPeer,
-        media: QuicPeer,
+        control: Arc<QuicPeer>,
+        media: Arc<QuicPeer>,
         slot: Arc<SingleUseBindSlot>,
         timeout: Duration,
     },
     /// `HostDialsViewer`: two client-only dialers proving the token to the viewer listeners.
     Dial {
-        control: QuicPeer,
-        media: QuicPeer,
+        control: Arc<QuicPeer>,
+        media: Arc<QuicPeer>,
         control_candidates: OrderedCandidates,
         media_candidates: OrderedCandidates,
         expected_control: NodeId,
@@ -2164,8 +2204,20 @@ impl HostLegs {
         }
     }
 
+    /// Shared handles to the `VO` / `VI` endpoints, rebound on wake / network change.
+    fn peer_handles(&self) -> (Arc<QuicPeer>, Arc<QuicPeer>) {
+        match self {
+            Self::Listen { control, media, .. } | Self::Dial { control, media, .. } => {
+                (Arc::clone(control), Arc::clone(media))
+            }
+        }
+    }
+
     /// Establish + bind BOTH legs concurrently (`VO` control and `VI` media).
-    async fn establish(&self) -> Result<(PeerSession, PeerSession), String> {
+    async fn establish(
+        &self,
+        network: Option<&Arc<NetworkCoordinator>>,
+    ) -> Result<(PeerSession, PeerSession), String> {
         match self {
             Self::Listen {
                 control,
@@ -2188,8 +2240,10 @@ impl HostLegs {
                 session_id,
                 token,
             } => {
+                let control_scopes = local_scope_ids(control_candidates, network);
+                let media_scopes = local_scope_ids(media_candidates, network);
                 let ((c, _, _), (m, _, _)) = tokio::try_join!(
-                    dial_pinned_leg(
+                    dial_pinned_leg_with_scope_ids(
                         control,
                         control_candidates,
                         SessionRole::Input,
@@ -2198,8 +2252,9 @@ impl HostLegs {
                         BindLegRole::Control,
                         token,
                         COMMIT_DIAL_DEADLINE,
+                        &control_scopes,
                     ),
-                    dial_pinned_leg(
+                    dial_pinned_leg_with_scope_ids(
                         media,
                         media_candidates,
                         SessionRole::Media,
@@ -2208,6 +2263,7 @@ impl HostLegs {
                         BindLegRole::Media,
                         token,
                         COMMIT_DIAL_DEADLINE,
+                        &media_scopes,
                     ),
                 )?;
                 Ok((c, m))
@@ -2233,6 +2289,7 @@ async fn establish_viewer_legs(
     transport: &PinnedViewerTransport,
     grant: &ViewerSessionGrant,
     validated: &ValidatedScreenAnswer,
+    network: Option<&Arc<NetworkCoordinator>>,
 ) -> Result<(PeerSession, PeerSession, SocketAddr), String> {
     let sid = grant.session_id.as_str();
     let token = grant.session_binding_token.as_str();
@@ -2244,8 +2301,10 @@ async fn establish_viewer_legs(
             let Some((ctrl_cands, media_cands)) = validated.host_candidates.as_ref() else {
                 return Err("viewer_dials_host answer carried no host candidates".into());
             };
+            let control_scopes = local_scope_ids(ctrl_cands, network);
+            let media_scopes = local_scope_ids(media_cands, network);
             let ((control, addr, _), (media, _, _)) = tokio::try_join!(
-                dial_pinned_leg(
+                dial_pinned_leg_with_scope_ids(
                     control_peer,
                     ctrl_cands,
                     SessionRole::Input,
@@ -2254,8 +2313,9 @@ async fn establish_viewer_legs(
                     BindLegRole::Control,
                     token,
                     COMMIT_DIAL_DEADLINE,
+                    &control_scopes,
                 ),
-                dial_pinned_leg(
+                dial_pinned_leg_with_scope_ids(
                     media_peer,
                     media_cands,
                     SessionRole::Media,
@@ -2264,6 +2324,7 @@ async fn establish_viewer_legs(
                     BindLegRole::Media,
                     token,
                     COMMIT_DIAL_DEADLINE,
+                    &media_scopes,
                 ),
             )?;
             Ok((control, media, addr))
@@ -2703,83 +2764,63 @@ fn topology_dimensions(topology: &plugged_in_protocol::DisplayTopology) -> (f64,
     (w, h)
 }
 
-fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("1.1.1.1:80").ok()?;
-    match sock.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if is_direct_lan_ipv4(ip) => Some(ip),
-        _ => None,
-    }
-}
-
-fn detect_tailscale_ipv4() -> Option<Ipv4Addr> {
-    for bin in [
-        "tailscale",
-        "/usr/bin/tailscale",
-        "/usr/local/bin/tailscale",
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    ] {
-        if let Ok(out) = std::process::Command::new(bin).args(["ip", "-4"]).output()
-            && out.status.success()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Ok(ip) = line.trim().parse::<Ipv4Addr>()
-                    && is_tailscale_cgnat(ip)
-                {
-                    return Some(ip);
-                }
-            }
-        }
-    }
-    None
-}
-
 fn kvm_protocol_supported(version: u32) -> bool {
     (SEAT_KVM_MIN_PROTOCOL_VERSION..=SEAT_PROTOCOL_VERSION).contains(&version)
 }
 
-/// Local IPs to advertise: primary LAN IPv4 plus the Tailscale IPv4 (or `127.0.0.1` only).
-async fn gather_candidate_ips(loopback_only: bool) -> Vec<(IpAddr, CandidateKind)> {
-    if loopback_only {
-        return vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), CandidateKind::DirectLan)];
+/// [`SocketAddressFamily`] a socket bound at `bound` serves: `0.0.0.0` / any IPv4 is
+/// IPv4-only, a wildcard `[::]` (bound via [`preferred_wildcard_bind_ip`], so `IPV6_V6ONLY =
+/// false`) is dual-stack, and a specific IPv6 address is IPv6-only.
+fn bound_socket_family(bound: SocketAddr) -> SocketAddressFamily {
+    match bound.ip() {
+        IpAddr::V4(_) => SocketAddressFamily::Ipv4Only,
+        IpAddr::V6(v6) if v6.is_unspecified() => SocketAddressFamily::DualStack,
+        IpAddr::V6(_) => SocketAddressFamily::Ipv6Only,
     }
-    let mut out = Vec::new();
-    if let Some(lan) = detect_primary_lan_ipv4() {
-        out.push((IpAddr::V4(lan), CandidateKind::DirectLan));
-    }
-    let ts_ip = tokio::time::timeout(
-        CANDIDATE_GATHER_TIMEOUT,
-        tokio::task::spawn_blocking(detect_tailscale_ipv4),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .flatten();
-    if let Some(ts) = ts_ip
-        && !out.iter().any(|(ip, _)| *ip == IpAddr::V4(ts))
-    {
-        out.push((IpAddr::V4(ts), CandidateKind::Tailscale));
+}
+
+/// Seat policy gate over gathered local candidates: only a non-zero port and an address
+/// [`candidate_allowed`] accepts (honouring `loopback_only`) reaches the wire, IPv6 always with
+/// `scope_id = 0`, deduplicated and capped at [`MAX_CANDIDATES`] in gathered order.
+fn advertisable_candidates(
+    gathered: Vec<CandidateAddr>,
+    loopback_only: bool,
+) -> Vec<CandidateAddr> {
+    let mut out: Vec<CandidateAddr> = Vec::with_capacity(gathered.len().min(MAX_CANDIDATES));
+    for c in gathered {
+        let c = CandidateAddr {
+            addr: normalize_wire_candidate_addr(c.addr),
+            kind: c.kind,
+        };
+        if out.len() == MAX_CANDIDATES {
+            break;
+        }
+        if c.addr.port() != 0
+            && candidate_allowed(&c, loopback_only)
+            && !out.iter().any(|o| o.addr == c.addr)
+        {
+            out.push(c);
+        }
     }
     out
 }
 
-fn candidates_for_port(ips: &[(IpAddr, CandidateKind)], port: u16) -> Vec<CandidateAddr> {
-    if port == 0 {
+/// This host's active LAN IPv6 interface indices for re-scoping `fe80::/10` dial candidates
+/// (empty when no candidate is link-local). Uses `network`, else [`NetworkCoordinator::system`].
+fn local_scope_ids(
+    candidates: &[(SocketAddr, PathKind)],
+    network: Option<&Arc<NetworkCoordinator>>,
+) -> Vec<u32> {
+    if !candidates
+        .iter()
+        .any(|(addr, _)| is_link_local_socket_addr(*addr))
+    {
         return Vec::new();
     }
-    ips.iter()
-        .map(|(ip, kind)| CandidateAddr {
-            addr: SocketAddr::new(*ip, port),
-            kind: *kind,
-        })
-        .collect()
-}
-
-async fn gather_candidates_async(port: u16, loopback_only: bool) -> Vec<CandidateAddr> {
-    if port == 0 {
-        return Vec::new();
-    }
-    candidates_for_port(&gather_candidate_ips(loopback_only).await, port)
+    network.map_or_else(
+        || NetworkCoordinator::system().active_lan_ipv6_scope_ids(),
+        |n| n.active_lan_ipv6_scope_ids(),
+    )
 }
 
 #[cfg(test)]
@@ -2790,7 +2831,10 @@ mod tests {
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicU64;
 
-    use plugged_in_platform::{PlatformError, bind_private_unix_listener};
+    use plugged_in_platform::{
+        InterfaceAddr, MockNetworkBackend, NetworkChangeKind, PlatformError,
+        bind_private_unix_listener,
+    };
     use plugged_in_protocol::{
         DisplayTopology, INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, PermissionReport,
         ReceiverKeyState,
@@ -2798,7 +2842,7 @@ mod tests {
     use plugged_in_seat_client::{PrepareScreenViewerParams, SeatClient, UnixSeatClient};
     use plugged_in_session::{
         FramePresentation, PinnedViewerConfig, ScreenShareHost, VideoFrame,
-        ViewerEndpointAdvertisement, send_bind_proof, spawn_pinned_viewer,
+        ViewerEndpointAdvertisement, dial_pinned_leg, send_bind_proof, spawn_pinned_viewer,
     };
 
     const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -4775,5 +4819,365 @@ mod tests {
         assert_eq!(power.subscriber_count(), 0);
         assert_eq!(mock.sleep_acks(), 1);
         assert_eq!(*restore_runs.lock().expect("runs"), vec![0, 1]);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // W3-03: multi-NIC dual-stack candidate gathering, seat policy gate, rebind wiring.
+    // ---------------------------------------------------------------------------------------
+
+    fn coordinated_seat(
+        tag: &str,
+        loopback_only: bool,
+        power: Option<Arc<PowerCoordinator>>,
+        network: Arc<NetworkCoordinator>,
+    ) -> TestSeat {
+        let dir = std::env::temp_dir().join(format!("pi-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lease = SeatLease::acquire_in(&dir, &format!("test-{tag}")).expect("seat lease");
+        let opts = SeatOptions {
+            loopback_only,
+            ..loopback_opts()
+        };
+        let mut svc = SeatService::new(lease, opts);
+        if let Some(power) = power {
+            svc = svc.with_power_coordinator(power);
+        }
+        TestSeat {
+            svc: Arc::new(svc.with_network_coordinator(network)),
+            dir,
+        }
+    }
+
+    fn mock_iface(name: &str, index: u32, ip: &str, virtual_nic: bool) -> InterfaceAddr {
+        InterfaceAddr {
+            if_name: name.into(),
+            if_index: index,
+            ip: ip.parse().expect("iface ip"),
+            is_up: true,
+            is_running: true,
+            is_loopback: false,
+            is_point_to_point: virtual_nic && name.starts_with("utun"),
+            is_tunnel_or_virtual: virtual_nic,
+        }
+    }
+
+    /// Two physical NICs (RFC 1918 IPv4, ULA + GUA IPv6, `fe80::/10`), cloud metadata
+    /// addresses on a physical NIC, and virtual `utun` / `awdl` interfaces.
+    fn multi_nic_network() -> Arc<NetworkCoordinator> {
+        let mock = MockNetworkBackend::new();
+        mock.set_interfaces(vec![
+            mock_iface("en0", 4, "192.168.1.20", false),
+            mock_iface("en0", 4, "fd12:3456:789a::20", false),
+            mock_iface("en0", 4, "2a01:4f8:c0de::20", false),
+            mock_iface("en0", 4, "fe80::1c2b:3cff:fe4d:5e6f", false),
+            mock_iface("en0", 4, "169.254.169.254", false),
+            mock_iface("en0", 4, "fd00:ec2::254", false),
+            mock_iface("en7", 9, "10.20.30.40", false),
+            mock_iface("en7", 9, "172.16.3.4", false),
+            mock_iface("utun3", 12, "10.8.0.2", true),
+            mock_iface("utun3", 12, "fe80::99", true),
+            mock_iface("awdl0", 13, "fe80::aa", true),
+            mock_iface("awdl0", 13, "192.168.200.1", true),
+        ]);
+        NetworkCoordinator::with_backend(mock)
+    }
+
+    const MULTI_NIC_V4: [&str; 3] = ["192.168.1.20", "10.20.30.40", "172.16.3.4"];
+    const MULTI_NIC_V6: [&str; 3] = [
+        "fd12:3456:789a::20",
+        "2a01:4f8:c0de::20",
+        "fe80::1c2b:3cff:fe4d:5e6f",
+    ];
+    const NEVER_ADVERTISED: [&str; 6] = [
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "10.8.0.2",
+        "fe80::99",
+        "fe80::aa",
+        "192.168.200.1",
+    ];
+
+    fn ips(list: &[&str]) -> Vec<IpAddr> {
+        list.iter().map(|s| s.parse().expect("ip")).collect()
+    }
+
+    /// Checks wire hygiene on every candidate and returns the `DirectLan` IPs in order. Any
+    /// `Tailscale` candidate comes from this machine's real LocalAPI and must be in range.
+    fn checked_direct_lan(cands: &[CandidateAddr], port: u16) -> Vec<IpAddr> {
+        let never = ips(&NEVER_ADVERTISED);
+        for c in cands {
+            assert_eq!(c.addr.port(), port, "{c:?} must carry the bound port");
+            assert!(
+                !never.contains(&c.addr.ip()),
+                "{c:?} must never be advertised"
+            );
+            if let SocketAddr::V6(v6) = c.addr {
+                assert_eq!(v6.scope_id(), 0, "{c:?} must travel with scope_id = 0");
+            }
+            if c.kind == CandidateKind::Tailscale {
+                assert!(
+                    match c.addr.ip() {
+                        IpAddr::V4(v4) => is_tailscale_cgnat(v4),
+                        IpAddr::V6(v6) => is_tailscale_ipv6(v6),
+                    },
+                    "{c:?} is not a Tailscale address"
+                );
+            }
+        }
+        cands
+            .iter()
+            .filter(|c| c.kind == CandidateKind::DirectLan)
+            .map(|c| c.addr.ip())
+            .collect()
+    }
+
+    #[test]
+    fn w3_03_seat_policy_gate_filters_normalizes_and_caps_gathered_candidates() {
+        let scoped_ll = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().expect("ll"),
+            5000,
+            0,
+            7,
+        ));
+        let sa = |s: &str| s.parse::<SocketAddr>().expect("addr");
+        let ts = |s: &str| CandidateAddr {
+            addr: sa(s),
+            kind: CandidateKind::Tailscale,
+        };
+        let gathered = vec![
+            lan(scoped_ll),
+            lan(sa("192.168.1.20:0")),
+            lan(sa("169.254.169.254:5000")),
+            lan(sa("[fd00:ec2::254]:5000")),
+            lan(sa("127.0.0.1:5000")),
+            lan(sa("100.101.102.103:5000")),
+            ts("100.101.102.103:5000"),
+            lan(sa("192.168.1.20:5000")),
+            lan(sa("192.168.1.20:5000")),
+        ];
+        assert_eq!(
+            advertisable_candidates(gathered, false),
+            vec![
+                lan(sa("[fe80::1]:5000")),
+                ts("100.101.102.103:5000"),
+                lan(sa("192.168.1.20:5000")),
+            ],
+            "port 0, metadata, loopback and mis-kinded CGNAT dropped; zone stripped; deduped"
+        );
+        assert_eq!(
+            advertisable_candidates(vec![lan(sa("127.0.0.1:5000"))], true),
+            vec![lan(sa("127.0.0.1:5000"))]
+        );
+        let many: Vec<CandidateAddr> = (1..=20)
+            .map(|i| lan(sa(&format!("10.0.0.{i}:5000"))))
+            .collect();
+        assert_eq!(advertisable_candidates(many, false).len(), MAX_CANDIDATES);
+
+        assert_eq!(
+            bound_socket_family(sa("0.0.0.0:1")),
+            SocketAddressFamily::Ipv4Only
+        );
+        assert_eq!(
+            bound_socket_family(sa("127.0.0.1:1")),
+            SocketAddressFamily::Ipv4Only
+        );
+        assert_eq!(
+            bound_socket_family(sa("[::]:1")),
+            SocketAddressFamily::DualStack
+        );
+        assert_eq!(
+            bound_socket_family(sa("[fd12::1]:1")),
+            SocketAddressFamily::Ipv6Only
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w3_03_multi_nic_dual_stack_candidates_and_no_dead_ipv6_on_ipv4_only() {
+        let seat = coordinated_seat("w303cand", false, None, multi_nic_network());
+        let svc = &seat.svc;
+        assert!(svc.network_coordinator().is_some());
+        assert_eq!(svc.bind_ip(), preferred_wildcard_bind_ip());
+        let expected_v4 = ips(&MULTI_NIC_V4);
+
+        // IPv4-only endpoint: every allowed IPv4 NIC address, never a (dead) IPv6 candidate.
+        let v4_peer = QuicPeer::bind_client_only(
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+        )
+        .expect("bind ipv4-only peer");
+        assert_eq!(v4_peer.socket_family(), SocketAddressFamily::Ipv4Only);
+        let port = v4_peer.local_addr().expect("v4 addr").port();
+        let cands = svc.candidates_for_peer(&v4_peer).await;
+        assert!(
+            cands.iter().all(|c| c.addr.is_ipv4()),
+            "no IPv6 candidate may be advertised for an IPv4-only socket: {cands:?}"
+        );
+        assert_eq!(checked_direct_lan(&cands, port), expected_v4);
+        v4_peer.close();
+
+        // Same invariant on the KVM receiver path (family derived from the bound address).
+        let cands = svc
+            .candidates_for_bound_addr(Some(SocketAddr::from(([0, 0, 0, 0], 4242))))
+            .await;
+        assert!(cands.iter().all(|c| c.addr.is_ipv4()), "{cands:?}");
+        assert_eq!(checked_direct_lan(&cands, 4242), expected_v4);
+
+        assert!(svc.candidates_for_bound_addr(None).await.is_empty());
+        assert!(
+            svc.candidates_for_bound_addr(Some(SocketAddr::from(([0, 0, 0, 0], 0))))
+                .await
+                .is_empty()
+        );
+
+        if !preferred_wildcard_bind_ip().is_ipv6() {
+            eprintln!("host lacks dual-stack sockets; skipping the dual-stack half");
+            return;
+        }
+        // Dual-stack endpoint: IPv4, then ULA/GUA, then normalised `fe80::/10`.
+        let mut expected_dual = expected_v4;
+        expected_dual.extend(ips(&MULTI_NIC_V6));
+        let ds_peer = QuicPeer::bind_client_only(
+            SocketAddr::new(svc.bind_ip(), 0),
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+        )
+        .expect("bind dual-stack peer");
+        assert_eq!(ds_peer.socket_family(), SocketAddressFamily::DualStack);
+        let port = ds_peer.local_addr().expect("ds addr").port();
+        let cands = svc.candidates_for_peer(&ds_peer).await;
+        assert_eq!(checked_direct_lan(&cands, port), expected_dual);
+        ds_peer.close();
+
+        let cands = svc
+            .candidates_for_bound_addr(Some("[::]:4243".parse().expect("addr")))
+            .await;
+        assert_eq!(checked_direct_lan(&cands, 4243), expected_dual);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w3_03_loopback_seat_with_network_coordinator_stays_loopback() {
+        let seat = coordinated_seat("w303lo", true, None, multi_nic_network());
+        assert_eq!(seat.svc.bind_ip(), LOOPBACK);
+        let peer = QuicPeer::bind_client_only(
+            SocketAddr::new(seat.svc.bind_ip(), 0),
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+        )
+        .expect("bind loopback peer");
+        let addr = peer.local_addr().expect("addr");
+        assert_eq!(seat.svc.candidates_for_peer(&peer).await, vec![lan(addr)]);
+        assert_eq!(
+            seat.svc
+                .candidates_for_bound_addr(Some(SocketAddr::new(LOOPBACK, 4244)))
+                .await,
+            vec![lan(SocketAddr::new(LOOPBACK, 4244))]
+        );
+        peer.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn w3_03_pinned_screen_session_survives_wake_and_network_change_burst() {
+        use plugged_in_platform::MockPowerBackend;
+
+        let _serial = media_lock().lock().await;
+        let power_mock = MockPowerBackend::new();
+        let power = PowerCoordinator::with_backend(power_mock.clone());
+        let host_net_mock = MockNetworkBackend::new();
+        let host_net = NetworkCoordinator::with_backend(host_net_mock.clone());
+        let viewer_net_mock = MockNetworkBackend::new();
+        let viewer_net = NetworkCoordinator::with_backend(viewer_net_mock.clone());
+
+        let host = coordinated_seat(
+            "w303h",
+            true,
+            Some(Arc::clone(&power)),
+            Arc::clone(&host_net),
+        );
+        let viewer = coordinated_seat("w303v", true, None, Arc::clone(&viewer_net));
+        let sid = "w303-burst";
+        let n = negotiate(
+            &viewer,
+            &host,
+            sid,
+            ScreenDialDirection::ViewerDialsHost,
+            false,
+        )
+        .await;
+
+        let sink = Arc::new(PixelSink::default());
+        let cfg = PinnedViewerConfig::from_grant_with_network(
+            &n.grant,
+            n.transport,
+            viewer.svc.network_coordinator().cloned(),
+        )
+        .expect("viewer config");
+        assert!(cfg.network.is_some());
+        let handle = spawn_pinned_viewer(cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
+        assert!(
+            wait_until(Duration::from_secs(12), || sink.frames() >= 3).await,
+            "frames before burst: {}",
+            sink.frames()
+        );
+
+        // The host streamer's rebind coordinator listens on the seat's own coordinators.
+        assert!(
+            wait_until(Duration::from_secs(5), || host_net.subscriber_count() >= 1
+                && host_net_mock.monitor_started()
+                && power.subscriber_count() >= 1)
+            .await,
+            "SeatService must wire network + power into PinnedHostConfig"
+        );
+        let stats = host_stats(&host).await;
+        let rebinds_before = stats.rebinds();
+
+        // Burst: interface + route churn on both sides, plus a wake, all inside one window.
+        for _ in 0..5 {
+            assert!(host_net_mock.emit_change(NetworkChangeKind::InterfaceOrAddressChanged) >= 1);
+            host_net_mock.emit_change(NetworkChangeKind::RouteChanged);
+            viewer_net_mock.emit_change(NetworkChangeKind::InterfaceOrAddressChanged);
+        }
+        assert!(power_mock.trigger_did_wake() >= 1);
+
+        assert!(
+            wait_until(Duration::from_secs(5), || stats.rebinds() > rebinds_before).await,
+            "wake / network burst must rebind the host control + media endpoints"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let rebinds = stats.rebinds() - rebinds_before;
+        assert!(
+            rebinds <= 2,
+            "burst must coalesce into a debounced rebind, got {rebinds}"
+        );
+        assert_eq!(
+            stats.rebind_failures(),
+            0,
+            "port-preserving rebind must not fail"
+        );
+
+        let frames_after_burst = sink.frames();
+        assert!(
+            wait_until(Duration::from_secs(10), || sink.frames()
+                >= frames_after_burst + 3)
+            .await,
+            "media must keep flowing after the rebind ({} -> {})",
+            frames_after_burst,
+            sink.frames()
+        );
+        let host_live = status(&host)
+            .await
+            .active_screen_session
+            .expect("host session survives the burst");
+        assert!(host_live.connected);
+        assert!(!sink.disconnected.load(Ordering::SeqCst));
+
+        stop_screen(&host, sid).await;
+        stop_screen(&viewer, sid).await;
+        assert!(status(&host).await.active_screen_session.is_none());
+        handle.shutdown();
+        assert!(
+            wait_until(Duration::from_secs(3), || host_net.subscriber_count() == 0).await,
+            "host teardown must unregister its network listener"
+        );
     }
 }

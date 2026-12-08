@@ -17,7 +17,7 @@ use plugged_in_protocol::{
     ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, ReceiverKeyState,
 };
 use plugged_in_transport::{
-    NodeId, PathKind, QuicPeer, SessionRole, TrafficClass, TransportSession,
+    NetworkPath, NodeId, PathKind, QuicPeer, SessionRole, TrafficClass, TransportSession,
 };
 
 use crate::capture_loop::run_blocking_host_encoder;
@@ -28,7 +28,10 @@ use crate::recovery::{
 };
 use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_sliced};
 use crate::pairing::{MEDIA_PAIRING_TIMEOUT, dialer_pair_media, listener_pair_media};
-use crate::runtime::HostEndpointMode;
+use crate::runtime::{
+    HostEndpointMode, RebindSources, emit_rebind_trace, network_path_code, rebind_endpoints,
+    rebind_notice,
+};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::{
     MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_VACK, encode_vcfg_datagram, ephemeral_bind_for,
@@ -107,6 +110,7 @@ pub(crate) async fn run_host_streamer(
     requested_video_mode: Option<VideoModeRequest>,
     receiver_video_capability: Option<ReceiverVideoCapability>,
     recovery_cfg: FirstPictureRecoveryConfig,
+    rebind_sources: RebindSources,
 ) {
     let label_addr = match endpoint_mode {
         HostEndpointMode::Dial { ctrl, .. } | HostEndpointMode::Listen { ctrl, .. } => ctrl,
@@ -116,7 +120,8 @@ pub(crate) async fn run_host_streamer(
     };
 
     let mut effective_noop_injector = use_noop_injector;
-    let (ctrl_session, media_session, peer_addr) = match endpoint_mode {
+    // Endpoints are kept for the whole session so a wake / network change can rebind them.
+    let (ctrl_peer, media_peer, ctrl_session, media_session, peer_addr) = match endpoint_mode {
         HostEndpointMode::Dial {
             ctrl: target_ctrl,
             media: explicit_media,
@@ -187,7 +192,7 @@ pub(crate) async fn run_host_streamer(
                     return;
                 }
             };
-            (ctrl_session, media_session, target_ctrl)
+            (ctrl_peer, media_peer, ctrl_session, media_session, target_ctrl)
         }
         HostEndpointMode::Listen {
             ctrl: bind_ctrl,
@@ -278,7 +283,7 @@ pub(crate) async fn run_host_streamer(
                 format!("Listening for viewer on {bind_ctrl} ({})...", source.label()),
             );
 
-            loop {
+            let (ctrl_session, media_session, remote) = loop {
                 if host_stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
                     report_exit("Host sharing stopped".into());
                     return;
@@ -309,7 +314,8 @@ pub(crate) async fn run_host_streamer(
                         host.on_notice(format!("Host media pairing failed ({e}); waiting for viewer"));
                     }
                 }
-            }
+            };
+            (ctrl_peer, media_peer, ctrl_session, media_session, remote)
         }
     };
 
@@ -561,12 +567,48 @@ pub(crate) async fn run_host_streamer(
     let mut host_tx_prod = telemetry.create_producer();
     let mut backpressure_since: Option<Instant> = None;
     let mut exit_reason = "Host sharing stopped".to_owned();
+    // ~75 ms debounced wake / network-change rebind (`W3-03`; inert without sources).
+    let mut rebind = rebind_sources.coordinator();
+    let mut last_media_network_path: NetworkPath = media_session.network_path();
     while !host_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
         if ack_task.is_finished() {
             exit_reason = "Host control channel closed; stopping stream".into();
             break;
         }
-        match tokio::time::timeout(Duration::from_millis(25), frame_rx.recv()).await {
+        // A route change (e.g. `DirectLan` 5 ms -> `TailscaleDirect` 30 ms) re-anchors ABR
+        // `min_rtt` at once instead of reading the higher base RTT as a standing queue.
+        let current_path = media_session.network_path();
+        if current_path != last_media_network_path {
+            if let Ok(mut g) = abr.lock() {
+                g.on_path_switch(now_monotonic_us(), None);
+            }
+            last_media_network_path = current_path;
+        }
+        let next_frame = tokio::select! {
+            biased;
+            ev = rebind.next_rebind() => {
+                let started = Instant::now();
+                let failures = rebind_endpoints(&[&ctrl_peer, &media_peer]).await;
+                if let Ok(mut g) = abr.lock() {
+                    g.on_path_switch(now_monotonic_us(), None);
+                    g.request_manual_keyframe();
+                }
+                last_media_network_path = media_session.network_path();
+                let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                emit_rebind_trace(
+                    &telemetry,
+                    telemetry::TraceRole::Host,
+                    network_path_code(&last_media_network_path),
+                    &ev,
+                    elapsed_us,
+                    failures.len(),
+                );
+                host.on_notice(format!("host {}", rebind_notice(&ev, elapsed_us, &failures)));
+                continue;
+            }
+            next = tokio::time::timeout(Duration::from_millis(25), frame_rx.recv()) => next,
+        };
+        match next_frame {
             Ok(Some((mut ef, fec_group, enc_start_us))) => {
                 if host_stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
                     break;

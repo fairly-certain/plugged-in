@@ -7,7 +7,7 @@
 //! - Symmetric `FocusEnter`/`FocusLeave { edge_normalized }` handoff + Zero-Stuck-Keys
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -19,7 +19,8 @@ use plugged_in_platform::power::{
     PowerListenerGuard, SleepAck, TeardownReason, TeardownReport,
 };
 use plugged_in_platform::{
-    BufferProfile, InputInjector, ModifierPolicy, NoopInjector, PlatformError, TrafficClass,
+    BufferProfile, InputInjector, ModifierPolicy, NetworkCoordinator, NoopInjector, PlatformError,
+    TrafficClass,
     native_clipboard, native_display_topology, native_injector, now_monotonic_us,
     try_native_display_topology,
 };
@@ -27,7 +28,10 @@ use plugged_in_protocol::{
     ControlMessage, DisplayRect, DisplayTopology, Edge, EdgeBarrierConfig, INPUT_EVENT_WIRE_LEN,
     InputEvent, InputKind, KeyTransition, ReceiverKeyState, ReceiverTelemetry, SeqWindow,
 };
-use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError};
+use plugged_in_transport::{
+    NodeId, PathKind, PeerSession, QuicPeer, RebindCoordinator, RebindEvent, SessionRole,
+    TransportError, expand_dial_candidates, is_link_local_socket_addr, preferred_wildcard_bind_ip,
+};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -75,6 +79,10 @@ pub struct ReceiverConfig {
     /// while a peer is connected and runs the generation-fenced ordered teardown on
     /// `SystemWillSleep` (release input -> cancel clipboard -> release display -> ack sleep).
     pub power: Option<Arc<PowerCoordinator>>,
+    /// Optional [`NetworkCoordinator`]: when `Some`, interface/address/route changes (together
+    /// with `SystemDidWake` from [`Self::power`]) trigger one ~75 ms debounced, port-preserving
+    /// `rebind_and_flush()` of the listening socket, while idle or mid-session.
+    pub network: Option<Arc<NetworkCoordinator>>,
 }
 
 impl ReceiverConfig {
@@ -98,6 +106,7 @@ impl ReceiverConfig {
             accept_timeout: None,
             topology: None,
             power: None,
+            network: None,
         }
     }
 
@@ -106,6 +115,14 @@ impl ReceiverConfig {
     #[must_use]
     pub fn with_power(mut self, power: Arc<PowerCoordinator>) -> Self {
         self.power = Some(power);
+        self
+    }
+
+    /// Attach a [`NetworkCoordinator`] so network changes trigger a debounced, port-preserving
+    /// `rebind_and_flush()` of the listening socket without dropping the active session.
+    #[must_use]
+    pub fn with_network(mut self, network: Arc<NetworkCoordinator>) -> Self {
+        self.network = Some(network);
         self
     }
 }
@@ -137,6 +154,11 @@ pub struct SenderConfig {
     /// Optional [`PowerCoordinator`]: when `Some`, the sender holds a display-sleep assertion
     /// while connected and runs the generation-fenced ordered teardown on `SystemWillSleep`.
     pub power: Option<Arc<PowerCoordinator>>,
+    /// Optional [`NetworkCoordinator`]: when `Some`, interface/address/route changes (together
+    /// with `SystemDidWake` from [`Self::power`]) trigger one ~75 ms debounced, port-preserving
+    /// `rebind_and_flush()`. Mid-session the session keeps flowing; during auto-reconnect
+    /// backoff the wait is cut short and the sender redials immediately.
+    pub network: Option<Arc<NetworkCoordinator>>,
 }
 
 impl SenderConfig {
@@ -153,6 +175,7 @@ impl SenderConfig {
             expected_server_node_id: None,
             fallback_addrs: Vec::new(),
             power: None,
+            network: None,
         }
     }
 
@@ -161,6 +184,14 @@ impl SenderConfig {
     #[must_use]
     pub fn with_power(mut self, power: Arc<PowerCoordinator>) -> Self {
         self.power = Some(power);
+        self
+    }
+
+    /// Attach a [`NetworkCoordinator`] so network changes trigger a debounced, port-preserving
+    /// `rebind_and_flush()` (and cut any auto-reconnect backoff short).
+    #[must_use]
+    pub fn with_network(mut self, network: Arc<NetworkCoordinator>) -> Self {
+        self.network = Some(network);
         self
     }
 }
@@ -253,6 +284,43 @@ fn is_network_rebind_error(err: &TransportError) -> bool {
     err.is_network_rebind_candidate()
 }
 
+/// Wildcard client bind address that can reach `target`: dual-stack `[::]:0` where the host
+/// supports it (dials IPv4 and IPv6 alike), else `[::]:0` for IPv6 targets and `0.0.0.0:0`
+/// for IPv4 targets.
+fn sender_wildcard_bind_addr(target: SocketAddr) -> SocketAddr {
+    let preferred = preferred_wildcard_bind_ip();
+    let ip = if preferred.is_ipv4() && target.is_ipv6() {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        preferred
+    };
+    SocketAddr::new(ip, 0)
+}
+
+/// Run one debounced, port-preserving `rebind_and_flush()` on `peer` and log the outcome.
+async fn debounced_rebind_and_flush(
+    peer: &QuicPeer,
+    host: &Arc<dyn EngineHost>,
+    role: &str,
+    ev: RebindEvent,
+) -> Result<(), TransportError> {
+    let res = peer.rebind_and_flush().await;
+    let local = peer
+        .local_addr()
+        .map_or_else(|_| "?".to_owned(), |addr| addr.to_string());
+    match &res {
+        Ok(()) => host.on_log(&format!(
+            "  [net] {role} debounced rebind_and_flush (#{} {:?}, coalesced={}) -> local {local}",
+            ev.seq, ev.reason, ev.coalesced_events
+        )),
+        Err(e) => host.on_log(&format!(
+            "  [net] {role} debounced rebind_and_flush (#{} {:?}, coalesced={}) failed: {e}",
+            ev.seq, ev.reason, ev.coalesced_events
+        )),
+    }
+    res
+}
+
 /// Dial primary + fallback candidates using staggered Happy-Eyeballs parallel racing with strict
 /// mutual TLS `NodeId` pinning (`expected_server_node_id` enforced on every racing task).
 ///
@@ -264,13 +332,31 @@ async fn dial_sender_session(
     peer: &QuicPeer,
     cfg: &SenderConfig,
 ) -> Result<(PeerSession, SocketAddr), TransportError> {
-    let mut candidates = Vec::with_capacity(1 + cfg.fallback_addrs.len());
-    candidates.push((cfg.target_addr, cfg.path));
+    let mut raw_candidates = Vec::with_capacity(1 + cfg.fallback_addrs.len());
+    raw_candidates.push((cfg.target_addr, cfg.path));
     for &(addr, path) in &cfg.fallback_addrs {
-        if !candidates.iter().any(|(a, _)| *a == addr) {
-            candidates.push((addr, path));
+        if !raw_candidates.iter().any(|(a, _)| *a == addr) {
+            raw_candidates.push((addr, path));
         }
     }
+    let scope_ids = if raw_candidates
+        .iter()
+        .any(|(addr, _)| is_link_local_socket_addr(*addr))
+    {
+        cfg.network
+            .as_deref()
+            .map_or_else(
+                || NetworkCoordinator::system().active_lan_ipv6_scope_ids(),
+                NetworkCoordinator::active_lan_ipv6_scope_ids,
+            )
+    } else {
+        Vec::new()
+    };
+    let candidates = expand_dial_candidates(
+        &raw_candidates,
+        Some(peer.socket_family()),
+        &scope_ids,
+    );
     if candidates.is_empty() {
         return Err(TransportError::Config("no dial candidates provided".into()));
     }
@@ -440,7 +526,7 @@ impl Engine {
         let peer = match prebound_peer {
             Some(p) => p,
             None => QuicPeer::bind_client_only(
-                "0.0.0.0:0".parse().unwrap(),
+                sender_wildcard_bind_addr(cfg.target_addr),
                 TrafficClass::InteractiveVoice,
                 BufferProfile::Input,
             )?,
@@ -1003,6 +1089,9 @@ async fn run_receiver_loop(
     let auto_topology =
         cfg.inject_to_os && cfg.topology.is_none() && cfg.screen_width <= 0.0 && cfg.screen_height <= 0.0;
     let mut power = EnginePower::new(cfg.power.as_ref());
+    // One debounced (75 ms trailing edge, 150 ms cap) rebind per wake / network-change burst.
+    // Lives across sessions so a burst straddling accept -> active is never lost.
+    let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
 
     loop {
         let session = loop {
@@ -1021,6 +1110,10 @@ async fn run_receiver_loop(
                     // No active session: nothing to tear down, let the OS sleep immediately.
                     host.on_log("  [power] system will sleep (no active peer) -> acknowledged");
                     ack.acknowledge();
+                }
+                ev = rebind.next_rebind() => {
+                    // Keep listening on the preserved port; a failed rebind leaves the old socket.
+                    let _ = debounced_rebind_and_flush(&server, &host, "receiver", ev).await;
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -1130,6 +1223,9 @@ async fn run_receiver_loop(
                     host.on_log("  [power] system will sleep -> ordered session teardown");
                     end_before_ctrl = Some(SessionEnd::Sleep(ack));
                     break Err(TransportError::Config("system will sleep".into()));
+                }
+                ev = rebind.next_rebind() => {
+                    let _ = debounced_rebind_and_flush(&server, &host, "receiver", ev).await;
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -1325,6 +1421,17 @@ async fn run_receiver_loop(
                     host.on_log("  [power] system will sleep -> ordered session teardown");
                     session_end = SessionEnd::Sleep(ack);
                     break;
+                }
+                ev = rebind.next_rebind() => {
+                    // Wake / interface / route change mid-session: swap the socket in place and
+                    // keep the session, focus epoch and held-key tracking untouched.
+                    if debounced_rebind_and_flush(&server, &host, "receiver", ev).await.is_ok()
+                        && let Ok(now_local) = server.local_addr()
+                        && snap.local_addr != Some(now_local)
+                    {
+                        snap.local_addr = Some(now_local);
+                        publish_snapshot(&snapshot, &host, snap.clone());
+                    }
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -1899,6 +2006,9 @@ async fn run_sender_supervisor(
     let mut rebound_this_outage = false;
     let mut disconnected_at: Option<(Instant, SystemTime)> = None;
     let mut power = EnginePower::new(cfg.power.as_ref());
+    // One debounced (75 ms trailing edge, 150 ms cap) rebind per wake / network-change burst,
+    // shared by the active pump and the reconnect backoff so no burst is lost between them.
+    let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
     loop {
         let (session, active_addr) = match current_session.take() {
             Some(s) => (s, current_addr.take().unwrap_or(cfg.target_addr)),
@@ -1934,6 +2044,7 @@ async fn run_sender_supervisor(
                     _ => 5_000,
                 };
                 let mut should_shutdown = false;
+                let mut wake_rebind: Option<RebindEvent> = None;
                 let retry_sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
                 tokio::pin!(retry_sleep);
                 loop {
@@ -1942,6 +2053,12 @@ async fn run_sender_supervisor(
                         ack = power.next_sleep() => {
                             // Not connected: nothing to tear down.
                             ack.acknowledge();
+                        }
+                        ev = rebind.next_rebind() => {
+                            // Wake or network change: the path the backoff was waiting out is
+                            // gone, so stop waiting and redial on a fresh socket right away.
+                            wake_rebind = Some(ev);
+                            break;
                         }
                         cmd = cmd_rx.recv() => {
                             match cmd {
@@ -1964,38 +2081,66 @@ async fn run_sender_supervisor(
                 if should_shutdown {
                     break;
                 }
+                if let Some(ev) = wake_rebind {
+                    consecutive_failures = 0;
+                    rebound_this_outage = true;
+                    host.on_log("  [net] backoff cancelled by wake/network change -> redialing now");
+                    // Port, QoS marking and kernel buffers survive; a failure keeps the old socket.
+                    let _ = debounced_rebind_and_flush(peer, host, "sender", ev).await;
+                }
                 let prolonged_disconnect = disconnected_at
                     .is_some_and(|(t, _)| t.elapsed() >= SLEEP_WAKE_REBIND_THRESHOLD);
                 if !rebound_this_outage
                     && (wake_detected || last_dial_failed_net || prolonged_disconnect)
                 {
                     rebound_this_outage = true;
-                    match peer.rebind_ephemeral() {
+                    match peer.rebind_and_flush().await {
                         Ok(()) => {
                             host.on_log(
-                                "  [net] rebound ephemeral UDP socket for sleep/wake recovery",
+                                "  [net] rebind_and_flush UDP socket for sleep/wake recovery",
                             );
                         }
                         Err(e) => {
-                            host.on_log(&format!("  [net] ephemeral UDP rebind failed: {e}"));
+                            host.on_log(&format!("  [net] rebind_and_flush failed: {e}"));
                         }
                     }
                 }
-                let dial_res = tokio::select! {
-                    biased;
-                    ack = power.next_sleep() => {
-                        // Abandon the in-flight dial and let the OS sleep; redial after wake.
-                        ack.acknowledge();
-                        disconnected_at.get_or_insert_with(|| (Instant::now(), SystemTime::now()));
-                        continue;
-                    }
-                    cmd = cmd_rx.recv() => {
-                        if matches!(cmd, Some(EngineCommand::Shutdown) | None) {
-                            break;
+                let dial_res = {
+                    let dial = dial_sender_session(peer, cfg);
+                    tokio::pin!(dial);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            ack = power.next_sleep() => {
+                                // Abandon the in-flight dial and let the OS sleep; redial after wake.
+                                ack.acknowledge();
+                                break None;
+                            }
+                            cmd = cmd_rx.recv() => match cmd {
+                                Some(EngineCommand::Shutdown) | None => {
+                                    should_shutdown = true;
+                                    break None;
+                                }
+                                // Answer probes without abandoning the dial, so a UI polling
+                                // telemetry during reconnect never pushes it back into backoff.
+                                Some(EngineCommand::RequestTelemetry(tx)) => {
+                                    let _ = tx.send(None);
+                                }
+                                Some(EngineCommand::MeasurePing(tx)) => {
+                                    let _ = tx.send(None);
+                                }
+                                _ => {}
+                            },
+                            res = &mut dial => break Some(res),
                         }
-                        continue;
                     }
-                    res = dial_sender_session(peer, cfg) => res,
+                };
+                if should_shutdown {
+                    break;
+                }
+                let Some(dial_res) = dial_res else {
+                    disconnected_at.get_or_insert_with(|| (Instant::now(), SystemTime::now()));
+                    continue;
                 };
                 match dial_res {
                     Ok((s, addr)) => {
@@ -2019,8 +2164,8 @@ async fn run_sender_supervisor(
         while cons.pop().is_ok() {}
 
         let exit = run_sender_pump_core(
+            peer,
             session,
-            peer.local_addr().ok(),
             active_addr,
             cons,
             host,
@@ -2030,6 +2175,7 @@ async fn run_sender_supervisor(
             cfg.enable_clipboard,
             cbs,
             &mut power,
+            &mut rebind,
         )
         .await;
 
@@ -2138,8 +2284,8 @@ struct PendingPing {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_sender_pump_core(
+    peer: &QuicPeer,
     session: PeerSession,
-    local_addr: Option<SocketAddr>,
     target_addr: SocketAddr,
     cons: &mut rtrb::Consumer<InputEvent>,
     host: &Arc<dyn EngineHost>,
@@ -2149,7 +2295,9 @@ async fn run_sender_pump_core(
     enable_clipboard: bool,
     cbs: &CaptureCallbacks<'_>,
     power: &mut EnginePower,
+    rebind: &mut RebindCoordinator,
 ) -> PumpExit {
+    let local_addr = peer.local_addr().ok();
     let Ok(ctrl_raw) = session.open_control_channel().await else {
         host.on_log("  [net] failed to open control channel -> restoring local focus");
         (cbs.set_peer_connected)(false);
@@ -2361,6 +2509,18 @@ async fn run_sender_pump_core(
                 biased;
                 ack = power.next_sleep() => {
                     sleep_ack = Some(ack);
+                }
+                ev = rebind.next_rebind() => {
+                    // Wake / interface / route change mid-session: migrate onto a fresh socket
+                    // (same port) and keep the session, focus epoch and pump state flowing.
+                    if debounced_rebind_and_flush(peer, host, "sender", ev).await.is_ok()
+                        && let Ok(now_local) = peer.local_addr()
+                        && snapshot.load().local_addr != Some(now_local)
+                    {
+                        let mut next = (*snapshot.load_full()).clone();
+                        next.local_addr = Some(now_local);
+                        publish_snapshot(snapshot, host, next);
+                    }
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -3511,6 +3671,408 @@ mod tests {
             for rig in [&rx_rig, &tx_rig] {
                 assert_eq!(rig.mock.sleep_acks(), 0, "no sleep ack without SystemWillSleep");
                 assert!(!rig.power.is_display_sleep_prevented());
+            }
+        }
+
+        /// `W3-03`: debounced (~75 ms) `rebind_and_flush()` recovery on real loopback engines.
+        mod rebind_recovery {
+            use super::*;
+            use plugged_in_platform::{MockNetworkBackend, NetworkChangeKind};
+
+            /// Recovery budget from the first trigger to a verified live session.
+            const RECOVERY_BUDGET: Duration = Duration::from_millis(250);
+
+            fn net_rig() -> (Arc<MockNetworkBackend>, Arc<NetworkCoordinator>) {
+                let backend = MockNetworkBackend::new();
+                let network = NetworkCoordinator::with_backend(backend.clone());
+                (backend, network)
+            }
+
+            /// Like [`wait_for`] but polls every 1 ms so measured timings stay tight.
+            async fn wait_fast(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+                let deadline = Instant::now() + timeout;
+                while Instant::now() < deadline {
+                    if cond() {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                cond()
+            }
+
+            fn logs_with(timeline: &Timeline, needle: &str) -> Vec<String> {
+                entries(timeline)
+                    .into_iter()
+                    .filter(|e| e.contains(needle))
+                    .collect()
+            }
+
+            /// Retry short pings until one round-trips (a datagram lost mid-migration is fine).
+            async fn ping_until_ok(sender: &Engine, timeout: Duration) -> u64 {
+                let deadline = Instant::now() + timeout;
+                while Instant::now() < deadline {
+                    if let Some(rtt) = sender.measure_ping_us(Duration::from_millis(30)).await {
+                        return rtt;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                panic!("no live ping within {timeout:?}");
+            }
+
+            fn key(kind: InputKind, code: u8) -> EngineCommand {
+                EngineCommand::InjectEvent(InputEvent::new(
+                    0,
+                    now_monotonic_us(),
+                    kind,
+                    u16::from(code),
+                    0,
+                    0,
+                ))
+            }
+
+            /// Inject `KeyDown(A)` and wait until the receiver reports it held.
+            async fn deliver_key_a(sender: &Engine, held: &Arc<StdMutex<BTreeSet<u16>>>) {
+                sender.send_command(key(InputKind::KeyDown, hid::KEY_A));
+                assert!(
+                    wait_fast(Duration::from_secs(1), || {
+                        held.lock().unwrap().contains(&u16::from(hid::KEY_A))
+                    })
+                    .await,
+                    "KeyDown(A) must reach the receiver after the rebind"
+                );
+            }
+
+            /// Release A, hand focus back and prove zero stuck keys on the receiver.
+            async fn release_and_assert_zero_stuck(
+                sender: &Engine,
+                held: &Arc<StdMutex<BTreeSet<u16>>>,
+            ) {
+                sender.send_command(key(InputKind::KeyUp, hid::KEY_A));
+                sender.send_command(EngineCommand::ReturnFocus {
+                    edge_normalized: 0.5,
+                });
+                assert!(
+                    wait_fast(Duration::from_secs(1), || held.lock().unwrap().is_empty()).await,
+                    "receiver must end with zero stuck keys"
+                );
+                let tel = sender
+                    .request_telemetry(Duration::from_millis(500))
+                    .await
+                    .expect("telemetry after return");
+                assert!(!tel.focus_active);
+                assert_eq!(tel.held_keys, 0, "zero stuck keys");
+                assert_eq!(tel.held_buttons, 0);
+            }
+
+            struct LivePair {
+                receiver: Engine,
+                sender: Engine,
+                rx_tl: Timeline,
+                tx_tl: Timeline,
+                held: Arc<StdMutex<BTreeSet<u16>>>,
+                addr: SocketAddr,
+            }
+
+            async fn live_pair(
+                rcfg: ReceiverConfig,
+                scfg: impl FnOnce(SocketAddr) -> SenderConfig,
+            ) -> LivePair {
+                let rx_tl: Timeline = Arc::new(StdMutex::new(Vec::new()));
+                let tx_tl: Timeline = Arc::new(StdMutex::new(Vec::new()));
+                let held = Arc::new(StdMutex::new(BTreeSet::new()));
+                let receiver = Engine::spawn_receiver_with_injector(
+                    rcfg,
+                    Arc::new(RecordingHost(rx_tl.clone())),
+                    Box::new(RecordingInjector {
+                        timeline: rx_tl.clone(),
+                        held: held.clone(),
+                    }),
+                )
+                .await
+                .unwrap();
+                let addr = receiver.local_addr().unwrap();
+                let sender = Engine::spawn_sender(scfg(addr), Arc::new(RecordingHost(tx_tl.clone())))
+                    .await
+                    .unwrap();
+                ping_until_ok(&sender, Duration::from_secs(2)).await;
+                sender.send_command(EngineCommand::FocusToRemote {
+                    edge_normalized: 0.5,
+                });
+                let tel = sender
+                    .request_telemetry(Duration::from_millis(500))
+                    .await
+                    .expect("telemetry before the burst");
+                assert!(tel.focus_active, "focus must be remote before the burst");
+                LivePair {
+                    receiver,
+                    sender,
+                    rx_tl,
+                    tx_tl,
+                    held,
+                    addr,
+                }
+            }
+
+            /// The receiver's post-rebind local address, parsed from its single rebind log line.
+            fn rebound_local(line: &str) -> SocketAddr {
+                line.rsplit("-> local ")
+                    .next()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or_else(|| panic!("no local addr in {line:?}"))
+            }
+
+            #[test]
+            fn config_builders_default_to_no_network_and_attach_coordinator() {
+                let (_backend, network) = net_rig();
+                let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+                assert!(receiver_cfg().network.is_none());
+                assert!(sender_cfg(addr).network.is_none());
+                let rcfg = receiver_cfg().with_network(network.clone());
+                let scfg = sender_cfg(addr).with_network(network.clone());
+                assert!(Arc::ptr_eq(rcfg.network.as_ref().unwrap(), &network));
+                assert!(Arc::ptr_eq(scfg.network.as_ref().unwrap(), &network));
+            }
+
+            #[test]
+            fn sender_wildcard_bind_reaches_target_family() {
+                let v4: SocketAddr = "127.0.0.1:9".parse().unwrap();
+                let v6: SocketAddr = "[::1]:9".parse().unwrap();
+                let preferred = preferred_wildcard_bind_ip();
+                assert_eq!(sender_wildcard_bind_addr(v4), SocketAddr::new(preferred, 0));
+                let v6_bind = sender_wildcard_bind_addr(v6);
+                assert!(v6_bind.is_ipv6() && v6_bind.ip().is_unspecified());
+                assert_eq!(v6_bind.port(), 0);
+            }
+
+            #[tokio::test]
+            async fn active_session_interface_flap_burst_coalesces_into_one_rebind_under_250ms() {
+                let (net_backend, network) = net_rig();
+                let pair = live_pair(receiver_cfg().with_network(network.clone()), |addr| {
+                    sender_cfg(addr).with_network(network.clone())
+                })
+                .await;
+
+                // A Wi-Fi flap: 4 interface/route changes over ~15 ms, seen by both engines.
+                let started = Instant::now();
+                for (i, kind) in [
+                    NetworkChangeKind::InterfaceOrAddressChanged,
+                    NetworkChangeKind::RouteChanged,
+                    NetworkChangeKind::InterfaceOrAddressChanged,
+                    NetworkChangeKind::RouteChanged,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    assert_eq!(net_backend.emit_change(kind), 2, "both engines must listen");
+                    if i < 3 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+
+                assert!(
+                    wait_fast(Duration::from_secs(1), || {
+                        !logs_with(&pair.rx_tl, "receiver debounced rebind_and_flush").is_empty()
+                            && !logs_with(&pair.tx_tl, "sender debounced rebind_and_flush").is_empty()
+                    })
+                    .await,
+                    "both engines must rebind after the debounce"
+                );
+                let rebound_after = started.elapsed();
+                let rtt_us = ping_until_ok(&pair.sender, RECOVERY_BUDGET).await;
+                deliver_key_a(&pair.sender, &pair.held).await;
+                let recovered = started.elapsed();
+                eprintln!(
+                    "[W3-03] flap burst: rebind done {rebound_after:?}, ping {rtt_us}us + input delivered {recovered:?}"
+                );
+                assert!(
+                    rebound_after >= Duration::from_millis(70),
+                    "rebind must wait for the 75 ms debounce: {rebound_after:?}"
+                );
+                assert!(
+                    recovered < RECOVERY_BUDGET,
+                    "recovery took {recovered:?} (budget {RECOVERY_BUDGET:?})"
+                );
+
+                // Exactly one coalesced rebind per side, and nothing more after a quiet window.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let rx_lines = logs_with(&pair.rx_tl, "receiver debounced rebind_and_flush");
+                let tx_lines = logs_with(&pair.tx_tl, "sender debounced rebind_and_flush");
+                assert_eq!(rx_lines.len(), 1, "{rx_lines:#?}");
+                assert_eq!(tx_lines.len(), 1, "{tx_lines:#?}");
+                for line in rx_lines.iter().chain(&tx_lines) {
+                    assert!(
+                        line.contains("(#1 NetworkChange, coalesced=4)"),
+                        "burst must fold into one event: {line}"
+                    );
+                }
+                assert_eq!(
+                    rebound_local(&rx_lines[0]),
+                    pair.addr,
+                    "receiver must keep its listening port"
+                );
+                assert!(
+                    logs_with(&pair.rx_tl, "disconnected").is_empty(),
+                    "the session must survive the rebind"
+                );
+                assert!(pair.sender.snapshot().peer_connected);
+                assert!(pair.receiver.snapshot().peer_connected);
+
+                release_and_assert_zero_stuck(&pair.sender, &pair.held).await;
+                pair.sender.shutdown().await.unwrap();
+                pair.receiver.shutdown().await.unwrap();
+            }
+
+            #[tokio::test]
+            async fn active_session_wake_plus_network_change_recovers_under_250ms_with_zero_stuck_keys()
+             {
+                let rig = power_rig();
+                let (net_backend, network) = net_rig();
+                let pair = live_pair(
+                    receiver_cfg()
+                        .with_power(rig.power.clone())
+                        .with_network(network.clone()),
+                    |addr| {
+                        sender_cfg(addr)
+                            .with_power(rig.power.clone())
+                            .with_network(network.clone())
+                    },
+                )
+                .await;
+                assert!(
+                    wait_for(Duration::from_secs(1), || {
+                        rig.power.display_sleep_assertion_count() == 2
+                    })
+                    .await,
+                    "both engines hold a display-sleep assertion while connected"
+                );
+
+                let started = Instant::now();
+                assert!(rig.mock.trigger_did_wake() >= 2, "both engines must listen");
+                assert_eq!(
+                    net_backend.emit_change(NetworkChangeKind::InterfaceOrAddressChanged),
+                    2
+                );
+
+                assert!(
+                    wait_fast(Duration::from_secs(1), || {
+                        !logs_with(&pair.rx_tl, "receiver debounced rebind_and_flush").is_empty()
+                            && !logs_with(&pair.tx_tl, "sender debounced rebind_and_flush").is_empty()
+                    })
+                    .await,
+                    "both engines must rebind after the debounce"
+                );
+                let rebound_after = started.elapsed();
+                let rtt_us = ping_until_ok(&pair.sender, RECOVERY_BUDGET).await;
+                deliver_key_a(&pair.sender, &pair.held).await;
+                let tel = pair
+                    .sender
+                    .request_telemetry(Duration::from_millis(200))
+                    .await
+                    .expect("telemetry after the rebind");
+                let recovered = started.elapsed();
+                eprintln!(
+                    "[W3-03] wake+net burst: rebind done {rebound_after:?}, ping {rtt_us}us + input delivered {recovered:?}"
+                );
+                assert!(tel.focus_active, "focus epoch must survive the rebind");
+                assert!(tel.held_keys >= 1, "held-key tracking must survive the rebind");
+                assert!(
+                    rebound_after >= Duration::from_millis(70),
+                    "rebind must wait for the 75 ms debounce: {rebound_after:?}"
+                );
+                assert!(
+                    recovered < RECOVERY_BUDGET,
+                    "recovery took {recovered:?} (budget {RECOVERY_BUDGET:?})"
+                );
+
+                let rx_lines = logs_with(&pair.rx_tl, "receiver debounced rebind_and_flush");
+                let tx_lines = logs_with(&pair.tx_tl, "sender debounced rebind_and_flush");
+                assert_eq!((rx_lines.len(), tx_lines.len()), (1, 1));
+                for line in rx_lines.iter().chain(&tx_lines) {
+                    assert!(
+                        line.contains(
+                            "(#1 Combined { wakes: 1, net_changes: 1 }, coalesced=2)"
+                        ),
+                        "wake + net change must fold into one event: {line}"
+                    );
+                }
+                assert_eq!(rebound_local(&rx_lines[0]), pair.addr);
+                // A wake is not a teardown: no sleep ack, display assertions still held.
+                assert_eq!(rig.mock.sleep_acks(), 0);
+                assert_eq!(rig.power.display_sleep_assertion_count(), 2);
+                assert!(logs_with(&pair.rx_tl, "disconnected").is_empty());
+
+                release_and_assert_zero_stuck(&pair.sender, &pair.held).await;
+                pair.sender.shutdown().await.unwrap();
+                pair.receiver.shutdown().await.unwrap();
+            }
+
+            #[tokio::test]
+            async fn sleep_teardown_then_wake_cancels_backoff_and_reconnects_under_250ms() {
+                let rig = power_rig();
+                let pair = live_pair(receiver_cfg(), |addr| {
+                    let mut scfg = sender_cfg(addr).with_power(rig.power.clone());
+                    scfg.auto_reconnect = true;
+                    scfg
+                })
+                .await;
+
+                // Sleep: ordered teardown, ack, then the supervisor drops into its 500 ms backoff.
+                let acked = rig.mock.trigger_will_sleep();
+                assert!(
+                    wait_for(Duration::from_secs(2), || acked.load(Ordering::Acquire)).await,
+                    "sender must acknowledge sleep after teardown"
+                );
+                assert!(
+                    wait_for(Duration::from_secs(1), || !pair.sender.snapshot().peer_connected)
+                        .await
+                );
+                assert!(
+                    wait_for(Duration::from_secs(1), || pair.held.lock().unwrap().is_empty()).await
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(!pair.sender.snapshot().peer_connected, "still in backoff before wake");
+
+                let woke = Instant::now();
+                assert!(rig.mock.trigger_did_wake() >= 1);
+                assert!(
+                    wait_fast(Duration::from_secs(1), || pair.sender.snapshot().peer_connected)
+                        .await,
+                    "sender must reconnect after wake"
+                );
+                let reconnected = woke.elapsed();
+                let rtt_us = ping_until_ok(&pair.sender, RECOVERY_BUDGET).await;
+                let recovered = woke.elapsed();
+                eprintln!(
+                    "[W3-03] sleep->wake: reconnected {reconnected:?}, ping {rtt_us}us at {recovered:?} (backoff was 500 ms)"
+                );
+                assert!(
+                    reconnected >= Duration::from_millis(70),
+                    "redial must follow the 75 ms debounce: {reconnected:?}"
+                );
+                assert!(
+                    recovered < RECOVERY_BUDGET,
+                    "wake recovery took {recovered:?}; the 500 ms backoff was not cut short"
+                );
+
+                let tx = entries(&pair.tx_tl);
+                let cancelled = index_of(&tx, "backoff cancel", |e| {
+                    e.contains("[net] backoff cancelled by wake/network change")
+                });
+                let rebound = index_of(&tx, "sender rebind", |e| {
+                    e.contains("sender debounced rebind_and_flush (#1 SystemWake, coalesced=1)")
+                });
+                let redialed = index_of(&tx, "reconnect", |e| e.contains("[net] reconnected to"));
+                assert!(cancelled < rebound && rebound < redialed, "{tx:#?}");
+                assert_eq!(rig.mock.sleep_acks(), 1);
+
+                // The new session carries input cleanly from a fresh focus epoch.
+                pair.sender.send_command(EngineCommand::FocusToRemote {
+                    edge_normalized: 0.5,
+                });
+                deliver_key_a(&pair.sender, &pair.held).await;
+                release_and_assert_zero_stuck(&pair.sender, &pair.held).await;
+                pair.sender.shutdown().await.unwrap();
+                pair.receiver.shutdown().await.unwrap();
             }
         }
     }

@@ -11,14 +11,16 @@ use bytes::Bytes;
 use plugged_in_media::CursorDatagram;
 use plugged_in_media::{EncodedFrame, now_monotonic_us};
 use plugged_in_platform::{
-    DisplaySleepAssertionGuard, InputInjector, ModifierPolicy, NoopInjector, PhysicalWakePolicy,
-    PowerCoordinator, PowerEvent, PowerListenerGuard, SeatLease, SleepAck,
+    DisplaySleepAssertionGuard, InputInjector, ModifierPolicy, NetworkCoordinator, NoopInjector,
+    PhysicalWakePolicy, PowerCoordinator, PowerEvent, PowerListenerGuard, SeatLease, SleepAck,
 };
 use plugged_in_protocol::{
     ControlMessage, InputEvent, InputKind, KeyTransition, ReceiverKeyState, ScreenPermission,
     SeqWindow,
 };
-use plugged_in_transport::{PeerSession, TransportSession};
+use plugged_in_transport::{
+    NetworkPath, PeerSession, QuicPeer, RebindCoordinator, RebindEvent, TransportSession,
+};
 
 use super::encoder::run_pinned_blocking_encoder;
 use super::{
@@ -30,6 +32,7 @@ use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_
 use crate::recovery::{
     FirstPictureRecoveryConfig, GenerationFencedAbrGate, next_stream_generation, wire_stream_gen,
 };
+use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::{
     MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAGIC_VACK, encode_vcfg_datagram, telemetry,
@@ -49,6 +52,12 @@ pub struct PinnedHostStats {
     /// Frames whose remaining slices were aborted because the live media path
     /// `max_datagram_size()` shrank mid-frame (`TransportError::OversizedDatagram`).
     pub oversized_datagram_drops: AtomicU64,
+    /// Debounced wake / network-change rebinds handled (`W3-03`).
+    pub rebinds: AtomicU64,
+    /// Endpoint `rebind_and_flush()` calls that failed during those rebinds.
+    pub rebind_failures: AtomicU64,
+    /// ABR `min_rtt` re-anchors from a rebind or a `media_session.network_path()` change.
+    pub path_switches: AtomicU64,
 }
 
 impl PinnedHostStats {
@@ -91,6 +100,21 @@ impl PinnedHostStats {
     pub fn oversized_datagram_drops(&self) -> u64 {
         self.oversized_datagram_drops.load(Ordering::Acquire)
     }
+
+    #[must_use]
+    pub fn rebinds(&self) -> u64 {
+        self.rebinds.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn rebind_failures(&self) -> u64 {
+        self.rebind_failures.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn path_switches(&self) -> u64 {
+        self.path_switches.load(Ordering::Acquire)
+    }
 }
 
 /// Configuration for [`run_pinned_host_streamer`] operating over two already-bound
@@ -124,6 +148,32 @@ pub struct PinnedHostConfig {
     /// Strictly opt-in physical monitor wake on attach (default OFF; never for
     /// [`HostSourceMode::Virtual`]). Only consulted when `power` is set.
     pub physical_wake_policy: PhysicalWakePolicy,
+    /// Optional network-change source. Together with `power` (`SystemDidWake`), it drives a
+    /// ~75 ms debounced port-preserving `rebind_and_flush()` of `control_peer` / `media_peer`,
+    /// an ABR `min_rtt` re-anchor, and a recovery IDR.
+    pub network: Option<Arc<NetworkCoordinator>>,
+    /// Endpoint owning `control_session`, rebound on wake / network change (skipped if `None`).
+    pub control_peer: Option<Arc<QuicPeer>>,
+    /// Endpoint owning `media_session`, rebound on wake / network change (skipped if `None`;
+    /// rebound once when it is the same endpoint as `control_peer`).
+    pub media_peer: Option<Arc<QuicPeer>>,
+}
+
+impl PinnedHostConfig {
+    /// Rebind the session endpoints (debounced ~75 ms) on network changes from `network`.
+    #[must_use]
+    pub fn with_network(mut self, network: Arc<NetworkCoordinator>) -> Self {
+        self.network = Some(network);
+        self
+    }
+
+    /// Endpoints owning the `VO` / `VI` sessions, rebound on wake / network change.
+    #[must_use]
+    pub fn with_endpoints(mut self, control_peer: Arc<QuicPeer>, media_peer: Arc<QuicPeer>) -> Self {
+        self.control_peer = Some(control_peer);
+        self.media_peer = Some(media_peer);
+        self
+    }
 }
 
 impl fmt::Debug for PinnedHostConfig {
@@ -139,6 +189,9 @@ impl fmt::Debug for PinnedHostConfig {
             .field("has_telemetry", &self.telemetry.is_some())
             .field("has_power", &self.power.is_some())
             .field("physical_wake_policy", &self.physical_wake_policy)
+            .field("has_network", &self.network.is_some())
+            .field("has_control_peer", &self.control_peer.is_some())
+            .field("has_media_peer", &self.media_peer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -535,6 +588,61 @@ impl HostPowerSession {
     }
 }
 
+/// Re-anchor ABR `min_rtt` for a new path (`on_path_switch`) so the new base RTT is not read as
+/// a standing-queue cliff; with `request_idr`, also force a recovery keyframe.
+fn reanchor_abr_on_path_switch(
+    abr: &std::sync::Mutex<GenerationFencedAbrGate>,
+    stats: &PinnedHostStats,
+    request_idr: bool,
+) {
+    if let Ok(mut g) = abr.lock() {
+        g.on_path_switch(now_monotonic_us(), None);
+        if request_idr {
+            g.request_manual_keyframe();
+        }
+    }
+    stats.path_switches.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Debounced wake / network change: port-preserving `rebind_and_flush()` of the host
+/// endpoints, ABR `min_rtt` re-anchor, recovery IDR, and a structured trace event.
+async fn rebind_host_endpoints(
+    control_peer: Option<&QuicPeer>,
+    media_peer: Option<&QuicPeer>,
+    ev: &RebindEvent,
+    abr: &std::sync::Mutex<GenerationFencedAbrGate>,
+    stats: &PinnedHostStats,
+    telemetry: Option<&TelemetryHub>,
+    path_code: telemetry::PathKindCode,
+) {
+    let started = std::time::Instant::now();
+    let peers: Vec<&QuicPeer> = control_peer.into_iter().chain(media_peer).collect();
+    let failures = rebind_endpoints(&peers).await;
+    reanchor_abr_on_path_switch(abr, stats, true);
+    stats.rebinds.fetch_add(1, Ordering::AcqRel);
+    stats
+        .rebind_failures
+        .fetch_add(failures.len() as u64, Ordering::AcqRel);
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some(tele) = telemetry {
+        emit_rebind_trace(
+            tele,
+            telemetry::TraceRole::Host,
+            path_code,
+            ev,
+            elapsed_us,
+            failures.len(),
+        );
+    }
+    if !failures.is_empty() {
+        eprintln!(
+            "[plugged-in-session] pinned host rebind #{} failed: {}",
+            ev.seq,
+            failures.join(", ")
+        );
+    }
+}
+
 /// Run the dual-channel (`VO` control + `VI` media) mutually-pinned screen-sharing host.
 ///
 /// Hardware capture and HEVC encode run exclusively on a dedicated OS thread
@@ -561,6 +669,8 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
 
     let source = cfg.source;
     let mut power = HostPowerSession::start(cfg.power.as_ref(), cfg.physical_wake_policy, source);
+    // ~75 ms debounced wake / network-change rebind (inert without `power` and `network`).
+    let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
     // Host-authoritative: input is permitted strictly for `Interactive` sessions.
     let allow_input = cfg.permissions == ScreenPermission::Interactive;
     let stats = cfg.stats;
@@ -964,7 +1074,15 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
     let mut shutdown_requested = false;
     let mut sleep_ack: Option<SleepAck> = None;
+    let mut last_media_network_path: NetworkPath = media_session.network_path();
     loop {
+        // A route change (e.g. `DirectLan` 5 ms -> `TailscaleDirect` 30 ms) re-anchors ABR
+        // `min_rtt` at once instead of reading the higher base RTT as a standing queue.
+        let current_path = media_session.network_path();
+        if current_path != last_media_network_path {
+            reanchor_abr_on_path_switch(&abr, &stats, false);
+            last_media_network_path = current_path;
+        }
         tokio::select! {
             biased;
             changed = cfg.shutdown.changed() => {
@@ -979,6 +1097,20 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
             }
             () = control_session.closed() => break,
             () = media_session.closed() => break,
+            ev = rebind.next_rebind() => {
+                rebind_host_endpoints(
+                    cfg.control_peer.as_deref(),
+                    cfg.media_peer.as_deref(),
+                    &ev,
+                    &abr,
+                    &stats,
+                    telemetry.as_deref(),
+                    network_path_code(&last_media_network_path),
+                )
+                .await;
+                // The rebind already re-anchored ABR for whatever path is current now.
+                last_media_network_path = media_session.network_path();
+            }
             maybe_frame = frame_rx.recv() => {
                 match maybe_frame {
                     Some((mut ef, fec_group, enc_start_us)) => {
@@ -1087,6 +1219,8 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         }
     }
 
+    // No rebind may race teardown; also unregisters its power/network listeners.
+    drop(rebind);
     // Step 1: stop `PIIN` intake and release held input with zero delay (`ctrl_task` exits and
     // `InputInjectorGuard::drop` runs `release_all()` before any media drain).
     stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;

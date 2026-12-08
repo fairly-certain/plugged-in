@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::future::{Future, IntoFuture};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
@@ -422,7 +422,7 @@ fn send_datagram_checked(conn: &Connection, payload: Bytes) -> Result<(), Transp
 }
 
 fn initial_network_path(remote_addr: SocketAddr, configured_path: PathKind) -> NetworkPath {
-    if PathKind::classify_ip(remote_addr.ip()) == PathKind::Tailscale
+    if PathKind::classify_ip(canonical_socket_addr(remote_addr).ip()) == PathKind::Tailscale
         || configured_path == PathKind::Tailscale
     {
         NetworkPath::TailscaleDirect
@@ -829,11 +829,136 @@ fn build_client_tls_config(
     Ok(client_tls)
 }
 
+/// Address families a bound UDP socket can actually send to and receive from.
+///
+/// A wildcard `[::]` socket with `IPV6_V6ONLY = false` is [`SocketAddressFamily::DualStack`]
+/// and serves IPv4 peers through IPv4-mapped IPv6 (`::ffff:a.b.c.d`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketAddressFamily {
+    /// `AF_INET` socket: IPv4 peers only.
+    Ipv4Only,
+    /// `AF_INET6` socket with `IPV6_V6ONLY = true` (or bound to a specific IPv6 address).
+    Ipv6Only,
+    /// Wildcard `AF_INET6` socket with `IPV6_V6ONLY = false`: IPv4 and IPv6 peers.
+    DualStack,
+}
+
+impl SocketAddressFamily {
+    /// `true` when the socket can reach IPv4 peers.
+    #[must_use]
+    pub const fn supports_ipv4(self) -> bool {
+        matches!(self, Self::Ipv4Only | Self::DualStack)
+    }
+
+    /// `true` when the socket can reach native IPv6 peers.
+    #[must_use]
+    pub const fn supports_ipv6(self) -> bool {
+        matches!(self, Self::Ipv6Only | Self::DualStack)
+    }
+
+    /// `true` when the socket can reach `ip`. IPv4-mapped IPv6 (`::ffff:a.b.c.d`) counts as IPv4.
+    #[must_use]
+    pub const fn supports_ip(self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(_) => self.supports_ipv4(),
+            IpAddr::V6(v6) => {
+                if v6.to_ipv4_mapped().is_some() {
+                    self.supports_ipv4()
+                } else {
+                    self.supports_ipv6()
+                }
+            }
+        }
+    }
+}
+
+/// Collapse an IPv4-mapped IPv6 socket address (`[::ffff:a.b.c.d]:p`, as reported by a
+/// dual-stack socket for IPv4 peers) to its canonical IPv4 form (`a.b.c.d:p`).
+fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+/// Rewrite a dial target into the form a socket of `family` can send to.
+///
+/// - [`SocketAddressFamily::DualStack`]: `a.b.c.d:p` becomes `[::ffff:a.b.c.d]:p`.
+/// - [`SocketAddressFamily::Ipv4Only`]: `[::ffff:a.b.c.d]:p` becomes `a.b.c.d:p`.
+/// - Anything else is returned unchanged.
+#[must_use]
+pub fn normalize_target_for_socket(addr: SocketAddr, family: SocketAddressFamily) -> SocketAddr {
+    match (family, addr) {
+        (SocketAddressFamily::DualStack, SocketAddr::V4(v4)) => SocketAddr::V6(SocketAddrV6::new(
+            v4.ip().to_ipv6_mapped(),
+            v4.port(),
+            0,
+            0,
+        )),
+        (SocketAddressFamily::Ipv4Only, SocketAddr::V6(_)) => canonical_socket_addr(addr),
+        _ => addr,
+    }
+}
+
+/// Wildcard IP to bind for the widest reach: `::` when this host supports dual-stack sockets
+/// (`IPV6_V6ONLY = false` sticks on a `[::]` socket), otherwise `0.0.0.0`.
+///
+/// Probes once per process by binding a throwaway `[::]:0` UDP socket, so hosts with IPv6
+/// disabled fall back to IPv4 cleanly.
+#[must_use]
+pub fn preferred_wildcard_bind_ip() -> IpAddr {
+    static PREFERRED: OnceLock<IpAddr> = OnceLock::new();
+    *PREFERRED.get_or_init(|| {
+        if probe_dual_stack() {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        }
+    })
+}
+
+fn probe_dual_stack() -> bool {
+    let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) else {
+        return false;
+    };
+    if sock.set_only_v6(false).is_err() {
+        return false;
+    }
+    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+    sock.bind(&addr.into()).is_ok() && matches!(sock.only_v6(), Ok(false))
+}
+
+/// The wildcard address of `family` (`0.0.0.0` or `::`).
+const fn wildcard_ip_for(family: SocketAddressFamily) -> IpAddr {
+    match family {
+        SocketAddressFamily::Ipv4Only => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddressFamily::Ipv6Only | SocketAddressFamily::DualStack => {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        }
+    }
+}
+
 fn bind_udp_socket(
     addr: SocketAddr,
     traffic_class: TrafficClass,
     profile: BufferProfile,
-) -> Result<(UdpSocket, GrantedBuffers), TransportError> {
+) -> Result<(UdpSocket, GrantedBuffers, SocketAddressFamily), TransportError> {
+    bind_udp_socket_as(addr, traffic_class, profile, None)
+}
+
+/// Bind a tuned, QoS-tagged UDP socket.
+///
+/// For a wildcard `[::]` address, `want_dual_stack` selects `IPV6_V6ONLY`: `None` or
+/// `Some(true)` tries dual-stack (`IPV6_V6ONLY = false`), `Some(false)` forces IPv6-only.
+fn bind_udp_socket_as(
+    addr: SocketAddr,
+    traffic_class: TrafficClass,
+    profile: BufferProfile,
+    want_dual_stack: Option<bool>,
+) -> Result<(UdpSocket, GrantedBuffers, SocketAddressFamily), TransportError> {
     let domain = if addr.is_ipv6() {
         Domain::IPV6
     } else {
@@ -841,11 +966,22 @@ fn bind_udp_socket(
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
+    let wildcard_v6 = matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified());
+    if wildcard_v6 {
+        let _ = sock.set_only_v6(!want_dual_stack.unwrap_or(true));
+    }
     sock.bind(&addr.into())?;
+    let family = match addr {
+        SocketAddr::V4(_) => SocketAddressFamily::Ipv4Only,
+        SocketAddr::V6(_) if wildcard_v6 && sock.only_v6().ok() == Some(false) => {
+            SocketAddressFamily::DualStack
+        }
+        SocketAddr::V6(_) => SocketAddressFamily::Ipv6Only,
+    };
     let std_sock: UdpSocket = sock.into();
     let granted = tune_udp_buffers(&std_sock, profile);
     let _ = apply_udp_qos(&std_sock, traffic_class);
-    Ok((std_sock, granted))
+    Ok((std_sock, granted, family))
 }
 
 /// Pending incoming QUIC peer handshake returned by [`QuicPeer::accept_incoming`].
@@ -870,8 +1006,10 @@ impl fmt::Debug for IncomingPeer {
 impl IncomingPeer {
     /// Remote UDP socket address of the peer initiating this QUIC handshake.
     #[must_use]
+    ///
+    /// IPv4 peers reaching a dual-stack socket are reported in canonical IPv4 form.
     pub fn remote_addr(&self) -> SocketAddr {
-        self.inner.remote_address()
+        canonical_socket_addr(self.inner.remote_address())
     }
 
     /// Immediately refuse the incoming QUIC handshake without completing TLS.
@@ -975,6 +1113,7 @@ pub struct QuicPeer {
     traffic_class: TrafficClass,
     buffer_profile: BufferProfile,
     granted_buffers: GrantedBuffers,
+    socket_family: SocketAddressFamily,
     late_arm_gate: Option<Arc<OnceLock<ArmedPin>>>,
     client_lan_input: ClientConfig,
     client_lan_media: ClientConfig,
@@ -1177,7 +1316,8 @@ impl QuicPeer {
             None
         };
 
-        let (std_sock, granted_buffers) = bind_udp_socket(bind_addr, traffic_class, buffer_profile)?;
+        let (std_sock, granted_buffers, socket_family) =
+            bind_udp_socket(bind_addr, traffic_class, buffer_profile)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TransportError::Config("no async runtime found".into()))?;
         let endpoint = Endpoint::new(
@@ -1204,6 +1344,7 @@ impl QuicPeer {
             traffic_class,
             buffer_profile,
             granted_buffers,
+            socket_family,
             late_arm_gate,
             client_lan_input,
             client_lan_media,
@@ -1214,6 +1355,24 @@ impl QuicPeer {
 
     pub const fn granted_buffers(&self) -> GrantedBuffers {
         self.granted_buffers
+    }
+
+    /// Address families the bound UDP socket serves (fixed across [`Self::rebind`]).
+    #[must_use]
+    pub const fn socket_family(&self) -> SocketAddressFamily {
+        self.socket_family
+    }
+
+    /// `true` when this endpoint can dial and accept IPv4 peers.
+    #[must_use]
+    pub const fn supports_ipv4(&self) -> bool {
+        self.socket_family.supports_ipv4()
+    }
+
+    /// `true` when this endpoint can dial and accept native IPv6 peers.
+    #[must_use]
+    pub const fn supports_ipv6(&self) -> bool {
+        self.socket_family.supports_ipv6()
     }
 
     fn make_client_config(
@@ -1258,30 +1417,83 @@ impl QuicPeer {
         Ok(self.endpoint.local_addr()?)
     }
 
+    /// Bind a replacement socket on `addr` that keeps this endpoint's [`SocketAddressFamily`].
+    ///
+    /// Re-applies `IPV6_V6ONLY`, `SO_NET_SERVICE_TYPE` / `IP_TOS` and the kernel buffer profile.
+    /// Fails when the OS would hand back a socket of a different family, so advertised
+    /// candidates of the original family never go dead silently.
+    fn bind_replacement_socket(&self, addr: SocketAddr) -> Result<UdpSocket, TransportError> {
+        let want_dual_stack = match self.socket_family {
+            SocketAddressFamily::DualStack => Some(true),
+            SocketAddressFamily::Ipv6Only => Some(false),
+            SocketAddressFamily::Ipv4Only => None,
+        };
+        let (socket, _, family) = bind_udp_socket_as(
+            addr,
+            self.traffic_class,
+            self.buffer_profile,
+            want_dual_stack,
+        )?;
+        if family != self.socket_family {
+            return Err(TransportError::Config(format!(
+                "rebind on {addr} produced a {family:?} socket, expected {:?}",
+                self.socket_family
+            )));
+        }
+        Ok(socket)
+    }
+
+    /// Bind a fresh ephemeral socket on this endpoint's IP, or on the family wildcard
+    /// (`0.0.0.0` / `[::]`) when that specific IP has vanished (`AddrNotAvailable`).
+    fn bind_fresh_ephemeral(&self) -> Result<UdpSocket, TransportError> {
+        let fresh_addr = SocketAddr::new(self.bind_addr.ip(), 0);
+        match self.bind_replacement_socket(fresh_addr) {
+            Err(TransportError::Io(err))
+                if err.kind() == std::io::ErrorKind::AddrNotAvailable
+                    && !self.bind_addr.ip().is_unspecified() =>
+            {
+                let wildcard = SocketAddr::new(wildcard_ip_for(self.socket_family), 0);
+                self.bind_replacement_socket(wildcard)
+            }
+            other => other,
+        }
+    }
+
     /// Rebind the underlying UDP socket to a fresh ephemeral port on the same IP
     /// family (call immediately on macOS/iOS/Linux sleep-wake or network interface
     /// change to clear zombie OS sockets and trigger seamless QUIC migration in <10ms).
+    ///
+    /// Keeps [`Self::socket_family`]: a dual-stack `[::]` socket is rebound dual-stack. When a
+    /// specific bind IP has disappeared, falls back to the wildcard of the same family.
     pub fn rebind(&self) -> Result<(), TransportError> {
-        let fresh_addr = SocketAddr::new(self.bind_addr.ip(), 0);
-        let (socket, _) = bind_udp_socket(fresh_addr, self.traffic_class, self.buffer_profile)?;
+        let socket = self.bind_fresh_ephemeral()?;
         self.endpoint.rebind(socket)?;
         Ok(())
     }
 
     /// Zero-overlap **port-preserving** async rebind for double-NAT conntrack survival:
-    /// 1. Swaps the endpoint to a temporary ephemeral socket so `quinn` closes the old fd.
+    /// 1. Swaps the endpoint through two temporary ephemeral sockets. `quinn` keeps the most
+    ///    recent previous socket alive until traffic reaches the new one, so the second swap is
+    ///    what makes it release the old fd deterministically, even on an idle endpoint.
     /// 2. Re-binds the exact previous local port (without `SO_REUSEPORT` overlap bugs on macOS)
+    ///    on the IP chosen in step 1 (the original IP, or the family wildcard if it vanished)
     ///    and swaps it back in, falling back cleanly to the fresh ephemeral socket if the port
     ///    was claimed by another process.
+    ///
+    /// Every swap re-applies dual-stack `IPV6_V6ONLY = false`, QoS marking and buffer tuning.
     pub async fn rebind_and_flush(&self) -> Result<(), TransportError> {
         let prev_addr = self.endpoint.local_addr().unwrap_or(self.bind_addr);
         self.rebind()?;
-        // Yield briefly so `EndpointDriver` drops the old fd and releases `prev_addr`.
+        self.rebind()?;
+        let step_one_ip = self
+            .endpoint
+            .local_addr()
+            .map_or(prev_addr.ip(), |addr| addr.ip());
+        let target = SocketAddr::new(step_one_ip, prev_addr.port());
+        // Yield briefly so connection tasks process the rebind and drop their old fd handles.
         for _ in 0..5 {
             tokio::task::yield_now().await;
-            if let Ok((same_port_sock, _)) =
-                bind_udp_socket(prev_addr, self.traffic_class, self.buffer_profile)
-            {
+            if let Ok(same_port_sock) = self.bind_replacement_socket(target) {
                 self.endpoint.rebind(same_port_sock)?;
                 tokio::task::yield_now().await;
                 return Ok(());
@@ -1366,6 +1578,7 @@ impl QuicPeer {
         role: SessionRole,
     ) -> Result<PeerSession, TransportError> {
         let cfg = self.client_config_for(path, role);
+        let addr = normalize_target_for_socket(addr, self.socket_family);
         let connecting = self
             .endpoint
             .connect_with(cfg, addr, "plugged-in.local")
@@ -1409,6 +1622,7 @@ impl QuicPeer {
             Some(expected_peer),
             &self.identity,
         )?;
+        let addr = normalize_target_for_socket(addr, self.socket_family);
         let connecting = self
             .endpoint
             .connect_with(cfg, addr, "plugged-in.local")
@@ -1525,8 +1739,10 @@ impl PeerSession {
         }
     }
 
+    /// Remote UDP address of the peer. IPv4 peers on a dual-stack socket are reported in
+    /// canonical IPv4 form (`a.b.c.d:p`, never `[::ffff:a.b.c.d]:p`).
     pub fn remote_addr(&self) -> SocketAddr {
-        self.conn.remote_address()
+        canonical_socket_addr(self.conn.remote_address())
     }
 
     pub fn rtt(&self) -> Duration {
@@ -3485,5 +3701,309 @@ mod tests {
             (true, true)
         );
         client.close();
+    }
+
+    // ----------------------------------------------------------------------------------------- //
+    // W3-03: dual-stack sockets, family-preserving rebind
+    // ----------------------------------------------------------------------------------------- //
+
+    fn ipv6_loopback_available() -> bool {
+        UdpSocket::bind("[::1]:0").is_ok()
+    }
+
+    fn dual_stack_available() -> bool {
+        preferred_wildcard_bind_ip().is_ipv6()
+    }
+
+    /// Spawn an echo server that echoes every input datagram on up to `sessions` connections.
+    fn spawn_echo_server(server: QuicPeer, sessions: usize) -> tokio::task::JoinHandle<Vec<SocketAddr>> {
+        tokio::spawn(async move {
+            let mut remotes = Vec::new();
+            for _ in 0..sessions {
+                let Ok(Some(session)) = server.accept().await else {
+                    break;
+                };
+                remotes.push(session.remote_addr());
+                tokio::spawn(async move {
+                    while let Ok(ev) = session.recv_input_datagram().await {
+                        if session.send_input_datagram(&ev).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            // Keep the endpoint alive while echo tasks run.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            remotes
+        })
+    }
+
+    async fn echo_round_trip(session: &PeerSession, seq: u64) {
+        let ping = InputEvent::new(seq, seq * 10, InputKind::Ping, 0, 1, 2);
+        session.send_input_datagram(&ping).unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(2), session.recv_input_datagram())
+            .await
+            .expect("echo within 2 s")
+            .unwrap();
+        assert_eq!(echoed, ping);
+    }
+
+    #[test]
+    fn socket_address_family_reports_supported_ips() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2));
+        let v6 = IpAddr::V6("fd00::1".parse().unwrap());
+        let mapped = IpAddr::V6(Ipv4Addr::new(192, 168, 1, 2).to_ipv6_mapped());
+
+        let fam = SocketAddressFamily::Ipv4Only;
+        assert!(fam.supports_ipv4() && !fam.supports_ipv6());
+        assert!(fam.supports_ip(v4) && !fam.supports_ip(v6) && fam.supports_ip(mapped));
+
+        let fam = SocketAddressFamily::Ipv6Only;
+        assert!(!fam.supports_ipv4() && fam.supports_ipv6());
+        assert!(!fam.supports_ip(v4) && fam.supports_ip(v6) && !fam.supports_ip(mapped));
+
+        let fam = SocketAddressFamily::DualStack;
+        assert!(fam.supports_ipv4() && fam.supports_ipv6());
+        assert!(fam.supports_ip(v4) && fam.supports_ip(v6) && fam.supports_ip(mapped));
+    }
+
+    #[test]
+    fn normalize_target_maps_and_unmaps_ipv4() {
+        let v4: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:4433".parse().unwrap();
+        let v6: SocketAddr = "[fd00::1]:4433".parse().unwrap();
+
+        assert_eq!(normalize_target_for_socket(v4, SocketAddressFamily::DualStack), mapped);
+        assert_eq!(normalize_target_for_socket(v6, SocketAddressFamily::DualStack), v6);
+        assert_eq!(normalize_target_for_socket(mapped, SocketAddressFamily::Ipv4Only), v4);
+        assert_eq!(normalize_target_for_socket(v4, SocketAddressFamily::Ipv4Only), v4);
+        assert_eq!(normalize_target_for_socket(v6, SocketAddressFamily::Ipv6Only), v6);
+        assert_eq!(canonical_socket_addr(mapped), v4);
+        assert_eq!(canonical_socket_addr(v6), v6);
+    }
+
+    #[test]
+    fn classify_ip_handles_ipv4_mapped_ipv6() {
+        let ts_mapped = IpAddr::V6(Ipv4Addr::new(100, 101, 102, 103).to_ipv6_mapped());
+        let lan_mapped = IpAddr::V6(Ipv4Addr::new(192, 168, 7, 9).to_ipv6_mapped());
+        assert_eq!(PathKind::classify_ip(ts_mapped), PathKind::Tailscale);
+        assert_eq!(PathKind::classify_ip(lan_mapped), PathKind::DirectLan);
+        assert_eq!(
+            initial_network_path(SocketAddr::new(ts_mapped, 1), PathKind::DirectLan),
+            NetworkPath::TailscaleDirect
+        );
+        assert_eq!(
+            initial_network_path(SocketAddr::new(lan_mapped, 1), PathKind::DirectLan),
+            NetworkPath::DirectLan
+        );
+    }
+
+    #[test]
+    fn bind_udp_socket_reports_family() {
+        let tc = TrafficClass::BestEffort;
+        let profile = BufferProfile::Input;
+        let (_s, _, fam) = bind_udp_socket("127.0.0.1:0".parse().unwrap(), tc, profile).unwrap();
+        assert_eq!(fam, SocketAddressFamily::Ipv4Only);
+        let (_s, _, fam) = bind_udp_socket("0.0.0.0:0".parse().unwrap(), tc, profile).unwrap();
+        assert_eq!(fam, SocketAddressFamily::Ipv4Only);
+        if ipv6_loopback_available() {
+            let (_s, _, fam) = bind_udp_socket("[::1]:0".parse().unwrap(), tc, profile).unwrap();
+            assert_eq!(fam, SocketAddressFamily::Ipv6Only);
+        }
+        if dual_stack_available() {
+            let (_s, _, fam) = bind_udp_socket("[::]:0".parse().unwrap(), tc, profile).unwrap();
+            assert_eq!(fam, SocketAddressFamily::DualStack);
+            let (_s, _, fam) =
+                bind_udp_socket_as("[::]:0".parse().unwrap(), tc, profile, Some(false)).unwrap();
+            assert_eq!(fam, SocketAddressFamily::Ipv6Only);
+        }
+    }
+
+    #[test]
+    fn preferred_wildcard_bind_ip_is_unspecified_and_stable() {
+        let ip = preferred_wildcard_bind_ip();
+        assert!(ip.is_unspecified());
+        assert_eq!(ip, preferred_wildcard_bind_ip());
+        assert_eq!(ip.is_ipv6(), probe_dual_stack());
+    }
+
+    #[tokio::test]
+    async fn quic_peer_reports_socket_family() {
+        let v4 = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        assert_eq!(v4.socket_family(), SocketAddressFamily::Ipv4Only);
+        assert!(v4.supports_ipv4() && !v4.supports_ipv6());
+        v4.close();
+        if dual_stack_available() {
+            let ds = QuicPeer::bind("[::]:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+            assert_eq!(ds.socket_family(), SocketAddressFamily::DualStack);
+            assert!(ds.supports_ipv4() && ds.supports_ipv6());
+            ds.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv4_only_endpoint_rejects_native_ipv6_target_but_accepts_mapped() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let echo = spawn_echo_server(server, 1);
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+
+        let native_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
+        assert!(matches!(
+            client.connect(native_v6, PathKind::DirectLan).await,
+            Err(TransportError::Connect(_))
+        ));
+        // An IPv4-mapped target is unmapped for the IPv4-only socket instead of failing.
+        let mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), port);
+        let session = client.connect(mapped, PathKind::DirectLan).await.unwrap();
+        assert_eq!(session.remote_addr(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        echo_round_trip(&session, 1).await;
+        session.close();
+        client.close();
+        echo.abort();
+    }
+
+    #[tokio::test]
+    async fn dual_stack_endpoint_accepts_and_dials_ipv4_and_ipv6_and_survives_rebind() {
+        if !dual_stack_available() || !ipv6_loopback_available() {
+            eprintln!("skipping: host lacks dual-stack sockets or ::1");
+            return;
+        }
+
+        // 1. A dual-stack `[::]` listener accepts both an IPv4 and an IPv6 client.
+        let ds_server = QuicPeer::bind("[::]:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        assert_eq!(ds_server.socket_family(), SocketAddressFamily::DualStack);
+        let ds_port = ds_server.local_addr().unwrap().port();
+        let ds_echo = spawn_echo_server(ds_server, 2);
+
+        let v4_client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let v4_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ds_port);
+        let v4_session = v4_client.connect(v4_target, PathKind::DirectLan).await.unwrap();
+        echo_round_trip(&v4_session, 1).await;
+
+        let v6_client = QuicPeer::bind("[::1]:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let v6_target = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), ds_port);
+        let v6_session = v6_client.connect(v6_target, PathKind::DirectLan).await.unwrap();
+        echo_round_trip(&v6_session, 2).await;
+
+        // 2. A dual-stack `[::]` dialer reaches an IPv4-only and an IPv6-only listener, passing
+        //    plain `SocketAddr::V4` targets straight through `connect`.
+        let v4_server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let v4_server_addr = v4_server.local_addr().unwrap();
+        let v4_echo = spawn_echo_server(v4_server, 1);
+        let v6_server = QuicPeer::bind("[::1]:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let v6_server_addr = v6_server.local_addr().unwrap();
+        let v6_echo = spawn_echo_server(v6_server, 1);
+
+        let ds_client = QuicPeer::bind("[::]:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        assert_eq!(ds_client.socket_family(), SocketAddressFamily::DualStack);
+        let to_v4 = ds_client.connect(v4_server_addr, PathKind::DirectLan).await.unwrap();
+        assert_eq!(to_v4.remote_addr(), v4_server_addr, "IPv4 peer reported canonically");
+        assert_eq!(to_v4.network_path(), NetworkPath::DirectLan);
+        let to_v6 = ds_client.connect(v6_server_addr, PathKind::DirectLan).await.unwrap();
+        assert_eq!(to_v6.remote_addr(), v6_server_addr);
+        echo_round_trip(&to_v4, 3).await;
+        echo_round_trip(&to_v6, 4).await;
+
+        // 3. Port-preserving rebind keeps the port AND dual-stack family; both paths keep flowing.
+        let before = ds_client.local_addr().unwrap();
+        ds_client.rebind_and_flush().await.unwrap();
+        let after = ds_client.local_addr().unwrap();
+        assert_eq!(after.port(), before.port());
+        assert!(after.ip().is_unspecified() && after.is_ipv6());
+        assert_eq!(ds_client.socket_family(), SocketAddressFamily::DualStack);
+        echo_round_trip(&to_v4, 5).await;
+        echo_round_trip(&to_v6, 6).await;
+
+        // A plain ephemeral rebind also stays dual-stack and keeps both paths alive.
+        ds_client.rebind().unwrap();
+        assert!(ds_client.local_addr().unwrap().is_ipv6());
+        echo_round_trip(&to_v4, 7).await;
+        echo_round_trip(&to_v6, 8).await;
+
+        // The dual-stack listener saw the IPv4 client in canonical IPv4 form.
+        for session in [&v4_session, &v6_session, &to_v4, &to_v6] {
+            session.close();
+        }
+        for peer in [&v4_client, &v6_client, &ds_client] {
+            peer.close();
+        }
+        ds_echo.abort();
+        v4_echo.abort();
+        v6_echo.abort();
+    }
+
+    #[tokio::test]
+    async fn dual_stack_listener_reports_ipv4_clients_canonically() {
+        if !dual_stack_available() {
+            eprintln!("skipping: host lacks dual-stack sockets");
+            return;
+        }
+        let server = QuicPeer::bind("[::]:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            let incoming = server.accept_incoming().await.unwrap();
+            let incoming_remote = incoming.remote_addr();
+            let session = incoming.await.unwrap();
+            (incoming_remote, session.remote_addr(), session.network_path(), server)
+        });
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let session = client
+            .connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port), PathKind::DirectLan)
+            .await
+            .unwrap();
+        let (incoming_remote, session_remote, path, server) =
+            tokio::time::timeout(Duration::from_secs(3), accept).await.unwrap().unwrap();
+        assert_eq!(incoming_remote, client_addr);
+        assert_eq!(session_remote, client_addr);
+        assert_eq!(path, NetworkPath::DirectLan);
+        session.close();
+        client.close();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn rebind_falls_back_to_family_wildcard_when_bind_ip_vanishes() {
+        // 192.0.2.0/24 (TEST-NET-1) is never assigned locally, so binding it fails with
+        // `AddrNotAvailable`, exactly like a Wi-Fi address that vanished across sleep.
+        let mut peer = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        peer.bind_addr = "192.0.2.77:0".parse().unwrap();
+        peer.rebind().unwrap();
+        let addr = peer.local_addr().unwrap();
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(peer.socket_family(), SocketAddressFamily::Ipv4Only);
+        peer.rebind_and_flush().await.unwrap();
+        assert_eq!(peer.local_addr().unwrap(), addr, "port preserved on the wildcard");
+        peer.close();
+
+        if ipv6_loopback_available() {
+            let mut peer = QuicPeer::bind("[::1]:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+            assert_eq!(peer.socket_family(), SocketAddressFamily::Ipv6Only);
+            peer.bind_addr = "[2001:db8::77]:0".parse().unwrap();
+            peer.rebind().unwrap();
+            let addr = peer.local_addr().unwrap();
+            assert_eq!(addr.ip(), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+            assert_eq!(peer.socket_family(), SocketAddressFamily::Ipv6Only);
+            peer.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_and_flush_keeps_ipv4_session_flowing() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let echo = spawn_echo_server(server, 1);
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let session = client.connect(addr, PathKind::DirectLan).await.unwrap();
+        echo_round_trip(&session, 1).await;
+        let before = client.local_addr().unwrap();
+        client.rebind_and_flush().await.unwrap();
+        assert_eq!(client.local_addr().unwrap(), before);
+        assert_eq!(client.socket_family(), SocketAddressFamily::Ipv4Only);
+        echo_round_trip(&session, 2).await;
+        session.close();
+        client.close();
+        echo.abort();
     }
 }

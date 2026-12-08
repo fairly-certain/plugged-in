@@ -353,6 +353,12 @@ impl GenerationFencedAbrGate {
         self.abr.set_quic_congestion_events(ce);
     }
 
+    /// Explicit network path switch: re-anchor ABR `min_rtt` on the new path. Leaves the
+    /// stream generation and first-picture state untouched.
+    pub fn on_path_switch(&mut self, now_us: u64, new_baseline_rtt_ms: Option<f64>) {
+        self.abr.on_path_switch(now_us, new_baseline_rtt_ms);
+    }
+
     /// Force an IDR on the next poll and re-arm first-picture recovery if it backed off.
     pub fn request_manual_keyframe(&mut self) {
         self.manual_keyframe_pending = true;
@@ -865,6 +871,66 @@ mod tests {
             },
         );
         assert_eq!(zero.config().retry_cadence_us, 1);
+    }
+
+    #[test]
+    fn path_switch_reanchors_min_rtt_without_touching_generation_or_first_picture() {
+        let mut g = gate(5);
+        let wire = g.wire_stream_gen();
+        let step_us: u64 = 16_667;
+        let mut seq: u32 = 0;
+        let rtt_ack =
+            |g: &GenerationFencedAbrGate, seq: u32, now_us: u64, rtt_us: u64| VideoAckData {
+                echo_probe_us: now_us - rtt_us,
+                ..vack(g, seq, seq)
+            };
+
+        // First picture confirmed on LAN (5 ms), ABR warmed up.
+        g.note_frame_sent(step_us, 1, true);
+        for tick in 1..=60u64 {
+            let now_us = tick * step_us;
+            seq += 1;
+            let ack = rtt_ack(&g, seq, now_us, 5_000);
+            assert!(matches!(
+                g.on_wire_video_ack(now_us, &ack),
+                GateAckOutcome::Accepted { .. }
+            ));
+            let _ = g.poll_action(now_us, false);
+        }
+        assert!(g.is_first_picture_acknowledged());
+        assert!((g.abr().min_rtt_ms() - 5.0).abs() < 0.1);
+        let fp_state = g.first_picture_state();
+        let kbps = g.current_kbps();
+
+        let switch_us = 60 * step_us + 8_000;
+        g.on_path_switch(switch_us, Some(30.0));
+        assert_eq!(g.abr().min_rtt_ms(), 30.0);
+        assert_eq!(g.stream_generation(), 5);
+        assert_eq!(g.wire_stream_gen(), wire);
+        assert_eq!(g.first_picture_state(), fp_state);
+        assert!(g.is_first_picture_acknowledged());
+        assert_eq!(g.current_kbps(), kbps);
+
+        // Tailscale (30 ms) ACKs on the same generation are accepted with no false cut.
+        for tick in 61..=120u64 {
+            let now_us = tick * step_us;
+            seq += 1;
+            let ack = rtt_ack(&g, seq, now_us, 30_000);
+            assert!(matches!(
+                g.on_wire_video_ack(now_us, &ack),
+                GateAckOutcome::Accepted {
+                    first_picture: FirstPictureAckResult::AlreadyAcknowledged,
+                    drain_pause_ms: None,
+                }
+            ));
+            let act = g.poll_action(now_us, false);
+            assert!(act.abr.drain_pause_ms.is_none());
+            assert!(!act.force_keyframe);
+        }
+        assert!((g.abr().min_rtt_ms() - 30.0).abs() < 0.1);
+        assert!(g.current_kbps() >= kbps);
+        assert_eq!(g.stale_generation_acks_ignored(), 0);
+        assert!(g.is_first_picture_acknowledged());
     }
 
     #[test]

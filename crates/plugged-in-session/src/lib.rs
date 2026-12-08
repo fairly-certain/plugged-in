@@ -39,7 +39,8 @@ pub use directory::{
 pub use pinned::{
     PINNED_VIEWER_DIAL_DEADLINE, PinnedHostConfig, PinnedHostStats, PinnedViewerConfig,
     PinnedViewerHandle, PinnedViewerTransport, ViewerEndpointAdvertisement, accept_pinned_leg,
-    dial_pinned_leg, run_pinned_host_streamer, spawn_pinned_viewer,
+    dial_pinned_leg, dial_pinned_leg_with_scope_ids, run_pinned_host_streamer,
+    spawn_pinned_viewer,
 };
 pub use plugged_in_media::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,

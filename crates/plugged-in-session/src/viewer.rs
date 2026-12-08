@@ -21,6 +21,9 @@ use crate::binding::{BindLegRole, absorb_post_bind_datagram};
 use crate::config::{CursorUpdate, ScreenShareHost, SessionLinkStatus, SessionStats};
 use crate::directory::{PeerDirectory, spawn_transport_probe};
 use crate::pairing::{MEDIA_PAIRING_TIMEOUT, dialer_pair_media, listener_pair_media};
+use crate::runtime::{
+    RebindSources, emit_rebind_trace, network_path_code, rebind_endpoints, rebind_notice,
+};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs};
 use crate::{
@@ -131,6 +134,14 @@ fn handle_cursor_datagram(
     }
 }
 
+/// Send one `CLKP` RTT probe on the control leg.
+fn send_clkp_probe(ctrl: &PeerSession) {
+    let mut ping = [0u8; 12];
+    ping[0..4].copy_from_slice(&MAGIC_CLKP);
+    ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
+    let _ = ctrl.send_raw_datagram(Bytes::copy_from_slice(&ping));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_receiver_loop(
     bind_addr: SocketAddr,
@@ -147,7 +158,10 @@ pub(crate) async fn run_receiver_loop(
     mut presented_rx: tokio::sync::mpsc::UnboundedReceiver<(u32, u64)>,
     stop: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
+    rebind_sources: RebindSources,
 ) {
+    // ~75 ms debounced wake / network-change rebind of both viewer endpoints (`W3-03`).
+    let mut rebind = rebind_sources.coordinator();
     let (ctrl_peer, media_peer, disconnect_label_addr) = if let Some(target_ctrl) =
         viewer_dial_target
     {
@@ -471,11 +485,25 @@ pub(crate) async fn run_receiver_loop(
                         min_interval,
                     );
                 }
+                ev = rebind.next_rebind() => {
+                    // Port-preserving rebind of both legs, then an immediate `CLKP` so the
+                    // host sees the (possibly migrated) path at once.
+                    let started = Instant::now();
+                    let failures = rebind_endpoints(&[&ctrl_peer, &media_peer]).await;
+                    send_clkp_probe(&ctrl_for_ack);
+                    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    emit_rebind_trace(
+                        &telemetry,
+                        telemetry::TraceRole::Viewer,
+                        network_path_code(&media_session.network_path()),
+                        &ev,
+                        elapsed_us,
+                        failures.len(),
+                    );
+                    host.on_notice(rebind_notice(&ev, elapsed_us, &failures));
+                }
                 _ = hud_tick.tick() => {
-                    let mut ping = [0u8; 12];
-                    ping[0..4].copy_from_slice(&MAGIC_CLKP);
-                    ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
-                    let _ = ctrl_for_ack.send_raw_datagram(Bytes::copy_from_slice(&ping));
+                    send_clkp_probe(&ctrl_for_ack);
 
                     let dt = last_hud.elapsed().as_secs_f64().max(1e-3);
                     let presented_now = host.presented_frame_count().unwrap_or(frames_rendered);

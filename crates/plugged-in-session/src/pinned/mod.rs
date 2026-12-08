@@ -17,7 +17,7 @@ mod legs;
 mod viewer;
 
 pub use host::{PinnedHostConfig, PinnedHostStats, run_pinned_host_streamer};
-pub use legs::{accept_pinned_leg, dial_pinned_leg};
+pub use legs::{accept_pinned_leg, dial_pinned_leg, dial_pinned_leg_with_scope_ids};
 pub use viewer::{
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, ViewerEndpointAdvertisement,
     spawn_pinned_viewer,
@@ -30,7 +30,10 @@ use plugged_in_media::now_monotonic_us;
 use plugged_in_protocol::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind};
 use plugged_in_transport::TransportSession;
 
+/// Headstart of the first dial wave over the Tailscale fallback wave.
 pub(crate) const PINNED_HAPPY_EYEBALLS_HEADSTART: Duration = Duration::from_millis(120);
+/// Headstart of routable Direct LAN over locally scoped `fe80::/10` Direct LAN candidates.
+pub(crate) const PINNED_LINK_LOCAL_HEADSTART: Duration = Duration::from_millis(60);
 /// Bound on establishing + binding both legs of a pinned screen session.
 pub const PINNED_VIEWER_DIAL_DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) const MAGIC_PIIN: [u8; 4] = *b"PIIN";
@@ -88,6 +91,7 @@ mod tests {
         frames: AtomicU64,
         connected: AtomicBool,
         disconnected: AtomicBool,
+        notices: Mutex<Vec<String>>,
     }
 
     impl PinnedUnitSink {
@@ -96,7 +100,18 @@ mod tests {
                 frames: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
                 disconnected: AtomicBool::new(false),
+                notices: Mutex::new(Vec::new()),
             })
+        }
+
+        fn notices_containing(&self, needle: &str) -> Vec<String> {
+            self.notices
+                .lock()
+                .expect("notices")
+                .iter()
+                .filter(|n| n.contains(needle))
+                .cloned()
+                .collect()
         }
     }
 
@@ -123,6 +138,10 @@ mod tests {
 
         fn on_peer_disconnected(&self, _listen_addr: SocketAddr) {
             self.disconnected.store(true, Ordering::SeqCst);
+        }
+
+        fn on_notice(&self, message: String) {
+            self.notices.lock().expect("notices").push(message);
         }
     }
 
@@ -260,6 +279,9 @@ mod tests {
             stats,
             power: None,
             physical_wake_policy: plugged_in_platform::PhysicalWakePolicy::default(),
+            network: None,
+            control_peer: None,
+            media_peer: None,
         }
     }
 
@@ -736,7 +758,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grant_conversion_validates_direction_token_and_skips_unscoped_link_local() {
+    async fn grant_conversion_validates_direction_token_and_drops_link_local_on_ipv4_socket() {
         let (transport, advert) =
             PinnedViewerTransport::bind_for_direction(LOOPBACK, ScreenDialDirection::ViewerDialsHost)
                 .expect("bind");
@@ -753,7 +775,8 @@ mod tests {
             vec![lan("192.168.0.10:41001".parse().expect("addr"))],
         );
         let cfg = PinnedViewerConfig::from_grant(&g, transport).expect("valid grant");
-        assert_eq!(cfg.control_candidates.len(), 1, "unscoped fe80:: skipped");
+        // An IPv4-only endpoint cannot reach `fe80::/10`, so the candidate is dropped.
+        assert_eq!(cfg.control_candidates.len(), 1, "fe80:: unreachable on an IPv4 socket");
         assert_eq!(cfg.permissions, ScreenPermission::ViewOnly);
 
         // Direction mismatch fails closed.
@@ -1325,9 +1348,10 @@ mod tests {
             cfg.power = Some(Arc::clone(&power));
             cfg.physical_wake_policy = policy;
             let host_task = tokio::spawn(run_pinned_host_streamer(cfg));
+            // Two listeners: `SystemWillSleep` teardown + the debounced `SystemDidWake` rebind.
             assert!(
-                wait_until(Duration::from_secs(3), || power.subscriber_count() == 1).await,
-                "host must subscribe to power events"
+                wait_until(Duration::from_secs(3), || power.subscriber_count() == 2).await,
+                "host must subscribe to power events (sleep teardown + wake rebind)"
             );
             assert_eq!(mock.display_assertion_creates(), 1);
             let calls = mock.physical_wake_calls();
@@ -1541,6 +1565,482 @@ mod tests {
             assert_eq!(power.subscriber_count(), 0);
             let _ = tokio::time::timeout(Duration::from_secs(3), rig.host_task).await;
             drop(rig.handle);
+        }
+    }
+
+    /// `W3-03`: `fe80::/10` scope expansion, three-wave dial ranking, and the ~75 ms debounced
+    /// wake / interface-flap rebind of a live dual-channel pinned session.
+    mod rebind_and_scope {
+        use super::*;
+        use crate::pinned::legs::pinned_dial_waves;
+        use plugged_in_platform::{
+            InterfaceAddr, MockNetworkBackend, MockPowerBackend, NetworkChangeKind,
+            NetworkCoordinator, PowerBackend, PowerCoordinator,
+        };
+        use plugged_in_transport::{SocketAddressFamily, expand_dial_candidates};
+        use std::net::{Ipv6Addr, SocketAddrV6};
+
+        const LAN: PathKind = PathKind::DirectLan;
+        const TS: PathKind = PathKind::Tailscale;
+        /// A zone index from another host: never trusted, never dialed.
+        const FOREIGN_SCOPE: u32 = 99_999;
+        /// Recovery budget after a wake + interface-flap burst.
+        const RECOVERY_BUDGET: Duration = Duration::from_millis(250);
+
+        fn sa(s: &str) -> SocketAddr {
+            s.parse().expect("socket addr")
+        }
+
+        fn scoped(ip: Ipv6Addr, port: u16, scope_id: u32) -> SocketAddr {
+            SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id))
+        }
+
+        fn ts(addr: SocketAddr) -> CandidateAddr {
+            CandidateAddr {
+                addr,
+                kind: CandidateKind::Tailscale,
+            }
+        }
+
+        fn iface(name: &str, if_index: u32, ip: &str) -> InterfaceAddr {
+            InterfaceAddr {
+                if_name: name.into(),
+                if_index,
+                ip: ip.parse().expect("ip"),
+                is_up: true,
+                is_running: true,
+                is_loopback: false,
+                is_point_to_point: false,
+                is_tunnel_or_virtual: false,
+            }
+        }
+
+        #[test]
+        fn dial_waves_rank_routable_lan_then_scoped_link_local_then_tailscale() {
+            let ll: Ipv6Addr = "fe80::1234".parse().expect("ip");
+            let raw = vec![
+                (sa("100.100.1.2:4000"), TS),
+                (scoped(ll, 4000, 0), LAN),
+                (scoped(ll, 4000, FOREIGN_SCOPE), LAN),
+                (sa("192.168.1.20:4000"), LAN),
+                (sa("[fd12:3456::20]:4000"), LAN),
+            ];
+            let expanded =
+                expand_dial_candidates(&raw, Some(SocketAddressFamily::DualStack), &[7, 9]);
+            assert_eq!(
+                expanded,
+                vec![
+                    (sa("192.168.1.20:4000"), LAN),
+                    (sa("[fd12:3456::20]:4000"), LAN),
+                    (scoped(ll, 4000, 7), LAN),
+                    (scoped(ll, 4000, 9), LAN),
+                    (sa("100.100.1.2:4000"), TS),
+                ],
+                "routable LAN -> locally scoped fe80 -> Tailscale; unscoped + foreign deduped"
+            );
+            assert!(
+                expanded.iter().all(|(addr, _)| {
+                    !matches!(addr, SocketAddr::V6(v6) if v6.scope_id() == FOREIGN_SCOPE)
+                }),
+                "a foreign scope_id must never be dialed"
+            );
+
+            let waves = pinned_dial_waves(&expanded);
+            let offsets: Vec<Duration> = waves.iter().map(|(at, _)| *at).collect();
+            assert_eq!(
+                offsets,
+                vec![
+                    Duration::ZERO,
+                    PINNED_LINK_LOCAL_HEADSTART,
+                    PINNED_HAPPY_EYEBALLS_HEADSTART
+                ]
+            );
+            assert_eq!(waves[0].1, expanded[0..2]);
+            assert_eq!(waves[1].1, expanded[2..4]);
+            assert_eq!(waves[2].1, expanded[4..]);
+            assert!(PINNED_LINK_LOCAL_HEADSTART < PINNED_HAPPY_EYEBALLS_HEADSTART);
+
+            // Link-local-only network: scoped fe80 starts at once, Tailscale 120 ms later.
+            let offsets: Vec<Duration> =
+                pinned_dial_waves(&expanded[2..]).iter().map(|(at, _)| *at).collect();
+            assert_eq!(offsets, vec![Duration::ZERO, PINNED_HAPPY_EYEBALLS_HEADSTART]);
+            // Tailscale alone starts immediately.
+            let offsets: Vec<Duration> =
+                pinned_dial_waves(&expanded[4..]).iter().map(|(at, _)| *at).collect();
+            assert_eq!(offsets, vec![Duration::ZERO]);
+            // No local LAN IPv6 interface: fe80 is dropped, never dialed with a foreign zone.
+            assert!(
+                expand_dial_candidates(&raw[1..3], Some(SocketAddressFamily::DualStack), &[])
+                    .is_empty()
+            );
+        }
+
+        #[tokio::test]
+        async fn grant_strips_foreign_scope_and_expands_link_local_with_local_ifindex() {
+            let backend = MockNetworkBackend::new();
+            let mut lo = iface("lo0", 1, "fe80::1");
+            lo.is_loopback = true;
+            lo.is_tunnel_or_virtual = true;
+            let mut tun = iface("utun3", 21, "fe80::bb");
+            tun.is_point_to_point = true;
+            tun.is_tunnel_or_virtual = true;
+            backend.set_interfaces(vec![iface("en0", 7, "fe80::aa"), lo, tun]);
+            let network = NetworkCoordinator::with_backend(backend);
+            let (transport, advert) = PinnedViewerTransport::bind_for_direction(
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                ScreenDialDirection::ViewerDialsHost,
+            )
+            .expect("bind dual-stack viewer legs");
+            let ll: Ipv6Addr = "fe80::1234".parse().expect("ip");
+            let token = generate_session_binding_token().expect("token");
+            let g = grant(
+                "scr-grant-fe80",
+                &token,
+                ScreenDialDirection::ViewerDialsHost,
+                ScreenPermission::ViewOnly,
+                advert.control_node_id,
+                advert.media_node_id,
+                vec![
+                    ts(sa("100.100.0.1:41000")),
+                    lan(scoped(ll, 41000, FOREIGN_SCOPE)),
+                    lan(scoped(ll, 41000, 0)),
+                    lan(sa("192.168.0.10:41000")),
+                    lan(sa("192.168.0.10:0")),
+                ],
+                vec![lan(scoped(ll, 41001, FOREIGN_SCOPE))],
+            );
+            let cfg = PinnedViewerConfig::from_grant_with_network(
+                &g,
+                transport,
+                Some(Arc::clone(&network)),
+            )
+            .expect("valid grant");
+            assert_eq!(
+                cfg.control_candidates,
+                vec![
+                    (sa("192.168.0.10:41000"), LAN),
+                    (scoped(ll, 41000, 7), LAN),
+                    (sa("100.100.0.1:41000"), TS),
+                ],
+                "foreign zone stripped, fe80 re-scoped to the local LAN ifindex only"
+            );
+            assert_eq!(cfg.media_candidates, vec![(scoped(ll, 41001, 7), LAN)]);
+            assert!(cfg.network.is_some());
+
+            // No active local LAN IPv6 interface: a link-local-only grant fails closed.
+            let empty = NetworkCoordinator::with_backend(MockNetworkBackend::new());
+            let (transport, advert) = PinnedViewerTransport::bind_for_direction(
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                ScreenDialDirection::ViewerDialsHost,
+            )
+            .expect("bind");
+            let g = grant(
+                "scr-grant-fe80-only",
+                &token,
+                ScreenDialDirection::ViewerDialsHost,
+                ScreenPermission::ViewOnly,
+                advert.control_node_id,
+                advert.media_node_id,
+                vec![lan(scoped(ll, 41000, FOREIGN_SCOPE))],
+                vec![lan(scoped(ll, 41001, 0))],
+            );
+            assert!(PinnedViewerConfig::from_grant_with_network(&g, transport, Some(empty)).is_err());
+        }
+
+        /// Real `fe80::/10` addresses on this host, loopback (always self-reachable) first,
+        /// then active physical LAN, then anything else that is up.
+        fn local_link_local_addrs() -> Vec<(Ipv6Addr, u32)> {
+            let Ok(addrs) = NetworkCoordinator::system().snapshot_interfaces() else {
+                return Vec::new();
+            };
+            let mut found: Vec<(bool, bool, Ipv6Addr, u32)> = addrs
+                .iter()
+                .filter_map(|a| match a.ip {
+                    IpAddr::V6(v6)
+                        if (v6.segments()[0] & 0xffc0) == 0xfe80 && a.if_index != 0 && a.is_up =>
+                    {
+                        Some((!a.is_loopback, !a.is_active_lan(), v6, a.if_index))
+                    }
+                    _ => None,
+                })
+                .collect();
+            found.sort_unstable();
+            found.into_iter().map(|(_, _, ip, idx)| (ip, idx)).collect()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn link_local_candidates_dial_end_to_end_with_real_local_ifindex() {
+            let lls = local_link_local_addrs();
+            if lls.is_empty() {
+                eprintln!("skip: this host has no IPv6 link-local address");
+                return;
+            }
+            let any6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+            let viewer_ctrl =
+                QuicPeer::bind_client_only(any6, TrafficClass::InteractiveVoice, BufferProfile::Input)
+                    .expect("bind dual-stack viewer control");
+            let viewer_media =
+                QuicPeer::bind_client_only(any6, TrafficClass::InteractiveVideo, BufferProfile::Media)
+                    .expect("bind dual-stack viewer media");
+            assert!(viewer_ctrl.supports_ipv6());
+
+            // Host listeners bound on the real scoped link-local address.
+            let bound = lls.iter().find_map(|&(ip, ifindex)| {
+                let listen = scoped(ip, 0, ifindex);
+                let ctrl = QuicPeer::bind_mutual_pinned(
+                    listen,
+                    PathKind::DirectLan,
+                    TrafficClass::InteractiveVoice,
+                    BufferProfile::Input,
+                    viewer_ctrl.node_id(),
+                )
+                .ok()?;
+                let media = QuicPeer::bind_mutual_pinned(
+                    listen,
+                    PathKind::DirectLan,
+                    TrafficClass::InteractiveVideo,
+                    BufferProfile::Media,
+                    viewer_media.node_id(),
+                )
+                .ok()?;
+                Some((ip, ifindex, ctrl, media))
+            });
+            let (ll_ip, ifindex, host_ctrl, host_media) =
+                bound.expect("bind pinned listeners on a local fe80::/10 address");
+            let ctrl_port = host_ctrl.local_addr().expect("addr").port();
+            let media_port = host_media.local_addr().expect("addr").port();
+
+            // Wire forms: unscoped, plus a poisoned foreign zone. Only the local zone survives.
+            let ctrl_cands = [
+                (scoped(ll_ip, ctrl_port, 0), LAN),
+                (scoped(ll_ip, ctrl_port, FOREIGN_SCOPE), LAN),
+            ];
+            let media_cands = [(scoped(ll_ip, media_port, FOREIGN_SCOPE), LAN)];
+            assert_eq!(
+                expand_dial_candidates(&ctrl_cands, Some(viewer_ctrl.socket_family()), &[ifindex]),
+                vec![(scoped(ll_ip, ctrl_port, ifindex), LAN)]
+            );
+
+            let scope_ids = [ifindex];
+            let sid = "scr-fe80-e2e";
+            let token = generate_session_binding_token().expect("token");
+            let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+            let ((host_control, host_media_s), dialed) = tokio::join!(
+                accept_both(&host_ctrl, &host_media, &slot),
+                async {
+                    tokio::try_join!(
+                        dial_pinned_leg_with_scope_ids(
+                            &viewer_ctrl,
+                            &ctrl_cands,
+                            SessionRole::Input,
+                            host_ctrl.node_id(),
+                            sid,
+                            BindLegRole::Control,
+                            &token,
+                            Duration::from_secs(5),
+                            &scope_ids,
+                        ),
+                        dial_pinned_leg_with_scope_ids(
+                            &viewer_media,
+                            &media_cands,
+                            SessionRole::Media,
+                            host_media.node_id(),
+                            sid,
+                            BindLegRole::Media,
+                            &token,
+                            Duration::from_secs(5),
+                            &scope_ids,
+                        ),
+                    )
+                }
+            );
+            let ((viewer_control, ctrl_addr, ctrl_path), (viewer_media_s, media_addr, _)) =
+                dialed.expect("QUIC handshake + MAGIC_BIND over fe80::/10 must succeed");
+            assert_eq!(ctrl_addr, scoped(ll_ip, ctrl_port, ifindex));
+            assert_eq!(media_addr, scoped(ll_ip, media_port, ifindex));
+            assert_eq!(ctrl_path, PathKind::DirectLan);
+            assert!(slot.is_consumed(BindLegRole::Control) && slot.is_consumed(BindLegRole::Media));
+            assert!(!host_control.is_closed() && !host_media_s.is_closed());
+            eprintln!("[W3-03] fe80 end-to-end: {ll_ip}%{ifindex} ctrl={ctrl_port} media={media_port}");
+
+            for s in [&viewer_control, &viewer_media_s, &host_control, &host_media_s] {
+                s.close();
+            }
+            for p in [&viewer_ctrl, &viewer_media, &host_ctrl, &host_media] {
+                p.close();
+            }
+        }
+
+        /// Poll `cond` every 2 ms (tight enough to time a 250 ms budget).
+        async fn wait_fast(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
+            let end = Instant::now() + deadline;
+            while Instant::now() < end {
+                if cond() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            cond()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn pinned_session_recovers_from_wake_and_interface_flap_burst_within_250ms() {
+            let power_backend = MockPowerBackend::new();
+            let power =
+                PowerCoordinator::with_backend(Arc::clone(&power_backend) as Arc<dyn PowerBackend>);
+            let net_backend = MockNetworkBackend::new();
+            let network = NetworkCoordinator::with_backend(net_backend.clone());
+
+            let (transport, advert) =
+                PinnedViewerTransport::bind_for_direction(LOOPBACK, ScreenDialDirection::ViewerDialsHost)
+                    .expect("bind viewer legs");
+            let (host_ctrl, host_media) =
+                bind_host_listeners(advert.control_node_id, advert.media_node_id);
+            let (host_ctrl, host_media) = (Arc::new(host_ctrl), Arc::new(host_media));
+            let host_ctrl_addr = host_ctrl.local_addr().expect("addr");
+            let host_media_addr = host_media.local_addr().expect("addr");
+            let token = generate_session_binding_token().expect("token");
+            let sid = "scr-rebind-burst";
+            let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+
+            let stats = Arc::new(PinnedHostStats::new());
+            let injector = Arc::new(Mutex::new(InjectorState::default()));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let host_task = {
+                let (slot, stats, injector) =
+                    (Arc::clone(&slot), Arc::clone(&stats), Arc::clone(&injector));
+                let (ctrl, media) = (Arc::clone(&host_ctrl), Arc::clone(&host_media));
+                let (power, network) = (Arc::clone(&power), Arc::clone(&network));
+                tokio::spawn(async move {
+                    let (cs, ms) = accept_both(&ctrl, &media, &slot).await;
+                    let mut cfg = host_cfg(
+                        cs,
+                        ms,
+                        ScreenPermission::Interactive,
+                        injector,
+                        shutdown_rx,
+                        stats,
+                    )
+                    .with_network(network)
+                    .with_endpoints(Arc::clone(&ctrl), Arc::clone(&media));
+                    cfg.power = Some(power);
+                    let res = run_pinned_host_streamer(cfg).await;
+                    ctrl.close();
+                    media.close();
+                    res
+                })
+            };
+
+            let g = grant(
+                sid,
+                &token,
+                ScreenDialDirection::ViewerDialsHost,
+                ScreenPermission::Interactive,
+                host_ctrl.node_id(),
+                host_media.node_id(),
+                vec![lan(host_ctrl_addr)],
+                vec![lan(host_media_addr)],
+            );
+            let cfg = PinnedViewerConfig::from_grant(&g, transport)
+                .expect("config from grant")
+                .with_decoder_factory(Arc::new(NullDecoderFactory))
+                .with_power(Arc::clone(&power))
+                .with_network(Arc::clone(&network));
+            let sink = PinnedUnitSink::new();
+            let handle = spawn_pinned_viewer(cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
+            assert!(
+                wait_until(Duration::from_secs(8), || {
+                    sink.connected.load(Ordering::SeqCst)
+                        && sink.frames.load(Ordering::SeqCst) >= 3
+                        && stats.frames_sent() > 0
+                })
+                .await,
+                "initial frames must flow (frames={})",
+                sink.frames.load(Ordering::SeqCst)
+            );
+            assert_eq!(stats.rebinds(), 0);
+
+            // Burst: SystemDidWake + 3 interface/route flaps, all inside one debounce window.
+            let t0 = Instant::now();
+            assert!(power_backend.trigger_did_wake() >= 2, "host + viewer rebind listeners");
+            for kind in [
+                NetworkChangeKind::InterfaceOrAddressChanged,
+                NetworkChangeKind::RouteChanged,
+                NetworkChangeKind::InterfaceOrAddressChanged,
+            ] {
+                assert_eq!(net_backend.emit_change(kind), 2, "host + viewer rebind listeners");
+            }
+
+            // Both ends run one coalesced port-preserving rebind_and_flush().
+            assert!(
+                wait_fast(Duration::from_secs(2), || {
+                    stats.rebinds() >= 1 && !sink.notices_containing("network rebind").is_empty()
+                })
+                .await,
+                "host and viewer must rebind after the burst"
+            );
+            let rebind_at = t0.elapsed();
+            let frames_at_rebind = sink.frames.load(Ordering::SeqCst);
+            let injected_at_rebind = stats.injected_events();
+            handle.forward_input(key(0x05, 10, InputKind::KeyDown));
+            // The synthetic source idles at a low keepalive cadence, so the first frame after
+            // the rebind is the recovery IDR the rebind requested.
+            assert!(
+                wait_fast(Duration::from_secs(2), || {
+                    sink.frames.load(Ordering::SeqCst) > frames_at_rebind
+                        && stats.injected_events() > injected_at_rebind
+                })
+                .await,
+                "frames and input must resume after the rebind"
+            );
+            let recovered_at = t0.elapsed();
+            eprintln!(
+                "[W3-03] pinned burst: rebind at {rebind_at:?}, frames + input resumed at {recovered_at:?}"
+            );
+            assert!(
+                rebind_at >= Duration::from_millis(70),
+                "rebind must be debounced (~75 ms), fired at {rebind_at:?}"
+            );
+            assert!(
+                recovered_at < RECOVERY_BUDGET,
+                "frames + input must resume within {RECOVERY_BUDGET:?}, took {recovered_at:?}"
+            );
+
+            // One coalesced rebind per end; listener ports preserved; ABR re-anchored.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(stats.rebinds(), 1, "burst must coalesce into one host rebind");
+            assert_eq!(stats.rebind_failures(), 0);
+            assert!(stats.path_switches() >= 1, "rebind must re-anchor ABR min_rtt");
+            let viewer_rebinds = sink.notices_containing("network rebind");
+            assert_eq!(viewer_rebinds.len(), 1, "{viewer_rebinds:?}");
+            assert!(viewer_rebinds[0].contains("4 coalesced"), "{viewer_rebinds:?}");
+            assert!(!viewer_rebinds[0].contains("failed"), "{viewer_rebinds:?}");
+            assert_eq!(host_ctrl.local_addr().expect("addr"), host_ctrl_addr);
+            assert_eq!(host_media.local_addr().expect("addr"), host_media_addr);
+            assert!(injector.lock().expect("state").held.contains(&0x05));
+
+            // Shutdown: held key released, every rebind listener unregistered.
+            let _ = shutdown_tx.send(true);
+            let host_res = tokio::time::timeout(Duration::from_secs(3), host_task)
+                .await
+                .expect("host exit timeout")
+                .expect("host join");
+            assert!(host_res.is_ok(), "{host_res:?}");
+            {
+                let st = injector.lock().expect("injector");
+                assert!(st.release_all_calls >= 1 && st.held.is_empty(), "0 stuck keys");
+            }
+            assert!(
+                wait_until(Duration::from_secs(3), || sink.disconnected.load(Ordering::SeqCst)).await
+            );
+            handle.shutdown();
+            drop(handle);
+            assert!(
+                wait_until(Duration::from_secs(3), || network.subscriber_count() == 0
+                    && power.subscriber_count() == 0)
+                .await,
+                "rebind listeners must unregister on exit"
+            );
         }
     }
 }
