@@ -13,6 +13,11 @@ allow = [
     "CC0-1.0",
 ]
 confidence-threshold = 0.8
+# ADR-001 (2026-12-08 Wave 4 / W4-05 amendment): crate-scoped permissive data-license exception
+# for Mozilla root CA certificate data pulled by opt-in `plugged-in-transport-iroh` (`iroh 1.6`).
+exceptions = [
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [advisories]
 version = 2

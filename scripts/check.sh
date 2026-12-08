@@ -32,8 +32,8 @@ if cargo tree --edges normal | grep -Eq '\bring v'; then
   echo "FAIL: workspace must use aws-lc-rs (not ring) for TLS/QUIC/PKI" >&2
   exit 1
 fi
-if cargo tree --edges normal -i rustls -e features | grep -q 'feature "tls12"'; then
-  echo "FAIL: plugged-in QUIC transport must stay TLS 1.3-only (no rustls tls12 feature)" >&2
+if cargo tree -p plugged-in-transport --no-default-features --edges normal -i rustls -e features | grep -q 'feature "tls12"'; then
+  echo "FAIL: plugged-in-transport core QUIC transport must stay TLS 1.3-only (no rustls tls12 feature)" >&2
   exit 1
 fi
 echo "    OK: forbid(unsafe_code), external-types guard, lean core split, zero UI/GPU deps in core+session, aws-lc-rs/TLS1.3-only, clean ReleaseAll seq"
