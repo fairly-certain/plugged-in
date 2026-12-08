@@ -1083,33 +1083,42 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let ctrl_task = tokio::spawn(async move {
         let mut ctrl_flight_prod = ctrl_tele.as_deref().map(TelemetryHub::create_producer);
         // NEVER instantiate an injector when permissions != Interactive.
-        // Build injector off-thread with a bounded timeout so Linux portal prompts never stall
-        // Tokio workers shared with KVM.
-        let mut input_guard = if !allow_input {
-            None
+        // Build injector off-thread concurrently so the `VO` reader immediately answers initial
+        // `CLKP` probes and wakes `first_viewer_activity` instead of blocking TTFF on injector
+        // setup (SeatLease / uinput / portal prompts).
+        let (mut input_guard, mut injector_init_rx) = if !allow_input {
+            (None, None)
         } else if let Some(injector) = ctrl_custom {
-            Some(InputInjectorGuard {
-                _owned_lease: None,
-                injector,
-                key_state: ReceiverKeyState::default(),
-            })
-        } else {
-            match tokio::time::timeout(
-                PINNED_INJECTOR_INIT_TIMEOUT,
-                tokio::task::spawn_blocking(move || {
-                    build_pinned_input_guard(ctrl_lease.as_ref(), ctrl_noop)
+            (
+                Some(InputInjectorGuard {
+                    _owned_lease: None,
+                    injector,
+                    key_state: ReceiverKeyState::default(),
                 }),
+                None,
             )
-            .await
-            {
-                Ok(Ok(guard)) => guard,
-                Ok(Err(_)) | Err(_) => {
-                    eprintln!(
-                        "[plugged-in-session] pinned host injector init timed out; continuing video-only"
-                    );
-                    None
-                }
-            }
+        } else {
+            let (tx, rx) = tokio::sync::oneshot::channel::<Option<InputInjectorGuard>>();
+            tokio::spawn(async move {
+                let guard = match tokio::time::timeout(
+                    PINNED_INJECTOR_INIT_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        build_pinned_input_guard(ctrl_lease.as_ref(), ctrl_noop)
+                    }),
+                )
+                .await
+                {
+                    Ok(Ok(guard)) => guard,
+                    Ok(Err(_)) | Err(_) => {
+                        eprintln!(
+                            "[plugged-in-session] pinned host injector init timed out; continuing video-only"
+                        );
+                        None
+                    }
+                };
+                let _ = tx.send(guard);
+            });
+            (None, Some(rx))
         };
 
         let mut seq_window = SeqWindow::new();
@@ -1122,6 +1131,18 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 changed = ctrl_shutdown_rx.changed() => {
                     if changed.is_err() || *ctrl_shutdown_rx.borrow() {
                         break;
+                    }
+                    continue;
+                }
+                init_res = async {
+                    match injector_init_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                }, if injector_init_rx.is_some() => {
+                    injector_init_rx = None;
+                    if let Ok(guard) = init_res {
+                        input_guard = guard;
                     }
                     continue;
                 }

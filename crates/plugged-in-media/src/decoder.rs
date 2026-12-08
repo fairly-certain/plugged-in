@@ -324,6 +324,21 @@ impl DecoderFactory for NativeDecoderFactory {
     }
 }
 
+/// Trigger one-shot asynchronous warmup of platform hardware decoder services (e.g., Apple
+/// `VTDecoderXPCService`) so cold-start latency overlaps with QUIC handshake and remote encoder
+/// startup rather than stalling Frame #1 TTFF. No-op on platforms without a cold XPC service.
+pub fn prewarm_platform_decoder_async() {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        static SPAWNED: std::sync::Once = std::sync::Once::new();
+        SPAWNED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-vt-prewarm".into())
+                .spawn(crate::apple::codec::prewarm_hevc_decoder_service);
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};

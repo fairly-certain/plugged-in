@@ -945,6 +945,13 @@ async fn run_pinned_viewer(
     let mut sleep_listener = ViewerSleepListener::register(cfg.power.as_ref());
     let mut sleep_ack: Option<SleepAck> = None;
 
+    // Pre-warm platform hardware decoder XPC services (e.g., macOS `VTDecoderXPCService`) in
+    // parallel with the QUIC handshake and remote encoder startup so Frame #1 avoids ~80-190 ms
+    // of cold decoder service startup.
+    if cfg.decoder_factory.is_none() {
+        plugged_in_media::prewarm_platform_decoder_async();
+    }
+
     let setup = {
         let setup_fut = establish_legs(&cfg);
         tokio::pin!(setup_fut);
@@ -1053,6 +1060,15 @@ async fn run_pinned_viewer(
     let mut last_hud = Instant::now();
     let mut hud_tick = tokio::time::interval(Duration::from_millis(250));
     let mut ack_tick = tokio::time::interval(Duration::from_millis(50));
+    // Fast bounded startup `CLKP` retry (15 ms, max 20 attempts) so a lost or bind-raced initial
+    // probe never stalls TTFF for a full 250 ms `hud_tick` interval; disarms on first `CLKR`.
+    let mut startup_clkp_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(15),
+        Duration::from_millis(15),
+    );
+    startup_clkp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut startup_clkr_seen = false;
+    let mut startup_clkp_retries: u8 = 0;
     let mut ack_seq: u32 = 0;
     let mut last_vack_sent_us: u64 = 0;
     let mut active_stream_gen: u32 = 1;
@@ -1150,6 +1166,10 @@ async fn run_pinned_viewer(
                 }
                 sleep_ack = Some(ack);
                 break;
+            }
+            _ = startup_clkp_tick.tick(), if !startup_clkr_seen && frames_rendered == 0 && startup_clkp_retries < 20 => {
+                startup_clkp_retries = startup_clkp_retries.saturating_add(1);
+                send_clkp_probe(&control);
             }
             _ = ack_tick.tick() => {
                 let min_interval = if reassembler.needs_keyframe() || manual_keyframe_req {
@@ -1316,6 +1336,7 @@ async fn run_pinned_viewer(
                     continue;
                 }
                 if dgram.len() >= 20 && dgram[0..4] == MAGIC_CLKR {
+                    startup_clkr_seen = true;
                     let t4 = now_monotonic_us();
                     let t1 = u64::from_le_bytes(dgram[4..12].try_into().unwrap_or([0; 8]));
                     let t_host = u64::from_le_bytes(dgram[12..20].try_into().unwrap_or([0; 8]));

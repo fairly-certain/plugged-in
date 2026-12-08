@@ -230,22 +230,8 @@ pub(super) fn run_pinned_blocking_encoder(
             None
         };
 
-        // Emit frame #0 real-AU warm-up so viewer initializes VT/VA session before frame #1.
-        let (warm_yuv, _) = generate_test_card_with_format(width, height, 0, PixelFormat::Nv12);
-        if let Ok(mut pb) = MacPixelBuffer::new_with_format(
-            width,
-            height,
-            PixelFormat::Nv12,
-            ColorMatrix::Bt709Full,
-        ) && pb.copy_from_nv12(warm_yuv.planes()).is_ok()
-            && let Ok(warm) = encoder.encode_pixel_buffer(&pb, 0, now_monotonic_us(), true)
-            && frame_tx
-                .blocking_send((warm, 8, now_monotonic_us()))
-                .is_err()
-        {
-            return Ok(());
-        }
-
+        // Emit real frame #1 directly as the initial IDR instead of an unpresented dummy frame #0
+        // so TTFF does not pay for encoding, sending, and discarding a throwaway warm-up AU.
         let mut idle_detector = IdleDetector::new();
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
@@ -480,14 +466,8 @@ pub(super) fn run_pinned_blocking_encoder(
             // Sample `last_injected_input_seq` at PipeWire buffer ingress (before encode).
             encoder.set_input_seq_source(Arc::clone(&last_injected_input_seq));
         }
-        if let Ok(Some(warm)) = encoder.prewarm()
-            && frame_tx
-                .blocking_send((warm, 8, now_monotonic_us()))
-                .is_err()
-        {
-            return Ok(());
-        }
 
+        // Emit real frame #1 directly as the initial IDR instead of dummy frame #0 `prewarm()`.
         let mut idle_detector = IdleDetector::new();
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
@@ -503,8 +483,9 @@ pub(super) fn run_pinned_blocking_encoder(
             } else {
                 let force_kf = frame_id == 1;
                 if force_kf {
+                    // Frame #1 is the first frame entering a fresh `vah265enc` pipeline and is
+                    // already an IDR with VPS/SPS/PPS; skip redundant `force_keyframe()`.
                     idle_detector.invalidate();
-                    let _ = encoder.force_keyframe();
                 }
                 let (yuv, _) = if high_entropy_synthetic {
                     generate_high_entropy_test_card_with_format(
@@ -533,6 +514,13 @@ pub(super) fn run_pinned_blocking_encoder(
                 }
             };
             let now_us = now_monotonic_us();
+            // Record a freshly-encoded frame in `FirstPictureRecovery` BEFORE polling ABR so
+            // frame #1's IDR satisfies `initial_emitted` instead of triggering a duplicate IDR on frame #2.
+            if let Some(Ok(ref ef)) = encode_attempt
+                && let Ok(mut g) = abr.lock()
+            {
+                g.note_frame_sent(now_us, ef.frame_id, ef.is_keyframe);
+            }
             let is_idle = is_pipewire && encode_attempt.is_none();
             let action = poll_abr_and_publish(&abr, now_us, is_idle, bulk_pressure.as_ref());
             if let Some(act) = action {
@@ -573,16 +561,11 @@ pub(super) fn run_pinned_blocking_encoder(
                         } else {
                             enc_start_us
                         };
-                        let sent_id = ef.frame_id;
-                        let sent_kf = ef.is_keyframe;
                         if frame_tx
                             .blocking_send((ef, fec_group, frame_enc_start))
                             .is_err()
                         {
                             break;
-                        }
-                        if let Ok(mut g) = abr.lock() {
-                            g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                     }

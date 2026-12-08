@@ -709,6 +709,36 @@ impl Drop for MacHevcDecoder {
     }
 }
 
+/// Pre-warm Apple's `VTDecoderXPCService` / hardware HEVC decode service once per process.
+///
+/// The very first `VTDecompressionSessionCreate` call in a macOS/iOS process pays ~80–195 ms to
+/// launch and connect to `VTDecoderXPCService`, whereas subsequent sessions take ~5 ms. Calling
+/// this asynchronously while the QUIC handshake and remote encoder initialize hides that entire
+/// cold-start off the TTFF critical path.
+pub fn prewarm_hevc_decoder_service() {
+    static PREWARMED: std::sync::Once = std::sync::Once::new();
+    PREWARMED.call_once(|| {
+        const VPS: &[u8] = &[
+            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00,
+            0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3c, 0x95, 0x98, 0x09,
+        ];
+        const SPS: &[u8] = &[
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x3c, 0xa0, 0x02, 0x80, 0x80, 0x2d, 0x16, 0x59, 0x59, 0xa4, 0x93,
+            0x2b, 0xc0, 0x40, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x07, 0x82,
+        ];
+        const PPS: &[u8] = &[0x44, 0x01, 0xc1, 0x73, 0xd1, 0x89];
+
+        let mut dec = MacHevcDecoder::with_format(PixelFormat::Nv12, ColorMatrix::Bt709Full);
+        let ps = HevcParamSets {
+            vps: VPS.to_vec(),
+            sps: SPS.to_vec(),
+            pps: PPS.to_vec(),
+        };
+        let _ = dec.init_with_param_sets(&ps);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

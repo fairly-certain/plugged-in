@@ -39,7 +39,7 @@ pub use codec_limits::{
 };
 pub use decoder::{
     DecodedOutput, DecoderFactory, NativeDecoderFactory, NullDecoderFactory, NullVideoDecoder,
-    VideoDecoder,
+    VideoDecoder, prewarm_platform_decoder_async,
 };
 pub use idle::{IdleDecision, IdleDetector};
 pub use pattern::{
