@@ -544,8 +544,9 @@ impl EncodedFrame {
                         pps.clear();
                         pps.extend_from_slice(nalu);
                     }
-                    35 => {
-                        // Strip Access Unit Delimiter (AUD) for HVCC wire format.
+                    35 | 38 => {
+                        // Strip Access Unit Delimiter (AUD=35) and Filler Data (FD_NUT=38)
+                        // for HVCC wire format so CBR/HRD padding never bloats QUIC traffic.
                     }
                     _ => {
                         // HEVC IRAP (BLA/IDR/CRA) NAL unit types are 16..=21.
@@ -695,5 +696,22 @@ mod tests {
         assert!(parsed.is_keyframe);
         assert_eq!(parsed.param_sets, orig.param_sets);
         assert_eq!(parsed.hvcc_payload, orig.hvcc_payload);
+    }
+
+    #[test]
+    fn from_annex_b_strips_hevc_filler_data_nalus() {
+        // AUD (type 35 -> 0x46), P-slice (type 1 -> 0x02), FD_NUT filler (type 38 -> 0x4C).
+        let mut annex_b = Vec::new();
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x46, 0x01, 0x50]);
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, 0x11, 0x22, 0x33]);
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x4C, 0x01, 0xFF, 0xFF, 0xFF, 0x80]);
+
+        let parsed = EncodedFrame::from_annex_b(&annex_b, 7, 100, 200, 1920, 1080)
+            .expect("parse Annex-B with filler NALU");
+        assert!(!parsed.is_keyframe);
+        assert_eq!(
+            parsed.hvcc_payload,
+            vec![0, 0, 0, 5, 0x02, 0x01, 0x11, 0x22, 0x33]
+        );
     }
 }

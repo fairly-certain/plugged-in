@@ -217,7 +217,7 @@ impl LinuxVaapiHevcEncoder {
                      caps=video/x-raw,format=NV12,width={},height={},framerate={}/1,colorimetry={} \
                      ! vapostproc \
                      ! video/x-raw,format=NV12,colorimetry=bt709 \
-                     ! vah265enc name=vaenc b-frames=0 rate-control=cbr bitrate={} key-int-max={} ref-frames=1 aud=true \
+                     ! vah265enc name=vaenc b-frames=0 rate-control=vbr target-percentage=90 bitrate={} key-int-max={} ref-frames=1 aud=true \
                      ! h265parse config-interval=-1 \
                      ! video/x-h265,stream-format=byte-stream,alignment=au \
                      ! appsink name=sink sync=false drop=false max-buffers=4",
@@ -237,7 +237,7 @@ impl LinuxVaapiHevcEncoder {
                         "pipewiresrc name=pwsrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 \
                          ! vapostproc \
                          ! video/x-raw,format=NV12,width={},height={},colorimetry=bt709 \
-                         ! vah265enc name=vaenc b-frames=0 rate-control=cbr bitrate={} key-int-max={} ref-frames=1 aud=true \
+                         ! vah265enc name=vaenc b-frames=0 rate-control=vbr target-percentage=90 bitrate={} key-int-max={} ref-frames=1 aud=true \
                          ! h265parse config-interval=-1 \
                          ! video/x-h265,stream-format=byte-stream,alignment=au \
                          ! appsink name=sink sync=false drop=true max-buffers=2",
@@ -502,7 +502,7 @@ impl LinuxVaapiHevcEncoder {
         self.bitrate_kbps
     }
 
-    /// Dynamically adjust `vah265enc` target CBR bitrate (kbps) in PLAYING state without
+    /// Dynamically adjust `vah265enc` target VBR max bitrate (kbps) in PLAYING state without
     /// restarting the VA-API pipeline (aligned with `VirtualAbrV4`'s `750 kbps` floor).
     pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), MediaError> {
         let clamped = kbps.clamp(750, 120_000);
