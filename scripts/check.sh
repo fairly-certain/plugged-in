@@ -13,6 +13,8 @@ grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-transport-iroh/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-uniffi/src/lib.rs
 # Offline public-API leak guard (no quinn/noq/iroh/tokio types in transport/protocol/lean-core signatures)
 python3 scripts/check-external-types.py
+# macOS seat.sock code-signing identifier & certificate priority contract guard
+python3 scripts/check-macos-codesign-contract.py
 if cargo tree -p plugged-in-core --edges normal | grep -Eq '\b(wgpu|winit|rune)\b'; then
   echo "FAIL: plugged-in-core must not depend on wgpu/winit/rune" >&2
   exit 1

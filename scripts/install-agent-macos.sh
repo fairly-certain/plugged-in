@@ -112,6 +112,7 @@ if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
 else
   codesign --force --deep --options runtime --identifier "$BUNDLE_ID" --sign "$CODESIGN_IDENTITY" "$STAGE_APP" >/dev/null
 fi
+codesign --verify --deep --strict "$STAGE_APP"
 
 UID_NUM="$(id -u)"
 PLIST_DIR="$HOME/Library/LaunchAgents"
@@ -160,3 +161,6 @@ launchctl kickstart -k "gui/${UID_NUM}/${BUNDLE_ID}" >/dev/null 2>&1 || true
 
 echo "Installed $DEST_APP ($BUNDLE_VERSION, signed with '$CODESIGN_IDENTITY')"
 echo "Loaded LaunchAgent gui/${UID_NUM}/${BUNDLE_ID} (logs: ${LOG_DIR}/agent.log)"
+if [[ -f "$SCRIPT_DIR/check-macos-codesign-contract.py" ]] && command -v python3 >/dev/null 2>&1; then
+  python3 "$SCRIPT_DIR/check-macos-codesign-contract.py" --verify-installed --warn-only || true
+fi
