@@ -198,10 +198,38 @@ pub struct FastTestCardNv12Generator {
 }
 
 impl FastTestCardNv12Generator {
-    /// Initialize the static test-card template for `(width, height)`.
+    /// Initialize the static test-card template for `(width, height)` without running scalar
+    /// floating-point YUV conversion over the uniform `#181A20` dark background rows.
     pub fn new(width: u32, height: u32) -> Self {
         let rgba = render_test_card_rgba(width, height, 0);
-        let nv12 = rgba_to_nv12_bt709_full(&rgba, width, height);
+        let mut nv12 = Nv12Buffer::new(width, height, ColorMatrix::Bt709Full);
+        let (bg_y, bg_u, bg_v) = rgb_to_yuv_bt709_full(24, 26, 32);
+        nv12.y_plane.fill(bg_y);
+        for chunk in nv12.uv_plane.chunks_exact_mut(2) {
+            chunk[0] = bg_u;
+            chunk[1] = bg_v;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        // Convert only the non-background row bands (barcode + color bars, code block, sweep bar).
+        let bar_h = (height / 5).max(64);
+        let bar_y1 = ((BARCODE_HEIGHT + bar_h) as usize + 1).min(h) & !1;
+        Self::convert_rgba_rows_to_nv12(&rgba, &mut nv12, w, 0, bar_y1);
+
+        let code_y0 = BARCODE_HEIGHT + bar_h + 24;
+        let scale = if width >= 1280 { 3 } else { 2 };
+        let code_y1 = (code_y0 + 5 * (10 * scale + 8) + 7 * scale + 2).min(height);
+        let c_y0_even = (code_y0 as usize) & !1;
+        let c_y1_even = ((code_y1 as usize) + 1).min(h) & !1;
+        Self::convert_rgba_rows_to_nv12(&rgba, &mut nv12, w, c_y0_even, c_y1_even);
+
+        let sweep_h = 40;
+        let sweep_y0 = height.saturating_sub(sweep_h + 24);
+        let sweep_y1 = sweep_y0 + sweep_h;
+        let sw_y0_even = (sweep_y0 as usize) & !1;
+        let sw_y1_even = ((sweep_y1 as usize) + 1).min(h) & !1;
+        Self::convert_rgba_rows_to_nv12(&rgba, &mut nv12, w, sw_y0_even, sw_y1_even);
+
         Self {
             width,
             height,

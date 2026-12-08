@@ -349,6 +349,7 @@ impl SeatService {
     /// `options.auth_policy` verbatim, else derived from `options.enforce_peer_allowlist`.
     #[must_use]
     pub fn new(lease: SeatLease, options: SeatOptions) -> Self {
+        plugged_in_session::prewarm_platform_encoder_async();
         let (shutdown_tx, _) = watch::channel(false);
         let auth_policy = options
             .auth_policy

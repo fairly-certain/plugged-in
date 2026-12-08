@@ -595,15 +595,15 @@ impl Drop for PinnedViewerShutdownGuard {
 struct DirectInputState {
     control: OnceLock<PeerSession>,
     active: AtomicBool,
-    telemetry: Arc<TelemetryHub>,
+    telemetry: std::sync::Weak<TelemetryHub>,
 }
 
 impl DirectInputState {
-    fn new(telemetry: Arc<TelemetryHub>) -> Self {
+    fn new(telemetry: &Arc<TelemetryHub>) -> Self {
         Self {
             control: OnceLock::new(),
             active: AtomicBool::new(false),
-            telemetry,
+            telemetry: Arc::downgrade(telemetry),
         }
     }
 
@@ -628,20 +628,22 @@ impl DirectInputState {
         }
         let tx_us = now_monotonic_us();
         send_pinned_input_datagram(control, ev);
-        let rec = telemetry::FlightRecord::input_trace(
-            tx_us,
-            telemetry::TraceRole::Viewer,
-            ev.seq,
-            input_kind_code(ev.kind),
-            ev.code,
-            ev.ts_us,
-            tx_us,
-            tx_us,
-            0,
-            0,
-        );
-        self.telemetry.record_flight(rec);
-        self.telemetry.emit_record_if_tracing(rec);
+        if let Some(tele) = self.telemetry.upgrade() {
+            let rec = telemetry::FlightRecord::input_trace(
+                tx_us,
+                telemetry::TraceRole::Viewer,
+                ev.seq,
+                input_kind_code(ev.kind),
+                ev.code,
+                ev.ts_us,
+                tx_us,
+                tx_us,
+                0,
+                0,
+            );
+            tele.record_flight(rec);
+            tele.emit_record_if_tracing(rec);
+        }
         true
     }
 
@@ -657,21 +659,23 @@ impl DirectInputState {
         }
         let tx_us = now_monotonic_us();
         send_pinned_release_all(control);
-        let ev = InputEvent::new(0, tx_us, InputKind::ReleaseAll, 0, 0, 0);
-        let rec = telemetry::FlightRecord::input_trace(
-            tx_us,
-            telemetry::TraceRole::Viewer,
-            ev.seq,
-            input_kind_code(ev.kind),
-            0,
-            ev.ts_us,
-            tx_us,
-            tx_us,
-            0,
-            0,
-        );
-        self.telemetry.record_flight(rec);
-        self.telemetry.emit_record_if_tracing(rec);
+        if let Some(tele) = self.telemetry.upgrade() {
+            let ev = InputEvent::new(0, tx_us, InputKind::ReleaseAll, 0, 0, 0);
+            let rec = telemetry::FlightRecord::input_trace(
+                tx_us,
+                telemetry::TraceRole::Viewer,
+                ev.seq,
+                input_kind_code(ev.kind),
+                0,
+                ev.ts_us,
+                tx_us,
+                tx_us,
+                0,
+                0,
+            );
+            tele.record_flight(rec);
+            tele.emit_record_if_tracing(rec);
+        }
         true
     }
 }
@@ -768,7 +772,7 @@ pub fn spawn_pinned_viewer(
         .telemetry
         .clone()
         .unwrap_or_else(|| Arc::new(TelemetryHub::in_memory()));
-    let direct_input = Arc::new(DirectInputState::new(Arc::clone(&shared_telemetry)));
+    let direct_input = Arc::new(DirectInputState::new(&shared_telemetry));
     let direct_input_bg = Arc::clone(&direct_input);
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<PinnedViewerCommand>();
     let guard_tx = cmd_tx.clone();

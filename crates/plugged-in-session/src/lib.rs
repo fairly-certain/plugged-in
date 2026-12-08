@@ -36,6 +36,7 @@ pub use config::{
 pub use directory::{
     PeerDirectory, PeerDirectoryEntry, StaticPeerDirectory, TailscalePeerDirectory,
 };
+pub use plugged_in_media::{prewarm_platform_decoder_async, prewarm_platform_encoder_async};
 pub use pinned::{
     PINNED_BULK_WORKLOAD_MIME, PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE,
     PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, PinnedViewerBulkStats,

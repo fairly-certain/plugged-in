@@ -9,7 +9,24 @@
 pub mod encode;
 pub mod gst_ffi;
 
-pub use encode::{LinuxEncoderSource, LinuxVaapiHevcEncoder};
+pub use encode::{LinuxEncoderSource, LinuxVaapiHevcEncoder, prewarm_vaapi_encoder_plugins};
+
+/// Pre-warm GStreamer `dlopen` + VA-API HEVC decoder plugin (`vah265dec`) once per Linux process.
+pub fn prewarm_vaapi_decoder_plugins() {
+    static PREWARMED: std::sync::Once = std::sync::Once::new();
+    PREWARMED.call_once(|| {
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return;
+        }
+        let Ok(api) = GstApi::get() else {
+            return;
+        };
+        if let Ok(pipeline) = api.parse_launch("h265parse ! vah265dec ! fakesink") {
+            // SAFETY: `pipeline` is an owned `GstPipeline` in `NULL` state from `parse_launch`.
+            unsafe { (api.gst_object_unref)(pipeline) };
+        }
+    });
+}
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;

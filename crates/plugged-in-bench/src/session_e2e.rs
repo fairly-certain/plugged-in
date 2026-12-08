@@ -2363,6 +2363,7 @@ fn run_loopback_legacy(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
 
 #[allow(clippy::too_many_lines)]
 fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
+    plugged_in_media::prewarm_platform_encoder_async();
     let rt = build_runtime()?;
     let _rt_guard = rt.enter();
     let direction = cfg.direction();

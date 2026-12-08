@@ -267,5 +267,8 @@ pub async fn accept_pinned_leg(
     slot: Arc<SingleUseBindSlot>,
     deadline: Duration,
 ) -> Result<PeerSession, String> {
+    if leg == BindLegRole::Media {
+        plugged_in_media::prewarm_platform_encoder_async();
+    }
     accept_bound_leg(peer, leg, slot, Instant::now() + deadline).await
 }

@@ -984,6 +984,7 @@ async fn rebind_host_endpoints(
 /// 4. acknowledge `SystemWillSleep` to the OS.
 #[allow(clippy::too_many_lines)]
 pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), String> {
+    plugged_in_media::prewarm_platform_encoder_async();
     // Resolve the single cursor owner once, before anything else, and publish it.
     let (cursor_sampler, cursor_decision) =
         resolve_host_cursor(cfg.cursor_owner, cfg.cursor_sampler.take());

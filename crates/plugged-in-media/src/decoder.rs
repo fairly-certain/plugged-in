@@ -324,9 +324,9 @@ impl DecoderFactory for NativeDecoderFactory {
     }
 }
 
-/// Trigger one-shot asynchronous warmup of platform hardware decoder services (e.g., Apple
-/// `VTDecoderXPCService`) so cold-start latency overlaps with QUIC handshake and remote encoder
-/// startup rather than stalling Frame #1 TTFF. No-op on platforms without a cold XPC service.
+/// Trigger one-shot asynchronous warmup of platform hardware decoder services (Apple
+/// `VTDecoderXPCService`, Linux GStreamer `vah265dec` plugin) so cold-start latency overlaps with
+/// QUIC handshake and remote encoder startup rather than stalling Frame #1 TTFF.
 pub fn prewarm_platform_decoder_async() {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
@@ -334,7 +334,34 @@ pub fn prewarm_platform_decoder_async() {
         SPAWNED.call_once(|| {
             let _ = std::thread::Builder::new()
                 .name("plugged-in-vt-prewarm".into())
-                .spawn(crate::apple::codec::prewarm_hevc_decoder_service);
+                .spawn(|| {
+                    crate::apple::elevate_media_thread_qos();
+                    crate::apple::codec::prewarm_hevc_decoder_service();
+                });
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        static SPAWNED: std::sync::Once = std::sync::Once::new();
+        SPAWNED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-va-dec-prewarm".into())
+                .spawn(crate::linux::prewarm_vaapi_decoder_plugins);
+        });
+    }
+}
+
+/// Trigger one-shot asynchronous warmup of platform hardware encoder plugins (Linux GStreamer
+/// `vapostproc`/`vah265enc` VA display registry) in `NULL` state so cold-start latency overlaps
+/// with QUIC handshake and rendezvous rather than stalling Frame #1 TTFF.
+pub fn prewarm_platform_encoder_async() {
+    #[cfg(target_os = "linux")]
+    {
+        static SPAWNED: std::sync::Once = std::sync::Once::new();
+        SPAWNED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-va-enc-prewarm".into())
+                .spawn(crate::linux::prewarm_vaapi_encoder_plugins);
         });
     }
 }

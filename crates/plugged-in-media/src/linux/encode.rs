@@ -699,6 +699,29 @@ impl Drop for LinuxVaapiHevcEncoder {
     }
 }
 
+/// Pre-warm GStreamer `dlopen` + VA-API plugin (`vapostproc`, `vah265enc`) registry and
+/// `/dev/dri/renderD128` display initialization once per Linux process.
+///
+/// The first `gst_parse_launch` mentioning `va` elements pays ~55–65 ms to initialize GStreamer
+/// and probe VA-API capabilities, whereas subsequent pipelines parse in ~0.3 ms. Running this
+/// asynchronously during QUIC handshake/rendezvous (in `NULL` state — zero capture, zero
+/// virtual display, zero GPU frames) hides that cold start off the TTFF critical path.
+pub fn prewarm_vaapi_encoder_plugins() {
+    static PREWARMED: std::sync::Once = std::sync::Once::new();
+    PREWARMED.call_once(|| {
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return;
+        }
+        let Ok(api) = GstApi::get() else {
+            return;
+        };
+        if let Ok(pipeline) = api.parse_launch("vapostproc ! vah265enc ! fakesink") {
+            // SAFETY: `pipeline` is an owned `GstPipeline` in `NULL` state from `parse_launch`.
+            unsafe { (api.gst_object_unref)(pipeline) };
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
