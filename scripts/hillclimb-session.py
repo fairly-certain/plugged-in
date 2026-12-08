@@ -2627,7 +2627,9 @@ def main(argv: list[str] | None = None) -> int:
             ratchets_path=Path(args.ratchets),
             transport=args.transport,
             source=args.source,
-            viewer_os=str(viewer_snap_pre.get("os") or ""),
+            viewer_os=str(
+                viewer_snap_pre.get("os") or viewer_snap_pre.get("uname") or ""
+            ),
         )
         if ratchet_violations:
             print("\n=== Ratchet Violations ===", file=sys.stderr)
