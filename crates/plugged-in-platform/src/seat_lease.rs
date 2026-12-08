@@ -365,11 +365,13 @@ pub struct VerifiedUnixPeer {
 /// Signing identifiers of the four first-party `seat.sock` clients:
 /// `swd`, `Somewhere.app`, `Plugged-In.app`, and `Plugged-In Agent.app`.
 pub const ALLOWED_MACOS_SEAT_IDENTIFIERS: &[&str] = &[
-    // swd
+    // swd (tools/mk/go.mk signs `swd` as `dev.fairlycertain.somewhere.swd`)
     "swd",
     "dev.fairlycertain.swd",
+    "dev.fairlycertain.somewhere.swd",
     // Somewhere.app
     "dev.fairlycertain.somewhere",
+    "somewhere-desktop",
     // Plugged-In.app
     "dev.fairlycertain.plugged-in",
     "plugged-in-desktop",
@@ -1626,7 +1628,9 @@ mod tests {
         for id in [
             "swd",
             "dev.fairlycertain.swd",
+            "dev.fairlycertain.somewhere.swd",
             "dev.fairlycertain.somewhere",
+            "somewhere-desktop",
             "dev.fairlycertain.plugged-in",
             "plugged-in-desktop",
             "dev.fairlycertain.plugged-in-agent",
@@ -1634,7 +1638,7 @@ mod tests {
         ] {
             assert!(is_allowed_macos_seat_identifier(id), "{id} must be allowed");
         }
-        assert_eq!(ALLOWED_MACOS_SEAT_IDENTIFIERS.len(), 7);
+        assert_eq!(ALLOWED_MACOS_SEAT_IDENTIFIERS.len(), 9);
         for id in [
             "",
             "SWD",
@@ -1887,6 +1891,7 @@ mod tests {
     #[test]
     fn live_release_requirement_compiles_in_security_framework() {
         let text = macos_release_requirement_text("TESTTEAM99").unwrap();
+        assert!(text.contains("identifier \"dev.fairlycertain.somewhere.swd\""));
         darwin_codesign::create_requirement(&text).expect("SecRequirementCreateWithString");
     }
 
