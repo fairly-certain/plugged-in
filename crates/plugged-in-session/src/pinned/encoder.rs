@@ -95,6 +95,29 @@ fn poll_abr_and_publish(
         .ok()
 }
 
+/// Decide whether to apply a dynamic `vah265enc` VBR bitrate change.
+///
+/// GStreamer `vah265enc` triggers a full VA-API encoder reconfig + IDR keyframe (~100+ KB on
+/// 1080p desktop) on every `g_object_set("bitrate", ...)`. Under VBR, congestion step-downs and
+/// recovery back up to `initial_kbps` always apply immediately, while probing increases above
+/// `initial_kbps` defer until actual encoded throughput approaches the current VBR ceiling
+/// (`>= 50%` utilized).
+#[cfg(any(target_os = "linux", test))]
+fn should_reconfigure_vaapi_vbr_bitrate(
+    cur_kbps: u32,
+    target_kbps: u32,
+    initial_kbps: u32,
+    actual_1s_kbps: u32,
+) -> bool {
+    if target_kbps == cur_kbps {
+        return false;
+    }
+    if target_kbps < cur_kbps || cur_kbps < initial_kbps {
+        return true;
+    }
+    actual_1s_kbps.saturating_mul(2) >= cur_kbps
+}
+
 /// Dedicated-thread capture + encode loop. Sends `(frame, fec_group, enc_start_us)` so the
 /// async sender can attribute every host stage.
 ///
@@ -476,6 +499,12 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut synth_capture_seq: u64 = 0;
         let mut prev_pw_capture_seq: u64 = 0;
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+        // Rolling 1 s window of actual encoded bytes `(ts_us, wire_bytes)` used to avoid
+        // destructive `vah265enc` VBR ceiling reconfig IDRs when actual rate is far below ceiling.
+        let mut recent_encoded_bytes: std::collections::VecDeque<(u64, usize)> =
+            std::collections::VecDeque::with_capacity(64);
+        let mut recent_encoded_sum: usize = 0;
+        let mut desired_abr_kbps: u32 = initial_bitrate_kbps;
 
         while !stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
@@ -519,17 +548,40 @@ pub(super) fn run_pinned_blocking_encoder(
             let now_us = now_monotonic_us();
             // Record a freshly-encoded frame in `FirstPictureRecovery` BEFORE polling ABR so
             // frame #1's IDR satisfies `initial_emitted` instead of triggering a duplicate IDR on frame #2.
-            if let Some(Ok(ref ef)) = encode_attempt
-                && let Ok(mut g) = abr.lock()
-            {
-                g.note_frame_sent(now_us, ef.frame_id, ef.is_keyframe);
+            if let Some(Ok(ref ef)) = encode_attempt {
+                let wire_bytes = ef.hvcc_payload.len();
+                recent_encoded_bytes.push_back((now_us, wire_bytes));
+                recent_encoded_sum = recent_encoded_sum.saturating_add(wire_bytes);
+                if let Ok(mut g) = abr.lock() {
+                    g.note_frame_sent(now_us, ef.frame_id, ef.is_keyframe);
+                }
             }
+            while let Some(&(ts, bytes)) = recent_encoded_bytes.front() {
+                if now_us.saturating_sub(ts) > 1_000_000 {
+                    recent_encoded_bytes.pop_front();
+                    recent_encoded_sum = recent_encoded_sum.saturating_sub(bytes);
+                } else {
+                    break;
+                }
+            }
+            let actual_1s_kbps = ((recent_encoded_sum as u64).saturating_mul(8) / 1_000)
+                .min(u64::from(u32::MAX)) as u32;
             let is_idle = is_pipewire && encode_attempt.is_none();
             let action = poll_abr_and_publish(&abr, now_us, is_idle, bulk_pressure.as_ref());
             if let Some(act) = action {
                 if let Some(kbps) = act.set_bitrate_kbps {
-                    let _ = encoder.set_bitrate_kbps(kbps);
-                    stats.bitrate_kbps.store(kbps, Ordering::Release);
+                    desired_abr_kbps = kbps;
+                }
+                if should_reconfigure_vaapi_vbr_bitrate(
+                    encoder.current_bitrate_kbps(),
+                    desired_abr_kbps,
+                    initial_bitrate_kbps,
+                    actual_1s_kbps,
+                ) {
+                    let _ = encoder.set_bitrate_kbps(desired_abr_kbps);
+                    stats
+                        .bitrate_kbps
+                        .store(encoder.current_bitrate_kbps(), Ordering::Release);
                 }
                 if act.force_keyframe {
                     let _ = encoder.force_keyframe();
@@ -619,5 +671,26 @@ pub(super) fn run_pinned_blocking_encoder(
             vt_data_rate_limits_mode,
         );
         Err("Host streaming requires macOS or Linux".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_reconfigure_vaapi_vbr_bitrate;
+
+    #[test]
+    fn vaapi_vbr_bitrate_reconfig_guard_allows_cuts_and_recovery_skips_idle_upscale() {
+        // Unchanged bitrate never reconfigures.
+        assert!(!should_reconfigure_vaapi_vbr_bitrate(20_000, 20_000, 20_000, 15_000));
+        // Congestion cuts ALWAYS apply immediately, even at low actual rate.
+        assert!(should_reconfigure_vaapi_vbr_bitrate(20_000, 12_000, 20_000, 500));
+        // Recovery back up toward initial ceiling ALWAYS applies immediately.
+        assert!(should_reconfigure_vaapi_vbr_bitrate(12_000, 18_000, 20_000, 500));
+        // Probing above initial ceiling is skipped when actual VBR rate is far below ceiling (<50%).
+        assert!(!should_reconfigure_vaapi_vbr_bitrate(20_000, 25_000, 20_000, 900));
+        assert!(!should_reconfigure_vaapi_vbr_bitrate(20_000, 35_000, 20_000, 9_999));
+        // Probing above initial ceiling applies as soon as actual rate reaches >= 50% of ceiling.
+        assert!(should_reconfigure_vaapi_vbr_bitrate(20_000, 35_000, 20_000, 10_000));
+        assert!(should_reconfigure_vaapi_vbr_bitrate(20_000, 35_000, 20_000, 18_000));
     }
 }
