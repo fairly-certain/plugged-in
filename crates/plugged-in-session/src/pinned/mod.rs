@@ -16,11 +16,13 @@ mod host;
 mod legs;
 mod viewer;
 
-pub use host::{PinnedHostConfig, PinnedHostStats, run_pinned_host_streamer};
+pub use host::{
+    PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, run_pinned_host_streamer,
+};
 pub use legs::{accept_pinned_leg, dial_pinned_leg, dial_pinned_leg_with_scope_ids};
 pub use viewer::{
-    PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, ViewerEndpointAdvertisement,
-    spawn_pinned_viewer,
+    PinnedViewerBulkStats, PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport,
+    ViewerEndpointAdvertisement, spawn_pinned_viewer,
 };
 
 use std::time::Duration;
@@ -40,6 +42,85 @@ pub(crate) const MAGIC_PIIN: [u8; 4] = *b"PIIN";
 pub(crate) const PINNED_INPUT_WIRE_LEN: usize = 4 + INPUT_EVENT_WIRE_LEN;
 pub(crate) const PINNED_DEADMAN_TIMEOUT_US: u64 = 750_000;
 pub(crate) const PINNED_INJECTOR_INIT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Offer id of the synthetic bulk workload streamed on the `VO` leg's `-10` uni-stream.
+pub const PINNED_BULK_WORKLOAD_OFFER_ID: u64 = 0xB01C_0001;
+/// MIME type of the synthetic bulk workload.
+pub const PINNED_BULK_WORKLOAD_MIME: &str = "application/octet-stream";
+
+/// Streaming chunk size used when hashing the synthetic bulk workload.
+const BULK_WORKLOAD_HASH_CHUNK_BYTES: usize = 64 * 1024;
+/// Seed mixed into every workload word so the pattern is not a bare counter hash.
+const BULK_WORKLOAD_SEED: u64 = 0x5EED_B01C_0001_C0DE;
+
+/// `splitmix64` finaliser: a cheap, well-mixed 64-bit bijection.
+#[inline]
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Little-endian bytes of the workload word covering byte offsets `8 * index .. 8 * index + 8`.
+#[inline]
+fn bulk_workload_word(index: u64) -> [u8; 8] {
+    splitmix64(index ^ BULK_WORKLOAD_SEED).to_le_bytes()
+}
+
+/// Fill `buf` with bytes `offset .. offset + buf.len()` of the deterministic synthetic bulk
+/// workload.
+///
+/// Every byte depends only on its absolute offset, so any chunking yields the same stream. The
+/// pattern is `splitmix64` per 8-byte word (incompressible in practice) and allocates nothing.
+pub fn fill_bulk_workload_chunk(offset: usize, buf: &mut [u8]) {
+    let mut pos = offset as u64;
+    let mut i = 0usize;
+    // Leading bytes up to the next 8-byte boundary.
+    while i < buf.len() && !pos.is_multiple_of(8) {
+        buf[i] = bulk_workload_word(pos / 8)[(pos % 8) as usize];
+        i += 1;
+        pos += 1;
+    }
+    let (words, tail) = buf[i..].as_chunks_mut::<8>();
+    for word in words {
+        *word = bulk_workload_word(pos / 8);
+        pos += 8;
+    }
+    if !tail.is_empty() {
+        let last = bulk_workload_word(pos / 8);
+        tail.copy_from_slice(&last[..tail.len()]);
+    }
+}
+
+/// Lowercase hex encoding of a digest.
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0F)]));
+    }
+    out
+}
+
+/// Lowercase 64-hex SHA-256 of the first `total_bytes` of the synthetic bulk workload, hashed
+/// in 64 KiB streaming chunks (never allocates `total_bytes`).
+#[must_use]
+pub fn expected_bulk_workload_sha256_hex(total_bytes: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; BULK_WORKLOAD_HASH_CHUNK_BYTES.min(total_bytes)];
+    let mut offset = 0usize;
+    while offset < total_bytes {
+        let len = (total_bytes - offset).min(BULK_WORKLOAD_HASH_CHUNK_BYTES);
+        let chunk = &mut buf[..len];
+        fill_bulk_workload_chunk(offset, chunk);
+        hasher.update(&*chunk);
+        offset += len;
+    }
+    hex_lower(&hasher.finalize())
+}
 
 pub(crate) fn encode_pinned_input(ev: &InputEvent) -> Bytes {
     let mut wire = [0u8; PINNED_INPUT_WIRE_LEN];
@@ -70,6 +151,7 @@ pub(crate) fn send_pinned_release_all<S: TransportSession>(session: &S) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plugged_in_transport::{BulkPressureFeed, BulkYieldMode};
     use crate::binding::{BindLegRole, SingleUseBindSlot, generate_session_binding_token, send_bind_proof};
     use crate::{
         CursorUpdate, FramePresentation, HostSourceMode, MAGIC_CLKP, ScreenShareHost, VideoFrame,
@@ -296,6 +378,8 @@ mod tests {
             media_peer: None,
             cursor_owner: None,
             cursor_sampler: None,
+            bulk_pressure_feed: None,
+            bulk_workload: None,
         }
     }
 
@@ -421,6 +505,245 @@ mod tests {
             wait_until(Duration::from_secs(3), || sink.disconnected.load(Ordering::SeqCst)).await,
             "viewer must observe host closing both legs"
         );
+        handle.shutdown();
+    }
+
+    /// SHA-256 of the workload produced with an arbitrary chunk size (independent of the
+    /// helper's own 64 KiB streaming).
+    fn workload_sha256_with_chunk(total: usize, chunk: usize) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; chunk];
+        let mut offset = 0;
+        while offset < total {
+            let len = chunk.min(total - offset);
+            fill_bulk_workload_chunk(offset, &mut buf[..len]);
+            hasher.update(&buf[..len]);
+            offset += len;
+        }
+        hex_lower(&hasher.finalize())
+    }
+
+    #[test]
+    fn bulk_workload_is_deterministic_across_chunk_sizes() {
+        // Odd total so the final word is partial; odd chunk sizes hit unaligned offsets.
+        let total = 4 * 1024 * 1024 + 13;
+        let expected = expected_bulk_workload_sha256_hex(total);
+        assert_eq!(expected.len(), 64);
+        assert!(expected.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        for chunk in [1_021, 16 * 1024, 64 * 1024, 64 * 1024 + 7, 1024 * 1024] {
+            assert_eq!(workload_sha256_with_chunk(total, chunk), expected, "chunk={chunk}");
+        }
+        assert_eq!(expected_bulk_workload_sha256_hex(total), expected, "repeatable");
+        assert_ne!(expected_bulk_workload_sha256_hex(total - 1), expected);
+
+        // Unaligned fills match the aligned stream byte-for-byte.
+        let mut whole = vec![0u8; 4096];
+        fill_bulk_workload_chunk(0, &mut whole);
+        for (start, end) in [(0, 1), (3, 11), (5, 4096), (7, 8), (8, 4093)] {
+            let mut part = vec![0u8; end - start];
+            fill_bulk_workload_chunk(start, &mut part);
+            assert_eq!(part, whole[start..end], "range {start}..{end}");
+        }
+        // Non-trivial: no long runs of identical bytes, and a spread of byte values.
+        assert!(whole.windows(8).all(|w| w.iter().any(|&b| b != w[0])));
+        let distinct: BTreeSet<u8> = whole.iter().copied().collect();
+        assert!(distinct.len() > 200, "distinct byte values: {}", distinct.len());
+        // Empty inputs are harmless.
+        fill_bulk_workload_chunk(17, &mut []);
+        assert_eq!(
+            expected_bulk_workload_sha256_hex(0),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pinned_bulk_workload_streams_concurrently_with_video_and_verifies_digest() {
+        const PAYLOAD: usize = 4 * 1024 * 1024;
+        let (transport, advert) =
+            PinnedViewerTransport::bind_for_direction(LOOPBACK, ScreenDialDirection::ViewerDialsHost)
+                .expect("bind viewer legs");
+        let (host_ctrl, host_media) =
+            bind_host_listeners(advert.control_node_id, advert.media_node_id);
+        let host_ctrl_addr = host_ctrl.local_addr().expect("ctrl addr");
+        let host_media_addr = host_media.local_addr().expect("media addr");
+        let (host_ctrl_id, host_media_id) = (host_ctrl.node_id(), host_media.node_id());
+        let token = generate_session_binding_token().expect("token");
+        let sid = "scr-bulk-workload";
+        let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+
+        let stats = Arc::new(PinnedHostStats::new());
+        let feed = BulkPressureFeed::new();
+        let injector = Arc::new(Mutex::new(InjectorState::default()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let host_task = {
+            let (slot, stats, feed) = (Arc::clone(&slot), Arc::clone(&stats), feed.clone());
+            tokio::spawn(async move {
+                let (cs, ms) = accept_both(&host_ctrl, &host_media, &slot).await;
+                let cfg = host_cfg(cs, ms, ScreenPermission::ViewOnly, injector, shutdown_rx, stats)
+                    .with_bulk_pressure_feed(feed)
+                    .with_bulk_workload(PinnedBulkWorkloadConfig::new(
+                        PAYLOAD,
+                        BulkYieldMode::Enabled,
+                    ));
+                let res = run_pinned_host_streamer(cfg).await;
+                host_ctrl.close();
+                host_media.close();
+                res
+            })
+        };
+
+        let g = grant(
+            sid,
+            &token,
+            ScreenDialDirection::ViewerDialsHost,
+            ScreenPermission::ViewOnly,
+            host_ctrl_id,
+            host_media_id,
+            vec![lan(host_ctrl_addr)],
+            vec![lan(host_media_addr)],
+        );
+        let viewer_bulk = Arc::new(PinnedViewerBulkStats::new());
+        let cfg = PinnedViewerConfig::from_grant(&g, transport)
+            .expect("config from grant")
+            .with_decoder_factory(Arc::new(NullDecoderFactory))
+            .with_bulk_receiver(PAYLOAD, Arc::clone(&viewer_bulk));
+        let sink = PinnedUnitSink::new();
+        let handle = spawn_pinned_viewer(cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
+
+        assert!(
+            wait_until(Duration::from_secs(20), || viewer_bulk.completed()).await,
+            "viewer bulk receive must finish: host_sent={} viewer_bytes={}",
+            stats.bulk_bytes_sent(),
+            viewer_bulk.bytes_completed()
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                stats.bulk_completed() && sink.frames.load(Ordering::SeqCst) >= 1
+            })
+            .await,
+            "host bulk_completed={} frames={}",
+            stats.bulk_completed(),
+            sink.frames.load(Ordering::SeqCst)
+        );
+
+        // Host side: full payload, adaptive yielding on, transfer summary published.
+        assert_eq!(stats.bulk_target_bytes(), PAYLOAD as u64);
+        assert_eq!(stats.bulk_bytes_sent(), PAYLOAD as u64);
+        assert!(stats.bulk_yielding_enabled());
+        assert!(stats.bulk_chunks_sent() >= (PAYLOAD / (64 * 1024)) as u64);
+        assert!(stats.bulk_duration_us() > 0);
+        assert!(stats.bulk_total_yield_us() >= stats.bulk_yield_events().min(1));
+        assert!(stats.frames_sent() > 0, "video must flow alongside the bulk stream");
+
+        // Viewer side: exact length and digest, streamed (never buffered whole).
+        assert_eq!(viewer_bulk.target_bytes(), PAYLOAD as u64);
+        assert_eq!(viewer_bulk.bytes_completed(), viewer_bulk.target_bytes());
+        assert!(viewer_bulk.digest_ok());
+        assert!(viewer_bulk.duration_us() > 0);
+        assert_eq!(
+            viewer_bulk.received_sha256().as_deref(),
+            Some(expected_bulk_workload_sha256_hex(PAYLOAD).as_str())
+        );
+
+        // The host bridged live paired-media state into the caller-supplied feed.
+        let snap = feed.snapshot_now(Duration::from_secs(5));
+        assert!(snap.updated_at_us > 0, "feed must receive pressure updates");
+
+        let _ = shutdown_tx.send(true);
+        let host_res = tokio::time::timeout(Duration::from_secs(3), host_task)
+            .await
+            .expect("host exit timeout")
+            .expect("host join");
+        assert!(host_res.is_ok(), "host exited with error: {host_res:?}");
+        assert!(
+            wait_until(Duration::from_secs(3), || sink.disconnected.load(Ordering::SeqCst)).await,
+            "viewer must observe host closing both legs"
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pinned_bulk_workload_is_cancelled_by_host_shutdown() {
+        // Large enough that it cannot finish before shutdown under default yielding.
+        const PAYLOAD: usize = 32 * 1024 * 1024;
+        let (transport, advert) =
+            PinnedViewerTransport::bind_for_direction(LOOPBACK, ScreenDialDirection::ViewerDialsHost)
+                .expect("bind viewer legs");
+        let (host_ctrl, host_media) =
+            bind_host_listeners(advert.control_node_id, advert.media_node_id);
+        let host_ctrl_addr = host_ctrl.local_addr().expect("ctrl addr");
+        let host_media_addr = host_media.local_addr().expect("media addr");
+        let (host_ctrl_id, host_media_id) = (host_ctrl.node_id(), host_media.node_id());
+        let token = generate_session_binding_token().expect("token");
+        let sid = "scr-bulk-cancel";
+        let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+
+        let stats = Arc::new(PinnedHostStats::new());
+        let injector = Arc::new(Mutex::new(InjectorState::default()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let host_task = {
+            let (slot, stats) = (Arc::clone(&slot), Arc::clone(&stats));
+            tokio::spawn(async move {
+                let (cs, ms) = accept_both(&host_ctrl, &host_media, &slot).await;
+                // No caller feed: the host must create a private per-session one.
+                let cfg = host_cfg(cs, ms, ScreenPermission::ViewOnly, injector, shutdown_rx, stats)
+                    .with_bulk_workload(PinnedBulkWorkloadConfig::new(
+                        PAYLOAD,
+                        BulkYieldMode::Enabled,
+                    ));
+                let res = run_pinned_host_streamer(cfg).await;
+                host_ctrl.close();
+                host_media.close();
+                res
+            })
+        };
+
+        let g = grant(
+            sid,
+            &token,
+            ScreenDialDirection::ViewerDialsHost,
+            ScreenPermission::ViewOnly,
+            host_ctrl_id,
+            host_media_id,
+            vec![lan(host_ctrl_addr)],
+            vec![lan(host_media_addr)],
+        );
+        let viewer_bulk = Arc::new(PinnedViewerBulkStats::new());
+        let cfg = PinnedViewerConfig::from_grant(&g, transport)
+            .expect("config from grant")
+            .with_decoder_factory(Arc::new(NullDecoderFactory))
+            .with_bulk_receiver(PAYLOAD, Arc::clone(&viewer_bulk));
+        let sink = PinnedUnitSink::new();
+        let handle = spawn_pinned_viewer(cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
+
+        assert!(
+            wait_until(Duration::from_secs(8), || viewer_bulk.bytes_completed() > 0).await,
+            "bulk stream must start after viewer activity"
+        );
+        assert_eq!(stats.bulk_target_bytes(), PAYLOAD as u64);
+        let stop_started = Instant::now();
+        let _ = shutdown_tx.send(true);
+        let host_res = tokio::time::timeout(Duration::from_secs(3), host_task)
+            .await
+            .expect("host exit timeout")
+            .expect("host join");
+        assert!(host_res.is_ok(), "host exited with error: {host_res:?}");
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(2),
+            "shutdown must cancel the bulk transfer promptly: {:?}",
+            stop_started.elapsed()
+        );
+        if !stats.bulk_completed() {
+            // Cancelled mid-transfer: the viewer never reports a completed or verified payload.
+            assert!(
+                wait_until(Duration::from_secs(3), || sink.disconnected.load(Ordering::SeqCst))
+                    .await
+            );
+            assert!(!viewer_bulk.completed());
+            assert!(!viewer_bulk.digest_ok());
+            assert!(viewer_bulk.bytes_completed() < PAYLOAD as u64);
+        }
         handle.shutdown();
     }
 

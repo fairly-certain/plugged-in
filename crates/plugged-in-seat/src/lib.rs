@@ -1744,6 +1744,8 @@ impl SeatService {
                     media_peer: Some(media_handle),
                     cursor_owner: None,
                     cursor_sampler: None,
+                    bulk_pressure_feed: None,
+                    bulk_workload: None,
                 })
                 .await;
                 if let Err(err) = res {

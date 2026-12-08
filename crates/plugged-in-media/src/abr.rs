@@ -385,6 +385,16 @@ impl LiveVideoAbr {
         self.keyframe_latched
     }
 
+    /// `true` while the ABR is inside a stress window (read-only, for bulk yield pressure).
+    pub fn is_stressed(&self, now_us: u64) -> bool {
+        self.inner.is_stressed(now_us)
+    }
+
+    /// Smoothed queueing-delay estimate in milliseconds (read-only, for bulk yield pressure).
+    pub fn ema_queue_ms(&self) -> f64 {
+        self.inner.ema_queue_ms()
+    }
+
     /// Explicit network path switch: re-anchor `min_rtt` on the new path (see
     /// [`VirtualAbrV4::on_path_switch`]), drop old-path RTT samples and cliff/false-alarm
     /// state, and open a 250 ms grace window against transient rebind jitter. Keeps the

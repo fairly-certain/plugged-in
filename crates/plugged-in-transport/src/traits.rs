@@ -12,6 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use plugged_in_protocol::{ControlMessage, InputEvent, NetworkPath};
 
+use crate::bulk::{BulkTransferStats, PerPathBulkYielder};
 use crate::quic::{NodeId, PathKind, SessionRole, TransportError};
 
 /// Per-path congestion, RTT, loss, and MTU metrics snapshot.
@@ -111,6 +112,21 @@ pub trait TransportSession: Clone + Send + Sync + 'static {
         mime_type: &'a str,
         data: &'a [u8],
     ) -> impl Future<Output = Result<(), TransportError>> + Send + 'a;
+
+    /// Send a low-priority bulk clipboard payload in adaptive chunks paced by a strictly
+    /// per-session [`PerPathBulkYielder`].
+    ///
+    /// Uses the same wire format as [`TransportSession::send_clipboard_bulk`], so receivers
+    /// need no changes. Before each chunk the yielder picks the chunk size and an optional
+    /// yield from this session's live [`TransportStats`], datagram send headroom, and the
+    /// yielder's attached `BulkPressureFeed`.
+    fn send_clipboard_bulk_paced<'a>(
+        &'a self,
+        offer_id: u64,
+        mime_type: &'a str,
+        data: &'a [u8],
+        yielder: &'a mut PerPathBulkYielder,
+    ) -> impl Future<Output = Result<BulkTransferStats, TransportError>> + Send + 'a;
 
     /// Receive a low-priority bulk clipboard payload.
     fn recv_clipboard_bulk(

@@ -24,5 +24,8 @@ rtrb = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
+[dev-dependencies]
+sha2.workspace = true
+
 [lints]
 workspace = true

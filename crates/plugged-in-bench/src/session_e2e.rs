@@ -39,8 +39,9 @@ use plugged_in_protocol::{
 };
 use plugged_in_session::telemetry::{TraceEvent, TraceEventKind, TraceRole};
 use plugged_in_session::{
-    BindLegRole, CursorUpdate, FramePresentation, HostSourceMode, PINNED_VIEWER_DIAL_DEADLINE,
-    PinnedHostConfig, PinnedHostStats, PinnedViewerConfig, PinnedViewerHandle,
+    BindLegRole, BulkYieldMode, CursorUpdate, FramePresentation, HostSourceMode,
+    PINNED_VIEWER_DIAL_DEADLINE, PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats,
+    PinnedViewerBulkStats, PinnedViewerConfig, PinnedViewerHandle,
     PinnedViewerTransport, ScreenShareHandle, ScreenShareHost, SessionCommand, SessionConfig,
     SessionStats, SingleUseBindSlot, StaticPeerDirectory, TelemetryHub, accept_pinned_leg,
     dial_pinned_leg, generate_session_binding_token, run_pinned_host_streamer,
@@ -63,6 +64,8 @@ Usage: plugged-in-bench session-e2e --role <host|viewer|loopback>
   [--session-id <str>] [--binding-token <32-hex>]
   [--readback-mode <final_frame_only|periodic_golden|off>]
   [--hover-interval-ms <N>] [--hover-timeout-ms <ms>]
+  Concurrent bulk clipboard workload over the VO leg (W3-05, pinned only):
+  [--bulk-paste-mib <0..=32>] [--bulk-yielding <on|off>]
   Pinned remote rendezvous: each role prints one `PINNED_READY {json}` line on stdout; the
   pinned viewer then reads one `ViewerSessionGrant` JSON line from stdin.";
 
@@ -90,6 +93,15 @@ const HOVER_FINAL_SETTLE: Duration = Duration::from_millis(300);
 const FINAL_ECHO_WAIT: Duration = Duration::from_millis(250);
 const GOLDEN_WAIT: Duration = Duration::from_millis(600);
 const HOST_DISCONNECT_WAIT: Duration = Duration::from_secs(4);
+/// Largest `--bulk-paste-mib` (32 MiB = `MAX_CLIPBOARD_PAYLOAD_BYTES`).
+const MAX_BULK_PASTE_MIB: u32 = 32;
+/// Bounded grace for the bulk workload to finish after the timed workload ends
+/// (host role and in-process loopback).
+const BULK_COMPLETION_GRACE: Duration = Duration::from_secs(15);
+/// Viewer-side bounded wait for the bulk receiver to finish hashing before shutdown.
+const BULK_VIEWER_COMPLETION_WAIT: Duration = Duration::from_secs(20);
+/// Extra host-side linger after bulk completion so the viewer hashes the final bytes.
+const BULK_VIEWER_HASH_LINGER: Duration = Duration::from_millis(250);
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// Execution role for `plugged-in-bench session-e2e`.
@@ -193,6 +205,10 @@ pub struct SessionE2eConfig {
     pub readback_mode: ReadbackMode,
     pub hover_interval_ms: u32,
     pub hover_timeout_ms: f64,
+    /// Concurrent synthetic bulk clipboard workload size in MiB (`0` = off, max 32).
+    pub bulk_paste_mib: u32,
+    /// Per-path bulk yielding controller toggle (`--bulk-yielding on|off`).
+    pub bulk_yielding: bool,
 }
 
 fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str, hint: &str) -> Result<&'a str, String> {
@@ -241,6 +257,8 @@ impl SessionE2eConfig {
             readback_mode: ReadbackMode::FinalFrameOnly,
             hover_interval_ms: DEFAULT_HOVER_INTERVAL_MS,
             hover_timeout_ms: oracles::DEFAULT_HOVER_TIMEOUT_MS,
+            bulk_paste_mib: 0,
+            bulk_yielding: true,
         }
     }
 
@@ -428,6 +446,30 @@ impl SessionE2eConfig {
                     }
                     cfg.hover_timeout_ms = parsed;
                 }
+                "--bulk-paste-mib" => {
+                    let val = take_value(args, &mut i, "--bulk-paste-mib", "an integer 0..=32")?;
+                    let parsed: u32 = val
+                        .parse()
+                        .map_err(|_| format!("invalid --bulk-paste-mib '{val}' (expected 0..=32)"))?;
+                    if parsed > MAX_BULK_PASTE_MIB {
+                        return Err(format!(
+                            "--bulk-paste-mib {parsed} exceeds the {MAX_BULK_PASTE_MIB} MiB clipboard cap"
+                        ));
+                    }
+                    cfg.bulk_paste_mib = parsed;
+                }
+                "--bulk-yielding" => {
+                    let val = take_value(args, &mut i, "--bulk-yielding", "on|off")?;
+                    cfg.bulk_yielding = match val {
+                        "on" => true,
+                        "off" => false,
+                        other => {
+                            return Err(format!(
+                                "invalid --bulk-yielding '{other}' (expected on or off)"
+                            ));
+                        }
+                    };
+                }
                 other => {
                     return Err(format!("unknown flag '{other}'\n{USAGE}"));
                 }
@@ -516,6 +558,33 @@ impl SessionE2eConfig {
     #[must_use]
     fn wants_gpu_readback(&self) -> bool {
         self.readback_mode != ReadbackMode::Off && !self.use_null_decoder()
+    }
+
+    /// Bulk workload size in bytes (`0` = disabled).
+    #[must_use]
+    pub fn bulk_target_bytes(&self) -> usize {
+        self.bulk_paste_mib as usize * 1024 * 1024
+    }
+
+    /// Bulk yielding controller mode for the host's per-session yielder.
+    #[must_use]
+    pub const fn bulk_yield_mode(&self) -> BulkYieldMode {
+        if self.bulk_yielding {
+            BulkYieldMode::Enabled
+        } else {
+            BulkYieldMode::Disabled
+        }
+    }
+
+    /// Host bulk workload config, or `None` when `--bulk-paste-mib 0`.
+    #[must_use]
+    fn bulk_workload_config(&self) -> Option<PinnedBulkWorkloadConfig> {
+        let bytes = self.bulk_target_bytes();
+        (bytes > 0).then(|| PinnedBulkWorkloadConfig::new(bytes, self.bulk_yield_mode()))
+    }
+
+    const fn bulk_yielding_slug(&self) -> &'static str {
+        if self.bulk_yielding { "on" } else { "off" }
     }
 }
 
@@ -1405,6 +1474,7 @@ fn emit_viewer_session_meta(
     tele: &TelemetryHub,
     cfg: &SessionE2eConfig,
     sink: &HeadlessSessionSink,
+    bulk: &PinnedViewerBulkStats,
     timing: &MetaTiming,
 ) {
     let mut ev = session_meta_event(cfg, TraceRole::Viewer, timing)
@@ -1432,14 +1502,77 @@ fn emit_viewer_session_meta(
     if let Some(err) = sink.readback_error.lock().ok().and_then(|g| g.clone()) {
         ev = ev.with_tag("readback_error", err);
     }
+    if cfg.bulk_target_bytes() > 0 {
+        ev = with_bulk_common_tags(ev, cfg, bulk.completed())
+            .with_tag("bulk_digest_ok", bulk.digest_ok().to_string())
+            .with_counter("bulk_bytes_completed", bulk.bytes_completed())
+            .with_counter("bulk_duration_ms", bulk.duration_us() / 1_000);
+        if let Some(sha) = bulk.received_sha256() {
+            ev = ev.with_tag("bulk_sha256", sha);
+        }
+    }
     tele.emit_trace_event(ev);
 }
 
-fn emit_host_session_meta(tele: &TelemetryHub, cfg: &SessionE2eConfig, timing: &MetaTiming) {
-    tele.emit_trace_event(
-        session_meta_event(cfg, TraceRole::Host, timing)
-            .with_tag("host_thermal", oracles::probe_local_thermal_state()),
-    );
+/// Tags + target counter shared by host and viewer bulk `SessionMeta`.
+fn with_bulk_common_tags(ev: TraceEvent, cfg: &SessionE2eConfig, completed: bool) -> TraceEvent {
+    ev.with_tag("bulk_paste_mib", cfg.bulk_paste_mib.to_string())
+        .with_tag("bulk_yielding", cfg.bulk_yielding_slug())
+        .with_tag("bulk_completed", completed.to_string())
+        .with_counter("bulk_target_bytes", cfg.bulk_target_bytes() as u64)
+}
+
+fn emit_host_session_meta(
+    tele: &TelemetryHub,
+    cfg: &SessionE2eConfig,
+    stats: &PinnedHostStats,
+    timing: &MetaTiming,
+) {
+    let mut ev = session_meta_event(cfg, TraceRole::Host, timing)
+        .with_tag("host_thermal", oracles::probe_local_thermal_state());
+    if cfg.bulk_target_bytes() > 0 {
+        ev = with_bulk_common_tags(ev, cfg, stats.bulk_completed())
+            .with_counter("bulk_bytes_sent", stats.bulk_bytes_sent())
+            .with_counter("bulk_duration_ms", stats.bulk_duration_us() / 1_000)
+            .with_counter("bulk_yield_events", stats.bulk_yield_events())
+            .with_counter("bulk_total_yield_ms", stats.bulk_total_yield_us() / 1_000)
+            .with_counter("bulk_chunks_sent", stats.bulk_chunks_sent());
+    }
+    tele.emit_trace_event(ev);
+}
+
+/// Host bulk summary fragment for the role summary line (empty when bulk is off).
+fn host_bulk_summary(cfg: &SessionE2eConfig, stats: &PinnedHostStats) -> String {
+    if cfg.bulk_target_bytes() == 0 {
+        return String::new();
+    }
+    format!(
+        ", bulk_paste_mib={}, bulk_yielding={}, bulk_completed={}, bulk_bytes_sent={}, bulk_duration_ms={}, bulk_yield_events={}, bulk_total_yield_ms={}, bulk_chunks_sent={}",
+        cfg.bulk_paste_mib,
+        cfg.bulk_yielding_slug(),
+        stats.bulk_completed(),
+        stats.bulk_bytes_sent(),
+        stats.bulk_duration_us() / 1_000,
+        stats.bulk_yield_events(),
+        stats.bulk_total_yield_us() / 1_000,
+        stats.bulk_chunks_sent(),
+    )
+}
+
+/// Viewer bulk summary fragment for the role summary line (empty when bulk is off).
+fn viewer_bulk_summary(cfg: &SessionE2eConfig, bulk: &PinnedViewerBulkStats) -> String {
+    if cfg.bulk_target_bytes() == 0 {
+        return String::new();
+    }
+    format!(
+        ", bulk_paste_mib={}, bulk_yielding={}, bulk_completed={}, bulk_digest_ok={}, bulk_bytes_completed={}, bulk_duration_ms={}",
+        cfg.bulk_paste_mib,
+        cfg.bulk_yielding_slug(),
+        bulk.completed(),
+        bulk.digest_ok(),
+        bulk.bytes_completed(),
+        bulk.duration_us() / 1_000,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1460,10 +1593,14 @@ fn launch_pinned_viewer(
     transport: PinnedViewerTransport,
     tele: &Arc<TelemetryHub>,
     sink: &Arc<HeadlessSessionSink>,
+    bulk: &Arc<PinnedViewerBulkStats>,
 ) -> Result<PinnedViewerHandle, String> {
     let mut vcfg = PinnedViewerConfig::from_grant(grant, transport)?.with_telemetry(Arc::clone(tele));
     if cfg.use_null_decoder() {
         vcfg = vcfg.with_decoder_factory(Arc::new(NullDecoderFactory));
+    }
+    if cfg.bulk_target_bytes() > 0 {
+        vcfg = vcfg.with_bulk_receiver(cfg.bulk_target_bytes(), Arc::clone(bulk));
     }
     let handle = spawn_pinned_viewer(vcfg, Arc::clone(sink) as Arc<dyn ScreenShareHost>);
     sink.bind_pinned_handle(handle.clone());
@@ -1522,14 +1659,22 @@ fn drive_pinned_viewer_phase(
 
 /// Shut the pinned viewer down after the host finished, emit viewer `SessionMeta`, dump the
 /// flight recorder, and close the trace hub.
+#[allow(clippy::too_many_arguments)]
 fn finish_pinned_viewer(
     cfg: &SessionE2eConfig,
     sink: &HeadlessSessionSink,
     handle: &PinnedViewerHandle,
+    bulk: &PinnedViewerBulkStats,
     tele: Arc<TelemetryHub>,
     phase: &PinnedViewerPhase,
     flight_path: Option<&Path>,
 ) -> Result<(), String> {
+    if cfg.bulk_target_bytes() > 0 && !bulk.completed() {
+        // Let the bulk receiver finish hashing before tearing the session down.
+        wait_until(BULK_VIEWER_COMPLETION_WAIT, || {
+            bulk.completed() || sink.disconnected.load(Ordering::SeqCst)
+        });
+    }
     wait_until(HOST_DISCONNECT_WAIT, || sink.disconnected.load(Ordering::SeqCst));
     handle.shutdown();
     wait_until(Duration::from_secs(2), || sink.disconnected.load(Ordering::SeqCst));
@@ -1539,6 +1684,7 @@ fn finish_pinned_viewer(
         &tele,
         cfg,
         sink,
+        bulk,
         &MetaTiming {
             handshake_ms: phase.handshake_ms,
             time_to_first_frame_ms: phase.time_to_first_frame_ms,
@@ -1563,6 +1709,7 @@ fn pinned_host_config(
     telemetry: Arc<TelemetryHub>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     stats: Arc<PinnedHostStats>,
+    bulk_workload: Option<PinnedBulkWorkloadConfig>,
 ) -> PinnedHostConfig {
     PinnedHostConfig {
         control_session,
@@ -1582,6 +1729,9 @@ fn pinned_host_config(
         media_peer: None,
         cursor_owner: None,
         cursor_sampler: None,
+        // `None`: the streamer creates a strictly per-session feed fed by its own ABR + stats.
+        bulk_pressure_feed: None,
+        bulk_workload,
     }
 }
 
@@ -1790,6 +1940,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         let tele = Arc::clone(&host_tele);
         let stats = Arc::clone(&stats);
         let (sid, tok, source) = (session_id.clone(), token.clone(), cfg.source);
+        let bulk_workload = cfg.bulk_workload_config();
         let peer_ctrl = (advert.control_node_id, Some(advert.control_addr));
         let peer_media = (advert.media_node_id, Some(advert.media_addr));
         rt.spawn(async move {
@@ -1813,6 +1964,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
                     tele,
                     shutdown_rx,
                     stats,
+                    bulk_workload,
                 ))
                 .await
             }
@@ -1840,7 +1992,8 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         expires_at_unix_s: future_unix_s(120),
     };
     let handshake_start_us = now_monotonic_us();
-    let handle = launch_pinned_viewer(cfg, &grant, transport, &viewer_tele, &sink)?;
+    let viewer_bulk_stats = Arc::new(PinnedViewerBulkStats::default());
+    let handle = launch_pinned_viewer(cfg, &grant, transport, &viewer_tele, &sink, &viewer_bulk_stats)?;
     let phase = drive_pinned_viewer_phase(
         cfg,
         &sink,
@@ -1849,6 +2002,16 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         handshake_start_us,
         cfg.duration_s,
     );
+    // Hover stimuli, settle and golden frame are done: give the bulk workload a bounded
+    // window to finish on both ends before the host stops.
+    if phase.is_ok()
+        && cfg.bulk_target_bytes() > 0
+        && !(viewer_bulk_stats.completed() && stats.bulk_completed())
+    {
+        wait_until(BULK_COMPLETION_GRACE, || {
+            viewer_bulk_stats.completed() && stats.bulk_completed()
+        });
+    }
 
     // Host stops FIRST: it flushes and closes both legs so the viewer sees a clean EOF.
     let _ = shutdown_tx.send(true);
@@ -1864,6 +2027,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         cfg,
         &sink,
         &handle,
+        &viewer_bulk_stats,
         viewer_tele,
         &phase_value,
         viewer_flight_tmp.as_deref(),
@@ -1871,6 +2035,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
     emit_host_session_meta(
         &host_tele,
         cfg,
+        &stats,
         &MetaTiming {
             handshake_ms: phase_value.handshake_ms,
             time_to_first_frame_ms: phase_value.time_to_first_frame_ms,
@@ -2146,6 +2311,7 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         Arc::clone(&tele),
         shutdown_rx,
         Arc::clone(&stats),
+        cfg.bulk_workload_config(),
     )));
 
     let started = wait_until(Duration::from_secs(30), || {
@@ -2156,6 +2322,15 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         let stream_until = Instant::now() + Duration::from_secs(cfg.duration_s);
         while Instant::now() < stream_until && !task.is_finished() {
             std::thread::sleep(Duration::from_millis(25));
+        }
+        if cfg.bulk_target_bytes() > 0 && !stats.bulk_completed() && !task.is_finished() {
+            wait_until(BULK_COMPLETION_GRACE, || {
+                stats.bulk_completed() || task.is_finished()
+            });
+            if stats.bulk_completed() {
+                // Let the viewer finish hashing the final bytes before the host stops.
+                std::thread::sleep(BULK_VIEWER_HASH_LINGER);
+            }
         }
     }
     let _ = shutdown_tx.send(true);
@@ -2170,6 +2345,7 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     emit_host_session_meta(
         &tele,
         cfg,
+        &stats,
         &MetaTiming {
             handshake_ms,
             time_to_first_frame_ms: ttff_ms,
@@ -2184,11 +2360,12 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     close_telemetry_hub(tele, "host");
 
     println!(
-        "session-e2e [host --pinned] summary: frames_sent={}, injected_inputs={}, oversized_drops={}, bitrate_kbps={}, handshake_ms={handshake_ms:.1}",
+        "session-e2e [host --pinned] summary: frames_sent={}, injected_inputs={}, oversized_drops={}, bitrate_kbps={}, handshake_ms={handshake_ms:.1}{}",
         stats.frames_sent(),
         stats.injected_events(),
         stats.oversized_datagram_drops(),
         stats.bitrate_kbps(),
+        host_bulk_summary(cfg, &stats),
     );
     if let Some(ref p) = cfg.trace_out {
         println!("  trace_out:  {}", p.display());
@@ -2238,19 +2415,28 @@ fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         cfg.use_null_decoder()
     );
     let handshake_start_us = now_monotonic_us();
-    let handle = launch_pinned_viewer(cfg, &grant, transport, &tele, &sink)?;
+    let viewer_bulk_stats = Arc::new(PinnedViewerBulkStats::default());
+    let handle = launch_pinned_viewer(cfg, &grant, transport, &tele, &sink, &viewer_bulk_stats)?;
     // Leave a clean tail while the host is still streaming for hover settle + golden frame.
     let workload_dur = cfg.duration_s.saturating_sub(1).max(1);
     let phase = drive_pinned_viewer_phase(cfg, &sink, &handle, &tele, handshake_start_us, workload_dur);
     let phase_value = phase.as_ref().copied().unwrap_or_default();
-    let finish = finish_pinned_viewer(cfg, &sink, &handle, tele, &phase_value, cfg.flight_out.as_deref());
+    let finish = finish_pinned_viewer(
+        cfg,
+        &sink,
+        &handle,
+        &viewer_bulk_stats,
+        tele,
+        &phase_value,
+        cfg.flight_out.as_deref(),
+    );
     drop(handle);
 
     let fps = f64::from_bits(sink.last_fps_bits.load(Ordering::Relaxed));
     let mbps = f64::from_bits(sink.last_mbps_bits.load(Ordering::Relaxed));
     let rtt_ms = f64::from_bits(sink.last_rtt_bits.load(Ordering::Relaxed));
     println!(
-        "session-e2e [viewer --pinned] summary: frames_rx={}, frames_presented={}, drops={}, inputs_sent={}, hover_stimuli={}, echoed_seq={}, handshake_ms={:.1}, ttff_ms={:.1}, readback_overhead_us={}, visual_psnr_db={}, fps={fps:.1}, mbps={mbps:.2}, rtt={rtt_ms:.2}ms",
+        "session-e2e [viewer --pinned] summary: frames_rx={}, frames_presented={}, drops={}, inputs_sent={}, hover_stimuli={}, echoed_seq={}, handshake_ms={:.1}, ttff_ms={:.1}, readback_overhead_us={}, visual_psnr_db={}, fps={fps:.1}, mbps={mbps:.2}, rtt={rtt_ms:.2}ms{}",
         sink.frames_received.load(Ordering::Relaxed),
         sink.frames_presented.load(Ordering::Relaxed),
         sink.drops.load(Ordering::Relaxed),
@@ -2262,6 +2448,7 @@ fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         sink.readback_overhead_us.load(Ordering::Relaxed),
         sink.visual_score()
             .map_or_else(|| "n/a".to_owned(), |v| format!("{:.2}", v.psnr_db)),
+        viewer_bulk_summary(cfg, &viewer_bulk_stats),
     );
     if let Some(ref p) = cfg.trace_out {
         println!("  trace_out:  {}", p.display());
@@ -2775,6 +2962,82 @@ mod tests {
     #[test]
     fn session_e2e_pinned_host_dials_viewer_loopback_passes_hover_and_zero_gaps() {
         assert_pinned_hover_loopback(ScreenDialDirection::HostDialsViewer);
+    }
+
+    #[test]
+    fn session_e2e_cli_parsing_bulk_flags() {
+        let base = SessionE2eConfig::parse(&to_args(&["--role", "loopback"])).expect("defaults");
+        assert_eq!(base.bulk_paste_mib, 0);
+        assert_eq!(base.bulk_target_bytes(), 0);
+        assert!(base.bulk_yielding);
+        assert_eq!(base.bulk_yield_mode(), BulkYieldMode::Enabled);
+        assert!(base.bulk_workload_config().is_none());
+
+        let zero = SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-paste-mib", "0"]))
+            .expect("0 MiB");
+        assert_eq!(zero.bulk_target_bytes(), 0);
+
+        let max = SessionE2eConfig::parse(&to_args(&[
+            "--role",
+            "loopback",
+            "--bulk-paste-mib",
+            "32",
+            "--bulk-yielding",
+            "off",
+        ]))
+        .expect("32 MiB, yielding off");
+        assert_eq!(max.bulk_paste_mib, 32);
+        assert_eq!(max.bulk_target_bytes(), 33_554_432);
+        assert!(!max.bulk_yielding);
+        assert_eq!(max.bulk_yield_mode(), BulkYieldMode::Disabled);
+        assert_eq!(
+            max.bulk_workload_config(),
+            Some(PinnedBulkWorkloadConfig::new(33_554_432, BulkYieldMode::Disabled))
+        );
+
+        let on = SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-yielding", "on"]))
+            .expect("yielding on");
+        assert_eq!(on.bulk_yield_mode(), BulkYieldMode::Enabled);
+
+        let too_big = SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-paste-mib", "33"]))
+            .expect_err("33 MiB exceeds the cap");
+        assert!(too_big.contains("32 MiB"), "{too_big}");
+        for bad in [["--bulk-paste-mib", "-1"], ["--bulk-paste-mib", "lots"], ["--bulk-yielding", "maybe"]] {
+            assert!(
+                SessionE2eConfig::parse(&to_args(&["--role", "loopback", bad[0], bad[1]])).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert!(SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-yielding"])).is_err());
+    }
+
+    #[test]
+    fn pinned_loopback_32mib_bulk_with_hover_to_highlight() {
+        const TARGET: u64 = 32 * 1024 * 1024;
+        let cfg = SessionE2eConfig {
+            pinned: true,
+            workload: HOVER_WORKLOAD.to_owned(),
+            duration_s: 3,
+            null_decoder: true,
+            readback_mode: ReadbackMode::Off,
+            bulk_paste_mib: 32,
+            bulk_yielding: true,
+            ..SessionE2eConfig::new(SessionRoleMode::Loopback)
+        };
+        assert_eq!(cfg.bulk_yield_mode(), BulkYieldMode::Enabled);
+        let outcome = run_loopback(&cfg).expect("pinned 32 MiB bulk loopback");
+        let sc = &outcome.scorecard;
+        let hover = sc.hover_oracle.as_ref().expect("hover oracle report");
+        assert!(hover.stimuli_sent >= 5, "{hover:?}");
+        assert_eq!(hover.wrong_matches, 0, "{hover:?}");
+        assert_eq!(sc.stuck_keys, 0);
+        assert!(!sc.telemetry_gap, "unexpected TELEMETRY_GAP: {:?}", sc.gap_reasons);
+        let bt = sc.bulk_transfer.clone().expect("bulk_transfer present");
+        assert_eq!(bt.bulk_target_bytes, TARGET, "{bt:?}");
+        assert_eq!(bt.bulk_bytes_completed, TARGET, "{bt:?}");
+        assert!(bt.bulk_completed, "{bt:?}");
+        assert!(bt.bulk_digest_ok, "{bt:?}");
+        assert!(bt.bulk_yielding, "{bt:?}");
     }
 
     fn cpu_test_card_frame(width: u32, height: u32, frame_id: u32) -> VideoFrame {

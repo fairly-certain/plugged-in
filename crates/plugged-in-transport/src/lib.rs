@@ -1,4 +1,5 @@
 //! Transport layer for `plugged-in`:
+//! - `bulk`: Strictly per-session adaptive bulk chunking & yield pacing (`PerPathBulkYielder`)
 //! - `traits`: Carrier-agnostic `TransportSession` / `TransportEndpoint` traits & `TransportStats`
 //! - `identity`: Native `ML-DSA-65` RFC 7250 Raw Public Key `DeviceIdentity` + `IdentityStore`
 //! - `quic`: Real `quinn` QUIC (TLS 1.3 RPK, BBR, RFC 9221 datagrams, 1232/1452 MTU, `rebind()`)
@@ -8,6 +9,7 @@
 //! - `lifecycle`: ~75 ms debounced `RebindCoordinator` over sleep/wake and network changes
 #![forbid(unsafe_code)]
 
+pub mod bulk;
 pub mod candidates;
 pub mod identity;
 pub mod lifecycle;
@@ -16,6 +18,10 @@ pub mod sim;
 pub mod tailscale;
 pub mod traits;
 
+pub use bulk::{
+    BulkChunkDecision, BulkPressureFeed, BulkPressureSnapshot, BulkTransferStats, BulkYieldMode,
+    BulkYieldPolicy, PerPathBulkYielder,
+};
 pub use candidates::{
     MAX_GATHERED_CANDIDATES, TAILSCALE_GATHER_TIMEOUT, build_candidates_from_snapshot,
     expand_dial_candidates, gather_candidates_for_peer, gather_local_candidates,

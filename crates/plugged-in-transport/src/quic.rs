@@ -31,6 +31,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::bulk::{BulkTransferStats, BulkYieldPolicy, PerPathBulkYielder};
 use crate::identity::{DeviceIdentity, is_valid_ml_dsa_65_spki_der};
 // Linked only to feature-unify `__rustls-post-quantum-test` onto quinn's `quinn-proto`
 // (exposes `HandshakeData::negotiated_key_exchange_group`; see Cargo.toml).
@@ -1968,80 +1969,184 @@ impl PeerSession {
 
     /// Send a lazy clipboard payload over a dedicated low-priority (`-10`) unidirectional
     /// QUIC stream so large copies never block `+10` control messages or real-time input.
+    ///
+    /// Paced by a fresh default [`PerPathBulkYielder`]; wire format is unchanged:
+    /// `[offer_id: u64 LE][mime_len: u32 LE][mime][data_len: u32 LE][data]`.
     pub async fn send_clipboard_bulk(
         &self,
         offer_id: u64,
         mime_type: &str,
         data: &[u8],
     ) -> Result<(), TransportError> {
+        let mut yielder = PerPathBulkYielder::new(BulkYieldPolicy::default());
+        self.send_clipboard_bulk_paced(offer_id, mime_type, data, &mut yielder)
+            .await
+            .map(|_| ())
+    }
+
+    /// Send a lazy clipboard payload on a `-10` unidirectional stream in adaptive chunks
+    /// paced by this session's own [`PerPathBulkYielder`]. Writes borrowed slices of `data`
+    /// (no payload copy).
+    pub async fn send_clipboard_bulk_paced(
+        &self,
+        offer_id: u64,
+        mime_type: &str,
+        data: &[u8],
+        yielder: &mut PerPathBulkYielder,
+    ) -> Result<BulkTransferStats, TransportError> {
+        self.send_bulk_paced_from(
+            offer_id,
+            mime_type,
+            data.len(),
+            yielder,
+            BulkSource::<fn(usize, &mut [u8])>::Borrowed(data),
+        )
+        .await
+    }
+
+    /// Like [`Self::send_clipboard_bulk_paced`], but the payload is produced on demand:
+    /// `fill_chunk(offset, buf)` must fill `buf` with payload bytes
+    /// `offset..offset + buf.len()`. Uses one reusable scratch buffer of at most
+    /// `max_chunk_bytes`, so a 32 MiB transfer never allocates 32 MiB on the sender.
+    pub async fn send_clipboard_bulk_stream_paced<F>(
+        &self,
+        offer_id: u64,
+        mime_type: &str,
+        total_len: usize,
+        yielder: &mut PerPathBulkYielder,
+        fill_chunk: F,
+    ) -> Result<BulkTransferStats, TransportError>
+    where
+        F: FnMut(usize, &mut [u8]) + Send,
+    {
+        self.send_bulk_paced_from(
+            offer_id,
+            mime_type,
+            total_len,
+            yielder,
+            BulkSource::Filled(fill_chunk),
+        )
+        .await
+    }
+
+    async fn send_bulk_paced_from<F>(
+        &self,
+        offer_id: u64,
+        mime_type: &str,
+        total_len: usize,
+        yielder: &mut PerPathBulkYielder,
+        mut source: BulkSource<'_, F>,
+    ) -> Result<BulkTransferStats, TransportError>
+    where
+        F: FnMut(usize, &mut [u8]) + Send,
+    {
+        let header = encode_bulk_header(offer_id, mime_type, total_len)?;
+        let started = std::time::Instant::now();
         let mut stream = self
             .conn
             .open_uni()
             .await
             .map_err(TransportError::from_connection_error)?;
         let _ = stream.set_priority(-10);
-        let mime_bytes = mime_type.as_bytes();
-        let mut header = Vec::with_capacity(16 + mime_bytes.len());
-        header.extend_from_slice(&offer_id.to_le_bytes());
-        header.extend_from_slice(&(mime_bytes.len() as u32).to_le_bytes());
-        header.extend_from_slice(mime_bytes);
-        header.extend_from_slice(&(data.len() as u32).to_le_bytes());
         stream
             .write_all(&header)
             .await
             .map_err(TransportError::from_write_error)?;
-        stream
-            .write_all(data)
-            .await
-            .map_err(TransportError::from_write_error)?;
+
+        let mut scratch = match source {
+            BulkSource::Borrowed(_) => Vec::new(),
+            BulkSource::Filled(_) => {
+                Vec::with_capacity(yielder.policy().max_chunk_bytes.min(total_len))
+            }
+        };
+        let mut transfer = BulkTransferStats::default();
+        let mut offset = 0usize;
+        while offset < total_len {
+            let decision = yielder.decide_next_chunk(
+                yielder.now_us(),
+                &self.stats(),
+                self.datagram_send_buffer_space(),
+                None,
+            );
+            // Back off before the chunk so media gets the path while pressure is observed.
+            if !decision.yield_delay.is_zero() {
+                tokio::time::sleep(decision.yield_delay).await;
+            }
+            let end = offset
+                .saturating_add(decision.chunk_bytes.max(1))
+                .min(total_len);
+            let chunk: &[u8] = match &mut source {
+                BulkSource::Borrowed(data) => &data[offset..end],
+                BulkSource::Filled(fill) => {
+                    let len = end - offset;
+                    if scratch.len() < len {
+                        scratch.resize(len, 0);
+                    }
+                    let buf = &mut scratch[..len];
+                    fill(offset, buf);
+                    buf
+                }
+            };
+            stream
+                .write_all(chunk)
+                .await
+                .map_err(TransportError::from_write_error)?;
+            yielder.record_chunk_sent(chunk.len(), &decision);
+            transfer.record_chunk(chunk.len(), &decision);
+            offset = end;
+        }
         stream
             .finish()
             .map_err(|e| TransportError::Config(e.to_string()))?;
-        Ok(())
+        transfer.duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Ok(transfer)
     }
 
     /// Receive a lazy clipboard payload from a low-priority (`-10`) unidirectional QUIC stream.
     pub async fn recv_clipboard_bulk(&self) -> Result<(u64, String, Vec<u8>), TransportError> {
-        const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
         let mut stream = self
             .conn
             .accept_uni()
             .await
             .map_err(TransportError::from_connection_error)?;
-        let mut head = [0u8; 12];
-        stream
-            .read_exact(&mut head)
-            .await
-            .map_err(TransportError::from_read_exact_error)?;
-        let offer_id = u64::from_le_bytes(head[0..8].try_into().unwrap());
-        let mime_len = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
-        if mime_len > 256 {
-            return Err(TransportError::Config("clipboard mime_type > 256B".into()));
-        }
-        let mut mime_buf = vec![0u8; mime_len];
-        stream
-            .read_exact(&mut mime_buf)
-            .await
-            .map_err(TransportError::from_read_exact_error)?;
-        let mime = String::from_utf8(mime_buf)
-            .map_err(|e| TransportError::Config(format!("invalid clipboard mime utf8: {e}")))?;
-        let mut len_buf = [0u8; 4];
-        stream
-            .read_exact(&mut len_buf)
-            .await
-            .map_err(TransportError::from_read_exact_error)?;
-        let data_len = u32::from_le_bytes(len_buf) as usize;
-        if data_len > MAX_CLIPBOARD_BYTES {
-            return Err(TransportError::Config(
-                "clipboard payload exceeds 32 MiB cap".into(),
-            ));
-        }
+        let (offer_id, mime, data_len) = read_bulk_header(&mut stream).await?;
         let mut data = vec![0u8; data_len];
         stream
             .read_exact(&mut data)
             .await
             .map_err(TransportError::from_read_exact_error)?;
         Ok((offer_id, mime, data))
+    }
+
+    /// Receive a lazy clipboard payload from a `-10` unidirectional stream without buffering
+    /// it whole: `on_chunk` is called with successive slices of at most 64 KiB. Returns
+    /// `(offer_id, mime_type, data_len)`. An `on_chunk` error aborts the receive.
+    pub async fn recv_clipboard_bulk_chunks<F>(
+        &self,
+        mut on_chunk: F,
+    ) -> Result<(u64, String, usize), TransportError>
+    where
+        F: FnMut(&[u8]) -> Result<(), TransportError> + Send,
+    {
+        const RECV_CHUNK_BYTES: usize = 64 * 1024;
+        let mut stream = self
+            .conn
+            .accept_uni()
+            .await
+            .map_err(TransportError::from_connection_error)?;
+        let (offer_id, mime, data_len) = read_bulk_header(&mut stream).await?;
+        let mut buf = vec![0u8; RECV_CHUNK_BYTES.min(data_len)];
+        let mut remaining = data_len;
+        while remaining > 0 {
+            let n = remaining.min(RECV_CHUNK_BYTES);
+            stream
+                .read_exact(&mut buf[..n])
+                .await
+                .map_err(TransportError::from_read_exact_error)?;
+            on_chunk(&buf[..n])?;
+            remaining -= n;
+        }
+        Ok((offer_id, mime, data_len))
     }
 
     pub fn close(&self) {
@@ -2057,6 +2162,75 @@ impl PeerSession {
     pub fn is_closed(&self) -> bool {
         self.conn.close_reason().is_some()
     }
+}
+
+/// Cap on a received bulk clipboard payload.
+const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
+/// Cap on a received bulk clipboard MIME type.
+const MAX_CLIPBOARD_MIME_BYTES: usize = 256;
+
+/// Payload source for the shared paced bulk send loop.
+enum BulkSource<'a, F> {
+    /// Write borrowed slices of a caller-owned payload.
+    Borrowed(&'a [u8]),
+    /// Fill a reusable scratch buffer per chunk: `fill(offset, buf)`.
+    Filled(F),
+}
+
+/// `[offer_id: u64 LE][mime_len: u32 LE][mime][data_len: u32 LE]`.
+fn encode_bulk_header(
+    offer_id: u64,
+    mime_type: &str,
+    data_len: usize,
+) -> Result<Vec<u8>, TransportError> {
+    let mime_bytes = mime_type.as_bytes();
+    let mime_len = u32::try_from(mime_bytes.len())
+        .map_err(|_| TransportError::Config("clipboard mime_type exceeds u32".into()))?;
+    let data_len = u32::try_from(data_len)
+        .map_err(|_| TransportError::Config("clipboard payload exceeds u32 length".into()))?;
+    let mut header = Vec::with_capacity(16 + mime_bytes.len());
+    header.extend_from_slice(&offer_id.to_le_bytes());
+    header.extend_from_slice(&mime_len.to_le_bytes());
+    header.extend_from_slice(mime_bytes);
+    header.extend_from_slice(&data_len.to_le_bytes());
+    Ok(header)
+}
+
+/// Read and validate a bulk clipboard header, returning `(offer_id, mime, data_len)`.
+async fn read_bulk_header(stream: &mut RecvStream) -> Result<(u64, String, usize), TransportError> {
+    let mut head = [0u8; 12];
+    stream
+        .read_exact(&mut head)
+        .await
+        .map_err(TransportError::from_read_exact_error)?;
+    let mut offer_bytes = [0u8; 8];
+    offer_bytes.copy_from_slice(&head[0..8]);
+    let mut mime_len_bytes = [0u8; 4];
+    mime_len_bytes.copy_from_slice(&head[8..12]);
+    let offer_id = u64::from_le_bytes(offer_bytes);
+    let mime_len = u32::from_le_bytes(mime_len_bytes) as usize;
+    if mime_len > MAX_CLIPBOARD_MIME_BYTES {
+        return Err(TransportError::Config("clipboard mime_type > 256B".into()));
+    }
+    let mut mime_buf = vec![0u8; mime_len];
+    stream
+        .read_exact(&mut mime_buf)
+        .await
+        .map_err(TransportError::from_read_exact_error)?;
+    let mime = String::from_utf8(mime_buf)
+        .map_err(|e| TransportError::Config(format!("invalid clipboard mime utf8: {e}")))?;
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(TransportError::from_read_exact_error)?;
+    let data_len = u32::from_le_bytes(len_buf) as usize;
+    if data_len > MAX_CLIPBOARD_BYTES {
+        return Err(TransportError::Config(
+            "clipboard payload exceeds 32 MiB cap".into(),
+        ));
+    }
+    Ok((offer_id, mime, data_len))
 }
 
 impl TransportSession for PeerSession {
@@ -2120,6 +2294,16 @@ impl TransportSession for PeerSession {
         data: &'a [u8],
     ) -> impl Future<Output = Result<(), TransportError>> + Send + 'a {
         PeerSession::send_clipboard_bulk(self, offer_id, mime_type, data)
+    }
+
+    fn send_clipboard_bulk_paced<'a>(
+        &'a self,
+        offer_id: u64,
+        mime_type: &'a str,
+        data: &'a [u8],
+        yielder: &'a mut PerPathBulkYielder,
+    ) -> impl Future<Output = Result<BulkTransferStats, TransportError>> + Send + 'a {
+        PeerSession::send_clipboard_bulk_paced(self, offer_id, mime_type, data, yielder)
     }
 
     fn recv_clipboard_bulk(
@@ -2511,6 +2695,115 @@ mod tests {
         let (offer_id, mime, got) = srv.await.unwrap();
         assert_eq!(offer_id, 42);
         assert_eq!(mime, "text/plain;charset=utf-8");
+        assert_eq!(got, payload);
+        sess.close();
+        client.close();
+    }
+
+    /// Deterministic synthetic payload byte at absolute `offset`.
+    fn synthetic_bulk_byte(offset: usize) -> u8 {
+        let x = (offset as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (x >> 56) as u8 ^ (offset as u8)
+    }
+
+    #[tokio::test]
+    async fn paced_bulk_stream_32_mib_loopback_round_trip_matches_sha256() {
+        const TOTAL: usize = 32 * 1024 * 1024;
+        assert_eq!(TOTAL, 33_554_432);
+
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let sess = server.accept().await.unwrap().unwrap();
+            let mut hasher = Sha256::new();
+            let mut received = 0usize;
+            let mut max_chunk = 0usize;
+            let (offer_id, mime, len) = sess
+                .recv_clipboard_bulk_chunks(|chunk| {
+                    hasher.update(chunk);
+                    received += chunk.len();
+                    max_chunk = max_chunk.max(chunk.len());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let digest: [u8; 32] = hasher.finalize().into();
+            // Keep the session alive until the sender has seen the stream drain.
+            let _ = tokio::time::timeout(Duration::from_secs(5), sess.closed()).await;
+            (offer_id, mime, len, received, max_chunk, digest)
+        });
+
+        let sess = client.connect(addr, PathKind::DirectLan).await.unwrap();
+        let mut yielder = PerPathBulkYielder::new(BulkYieldPolicy::default());
+        let mut sender_hasher = Sha256::new();
+        let stats = tokio::time::timeout(
+            Duration::from_secs(120),
+            sess.send_clipboard_bulk_stream_paced(
+                77,
+                "application/octet-stream",
+                TOTAL,
+                &mut yielder,
+                |offset, buf| {
+                    for (i, b) in buf.iter_mut().enumerate() {
+                        *b = synthetic_bulk_byte(offset + i);
+                    }
+                    sender_hasher.update(&*buf);
+                },
+            ),
+        )
+        .await
+        .expect("32 MiB paced transfer timed out")
+        .unwrap();
+        let expected: [u8; 32] = sender_hasher.finalize().into();
+
+        let (offer_id, mime, len, received, max_chunk, digest) =
+            tokio::time::timeout(Duration::from_secs(120), srv)
+                .await
+                .expect("receiver timed out")
+                .unwrap();
+        assert_eq!(offer_id, 77);
+        assert_eq!(mime, "application/octet-stream");
+        assert_eq!(len, TOTAL);
+        assert_eq!(received, TOTAL);
+        assert!(max_chunk <= 64 * 1024);
+        assert_eq!(digest, expected, "SHA-256 mismatch after 32 MiB transfer");
+        assert_eq!(stats.bytes_sent, TOTAL as u64);
+        assert_eq!(yielder.total_bytes_sent(), TOTAL as u64);
+        assert!(stats.chunks_sent >= (TOTAL / (64 * 1024)) as u64);
+        assert!(stats.max_chunk_bytes <= 64 * 1024);
+        assert!(stats.min_chunk_bytes >= 16 * 1024);
+        sess.close();
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn paced_bulk_slice_round_trips_through_legacy_receiver() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let sess = server.accept().await.unwrap().unwrap();
+            let got = sess.recv_clipboard_bulk().await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(5), sess.closed()).await;
+            got
+        });
+
+        let sess = client.connect(addr, PathKind::DirectLan).await.unwrap();
+        let payload: Vec<u8> = (0..300_001).map(synthetic_bulk_byte).collect();
+        let mut yielder = PerPathBulkYielder::new(BulkYieldPolicy::disabled());
+        let stats = sess
+            .send_clipboard_bulk_paced(5, "image/png", &payload, &mut yielder)
+            .await
+            .unwrap();
+        assert_eq!(stats.bytes_sent, payload.len() as u64);
+        assert_eq!(stats.yield_events, 0);
+        assert_eq!(stats.chunks_sent, 5);
+        let (offer_id, mime, got) = srv.await.unwrap();
+        assert_eq!(offer_id, 5);
+        assert_eq!(mime, "image/png");
         assert_eq!(got, payload);
         sess.close();
         client.close();

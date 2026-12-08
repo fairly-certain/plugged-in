@@ -11,9 +11,14 @@ use plugged_in_media::{
 };
 use plugged_in_media::EncodedFrame;
 use plugged_in_protocol::CursorOwnershipDecision;
+use plugged_in_transport::BulkPressureFeed;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use super::host::publish_abr_pressure;
 use super::host::PinnedHostStats;
 use crate::config::HostSourceMode;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::recovery::GatePollAction;
 use crate::recovery::GenerationFencedAbrGate;
 use crate::telemetry_hub::TelemetryHub;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -70,6 +75,26 @@ fn record_encode_failure(
     }
 }
 
+/// Poll the ABR gate and, when the session runs a bulk pressure feed, publish the fresh ABR
+/// state (drain pause, stress window, EMA queue) so the `VO` bulk yielder backs off at once.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn poll_abr_and_publish(
+    abr: &std::sync::Mutex<GenerationFencedAbrGate>,
+    now_us: u64,
+    is_idle: bool,
+    bulk_pressure: Option<&BulkPressureFeed>,
+) -> Option<GatePollAction> {
+    abr.lock()
+        .map(|mut gate| {
+            let act = gate.poll_action(now_us, is_idle);
+            if let Some(feed) = bulk_pressure {
+                publish_abr_pressure(feed, &gate, now_us, act.abr.drain_pause_ms);
+            }
+            act
+        })
+        .ok()
+}
+
 /// Dedicated-thread capture + encode loop. Sends `(frame, fec_group, enc_start_us)` so the
 /// async sender can attribute every host stage.
 ///
@@ -86,6 +111,7 @@ pub(super) fn run_pinned_blocking_encoder(
     stats: Arc<PinnedHostStats>,
     active_display_id: Arc<AtomicU32>,
     cursor_decision: CursorOwnershipDecision,
+    bulk_pressure: Option<BulkPressureFeed>,
 ) -> Result<(), String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let tele = telemetry.as_deref();
@@ -212,7 +238,7 @@ pub(super) fn run_pinned_blocking_encoder(
             };
             let now_us = now_monotonic_us();
             let is_idle = capturer.is_some() && captured_frame.is_none();
-            let action = abr.lock().map(|mut a| a.poll_action(now_us, is_idle)).ok();
+            let action = poll_abr_and_publish(&abr, now_us, is_idle, bulk_pressure.as_ref());
             if let Some(act) = action
                 && let Some(kbps) = act.set_bitrate_kbps
             {
@@ -436,7 +462,7 @@ pub(super) fn run_pinned_blocking_encoder(
             };
             let now_us = now_monotonic_us();
             let is_idle = is_pipewire && encode_attempt.is_none();
-            let action = abr.lock().map(|mut a| a.poll_action(now_us, is_idle)).ok();
+            let action = poll_abr_and_publish(&abr, now_us, is_idle, bulk_pressure.as_ref());
             if let Some(act) = action {
                 if let Some(kbps) = act.set_bitrate_kbps {
                     let _ = encoder.set_bitrate_kbps(kbps);
@@ -526,6 +552,7 @@ pub(super) fn run_pinned_blocking_encoder(
             stats,
             active_display_id,
             cursor_decision,
+            bulk_pressure,
         );
         Err("Host streaming requires macOS or Linux".to_owned())
     }

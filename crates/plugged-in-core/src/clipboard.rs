@@ -29,7 +29,10 @@ use plugged_in_platform::traits::{
     ClipboardGeneration, ClipboardMeta, ClipboardProvider, ClipboardReadError, create_staged_file,
     default_staged_name, is_file_mime, is_image_mime, remove_staged_file,
 };
-use plugged_in_transport::{PeerSession, TransportError};
+use plugged_in_transport::{
+    BulkPressureFeed, BulkTransferStats, BulkYieldPolicy, PeerSession, PerPathBulkYielder,
+    SimSession, TransportError, TransportSession,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -72,6 +75,31 @@ pub trait ClipboardBulkTransport: Send + Sync + 'static {
         data: &'a [u8],
     ) -> impl Future<Output = Result<(), TransportError>> + Send + 'a;
 
+    /// Send one clipboard payload for `offer_id` in adaptive chunks paced by this session's
+    /// own [`PerPathBulkYielder`].
+    ///
+    /// The default implementation ignores the yielder and sends the payload in one piece via
+    /// [`Self::send_clipboard_bulk`], reporting it as a single un-yielded chunk.
+    fn send_clipboard_bulk_paced<'a>(
+        &'a self,
+        offer_id: u64,
+        mime_type: &'a str,
+        data: &'a [u8],
+        yielder: &'a mut PerPathBulkYielder,
+    ) -> impl Future<Output = Result<BulkTransferStats, TransportError>> + Send + 'a {
+        let _ = yielder;
+        async move {
+            self.send_clipboard_bulk(offer_id, mime_type, data).await?;
+            Ok(BulkTransferStats {
+                bytes_sent: data.len() as u64,
+                chunks_sent: u64::from(!data.is_empty()),
+                min_chunk_bytes: data.len(),
+                max_chunk_bytes: data.len(),
+                ..BulkTransferStats::default()
+            })
+        }
+    }
+
     /// Receive the next clipboard payload `(offer_id, mime_type, bytes)`.
     fn recv_clipboard_bulk(
         &self,
@@ -88,10 +116,51 @@ impl ClipboardBulkTransport for PeerSession {
         PeerSession::send_clipboard_bulk(self, offer_id, mime_type, data)
     }
 
+    fn send_clipboard_bulk_paced<'a>(
+        &'a self,
+        offer_id: u64,
+        mime_type: &'a str,
+        data: &'a [u8],
+        yielder: &'a mut PerPathBulkYielder,
+    ) -> impl Future<Output = Result<BulkTransferStats, TransportError>> + Send + 'a {
+        PeerSession::send_clipboard_bulk_paced(self, offer_id, mime_type, data, yielder)
+    }
+
     fn recv_clipboard_bulk(
         &self,
     ) -> impl Future<Output = Result<(u64, String, Vec<u8>), TransportError>> + Send + '_ {
         PeerSession::recv_clipboard_bulk(self)
+    }
+}
+
+/// Deterministic in-memory carrier for per-path isolation tests (delegates to
+/// [`TransportSession`]).
+impl ClipboardBulkTransport for SimSession {
+    fn send_clipboard_bulk<'a>(
+        &'a self,
+        offer_id: u64,
+        mime_type: &'a str,
+        data: &'a [u8],
+    ) -> impl Future<Output = Result<(), TransportError>> + Send + 'a {
+        <SimSession as TransportSession>::send_clipboard_bulk(self, offer_id, mime_type, data)
+    }
+
+    fn send_clipboard_bulk_paced<'a>(
+        &'a self,
+        offer_id: u64,
+        mime_type: &'a str,
+        data: &'a [u8],
+        yielder: &'a mut PerPathBulkYielder,
+    ) -> impl Future<Output = Result<BulkTransferStats, TransportError>> + Send + 'a {
+        <SimSession as TransportSession>::send_clipboard_bulk_paced(
+            self, offer_id, mime_type, data, yielder,
+        )
+    }
+
+    fn recv_clipboard_bulk(
+        &self,
+    ) -> impl Future<Output = Result<(u64, String, Vec<u8>), TransportError>> + Send + '_ {
+        <SimSession as TransportSession>::recv_clipboard_bulk(self)
     }
 }
 
@@ -410,6 +479,24 @@ pub struct OutboundTransferJob {
     pub mime_type: String,
 }
 
+/// Per-session cumulative bulk pacing telemetry (owned by one [`ClipboardSenderSession`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct SessionBulkStats {
+    last: Option<BulkTransferStats>,
+    total_yield_events: u64,
+    total_bytes_sent: u64,
+}
+
+impl SessionBulkStats {
+    fn record(&mut self, transfer: BulkTransferStats) {
+        self.total_yield_events = self
+            .total_yield_events
+            .saturating_add(transfer.yield_events);
+        self.total_bytes_sent = self.total_bytes_sent.saturating_add(transfer.bytes_sent);
+        self.last = Some(transfer);
+    }
+}
+
 /// Sender-side clipboard session: offer table + bounded outbound worker + cancellation.
 pub struct ClipboardSenderSession {
     enabled: bool,
@@ -418,25 +505,54 @@ pub struct ClipboardSenderSession {
     cancel: ClipboardCancelHandle,
     worker: StdMutex<Option<JoinHandle<()>>>,
     observer: ClipboardObserver,
+    bulk_policy: BulkYieldPolicy,
+    bulk_stats: Arc<StdMutex<SessionBulkStats>>,
 }
 
 impl ClipboardSenderSession {
-    /// Spawn the outbound worker on the current Tokio runtime.
+    /// Spawn the outbound worker on the current Tokio runtime with the default (enabled)
+    /// [`BulkYieldPolicy`] and no media pressure feed.
     pub fn spawn<T: ClipboardBulkTransport>(
         transport: Arc<T>,
         clipboard: SharedClipboard,
         enabled: bool,
         observer: ClipboardObserver,
     ) -> Arc<Self> {
-        let (jobs, jobs_rx) = mpsc::channel(CLIPBOARD_WORKER_QUEUE_CAPACITY);
-        let cancel = ClipboardCancelHandle::new();
-        let worker = tokio::spawn(run_outbound_worker(
+        Self::spawn_with_policy(
             transport,
             clipboard,
-            jobs_rx,
-            cancel.clone(),
-            observer.clone(),
-        ));
+            enabled,
+            BulkYieldPolicy::default(),
+            None,
+            observer,
+        )
+    }
+
+    /// Spawn the outbound worker with an explicit bulk pacing `policy` and an optional
+    /// per-session media `pressure_feed`. The worker owns its own [`PerPathBulkYielder`], so
+    /// pacing on this peer never affects any other session.
+    pub fn spawn_with_policy<T: ClipboardBulkTransport>(
+        transport: Arc<T>,
+        clipboard: SharedClipboard,
+        enabled: bool,
+        policy: BulkYieldPolicy,
+        pressure_feed: Option<BulkPressureFeed>,
+        observer: ClipboardObserver,
+    ) -> Arc<Self> {
+        let (jobs, jobs_rx) = mpsc::channel(CLIPBOARD_WORKER_QUEUE_CAPACITY);
+        let cancel = ClipboardCancelHandle::new();
+        let bulk_stats = Arc::new(StdMutex::new(SessionBulkStats::default()));
+        let mut yielder = PerPathBulkYielder::new(policy);
+        yielder.set_pressure_feed(pressure_feed);
+        let worker = tokio::spawn(run_outbound_worker(OutboundWorker {
+            transport,
+            clipboard,
+            jobs: jobs_rx,
+            cancel: cancel.clone(),
+            observer: observer.clone(),
+            yielder,
+            bulk_stats: bulk_stats.clone(),
+        }));
         Arc::new(Self {
             enabled,
             offers: StdMutex::new(OutboundOfferTable::default()),
@@ -444,7 +560,29 @@ impl ClipboardSenderSession {
             cancel,
             worker: StdMutex::new(Some(worker)),
             observer,
+            bulk_policy: policy,
+            bulk_stats,
         })
+    }
+
+    /// Bulk pacing policy this session's outbound worker was spawned with.
+    pub fn bulk_yield_policy(&self) -> BulkYieldPolicy {
+        self.bulk_policy
+    }
+
+    /// Pacing summary of the most recent completed outbound transfer.
+    pub fn last_bulk_stats(&self) -> Option<BulkTransferStats> {
+        lock(&self.bulk_stats).last
+    }
+
+    /// Yield events across every completed outbound transfer on this session.
+    pub fn total_bulk_yield_events(&self) -> u64 {
+        lock(&self.bulk_stats).total_yield_events
+    }
+
+    /// Payload bytes across every completed outbound transfer on this session.
+    pub fn total_bulk_bytes_sent(&self) -> u64 {
+        lock(&self.bulk_stats).total_bytes_sent
     }
 
     /// Record a freshly polled offer. Returns `None` if sharing is disabled or cancelled.
@@ -558,13 +696,27 @@ async fn join_or_abort(handle: Option<JoinHandle<()>>, timeout: Duration) -> boo
     }
 }
 
-async fn run_outbound_worker<T: ClipboardBulkTransport>(
+struct OutboundWorker<T> {
     transport: Arc<T>,
     clipboard: SharedClipboard,
-    mut jobs: mpsc::Receiver<OutboundTransferJob>,
+    jobs: mpsc::Receiver<OutboundTransferJob>,
     cancel: ClipboardCancelHandle,
     observer: ClipboardObserver,
-) {
+    /// Strictly per-session pacing state (never shared across peers).
+    yielder: PerPathBulkYielder,
+    bulk_stats: Arc<StdMutex<SessionBulkStats>>,
+}
+
+async fn run_outbound_worker<T: ClipboardBulkTransport>(w: OutboundWorker<T>) {
+    let OutboundWorker {
+        transport,
+        clipboard,
+        mut jobs,
+        cancel,
+        observer,
+        mut yielder,
+        bulk_stats,
+    } = w;
     let mut cancel_rx = cancel.subscribe();
     let emit_cancel = |offer_id: Option<u64>| {
         observer(&ClipboardTransferEvent::Cancelled {
@@ -655,13 +807,21 @@ async fn run_outbound_worker<T: ClipboardBulkTransport>(
                 emit_cancel(Some(offer_id));
                 return;
             }
-            res = transport.send_clipboard_bulk(offer_id, &job.mime_type, &bytes) => res,
+            res = transport.send_clipboard_bulk_paced(
+                offer_id,
+                &job.mime_type,
+                &bytes,
+                &mut yielder,
+            ) => res,
         };
         match send_res {
-            Ok(()) => observer(&ClipboardTransferEvent::Sent {
-                offer_id,
-                bytes: bytes.len(),
-            }),
+            Ok(transfer) => {
+                lock(&bulk_stats).record(transfer);
+                observer(&ClipboardTransferEvent::Sent {
+                    offer_id,
+                    bytes: bytes.len(),
+                });
+            }
             Err(e) => observer(&ClipboardTransferEvent::SendFailed {
                 offer_id,
                 error: e.to_string(),

@@ -41,4 +41,8 @@ pub use gesture::{
 };
 pub use host::{CoalescingHost, EngineHost, EngineSnapshot, KvmRole, SilentHost, StdoutHost};
 pub use packer::TwoLanePacker;
+#[cfg(feature = "engine")]
+pub use plugged_in_transport::{
+    BulkPressureFeed, BulkTransferStats, BulkYieldMode, BulkYieldPolicy,
+};
 pub use telemetry::LatencyRing;

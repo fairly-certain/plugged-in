@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use plugged_in_media::{EncodedFrame, now_monotonic_us};
@@ -18,19 +18,23 @@ use plugged_in_protocol::{
     ReceiverKeyState, ScreenPermission, SeqWindow,
 };
 use plugged_in_transport::{
-    NetworkPath, PeerSession, QuicPeer, RebindCoordinator, RebindEvent, TransportSession,
+    BulkPressureFeed, BulkTransferStats, BulkYieldMode, BulkYieldPolicy, NetworkPath, PeerSession,
+    PerPathBulkYielder, QuicPeer, RebindCoordinator, RebindEvent, TransportSession,
 };
 
 use super::encoder::run_pinned_blocking_encoder;
 use super::{
-    MAGIC_PIIN, PINNED_DEADMAN_TIMEOUT_US, PINNED_INJECTOR_INIT_TIMEOUT, PINNED_INPUT_WIRE_LEN,
+    MAGIC_PIIN, PINNED_BULK_WORKLOAD_MIME, PINNED_BULK_WORKLOAD_OFFER_ID,
+    PINNED_DEADMAN_TIMEOUT_US, PINNED_INJECTOR_INIT_TIMEOUT, PINNED_INPUT_WIRE_LEN,
+    fill_bulk_workload_chunk,
 };
 use crate::binding::{BindLegRole, absorb_post_bind_datagram};
 use crate::config::HostSourceMode;
 use crate::host_streamer::{resolve_host_cursor, spawn_cursor_sender};
 use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_sliced};
 use crate::recovery::{
-    FirstPictureRecoveryConfig, GenerationFencedAbrGate, next_stream_generation, wire_stream_gen,
+    FirstPictureRecoveryConfig, GateAckOutcome, GenerationFencedAbrGate, next_stream_generation,
+    wire_stream_gen,
 };
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
@@ -62,6 +66,22 @@ pub struct PinnedHostStats {
     pub cursor_owner: AtomicU8,
     /// Whether host capture composites the cursor into video frames.
     pub capture_shows_cursor: AtomicBool,
+    /// Configured synthetic bulk workload size (`0` = no workload).
+    pub bulk_target_bytes: AtomicU64,
+    /// Bulk payload bytes written on the `VO` `-10` uni-stream (set on completion).
+    pub bulk_bytes_sent: AtomicU64,
+    /// Adaptive chunks written for the bulk workload (set on completion).
+    pub bulk_chunks_sent: AtomicU64,
+    /// Chunks before which the per-path yielder backed off (set on completion).
+    pub bulk_yield_events: AtomicU64,
+    /// Total yield time across the bulk transfer in microseconds (set on completion).
+    pub bulk_total_yield_us: AtomicU64,
+    /// Wall-clock duration of the bulk transfer in microseconds (set on completion).
+    pub bulk_duration_us: AtomicU64,
+    /// `true` once the whole bulk workload was written and the stream finished.
+    pub bulk_completed: AtomicBool,
+    /// Whether the bulk workload ran with adaptive yielding enabled.
+    pub bulk_yielding_enabled: AtomicBool,
 }
 
 impl PinnedHostStats {
@@ -136,11 +156,98 @@ impl PinnedHostStats {
         self.capture_shows_cursor.load(Ordering::Acquire)
     }
 
+    #[must_use]
+    pub fn bulk_target_bytes(&self) -> u64 {
+        self.bulk_target_bytes.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn bulk_bytes_sent(&self) -> u64 {
+        self.bulk_bytes_sent.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn bulk_chunks_sent(&self) -> u64 {
+        self.bulk_chunks_sent.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn bulk_yield_events(&self) -> u64 {
+        self.bulk_yield_events.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn bulk_total_yield_us(&self) -> u64 {
+        self.bulk_total_yield_us.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn bulk_duration_us(&self) -> u64 {
+        self.bulk_duration_us.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn bulk_completed(&self) -> bool {
+        self.bulk_completed.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn bulk_yielding_enabled(&self) -> bool {
+        self.bulk_yielding_enabled.load(Ordering::Acquire)
+    }
+
+    fn store_bulk_start(&self, workload: PinnedBulkWorkloadConfig) {
+        self.bulk_target_bytes
+            .store(workload.payload_bytes as u64, Ordering::Release);
+        self.bulk_yielding_enabled.store(
+            workload.yield_policy.mode == BulkYieldMode::Enabled,
+            Ordering::Release,
+        );
+    }
+
+    fn store_bulk_completed(&self, transfer: &BulkTransferStats) {
+        self.bulk_bytes_sent
+            .store(transfer.bytes_sent, Ordering::Release);
+        self.bulk_chunks_sent
+            .store(transfer.chunks_sent, Ordering::Release);
+        self.bulk_yield_events
+            .store(transfer.yield_events, Ordering::Release);
+        self.bulk_total_yield_us
+            .store(transfer.total_yield_us, Ordering::Release);
+        self.bulk_duration_us
+            .store(transfer.duration_us, Ordering::Release);
+        // Published last so a reader that sees `true` also sees the transfer summary.
+        self.bulk_completed.store(true, Ordering::Release);
+    }
+
     fn store_cursor_decision(&self, decision: CursorOwnershipDecision) {
         self.cursor_owner
             .store(decision.owner as u8, Ordering::Release);
         self.capture_shows_cursor
             .store(decision.capture_shows_cursor, Ordering::Release);
+    }
+}
+
+/// Synthetic low-priority bulk workload streamed on the `VO` leg's `-10` uni-stream
+/// concurrently with live video (`W3-05`). The payload comes from
+/// [`fill_bulk_workload_chunk`](super::fill_bulk_workload_chunk), so viewers can verify it
+/// against [`expected_bulk_workload_sha256_hex`](super::expected_bulk_workload_sha256_hex).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedBulkWorkloadConfig {
+    /// Payload size in bytes (`0` disables the workload).
+    pub payload_bytes: usize,
+    /// Tunables for the session's own [`PerPathBulkYielder`].
+    pub yield_policy: BulkYieldPolicy,
+}
+
+impl PinnedBulkWorkloadConfig {
+    /// Default yield tunables with the given mode.
+    #[must_use]
+    pub fn new(payload_bytes: usize, yield_mode: BulkYieldMode) -> Self {
+        Self {
+            payload_bytes,
+            yield_policy: BulkYieldPolicy::for_mode(yield_mode),
+        }
     }
 }
 
@@ -190,6 +297,12 @@ pub struct PinnedHostConfig {
     /// Optional host cursor sampler (defaults to
     /// [`native_cursor_sampler`](plugged_in_platform::native_cursor_sampler)).
     pub cursor_sampler: Option<Arc<dyn HostCursorSampler>>,
+    /// Optional per-session media pressure feed for bulk senders on this session. The host
+    /// publishes ABR state (`VACK` + encoder polls) and paired `VI` path stats into it. When
+    /// `None` and `bulk_workload` is set, a private per-session feed is created.
+    pub bulk_pressure_feed: Option<BulkPressureFeed>,
+    /// Optional synthetic bulk workload streamed on `VO` concurrently with video.
+    pub bulk_workload: Option<PinnedBulkWorkloadConfig>,
 }
 
 impl PinnedHostConfig {
@@ -221,6 +334,20 @@ impl PinnedHostConfig {
         self.cursor_sampler = Some(sampler);
         self
     }
+
+    /// Publish this session's ABR and paired media pressure into `feed`.
+    #[must_use]
+    pub fn with_bulk_pressure_feed(mut self, feed: BulkPressureFeed) -> Self {
+        self.bulk_pressure_feed = Some(feed);
+        self
+    }
+
+    /// Stream a synthetic bulk workload on `VO` concurrently with video.
+    #[must_use]
+    pub fn with_bulk_workload(mut self, workload: PinnedBulkWorkloadConfig) -> Self {
+        self.bulk_workload = Some(workload);
+        self
+    }
 }
 
 impl fmt::Debug for PinnedHostConfig {
@@ -241,6 +368,8 @@ impl fmt::Debug for PinnedHostConfig {
             .field("has_media_peer", &self.media_peer.is_some())
             .field("cursor_owner", &self.cursor_owner)
             .field("has_cursor_sampler", &self.cursor_sampler.is_some())
+            .field("has_bulk_pressure_feed", &self.bulk_pressure_feed.is_some())
+            .field("bulk_workload", &self.bulk_workload)
             .finish_non_exhaustive()
     }
 }
@@ -649,6 +778,80 @@ impl HostPowerSession {
     }
 }
 
+/// Publish the gate's live ABR state (drain pause, stress window, EMA queue) to a session's
+/// bulk pressure feed. `now_us` is on the ABR's own clock; the feed stamps its own clock.
+pub(super) fn publish_abr_pressure(
+    feed: &BulkPressureFeed,
+    gate: &GenerationFencedAbrGate,
+    now_us: u64,
+    drain_pause_ms: Option<u64>,
+) {
+    let abr = gate.abr();
+    // Saturating float -> int cast; NaN and negative queues read as 0.
+    let abr_queue_us = (abr.ema_queue_ms().max(0.0) * 1000.0) as u64;
+    feed.update_abr_now(drain_pause_ms, abr.is_stressed(now_us), abr_queue_us);
+}
+
+/// Minimum interval between paired `VI` media stats publications to the bulk pressure feed.
+const PAIRED_MEDIA_STATS_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Resolves once `rx` reads `true` or its sender is gone.
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Stream the synthetic bulk workload on the `VO` `-10` uni-stream, paced by this session's own
+/// [`PerPathBulkYielder`] fed by its own [`BulkPressureFeed`]. Internal shutdown (disconnect,
+/// shutdown, `SystemWillSleep`) cancels the transfer at once.
+fn spawn_bulk_sender(
+    control_session: PeerSession,
+    workload: PinnedBulkWorkloadConfig,
+    feed: BulkPressureFeed,
+    stats: Arc<PinnedHostStats>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut yielder = PerPathBulkYielder::new(workload.yield_policy).with_pressure_feed(feed);
+        let send = control_session.send_clipboard_bulk_stream_paced(
+            PINNED_BULK_WORKLOAD_OFFER_ID,
+            PINNED_BULK_WORKLOAD_MIME,
+            workload.payload_bytes,
+            &mut yielder,
+            fill_bulk_workload_chunk,
+        );
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => {}
+            res = send => match res {
+                Ok(transfer) => stats.store_bulk_completed(&transfer),
+                Err(e) => {
+                    if !control_session.is_closed() {
+                        eprintln!("[plugged-in-session] pinned host bulk workload failed: {e}");
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Teardown step 2 helper: wait briefly for the (already signalled) bulk sender, then abort.
+async fn stop_bulk_task(bulk_task: Option<tokio::task::JoinHandle<()>>) {
+    let Some(mut handle) = bulk_task else {
+        return;
+    };
+    if tokio::time::timeout(Duration::from_millis(200), &mut handle)
+        .await
+        .is_err()
+    {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
 /// Re-anchor ABR `min_rtt` for a new path (`on_path_switch`) so the new base RTT is not read as
 /// a standing-queue cliff; with `request_idr`, also force a recovery keyframe.
 fn reanchor_abr_on_path_switch(
@@ -743,6 +946,16 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let stats = cfg.stats;
     let telemetry = cfg.telemetry;
     let remote_ip: IpAddr = media_session.remote_addr().ip();
+    // Strictly per-session bulk pressure feed (caller-supplied, or private when a workload runs).
+    let bulk_workload = cfg.bulk_workload.filter(|w| w.payload_bytes > 0);
+    let bulk_feed: Option<BulkPressureFeed> = cfg.bulk_pressure_feed.take().or_else(|| {
+        cfg.bulk_workload
+            .is_some()
+            .then(BulkPressureFeed::new)
+    });
+    if let Some(workload) = bulk_workload {
+        stats.store_bulk_start(workload);
+    }
 
     let stream_generation = next_stream_generation();
     let wire_gen = wire_stream_gen(stream_generation);
@@ -804,6 +1017,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let last_injected_input_seq = Arc::new(AtomicU64::new(0));
     let ctrl_input_seq = Arc::clone(&last_injected_input_seq);
     let ctrl_tele = telemetry.clone();
+    let ctrl_bulk_feed = bulk_feed.clone();
 
     let ctrl_task = tokio::spawn(async move {
         let mut ctrl_flight_prod = ctrl_tele.as_deref().map(TelemetryHub::create_producer);
@@ -944,7 +1158,12 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 let ce = ctrl_session.stats().path.congestion_events;
                 if let Ok(mut g) = ctrl_abr.lock() {
                     g.set_quic_congestion_events(ce);
-                    let _ = g.on_wire_video_ack(rx_us, &ack);
+                    let outcome = g.on_wire_video_ack(rx_us, &ack);
+                    if let Some(ref feed) = ctrl_bulk_feed
+                        && let GateAckOutcome::Accepted { drain_pause_ms, .. } = outcome
+                    {
+                        publish_abr_pressure(feed, &g, rx_us, drain_pause_ms);
+                    }
                 }
             } else if dgram.len() == PINNED_INPUT_WIRE_LEN && dgram[0..4] == MAGIC_PIIN {
                 // Hard refusal: `PIIN` frames on a `ViewOnly` session are never decoded,
@@ -1071,6 +1290,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let enc_stop = Arc::clone(&stop_flag);
     let enc_stats = Arc::clone(&stats);
     let enc_display_id = Arc::clone(&active_display_id);
+    let enc_bulk_feed = bulk_feed.clone();
 
     let enc_thread = match std::thread::Builder::new()
         .name("plugged-in-screen-host".into())
@@ -1085,6 +1305,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 enc_stats,
                 enc_display_id,
                 cursor_decision,
+                enc_bulk_feed,
             ) {
                 let _ = err_tx.send(err);
             }
@@ -1104,6 +1325,18 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         }
     };
 
+    // Concurrent low-priority bulk workload on `VO`, started only after viewer activity.
+    let bulk_task = bulk_workload.zip(bulk_feed.clone()).map(|(workload, feed)| {
+        spawn_bulk_sender(
+            control_session.clone(),
+            workload,
+            feed,
+            Arc::clone(&stats),
+            internal_shutdown_rx.clone(),
+        )
+    });
+    let mut last_media_stats_publish: Option<Instant> = None;
+
     let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
     let mut shutdown_requested = false;
     let mut sleep_ack: Option<SleepAck> = None;
@@ -1115,6 +1348,13 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         if current_path != last_media_network_path {
             reanchor_abr_on_path_switch(&abr, &stats, false);
             last_media_network_path = current_path;
+        }
+        // The paired `VI` leg shares the physical link with `VO` bulk: feed its RTT/CE/loss.
+        if let Some(ref feed) = bulk_feed
+            && last_media_stats_publish.is_none_or(|t| t.elapsed() >= PAIRED_MEDIA_STATS_INTERVAL)
+        {
+            feed.update_paired_media_stats_now(&media_session.stats());
+            last_media_stats_publish = Some(Instant::now());
         }
         tokio::select! {
             biased;
@@ -1258,9 +1498,10 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     // `InputInjectorGuard::drop` runs `release_all()` before any media drain).
     stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
 
-    // Step 2: stop capture and drop every queued media slice.
+    // Step 2: stop capture, cancel the bulk workload, and drop every queued media slice.
     drop(frame_rx);
     stop_flag.store(true, Ordering::SeqCst);
+    stop_bulk_task(bulk_task).await;
     // Only a graceful host-initiated shutdown with a JSONL trace writer gives in-flight
     // `FrameHost` slices a bounded drain window (covering wireless/AWDL jitter bursts up to
     // ~350 ms) before `CONNECTION_CLOSE`; exit immediately if the viewer already closed. Sleep,

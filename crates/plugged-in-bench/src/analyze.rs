@@ -342,6 +342,19 @@ pub struct BottleneckReport {
     pub top_freeze_or_drop_cause: String,
 }
 
+/// Concurrent bulk clipboard workload result (`W3-05`), merged from host + viewer `SessionMeta`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkTransferScore {
+    pub bulk_target_bytes: u64,
+    pub bulk_bytes_completed: u64,
+    pub bulk_duration_ms: u64,
+    pub bulk_yield_events: u64,
+    pub bulk_total_yield_ms: u64,
+    pub bulk_yielding: bool,
+    pub bulk_completed: bool,
+    pub bulk_digest_ok: bool,
+}
+
 /// Complete session analysis scorecard serialized as `scorecard.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scorecard {
@@ -385,6 +398,9 @@ pub struct Scorecard {
     /// AWDL / thermal / foreground / readback environment (present when traced).
     #[serde(default)]
     pub env_state: Option<EnvState>,
+    /// Concurrent bulk clipboard workload result (present only when a bulk workload ran).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulk_transfer: Option<BulkTransferScore>,
 }
 
 /// Tag keys that carry `env_state` fields on `SessionMeta` / `DeviceWindow` events.
@@ -563,6 +579,59 @@ fn merge_env_tags(
         state.readback_overhead_us = state.readback_overhead_us.max(us);
     }
     true
+}
+
+fn tag_is_true(ev: &TraceEvent, key: &str) -> Option<bool> {
+    ev.tags
+        .get(key)
+        .map(|v| matches!(v.trim(), "true" | "1" | "yes" | "on"))
+}
+
+/// First `SessionMeta` of `role` that carries bulk workload tags/counters.
+fn bulk_session_meta(events: &[TraceEvent], role: TraceRole) -> Option<&TraceEvent> {
+    events.iter().find(|ev| {
+        ev.role == role
+            && matches!(ev.event, TraceEventKind::SessionMeta { .. })
+            && (ev.tags.contains_key("bulk_paste_mib")
+                || ev.counters.get("bulk_target_bytes").is_some_and(|&b| b > 0))
+    })
+}
+
+/// Merge host + viewer bulk `SessionMeta` into a [`BulkTransferScore`]. Viewer owns completion,
+/// digest and receive duration (host duration is the fallback); host owns yield accounting.
+/// `None` when no bulk workload ran.
+fn extract_bulk_transfer(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) -> Option<BulkTransferScore> {
+    let viewer = bulk_session_meta(viewer_events, TraceRole::Viewer);
+    let host = bulk_session_meta(host_events, TraceRole::Host);
+    if viewer.is_none() && host.is_none() {
+        return None;
+    }
+    let counter = |ev: Option<&TraceEvent>, key: &str| ev.and_then(|e| e.counters.get(key).copied());
+    let target = counter(viewer, "bulk_target_bytes")
+        .filter(|&b| b > 0)
+        .or_else(|| counter(host, "bulk_target_bytes"))
+        .unwrap_or(0);
+    let viewer_duration = counter(viewer, "bulk_duration_ms").unwrap_or(0);
+    let bulk_duration_ms = if viewer_duration > 0 {
+        viewer_duration
+    } else {
+        counter(host, "bulk_duration_ms").unwrap_or(0)
+    };
+    // Without a viewer `SessionMeta`, completion/digest cannot be proven: they stay `false`.
+    let bulk_yielding = host
+        .and_then(|h| tag_is_true(h, "bulk_yielding"))
+        .or_else(|| viewer.and_then(|v| tag_is_true(v, "bulk_yielding")))
+        .unwrap_or(false);
+    Some(BulkTransferScore {
+        bulk_target_bytes: target,
+        bulk_bytes_completed: counter(viewer, "bulk_bytes_completed").unwrap_or(0),
+        bulk_duration_ms,
+        bulk_yield_events: counter(host, "bulk_yield_events").unwrap_or(0),
+        bulk_total_yield_ms: counter(host, "bulk_total_yield_ms").unwrap_or(0),
+        bulk_yielding,
+        bulk_completed: viewer.and_then(|v| tag_is_true(v, "bulk_completed")).unwrap_or(false),
+        bulk_digest_ok: viewer.and_then(|v| tag_is_true(v, "bulk_digest_ok")).unwrap_or(false),
+    })
 }
 
 /// Worst-case static visual score across every event tagged with `visual_psnr_db` + `visual_ssim`.
@@ -1350,6 +1419,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         static_visual: extract_static_visual(host_events, viewer_events),
         motion_cadence,
         env_state: meta.env_state,
+        bulk_transfer: extract_bulk_transfer(host_events, viewer_events),
     }
 }
 
@@ -1752,6 +1822,19 @@ pub fn format_scorecard_report(sc: &Scorecard) -> String {
         ));
     } else {
         out.push_str("Env State:             n/a (no env_state tags traced)\n");
+    }
+    if let Some(bt) = &sc.bulk_transfer {
+        out.push_str(&format!(
+            "Bulk Transfer:         {} {}/{} bytes in {} ms, digest_ok={}, yielding={}, yield_events={} ({} ms)\n",
+            if bt.bulk_completed && bt.bulk_digest_ok { "PASS" } else { "FAIL" },
+            bt.bulk_bytes_completed,
+            bt.bulk_target_bytes,
+            bt.bulk_duration_ms,
+            bt.bulk_digest_ok,
+            if bt.bulk_yielding { "on" } else { "off" },
+            bt.bulk_yield_events,
+            bt.bulk_total_yield_ms,
+        ));
     }
     if sc.telemetry_gap {
         out.push_str(&format!("TELEMETRY_GAP: {}\n", sc.gap_reasons.join("; ")));
@@ -2923,5 +3006,87 @@ mod tests {
 
         let _ = fs::remove_file(&trace_path);
         let _ = fs::remove_file(&flight_path);
+    }
+
+    fn bulk_meta_event(role: TraceRole) -> TraceEvent {
+        TraceEvent::new(5, role, TraceEventKind::SessionMeta {
+            git_sha: String::new(),
+            os: "macos".to_owned(),
+            codec: "hevc".to_owned(),
+            source: "synthetic".to_owned(),
+            width: 1920,
+            height: 1080,
+            target_fps: 60,
+            path_kind: "direct_lan".to_owned(),
+            hybrid_pq: false,
+            protocol: "seat-v2".to_owned(),
+            sndbuf_bytes: 0,
+            rcvbuf_bytes: 0,
+            handshake_ms: 10.0,
+            time_to_first_frame_ms: 20.0,
+        })
+    }
+
+    #[test]
+    fn bulk_transfer_merges_host_and_viewer_session_meta() {
+        const TARGET: u64 = 32 * 1024 * 1024;
+        let (mut host, mut viewer) = make_clean_pair(10, 0.0, 10_000.0, false, None);
+
+        // No bulk tags: no bulk score, and the JSON key is omitted entirely.
+        host.push(bulk_meta_event(TraceRole::Host));
+        viewer.push(bulk_meta_event(TraceRole::Viewer));
+        let plain = analyze_traces(&host, &viewer);
+        assert_eq!(plain.bulk_transfer, None);
+        let json = serde_json::to_value(&plain).expect("json");
+        assert!(json.get("bulk_transfer").is_none(), "non-bulk scorecards stay unchanged");
+
+        host.push(
+            bulk_meta_event(TraceRole::Host)
+                .with_tag("bulk_paste_mib", "32")
+                .with_tag("bulk_yielding", "on")
+                .with_tag("bulk_completed", "true")
+                .with_counter("bulk_target_bytes", TARGET)
+                .with_counter("bulk_bytes_sent", TARGET)
+                .with_counter("bulk_duration_ms", 900)
+                .with_counter("bulk_yield_events", 7)
+                .with_counter("bulk_total_yield_ms", 42)
+                .with_counter("bulk_chunks_sent", 512),
+        );
+        viewer.push(
+            bulk_meta_event(TraceRole::Viewer)
+                .with_tag("bulk_paste_mib", "32")
+                .with_tag("bulk_yielding", "on")
+                .with_tag("bulk_completed", "true")
+                .with_tag("bulk_digest_ok", "true")
+                .with_counter("bulk_target_bytes", TARGET)
+                .with_counter("bulk_bytes_completed", TARGET)
+                .with_counter("bulk_duration_ms", 0),
+        );
+        let sc = analyze_traces(&host, &viewer);
+        assert_eq!(
+            sc.bulk_transfer,
+            Some(BulkTransferScore {
+                bulk_target_bytes: TARGET,
+                bulk_bytes_completed: TARGET,
+                // Viewer reported 0 ms: falls back to host duration.
+                bulk_duration_ms: 900,
+                bulk_yield_events: 7,
+                bulk_total_yield_ms: 42,
+                bulk_yielding: true,
+                bulk_completed: true,
+                bulk_digest_ok: true,
+            })
+        );
+        assert!(format_scorecard_report(&sc).contains("Bulk Transfer:         PASS"));
+        let round_trip: Scorecard =
+            serde_json::from_str(&serde_json::to_string(&sc).expect("ser")).expect("de");
+        assert_eq!(round_trip.bulk_transfer, sc.bulk_transfer);
+
+        // Host-only bulk meta (viewer never reported): present but unproven.
+        let host_only = extract_bulk_transfer(&host, &[]).expect("host bulk meta");
+        assert!(!host_only.bulk_completed);
+        assert!(!host_only.bulk_digest_ok);
+        assert_eq!(host_only.bulk_bytes_completed, 0);
+        assert_eq!(host_only.bulk_target_bytes, TARGET);
     }
 }

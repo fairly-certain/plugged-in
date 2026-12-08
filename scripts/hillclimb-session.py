@@ -925,6 +925,8 @@ def build_pinned_role_command(
     binding_token: str | None = None,
     viewer_ready: dict[str, Any] | None = None,
     viewer_ip: str | None = None,
+    bulk_paste_mib: int = 0,
+    bulk_yielding: str = "on",
 ) -> list[str]:
     cmd = [
         bin_path,
@@ -943,6 +945,9 @@ def build_pinned_role_command(
         "--trace-out",
         trace_path,
     ]
+    if bulk_paste_mib > 0:
+        # Both roles need it: host sends the W3-05 workload, viewer receives + verifies it.
+        cmd += ["--bulk-paste-mib", str(bulk_paste_mib), "--bulk-yielding", bulk_yielding]
     if role == "viewer":
         cmd += [
             "--workload",
@@ -1010,6 +1015,8 @@ def run_pinned_session_e2e(
         readback_mode=args.readback_mode,
         hover_interval_ms=args.hover_interval_ms,
         hover_timeout_ms=args.hover_timeout_ms,
+        bulk_paste_mib=args.bulk_paste_mib,
+        bulk_yielding=args.bulk_yielding,
     )
     session_id = f"scr-bench-{ts_slug}-r{run_idx}"
     binding_token = secrets.token_hex(16)
@@ -1044,6 +1051,8 @@ def run_pinned_session_e2e(
             readback_mode=args.readback_mode,
             hover_interval_ms=args.hover_interval_ms,
             hover_timeout_ms=args.hover_timeout_ms,
+            bulk_paste_mib=args.bulk_paste_mib,
+            bulk_yielding=args.bulk_yielding,
             session_id=session_id,
             binding_token=binding_token,
             viewer_ready=viewer_ready,
@@ -1081,6 +1090,9 @@ def run_pinned_session_e2e(
         ok = False
 
     wait_timeout = float(args.duration) + 30.0
+    if args.bulk_paste_mib > 0:
+        # Host 15 s + viewer 20 s bulk completion grace must never trip the subprocess timeout.
+        wait_timeout += 20.0
     results: dict[str, tuple[str, str, int | None]] = {}
     for label, col in (("host", host_col), ("viewer", viewer_col)):
         if col is None:
@@ -1280,6 +1292,28 @@ def aggregate_motion_cadence(
     return out
 
 
+def aggregate_bulk_transfer(scorecards: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Median numeric bulk fields; `bulk_completed` / `bulk_digest_ok` need every run to pass."""
+    items = [sc.get("bulk_transfer") for sc in scorecards if isinstance(sc.get("bulk_transfer"), dict)]
+    if not items:
+        return None
+    every_run = len(items) == len(scorecards)
+    out: dict[str, Any] = {
+        key: int(round(statistics.median(int(b.get(key, 0) or 0) for b in items)))
+        for key in (
+            "bulk_target_bytes",
+            "bulk_bytes_completed",
+            "bulk_duration_ms",
+            "bulk_yield_events",
+            "bulk_total_yield_ms",
+        )
+    }
+    out["bulk_yielding"] = all(bool(b.get("bulk_yielding")) for b in items)
+    out["bulk_completed"] = every_run and all(bool(b.get("bulk_completed")) for b in items)
+    out["bulk_digest_ok"] = every_run and all(bool(b.get("bulk_digest_ok")) for b in items)
+    return out
+
+
 def aggregate_env_state(scorecards: list[dict[str, Any]]) -> dict[str, Any] | None:
     items = [sc.get("env_state") for sc in scorecards if isinstance(sc.get("env_state"), dict)]
     if not items:
@@ -1339,7 +1373,7 @@ def aggregate_median_scorecard(scorecards: list[dict[str, Any]]) -> dict[str, An
     rep = sorted_by_p95[mid_idx]
     rep_domain = rep.get("domain_audit") or {}
 
-    return {
+    out: dict[str, Any] = {
         "schema_version": rep.get("schema_version", 1),
         "clock_fit": rep.get("clock_fit", {}),
         "wire_asymmetry_bound_ms": med_float("wire_asymmetry_bound_ms"),
@@ -1409,6 +1443,10 @@ def aggregate_median_scorecard(scorecards: list[dict[str, Any]]) -> dict[str, An
         "env_state": aggregate_env_state(scorecards),
         "runs_aggregated": len(scorecards),
     }
+    bulk = aggregate_bulk_transfer(scorecards)
+    if bulk is not None:
+        out["bulk_transfer"] = bulk
+    return out
 
 
 def _diff_metric(
@@ -1521,6 +1559,12 @@ def gate_failures(scorecard: dict[str, Any], allow_gap: bool) -> list[str]:
         reasons.append("STUCK_KEYS")
     if bool(scorecard.get("telemetry_gap", False)) and not allow_gap:
         reasons.append("TELEMETRY_GAP")
+    bt = scorecard.get("bulk_transfer")
+    if isinstance(bt, dict):
+        if not bt.get("bulk_completed"):
+            reasons.append("BULK_INCOMPLETE")
+        if not bt.get("bulk_digest_ok"):
+            reasons.append("BULK_DIGEST_MISMATCH")
     return reasons
 
 
@@ -1558,7 +1602,7 @@ def build_results_metrics(
     def per_run(group: str, key: str) -> list[float | None]:
         return [_pick(sc, group, key) for sc in scorecards]
 
-    return {
+    metrics: dict[str, Any] = {
         "video_to_vsync_p50_ms": _pick(median, "to_vsync_ms", "p50_ms"),
         "video_to_vsync_p95_ms": _pick(median, "to_vsync_ms", "p95_ms"),
         "video_to_present_call_p50_ms": _pick(median, "to_present_call_ms", "p50_ms"),
@@ -1602,6 +1646,24 @@ def build_results_metrics(
             "stuck_keys": [int(sc.get("stuck_keys", 0) or 0) for sc in scorecards],
         },
     }
+    if any(isinstance(sc.get("bulk_transfer"), dict) for sc in scorecards):
+        # W3-05 bulk A/B fields; non-bulk rows keep the exact schema above.
+        bulk = median.get("bulk_transfer") or aggregate_bulk_transfer(scorecards) or {}
+        num_keys = ("bulk_bytes_completed", "bulk_duration_ms", "bulk_yield_events")
+        bool_keys = ("bulk_yielding", "bulk_completed", "bulk_digest_ok")
+        for key in num_keys:
+            metrics[key] = int(bulk[key]) if isinstance(bulk.get(key), (int, float)) else None
+        for key in bool_keys:
+            metrics[key] = bool(bulk.get(key, False))
+        for key in num_keys:
+            metrics["per_run"][key] = [
+                (sc.get("bulk_transfer") or {}).get(key) for sc in scorecards
+            ]
+        for key in bool_keys:
+            metrics["per_run"][key] = [
+                (sc.get("bulk_transfer") or {}).get(key) for sc in scorecards
+            ]
+    return metrics
 
 
 def build_env_state(
@@ -1951,6 +2013,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hover oracle censoring timeout in ms (default: 250.0)",
     )
     p.add_argument(
+        "--bulk-paste-mib",
+        type=int,
+        default=0,
+        help=(
+            "Concurrent bulk clipboard workload size in MiB over Seat v2 VO leg "
+            "(0..=32, default: 0 = off)"
+        ),
+    )
+    p.add_argument(
+        "--bulk-yielding",
+        choices=("on", "off"),
+        default="on",
+        help="Per-path bulk yielding controller toggle for W3-05 A/B (default: on)",
+    )
+    p.add_argument(
         "--experiment-id",
         help="SCHEMA.md experiment_id (default: --tag)",
     )
@@ -2049,7 +2126,15 @@ def main(argv: list[str] | None = None) -> int:
     if not args.hover_timeout_ms > 0:
         print("Error: --hover-timeout-ms must be > 0", file=sys.stderr)
         return 2
+    if not 0 <= args.bulk_paste_mib <= 32:
+        print("Error: --bulk-paste-mib must be in 0..=32", file=sys.stderr)
+        return 2
     pinned = bool(args.pinned) and args.mode == "session-e2e"
+    if args.bulk_paste_mib > 0 and not pinned:
+        print(
+            "WARNING: --bulk-paste-mib only runs on pinned session-e2e roles; ignored here",
+            file=sys.stderr,
+        )
     if pinned and args.netem:
         print(
             "WARNING: --netem is not forwarded to pinned session-e2e roles (apply netem on the rig)",
@@ -2264,6 +2349,8 @@ def main(argv: list[str] | None = None) -> int:
                     readback_mode=args.readback_mode,
                     hover_interval_ms=args.hover_interval_ms,
                     hover_timeout_ms=args.hover_timeout_ms,
+                    bulk_paste_mib=args.bulk_paste_mib,
+                    bulk_yielding=args.bulk_yielding,
                 )
                 host_preview = build_pinned_role_command(
                     role="host",
@@ -2278,6 +2365,8 @@ def main(argv: list[str] | None = None) -> int:
                     readback_mode=args.readback_mode,
                     hover_interval_ms=args.hover_interval_ms,
                     hover_timeout_ms=args.hover_timeout_ms,
+                    bulk_paste_mib=args.bulk_paste_mib,
+                    bulk_yielding=args.bulk_yielding,
                     session_id=f"scr-bench-{ts_slug}-r{run_idx}",
                 )
                 print(

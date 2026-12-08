@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +27,8 @@ use plugged_in_transport::{
 
 use super::legs::local_scope_ids_for;
 use super::{
-    PINNED_VIEWER_DIAL_DEADLINE, accept_pinned_leg, dial_pinned_leg_with_scope_ids,
+    PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE, accept_pinned_leg,
+    dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, hex_lower,
     send_pinned_input_datagram, send_pinned_release_all,
 };
 use crate::binding::{BindLegRole, SingleUseBindSlot, absorb_post_bind_datagram};
@@ -93,6 +95,135 @@ impl fmt::Debug for PinnedViewerTransport {
                 .finish(),
         }
     }
+}
+
+/// Lock-free results of the viewer's concurrent synthetic bulk workload receiver (`W3-05`).
+#[derive(Debug, Default)]
+pub struct PinnedViewerBulkStats {
+    /// Expected workload size in bytes.
+    pub target_bytes: AtomicU64,
+    /// Payload bytes received so far (live progress, final on completion).
+    pub bytes_completed: AtomicU64,
+    /// First payload byte to last payload byte, in microseconds (set on completion).
+    pub duration_us: AtomicU64,
+    /// `true` once a whole stream of exactly `target_bytes` was received.
+    pub completed: AtomicBool,
+    /// `true` when offer id, length, and SHA-256 all match the expected workload.
+    pub digest_ok: AtomicBool,
+    received_sha256: std::sync::Mutex<Option<String>>,
+}
+
+impl PinnedViewerBulkStats {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn target_bytes(&self) -> u64 {
+        self.target_bytes.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn bytes_completed(&self) -> u64 {
+        self.bytes_completed.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn duration_us(&self) -> u64 {
+        self.duration_us.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn completed(&self) -> bool {
+        self.completed.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn digest_ok(&self) -> bool {
+        self.digest_ok.load(Ordering::Acquire)
+    }
+
+    /// Lowercase 64-hex SHA-256 of the received payload (`None` until a stream completes).
+    #[must_use]
+    pub fn received_sha256(&self) -> Option<String> {
+        self.received_sha256
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_received_sha256(&self, hex: String) {
+        *self
+            .received_sha256
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hex);
+    }
+}
+
+/// Receive the synthetic bulk workload from `control`'s `-10` uni-stream in 64 KiB chunks,
+/// hashing as it streams (never buffers the payload), then verify it. Viewer shutdown, sleep,
+/// or disconnect (`shutdown_rx`) cancels it at once.
+async fn receive_bulk_workload(
+    control: PeerSession,
+    expected_bytes: usize,
+    stats: Arc<PinnedViewerBulkStats>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    use sha2::{Digest, Sha256};
+
+    stats
+        .target_bytes
+        .store(expected_bytes as u64, Ordering::Release);
+    let mut hasher = Sha256::new();
+    let mut first_chunk_at: Option<Instant> = None;
+    let recv = control.recv_clipboard_bulk_chunks(|chunk| {
+        first_chunk_at.get_or_insert_with(Instant::now);
+        hasher.update(chunk);
+        stats
+            .bytes_completed
+            .fetch_add(chunk.len() as u64, Ordering::AcqRel);
+        Ok(())
+    });
+    let res = tokio::select! {
+        biased;
+        () = async {
+            while !*shutdown_rx.borrow_and_update() {
+                if shutdown_rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        } => return,
+        res = recv => res,
+    };
+    let (offer_id, _mime, bytes_received) = match res {
+        Ok(done) => done,
+        Err(e) => {
+            if !control.is_closed() {
+                eprintln!("[plugged-in-session] pinned viewer bulk workload receive failed: {e}");
+            }
+            return;
+        }
+    };
+    let duration_us = first_chunk_at.map_or(0, |t| {
+        u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+    });
+    let received_hex = hex_lower(&hasher.finalize());
+    let digest_ok = offer_id == PINNED_BULK_WORKLOAD_OFFER_ID
+        && bytes_received == expected_bytes
+        && tokio::task::spawn_blocking(move || expected_bulk_workload_sha256_hex(expected_bytes))
+            .await
+            .is_ok_and(|expected_hex| expected_hex == received_hex);
+    stats
+        .bytes_completed
+        .store(bytes_received as u64, Ordering::Release);
+    stats.duration_us.store(duration_us, Ordering::Release);
+    stats.set_received_sha256(received_hex);
+    stats.digest_ok.store(digest_ok, Ordering::Release);
+    // Published last so a reader that sees `true` also sees the digest verdict.
+    stats
+        .completed
+        .store(bytes_received == expected_bytes, Ordering::Release);
 }
 
 /// Lazily-started 1-worker Tokio reactor used ONLY when [`PinnedViewerTransport::bind_for_direction`]
@@ -245,6 +376,11 @@ pub struct PinnedViewerConfig {
     /// supplies the local interface indices that scope `fe80::/10` candidates (defaults to
     /// [`NetworkCoordinator::system`] for scoping only).
     pub network: Option<Arc<NetworkCoordinator>>,
+    /// Expected size of the host's synthetic bulk workload on `VO` (`0` = receiver disabled
+    /// unless `bulk_stats` is set).
+    pub bulk_expected_bytes: usize,
+    /// Results of the concurrent bulk workload receiver.
+    pub bulk_stats: Option<Arc<PinnedViewerBulkStats>>,
 }
 
 impl fmt::Debug for PinnedViewerConfig {
@@ -263,6 +399,8 @@ impl fmt::Debug for PinnedViewerConfig {
             .field("has_telemetry", &self.telemetry.is_some())
             .field("has_power", &self.power.is_some())
             .field("has_network", &self.network.is_some())
+            .field("bulk_expected_bytes", &self.bulk_expected_bytes)
+            .field("has_bulk_stats", &self.bulk_stats.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -370,6 +508,8 @@ impl PinnedViewerConfig {
             telemetry: None,
             power: None,
             network,
+            bulk_expected_bytes: 0,
+            bulk_stats: None,
         })
     }
 
@@ -399,6 +539,19 @@ impl PinnedViewerConfig {
     #[must_use]
     pub fn with_network(mut self, network: Arc<NetworkCoordinator>) -> Self {
         self.network = Some(network);
+        self
+    }
+
+    /// Receive and verify the host's synthetic bulk workload (`expected_bytes`) concurrently
+    /// with video, publishing results into `stats`.
+    #[must_use]
+    pub fn with_bulk_receiver(
+        mut self,
+        expected_bytes: usize,
+        stats: Arc<PinnedViewerBulkStats>,
+    ) -> Self {
+        self.bulk_expected_bytes = expected_bytes;
+        self.bulk_stats = Some(stats);
         self
     }
 
@@ -855,6 +1008,17 @@ async fn run_pinned_viewer(
                 );
             })
             .ok()
+    });
+
+    // Concurrent `VO` bulk workload receiver, cancelled by this session's own shutdown watch.
+    let (bulk_shutdown_tx, bulk_shutdown_rx) = tokio::sync::watch::channel(false);
+    let bulk_task = (cfg.bulk_expected_bytes > 0 || cfg.bulk_stats.is_some()).then(|| {
+        tokio::spawn(receive_bulk_workload(
+            control.clone(),
+            cfg.bulk_expected_bytes,
+            cfg.bulk_stats.clone().unwrap_or_default(),
+            bulk_shutdown_rx,
+        ))
     });
 
     // Immediate RTT probe on `VO` so the host sees viewer activity and starts capture.
@@ -1439,8 +1603,17 @@ async fn run_pinned_viewer(
         release_all_traced(&control, &telemetry, &mut flight_prod);
     }
     telemetry.drain_producers();
-    // Step 2: stop the decoder, flush briefly, and close BOTH legs so the host learns of the
-    // disconnect immediately.
+    // Step 2: cancel the bulk receiver, stop the decoder, flush briefly, and close BOTH legs so
+    // the host learns of the disconnect immediately.
+    let _ = bulk_shutdown_tx.send(true);
+    if let Some(mut handle) = bulk_task
+        && tokio::time::timeout(Duration::from_millis(200), &mut handle)
+            .await
+            .is_err()
+    {
+        handle.abort();
+        let _ = handle.await;
+    }
     drop(decoder.take());
     if allow_input {
         tokio::time::sleep(Duration::from_millis(25)).await;

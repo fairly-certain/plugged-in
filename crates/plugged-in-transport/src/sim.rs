@@ -18,6 +18,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
+use crate::bulk::{BulkTransferStats, PerPathBulkYielder};
 use crate::quic::{ConnectionFailure, TransportError};
 use crate::traits::{
     TransportPathStats, TransportSession, TransportStats, TransportUdpStats,
@@ -378,6 +379,10 @@ struct SimSharedState {
     rx_bytes: AtomicU64,
     lost_packets: AtomicU64,
     lost_bytes: AtomicU64,
+    /// Injected RTT override in microseconds (`0` = use the profile RTT).
+    rtt_override_us: AtomicU64,
+    /// Injected congestion events added on top of simulated datagram drops.
+    injected_congestion_events: AtomicU64,
 }
 
 /// Deterministic in-memory async peer session implementing [`TransportSession`].
@@ -423,6 +428,8 @@ impl SimSession {
             rx_bytes: AtomicU64::new(0),
             lost_packets: AtomicU64::new(0),
             lost_bytes: AtomicU64::new(0),
+            rtt_override_us: AtomicU64::new(0),
+            injected_congestion_events: AtomicU64::new(0),
         });
 
         let (a_dgram_tx, b_dgram_rx) = mpsc::unbounded_channel();
@@ -490,6 +497,30 @@ impl SimSession {
         self.shared.rebind_count.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Override the reported RTT (`None` restores the profile RTT). Applies to this pair only.
+    pub fn set_rtt_override(&self, rtt: Option<Duration>) {
+        let us = rtt.map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX).max(1));
+        self.shared.rtt_override_us.store(us, Ordering::Release);
+    }
+
+    /// Add `delta` congestion events to the cumulative `path.congestion_events` counter.
+    pub fn inject_congestion_events(&self, delta: u64) {
+        self.shared
+            .injected_congestion_events
+            .fetch_add(delta, Ordering::AcqRel);
+    }
+
+    /// Add to the cumulative `path.lost_packets` / `path.lost_bytes` counters.
+    pub fn inject_packet_loss(&self, packets: u64, bytes: u64) {
+        self.shared.lost_packets.fetch_add(packets, Ordering::AcqRel);
+        self.shared.lost_bytes.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    /// Set the reported datagram send-buffer headroom.
+    pub fn set_datagram_send_buffer_space(&self, bytes: usize) {
+        self.shared.buffer_space.store(bytes, Ordering::Release);
+    }
+
     #[must_use]
     pub fn rebind_count(&self) -> u64 {
         self.shared.rebind_count.load(Ordering::Acquire)
@@ -506,6 +537,10 @@ impl TransportSession for SimSession {
     }
 
     fn rtt(&self) -> Duration {
+        let override_us = self.shared.rtt_override_us.load(Ordering::Acquire);
+        if override_us != 0 {
+            return Duration::from_micros(override_us);
+        }
         Duration::from_micros(
             self.shared
                 .profile
@@ -535,7 +570,9 @@ impl TransportSession for SimSession {
             path: TransportPathStats {
                 rtt: self.rtt(),
                 cwnd: self.shared.buffer_space.load(Ordering::Acquire) as u64,
-                congestion_events: lost_pkts,
+                congestion_events: lost_pkts.saturating_add(
+                    self.shared.injected_congestion_events.load(Ordering::Acquire),
+                ),
                 lost_packets: lost_pkts,
                 lost_bytes,
                 sent_packets: tx_pkts,
@@ -678,6 +715,47 @@ impl TransportSession for SimSession {
         self.bulk_tx
             .send((offer_id, mime_type.to_owned(), data.to_vec()))
             .map_err(|_| Self::closed_error())
+    }
+
+    async fn send_clipboard_bulk_paced(
+        &self,
+        offer_id: u64,
+        mime_type: &str,
+        data: &[u8],
+        yielder: &mut PerPathBulkYielder,
+    ) -> Result<BulkTransferStats, TransportError> {
+        let started = std::time::Instant::now();
+        let mut transfer = BulkTransferStats::default();
+        let mut offset = 0usize;
+        while offset < data.len() {
+            if self.is_closed() {
+                return Err(Self::closed_error());
+            }
+            let decision = yielder.decide_next_chunk(
+                yielder.now_us(),
+                &self.stats(),
+                self.datagram_send_buffer_space(),
+                None,
+            );
+            if !decision.yield_delay.is_zero() {
+                tokio::time::sleep(decision.yield_delay).await;
+            }
+            let end = offset
+                .saturating_add(decision.chunk_bytes.max(1))
+                .min(data.len());
+            let len = end - offset;
+            yielder.record_chunk_sent(len, &decision);
+            transfer.record_chunk(len, &decision);
+            offset = end;
+        }
+        if self.is_closed() {
+            return Err(Self::closed_error());
+        }
+        self.bulk_tx
+            .send((offer_id, mime_type.to_owned(), data.to_vec()))
+            .map_err(|_| Self::closed_error())?;
+        transfer.duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Ok(transfer)
     }
 
     fn recv_clipboard_bulk(
@@ -833,5 +911,54 @@ mod tests {
         a.close();
         b.closed().await;
         assert!(b.is_closed());
+    }
+
+    #[tokio::test]
+    async fn sim_paced_bulk_yields_under_injected_pressure_and_clean_path_does_not() {
+        use crate::bulk::{BulkYieldPolicy, PerPathBulkYielder};
+
+        let (a, b) = SimSession::pair(NetProfile::LAN_CLEAN, 3);
+        let payload = vec![0xA5u8; 1024 * 1024];
+
+        let mut clean = PerPathBulkYielder::new(BulkYieldPolicy::default());
+        let stats = a
+            .send_clipboard_bulk_paced(1, "text/plain", &payload, &mut clean)
+            .await
+            .unwrap();
+        assert_eq!(stats.yield_events, 0);
+        assert_eq!(stats.chunks_sent, 16);
+        assert_eq!(stats.max_chunk_bytes, 64 * 1024);
+        assert_eq!(b.recv_clipboard_bulk().await.unwrap(), (1, "text/plain".to_owned(), payload.clone()));
+
+        // Fault injection: RTT spike, CE, loss, and a starved datagram buffer.
+        let mut congested = PerPathBulkYielder::new(BulkYieldPolicy::default());
+        let first = congested.decide_next_chunk(congested.now_us(), &a.stats(), a.datagram_send_buffer_space(), None);
+        assert!(!first.yielded);
+        a.set_rtt_override(Some(Duration::from_millis(40)));
+        a.inject_congestion_events(2);
+        a.inject_packet_loss(3, 3_000);
+        a.set_datagram_send_buffer_space(1024);
+        let st = a.stats();
+        assert_eq!(st.path.rtt, Duration::from_millis(40));
+        assert_eq!(st.path.congestion_events, 5);
+        assert_eq!(st.path.lost_packets, 3);
+        assert_eq!(st.path.lost_bytes, 3_000);
+        assert_eq!(a.datagram_send_buffer_space(), 1024);
+
+        let stats = a
+            .send_clipboard_bulk_paced(2, "text/plain", &payload[..64 * 1024], &mut congested)
+            .await
+            .unwrap();
+        assert!(stats.yield_events >= 1);
+        assert_eq!(stats.min_chunk_bytes, 16 * 1024);
+        assert_eq!(clean.total_yield_events(), 0, "yielders must stay isolated");
+        assert_eq!(b.recv_clipboard_bulk().await.unwrap().1, "text/plain");
+
+        a.set_rtt_override(None);
+        assert_ne!(a.stats().path.rtt, Duration::from_millis(40));
+
+        a.close();
+        let mut y = PerPathBulkYielder::new(BulkYieldPolicy::default());
+        assert!(a.send_clipboard_bulk_paced(3, "x", b"abc", &mut y).await.is_err());
     }
 }
