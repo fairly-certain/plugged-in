@@ -155,7 +155,55 @@ pub(crate) fn drain_decoder_outputs(
     prev_viewer_present_us: &mut u64,
     prev_host_capture_us: &mut u64,
 ) -> bool {
+    let (decoded_any, had_error) = drain_decoder_outputs_core(
+        dec,
+        host,
+        telemetry,
+        flight_prod,
+        anomaly_detector,
+        pending_meta,
+        ctrl_for_ack,
+        last_decoded_frame,
+        last_presented_frame,
+        frames_rendered,
+        win_frames,
+        last_dec_ms,
+        last_gpu_ms,
+        last_zero_copy,
+        last_nv12_renderer,
+        last_dims,
+        prev_viewer_present_us,
+        prev_host_capture_us,
+    );
+    if had_error {
+        reassembler.mark_decode_error();
+    }
+    decoded_any
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drain_decoder_outputs_core(
+    dec: &mut dyn VideoDecoder,
+    host: &dyn ScreenShareHost,
+    telemetry: &TelemetryHub,
+    flight_prod: &mut telemetry::FlightRecorderProducer,
+    anomaly_detector: &mut telemetry::AnomalyDetector,
+    pending_meta: &mut HashMap<u32, PendingViewerFrameMeta>,
+    ctrl_for_ack: &PeerSession,
+    last_decoded_frame: &mut u32,
+    last_presented_frame: &mut u32,
+    frames_rendered: &mut u64,
+    win_frames: &mut u64,
+    last_dec_ms: &mut f64,
+    last_gpu_ms: &mut f64,
+    last_zero_copy: &mut bool,
+    last_nv12_renderer: &mut bool,
+    last_dims: &mut (u32, u32),
+    prev_viewer_present_us: &mut u64,
+    prev_host_capture_us: &mut u64,
+) -> (bool, bool) {
     let mut decoded_any = false;
+    let mut had_error = false;
     while let Some(res) = dec.poll() {
         match res {
             Ok(DecodedOutput::Frame {
@@ -307,7 +355,7 @@ pub(crate) fn drain_decoder_outputs(
             }
             Err(e) => {
                 let msg = e.to_string();
-                reassembler.mark_decode_error();
+                had_error = true;
                 host.on_drop_event("viewer_decode_err", 0, None, &msg);
                 telemetry.record_drop(
                     Some(flight_prod),
@@ -320,5 +368,5 @@ pub(crate) fn drain_decoder_outputs(
             }
         }
     }
-    decoded_any
+    (decoded_any, had_error)
 }

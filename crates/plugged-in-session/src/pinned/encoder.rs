@@ -131,6 +131,9 @@ pub(super) fn run_pinned_blocking_encoder(
             generate_test_card_with_format,
         };
 
+        let _latency_guard = plugged_in_platform::LatencyCriticalGuard::acquire();
+        plugged_in_media::apple::elevate_media_thread_qos();
+
         let clamped = clamp_negotiated_video_mode(
             VideoModeRequest {
                 width: 1920,
