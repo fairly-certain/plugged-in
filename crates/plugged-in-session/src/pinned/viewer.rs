@@ -592,6 +592,90 @@ impl Drop for PinnedViewerShutdownGuard {
     }
 }
 
+struct DirectInputState {
+    control: OnceLock<PeerSession>,
+    active: AtomicBool,
+    telemetry: Arc<TelemetryHub>,
+}
+
+impl DirectInputState {
+    fn new(telemetry: Arc<TelemetryHub>) -> Self {
+        Self {
+            control: OnceLock::new(),
+            active: AtomicBool::new(false),
+            telemetry,
+        }
+    }
+
+    fn publish_control(&self, control: PeerSession) {
+        let _ = self.control.set(control);
+        self.active.store(true, Ordering::Release);
+    }
+
+    fn deactivate(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn try_send_input(&self, ev: &InputEvent) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(control) = self.control.get() else {
+            return false;
+        };
+        if control.is_closed() {
+            return false;
+        }
+        let tx_us = now_monotonic_us();
+        send_pinned_input_datagram(control, ev);
+        let rec = telemetry::FlightRecord::input_trace(
+            tx_us,
+            telemetry::TraceRole::Viewer,
+            ev.seq,
+            input_kind_code(ev.kind),
+            ev.code,
+            ev.ts_us,
+            tx_us,
+            tx_us,
+            0,
+            0,
+        );
+        self.telemetry.record_flight(rec);
+        self.telemetry.emit_record_if_tracing(rec);
+        true
+    }
+
+    fn try_release_all(&self) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(control) = self.control.get() else {
+            return false;
+        };
+        if control.is_closed() {
+            return false;
+        }
+        let tx_us = now_monotonic_us();
+        send_pinned_release_all(control);
+        let ev = InputEvent::new(0, tx_us, InputKind::ReleaseAll, 0, 0, 0);
+        let rec = telemetry::FlightRecord::input_trace(
+            tx_us,
+            telemetry::TraceRole::Viewer,
+            ev.seq,
+            input_kind_code(ev.kind),
+            0,
+            ev.ts_us,
+            tx_us,
+            tx_us,
+            0,
+            0,
+        );
+        self.telemetry.record_flight(rec);
+        self.telemetry.emit_record_if_tracing(rec);
+        true
+    }
+}
+
 /// Cloneable handle to a running dual-channel mutually-pinned zero-copy screen viewer.
 ///
 /// Dropping the last clone automatically sends `ReleaseAllNow` (when interactive) followed by
@@ -600,6 +684,7 @@ impl Drop for PinnedViewerShutdownGuard {
 pub struct PinnedViewerHandle {
     tx: tokio::sync::mpsc::UnboundedSender<PinnedViewerCommand>,
     allow_input: bool,
+    direct_input: Arc<DirectInputState>,
     _shutdown_guard: Arc<PinnedViewerShutdownGuard>,
 }
 
@@ -625,15 +710,24 @@ impl PinnedViewerHandle {
     }
 
     /// Forward a single 32-byte wire [`InputEvent`] to the host (no-op when view-only).
+    ///
+    /// Once the `VO` control leg is established, transmits synchronously via `quinn`'s lock-free
+    /// `send_datagram` path to avoid channel + Tokio scheduler wakeup latency.
     pub fn forward_input(&self, ev: InputEvent) {
-        if self.allow_input {
+        if !self.allow_input {
+            return;
+        }
+        if !self.direct_input.try_send_input(&ev) {
             let _ = self.tx.send(PinnedViewerCommand::ForwardInput(ev));
         }
     }
 
     /// Send an ungated 3x redundant `ReleaseAll` burst (no-op when view-only).
     pub fn release_all_now(&self) {
-        if self.allow_input {
+        if !self.allow_input {
+            return;
+        }
+        if !self.direct_input.try_release_all() {
             let _ = self.tx.send(PinnedViewerCommand::ReleaseAllNow);
         }
     }
@@ -670,6 +764,12 @@ pub fn spawn_pinned_viewer(
     host: Arc<dyn ScreenShareHost>,
 ) -> PinnedViewerHandle {
     let allow_input = cfg.allow_input();
+    let shared_telemetry = cfg
+        .telemetry
+        .clone()
+        .unwrap_or_else(|| Arc::new(TelemetryHub::in_memory()));
+    let direct_input = Arc::new(DirectInputState::new(Arc::clone(&shared_telemetry)));
+    let direct_input_bg = Arc::clone(&direct_input);
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<PinnedViewerCommand>();
     let guard_tx = cmd_tx.clone();
     let host_err = Arc::clone(&host);
@@ -687,7 +787,13 @@ pub fn spawn_pinned_viewer(
                 host.on_notice("error: failed to start Tokio runtime for pinned viewer".into());
                 return;
             };
-            rt.block_on(run_pinned_viewer(cfg, host, cmd_rx));
+            rt.block_on(run_pinned_viewer(
+                cfg,
+                host,
+                cmd_rx,
+                shared_telemetry,
+                direct_input_bg,
+            ));
         }) {
         Ok(handle) => Some(handle),
         Err(e) => {
@@ -699,6 +805,7 @@ pub fn spawn_pinned_viewer(
     PinnedViewerHandle {
         tx: cmd_tx,
         allow_input,
+        direct_input,
         _shutdown_guard: Arc::new(PinnedViewerShutdownGuard {
             tx: guard_tx,
             allow_input,
@@ -1420,6 +1527,8 @@ async fn run_pinned_viewer(
     cfg: PinnedViewerConfig,
     host: Arc<dyn ScreenShareHost>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<PinnedViewerCommand>,
+    telemetry: Arc<TelemetryHub>,
+    direct_input: Arc<DirectInputState>,
 ) {
     let local_addr = cfg
         .transport
@@ -1489,6 +1598,9 @@ async fn run_pinned_viewer(
             format!("Pinned QUIC Tailscale ({label_addr})"),
         ),
     };
+    // Publish the live `VO` control session before `on_peer_connected` so `forward_input`
+    // immediately uses the lock-free direct datagram fast-path.
+    direct_input.publish_control(control.clone());
     host.on_transport_discovered(transport_kind, transport_label);
     host.on_peer_connected(label_addr);
 
@@ -1523,10 +1635,6 @@ async fn run_pinned_viewer(
         .decoder_factory
         .clone()
         .unwrap_or_else(|| Arc::new(NativeDecoderFactory));
-    let telemetry = cfg
-        .telemetry
-        .clone()
-        .unwrap_or_else(|| Arc::new(TelemetryHub::in_memory()));
     let mut flight_prod = telemetry.create_producer();
     let mut reassembler = FrameReassembler::new(6);
     let mut cursor_filter = CursorDatagramFilter::default();
@@ -1931,6 +2039,9 @@ async fn run_pinned_viewer(
             }
         }
     }
+
+    // Disarm the direct-input fast-path before teardown closes `control`.
+    direct_input.deactivate();
 
     // Forward any queued `FramePresented` timestamps, close the decoder queue, and join the
     // dedicated decode thread so every in-flight frame is drained and `decoder` drops cleanly.

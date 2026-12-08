@@ -43,8 +43,8 @@ pub use decoder::{
 };
 pub use idle::{IdleDecision, IdleDetector};
 pub use pattern::{
-    BARCODE_HEIGHT, COLOR_BARS, OracleReport, amplified_diff_rgba, decode_barcode_rgba,
-    generate_high_entropy_test_card_with_format, generate_test_card,
+    BARCODE_HEIGHT, COLOR_BARS, FastTestCardNv12Generator, OracleReport, amplified_diff_rgba,
+    decode_barcode_rgba, generate_high_entropy_test_card_with_format, generate_test_card,
     generate_test_card_with_format, nv12_to_rgba_bt709_full, rgb_to_yuv_bt709_full,
     rgba_to_nv12_bt709_full, rgba_to_p422_10_bt709_full, verify_rendered_rgba,
     yuv_to_rgb_bt709_full,

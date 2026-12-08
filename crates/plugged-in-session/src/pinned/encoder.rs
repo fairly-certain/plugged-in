@@ -118,6 +118,48 @@ fn should_reconfigure_vaapi_vbr_bitrate(
     actual_1s_kbps.saturating_mul(2) >= cur_kbps
 }
 
+/// Minimum inter-frame interval honored when waking early on fresh host input injection
+/// (caps transient input-driven re-phasing bursts at 120 Hz while steady state stays 60 Hz).
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+const MIN_INPUT_WAKE_INTERVAL: Duration = Duration::from_micros(8_333);
+
+/// Sleep out the remainder of `frame_period`, waking early (once `min_wake_interval` has elapsed)
+/// when a fresh `PIIN` input event advances `input_wake` past `observed_input_seq` or `stop_flag`
+/// is raised. Eliminates half-frame phase-alignment dead wait between input injection and capture.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn wait_frame_period_or_input_wake(
+    loop_start: Instant,
+    frame_period: Duration,
+    min_wake_interval: Duration,
+    observed_input_seq: u64,
+    input_wake: &(std::sync::Mutex<u64>, std::sync::Condvar),
+    stop_flag: &AtomicBool,
+) {
+    let min_interval = min_wake_interval.min(frame_period);
+    if let Some(floor_rem) = min_interval.checked_sub(loop_start.elapsed()) {
+        if let Ok(guard) = input_wake.0.lock() {
+            let _ = input_wake
+                .1
+                .wait_timeout_while(guard, floor_rem, |_| !stop_flag.load(Ordering::Relaxed));
+        } else {
+            std::thread::sleep(floor_rem);
+        }
+    }
+    if stop_flag.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(rem) = frame_period.checked_sub(loop_start.elapsed()) else {
+        return;
+    };
+    if let Ok(guard) = input_wake.0.lock() {
+        let _ = input_wake.1.wait_timeout_while(guard, rem, |seq| {
+            *seq <= observed_input_seq && !stop_flag.load(Ordering::Relaxed)
+        });
+    } else {
+        std::thread::sleep(rem);
+    }
+}
+
 /// Dedicated-thread capture + encode loop. Sends `(frame, fec_group, enc_start_us)` so the
 /// async sender can attribute every host stage.
 ///
@@ -129,6 +171,7 @@ pub(super) fn run_pinned_blocking_encoder(
     frame_tx: tokio::sync::mpsc::Sender<(EncodedFrame, usize, u64)>,
     abr: Arc<std::sync::Mutex<GenerationFencedAbrGate>>,
     last_injected_input_seq: Arc<AtomicU64>,
+    input_wake: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     telemetry: Option<Arc<TelemetryHub>>,
     stop_flag: Arc<AtomicBool>,
     stats: Arc<PinnedHostStats>,
@@ -150,8 +193,8 @@ pub(super) fn run_pinned_blocking_encoder(
             VirtualDisplayConfig,
         };
         use plugged_in_media::{
-            EncoderConfig, VideoCodec, generate_high_entropy_test_card_with_format,
-            generate_test_card_with_format,
+            EncoderConfig, FastTestCardNv12Generator, VideoCodec,
+            generate_high_entropy_test_card_with_format,
         };
 
         let _latency_guard = plugged_in_platform::LatencyCriticalGuard::acquire();
@@ -259,6 +302,8 @@ pub(super) fn run_pinned_blocking_encoder(
         // Emit real frame #1 directly as the initial IDR instead of an unpresented dummy frame #0
         // so TTFF does not pay for encoding, sending, and discarding a throwaway warm-up AU.
         let mut idle_detector = IdleDetector::new();
+        let mut fast_test_card = (capturer.is_none() && !high_entropy_synthetic)
+            .then(|| FastTestCardNv12Generator::new(width, height));
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_overwritten: u64 = 0;
@@ -307,7 +352,7 @@ pub(super) fn run_pinned_blocking_encoder(
             }
             let force_kf = frame_id == 1 || action.is_some_and(|a| a.force_keyframe);
             let fec_group = action.map_or(8, |a| a.fec_group_size);
-            let input_seq = last_injected_input_seq.load(Ordering::Acquire);
+            let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
 
             let mut enc_start_us = now_monotonic_us();
             let encode_attempt: Option<(u64, Result<EncodedFrame, MediaError>)> =
@@ -343,24 +388,31 @@ pub(super) fn run_pinned_blocking_encoder(
                     if force_kf {
                         idle_detector.invalidate();
                     }
-                    let (yuv, _) = if high_entropy_synthetic {
+                    let high_entropy_buf = high_entropy_synthetic.then(|| {
                         generate_high_entropy_test_card_with_format(
                             width,
                             height,
                             frame_id,
                             PixelFormat::Nv12,
                         )
+                        .0
+                    });
+                    let planes = if let Some(ref yuv) = high_entropy_buf {
+                        yuv.planes()
                     } else {
-                        generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12)
+                        fast_test_card
+                            .as_mut()
+                            .expect("fast test card initialized for synthetic mode")
+                            .render(frame_id)
                     };
-                    if idle_detector.inspect_nv12(yuv.planes(), force_kf) == IdleDecision::SkipIdle
-                    {
+                    if idle_detector.inspect_nv12(planes, force_kf) == IdleDecision::SkipIdle {
                         None
                     } else {
                         // Only frames that reach the encoder consume a capture sequence so idle
                         // skips never surface as unattributed capture gaps.
                         synth_capture_seq = synth_capture_seq.wrapping_add(1);
                         let cap_ts = now_monotonic_us();
+                        input_seq = last_injected_input_seq.load(Ordering::Acquire);
                         enc_start_us = cap_ts;
                         let encoded = MacPixelBuffer::new_with_format(
                             width,
@@ -369,7 +421,7 @@ pub(super) fn run_pinned_blocking_encoder(
                             ColorMatrix::Bt709Full,
                         )
                         .and_then(|mut pb| {
-                            pb.copy_from_nv12(yuv.planes())?;
+                            pb.copy_from_nv12(planes)?;
                             encoder.encode_pixel_buffer_with_meta(
                                 &pb,
                                 frame_id,
@@ -409,10 +461,14 @@ pub(super) fn run_pinned_blocking_encoder(
                 }
             }
             if capturer.is_none() {
-                let elapsed = loop_start.elapsed();
-                if let Some(rem) = frame_period.checked_sub(elapsed) {
-                    std::thread::sleep(rem);
-                }
+                wait_frame_period_or_input_wake(
+                    loop_start,
+                    frame_period,
+                    MIN_INPUT_WAKE_INTERVAL,
+                    input_seq,
+                    &input_wake,
+                    &stop_flag,
+                );
             }
         }
         Ok(())
@@ -422,8 +478,8 @@ pub(super) fn run_pinned_blocking_encoder(
     {
         use plugged_in_media::linux::{LinuxEncoderSource, LinuxVaapiHevcEncoder};
         use plugged_in_media::{
-            EncoderConfig, VideoCodec, generate_high_entropy_test_card_with_format,
-            generate_test_card_with_format,
+            EncoderConfig, FastTestCardNv12Generator, VideoCodec,
+            generate_high_entropy_test_card_with_format,
         };
         use plugged_in_platform::linux::{LinuxScreenCastSession, ScreenCastMode};
 
@@ -495,6 +551,8 @@ pub(super) fn run_pinned_blocking_encoder(
 
         // Emit real frame #1 directly as the initial IDR instead of dummy frame #0 `prewarm()`.
         let mut idle_detector = IdleDetector::new();
+        let mut fast_test_card = (!is_pipewire && !high_entropy_synthetic)
+            .then(|| FastTestCardNv12Generator::new(width, height));
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_pw_capture_seq: u64 = 0;
@@ -508,7 +566,7 @@ pub(super) fn run_pinned_blocking_encoder(
 
         while !stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
-            let input_seq = last_injected_input_seq.load(Ordering::Acquire);
+            let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
             let mut enc_start_us = now_monotonic_us();
             let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
                 encoder.recv_timeout(Duration::from_millis(20))
@@ -519,24 +577,32 @@ pub(super) fn run_pinned_blocking_encoder(
                     // already an IDR with VPS/SPS/PPS; skip redundant `force_keyframe()`.
                     idle_detector.invalidate();
                 }
-                let (yuv, _) = if high_entropy_synthetic {
+                let high_entropy_buf = high_entropy_synthetic.then(|| {
                     generate_high_entropy_test_card_with_format(
                         width,
                         height,
                         frame_id,
                         PixelFormat::Nv12,
                     )
+                    .0
+                });
+                let planes = if let Some(ref yuv) = high_entropy_buf {
+                    yuv.planes()
                 } else {
-                    generate_test_card_with_format(width, height, frame_id, PixelFormat::Nv12)
+                    fast_test_card
+                        .as_mut()
+                        .expect("fast test card initialized for synthetic mode")
+                        .render(frame_id)
                 };
-                if idle_detector.inspect_nv12(yuv.planes(), force_kf) == IdleDecision::SkipIdle {
+                if idle_detector.inspect_nv12(planes, force_kf) == IdleDecision::SkipIdle {
                     None
                 } else {
                     synth_capture_seq = synth_capture_seq.wrapping_add(1);
                     let cap_ts = now_monotonic_us();
+                    input_seq = last_injected_input_seq.load(Ordering::Acquire);
                     enc_start_us = cap_ts;
                     Some(encoder.encode_nv12_with_meta(
-                        yuv.planes(),
+                        planes,
                         frame_id,
                         synth_capture_seq,
                         cap_ts,
@@ -644,10 +710,14 @@ pub(super) fn run_pinned_blocking_encoder(
                 }
             }
             if !is_pipewire {
-                let elapsed = loop_start.elapsed();
-                if let Some(rem) = frame_period.checked_sub(elapsed) {
-                    std::thread::sleep(rem);
-                }
+                wait_frame_period_or_input_wake(
+                    loop_start,
+                    frame_period,
+                    MIN_INPUT_WAKE_INTERVAL,
+                    input_seq,
+                    &input_wake,
+                    &stop_flag,
+                );
             }
         }
         Ok(())
@@ -660,6 +730,7 @@ pub(super) fn run_pinned_blocking_encoder(
             frame_tx,
             abr,
             last_injected_input_seq,
+            input_wake,
             telemetry,
             stop_flag,
             stats,
@@ -676,7 +747,11 @@ pub(super) fn run_pinned_blocking_encoder(
 
 #[cfg(test)]
 mod tests {
-    use super::should_reconfigure_vaapi_vbr_bitrate;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use super::{should_reconfigure_vaapi_vbr_bitrate, wait_frame_period_or_input_wake};
 
     #[test]
     fn vaapi_vbr_bitrate_reconfig_guard_allows_cuts_and_recovery_skips_idle_upscale() {
@@ -692,5 +767,34 @@ mod tests {
         // Probing above initial ceiling applies as soon as actual rate reaches >= 50% of ceiling.
         assert!(should_reconfigure_vaapi_vbr_bitrate(20_000, 35_000, 20_000, 10_000));
         assert!(should_reconfigure_vaapi_vbr_bitrate(20_000, 35_000, 20_000, 18_000));
+    }
+
+    #[test]
+    fn input_wake_honors_min_interval_and_wakes_early_on_fresh_input() {
+        let wake = Arc::new((Mutex::new(1u64), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake_bg = Arc::clone(&wake);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(12));
+            if let Ok(mut seq) = wake_bg.0.lock() {
+                *seq = 2;
+                wake_bg.1.notify_one();
+            }
+        });
+        let start = Instant::now();
+        wait_frame_period_or_input_wake(
+            start,
+            Duration::from_millis(80),
+            Duration::from_millis(10),
+            1,
+            &wake,
+            &stop,
+        );
+        let elapsed = start.elapsed();
+        let _ = t.join();
+        assert!(
+            elapsed >= Duration::from_millis(9) && elapsed < Duration::from_millis(60),
+            "expected wake right after fresh input (10..60ms), got {elapsed:?}"
+        );
     }
 }

@@ -428,12 +428,16 @@ impl fmt::Debug for PinnedHostConfig {
 struct HostStopGuard {
     stop_flag: Arc<AtomicBool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
+    input_wake: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
 }
 
 impl Drop for HostStopGuard {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(true);
+        if let Ok(_guard) = self.input_wake.0.lock() {
+            self.input_wake.1.notify_all();
+        }
     }
 }
 
@@ -1031,9 +1035,11 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     stats.bitrate_kbps.store(initial_kbps, Ordering::Release);
 
     let (internal_shutdown_tx, internal_shutdown_rx) = tokio::sync::watch::channel(false);
+    let input_wake = Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
     let _host_stop_guard = HostStopGuard {
         stop_flag: Arc::clone(&stop_flag),
         shutdown_tx: internal_shutdown_tx.clone(),
+        input_wake: Arc::clone(&input_wake),
     };
     let first_viewer_activity = Arc::new(tokio::sync::Notify::new());
 
@@ -1077,6 +1083,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let ctrl_first_rx = Arc::clone(&first_viewer_activity);
     let last_injected_input_seq = Arc::new(AtomicU64::new(0));
     let ctrl_input_seq = Arc::clone(&last_injected_input_seq);
+    let ctrl_input_wake = Arc::clone(&input_wake);
     let ctrl_tele = telemetry.clone();
     let ctrl_bulk_feed = bulk_feed.clone();
 
@@ -1295,6 +1302,12 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                             ctrl_stats.injected_events.fetch_add(1, Ordering::Release);
                             if ev.seq > 0 {
                                 ctrl_input_seq.fetch_max(ev.seq, Ordering::Release);
+                                if let Ok(mut woken_seq) = ctrl_input_wake.0.lock()
+                                    && ev.seq > *woken_seq
+                                {
+                                    *woken_seq = ev.seq;
+                                    ctrl_input_wake.1.notify_one();
+                                }
                             }
                             if let Some(ref tele) = ctrl_tele {
                                 record_host_input_trace(
@@ -1368,6 +1381,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
 
     let enc_abr = Arc::clone(&abr);
     let enc_input_seq = Arc::clone(&last_injected_input_seq);
+    let enc_input_wake = Arc::clone(&input_wake);
     let enc_tele = telemetry.clone();
     let enc_stop = Arc::clone(&stop_flag);
     let enc_stats = Arc::clone(&stats);
@@ -1382,6 +1396,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 frame_tx,
                 enc_abr,
                 enc_input_seq,
+                enc_input_wake,
                 enc_tele,
                 enc_stop,
                 enc_stats,
@@ -1588,6 +1603,9 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     // Step 2: stop capture, cancel the bulk workload, and drop every queued media slice.
     drop(frame_rx);
     stop_flag.store(true, Ordering::SeqCst);
+    if let Ok(_guard) = input_wake.0.lock() {
+        input_wake.1.notify_all();
+    }
     stop_bulk_task(bulk_task).await;
     // Only a graceful host-initiated shutdown with a JSONL trace writer gives in-flight
     // `FrameHost` slices a bounded drain window (covering wireless/AWDL jitter bursts up to
