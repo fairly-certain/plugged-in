@@ -20,6 +20,7 @@ pub type CGError = i32;
 pub type CGKeyCode = u16;
 pub type CGEventFlags = u64;
 pub type CGEventMask = u64;
+pub type CGDisplayModeRef = *mut c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -128,6 +129,20 @@ unsafe extern "C" {
         display_count: *mut u32,
     ) -> CGError;
     pub fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    /// Apple `<CoreGraphics/CGDisplayConfiguration.h>`: clockwise rotation in degrees.
+    pub fn CGDisplayRotation(display: CGDirectDisplayID) -> f64;
+    /// Apple `<CoreGraphics/CGDirectDisplay.h>`: returns a +1 mode (or null); release with
+    /// [`CGDisplayModeRelease`].
+    pub fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
+    pub fn CGDisplayModeRelease(mode: CGDisplayModeRef);
+    /// Logical width in points.
+    pub fn CGDisplayModeGetWidth(mode: CGDisplayModeRef) -> usize;
+    /// Logical height in points.
+    pub fn CGDisplayModeGetHeight(mode: CGDisplayModeRef) -> usize;
+    /// Backing width in pixels.
+    pub fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
+    /// Backing height in pixels.
+    pub fn CGDisplayModeGetPixelHeight(mode: CGDisplayModeRef) -> usize;
     pub fn CGDisplayHideCursor(display: CGDirectDisplayID) -> CGError;
     pub fn CGDisplayShowCursor(display: CGDirectDisplayID) -> CGError;
     pub fn CGCursorIsVisible() -> u32;
@@ -295,4 +310,29 @@ pub fn enable_background_cursor_control() -> bool {
         CFRelease(key.cast());
         err == 0
     }
+}
+
+/// Returns the WindowServer cursor-change seed (`CGSCurrentCursorSeed`), which increments every
+/// time the system cursor image changes. `None` when the symbol is unavailable.
+///
+/// Resolved once via `dlsym(RTLD_DEFAULT, ...)` (same dynamic pattern as
+/// [`enable_background_cursor_control`]) so builds never hard-link private symbols.
+pub fn current_cursor_seed() -> Option<i32> {
+    type SeedFn = unsafe extern "C" fn() -> i32;
+    static SEED_FN: std::sync::OnceLock<Option<SeedFn>> = std::sync::OnceLock::new();
+
+    let f = SEED_FN.get_or_init(|| {
+        // SAFETY: Read-only symbol lookup in the already-loaded process image; the returned
+        // pointer is null-checked before being reinterpreted as a no-argument `int` function.
+        unsafe {
+            let sym = libc::dlsym(libc::RTLD_DEFAULT, c"CGSCurrentCursorSeed".as_ptr());
+            if sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, SeedFn>(sym))
+            }
+        }
+    });
+    // SAFETY: `f` is a resolved, non-null `int (void)` function with no preconditions.
+    f.map(|f| unsafe { f() })
 }

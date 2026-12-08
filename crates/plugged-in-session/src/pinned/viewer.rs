@@ -1168,23 +1168,24 @@ async fn run_pinned_viewer(
                     // Host keepalive echo; nothing to do.
                 } else if dgram.len() > 4
                     && dgram[0..4] == MAGIC_VCFG
-                    && let Ok(ControlMessage::VideoStreamConfig { stream_gen, .. }) =
-                        ControlMessage::from_bytes(&dgram[4..])
+                    && let Ok(ControlMessage::VideoStreamConfig {
+                        stream_gen,
+                        cursor_separated,
+                        ..
+                    }) = ControlMessage::from_bytes(&dgram[4..])
                 {
                     if stream_gen > 0 {
                         active_stream_gen = stream_gen;
+                    }
+                    if !cursor_separated {
+                        // Host capture embeds the cursor: suppress any overlay cursor at once.
+                        host.on_cursor(CursorUpdate::embedded_in_video(0));
                     }
                 } else if let Some(pkt) = CursorDatagram::decode(&dgram)
                     && cursor_filter.accept(pkt)
                 {
                     let rx_us = now_monotonic_us();
-                    host.on_cursor(CursorUpdate {
-                        visible: pkt.visible,
-                        norm_x: pkt.norm_x(),
-                        norm_y: pkt.norm_y(),
-                        shape_id: pkt.shape_id,
-                        seq: pkt.seq,
-                    });
+                    host.on_cursor(CursorUpdate::from_datagram(pkt));
                     let apply_us = now_monotonic_us();
                     let rec = telemetry::FlightRecord::cursor_trace(
                         apply_us,

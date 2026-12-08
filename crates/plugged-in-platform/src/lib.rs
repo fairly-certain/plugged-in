@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+pub mod cursor;
 #[cfg(unix)]
 pub mod display_mode;
 #[cfg(unix)]
@@ -27,6 +28,10 @@ pub mod linux;
 pub use identity_store::{
     MAX_SECRET_FILE_BYTES, default_identity_dir, ensure_private_identity_dir,
     read_private_secret_file, remove_private_secret_file, write_private_secret_file,
+};
+pub use cursor::{
+    HostCursorSampler, LinuxPortalCursorChoice, MockCursorSampler, UnsupportedCursorSampler,
+    native_cursor_sampler, select_linux_portal_cursor_mode,
 };
 #[cfg(unix)]
 pub use display_mode::{
@@ -165,21 +170,54 @@ pub fn native_synthetic_driver() -> Result<Box<dyn SyntheticMouseDriver>, Platfo
     }
 }
 
+/// Backing scale in milli-units (`1000` = 1x, `2000` = Retina 2x).
+#[cfg(target_os = "macos")]
+fn scale_milli(scale: f32) -> u32 {
+    if scale.is_finite() && scale > 0.0 {
+        (scale * 1000.0).round() as u32
+    } else {
+        1000
+    }
+}
+
+/// Online macOS displays with their true per-display backing scale (`scale_milli`).
+#[cfg(target_os = "macos")]
+fn macos_display_rects() -> Vec<plugged_in_protocol::DisplayRect> {
+    let displays: Vec<_> = macos::online_display_ids()
+        .into_iter()
+        .filter_map(|id| {
+            let g = macos::display_geometry_for_id(Some(id))?;
+            Some(plugged_in_protocol::DisplayRect {
+                x: g.origin_x.round() as i32,
+                y: g.origin_y.round() as i32,
+                width: g.logical_width.round().max(1.0) as u32,
+                height: g.logical_height.round().max(1.0) as u32,
+                scale_milli: scale_milli(g.backing_scale),
+            })
+        })
+        .collect();
+    if !displays.is_empty() {
+        return displays;
+    }
+    let main_scale = scale_milli(macos::display_backing_scale(None));
+    macos::online_display_rects()
+        .into_iter()
+        .map(|r| plugged_in_protocol::DisplayRect {
+            x: r.x.round() as i32,
+            y: r.y.round() as i32,
+            width: r.width.round().max(1.0) as u32,
+            height: r.height.round().max(1.0) as u32,
+            scale_milli: main_scale,
+        })
+        .collect()
+}
+
 /// Query the current host's actual logical display topology (macOS Quartz / Linux Mutter),
 /// returning `None` if the OS query failed (never fabricates a synthetic fallback).
 pub fn try_native_display_topology() -> Option<plugged_in_protocol::DisplayTopology> {
     #[cfg(target_os = "macos")]
     {
-        let displays: Vec<_> = macos::online_display_rects()
-            .into_iter()
-            .map(|r| plugged_in_protocol::DisplayRect {
-                x: r.x.round() as i32,
-                y: r.y.round() as i32,
-                width: r.width.round().max(1.0) as u32,
-                height: r.height.round().max(1.0) as u32,
-                scale_milli: 1000,
-            })
-            .collect();
+        let displays = macos_display_rects();
         if displays.is_empty() {
             None
         } else {
@@ -203,16 +241,7 @@ pub fn try_native_display_topology() -> Option<plugged_in_protocol::DisplayTopol
 pub fn native_display_topology() -> plugged_in_protocol::DisplayTopology {
     #[cfg(target_os = "macos")]
     {
-        let displays = macos::online_display_rects()
-            .into_iter()
-            .map(|r| plugged_in_protocol::DisplayRect {
-                x: r.x.round() as i32,
-                y: r.y.round() as i32,
-                width: r.width.round().max(1.0) as u32,
-                height: r.height.round().max(1.0) as u32,
-                scale_milli: 1000,
-            })
-            .collect();
+        let displays = macos_display_rects();
         plugged_in_protocol::DisplayTopology {
             generation: 1,
             displays,

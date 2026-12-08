@@ -2,6 +2,7 @@
 
 pub mod capture;
 pub mod clipboard;
+pub mod cursor;
 pub mod cursor_actor;
 pub mod display_mode;
 pub mod driver;
@@ -11,6 +12,9 @@ pub mod power;
 
 pub use capture::{CaptureControl, MacInputCapture, edge_display_bounds, online_display_rects};
 pub use clipboard::MacClipboard;
+pub use cursor::{
+    MacCursorSampler, display_backing_scale, display_geometry_for_id, online_display_ids,
+};
 pub use cursor_actor::{CursorActor, CursorBackend, CursorReturnResult};
 pub use driver::MacSyntheticDriver;
 pub use crate::power::LatencyCriticalGuard;
@@ -18,7 +22,8 @@ pub use display_mode::{
     MacDisplayModeBackend, display_id_for_uuid, display_uuid_for_id, online_display_uuids,
 };
 pub use ffi::{
-    elevate_current_thread_interactive, enable_background_cursor_control, is_cursor_visible,
+    current_cursor_seed, elevate_current_thread_interactive, enable_background_cursor_control,
+    is_cursor_visible,
 };
 pub use power::MacPowerBackend;
 pub use inject::{

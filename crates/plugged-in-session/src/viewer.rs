@@ -110,13 +110,7 @@ fn handle_cursor_datagram(
     let accepted = filter.lock().map(|mut f| f.accept(pkt)).unwrap_or(false);
     if accepted {
         let rx_us = now_monotonic_us();
-        host.on_cursor(CursorUpdate {
-            visible: pkt.visible,
-            norm_x: pkt.norm_x(),
-            norm_y: pkt.norm_y(),
-            shape_id: pkt.shape_id,
-            seq: pkt.seq,
-        });
+        host.on_cursor(CursorUpdate::from_datagram(pkt));
         let apply_us = now_monotonic_us();
         let rec = telemetry::FlightRecord::cursor_trace(
             apply_us,
@@ -325,11 +319,18 @@ pub(crate) async fn run_receiver_loop(
                     );
                 } else if dgram.len() > 4
                     && dgram[0..4] == MAGIC_VCFG
-                    && let Ok(ControlMessage::VideoStreamConfig { stream_gen, .. }) =
-                        ControlMessage::from_bytes(&dgram[4..])
+                    && let Ok(ControlMessage::VideoStreamConfig {
+                        stream_gen,
+                        cursor_separated,
+                        ..
+                    }) = ControlMessage::from_bytes(&dgram[4..])
                 {
                     if stream_gen > 0 {
                         ctrl_stream_gen.store(stream_gen, Ordering::Release);
+                    }
+                    if !cursor_separated {
+                        // Host capture embeds the cursor: suppress any overlay cursor at once.
+                        ctrl_host.on_cursor(CursorUpdate::embedded_in_video(0));
                     }
                 } else if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
                     let t2_rx = now_monotonic_us();

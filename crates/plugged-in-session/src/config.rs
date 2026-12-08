@@ -5,9 +5,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use plugged_in_media::{DecoderFactory, ReceiverVideoCapability, VideoModeRequest};
-use plugged_in_platform::{NetworkCoordinator, PowerCoordinator};
-use plugged_in_protocol::InputEvent;
+use plugged_in_media::{CursorDatagram, DecoderFactory, ReceiverVideoCapability, VideoModeRequest};
+use plugged_in_platform::{HostCursorSampler, NetworkCoordinator, PowerCoordinator};
+use plugged_in_protocol::{CURSOR_SCALE_1X_Q8, CursorOwner, CursorShape, InputEvent, scale_to_q8};
 use plugged_in_transport::NodeId;
 
 use crate::VideoFrame;
@@ -90,14 +90,125 @@ pub struct SessionStats {
     pub notice: Option<String>,
 }
 
-/// Coalesced hardware cursor position update (`PICR`).
-#[derive(Debug, Clone, Copy, Default)]
+/// Hardware cursor update (`PICR`): position, shape, hotspot, visibility, backing scale, and
+/// the single cursor owner.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CursorUpdate {
     pub visible: bool,
     pub norm_x: f32,
     pub norm_y: f32,
     pub shape_id: u32,
     pub seq: u32,
+    /// Canonical clean-room cursor shape (`Arrow`, `IBeam`, `PointingHand`, ..., `Custom`).
+    pub shape: CursorShape,
+    /// Cursor hotspot X in logical points.
+    pub hotspot_x: f32,
+    /// Cursor hotspot Y in logical points.
+    pub hotspot_y: f32,
+    /// Display backing scale in Q8.8 fixed point (`256` = 1.0x, `512` = 2.0x Retina).
+    pub scale_factor_q8: u16,
+    /// Display backing scale factor (`1.0` non-Retina, `2.0` Retina, `1.5` fractional HiDPI).
+    pub scale: f32,
+    /// Single cursor owner (`PicrOverlay` vs `EmbeddedInVideo`).
+    pub owner: CursorOwner,
+}
+
+impl Default for CursorUpdate {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            norm_x: 0.0,
+            norm_y: 0.0,
+            shape_id: CursorShape::Arrow.as_shape_id(),
+            seq: 0,
+            shape: CursorShape::Arrow,
+            hotspot_x: 0.0,
+            hotspot_y: 0.0,
+            scale_factor_q8: CURSOR_SCALE_1X_Q8,
+            scale: 1.0,
+            owner: CursorOwner::PicrOverlay,
+        }
+    }
+}
+
+impl CursorUpdate {
+    /// Converts a decoded `PICR` datagram. Enforces the single-owner rule: the overlay is
+    /// visible only when the `PICR` overlay owns the cursor.
+    #[must_use]
+    pub fn from_datagram(pkt: CursorDatagram) -> Self {
+        Self {
+            visible: pkt.visible && pkt.owner.picr_renders_overlay(),
+            norm_x: pkt.norm_x(),
+            norm_y: pkt.norm_y(),
+            shape_id: pkt.shape_id,
+            seq: pkt.seq,
+            shape: pkt.shape,
+            hotspot_x: pkt.hotspot_x(),
+            hotspot_y: pkt.hotspot_y(),
+            scale_factor_q8: pkt.scale_factor_q8,
+            scale: pkt.scale_factor(),
+            owner: pkt.owner,
+        }
+    }
+
+    /// `PICR`-overlay cursor update. `shape_id` is the shape's canonical id; non-finite or
+    /// non-positive `scale` falls back to `1.0x`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        visible: bool,
+        norm_x: f32,
+        norm_y: f32,
+        shape: CursorShape,
+        hotspot_x: f32,
+        hotspot_y: f32,
+        scale: f32,
+        seq: u32,
+    ) -> Self {
+        let scale_factor_q8 = scale_to_q8(scale);
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        Self {
+            visible,
+            norm_x,
+            norm_y,
+            shape_id: shape.as_shape_id(),
+            seq,
+            shape,
+            hotspot_x,
+            hotspot_y,
+            scale_factor_q8,
+            scale,
+            owner: CursorOwner::PicrOverlay,
+        }
+    }
+
+    /// The host composites the cursor into video: the viewer must draw no overlay cursor.
+    #[must_use]
+    pub fn embedded_in_video(seq: u32) -> Self {
+        Self {
+            visible: false,
+            norm_x: 0.0,
+            norm_y: 0.0,
+            shape_id: 0,
+            seq,
+            shape: CursorShape::Hidden,
+            hotspot_x: 0.0,
+            hotspot_y: 0.0,
+            scale_factor_q8: CURSOR_SCALE_1X_Q8,
+            scale: 1.0,
+            owner: CursorOwner::EmbeddedInVideo,
+        }
+    }
+
+    /// Hotspot in physical (backing) pixels.
+    #[must_use]
+    pub fn hotspot_physical_px(&self) -> (f32, f32) {
+        (self.hotspot_x * self.scale, self.hotspot_y * self.scale)
+    }
 }
 
 /// Result returned by [`ScreenShareHost::on_video_frame`] after presenting a decoded frame.
@@ -165,6 +276,12 @@ pub struct SessionConfig {
     /// Optional network-change source driving the same debounced rebind (plus an ABR
     /// `min_rtt` re-anchor on the host).
     pub network: Option<Arc<NetworkCoordinator>>,
+    /// Requested cursor owner (default [`CursorOwner::PicrOverlay`]). Falls back to
+    /// [`CursorOwner::EmbeddedInVideo`] when the host cursor sampler cannot produce `PICR`.
+    pub cursor_owner: Option<CursorOwner>,
+    /// Optional host cursor sampler (defaults to
+    /// [`native_cursor_sampler`](plugged_in_platform::native_cursor_sampler)).
+    pub cursor_sampler: Option<Arc<dyn HostCursorSampler>>,
 }
 
 impl fmt::Debug for SessionConfig {
@@ -189,6 +306,8 @@ impl fmt::Debug for SessionConfig {
             .field("first_picture_recovery", &self.first_picture_recovery)
             .field("has_power", &self.power.is_some())
             .field("has_network", &self.network.is_some())
+            .field("cursor_owner", &self.cursor_owner)
+            .field("has_cursor_sampler", &self.cursor_sampler.is_some())
             .finish()
     }
 }
@@ -216,7 +335,23 @@ impl SessionConfig {
             first_picture_recovery: FirstPictureRecoveryConfig::default(),
             power: None,
             network: None,
+            cursor_owner: None,
+            cursor_sampler: None,
         }
+    }
+
+    /// Request a cursor owner (resolved against the sampler's `PICR` support at stream start).
+    #[must_use]
+    pub fn with_cursor_owner(mut self, owner: CursorOwner) -> Self {
+        self.cursor_owner = Some(owner);
+        self
+    }
+
+    /// Use a custom host cursor sampler instead of the native one.
+    #[must_use]
+    pub fn with_cursor_sampler(mut self, sampler: Arc<dyn HostCursorSampler>) -> Self {
+        self.cursor_sampler = Some(sampler);
+        self
     }
 
     #[must_use]

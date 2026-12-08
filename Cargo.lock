@@ -1228,6 +1228,7 @@ dependencies = [
  "libloading",
  "objc2",
  "plugged-in-platform",
+ "plugged-in-protocol",
  "thiserror",
 ]
 

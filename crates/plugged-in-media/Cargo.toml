@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+plugged-in-protocol = { path = "../plugged-in-protocol" }
 thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

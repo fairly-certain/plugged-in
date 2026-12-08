@@ -42,6 +42,14 @@ pub use pinned::{
     dial_pinned_leg, dial_pinned_leg_with_scope_ids, run_pinned_host_streamer,
     spawn_pinned_viewer,
 };
+pub use plugged_in_platform::{
+    HostCursorSampler, MockCursorSampler, UnsupportedCursorSampler, native_cursor_sampler,
+};
+pub use plugged_in_protocol::{
+    CURSOR_SCALE_1X_Q8, CURSOR_SCALE_2X_Q8, CapturedDisplayGeometry, CursorOwner,
+    CursorOwnershipDecision, CursorShape, HostCursorSample, cursor_overlay_top_left_px,
+    map_cursor_to_display, resolve_cursor_ownership,
+};
 pub use plugged_in_media::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,
     ReceiverVideoCapability, VideoFrame, VideoModeRequest, clamp_negotiated_video_mode,

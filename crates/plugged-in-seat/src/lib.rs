@@ -1742,6 +1742,8 @@ impl SeatService {
                     network: network_task,
                     control_peer: Some(control_handle),
                     media_peer: Some(media_handle),
+                    cursor_owner: None,
+                    cursor_sampler: None,
                 })
                 .await;
                 if let Err(err) = res {

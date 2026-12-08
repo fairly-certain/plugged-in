@@ -48,12 +48,16 @@ pub use pattern::{
     rgb_to_yuv_bt709_full, rgba_to_nv12_bt709_full, rgba_to_p422_10_bt709_full,
     verify_rendered_rgba, yuv_to_rgb_bt709_full,
 };
+pub use plugged_in_protocol::{
+    CURSOR_SCALE_1X_Q8, CURSOR_SCALE_2X_Q8, CursorOwner, CursorShape, HostCursorSample,
+};
 pub use types::{
     ColorMatrix, EXT_META_WIRE_LEN, EncodedFrame, EncoderConfig, FrameBacking, HevcParamSets,
     MediaError, Nv12Buffer, Nv12PlanesRef, PixelFormat, VideoCodec, VideoFrame,
 };
 pub use wire::{
-    CURSOR_DATAGRAM_LEN, CURSOR_DATAGRAM_MAGIC, CURSOR_FLAG_VISIBLE, CursorDatagram,
+    CURSOR_DATAGRAM_LEGACY_LEN, CURSOR_DATAGRAM_LEN, CURSOR_DATAGRAM_MAGIC,
+    CURSOR_FLAG_EMBEDDED_IN_VIDEO, CURSOR_FLAG_EXTENDED_META, CURSOR_FLAG_VISIBLE, CursorDatagram,
     CursorDatagramFilter, FLAG_HAS_EXT_META, FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT,
     FLAG_KEYFRAME, FrameReassembler, ReassemblerDrop, ReassemblerDropReason, ReassemblerStats,
     SliceConfig, VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC, VideoSliceHeader, slice_encoded_frame,

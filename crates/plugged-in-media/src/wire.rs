@@ -10,6 +10,10 @@
 use std::collections::BTreeMap;
 
 use bytes::{Bytes, BytesMut};
+use plugged_in_protocol::{
+    CURSOR_SCALE_1X_Q8, CursorOwner, CursorShape, HostCursorSample, hotspot_to_q4, q4_to_hotspot,
+    q8_to_scale, scale_to_q8,
+};
 
 use crate::types::{EncodedFrame, MediaError};
 
@@ -20,24 +24,39 @@ pub const VIDEO_SLICE_MAGIC: [u8; 4] = *b"PIVD";
 /// connection (demultiplexed before `PIVD` frame reassembly).
 pub const CURSOR_DATAGRAM_MAGIC: [u8; 4] = *b"PICR";
 
-/// Fixed wire size for [`CursorDatagram`].
-pub const CURSOR_DATAGRAM_LEN: usize = 28;
+/// Legacy v1 wire size for [`CursorDatagram`] (position + visibility only).
+pub const CURSOR_DATAGRAM_LEGACY_LEN: usize = 28;
+/// Current v2 wire size for [`CursorDatagram`] (adds shape, scale, and hotspot metadata).
+pub const CURSOR_DATAGRAM_LEN: usize = 36;
 
+/// The viewer should render the `PICR` overlay cursor.
 pub const CURSOR_FLAG_VISIBLE: u16 = 1 << 0;
+/// The datagram carries v2 shape/scale/hotspot metadata.
+pub const CURSOR_FLAG_EXTENDED_META: u16 = 1 << 1;
+/// The host composites the cursor into video; the viewer MUST NOT draw an overlay.
+pub const CURSOR_FLAG_EMBEDDED_IN_VIDEO: u16 = 1 << 2;
 
 /// Fixed-size, latest-only 120 Hz hardware cursor state carried on Media datagrams.
 ///
-/// Layout (28 bytes, all little-endian):
+/// v2 layout (36 bytes, all little-endian):
 /// - `0..4`:   magic (`b"PICR"`)
 /// - `4..8`:   `stream_gen: u32`
 /// - `8..12`:  `epoch: u32`
 /// - `12..16`: `seq: u32`
 /// - `16..20`: `shape_id: u32`
-/// - `20..22`: `flags: u16` (`CURSOR_FLAG_VISIBLE`)
+/// - `20..22`: `flags: u16` (`CURSOR_FLAG_VISIBLE | CURSOR_FLAG_EXTENDED_META |
+///   CURSOR_FLAG_EMBEDDED_IN_VIDEO`)
 /// - `22..24`: `norm_x_u16: u16` (`0..=65535` mapped to `0.0..=1.0`)
 /// - `24..26`: `norm_y_u16: u16` (`0..=65535` mapped to `0.0..=1.0`)
-/// - `26..28`: `reserved: u16`
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// - `26..28`: `shape_kind: u16` ([`CursorShape::as_u16`])
+/// - `28..30`: `scale_factor_q8: u16` (`256` = 1.0x, `512` = 2.0x)
+/// - `30..32`: `hotspot_x_q4: i16` (`1/16` logical pt)
+/// - `32..34`: `hotspot_y_q4: i16` (`1/16` logical pt)
+/// - `34..36`: `reserved: u16` (`0`)
+///
+/// The legacy v1 layout is the first 28 bytes with `26..28` reserved; [`CursorDatagram::decode`]
+/// accepts both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorDatagram {
     pub stream_gen: u32,
     pub epoch: u32,
@@ -46,9 +65,54 @@ pub struct CursorDatagram {
     pub visible: bool,
     pub norm_x_u16: u16,
     pub norm_y_u16: u16,
+    pub shape: CursorShape,
+    pub owner: CursorOwner,
+    pub scale_factor_q8: u16,
+    pub hotspot_x_q4: i16,
+    pub hotspot_y_q4: i16,
+}
+
+impl Default for CursorDatagram {
+    fn default() -> Self {
+        Self {
+            stream_gen: 0,
+            epoch: 0,
+            seq: 0,
+            shape_id: CursorShape::Arrow.as_shape_id(),
+            visible: false,
+            norm_x_u16: 0,
+            norm_y_u16: 0,
+            shape: CursorShape::Arrow,
+            owner: CursorOwner::PicrOverlay,
+            scale_factor_q8: CURSOR_SCALE_1X_Q8,
+            hotspot_x_q4: 0,
+            hotspot_y_q4: 0,
+        }
+    }
+}
+
+#[inline]
+fn norm_to_u16(n: f32) -> u16 {
+    if n.is_finite() {
+        (n.clamp(0.0, 1.0) * 65535.0).round() as u16
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn rd_u16(buf: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([buf[at], buf[at + 1]])
+}
+
+#[inline]
+fn rd_u32(buf: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
 }
 
 impl CursorDatagram {
+    /// Legacy-compatible constructor: derives `shape` from `shape_id`, uses the shape's default
+    /// hotspot, `1.0x` scale, and [`CursorOwner::PicrOverlay`].
     #[inline]
     pub fn from_norm(
         stream_gen: u32,
@@ -59,14 +123,94 @@ impl CursorDatagram {
         norm_x: f32,
         norm_y: f32,
     ) -> Self {
+        let shape = CursorShape::from_shape_id(shape_id);
+        let (hx, hy) = shape.default_hotspot_logical();
         Self {
             stream_gen,
             epoch,
             seq,
             shape_id,
             visible,
-            norm_x_u16: (norm_x.clamp(0.0, 1.0) * 65535.0).round() as u16,
-            norm_y_u16: (norm_y.clamp(0.0, 1.0) * 65535.0).round() as u16,
+            norm_x_u16: norm_to_u16(norm_x),
+            norm_y_u16: norm_to_u16(norm_y),
+            shape,
+            owner: CursorOwner::PicrOverlay,
+            scale_factor_q8: CURSOR_SCALE_1X_Q8,
+            hotspot_x_q4: hotspot_to_q4(hx),
+            hotspot_y_q4: hotspot_to_q4(hy),
+        }
+    }
+
+    /// Full-metadata constructor. Hotspot is in logical points; `scale_factor` is the backing
+    /// scale. Enforces single ownership: [`CursorOwner::EmbeddedInVideo`] forces
+    /// `visible = false`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn from_metadata(
+        stream_gen: u32,
+        epoch: u32,
+        seq: u32,
+        shape: CursorShape,
+        shape_id: u32,
+        visible: bool,
+        owner: CursorOwner,
+        norm_x: f32,
+        norm_y: f32,
+        hotspot_x: f32,
+        hotspot_y: f32,
+        scale_factor: f32,
+    ) -> Self {
+        Self {
+            stream_gen,
+            epoch,
+            seq,
+            shape_id,
+            visible: visible && owner.picr_renders_overlay(),
+            norm_x_u16: norm_to_u16(norm_x),
+            norm_y_u16: norm_to_u16(norm_y),
+            shape,
+            owner,
+            scale_factor_q8: scale_to_q8(scale_factor),
+            hotspot_x_q4: hotspot_to_q4(hotspot_x),
+            hotspot_y_q4: hotspot_to_q4(hotspot_y),
+        }
+    }
+
+    /// Builds a datagram from a mapped host cursor sample.
+    #[inline]
+    pub fn from_sample(stream_gen: u32, epoch: u32, seq: u32, sample: &HostCursorSample) -> Self {
+        Self::from_metadata(
+            stream_gen,
+            epoch,
+            seq,
+            sample.shape,
+            sample.shape_id,
+            sample.visible,
+            sample.owner,
+            sample.norm_x,
+            sample.norm_y,
+            sample.hotspot_x,
+            sample.hotspot_y,
+            sample.backing_scale,
+        )
+    }
+
+    /// Datagram announcing that the cursor is composited into video (viewer draws nothing).
+    #[inline]
+    pub fn embedded_in_video(stream_gen: u32, epoch: u32, seq: u32) -> Self {
+        Self {
+            stream_gen,
+            epoch,
+            seq,
+            shape_id: 0,
+            visible: false,
+            norm_x_u16: 0,
+            norm_y_u16: 0,
+            shape: CursorShape::Hidden,
+            owner: CursorOwner::EmbeddedInVideo,
+            scale_factor_q8: CURSOR_SCALE_1X_Q8,
+            hotspot_x_q4: 0,
+            hotspot_y_q4: 0,
         }
     }
 
@@ -80,74 +224,269 @@ impl CursorDatagram {
         (self.norm_y_u16 as f32) / 65535.0
     }
 
+    /// Hotspot X in logical points.
     #[inline]
-    pub fn encode(&self) -> [u8; CURSOR_DATAGRAM_LEN] {
-        let mut out = [0u8; CURSOR_DATAGRAM_LEN];
+    pub fn hotspot_x(&self) -> f32 {
+        q4_to_hotspot(self.hotspot_x_q4)
+    }
+
+    /// Hotspot Y in logical points.
+    #[inline]
+    pub fn hotspot_y(&self) -> f32 {
+        q4_to_hotspot(self.hotspot_y_q4)
+    }
+
+    /// Backing scale factor (`1.0` when unset).
+    #[inline]
+    pub fn scale_factor(&self) -> f32 {
+        q8_to_scale(self.scale_factor_q8)
+    }
+
+    /// Hotspot in physical (backing) pixels.
+    #[inline]
+    pub fn hotspot_physical_px(&self) -> (f32, f32) {
+        let s = self.scale_factor();
+        (self.hotspot_x() * s, self.hotspot_y() * s)
+    }
+
+    /// Whether the viewer should draw the overlay (single-owner enforced).
+    #[inline]
+    fn overlay_visible(&self) -> bool {
+        self.visible && self.owner.picr_renders_overlay()
+    }
+
+    #[inline]
+    fn write_common(&self, out: &mut [u8], flags: u16) {
         out[0..4].copy_from_slice(&CURSOR_DATAGRAM_MAGIC);
         out[4..8].copy_from_slice(&self.stream_gen.to_le_bytes());
         out[8..12].copy_from_slice(&self.epoch.to_le_bytes());
         out[12..16].copy_from_slice(&self.seq.to_le_bytes());
         out[16..20].copy_from_slice(&self.shape_id.to_le_bytes());
-        let flags = if self.visible { CURSOR_FLAG_VISIBLE } else { 0 };
         out[20..22].copy_from_slice(&flags.to_le_bytes());
         out[22..24].copy_from_slice(&self.norm_x_u16.to_le_bytes());
         out[24..26].copy_from_slice(&self.norm_y_u16.to_le_bytes());
+    }
+
+    /// Encodes the 36-byte v2 datagram on the stack.
+    #[inline]
+    pub fn encode(&self) -> [u8; CURSOR_DATAGRAM_LEN] {
+        let mut flags = CURSOR_FLAG_EXTENDED_META;
+        if self.overlay_visible() {
+            flags |= CURSOR_FLAG_VISIBLE;
+        }
+        if self.owner.capture_shows_cursor() {
+            flags |= CURSOR_FLAG_EMBEDDED_IN_VIDEO;
+        }
+        let mut out = [0u8; CURSOR_DATAGRAM_LEN];
+        self.write_common(&mut out, flags);
+        out[26..28].copy_from_slice(&self.shape.as_u16().to_le_bytes());
+        out[28..30].copy_from_slice(&self.scale_factor_q8.to_le_bytes());
+        out[30..32].copy_from_slice(&self.hotspot_x_q4.to_le_bytes());
+        out[32..34].copy_from_slice(&self.hotspot_y_q4.to_le_bytes());
         out
     }
 
+    /// Encodes the 28-byte legacy v1 datagram on the stack (position + visibility only).
+    #[inline]
+    pub fn encode_legacy(&self) -> [u8; CURSOR_DATAGRAM_LEGACY_LEN] {
+        let flags = if self.overlay_visible() {
+            CURSOR_FLAG_VISIBLE
+        } else {
+            0
+        };
+        let mut out = [0u8; CURSOR_DATAGRAM_LEGACY_LEN];
+        self.write_common(&mut out, flags);
+        out
+    }
+
+    /// Decodes either a 36-byte v2 or a 28-byte legacy v1 datagram. Any other length or a
+    /// wrong magic returns `None`.
     #[inline]
     pub fn decode(buf: &[u8]) -> Option<Self> {
-        if buf.len() != CURSOR_DATAGRAM_LEN || buf[0..4] != CURSOR_DATAGRAM_MAGIC {
+        if (buf.len() != CURSOR_DATAGRAM_LEN && buf.len() != CURSOR_DATAGRAM_LEGACY_LEN)
+            || buf[0..4] != CURSOR_DATAGRAM_MAGIC
+        {
             return None;
         }
-        let flags = u16::from_le_bytes([buf[20], buf[21]]);
-        Some(Self {
-            stream_gen: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
-            epoch: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
-            seq: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
-            shape_id: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+        let flags = rd_u16(buf, 20);
+        let shape_id = rd_u32(buf, 16);
+        let mut pkt = Self {
+            stream_gen: rd_u32(buf, 4),
+            epoch: rd_u32(buf, 8),
+            seq: rd_u32(buf, 12),
+            shape_id,
             visible: (flags & CURSOR_FLAG_VISIBLE) != 0,
-            norm_x_u16: u16::from_le_bytes([buf[22], buf[23]]),
-            norm_y_u16: u16::from_le_bytes([buf[24], buf[25]]),
-        })
+            norm_x_u16: rd_u16(buf, 22),
+            norm_y_u16: rd_u16(buf, 24),
+            ..Self::default()
+        };
+        if buf.len() == CURSOR_DATAGRAM_LEGACY_LEN {
+            let shape = CursorShape::from_shape_id(shape_id);
+            let (hx, hy) = shape.default_hotspot_logical();
+            pkt.shape = shape;
+            pkt.hotspot_x_q4 = hotspot_to_q4(hx);
+            pkt.hotspot_y_q4 = hotspot_to_q4(hy);
+            return Some(pkt);
+        }
+        pkt.shape = CursorShape::from_u16(rd_u16(buf, 26));
+        pkt.scale_factor_q8 = match rd_u16(buf, 28) {
+            0 => CURSOR_SCALE_1X_Q8,
+            q8 => q8,
+        };
+        pkt.hotspot_x_q4 = rd_u16(buf, 30) as i16;
+        pkt.hotspot_y_q4 = rd_u16(buf, 32) as i16;
+        if (flags & CURSOR_FLAG_EMBEDDED_IN_VIDEO) != 0 {
+            pkt.owner = CursorOwner::EmbeddedInVideo;
+            pkt.visible = false;
+        }
+        Some(pkt)
     }
 }
 
-/// Monotonic sequence filter for incoming `PICR` cursor datagrams.
+/// Cursor state compared by [`CursorDatagramFilter::should_emit`] (everything except `seq`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CursorStateSnapshot {
+    stream_gen: u32,
+    epoch: u32,
+    norm_x_u16: u16,
+    norm_y_u16: u16,
+    visible: bool,
+    shape: CursorShape,
+    shape_id: u32,
+    hotspot_x_q4: i16,
+    hotspot_y_q4: i16,
+    scale_factor_q8: u16,
+    owner: CursorOwner,
+}
+
+impl CursorStateSnapshot {
+    #[inline]
+    fn of(pkt: &CursorDatagram) -> Self {
+        Self {
+            stream_gen: pkt.stream_gen,
+            epoch: pkt.epoch,
+            norm_x_u16: pkt.norm_x_u16,
+            norm_y_u16: pkt.norm_y_u16,
+            visible: pkt.visible,
+            shape: pkt.shape,
+            shape_id: pkt.shape_id,
+            hotspot_x_q4: pkt.hotspot_x_q4,
+            hotspot_y_q4: pkt.hotspot_y_q4,
+            scale_factor_q8: pkt.scale_factor_q8,
+            owner: pkt.owner,
+        }
+    }
+}
+
+/// Ordering of an incoming datagram relative to the last accepted one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeqOrder {
+    /// First packet, or `stream_gen` / `epoch` advanced.
+    Advance,
+    /// Same `stream_gen` + `epoch`, newer `seq` (RFC 1982).
+    Newer,
+    /// Duplicate, reordered, or from an older generation/epoch.
+    Stale,
+}
+
+/// Monotonic sequence filter (receiver side) and state-change filter (sender side) for
+/// `PICR` cursor datagrams. Allocation-free and `Copy`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CursorDatagramFilter {
     last_stream_gen: u32,
     last_epoch: u32,
     last_seq: u32,
     initialized: bool,
+    last_state: Option<CursorStateSnapshot>,
 }
 
 impl CursorDatagramFilter {
-    /// Returns `true` if `pkt` is newer than previously accepted cursor state (ignores stale
-    /// reordered UDP/QUIC datagrams while allowing `stream_gen` or `epoch` advances).
     #[inline]
-    pub fn accept(&mut self, pkt: CursorDatagram) -> bool {
+    fn classify(&self, pkt: &CursorDatagram) -> SeqOrder {
         if !self.initialized
             || pkt.stream_gen > self.last_stream_gen
             || (pkt.stream_gen == self.last_stream_gen && pkt.epoch > self.last_epoch)
         {
-            self.initialized = true;
-            self.last_stream_gen = pkt.stream_gen;
-            self.last_epoch = pkt.epoch;
-            self.last_seq = pkt.seq;
-            return true;
+            return SeqOrder::Advance;
         }
         if pkt.stream_gen < self.last_stream_gen || pkt.epoch < self.last_epoch {
-            return false;
+            return SeqOrder::Stale;
         }
         // Wrapping serial number comparison (RFC 1982).
         let diff = pkt.seq.wrapping_sub(self.last_seq);
         if diff > 0 && diff < (1u32 << 31) {
-            self.last_seq = pkt.seq;
-            true
+            SeqOrder::Newer
         } else {
-            false
+            SeqOrder::Stale
         }
+    }
+
+    #[inline]
+    fn commit_seq(&mut self, pkt: &CursorDatagram) {
+        self.initialized = true;
+        self.last_stream_gen = pkt.stream_gen;
+        self.last_epoch = pkt.epoch;
+        self.last_seq = pkt.seq;
+    }
+
+    #[inline]
+    fn commit_state(&mut self, pkt: &CursorDatagram) -> bool {
+        let snap = CursorStateSnapshot::of(pkt);
+        if self.last_state == Some(snap) {
+            return false;
+        }
+        self.last_state = Some(snap);
+        true
+    }
+
+    /// Returns `true` if `pkt` is newer than previously accepted cursor state (ignores stale
+    /// reordered UDP/QUIC datagrams while allowing `stream_gen` or `epoch` advances). Newer
+    /// packets are accepted even when the position did not move.
+    #[inline]
+    pub fn accept(&mut self, pkt: CursorDatagram) -> bool {
+        match self.classify(&pkt) {
+            SeqOrder::Advance | SeqOrder::Newer => {
+                self.commit_seq(&pkt);
+                true
+            }
+            SeqOrder::Stale => false,
+        }
+    }
+
+    /// Sender-side state-change filter. Returns `true` on the first packet or whenever any
+    /// cursor state field (`stream_gen`, `epoch`, position, `visible`, `shape`, `shape_id`,
+    /// hotspot, `scale_factor_q8`, `owner`) changed since the last emitted packet, so
+    /// metadata transitions emit immediately even when the cursor is stationary. Returns
+    /// `false` for an identical repeat.
+    #[inline]
+    pub fn should_emit(&mut self, pkt: &CursorDatagram) -> bool {
+        self.commit_state(pkt)
+    }
+
+    /// Receiver-side combined filter: rejects stale or reordered packets, accepts on
+    /// `stream_gen`/`epoch` advance, and otherwise accepts newer packets only when cursor
+    /// state changed. Newer identical repeats still advance the sequence so older reordered
+    /// packets stay rejected.
+    #[inline]
+    pub fn accept_changed(&mut self, pkt: CursorDatagram) -> bool {
+        match self.classify(&pkt) {
+            SeqOrder::Stale => false,
+            SeqOrder::Advance => {
+                self.commit_seq(&pkt);
+                self.commit_state(&pkt);
+                true
+            }
+            SeqOrder::Newer => {
+                self.commit_seq(&pkt);
+                self.commit_state(&pkt)
+            }
+        }
+    }
+
+    /// Clears all sequence and state tracking.
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -786,6 +1125,7 @@ impl FrameReassembler {
 mod tests {
     use super::*;
     use crate::types::{HevcParamSets, VideoCodec};
+    use plugged_in_protocol::CURSOR_SCALE_2X_Q8;
 
     fn sample_frame(frame_id: u32, payload_len: usize, keyframe: bool) -> EncodedFrame {
         let payload: Vec<u8> = (0..payload_len)
@@ -954,6 +1294,458 @@ mod tests {
         assert!(!filter.accept(CursorDatagram::from_norm(2, 5, 99, 77, true, 0.5, 0.5)));
         // Epoch advance within same stream_gen resets seq cleanly.
         assert!(filter.accept(CursorDatagram::from_norm(3, 6, 0, 77, true, 0.5, 0.5)));
+    }
+
+    fn meta_pkt(seq: u32) -> CursorDatagram {
+        CursorDatagram::from_metadata(
+            4,
+            2,
+            seq,
+            CursorShape::IBeam,
+            CursorShape::IBeam.as_shape_id(),
+            true,
+            CursorOwner::PicrOverlay,
+            0.4,
+            0.6,
+            4.0,
+            9.0,
+            2.0,
+        )
+    }
+
+    #[test]
+    fn cursor_datagram_v2_round_trip_full_metadata() {
+        let pkt = CursorDatagram::from_metadata(
+            7,
+            3,
+            0xFFFF_FFF0,
+            CursorShape::Custom,
+            0x1_0001,
+            true,
+            CursorOwner::PicrOverlay,
+            0.125,
+            0.875,
+            -2.5,
+            11.0625,
+            1.5,
+        );
+        let raw: [u8; CURSOR_DATAGRAM_LEN] = pkt.encode();
+        assert_eq!(raw.len(), 36);
+        assert_eq!(&raw[0..4], b"PICR");
+        let flags = u16::from_le_bytes([raw[20], raw[21]]);
+        assert_eq!(flags, CURSOR_FLAG_VISIBLE | CURSOR_FLAG_EXTENDED_META);
+        assert_eq!(u16::from_le_bytes([raw[26], raw[27]]), 0xFFFF);
+        assert_eq!(u16::from_le_bytes([raw[28], raw[29]]), 384);
+        assert_eq!(
+            u16::from_le_bytes([raw[34], raw[35]]),
+            0,
+            "reserved stays zero"
+        );
+
+        let dec = CursorDatagram::decode(&raw).expect("v2 decode");
+        assert_eq!(dec, pkt);
+        assert_eq!(dec.shape, CursorShape::Custom);
+        assert_eq!(dec.shape_id, 0x1_0001);
+        assert!((dec.scale_factor() - 1.5).abs() < 1e-6);
+        assert!((dec.hotspot_x() + 2.5).abs() < 1e-6);
+        assert!((dec.hotspot_y() - 11.0625).abs() < 1e-6);
+        let (px, py) = dec.hotspot_physical_px();
+        assert!((px + 3.75).abs() < 1e-5 && (py - 16.593_75).abs() < 1e-5);
+
+        // Every built-in shape survives the wire, at 1x and 2x Retina.
+        for code in 0u16..=15 {
+            let shape = CursorShape::from_u16(code);
+            for scale in [1.0f32, 2.0] {
+                let p = CursorDatagram::from_metadata(
+                    1,
+                    1,
+                    u32::from(code),
+                    shape,
+                    shape.as_shape_id(),
+                    true,
+                    CursorOwner::PicrOverlay,
+                    0.5,
+                    0.5,
+                    shape.default_hotspot_logical().0,
+                    shape.default_hotspot_logical().1,
+                    scale,
+                );
+                let d = CursorDatagram::decode(&p.encode()).unwrap();
+                assert_eq!(d, p);
+                assert_eq!(
+                    d.scale_factor_q8,
+                    if scale == 1.0 {
+                        CURSOR_SCALE_1X_Q8
+                    } else {
+                        CURSOR_SCALE_2X_Q8
+                    }
+                );
+            }
+        }
+
+        // Custom shape_id 77 preserved through from_norm.
+        let p = CursorDatagram::from_norm(1, 1, 1, 77, true, 0.5, 0.5);
+        let d = CursorDatagram::decode(&p.encode()).unwrap();
+        assert_eq!((d.shape, d.shape_id), (CursorShape::Custom, 77));
+    }
+
+    #[test]
+    fn cursor_datagram_from_norm_and_default() {
+        let d = CursorDatagram::default();
+        assert_eq!(d.shape, CursorShape::Arrow);
+        assert_eq!(d.shape_id, 1);
+        assert_eq!(d.owner, CursorOwner::PicrOverlay);
+        assert_eq!(d.scale_factor_q8, CURSOR_SCALE_1X_Q8);
+        assert!(!d.visible);
+        assert_eq!(
+            (d.norm_x_u16, d.norm_y_u16, d.hotspot_x_q4, d.hotspot_y_q4),
+            (0, 0, 0, 0)
+        );
+
+        let p = CursorDatagram::from_norm(1, 1, 1, 2, true, 0.5, 0.5);
+        assert_eq!(p.shape, CursorShape::IBeam);
+        assert_eq!((p.hotspot_x(), p.hotspot_y()), (4.0, 9.0));
+        assert_eq!(p.scale_factor(), 1.0);
+        assert_eq!(p.owner, CursorOwner::PicrOverlay);
+        // Non-finite positions clamp to 0 instead of producing garbage.
+        let p = CursorDatagram::from_norm(1, 1, 1, 1, true, f32::NAN, 2.0);
+        assert_eq!((p.norm_x_u16, p.norm_y_u16), (0, u16::MAX));
+    }
+
+    #[test]
+    fn cursor_datagram_legacy_v1_backwards_compatible() {
+        let pkt = CursorDatagram::from_norm(2, 5, 10, 3, true, 0.25, 0.75);
+        let legacy: [u8; CURSOR_DATAGRAM_LEGACY_LEN] = pkt.encode_legacy();
+        assert_eq!(legacy.len(), 28);
+        assert_eq!(
+            u16::from_le_bytes([legacy[20], legacy[21]]),
+            CURSOR_FLAG_VISIBLE
+        );
+        assert_eq!(&legacy[26..28], &[0, 0]);
+        // Legacy encode matches the v2 prefix except for flags.
+        let v2 = pkt.encode();
+        assert_eq!(legacy[..20], v2[..20]);
+        assert_eq!(legacy[22..26], v2[22..26]);
+
+        let dec = CursorDatagram::decode(&legacy).expect("legacy decode");
+        assert_eq!(dec, pkt);
+        assert_eq!(dec.shape, CursorShape::PointingHand);
+        assert_eq!((dec.hotspot_x(), dec.hotspot_y()), (5.0, 1.0));
+        assert_eq!(dec.scale_factor_q8, CURSOR_SCALE_1X_Q8);
+        assert_eq!(dec.owner, CursorOwner::PicrOverlay);
+
+        // Hand-built v1 bytes (as an older host would send) with custom shape id 77.
+        let mut raw = [0u8; 28];
+        raw[0..4].copy_from_slice(b"PICR");
+        raw[4..8].copy_from_slice(&9u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&42u32.to_le_bytes());
+        raw[16..20].copy_from_slice(&77u32.to_le_bytes());
+        raw[20..22].copy_from_slice(&CURSOR_FLAG_VISIBLE.to_le_bytes());
+        raw[22..24].copy_from_slice(&32768u16.to_le_bytes());
+        raw[24..26].copy_from_slice(&65535u16.to_le_bytes());
+        let d = CursorDatagram::decode(&raw).unwrap();
+        assert_eq!((d.stream_gen, d.epoch, d.seq, d.shape_id), (9, 1, 42, 77));
+        assert!(d.visible);
+        assert_eq!(d.shape, CursorShape::Custom);
+        assert_eq!((d.norm_x_u16, d.norm_y_u16), (32768, 65535));
+
+        // Legacy encode of a metadata-rich packet drops metadata but keeps position.
+        let rich = meta_pkt(1);
+        let d = CursorDatagram::decode(&rich.encode_legacy()).unwrap();
+        assert_eq!(
+            (d.norm_x_u16, d.norm_y_u16),
+            (rich.norm_x_u16, rich.norm_y_u16)
+        );
+        assert_eq!(d.scale_factor_q8, CURSOR_SCALE_1X_Q8);
+    }
+
+    #[test]
+    fn cursor_datagram_rejects_malformed() {
+        let v2 = meta_pkt(1).encode();
+        for len in [0usize, 3, 4, 27, 29, 35, 37] {
+            let mut buf = [0u8; 40];
+            buf[..v2.len().min(40)].copy_from_slice(&v2);
+            assert!(CursorDatagram::decode(&buf[..len]).is_none(), "len {len}");
+        }
+        assert!(CursorDatagram::decode(&[0u8; 40]).is_none());
+        let mut bad = v2;
+        bad[0] = b'X';
+        assert!(CursorDatagram::decode(&bad).is_none());
+        let mut bad_legacy = meta_pkt(1).encode_legacy();
+        bad_legacy[3] = b'D';
+        assert!(CursorDatagram::decode(&bad_legacy).is_none());
+        // A PIVD video slice header must never decode as a cursor datagram.
+        let mut pivd = [0u8; CURSOR_DATAGRAM_LEN];
+        pivd[..4].copy_from_slice(&VIDEO_SLICE_MAGIC);
+        assert!(CursorDatagram::decode(&pivd).is_none());
+
+        // v2 scale 0 on the wire decodes as 1x.
+        let mut zero_scale = v2;
+        zero_scale[28..30].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            CursorDatagram::decode(&zero_scale).unwrap().scale_factor_q8,
+            CURSOR_SCALE_1X_Q8
+        );
+        // Unknown shape_kind decodes as Custom.
+        let mut unknown = v2;
+        unknown[26..28].copy_from_slice(&0x1234u16.to_le_bytes());
+        assert_eq!(
+            CursorDatagram::decode(&unknown).unwrap().shape,
+            CursorShape::Custom
+        );
+    }
+
+    #[test]
+    fn cursor_datagram_single_owner_enforced() {
+        // from_metadata with EmbeddedInVideo forces visible = false.
+        let p = CursorDatagram::from_metadata(
+            1,
+            1,
+            1,
+            CursorShape::Arrow,
+            1,
+            true,
+            CursorOwner::EmbeddedInVideo,
+            0.5,
+            0.5,
+            0.0,
+            0.0,
+            1.0,
+        );
+        assert!(!p.visible);
+        let raw = p.encode();
+        let flags = u16::from_le_bytes([raw[20], raw[21]]);
+        assert_eq!(flags & CURSOR_FLAG_VISIBLE, 0);
+        assert_ne!(flags & CURSOR_FLAG_EMBEDDED_IN_VIDEO, 0);
+        let d = CursorDatagram::decode(&raw).unwrap();
+        assert_eq!(d.owner, CursorOwner::EmbeddedInVideo);
+        assert!(!d.visible);
+
+        // Even a hand-mutated struct cannot put visible + embedded on the wire.
+        let mut forced = p;
+        forced.visible = true;
+        let d = CursorDatagram::decode(&forced.encode()).unwrap();
+        assert!(!d.visible);
+        assert!(
+            !CursorDatagram::decode(&forced.encode_legacy())
+                .unwrap()
+                .visible
+        );
+
+        // A hostile/buggy sender setting both flags is still decoded as hidden.
+        let mut raw = forced.encode();
+        raw[20..22].copy_from_slice(
+            &(CURSOR_FLAG_VISIBLE | CURSOR_FLAG_EXTENDED_META | CURSOR_FLAG_EMBEDDED_IN_VIDEO)
+                .to_le_bytes(),
+        );
+        let d = CursorDatagram::decode(&raw).unwrap();
+        assert!(!d.visible);
+        assert!(d.owner.enforces_single_owner(true, d.visible));
+
+        let e = CursorDatagram::embedded_in_video(3, 4, 5);
+        assert_eq!((e.stream_gen, e.epoch, e.seq), (3, 4, 5));
+        assert!(!e.visible);
+        assert_eq!(e.owner, CursorOwner::EmbeddedInVideo);
+        assert_eq!(e.shape, CursorShape::Hidden);
+        assert_eq!(e.shape_id, 0);
+        assert_eq!(e.scale_factor_q8, CURSOR_SCALE_1X_Q8);
+        assert_eq!(CursorDatagram::decode(&e.encode()).unwrap(), e);
+    }
+
+    #[test]
+    fn cursor_datagram_from_sample_mapped_display() {
+        use plugged_in_protocol::{CapturedDisplayGeometry, map_cursor_to_display};
+        let geom = CapturedDisplayGeometry {
+            origin_x: -1440.0,
+            origin_y: -200.0,
+            logical_width: 1440.0,
+            logical_height: 900.0,
+            backing_scale: 2.0,
+            rotation_deg: 0,
+            capture_is_upright: true,
+        };
+        let sample = map_cursor_to_display(
+            -720.0,
+            250.0,
+            true,
+            CursorShape::PointingHand,
+            3,
+            (5.0, 1.0),
+            (16.0, 16.0),
+            &geom,
+        );
+        let p = CursorDatagram::from_sample(1, 2, 3, &sample);
+        assert!(p.visible);
+        assert_eq!(p.shape, CursorShape::PointingHand);
+        assert_eq!(p.scale_factor_q8, CURSOR_SCALE_2X_Q8);
+        assert_eq!(p.hotspot_physical_px(), (10.0, 2.0));
+        assert!((p.norm_x() - 0.5).abs() < 1e-4 && (p.norm_y() - 0.5).abs() < 1e-4);
+        assert_eq!(CursorDatagram::decode(&p.encode()).unwrap(), p);
+
+        let mut embedded = sample;
+        embedded.owner = CursorOwner::EmbeddedInVideo;
+        assert!(!CursorDatagram::from_sample(1, 2, 4, &embedded).visible);
+    }
+
+    #[test]
+    fn cursor_hot_path_is_heap_free() {
+        // `Copy` types cannot own heap allocations, and fixed-size array returns are
+        // stack-only, so encode/decode/filter never touch the allocator.
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<CursorDatagram>();
+        assert_copy::<CursorDatagramFilter>();
+        assert_copy::<[u8; CURSOR_DATAGRAM_LEN]>();
+        assert!(!std::mem::needs_drop::<CursorDatagram>());
+        assert!(!std::mem::needs_drop::<CursorDatagramFilter>());
+        assert!(std::mem::size_of::<CursorDatagramFilter>() <= 64);
+        let encode: fn(&CursorDatagram) -> [u8; CURSOR_DATAGRAM_LEN] = CursorDatagram::encode;
+        let encode_legacy: fn(&CursorDatagram) -> [u8; CURSOR_DATAGRAM_LEGACY_LEN] =
+            CursorDatagram::encode_legacy;
+        let decode: fn(&[u8]) -> Option<CursorDatagram> = CursorDatagram::decode;
+        let mut f = CursorDatagramFilter::default();
+        let pkt = meta_pkt(1);
+        assert!(decode(&encode(&pkt)).is_some());
+        assert!(decode(&encode_legacy(&pkt)).is_some());
+        assert!(f.should_emit(&pkt));
+        assert!(f.accept_changed(pkt));
+    }
+
+    /// Every metadata mutation that must trigger an immediate emit while the cursor is
+    /// stationary.
+    type Transition = (&'static str, fn(&mut CursorDatagram));
+
+    fn stationary_transitions() -> [Transition; 8] {
+        [
+            ("shape", |p| p.shape = CursorShape::PointingHand),
+            ("shape_id", |p| p.shape_id = 0x1_0001),
+            ("hotspot_x", |p| p.hotspot_x_q4 += 1),
+            ("hotspot_y", |p| p.hotspot_y_q4 -= 1),
+            ("visible", |p| p.visible = !p.visible),
+            ("scale_factor_q8", |p| {
+                p.scale_factor_q8 = CURSOR_SCALE_1X_Q8
+            }),
+            ("owner", |p| {
+                p.owner = CursorOwner::EmbeddedInVideo;
+                p.visible = false;
+            }),
+            ("position", |p| p.norm_x_u16 = p.norm_x_u16.wrapping_add(1)),
+        ]
+    }
+
+    #[test]
+    fn should_emit_fires_on_every_stationary_metadata_transition() {
+        for (name, mutate) in stationary_transitions() {
+            let mut f = CursorDatagramFilter::default();
+            let base = meta_pkt(1);
+            assert!(f.should_emit(&base), "{name}: first packet emits");
+            // Identical stationary repeats are suppressed (seq is not state).
+            assert!(!f.should_emit(&base), "{name}: identical repeat suppressed");
+            assert!(
+                !f.should_emit(&meta_pkt(2)),
+                "{name}: newer seq alone suppressed"
+            );
+
+            let mut changed = meta_pkt(3);
+            mutate(&mut changed);
+            assert_eq!(changed.norm_y_u16, base.norm_y_u16);
+            assert!(
+                f.should_emit(&changed),
+                "{name}: transition emits immediately"
+            );
+            assert!(
+                !f.should_emit(&changed),
+                "{name}: repeat after transition suppressed"
+            );
+            // Reverting is also a transition.
+            assert!(f.should_emit(&meta_pkt(4)), "{name}: revert emits");
+        }
+
+        // stream_gen / epoch advance emits even when everything else is identical.
+        let mut f = CursorDatagramFilter::default();
+        let base = meta_pkt(1);
+        assert!(f.should_emit(&base));
+        let mut next_gen = base;
+        next_gen.stream_gen += 1;
+        assert!(f.should_emit(&next_gen));
+        let mut ep = next_gen;
+        ep.epoch += 1;
+        assert!(f.should_emit(&ep));
+
+        // reset() makes the next packet emit again.
+        assert!(!f.should_emit(&ep));
+        f.reset();
+        assert!(f.should_emit(&ep));
+    }
+
+    #[test]
+    fn accept_changed_combines_monotonic_and_state_change() {
+        for (name, mutate) in stationary_transitions() {
+            let mut f = CursorDatagramFilter::default();
+            assert!(f.accept_changed(meta_pkt(10)), "{name}: first accepted");
+            assert!(
+                !f.accept_changed(meta_pkt(10)),
+                "{name}: duplicate rejected"
+            );
+            assert!(
+                !f.accept_changed(meta_pkt(11)),
+                "{name}: newer no-op repeat ignored"
+            );
+
+            let mut changed = meta_pkt(12);
+            mutate(&mut changed);
+            assert!(
+                f.accept_changed(changed),
+                "{name}: stationary transition accepted"
+            );
+
+            // A stale reordered packet carrying a different state is still rejected.
+            let mut stale = meta_pkt(9);
+            stale.shape = CursorShape::Wait;
+            assert!(!f.accept_changed(stale), "{name}: stale rejected");
+            // The no-op seq 11 advanced last_seq, so reordered seq 11 is stale too.
+            let mut reordered = meta_pkt(11);
+            reordered.shape = CursorShape::Crosshair;
+            assert!(!f.accept_changed(reordered), "{name}: reordered rejected");
+        }
+
+        let mut f = CursorDatagramFilter::default();
+        let base = meta_pkt(100);
+        assert!(f.accept_changed(base));
+        // stream_gen advance accepted even with identical state and lower seq.
+        let mut next_gen = base;
+        next_gen.stream_gen += 1;
+        next_gen.seq = 0;
+        assert!(f.accept_changed(next_gen));
+        // Epoch advance accepted.
+        let mut ep = next_gen;
+        ep.epoch += 1;
+        assert!(f.accept_changed(ep));
+        // Older generation rejected regardless of state.
+        let mut old = meta_pkt(5000);
+        old.shape = CursorShape::Wait;
+        assert!(!f.accept_changed(old));
+        // RFC 1982 wrap-around: seq u32::MAX -> 0 with a change is accepted.
+        let mut f = CursorDatagramFilter::default();
+        assert!(f.accept_changed(meta_pkt(u32::MAX)));
+        let mut wrapped = meta_pkt(0);
+        wrapped.visible = false;
+        assert!(f.accept_changed(wrapped));
+        f.reset();
+        assert!(f.accept_changed(meta_pkt(0)));
+    }
+
+    #[test]
+    fn accept_still_takes_newer_packets_without_movement() {
+        let mut f = CursorDatagramFilter::default();
+        assert!(f.accept(meta_pkt(1)));
+        assert!(
+            f.accept(meta_pkt(2)),
+            "stationary newer seq accepted by plain accept()"
+        );
+        assert!(!f.accept(meta_pkt(2)));
+        f.reset();
+        assert!(f.accept(meta_pkt(1)));
     }
 
     #[test]

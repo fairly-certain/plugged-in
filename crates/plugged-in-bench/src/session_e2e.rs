@@ -1580,6 +1580,8 @@ fn pinned_host_config(
         network: None,
         control_peer: None,
         media_peer: None,
+        cursor_owner: None,
+        cursor_sampler: None,
     }
 }
 

@@ -71,7 +71,9 @@ pub(crate) fn send_pinned_release_all<S: TransportSession>(session: &S) {
 mod tests {
     use super::*;
     use crate::binding::{BindLegRole, SingleUseBindSlot, generate_session_binding_token, send_bind_proof};
-    use crate::{FramePresentation, HostSourceMode, MAGIC_CLKP, ScreenShareHost, VideoFrame};
+    use crate::{
+        CursorUpdate, FramePresentation, HostSourceMode, MAGIC_CLKP, ScreenShareHost, VideoFrame,
+    };
     use plugged_in_media::NullDecoderFactory;
     use plugged_in_platform::{BufferProfile, InputInjector, PlatformError, TrafficClass};
     use plugged_in_protocol::{
@@ -92,6 +94,7 @@ mod tests {
         connected: AtomicBool,
         disconnected: AtomicBool,
         notices: Mutex<Vec<String>>,
+        cursors: Mutex<Vec<CursorUpdate>>,
     }
 
     impl PinnedUnitSink {
@@ -101,7 +104,12 @@ mod tests {
                 connected: AtomicBool::new(false),
                 disconnected: AtomicBool::new(false),
                 notices: Mutex::new(Vec::new()),
+                cursors: Mutex::new(Vec::new()),
             })
+        }
+
+        fn cursors(&self) -> Vec<CursorUpdate> {
+            self.cursors.lock().expect("cursors").clone()
         }
 
         fn notices_containing(&self, needle: &str) -> Vec<String> {
@@ -142,6 +150,10 @@ mod tests {
 
         fn on_notice(&self, message: String) {
             self.notices.lock().expect("notices").push(message);
+        }
+
+        fn on_cursor(&self, cursor: CursorUpdate) {
+            self.cursors.lock().expect("cursors").push(cursor);
         }
     }
 
@@ -282,6 +294,8 @@ mod tests {
             network: None,
             control_peer: None,
             media_peer: None,
+            cursor_owner: None,
+            cursor_sampler: None,
         }
     }
 
@@ -2041,6 +2055,417 @@ mod tests {
                 .await,
                 "rebind listeners must unregister on exit"
             );
+        }
+    }
+
+    /// `W3-04`: dynamic `PICR` cursor metadata and the single cursor owner, end to end over
+    /// real loopback QUIC `VO` + `VI` pinned sessions.
+    mod cursor_picr {
+        use super::*;
+        use plugged_in_platform::{HostCursorSampler, MockCursorSampler};
+        use plugged_in_protocol::{
+            CURSOR_SCALE_1X_Q8, CURSOR_SCALE_2X_Q8, CapturedDisplayGeometry, CursorOwner,
+            CursorShape, HostCursorSample, cursor_overlay_top_left_px, map_cursor_to_display,
+        };
+
+        /// One `PICR` `u16` normalised-coordinate quantisation step.
+        const NORM_EPS: f32 = 1.0 / 65_535.0;
+
+        struct CursorSession {
+            sink: Arc<PinnedUnitSink>,
+            stats: Arc<PinnedHostStats>,
+            shutdown_tx: tokio::sync::watch::Sender<bool>,
+            host_task: tokio::task::JoinHandle<Result<(), String>>,
+            handle: PinnedViewerHandle,
+        }
+
+        impl CursorSession {
+            async fn start(
+                sid: &str,
+                cursor_owner: Option<CursorOwner>,
+                sampler: Arc<dyn HostCursorSampler>,
+            ) -> Self {
+                let (transport, advert) = PinnedViewerTransport::bind_for_direction(
+                    LOOPBACK,
+                    ScreenDialDirection::ViewerDialsHost,
+                )
+                .expect("bind viewer legs");
+                let (host_ctrl, host_media) =
+                    bind_host_listeners(advert.control_node_id, advert.media_node_id);
+                let host_ctrl_addr = host_ctrl.local_addr().expect("ctrl addr");
+                let host_media_addr = host_media.local_addr().expect("media addr");
+                let host_ctrl_id = host_ctrl.node_id();
+                let host_media_id = host_media.node_id();
+                let token = generate_session_binding_token().expect("token");
+                let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+
+                let stats = Arc::new(PinnedHostStats::new());
+                let injector = Arc::new(Mutex::new(InjectorState::default()));
+                let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                let host_task = {
+                    let (slot, stats) = (Arc::clone(&slot), Arc::clone(&stats));
+                    tokio::spawn(async move {
+                        let (cs, ms) = accept_both(&host_ctrl, &host_media, &slot).await;
+                        let mut cfg = host_cfg(
+                            cs,
+                            ms,
+                            ScreenPermission::ViewOnly,
+                            injector,
+                            shutdown_rx,
+                            stats,
+                        )
+                        .with_cursor_sampler(sampler);
+                        if let Some(owner) = cursor_owner {
+                            cfg = cfg.with_cursor_owner(owner);
+                        }
+                        let res = run_pinned_host_streamer(cfg).await;
+                        host_ctrl.close();
+                        host_media.close();
+                        res
+                    })
+                };
+
+                let g = grant(
+                    sid,
+                    &token,
+                    ScreenDialDirection::ViewerDialsHost,
+                    ScreenPermission::ViewOnly,
+                    host_ctrl_id,
+                    host_media_id,
+                    vec![lan(host_ctrl_addr)],
+                    vec![lan(host_media_addr)],
+                );
+                let cfg = PinnedViewerConfig::from_grant(&g, transport)
+                    .expect("config from grant")
+                    .with_decoder_factory(Arc::new(NullDecoderFactory));
+                let sink = PinnedUnitSink::new();
+                let handle =
+                    spawn_pinned_viewer(cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
+                assert!(
+                    wait_until(Duration::from_secs(8), || sink
+                        .connected
+                        .load(Ordering::SeqCst))
+                    .await,
+                    "viewer must bind both legs"
+                );
+                Self {
+                    sink,
+                    stats,
+                    shutdown_tx,
+                    host_task,
+                    handle,
+                }
+            }
+
+            /// Waits until the viewer received a cursor update matching `expected`.
+            async fn wait_for(&self, expected: &CursorUpdate) -> CursorUpdate {
+                let mut found = None;
+                let ok = wait_until(Duration::from_secs(5), || {
+                    found = self
+                        .sink
+                        .cursors()
+                        .into_iter()
+                        .rev()
+                        .find(|c| same_cursor(c, expected));
+                    found.is_some()
+                })
+                .await;
+                assert!(
+                    ok,
+                    "viewer never received {expected:?}; got {:?}",
+                    self.sink.cursors()
+                );
+                found.expect("matched cursor")
+            }
+
+            async fn finish(self) {
+                let _ = self.shutdown_tx.send(true);
+                let host_res = tokio::time::timeout(Duration::from_secs(3), self.host_task)
+                    .await
+                    .expect("host exit timeout")
+                    .expect("host join");
+                assert!(host_res.is_ok(), "host exited with error: {host_res:?}");
+                self.handle.shutdown();
+            }
+        }
+
+        /// Exact metadata match; position within one `u16` quantisation step.
+        fn same_cursor(got: &CursorUpdate, want: &CursorUpdate) -> bool {
+            got.visible == want.visible
+                && got.shape == want.shape
+                && got.shape_id == want.shape_id
+                && got.hotspot_x == want.hotspot_x
+                && got.hotspot_y == want.hotspot_y
+                && got.scale == want.scale
+                && got.scale_factor_q8 == want.scale_factor_q8
+                && got.owner == want.owner
+                && (got.norm_x - want.norm_x).abs() <= NORM_EPS
+                && (got.norm_y - want.norm_y).abs() <= NORM_EPS
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn picr_sample(
+            shape: CursorShape,
+            shape_id: u32,
+            visible: bool,
+            norm: (f32, f32),
+            hotspot: (f32, f32),
+            backing_scale: f32,
+        ) -> HostCursorSample {
+            HostCursorSample {
+                visible,
+                norm_x: norm.0,
+                norm_y: norm.1,
+                shape,
+                shape_id,
+                hotspot_x: hotspot.0,
+                hotspot_y: hotspot.1,
+                backing_scale,
+                owner: CursorOwner::PicrOverlay,
+            }
+        }
+
+        fn expected_update(sample: &HostCursorSample) -> CursorUpdate {
+            let mut want = CursorUpdate::new(
+                sample.visible,
+                sample.norm_x,
+                sample.norm_y,
+                sample.shape,
+                sample.hotspot_x,
+                sample.hotspot_y,
+                sample.backing_scale,
+                0,
+            );
+            want.shape_id = sample.shape_id;
+            want
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn pinned_vo_picr_delivers_dynamic_shape_hotspot_visibility_and_scale_while_stationary()
+         {
+            let still = (0.50, 0.50);
+            let transitions = [
+                picr_sample(CursorShape::Arrow, 1, true, still, (0.0, 0.0), 1.0),
+                picr_sample(CursorShape::IBeam, 2, true, still, (4.0, 9.0), 1.0),
+                picr_sample(CursorShape::PointingHand, 3, true, still, (5.5, 1.25), 2.0),
+                // Hidden toggle while the shape changes and the cursor stays put.
+                picr_sample(
+                    CursorShape::ResizeLeftRight,
+                    7,
+                    false,
+                    still,
+                    (8.0, 8.0),
+                    2.0,
+                ),
+                picr_sample(
+                    CursorShape::Custom,
+                    0x0001_BEEF,
+                    true,
+                    still,
+                    (12.0, 6.5),
+                    2.0,
+                ),
+            ];
+            let mock = Arc::new(MockCursorSampler::new(transitions[0]));
+            let session = CursorSession::start(
+                "scr-picr-dynamic",
+                None,
+                Arc::clone(&mock) as Arc<dyn HostCursorSampler>,
+            )
+            .await;
+
+            assert_eq!(session.stats.cursor_owner(), CursorOwner::PicrOverlay);
+            assert!(!session.stats.capture_shows_cursor());
+
+            for (i, sample) in transitions.iter().enumerate() {
+                mock.set_sample(*sample);
+                let want = expected_update(sample);
+                let got = session.wait_for(&want).await;
+                assert_eq!(got.owner, CursorOwner::PicrOverlay, "transition {i}");
+                let want_q8 = if sample.backing_scale == 2.0 {
+                    CURSOR_SCALE_2X_Q8
+                } else {
+                    CURSOR_SCALE_1X_Q8
+                };
+                assert_eq!(got.scale_factor_q8, want_q8, "transition {i}");
+                assert_eq!(
+                    got.hotspot_physical_px(),
+                    (
+                        sample.hotspot_x * sample.backing_scale,
+                        sample.hotspot_y * sample.backing_scale
+                    ),
+                    "transition {i}"
+                );
+            }
+
+            // Stationary cursor: one update per metadata transition, in order, nothing else.
+            let received = session.sink.cursors();
+            assert_eq!(
+                received.len(),
+                transitions.len(),
+                "exactly one PICR per transition: {received:?}"
+            );
+            for (got, sample) in received.iter().zip(transitions.iter()) {
+                assert!(
+                    same_cursor(got, &expected_update(sample)),
+                    "{got:?} vs {sample:?}"
+                );
+            }
+            assert!(
+                received.windows(2).all(|w| w[1].seq > w[0].seq),
+                "PICR seq must increase: {received:?}"
+            );
+            // Synthetic source: sampler targets the default display.
+            assert_eq!(mock.last_display_id(), Some(None));
+            session.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn pinned_vo_picr_rotated_secondary_display_retina_hotspot_accuracy() {
+            // Portrait 2x Retina secondary display above-left of the primary, captured as a raw
+            // (unrotated) 90-degree scanout buffer.
+            let geom = CapturedDisplayGeometry {
+                origin_x: -1440.0,
+                origin_y: -200.0,
+                logical_width: 1080.0,
+                logical_height: 1920.0,
+                backing_scale: 2.0,
+                rotation_deg: 90,
+                capture_is_upright: false,
+            };
+            let hotspot = (4.0f32, 9.0f32);
+            let cursor_size = (16.0f32, 24.0f32);
+            // u = 0.25, v = 0.75 on the upright display.
+            let inside = map_cursor_to_display(
+                -1440.0 + 270.0,
+                -200.0 + 1440.0,
+                true,
+                CursorShape::IBeam,
+                CursorShape::IBeam.as_shape_id(),
+                hotspot,
+                cursor_size,
+                &geom,
+            );
+            assert!(inside.visible);
+            // 90 degrees clockwise: (u, v) -> (v, 1 - u); hotspot (hx, hy) -> (hy, w - hx).
+            assert_eq!((inside.norm_x, inside.norm_y), (0.75, 0.75));
+            assert_eq!((inside.hotspot_x, inside.hotspot_y), (9.0, 12.0));
+
+            let mock = Arc::new(MockCursorSampler::new(inside));
+            let session = CursorSession::start(
+                "scr-picr-rotated",
+                None,
+                Arc::clone(&mock) as Arc<dyn HostCursorSampler>,
+            )
+            .await;
+            assert_eq!(session.stats.cursor_owner(), CursorOwner::PicrOverlay);
+            assert!(!session.stats.capture_shows_cursor());
+
+            let got = session.wait_for(&expected_update(&inside)).await;
+            assert!(got.visible);
+            assert_eq!(got.shape, CursorShape::IBeam);
+            assert!((got.norm_x - 0.75).abs() <= NORM_EPS, "{got:?}");
+            assert!((got.norm_y - 0.75).abs() <= NORM_EPS, "{got:?}");
+            assert_eq!((got.hotspot_x, got.hotspot_y), (9.0, 12.0));
+            assert_eq!(got.scale, 2.0);
+            assert_eq!(got.scale_factor_q8, 512);
+            assert_eq!(got.owner, CursorOwner::PicrOverlay);
+            assert_eq!(got.hotspot_physical_px(), (18.0, 24.0));
+
+            // Raw rotated buffer is 3840x2160 physical, presented on a 1920x1080 canvas: the
+            // hotspot must land exactly on the tip.
+            let (video_w, video_h, canvas_w, canvas_h) = (3840.0, 2160.0, 1920.0, 1080.0);
+            let (left, top) = cursor_overlay_top_left_px(
+                got.norm_x,
+                got.norm_y,
+                got.hotspot_x,
+                got.hotspot_y,
+                got.scale,
+                video_w,
+                video_h,
+                canvas_w,
+                canvas_h,
+            );
+            let (want_left, want_top) = (0.75 * 1920.0 - 9.0, 0.75 * 1080.0 - 12.0);
+            assert!((left - want_left).abs() < 0.1, "left {left} vs {want_left}");
+            assert!((top - want_top).abs() < 0.1, "top {top} vs {want_top}");
+
+            // Cursor moves onto the primary display: the secondary stream hides it.
+            let outside = map_cursor_to_display(
+                100.0,
+                100.0,
+                true,
+                CursorShape::IBeam,
+                CursorShape::IBeam.as_shape_id(),
+                hotspot,
+                cursor_size,
+                &geom,
+            );
+            assert!(!outside.visible);
+            mock.set_sample(outside);
+            let hidden = session.wait_for(&expected_update(&outside)).await;
+            assert!(!hidden.visible);
+            assert_eq!(hidden.owner, CursorOwner::PicrOverlay);
+            assert_eq!(hidden.scale_factor_q8, CURSOR_SCALE_2X_Q8);
+            assert!(hidden.seq > got.seq);
+            session.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn pinned_single_cursor_owner_embedded_fallback_enforces_no_double_cursor() {
+            let visible_sample =
+                picr_sample(CursorShape::Arrow, 1, true, (0.4, 0.6), (0.0, 0.0), 2.0);
+            let cases: [(&str, Option<CursorOwner>, Arc<MockCursorSampler>); 2] = [
+                // Wayland without cursor metadata: no sampler, default owner request.
+                (
+                    "scr-picr-embedded-unsupported",
+                    None,
+                    Arc::new(MockCursorSampler::unsupported()),
+                ),
+                // Explicit embedded request even though the sampler supports `PICR`.
+                (
+                    "scr-picr-embedded-explicit",
+                    Some(CursorOwner::EmbeddedInVideo),
+                    Arc::new(MockCursorSampler::new(visible_sample)),
+                ),
+            ];
+            for (sid, owner, mock) in cases {
+                let session = CursorSession::start(
+                    sid,
+                    owner,
+                    Arc::clone(&mock) as Arc<dyn HostCursorSampler>,
+                )
+                .await;
+                let stats = &session.stats;
+                assert_eq!(stats.cursor_owner(), CursorOwner::EmbeddedInVideo, "{sid}");
+                assert!(stats.capture_shows_cursor(), "{sid}");
+
+                let got = session.wait_for(&CursorUpdate::embedded_in_video(0)).await;
+                assert_eq!(got.owner, CursorOwner::EmbeddedInVideo, "{sid}");
+                assert!(!got.visible, "{sid}");
+                // Let video and any late cursor traffic flow before checking the invariant.
+                assert!(
+                    wait_until(Duration::from_secs(5), || {
+                        session.sink.frames.load(Ordering::SeqCst) >= 3
+                    })
+                    .await,
+                    "{sid}: synthetic video must flow"
+                );
+                let received = session.sink.cursors();
+                assert!(!received.is_empty(), "{sid}");
+                for c in &received {
+                    assert!(!c.visible, "{sid}: no overlay cursor may ever show: {c:?}");
+                    assert_eq!(c.owner, CursorOwner::EmbeddedInVideo, "{sid}: {c:?}");
+                    assert!(
+                        CursorOwner::EmbeddedInVideo
+                            .enforces_single_owner(stats.capture_shows_cursor(), c.visible),
+                        "{sid}: {c:?}"
+                    );
+                }
+                // The embedded owner never samples the host cursor.
+                assert_eq!(mock.sample_count(), 0, "{sid}");
+                session.finish().await;
+            }
         }
     }
 }

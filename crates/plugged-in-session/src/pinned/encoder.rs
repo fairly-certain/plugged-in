@@ -1,7 +1,7 @@
 //! Blocking capture + hardware encode loop for the pinned host streamer.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -10,6 +10,7 @@ use plugged_in_media::{
     VideoModeRequest, clamp_negotiated_video_mode, now_monotonic_us,
 };
 use plugged_in_media::EncodedFrame;
+use plugged_in_protocol::CursorOwnershipDecision;
 
 use super::host::PinnedHostStats;
 use crate::config::HostSourceMode;
@@ -71,6 +72,10 @@ fn record_encode_failure(
 
 /// Dedicated-thread capture + encode loop. Sends `(frame, fec_group, enc_start_us)` so the
 /// async sender can attribute every host stage.
+///
+/// Capture honours the single cursor owner in `cursor_decision`, and a macOS virtual display
+/// publishes its id into `active_display_id` so `PICR` sampling follows the captured display.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_pinned_blocking_encoder(
     source: HostSourceMode,
     frame_tx: tokio::sync::mpsc::Sender<(EncodedFrame, usize, u64)>,
@@ -79,6 +84,8 @@ pub(super) fn run_pinned_blocking_encoder(
     telemetry: Option<Arc<TelemetryHub>>,
     stop_flag: Arc<AtomicBool>,
     stats: Arc<PinnedHostStats>,
+    active_display_id: Arc<AtomicU32>,
+    cursor_decision: CursorOwnershipDecision,
 ) -> Result<(), String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let tele = telemetry.as_deref();
@@ -129,6 +136,8 @@ pub(super) fn run_pinned_blocking_encoder(
                 serial_num: 1,
             })
             .map_err(|e| format!("macOS virtual display failed: {e}"))?;
+            // Cursor sampling follows the captured virtual display.
+            active_display_id.store(vd.display_id(), Ordering::Release);
             Some(vd)
         } else {
             None
@@ -144,7 +153,8 @@ pub(super) fn run_pinned_blocking_encoder(
                 fps,
                 pixel_format: PixelFormat::Nv12,
                 matrix: ColorMatrix::Bt709Full,
-                shows_cursor: false,
+                // Single cursor owner: capture draws the cursor only when embedded in video.
+                shows_cursor: cursor_decision.capture_shows_cursor,
                 queue_depth: 4,
             };
             let cap = MacScreenCapturer::start(cap_cfg, None)
@@ -320,6 +330,8 @@ pub(super) fn run_pinned_blocking_encoder(
         use plugged_in_media::{EncoderConfig, VideoCodec, generate_test_card_with_format};
         use plugged_in_platform::linux::{LinuxScreenCastSession, ScreenCastMode};
 
+        // Linux cursor sampling always targets the default display.
+        let _ = &active_display_id;
         let mut _sc_guard: Option<LinuxScreenCastSession> = None;
         let (width, height, enc_source) = if source != HostSourceMode::Synthetic {
             let mode = if source == HostSourceMode::Virtual {
@@ -327,8 +339,15 @@ pub(super) fn run_pinned_blocking_encoder(
             } else {
                 ScreenCastMode::Monitor
             };
-            let mut sc = LinuxScreenCastSession::start_with_mode(mode, true)
-                .map_err(|e| format!("Linux ScreenCast failed: {e}"))?;
+            // Single cursor owner: `EMBEDDED` when embedded in video, `HIDDEN`/`METADATA` only
+            // when the `PICR` overlay owns the cursor.
+            let mut sc = LinuxScreenCastSession::start_with_cursor_owner(
+                mode,
+                cursor_decision.owner,
+                false,
+                cursor_decision.owner.picr_renders_overlay(),
+            )
+            .map_err(|e| format!("Linux ScreenCast failed: {e}"))?;
             let (sw, sh) = sc.size();
             let node_id = sc.node_id();
             let fd = sc
@@ -505,6 +524,8 @@ pub(super) fn run_pinned_blocking_encoder(
             telemetry,
             stop_flag,
             stats,
+            active_display_id,
+            cursor_decision,
         );
         Err("Host streaming requires macOS or Linux".to_owned())
     }

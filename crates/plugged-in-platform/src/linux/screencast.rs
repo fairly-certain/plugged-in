@@ -14,7 +14,9 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode};
+use plugged_in_protocol::CursorOwner;
 
+use crate::cursor::{LinuxPortalCursorChoice, select_linux_portal_cursor_mode};
 use crate::traits::PlatformError;
 
 /// Which Wayland `ScreenCast` source mode to request from `xdg-desktop-portal`.
@@ -56,6 +58,8 @@ pub struct PipeWireStreamInfo {
     pub mode: ScreenCastMode,
     /// `true` when the compositor accepted `CursorMode::METADATA` (separate cursor metadata).
     pub cursor_metadata: bool,
+    /// Resolved single cursor owner for this stream (never `PicrOverlay` with `EMBEDDED`).
+    pub cursor_owner: CursorOwner,
 }
 
 /// RAII owner of a live Wayland `ScreenCast` portal session.
@@ -70,6 +74,7 @@ pub struct LinuxScreenCastSession {
     height: u32,
     mode: ScreenCastMode,
     cursor_metadata: bool,
+    pub cursor_owner: CursorOwner,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -82,7 +87,35 @@ impl LinuxScreenCastSession {
 
     /// Start a Wayland `ScreenCast` portal session in either [`ScreenCastMode::Monitor`] or
     /// [`ScreenCastMode::Virtual`] (headless extended virtual display).
+    ///
+    /// `hide_cursor == true` requests [`CursorOwner::PicrOverlay`] (portal `METADATA`, else
+    /// `HIDDEN`); `hide_cursor == false` requests [`CursorOwner::EmbeddedInVideo`] (`EMBEDDED`).
     pub fn start_with_mode(mode: ScreenCastMode, hide_cursor: bool) -> Result<Self, PlatformError> {
+        let requested = if hide_cursor {
+            CursorOwner::PicrOverlay
+        } else {
+            CursorOwner::EmbeddedInVideo
+        };
+        Self::start_with_cursor_owner(mode, requested, true, true)
+    }
+
+    /// Start a Wayland `ScreenCast` portal session, choosing the portal `CursorMode` with
+    /// [`select_linux_portal_cursor_mode`] so exactly one side renders the cursor.
+    ///
+    /// `has_metadata_consumer`: a PipeWire `SPA_META_Cursor` consumer will forward portal
+    /// cursor metadata to `PICR`. `has_external_sampler`: another cursor source (e.g. EIS)
+    /// can feed `PICR` while the portal hides the cursor.
+    pub fn start_with_cursor_owner(
+        mode: ScreenCastMode,
+        requested: CursorOwner,
+        has_metadata_consumer: bool,
+        has_external_sampler: bool,
+    ) -> Result<Self, PlatformError> {
+        let cursor_policy = CursorPolicy {
+            requested,
+            has_metadata_consumer,
+            has_external_sampler,
+        };
         let (ready_tx, ready_rx) = mpsc::channel::<Result<PipeWireStreamInfo, PlatformError>>();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -93,7 +126,7 @@ impl LinuxScreenCastSession {
                     .enable_all()
                     .build()
                     .expect("screencast current_thread rt");
-                rt.block_on(run_screencast_session(mode, hide_cursor, ready_tx, stop_rx));
+                rt.block_on(run_screencast_session(mode, cursor_policy, ready_tx, stop_rx));
             })
             .map_err(PlatformError::Io)?;
 
@@ -112,6 +145,7 @@ impl LinuxScreenCastSession {
             height: info.height,
             mode: info.mode,
             cursor_metadata: info.cursor_metadata,
+            cursor_owner: info.cursor_owner,
             stop_tx: Some(stop_tx),
             handle: Some(handle),
         })
@@ -146,6 +180,18 @@ impl LinuxScreenCastSession {
     pub fn has_cursor_metadata(&self) -> bool {
         self.cursor_metadata
     }
+
+    /// Resolved single cursor owner for this session.
+    pub fn cursor_owner(&self) -> CursorOwner {
+        self.cursor_owner
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CursorPolicy {
+    requested: CursorOwner,
+    has_metadata_consumer: bool,
+    has_external_sampler: bool,
 }
 
 impl Drop for LinuxScreenCastSession {
@@ -161,7 +207,7 @@ impl Drop for LinuxScreenCastSession {
 
 async fn run_screencast_session(
     mode: ScreenCastMode,
-    hide_cursor: bool,
+    cursor_policy: CursorPolicy,
     ready_tx: mpsc::Sender<Result<PipeWireStreamInfo, PlatformError>>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
@@ -188,14 +234,18 @@ async fn run_screencast_session(
             .available_cursor_modes()
             .await
             .unwrap_or(CursorMode::HIDDEN | CursorMode::EMBEDDED);
-        let (cursor_mode, cursor_metadata) = if hide_cursor {
-            if avail_cursors.contains(CursorMode::METADATA) {
-                (CursorMode::METADATA, true)
-            } else {
-                (CursorMode::HIDDEN, false)
-            }
-        } else {
-            (CursorMode::EMBEDDED, false)
+        let (choice, cursor_owner, cursor_metadata) = select_linux_portal_cursor_mode(
+            avail_cursors.contains(CursorMode::METADATA),
+            avail_cursors.contains(CursorMode::HIDDEN),
+            avail_cursors.contains(CursorMode::EMBEDDED),
+            cursor_policy.requested,
+            cursor_policy.has_metadata_consumer,
+            cursor_policy.has_external_sampler,
+        );
+        let cursor_mode = match choice {
+            LinuxPortalCursorChoice::Metadata => CursorMode::METADATA,
+            LinuxPortalCursorChoice::Hidden => CursorMode::HIDDEN,
+            LinuxPortalCursorChoice::Embedded => CursorMode::EMBEDDED,
         };
 
         let session = portal
@@ -271,6 +321,7 @@ async fn run_screencast_session(
                 height,
                 mode,
                 cursor_metadata,
+                cursor_owner,
             },
         ))
     };

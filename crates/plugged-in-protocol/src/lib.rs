@@ -6,6 +6,7 @@
 
 pub mod barrier;
 pub mod control;
+pub mod cursor;
 pub mod hid;
 pub mod identity;
 pub mod input;
@@ -17,6 +18,13 @@ pub use barrier::{Edge, EdgeBarrier, EdgeBarrierConfig};
 pub use control::{
     ControlMessage, CursorShapeData, DisplayRect, DisplayTopology, MAX_CURSOR_DIM,
     PeerCapabilities, ReceiverTelemetry, VideoAckData,
+};
+pub use cursor::{
+    CURSOR_HOTSPOT_Q4_SCALE, CURSOR_SCALE_1X_Q8, CURSOR_SCALE_2X_Q8, CapturedDisplayGeometry,
+    CursorOwner, CursorOwnershipDecision, CursorShape, HostCursorSample,
+    cursor_overlay_top_left_px, hotspot_to_q4, map_cursor_to_display,
+    normalize_cursor_rotation_deg, q4_to_hotspot, q8_to_scale, resolve_cursor_ownership,
+    rotate_hotspot_logical, rotate_normalized_point, scale_to_q8, unrotate_normalized_point,
 };
 pub use identity::{
     ML_DSA_65_ALGORITHM, PEER_TRUST_RECORD_SCHEMA_VERSION, PeerTrustRecord, PeerTrustStore,

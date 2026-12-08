@@ -10,13 +10,13 @@ use plugged_in_media::{
 };
 #[cfg(target_os = "macos")]
 use plugged_in_media::clamp_negotiated_video_mode;
-use plugged_in_platform::{NetworkCoordinator, PowerCoordinator};
-use plugged_in_protocol::{InputEvent, NetworkPath};
+use plugged_in_platform::{HostCursorSampler, NetworkCoordinator, PowerCoordinator};
+use plugged_in_protocol::{CursorOwner, InputEvent, NetworkPath};
 use plugged_in_transport::{NodeId, QuicPeer, RebindCoordinator, RebindEvent, RebindReason};
 
 use crate::config::{HostSourceMode, ScreenShareHost, SessionCommand, SessionConfig};
 use crate::directory::{PeerDirectory, TailscalePeerDirectory, spawn_transport_probe};
-use crate::host_streamer::run_host_streamer;
+use crate::host_streamer::run_host_streamer_with_cursor;
 use crate::recovery::FirstPictureRecoveryConfig;
 use crate::telemetry;
 use crate::telemetry_hub::TelemetryHub;
@@ -198,13 +198,15 @@ pub(crate) async fn run_session(
                            requested_mode: Option<VideoModeRequest>,
                            receiver_cap: Option<ReceiverVideoCapability>,
                            recovery_cfg: FirstPictureRecoveryConfig,
-                           sources: RebindSources|
+                           sources: RebindSources,
+                           cursor_owner: Option<CursorOwner>,
+                           cursor_sampler: Option<Arc<dyn HostCursorSampler>>|
      -> ActiveHostTask {
         let local_stop = Arc::new(AtomicBool::new(false));
         let (kf_tx, kf_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let stop_for_task = Arc::clone(&local_stop);
         let join = tokio::spawn(async move {
-            run_host_streamer(
+            run_host_streamer_with_cursor(
                 endpoint_mode,
                 source,
                 host_cb,
@@ -219,6 +221,8 @@ pub(crate) async fn run_session(
                 receiver_cap,
                 recovery_cfg,
                 sources,
+                cursor_owner,
+                cursor_sampler,
             )
             .await;
         });
@@ -233,6 +237,8 @@ pub(crate) async fn run_session(
     let requested_video_mode = cfg.requested_video_mode;
     let receiver_video_capability = cfg.receiver_video_capability;
     let first_picture_recovery = cfg.first_picture_recovery;
+    let cursor_owner = cfg.cursor_owner;
+    let cursor_sampler = cfg.cursor_sampler.clone();
     let initial_host = if let Some(target) = cfg.initial_host_target {
         Some(spawn_host_task(
             HostEndpointMode::Dial {
@@ -250,6 +256,8 @@ pub(crate) async fn run_session(
             receiver_video_capability,
             first_picture_recovery,
             rebind_sources.clone(),
+            cursor_owner,
+            cursor_sampler.clone(),
         ))
     } else {
         cfg.host_listen_addr.map(|bind| {
@@ -269,6 +277,8 @@ pub(crate) async fn run_session(
                 receiver_video_capability,
                 first_picture_recovery,
                 rebind_sources.clone(),
+                cursor_owner,
+                cursor_sampler.clone(),
             )
         })
     };
@@ -320,6 +330,8 @@ pub(crate) async fn run_session(
                         receiver_video_capability,
                         first_picture_recovery,
                         cmd_sources.clone(),
+                        cursor_owner,
+                        cursor_sampler.clone(),
                     ));
                 }
                 SessionCommand::StopHost => {

@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -11,6 +11,7 @@ use plugged_in_media::{
     ColorMatrix, EncodedFrame, PixelFormat, ReceiverVideoCapability, VideoModeRequest,
     now_monotonic_us,
 };
+use plugged_in_protocol::CursorOwnershipDecision;
 
 use crate::config::{HostSourceMode, ScreenShareHost};
 use crate::recovery::GenerationFencedAbrGate;
@@ -30,6 +31,8 @@ pub(crate) fn run_blocking_host_encoder(
     telemetry: Arc<TelemetryHub>,
     requested_video_mode: Option<VideoModeRequest>,
     receiver_video_capability: Option<ReceiverVideoCapability>,
+    active_display_id: Arc<AtomicU32>,
+    cursor_decision: CursorOwnershipDecision,
 ) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut enc_flight_prod = telemetry.create_producer();
@@ -84,7 +87,11 @@ pub(crate) fn run_blocking_host_encoder(
                 name: "Plugged-In Virtual Display".into(),
                 serial_num: 1,
             }) {
-                Ok(vd) => Some(vd),
+                Ok(vd) => {
+                    // Cursor sampling follows the captured virtual display.
+                    active_display_id.store(vd.display_id(), Ordering::Release);
+                    Some(vd)
+                }
                 Err(e) => {
                     host.on_host_state(
                         false,
@@ -109,7 +116,8 @@ pub(crate) fn run_blocking_host_encoder(
                 fps,
                 pixel_format: PixelFormat::Nv12,
                 matrix: ColorMatrix::Bt709Full,
-                shows_cursor: false,
+                // Single cursor owner: capture draws the cursor only when embedded in video.
+                shows_cursor: cursor_decision.capture_shows_cursor,
                 queue_depth: 4,
             };
             match MacScreenCapturer::start(cap_cfg, None) {
@@ -309,6 +317,8 @@ pub(crate) fn run_blocking_host_encoder(
         use plugged_in_media::{EncoderConfig, VideoCodec, generate_test_card_with_format};
         use plugged_in_platform::linux::{LinuxScreenCastSession, ScreenCastMode};
 
+        // Linux cursor sampling always targets the default display.
+        let _ = &active_display_id;
         let mut _sc_guard: Option<LinuxScreenCastSession> = None;
         let (width, height, enc_source) = if source != HostSourceMode::Synthetic {
             let mode = if source == HostSourceMode::Virtual {
@@ -316,7 +326,14 @@ pub(crate) fn run_blocking_host_encoder(
             } else {
                 ScreenCastMode::Monitor
             };
-            match LinuxScreenCastSession::start_with_mode(mode, true) {
+            // Single cursor owner: `EMBEDDED` when embedded in video, `HIDDEN`/`METADATA` only
+            // when the `PICR` overlay owns the cursor.
+            match LinuxScreenCastSession::start_with_cursor_owner(
+                mode,
+                cursor_decision.owner,
+                false,
+                cursor_decision.owner.picr_renders_overlay(),
+            ) {
                 Ok(mut sc) => {
                     let (sw, sh) = sc.size();
                     let node_id = sc.node_id();
@@ -531,6 +548,8 @@ pub(crate) fn run_blocking_host_encoder(
             telemetry,
             requested_video_mode,
             receiver_video_capability,
+            active_display_id,
+            cursor_decision,
         );
         host.on_host_state(
             false,

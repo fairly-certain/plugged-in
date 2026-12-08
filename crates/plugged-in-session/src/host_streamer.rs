@@ -2,19 +2,20 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-#[cfg(target_os = "macos")]
-use plugged_in_media::CursorDatagram;
 use plugged_in_media::{
-    EncodedFrame, ReceiverVideoCapability, VideoModeRequest, clamp_negotiated_video_mode,
-    now_monotonic_us,
+    CursorDatagram, CursorDatagramFilter, EncodedFrame, ReceiverVideoCapability, VideoModeRequest,
+    clamp_negotiated_video_mode, now_monotonic_us,
 };
-use plugged_in_platform::{BufferProfile, InputInjector, ModifierPolicy, NoopInjector};
+use plugged_in_platform::{
+    BufferProfile, HostCursorSampler, InputInjector, ModifierPolicy, NoopInjector,
+};
 use plugged_in_protocol::{
-    ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, ReceiverKeyState,
+    ControlMessage, CursorOwner, CursorOwnershipDecision, INPUT_EVENT_WIRE_LEN, InputEvent,
+    InputKind, ReceiverKeyState, resolve_cursor_ownership,
 };
 use plugged_in_transport::{
     NetworkPath, NodeId, PathKind, QuicPeer, SessionRole, TrafficClass, TransportSession,
@@ -92,11 +93,92 @@ pub(crate) fn handle_host_oversized_datagram(
     let _ = abr.lock().map(|mut g| g.request_manual_keyframe());
 }
 
+/// `PICR` cursor sampling cadence (120 Hz).
+const CURSOR_TICK: Duration = Duration::from_micros(8_333);
+/// Stop-flag poll cadence while the cursor is embedded in video (no `PICR` sampling).
+const CURSOR_EMBEDDED_IDLE_TICK: Duration = Duration::from_millis(50);
+
+/// Resolves the single cursor owner once per stream: the `PICR` overlay owns the cursor only
+/// when requested (default) and the sampler can produce `PICR` metadata.
+pub(crate) fn resolve_host_cursor(
+    cursor_owner: Option<CursorOwner>,
+    cursor_sampler: Option<Arc<dyn HostCursorSampler>>,
+) -> (Arc<dyn HostCursorSampler>, CursorOwnershipDecision) {
+    let cursor_sampler: Arc<dyn HostCursorSampler> =
+        cursor_sampler.unwrap_or_else(plugged_in_platform::native_cursor_sampler);
+    let cursor_decision = resolve_cursor_ownership(
+        cursor_owner.unwrap_or(CursorOwner::PicrOverlay),
+        cursor_sampler.supports_picr(),
+    );
+    (cursor_sampler, cursor_decision)
+}
+
+/// Platform-agnostic `PICR` sender over the control session.
+///
+/// - [`CursorOwner::EmbeddedInVideo`]: emits one `embedded_in_video` datagram (never
+///   `visible = true`), then idles until `stopped()`.
+/// - [`CursorOwner::PicrOverlay`]: samples at 120 Hz and emits immediately on any change to
+///   position, visibility, shape, `shape_id`, hotspot, scale, or owner (even while stationary).
+///
+/// `send` returns `false` once the session is closed, which ends the task.
+pub(crate) fn spawn_cursor_sender<F, P>(
+    sampler: Arc<dyn HostCursorSampler>,
+    decision: CursorOwnershipDecision,
+    active_display_id: Arc<AtomicU32>,
+    stream_gen: u32,
+    mut send: F,
+    stopped: P,
+) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut(Bytes) -> bool + Send + 'static,
+    P: Fn() -> bool + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        if decision.owner == CursorOwner::EmbeddedInVideo {
+            let pkt = CursorDatagram::embedded_in_video(stream_gen, 1, 1).encode();
+            if !send(Bytes::copy_from_slice(&pkt)) {
+                return;
+            }
+            let mut idle = tokio::time::interval(CURSOR_EMBEDDED_IDLE_TICK);
+            idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while !stopped() {
+                idle.tick().await;
+            }
+            return;
+        }
+
+        let mut emit_filter = CursorDatagramFilter::default();
+        let mut cursor_seq: u32 = 0;
+        let mut tick = tokio::time::interval(CURSOR_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !stopped() {
+            tick.tick().await;
+            if stopped() {
+                break;
+            }
+            let target_id = active_display_id.load(Ordering::Acquire);
+            let target = (target_id != 0).then_some(target_id);
+            let Some(sample) = sampler.sample(target) else {
+                continue;
+            };
+            let candidate =
+                CursorDatagram::from_sample(stream_gen, 1, cursor_seq.wrapping_add(1), &sample);
+            if !emit_filter.should_emit(&candidate) {
+                continue;
+            }
+            cursor_seq = candidate.seq;
+            if !send(Bytes::copy_from_slice(&candidate.encode())) {
+                break;
+            }
+        }
+    })
+}
+
 /// Live host streamer: runs QUIC I/O, VACK ABR feedback, host-side `InputEvent` injection, and
-/// 120 Hz real cursor sampling asynchronously while offloading blocking capture & hardware HEVC
-/// encode to a dedicated OS thread feeding a bounded channel (`cap = 2`).
+/// 120 Hz `PICR` cursor metadata (single cursor owner) asynchronously while offloading blocking
+/// capture & hardware HEVC encode to a dedicated OS thread feeding a bounded channel (`cap = 2`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_host_streamer(
+pub(crate) async fn run_host_streamer_with_cursor(
     endpoint_mode: HostEndpointMode,
     source: HostSourceMode,
     host: Arc<dyn ScreenShareHost>,
@@ -111,7 +193,13 @@ pub(crate) async fn run_host_streamer(
     receiver_video_capability: Option<ReceiverVideoCapability>,
     recovery_cfg: FirstPictureRecoveryConfig,
     rebind_sources: RebindSources,
+    cfg_cursor_owner: Option<CursorOwner>,
+    cfg_cursor_sampler: Option<Arc<dyn HostCursorSampler>>,
 ) {
+    let (cursor_sampler, cursor_decision) =
+        resolve_host_cursor(cfg_cursor_owner, cfg_cursor_sampler);
+    // `0` = primary/default display; the encoder thread stores the virtual display id.
+    let active_display_id = Arc::new(AtomicU32::new(0));
     let label_addr = match endpoint_mode {
         HostEndpointMode::Dial { ctrl, .. } | HostEndpointMode::Listen { ctrl, .. } => ctrl,
     };
@@ -348,7 +436,7 @@ pub(crate) async fn run_host_streamer(
         negotiated_preview.height,
         negotiated_preview.fps,
         source == HostSourceMode::Virtual,
-        cfg!(target_os = "macos"),
+        cursor_decision.cursor_separated,
     ) {
         let _ = ctrl_session.send_raw_datagram(pkt);
     }
@@ -486,46 +574,20 @@ pub(crate) async fn run_host_streamer(
         let _ = injector.release_all(&mut key_state);
     });
 
-    // Send 120 Hz `PICR` cursor updates over `ctrl_session` (InteractiveVoice) rather than
-    // contending with video bursts on `media_session`.
-    #[cfg(target_os = "macos")]
+    // `PICR` cursor metadata over `ctrl_session` (InteractiveVoice) rather than contending with
+    // video bursts on `media_session`. Runs on every platform; the owner decides what is sent.
     let cursor_task = {
         let cur_ctrl = ctrl_session.clone();
         let cur_stop = Arc::clone(&host_stop);
         let g_stop = Arc::clone(&global_stop);
-        tokio::spawn(async move {
-            let mut cursor_seq: u32 = 0;
-            let mut last_sent: Option<(u16, u16, bool)> = None;
-            let mut tick = tokio::time::interval(Duration::from_micros(8_333));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            while !cur_stop.load(Ordering::Relaxed) && !g_stop.load(Ordering::Relaxed) {
-                tick.tick().await;
-                let bounds = plugged_in_platform::macos::main_display_bounds();
-                let Some((cx, cy)) = plugged_in_platform::macos::current_cursor_pos() else {
-                    continue;
-                };
-                if bounds.width <= 1.0 || bounds.height <= 1.0 {
-                    continue;
-                }
-                let nx = ((cx - bounds.x) / bounds.width).clamp(0.0, 1.0) as f32;
-                let ny = ((cy - bounds.y) / bounds.height).clamp(0.0, 1.0) as f32;
-                let visible = plugged_in_platform::macos::is_cursor_visible();
-                let qx = (nx * 65535.0).round() as u16;
-                let qy = (ny * 65535.0).round() as u16;
-                if last_sent == Some((qx, qy, visible)) {
-                    continue;
-                }
-                last_sent = Some((qx, qy, visible));
-                cursor_seq = cursor_seq.wrapping_add(1);
-                let pkt = CursorDatagram::from_norm(1, 1, cursor_seq, 1, visible, nx, ny).encode();
-                if cur_ctrl
-                    .send_raw_datagram(Bytes::copy_from_slice(&pkt))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
+        spawn_cursor_sender(
+            cursor_sampler,
+            cursor_decision,
+            Arc::clone(&active_display_id),
+            wire_gen,
+            move |pkt| cur_ctrl.send_raw_datagram(pkt).is_ok(),
+            move || cur_stop.load(Ordering::Relaxed) || g_stop.load(Ordering::Relaxed),
+        )
     };
 
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(EncodedFrame, usize, u64)>(2);
@@ -535,6 +597,7 @@ pub(crate) async fn run_host_streamer(
     let enc_global_stop = Arc::clone(&global_stop);
     let enc_host = Arc::clone(&host);
     let enc_tele = Arc::clone(&telemetry);
+    let enc_display_id = Arc::clone(&active_display_id);
 
     let enc_thread = std::thread::Builder::new()
         .name("plugged-in-host-encode".into())
@@ -551,6 +614,8 @@ pub(crate) async fn run_host_streamer(
                 enc_tele,
                 requested_video_mode,
                 receiver_video_capability,
+                enc_display_id,
+                cursor_decision,
             );
         });
 
@@ -558,7 +623,6 @@ pub(crate) async fn run_host_streamer(
         host_stop.store(true, Ordering::SeqCst);
         ack_task.abort();
         kf_task.abort();
-        #[cfg(target_os = "macos")]
         cursor_task.abort();
         report_exit(format!("Host stopped: failed to spawn encoder thread ({e})"));
         return;
@@ -630,7 +694,7 @@ pub(crate) async fn run_host_streamer(
                         ef.height,
                         negotiated_preview.fps,
                         source == HostSourceMode::Virtual,
-                        cfg!(target_os = "macos"),
+                        cursor_decision.cursor_separated,
                     )
                 {
                     let _ = ctrl_session.send_raw_datagram(pkt);
@@ -804,7 +868,6 @@ pub(crate) async fn run_host_streamer(
     tokio::time::sleep(Duration::from_millis(30)).await;
     ack_task.abort();
     kf_task.abort();
-    #[cfg(target_os = "macos")]
     cursor_task.abort();
     report_exit(exit_reason);
 }

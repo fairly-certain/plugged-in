@@ -3,20 +3,19 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-#[cfg(target_os = "macos")]
-use plugged_in_media::CursorDatagram;
 use plugged_in_media::{EncodedFrame, now_monotonic_us};
 use plugged_in_platform::{
-    DisplaySleepAssertionGuard, InputInjector, ModifierPolicy, NetworkCoordinator, NoopInjector,
-    PhysicalWakePolicy, PowerCoordinator, PowerEvent, PowerListenerGuard, SeatLease, SleepAck,
+    DisplaySleepAssertionGuard, HostCursorSampler, InputInjector, ModifierPolicy,
+    NetworkCoordinator, NoopInjector, PhysicalWakePolicy, PowerCoordinator, PowerEvent,
+    PowerListenerGuard, SeatLease, SleepAck,
 };
 use plugged_in_protocol::{
-    ControlMessage, InputEvent, InputKind, KeyTransition, ReceiverKeyState, ScreenPermission,
-    SeqWindow,
+    ControlMessage, CursorOwner, CursorOwnershipDecision, InputEvent, InputKind, KeyTransition,
+    ReceiverKeyState, ScreenPermission, SeqWindow,
 };
 use plugged_in_transport::{
     NetworkPath, PeerSession, QuicPeer, RebindCoordinator, RebindEvent, TransportSession,
@@ -28,6 +27,7 @@ use super::{
 };
 use crate::binding::{BindLegRole, absorb_post_bind_datagram};
 use crate::config::HostSourceMode;
+use crate::host_streamer::{resolve_host_cursor, spawn_cursor_sender};
 use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_sliced};
 use crate::recovery::{
     FirstPictureRecoveryConfig, GenerationFencedAbrGate, next_stream_generation, wire_stream_gen,
@@ -58,6 +58,10 @@ pub struct PinnedHostStats {
     pub rebind_failures: AtomicU64,
     /// ABR `min_rtt` re-anchors from a rebind or a `media_session.network_path()` change.
     pub path_switches: AtomicU64,
+    /// Resolved single cursor owner (`CursorOwner as u8`; default `PicrOverlay`).
+    pub cursor_owner: AtomicU8,
+    /// Whether host capture composites the cursor into video frames.
+    pub capture_shows_cursor: AtomicBool,
 }
 
 impl PinnedHostStats {
@@ -115,6 +119,29 @@ impl PinnedHostStats {
     pub fn path_switches(&self) -> u64 {
         self.path_switches.load(Ordering::Acquire)
     }
+
+    /// Resolved single cursor owner for the current stream.
+    #[must_use]
+    pub fn cursor_owner(&self) -> CursorOwner {
+        if self.cursor_owner.load(Ordering::Acquire) == CursorOwner::EmbeddedInVideo as u8 {
+            CursorOwner::EmbeddedInVideo
+        } else {
+            CursorOwner::PicrOverlay
+        }
+    }
+
+    /// Whether host capture composites the cursor into video frames.
+    #[must_use]
+    pub fn capture_shows_cursor(&self) -> bool {
+        self.capture_shows_cursor.load(Ordering::Acquire)
+    }
+
+    fn store_cursor_decision(&self, decision: CursorOwnershipDecision) {
+        self.cursor_owner
+            .store(decision.owner as u8, Ordering::Release);
+        self.capture_shows_cursor
+            .store(decision.capture_shows_cursor, Ordering::Release);
+    }
 }
 
 /// Configuration for [`run_pinned_host_streamer`] operating over two already-bound
@@ -157,6 +184,12 @@ pub struct PinnedHostConfig {
     /// Endpoint owning `media_session`, rebound on wake / network change (skipped if `None`;
     /// rebound once when it is the same endpoint as `control_peer`).
     pub media_peer: Option<Arc<QuicPeer>>,
+    /// Requested cursor owner (default [`CursorOwner::PicrOverlay`]). Falls back to
+    /// [`CursorOwner::EmbeddedInVideo`] when the cursor sampler cannot produce `PICR`.
+    pub cursor_owner: Option<CursorOwner>,
+    /// Optional host cursor sampler (defaults to
+    /// [`native_cursor_sampler`](plugged_in_platform::native_cursor_sampler)).
+    pub cursor_sampler: Option<Arc<dyn HostCursorSampler>>,
 }
 
 impl PinnedHostConfig {
@@ -172,6 +205,20 @@ impl PinnedHostConfig {
     pub fn with_endpoints(mut self, control_peer: Arc<QuicPeer>, media_peer: Arc<QuicPeer>) -> Self {
         self.control_peer = Some(control_peer);
         self.media_peer = Some(media_peer);
+        self
+    }
+
+    /// Request a cursor owner (resolved against the sampler's `PICR` support at stream start).
+    #[must_use]
+    pub fn with_cursor_owner(mut self, owner: CursorOwner) -> Self {
+        self.cursor_owner = Some(owner);
+        self
+    }
+
+    /// Use a custom host cursor sampler instead of the native one.
+    #[must_use]
+    pub fn with_cursor_sampler(mut self, sampler: Arc<dyn HostCursorSampler>) -> Self {
+        self.cursor_sampler = Some(sampler);
         self
     }
 }
@@ -192,6 +239,8 @@ impl fmt::Debug for PinnedHostConfig {
             .field("has_network", &self.network.is_some())
             .field("has_control_peer", &self.control_peer.is_some())
             .field("has_media_peer", &self.media_peer.is_some())
+            .field("cursor_owner", &self.cursor_owner)
+            .field("has_cursor_sampler", &self.cursor_sampler.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -487,6 +536,18 @@ fn build_pinned_input_guard(
     }
 }
 
+/// Waits briefly for the `PICR` cursor task to observe the stop flag, then always aborts it.
+async fn stop_cursor_task(cursor_task: tokio::task::JoinHandle<()>) {
+    let mut cursor_handle = cursor_task;
+    if tokio::time::timeout(Duration::from_millis(500), &mut cursor_handle)
+        .await
+        .is_err()
+    {
+        cursor_handle.abort();
+        let _ = cursor_handle.await;
+    }
+}
+
 /// Teardown step 1: stop `PIIN` intake and await the control task (bounded, abort fallback) so
 /// `InputInjectorGuard::drop` runs `release_all()` before any media drain or session close.
 async fn stop_ctrl_and_release_input(
@@ -659,6 +720,12 @@ async fn rebind_host_endpoints(
 /// 4. acknowledge `SystemWillSleep` to the OS.
 #[allow(clippy::too_many_lines)]
 pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), String> {
+    // Resolve the single cursor owner once, before anything else, and publish it.
+    let (cursor_sampler, cursor_decision) =
+        resolve_host_cursor(cfg.cursor_owner, cfg.cursor_sampler.take());
+    cfg.stats.store_cursor_decision(cursor_decision);
+    // `0` = primary/default display; the encoder thread stores the virtual display id.
+    let active_display_id = Arc::new(AtomicU32::new(0));
     let control_session = cfg.control_session;
     let media_session = cfg.media_session;
     if *cfg.shutdown.borrow() || control_session.is_closed() || media_session.is_closed() {
@@ -980,55 +1047,19 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
         }
     }
 
-    // 120 Hz hardware cursor sender (`PICR`) on macOS over the `VO` control session.
-    #[cfg(target_os = "macos")]
+    // Platform-agnostic `PICR` cursor sender over the `VO` control session (single owner).
     let cursor_task = {
         let cur_session = control_session.clone();
         let cur_stop = Arc::clone(&stop_flag);
-        let mut cur_shutdown_rx = internal_shutdown_rx.clone();
-        tokio::spawn(async move {
-            let mut cursor_seq: u32 = 0;
-            let mut last_sent: Option<(u16, u16, bool)> = None;
-            let mut tick = tokio::time::interval(Duration::from_micros(8_333));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            while !cur_stop.load(Ordering::Relaxed) {
-                tokio::select! {
-                    biased;
-                    changed = cur_shutdown_rx.changed() => {
-                        if changed.is_err() || *cur_shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = tick.tick() => {
-                        let bounds = plugged_in_platform::macos::main_display_bounds();
-                        let Some((cx, cy)) = plugged_in_platform::macos::current_cursor_pos() else {
-                            continue;
-                        };
-                        if bounds.width <= 1.0 || bounds.height <= 1.0 {
-                            continue;
-                        }
-                        let nx = ((cx - bounds.x) / bounds.width).clamp(0.0, 1.0) as f32;
-                        let ny = ((cy - bounds.y) / bounds.height).clamp(0.0, 1.0) as f32;
-                        let visible = plugged_in_platform::macos::is_cursor_visible();
-                        let qx = (nx * 65535.0).round() as u16;
-                        let qy = (ny * 65535.0).round() as u16;
-                        if last_sent == Some((qx, qy, visible)) {
-                            continue;
-                        }
-                        last_sent = Some((qx, qy, visible));
-                        cursor_seq = cursor_seq.wrapping_add(1);
-                        let pkt = CursorDatagram::from_norm(1, 1, cursor_seq, 1, visible, nx, ny)
-                            .encode();
-                        if cur_session
-                            .send_raw_datagram(Bytes::copy_from_slice(&pkt))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        })
+        let cur_shutdown_rx = internal_shutdown_rx.clone();
+        spawn_cursor_sender(
+            cursor_sampler,
+            cursor_decision,
+            Arc::clone(&active_display_id),
+            wire_gen,
+            move |pkt| cur_session.send_raw_datagram(pkt).is_ok(),
+            move || cur_stop.load(Ordering::Relaxed) || *cur_shutdown_rx.borrow(),
+        )
     };
 
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(EncodedFrame, usize, u64)>(2);
@@ -1039,6 +1070,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let enc_tele = telemetry.clone();
     let enc_stop = Arc::clone(&stop_flag);
     let enc_stats = Arc::clone(&stats);
+    let enc_display_id = Arc::clone(&active_display_id);
 
     let enc_thread = match std::thread::Builder::new()
         .name("plugged-in-screen-host".into())
@@ -1051,6 +1083,8 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                 enc_tele,
                 enc_stop,
                 enc_stats,
+                enc_display_id,
+                cursor_decision,
             ) {
                 let _ = err_tx.send(err);
             }
@@ -1062,8 +1096,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
             media_session.close();
             control_session.close();
             media_rx_task.abort();
-            #[cfg(target_os = "macos")]
-            let _ = tokio::time::timeout(Duration::from_millis(500), cursor_task).await;
+            stop_cursor_task(cursor_task).await;
             power.finish(None);
             return Err(format!(
                 "failed to spawn plugged-in-screen-host thread: {e}"
@@ -1132,7 +1165,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
                                 ef.height,
                                 60,
                                 source == HostSourceMode::Virtual,
-                                cfg!(target_os = "macos"),
+                                cursor_decision.cursor_separated,
                             )
                         {
                             let _ = control_session.send_raw_datagram(pkt);
@@ -1247,17 +1280,7 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     control_session.close();
     media_rx_task.abort();
 
-    #[cfg(target_os = "macos")]
-    {
-        let mut cursor_handle = cursor_task;
-        if tokio::time::timeout(Duration::from_millis(500), &mut cursor_handle)
-            .await
-            .is_err()
-        {
-            cursor_handle.abort();
-            let _ = cursor_handle.await;
-        }
-    }
+    stop_cursor_task(cursor_task).await;
 
     // Join the dedicated OS capture/encode thread off the Tokio worker pool so
     // `MacVirtualDisplay` / `MacScreenCapturer` / `LinuxVaapiHevcEncoder` drop cleanly.
