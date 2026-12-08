@@ -6,8 +6,10 @@
 //! (`PersistMode::ExplicitlyRevoked`) so reconnects attach silently without re-prompting.
 
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
@@ -111,6 +113,32 @@ impl LinuxScreenCastSession {
         has_metadata_consumer: bool,
         has_external_sampler: bool,
     ) -> Result<Self, PlatformError> {
+        Self::start_with_cursor_owner_cancelable(
+            mode,
+            requested,
+            has_metadata_consumer,
+            has_external_sampler,
+            None,
+        )
+    }
+
+    /// Cancelable variant of [`Self::start_with_cursor_owner`] that polls `stop_flag` every 150 ms
+    /// while waiting for `xdg-desktop-portal` `ScreenCast` setup (up to 30 s). If `stop_flag` is
+    /// raised, closes the pending D-Bus portal session immediately so any GNOME `ScreenCastDialog`
+    /// dismisses cleanly and the background thread joins in `< 200 ms`.
+    pub fn start_with_cursor_owner_cancelable(
+        mode: ScreenCastMode,
+        requested: CursorOwner,
+        has_metadata_consumer: bool,
+        has_external_sampler: bool,
+        stop_flag: Option<&AtomicBool>,
+    ) -> Result<Self, PlatformError> {
+        if stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(PlatformError::Unavailable(
+                "ScreenCast portal setup cancelled before start".into(),
+            ));
+        }
+
         let cursor_policy = CursorPolicy {
             requested,
             has_metadata_consumer,
@@ -130,13 +158,48 @@ impl LinuxScreenCastSession {
             })
             .map_err(PlatformError::Io)?;
 
-        let info = ready_rx
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .map_err(|_| {
-                PlatformError::Unavailable(
-                    "ScreenCast portal setup timed out (30s) or exited early".into(),
-                )
-            })??;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let poll_slice = Duration::from_millis(150);
+        let info = loop {
+            if stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                let _ = stop_tx.send(());
+                let _ = handle.join();
+                return Err(PlatformError::Unavailable(format!(
+                    "ScreenCast portal setup cancelled while waiting for {mode:?} approval"
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                eprintln!(
+                    "[plugged-in-platform] ScreenCast portal setup timed out after 30s (mode={mode:?}); approve the GNOME ScreenCast dialog on this host to save a restore token."
+                );
+                let _ = stop_tx.send(());
+                let _ = handle.join();
+                return Err(PlatformError::Unavailable(format!(
+                    "ScreenCast portal setup timed out (30s) waiting for {mode:?} approval"
+                )));
+            }
+            match ready_rx.recv_timeout(remaining.min(poll_slice)) {
+                Ok(Ok(info)) => break info,
+                Ok(Err(err)) => {
+                    let _ = stop_tx.send(());
+                    let _ = handle.join();
+                    return Err(err);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    eprintln!(
+                        "[plugged-in-platform] ScreenCast portal thread exited before {mode:?} stream setup completed"
+                    );
+                    let _ = stop_tx.send(());
+                    let _ = handle.join();
+                    return Err(PlatformError::Unavailable(
+                        "ScreenCast portal thread exited early before stream setup completed"
+                            .into(),
+                    ));
+                }
+            }
+        };
 
         Ok(Self {
             pipewire_fd: Some(info.pipewire_fd),
@@ -211,7 +274,7 @@ async fn run_screencast_session(
     ready_tx: mpsc::Sender<Result<PipeWireStreamInfo, PlatformError>>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
-    let setup = async {
+    let init_session = async {
         let portal = Screencast::new().await.map_err(|e| {
             PlatformError::Unavailable(format!("xdg-desktop-portal Screencast: {e}"))
         })?;
@@ -251,10 +314,37 @@ async fn run_screencast_session(
         let session = portal
             .create_session(CreateSessionOptions::default())
             .await
-            .map_err(|e| PlatformError::PermissionDenied(format!("Screencast create_session: {e}")))?;
+            .map_err(|e| {
+                PlatformError::PermissionDenied(format!("Screencast create_session: {e}"))
+            })?;
 
+        Ok((portal, session, requested_source, cursor_mode, cursor_owner, cursor_metadata))
+    };
+
+    let init_res = tokio::select! {
+        res = init_session => Some(res),
+        _ = &mut stop_rx => None,
+    };
+
+    let (portal, session, requested_source, cursor_mode, cursor_owner, cursor_metadata) =
+        match init_res {
+            Some(Ok(parts)) => parts,
+            Some(Err(e)) => {
+                eprintln!("[plugged-in-platform] ScreenCast portal init failed ({mode:?}): {e}");
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+            None => return,
+        };
+
+    let start_stream = async {
         let token_filename = screencast_token_filename_for(mode);
         let existing_token = crate::portal_token::read_token(token_filename);
+        if existing_token.is_none() {
+            eprintln!(
+                "[plugged-in-platform] No persisted ScreenCast restore token for {mode:?} ({token_filename}); awaiting GNOME ScreenCast portal approval..."
+            );
+        }
 
         let mut opts = SelectSourcesOptions::default()
             .set_sources(requested_source)
@@ -277,6 +367,9 @@ async fn run_screencast_session(
                     if existing_token.is_some() {
                         crate::portal_token::remove_token(token_filename);
                     }
+                    eprintln!(
+                        "[plugged-in-platform] ScreenCast portal start response failed ({mode:?}): {e}"
+                    );
                     return Err(PlatformError::PermissionDenied(format!(
                         "Screencast start response: {e}"
                     )));
@@ -286,6 +379,7 @@ async fn run_screencast_session(
                 if existing_token.is_some() {
                     crate::portal_token::remove_token(token_filename);
                 }
+                eprintln!("[plugged-in-platform] ScreenCast portal start failed ({mode:?}): {e}");
                 return Err(PlatformError::PermissionDenied(format!(
                     "Screencast start: {e}"
                 )));
@@ -312,35 +406,37 @@ async fn run_screencast_session(
                 PlatformError::Unavailable(format!("Screencast open_pipe_wire_remote: {e}"))
             })?;
 
-        Ok((
-            session,
-            PipeWireStreamInfo {
-                pipewire_fd,
-                node_id,
-                width,
-                height,
-                mode,
-                cursor_metadata,
-                cursor_owner,
-            },
-        ))
+        Ok(PipeWireStreamInfo {
+            pipewire_fd,
+            node_id,
+            width,
+            height,
+            mode,
+            cursor_metadata,
+            cursor_owner,
+        })
     };
 
     let setup_res = tokio::select! {
-        res = setup => Some(res),
+        res = start_stream => Some(res),
         _ = &mut stop_rx => None,
     };
 
     match setup_res {
-        Some(Ok((session, info))) => {
+        Some(Ok(info)) => {
             let _ = ready_tx.send(Ok(info));
             // Keep D-Bus portal session open until `LinuxScreenCastSession::drop` fires `stop_rx`.
             let _ = stop_rx.await;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), session.close()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
         }
         Some(Err(e)) => {
+            let _ = tokio::time::timeout(Duration::from_millis(150), session.close()).await;
             let _ = ready_tx.send(Err(e));
         }
-        None => {}
+        None => {
+            // Cancelled while portal dialog / start was pending: close the D-Bus portal session
+            // promptly so GNOME dismisses any open ScreenCastDialog.
+            let _ = tokio::time::timeout(Duration::from_millis(150), session.close()).await;
+        }
     }
 }

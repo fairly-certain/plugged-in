@@ -307,7 +307,18 @@ fn build_detail(kind: PermissionKind, status: PermissionStatus, responsible_app:
                     .into()
             }
             (PermissionKind::ScreenRecording, PermissionStatus::Granted) => {
-                "Persisted GNOME ScreenCast portal restore token ready for silent reconnect.".into()
+                let monitor_ok = crate::linux::has_persisted_screencast_token_for(
+                    crate::linux::ScreenCastMode::Monitor,
+                );
+                let virt_ok = crate::linux::has_persisted_screencast_token_for(
+                    crate::linux::ScreenCastMode::Virtual,
+                );
+                match (monitor_ok, virt_ok) {
+                    (true, true) => "Persisted GNOME ScreenCast restore tokens saved for Monitor and Virtual (Sidecar) displays.".into(),
+                    (true, false) => "Persisted GNOME ScreenCast restore token saved for Monitor; Virtual (Sidecar) display will prompt once on first use.".into(),
+                    (false, true) => "Persisted GNOME ScreenCast restore token saved for Virtual (Sidecar) display; Monitor will prompt once on first use.".into(),
+                    (false, false) => "Approve the one-time GNOME ScreenCast dialog when starting screen sharing; token is saved automatically.".into(),
+                }
             }
             (PermissionKind::ScreenRecording, PermissionStatus::Missing) => {
                 "Approve the one-time GNOME ScreenCast dialog when starting screen sharing; token is saved automatically."

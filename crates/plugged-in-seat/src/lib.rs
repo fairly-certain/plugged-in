@@ -1434,6 +1434,7 @@ impl SeatService {
 
         if self.options.capture_os
             && source_mode != "synthetic"
+            && !cfg!(target_os = "linux")
             && !permissions.is_granted(PermissionKind::ScreenRecording)
         {
             return SeatResponse::ScreenAnswer {

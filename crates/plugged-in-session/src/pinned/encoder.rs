@@ -426,11 +426,12 @@ pub(super) fn run_pinned_blocking_encoder(
             };
             // Single cursor owner: `EMBEDDED` when embedded in video, `HIDDEN`/`METADATA` only
             // when the `PICR` overlay owns the cursor.
-            let mut sc = LinuxScreenCastSession::start_with_cursor_owner(
+            let mut sc = LinuxScreenCastSession::start_with_cursor_owner_cancelable(
                 mode,
                 cursor_decision.owner,
                 false,
                 cursor_decision.owner.picr_renders_overlay(),
+                Some(stop_flag.as_ref()),
             )
             .map_err(|e| format!("Linux ScreenCast failed: {e}"))?;
             let (sw, sh) = sc.size();
@@ -598,6 +599,9 @@ pub(super) fn run_pinned_blocking_encoder(
                             cap_seq,
                             frame_id,
                         );
+                        if is_pipewire && matches!(e, MediaError::Unavailable(_)) {
+                            return Err(format!("Linux VA-API encoder pipeline failed: {e}"));
+                        }
                     }
                 }
             }

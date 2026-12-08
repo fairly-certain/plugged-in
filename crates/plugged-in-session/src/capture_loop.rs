@@ -329,11 +329,12 @@ pub(crate) fn run_blocking_host_encoder(
             };
             // Single cursor owner: `EMBEDDED` when embedded in video, `HIDDEN`/`METADATA` only
             // when the `PICR` overlay owns the cursor.
-            match LinuxScreenCastSession::start_with_cursor_owner(
+            match LinuxScreenCastSession::start_with_cursor_owner_cancelable(
                 mode,
                 cursor_decision.owner,
                 false,
                 cursor_decision.owner.picr_renders_overlay(),
+                Some(host_stop.as_ref()),
             ) {
                 Ok(mut sc) => {
                     let (sw, sh) = sc.size();

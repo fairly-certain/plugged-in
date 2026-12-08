@@ -349,11 +349,13 @@ impl LinuxVaapiHevcEncoder {
         let width = cfg.width;
         let height = cfg.height;
         let appsink_addr = appsink as usize;
+        let pipeline_addr = pipeline as usize;
 
         let reader_thread = thread::Builder::new()
             .name("plugged-in-linux-vaapi-enc".into())
             .spawn(move || {
                 let appsink_ptr = appsink_addr as *mut c_void;
+                let pipeline_ptr = pipeline_addr as *mut c_void;
                 let mut auto_frame_id = 0u32;
 
                 while !stop_rx.load(Ordering::Relaxed) {
@@ -361,6 +363,13 @@ impl LinuxVaapiHevcEncoder {
                     let sample_raw =
                         unsafe { (api.gst_app_sink_try_pull_sample)(appsink_ptr, 50_000_000) };
                     if sample_raw.is_null() {
+                        // SAFETY: `pipeline_ptr` remains alive until this thread joins in `Drop`.
+                        if let Some(bus_err) = unsafe { api.pop_bus_error(pipeline_ptr) } {
+                            let _ = tx.send(Err(MediaError::Unavailable(format!(
+                                "GStreamer VA-API pipeline error: {bus_err}"
+                            ))));
+                            break;
+                        }
                         // SAFETY: Query EOS on live `appsink_ptr`.
                         if unsafe { (api.gst_app_sink_is_eos)(appsink_ptr) } != 0 {
                             break;

@@ -1064,7 +1064,7 @@ async fn run_pinned_viewer(
     let mut last_gpu_ms = 0.0f64;
     let mut last_zero_copy = false;
     let mut last_nv12_renderer = false;
-    let mut last_dims = (1920u32, 1080u32);
+    let mut last_dims = (0u32, 0u32);
     let mut manual_keyframe_req = false;
     let mut prev_viewer_present_us: u64 = 0;
     let mut prev_host_capture_us: u64 = 0;
@@ -1195,12 +1195,24 @@ async fn run_pinned_viewer(
                 prev_fec_recovered = stats.frames_fec_recovered;
                 let status = if decoder_error.is_some() {
                     SessionLinkStatus::Degraded
+                } else if frames_rendered == 0 {
+                    SessionLinkStatus::Waiting
                 } else if win_frames == 0 && win_bytes == 0 {
                     SessionLinkStatus::IdleSkipping
                 } else if fec_delta > 0 || needs_kf {
                     SessionLinkStatus::Degraded
                 } else {
                     SessionLinkStatus::Live
+                };
+                let notice = if decoder_error.is_some() {
+                    decoder_error.clone()
+                } else if frames_rendered == 0 && hud_ticks >= 12 {
+                    Some(
+                        "Waiting for remote video stream — if sharing a Linux screen or Sidecar Display for the first time, approve the ScreenCast prompt on the remote host."
+                            .into(),
+                    )
+                } else {
+                    None
                 };
                 host.on_stats(SessionStats {
                     status,
@@ -1215,7 +1227,7 @@ async fn run_pinned_viewer(
                     frames_rendered,
                     fec_recovered: stats.frames_fec_recovered,
                     needs_keyframe: needs_kf,
-                    notice: decoder_error.clone(),
+                    notice,
                 });
                 telemetry.drain_producers();
                 hud_ticks = hud_ticks.wrapping_add(1);
@@ -1334,12 +1346,17 @@ async fn run_pinned_viewer(
                     && dgram[0..4] == MAGIC_VCFG
                     && let Ok(ControlMessage::VideoStreamConfig {
                         stream_gen,
+                        width,
+                        height,
                         cursor_separated,
                         ..
                     }) = ControlMessage::from_bytes(&dgram[4..])
                 {
                     if stream_gen > 0 {
                         active_stream_gen = stream_gen;
+                    }
+                    if width > 0 && height > 0 {
+                        last_dims = (u32::from(width), u32::from(height));
                     }
                     if !cursor_separated {
                         // Host capture embeds the cursor: suppress any overlay cursor at once.

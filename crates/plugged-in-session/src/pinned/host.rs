@@ -1604,11 +1604,13 @@ pub async fn run_pinned_host_streamer(mut cfg: PinnedHostConfig) -> Result<(), S
     let sleep_triggered = sleep_ack.is_some();
     power.finish(sleep_ack);
 
-    if !shutdown_requested
-        && !sleep_triggered
-        && let Ok(err) = err_rx.try_recv()
-    {
-        return Err(err);
+    if let Ok(err) = err_rx.try_recv() {
+        eprintln!(
+            "[plugged-in-session] pinned host encoder error (shutdown_requested={shutdown_requested}, sleep={sleep_triggered}): {err}"
+        );
+        if !shutdown_requested && !sleep_triggered {
+            return Err(err);
+        }
     }
     Ok(())
 }
