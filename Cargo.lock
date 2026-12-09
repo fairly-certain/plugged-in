@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "plugged-in-platform",
  "plugged-in-seat",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "patchbay",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "plugged-in-platform",
@@ -2618,7 +2618,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "plugged-in-core",
@@ -2632,7 +2632,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2",
  "bytes",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ashpd",
  "futures-util",
@@ -2664,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "serde",
@@ -2673,7 +2673,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-seat"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "plugged-in-core",
  "plugged-in-platform",
@@ -2688,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-seat-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "plugged-in-protocol",
  "serde_json",
@@ -2697,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "plugged-in-media",
@@ -2713,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2737,7 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-transport-iroh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2760,14 +2760,14 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-uniffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "plugged-in-protocol",
 ]
 
 [[package]]
 name = "plugged-in-wgpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ash",
  "libc",
