@@ -23,8 +23,13 @@ if cargo tree -p plugged-in-core --no-default-features --edges normal | grep -Eq
   echo "FAIL: plugged-in-core --no-default-features must stay lightweight (no quinn/tokio/wgpu/rune)" >&2
   exit 1
 fi
-if cargo tree -p plugged-in-session --edges normal | grep -Eq '\b(wgpu|winit|rune|iroh)\b'; then
-  echo "FAIL: plugged-in-session must stay UI/GPU/iroh-agnostic (no wgpu/winit/rune/iroh)" >&2
+if cargo tree -p plugged-in-session --edges normal | grep -Eq '\b(wgpu|winit|rune)\b'; then
+  echo "FAIL: plugged-in-session must stay UI/GPU-agnostic (no wgpu/winit/rune)" >&2
+  exit 1
+fi
+# Tier 3 `LegPair::Iroh` is behind the default-on `iroh-wan` feature; opting out must stay iroh-free.
+if cargo tree -p plugged-in-session --no-default-features --edges normal | grep -Eq '\biroh v'; then
+  echo "FAIL: plugged-in-session --no-default-features must not depend on iroh (iroh-wan opt-out)" >&2
   exit 1
 fi
 if cargo tree -p plugged-in-transport -p plugged-in-core -p plugged-in-wgpu -p plugged-in-uniffi --edges normal | grep -Eq '\biroh v'; then

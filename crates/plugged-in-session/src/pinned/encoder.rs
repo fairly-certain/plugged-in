@@ -23,9 +23,59 @@ use crate::config::HostSourceMode;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::recovery::GatePollAction;
 use crate::recovery::GenerationFencedAbrGate;
+use crate::relay_clamp::RelayClampGovernor;
+use crate::stress::StressController;
 use crate::telemetry_hub::TelemetryHub;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::telemetry;
+
+/// Per-loop `CappedRecovery` + stress-sweep hooks shared by the macOS and Linux encoder loops.
+pub(super) struct EncoderWanHooks {
+    clamp: Arc<RelayClampGovernor>,
+    stress: Arc<StressController>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+impl EncoderWanHooks {
+    pub(super) fn new(clamp: Arc<RelayClampGovernor>, stress: Arc<StressController>) -> Self {
+        Self { clamp, stress }
+    }
+
+    /// Effective encoder target: ABR `desired` capped by any stress sweep ceiling and the
+    /// `<= 1.5 Mbps` relay clamp.
+    pub(super) fn effective_kbps(&self, desired: u32) -> u32 {
+        let mut kbps = desired;
+        if self.stress.is_armed()
+            && let Some(o) = self.stress.encoder_override()
+        {
+            kbps = kbps.min(o.max_bitrate_kbps).max(1);
+        }
+        self.clamp.clamp_kbps(kbps)
+    }
+
+    /// Consume one stress keyframe-storm request.
+    pub(super) fn stress_keyframe(&self) -> bool {
+        self.stress.is_armed() && self.stress.take_keyframe_request()
+    }
+
+    /// Effective frame period: stress sweep fps override (if any), then the `<= 30 fps` clamp.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn frame_period(&self, native: Duration) -> Duration {
+        let base = if self.stress.is_armed()
+            && let Some(o) = self.stress.encoder_override()
+        {
+            Duration::from_micros(1_000_000 / u64::from(o.fps.max(1)))
+        } else {
+            native
+        };
+        self.clamp.frame_period(base)
+    }
+
+    /// Pre-encode frame admission (only paces while relayed; direct paths always pass).
+    pub(super) fn admit(&self, now_us: u64, force_keyframe: bool) -> bool {
+        !self.clamp.is_relayed() || self.clamp.admit_frame(now_us, true, force_keyframe)
+    }
+}
 
 /// Record a host-side encoder-thread drop into `telemetry` (no-op when `None`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -186,6 +236,7 @@ pub(super) fn run_pinned_blocking_encoder(
     vt_data_rate_limits_mode: VtDataRateLimitsMode,
     receiver_video_capability: ReceiverVideoCapability,
     prestarted_capture: Option<super::host::PrestartedMonitorCapture>,
+    wan_hooks: EncoderWanHooks,
 ) -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = receiver_video_capability;
@@ -338,6 +389,9 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut synth_capture_seq: u64 = 0;
         let mut prev_overwritten: u64 = 0;
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+        let mut desired_kbps: u32 = initial_bitrate_kbps;
+        let mut applied_kbps: u32 = initial_bitrate_kbps;
+        let mut paced_pending = false;
 
         while !stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
@@ -366,9 +420,13 @@ pub(super) fn run_pinned_blocking_encoder(
             let now_us = now_monotonic_us();
             let is_idle = capturer.is_some() && captured_frame.is_none();
             let action = poll_abr_and_publish(&abr, now_us, is_idle, bulk_pressure.as_ref());
-            if let Some(act) = action
-                && let Some(kbps) = act.set_bitrate_kbps
-            {
+            if let Some(kbps) = action.and_then(|a| a.set_bitrate_kbps) {
+                desired_kbps = kbps;
+            }
+            let effective_kbps = wan_hooks.effective_kbps(desired_kbps);
+            if effective_kbps != applied_kbps {
+                applied_kbps = effective_kbps;
+                let kbps = effective_kbps;
                 let _ = encoder.set_bitrate_kbps(kbps);
                 stats.bitrate_kbps.store(kbps, Ordering::Release);
                 if let Some(st) = encoder.data_rate_limits_last_status() {
@@ -380,9 +438,25 @@ pub(super) fn run_pinned_blocking_encoder(
                         .store(true, Ordering::Release);
                 }
             }
-            let force_kf = frame_id == 1 || action.is_some_and(|a| a.force_keyframe);
+            let force_kf = frame_id == 1
+                || action.is_some_and(|a| a.force_keyframe)
+                || wan_hooks.stress_keyframe();
             let fec_group = action.map_or(8, |a| a.fec_group_size);
             let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
+            // `CappedRecovery` <= 30 fps pre-encode pacing (never drops an encoded frame, so the
+            // HEVC reference chain stays intact). A paced-out capture is refreshed from the
+            // latest complete frame on the next admitted slot so a static screen still settles.
+            let captured_frame = match captured_frame {
+                Some(_) if !wan_hooks.admit(now_us, force_kf) => {
+                    paced_pending = true;
+                    None
+                }
+                other => other,
+            };
+            let refresh_paced = captured_frame.is_none()
+                && paced_pending
+                && capturer.is_some()
+                && wan_hooks.admit(now_us, false);
 
             let mut enc_start_us = now_monotonic_us();
             let encode_attempt: Option<(u64, Result<EncodedFrame, MediaError>)> =
@@ -401,19 +475,22 @@ pub(super) fn run_pinned_blocking_encoder(
                         ),
                     ))
                 } else if capturer.is_some() {
-                    if force_kf
+                    if (force_kf || refresh_paced)
                         && let Some(ref cap) = capturer
                         && let Some(last_pb) = cap.last_complete_frame()
                     {
+                        paced_pending = false;
                         Some((
                             0,
                             encoder.encode_pixel_buffer_with_meta(
-                                &last_pb, frame_id, 0, now_us, now_us, input_seq, true,
+                                &last_pb, frame_id, 0, now_us, now_us, input_seq, force_kf,
                             ),
                         ))
                     } else {
                         None
                     }
+                } else if !wan_hooks.admit(now_us, force_kf) {
+                    None
                 } else {
                     if force_kf {
                         idle_detector.invalidate();
@@ -491,7 +568,7 @@ pub(super) fn run_pinned_blocking_encoder(
             if capturer.is_none() {
                 wait_frame_period_or_input_wake(
                     loop_start,
-                    frame_period,
+                    wan_hooks.frame_period(frame_period),
                     MIN_INPUT_WAKE_INTERVAL,
                     input_seq,
                     &input_wake,
@@ -605,7 +682,11 @@ pub(super) fn run_pinned_blocking_encoder(
             let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
             let mut enc_start_us = now_monotonic_us();
             let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
+                // PipeWire frames arrive already encoded inside GStreamer; dropping one would
+                // break the HEVC reference chain, so relayed sessions are clamped via bitrate.
                 encoder.recv_timeout(Duration::from_millis(20))
+            } else if !wan_hooks.admit(now_monotonic_us(), frame_id == 1) {
+                None
             } else {
                 let force_kf = frame_id == 1;
                 if force_kf {
@@ -674,20 +755,24 @@ pub(super) fn run_pinned_blocking_encoder(
                 if let Some(kbps) = act.set_bitrate_kbps {
                     desired_abr_kbps = kbps;
                 }
-                if should_reconfigure_vaapi_vbr_bitrate(
-                    encoder.current_bitrate_kbps(),
-                    desired_abr_kbps,
-                    initial_bitrate_kbps,
-                    actual_1s_kbps,
-                ) {
-                    let _ = encoder.set_bitrate_kbps(desired_abr_kbps);
-                    stats
-                        .bitrate_kbps
-                        .store(encoder.current_bitrate_kbps(), Ordering::Release);
-                }
                 if act.force_keyframe {
                     let _ = encoder.force_keyframe();
                 }
+            }
+            let effective_kbps = wan_hooks.effective_kbps(desired_abr_kbps);
+            if should_reconfigure_vaapi_vbr_bitrate(
+                encoder.current_bitrate_kbps(),
+                effective_kbps,
+                initial_bitrate_kbps,
+                actual_1s_kbps,
+            ) {
+                let _ = encoder.set_bitrate_kbps(effective_kbps);
+                stats
+                    .bitrate_kbps
+                    .store(encoder.current_bitrate_kbps(), Ordering::Release);
+            }
+            if wan_hooks.stress_keyframe() {
+                let _ = encoder.force_keyframe();
             }
             let fec_group = action.map_or(8, |a| a.fec_group_size);
 
@@ -748,7 +833,7 @@ pub(super) fn run_pinned_blocking_encoder(
             if !is_pipewire {
                 wait_frame_period_or_input_wake(
                     loop_start,
-                    frame_period,
+                    wan_hooks.frame_period(frame_period),
                     MIN_INPUT_WAKE_INTERVAL,
                     input_seq,
                     &input_wake,
@@ -777,6 +862,7 @@ pub(super) fn run_pinned_blocking_encoder(
             high_entropy_synthetic,
             vt_data_rate_limits_mode,
             prestarted_capture,
+            wan_hooks,
         );
         Err("Host streaming requires macOS or Linux".to_owned())
     }

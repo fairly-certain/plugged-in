@@ -17,7 +17,7 @@
 
 use std::fmt;
 use std::io::Read as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -174,22 +174,25 @@ fn ct_eq_token(expected: &[u8; SESSION_BINDING_TOKEN_HEX_LEN], candidate: &[u8])
 pub struct SingleUseBindSlot {
     session_id: String,
     expected_token: [u8; SESSION_BINDING_TOKEN_HEX_LEN],
-    control_consumed: AtomicBool,
-    media_consumed: AtomicBool,
+    /// Consumed-leg bitmask (`1` = `Control`, `2` = `Media`), shared by every carrier tier
+    /// (Tier 1/2 `quinn` `MAGIC_BIND` and Tier 3 `iroh` `SessionGrant`) so a token consumed on
+    /// one tier can never be replayed on another.
+    consumed: AtomicU8,
+}
+
+const fn leg_bit(leg_role: BindLegRole) -> u8 {
+    match leg_role {
+        BindLegRole::Control => 1,
+        BindLegRole::Media => 2,
+    }
 }
 
 impl fmt::Debug for SingleUseBindSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SingleUseBindSlot")
             .field("session_id", &self.session_id)
-            .field(
-                "control_consumed",
-                &self.control_consumed.load(Ordering::Acquire),
-            )
-            .field(
-                "media_consumed",
-                &self.media_consumed.load(Ordering::Acquire),
-            )
+            .field("control_consumed", &self.is_consumed(BindLegRole::Control))
+            .field("media_consumed", &self.is_consumed(BindLegRole::Media))
             .finish_non_exhaustive()
     }
 }
@@ -216,8 +219,7 @@ impl SingleUseBindSlot {
         Ok(Self {
             session_id,
             expected_token,
-            control_consumed: AtomicBool::new(false),
-            media_consumed: AtomicBool::new(false),
+            consumed: AtomicU8::new(0),
         })
     }
 
@@ -230,14 +232,42 @@ impl SingleUseBindSlot {
     /// Returns `true` once the given leg has been successfully bound.
     #[must_use]
     pub fn is_consumed(&self, leg_role: BindLegRole) -> bool {
-        self.flag(leg_role).load(Ordering::Acquire)
+        self.consumed.load(Ordering::Acquire) & leg_bit(leg_role) != 0
     }
 
-    fn flag(&self, leg_role: BindLegRole) -> &AtomicBool {
-        match leg_role {
-            BindLegRole::Control => &self.control_consumed,
-            BindLegRole::Media => &self.media_consumed,
+    fn check_proof(&self, session_id: &str, token_ascii: &[u8]) -> Result<(), BindError> {
+        // Evaluate both checks unconditionally so rejection timing does not reveal which failed.
+        let sid_ok = session_id.as_bytes() == self.session_id.as_bytes();
+        let token_ok = ct_eq_token(&self.expected_token, token_ascii);
+        if !sid_ok {
+            return Err(BindError::SessionMismatch);
         }
+        if !token_ok {
+            return Err(BindError::TokenMismatch);
+        }
+        Ok(())
+    }
+
+    /// Verify a proof and atomically consume BOTH legs at once (Tier 3 `iroh` dual session).
+    ///
+    /// Fails with [`BindError::Replay`] if either leg was already consumed on any tier, so a
+    /// session can never end up split across tiers (e.g. `VO` on `quinn`, `VI` on `iroh`).
+    pub fn verify_and_consume_pair(
+        &self,
+        session_id: &str,
+        token_ascii: &[u8],
+    ) -> Result<(), BindError> {
+        self.check_proof(session_id, token_ascii)?;
+        self.consumed
+            .compare_exchange(0, 3, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|cur| {
+                BindError::Replay(if cur & 1 != 0 {
+                    BindLegRole::Control
+                } else {
+                    BindLegRole::Media
+                })
+            })
     }
 
     /// Verify a proof and atomically consume the `(session_id, leg_role)` slot.
@@ -251,17 +281,12 @@ impl SingleUseBindSlot {
         leg_role: BindLegRole,
         token_ascii: &[u8],
     ) -> Result<(), BindError> {
-        // Evaluate both checks unconditionally so rejection timing does not reveal which failed.
-        let sid_ok = session_id.as_bytes() == self.session_id.as_bytes();
-        let token_ok = ct_eq_token(&self.expected_token, token_ascii);
-        if !sid_ok {
-            return Err(BindError::SessionMismatch);
-        }
-        if !token_ok {
-            return Err(BindError::TokenMismatch);
-        }
-        self.flag(leg_role)
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        self.check_proof(session_id, token_ascii)?;
+        let bit = leg_bit(leg_role);
+        self.consumed
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur & bit == 0).then_some(cur | bit)
+            })
             .map(|_| ())
             .map_err(|_| BindError::Replay(leg_role))
     }

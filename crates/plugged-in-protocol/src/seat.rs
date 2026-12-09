@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::barrier::Edge;
 use crate::control::DisplayTopology;
 use crate::permissions::{PermissionKind, PermissionReport};
+use crate::wan::{CarrierTier, IrohSessionEndpoints, RelayDescriptor, SeatSourceStatus};
 
 /// Wire version for seat signaling (`SeatOffer` / `SeatAnswer` / local `seat.sock`).
 ///
@@ -251,7 +252,7 @@ pub enum ScreenPermission {
 /// Validated viewer presentation handoff grant issued by `plugged-in-agent` (`seat.sock`) or
 /// `swd` (`/v1/devices/screen/share`) to the viewer presentation process (`plugged-in-desktop`
 /// or `plugged-in-bench session-e2e`) per ADR-004 (`W0-02`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ViewerSessionGrant {
     pub session_id: String,
     pub host_label: String,
@@ -269,6 +270,15 @@ pub struct ViewerSessionGrant {
     /// Single-use 16-byte (32 lowercase hex) post-handshake binding token verified on both legs.
     pub session_binding_token: String,
     pub expires_at_unix_s: u64,
+    /// Optional sovereign relay descriptor for Tier 3 (`LegPair::Iroh`) fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayDescriptor>,
+    /// Optional Seat v2 `iroh` grant block (separate `VO` / `VI` endpoint ids).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<IrohSessionEndpoints>,
+    /// Expected/initial carrier tier hint (live tier is reported in session telemetry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier_tier: Option<CarrierTier>,
 }
 
 /// One candidate UDP endpoint advertised inside a [`SeatOffer`] or [`SeatAnswer`].
@@ -332,6 +342,9 @@ pub struct SeatDescriptor {
     pub active_screen_session: Option<ActiveScreenSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_logs: Vec<String>,
+    /// Per-source (`display` / `virtual`) unattended readiness truth.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SeatSourceStatus>,
 }
 
 impl SeatDescriptor {
@@ -401,7 +414,7 @@ pub struct ActiveScreenSession {
     pub peer_label: String,
     /// `"viewer"` or `"host"`.
     pub role: String,
-    /// `"display"`, `"virtual"`, or `"synthetic"`.
+    /// `"display"`, `"virtual"`, `"synthetic"`, or `"auto"`.
     #[serde(default = "default_screen_source")]
     pub source_mode: String,
     pub local_addr: String,
@@ -418,11 +431,17 @@ pub struct ActiveScreenSession {
     pub width: u32,
     #[serde(default)]
     pub height: u32,
+    /// Live companion carrier tier (`IrohDirect` vs `IrohRelay` etc).
+    #[serde(default)]
+    pub carrier_tier: CarrierTier,
+    /// `true` while the media leg is relayed over HTTPS/TCP and `CappedRecovery`-clamped.
+    #[serde(default)]
+    pub is_relayed_low_bandwidth: bool,
 }
 
 /// Ephemeral screen-sharing offer created by a viewing seat and carried over an authenticated
 /// control plane (e.g. `swd` Tailscale HTTPS federation) to the screen-source host seat.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScreenShareOffer {
     pub protocol_version: u32,
     pub session_id: String,
@@ -439,7 +458,7 @@ pub struct ScreenShareOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_media_node_id: Option<String>,
     pub viewer_label: String,
-    /// `"display"`, `"virtual"`, or `"synthetic"`.
+    /// `"display"`, `"virtual"`, `"synthetic"`, or `"auto"`.
     #[serde(default = "default_screen_source")]
     pub source_mode: String,
     /// Requested interaction scope (`ViewOnly` | `Interactive`); kept consistent with `allow_input`.
@@ -464,11 +483,17 @@ pub struct ScreenShareOffer {
     /// Relative validity window in seconds (immune to cross-machine wall-clock skew).
     #[serde(default = "default_offer_ttl")]
     pub ttl_secs: u64,
+    /// Optional sovereign relay descriptor for Tier 3 (`LegPair::Iroh`) fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayDescriptor>,
+    /// Optional Seat v2 `iroh` grant block (separate `VO` / `VI` endpoint ids).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<IrohSessionEndpoints>,
 }
 
 /// Ephemeral screen-sharing answer returned by the screen-source host seat after binding/preparing
 /// mutually pinned dual-channel (`VO` + `VI`) endpoints for the authorized viewer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScreenShareAnswer {
     pub protocol_version: u32,
     pub session_id: String,
@@ -485,7 +510,7 @@ pub struct ScreenShareAnswer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_media_node_id: Option<String>,
     pub host_label: String,
-    /// `"display"`, `"virtual"`, or `"synthetic"`.
+    /// `"display"`, `"virtual"`, `"synthetic"`, or `"auto"`.
     #[serde(default = "default_screen_source")]
     pub source_mode: String,
     /// Host-authoritative interaction scope (`ViewOnly` | `Interactive`).
@@ -508,6 +533,12 @@ pub struct ScreenShareAnswer {
     /// Host OS permission probe report (distinct from `permissions: ScreenPermission`).
     #[serde(default, alias = "permission_report")]
     pub os_permissions: PermissionReport,
+    /// Optional sovereign relay descriptor for Tier 3 (`LegPair::Iroh`) fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayDescriptor>,
+    /// Optional Seat v2 `iroh` grant block (separate `VO` / `VI` endpoint ids).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<IrohSessionEndpoints>,
 }
 
 /// Newline-delimited JSON request envelope spoken over the local `seat.sock` Unix socket.
@@ -548,7 +579,7 @@ pub enum SeatRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_daemon_id: Option<String>,
         peer_label: String,
-        /// `"display"`, `"virtual"`, or `"synthetic"`.
+        /// `"display"`, `"virtual"`, `"synthetic"`, or `"auto"`.
         #[serde(default = "default_screen_source")]
         source_mode: String,
         #[serde(default)]
@@ -603,6 +634,12 @@ pub enum SeatRequest {
     },
     RevealAgentInFinder,
     Yield,
+    /// Export the bounded host-side flight-recorder (capture/encode telemetry) as a JSON
+    /// bundle matching `plugged-in-bench` `SCHEMA.md`.
+    ExportTelemetry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
 }
 
 fn default_true() -> bool {
@@ -644,6 +681,12 @@ pub enum SeatResponse {
     },
     Ok { message: String },
     Error { code: String, message: String },
+    /// Flight-recorder export (`bundle_json` is a self-contained JSON document).
+    Telemetry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        bundle_json: String,
+    },
 }
 
 #[cfg(test)]
@@ -707,6 +750,9 @@ mod tests {
             }],
             session_binding_token: "b".repeat(32),
             expires_at_unix_s: 1_796_659_230,
+            carrier_tier: None,
+            iroh: None,
+            relay: None,
         };
         let raw = serde_json::to_string(&grant).expect("serialize grant");
         let back: ViewerSessionGrant = serde_json::from_str(&raw).expect("deserialize grant");
@@ -744,6 +790,8 @@ mod tests {
             session_binding_token: "cc".repeat(16),
             expires_at_unix_s: 1_800_000_000,
             ttl_secs: 30,
+            iroh: None,
+            relay: None,
         };
         let offer_val = serde_json::to_value(&offer).expect("serialize offer");
         assert_eq!(offer_val["protocol_version"], 2);
@@ -773,6 +821,8 @@ mod tests {
             topology: DisplayTopology::default(),
             readiness: SeatReadiness::Ready,
             os_permissions: PermissionReport::default(),
+            iroh: None,
+            relay: None,
         };
         let answer_val = serde_json::to_value(&answer).expect("serialize answer");
         assert_eq!(answer_val["permissions"], "view_only");
@@ -802,6 +852,62 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn wave6_wan_fields_are_backward_compatible() {
+        // Legacy grant JSON without `relay` / `iroh` / `carrier_tier` still decodes.
+        let legacy = serde_json::json!({
+            "session_id": "scr-legacy",
+            "host_label": "maybe",
+            "host_node_id": "a".repeat(64),
+            "direction": "viewer_dials_host",
+            "permissions": "view_only",
+            "session_binding_token": "b".repeat(32),
+            "expires_at_unix_s": 1_800_000_000u64
+        });
+        let grant: ViewerSessionGrant = serde_json::from_value(legacy).expect("legacy grant");
+        assert!(grant.relay.is_none() && grant.iroh.is_none() && grant.carrier_tier.is_none());
+        let out = serde_json::to_value(&grant).expect("ser");
+        assert!(out.get("relay").is_none() && out.get("iroh").is_none());
+
+        let grant = ViewerSessionGrant {
+            relay: Some(crate::wan::RelayDescriptor {
+                urls: vec!["https://relay.example.org".into()],
+                admission_token: Some("adm".into()),
+                region: Some("fra".into()),
+            }),
+            iroh: Some(crate::wan::IrohSessionEndpoints {
+                vo_endpoint_id: "c".repeat(64),
+                vi_endpoint_id: "d".repeat(64),
+                relay_urls: vec!["https://relay.example.org".into()],
+                ..Default::default()
+            }),
+            carrier_tier: Some(CarrierTier::IrohDirect),
+            ..grant
+        };
+        let raw = serde_json::to_string(&grant).expect("ser");
+        let back: ViewerSessionGrant = serde_json::from_str(&raw).expect("de");
+        assert_eq!(back, grant);
+
+        // Legacy descriptor without `sources` decodes; new descriptors roundtrip.
+        let mut desc = SeatDescriptor::default();
+        let v = serde_json::to_value(&desc).expect("ser desc");
+        assert!(v.get("sources").is_none());
+        desc.sources.push(crate::wan::SeatSourceStatus {
+            mode: crate::wan::SourceMode::Virtual,
+            readiness: crate::wan::SourceReadiness::NeedsConsent,
+            token_persisted: false,
+        });
+        let v = serde_json::to_value(&desc).expect("ser desc");
+        assert_eq!(v["sources"][0]["mode"], "virtual");
+        assert_eq!(v["sources"][0]["readiness"], "needs_consent");
+        let back: SeatDescriptor = serde_json::from_value(v).expect("de desc");
+        assert_eq!(back, desc);
+
+        let req: SeatRequest =
+            serde_json::from_value(serde_json::json!({"op": "export_telemetry"})).expect("req");
+        assert_eq!(req, SeatRequest::ExportTelemetry { session_id: None });
     }
 
     #[test]

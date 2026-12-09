@@ -6,7 +6,11 @@ license.workspace = true
 description = "UI-agnostic live screen-sharing and input-over-video session engine for Plugged-In (macOS & Linux)."
 
 [features]
-default = []
+# Tier 3 sovereign `iroh` WAN media transport (`LegPair::Iroh`). Default ON so
+# `plugged-in-agent`, `plugged-in-seat`, and `plugged-in-ffi` get it automatically;
+# `default-features = false` callers can still opt out.
+default = ["iroh-wan"]
+iroh-wan = ["dep:plugged-in-transport-iroh"]
 # Opt-in Developer-ID notarized macOS fast UDP datapath (`sendmsg_x`/`recvmsg_x`), default OFF.
 macos-fast-udp = ["plugged-in-transport/macos-fast-udp"]
 # Opt-in WX-02b VideoToolbox `kVTCompressionPropertyKey_DataRateLimits` hard window cap (default OFF).
@@ -18,6 +22,7 @@ plugged-in-media = { path = "../plugged-in-media" }
 plugged-in-platform = { path = "../plugged-in-platform" }
 plugged-in-protocol = { path = "../plugged-in-protocol" }
 plugged-in-transport = { path = "../plugged-in-transport" }
+plugged-in-transport-iroh = { path = "../plugged-in-transport-iroh", optional = true }
 rtrb.workspace = true
 serde.workspace = true
 serde_json.workspace = true

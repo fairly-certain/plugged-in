@@ -41,6 +41,18 @@ fn screencast_token_filename_for(mode: ScreenCastMode) -> &'static str {
     }
 }
 
+/// Map an `ashpd` error to a [`crate::portal_token::PortalFailure`]: only explicit portal
+/// `Response` codes (`1` cancelled / `2` other) count as denial; everything else is transient.
+pub(crate) fn classify_portal_error(e: &ashpd::Error) -> crate::portal_token::PortalFailure {
+    use ashpd::desktop::ResponseError;
+    use crate::portal_token::PortalFailure;
+    match e {
+        ashpd::Error::Response(ResponseError::Cancelled) => PortalFailure::ResponseCode(1),
+        ashpd::Error::Response(ResponseError::Other) => PortalFailure::ResponseCode(2),
+        _ => PortalFailure::Transient,
+    }
+}
+
 /// Returns `true` if a persisted `ScreenCast` portal restore token exists on disk for the
 /// default `Monitor` mode.
 pub fn has_persisted_screencast_token() -> bool {
@@ -465,6 +477,11 @@ async fn run_screencast_session(
     let start_stream = async {
         let token_filename = screencast_token_filename_for(mode);
         let existing_token = crate::portal_token::read_token(token_filename);
+        if existing_token.is_none() && crate::portal_token::unattended_requires_token() {
+            return Err(PlatformError::PermissionDenied(format!(
+                "needs_consent: no persisted ScreenCast restore token for {mode:?}; run `plugged-in-agent --arm-unattended` while seated"
+            )));
+        }
         if existing_token.is_none() {
             eprintln!(
                 "[plugged-in-platform] No persisted ScreenCast restore token for {mode:?} ({token_filename}); awaiting GNOME ScreenCast portal approval..."
@@ -489,11 +506,14 @@ async fn run_screencast_session(
             Ok(req) => match req.response() {
                 Ok(resp) => resp,
                 Err(e) => {
-                    if existing_token.is_some() {
+                    let failure = classify_portal_error(&e);
+                    if existing_token.is_some()
+                        && crate::portal_token::portal_failure_forgets_token(failure)
+                    {
                         crate::portal_token::remove_token(token_filename);
                     }
                     eprintln!(
-                        "[plugged-in-platform] ScreenCast portal start response failed ({mode:?}): {e}"
+                        "[plugged-in-platform] ScreenCast portal start response failed ({mode:?}, {failure:?}): {e}"
                     );
                     return Err(PlatformError::PermissionDenied(format!(
                         "Screencast start response: {e}"
@@ -501,10 +521,15 @@ async fn run_screencast_session(
                 }
             },
             Err(e) => {
-                if existing_token.is_some() {
+                let failure = classify_portal_error(&e);
+                if existing_token.is_some()
+                    && crate::portal_token::portal_failure_forgets_token(failure)
+                {
                     crate::portal_token::remove_token(token_filename);
                 }
-                eprintln!("[plugged-in-platform] ScreenCast portal start failed ({mode:?}): {e}");
+                eprintln!(
+                    "[plugged-in-platform] ScreenCast portal start failed ({mode:?}, {failure:?}): {e}"
+                );
                 return Err(PlatformError::PermissionDenied(format!(
                     "Screencast start: {e}"
                 )));

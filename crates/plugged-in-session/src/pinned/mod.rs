@@ -317,6 +317,9 @@ mod tests {
             media_candidates,
             session_binding_token: token.into(),
             expires_at_unix_s: future_unix_s(),
+            carrier_tier: None,
+            iroh: None,
+            relay: None,
         }
     }
 
@@ -362,8 +365,8 @@ mod tests {
         stats: Arc<PinnedHostStats>,
     ) -> PinnedHostConfig {
         PinnedHostConfig {
-            control_session,
-            media_session,
+            control_session: control_session.into(),
+            media_session: media_session.into(),
             source: HostSourceMode::Synthetic,
             permissions,
             seat_lease: None,
@@ -385,6 +388,8 @@ mod tests {
             high_entropy_synthetic: false,
             vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
             receiver_video_capability: None,
+            diagnostics_stress: false,
+            relay_clamp: None,
         }
     }
 

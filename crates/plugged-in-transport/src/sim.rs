@@ -228,6 +228,7 @@ impl InMemoryLink {
                 datagrams: self.stats.delivered,
                 bytes: self.stats.delivered.saturating_mul(INPUT_EVENT_WIRE_LEN as u64),
             },
+            carrier_tier: plugged_in_protocol::CarrierTier::from_network_path(&self.network_path.clone()),
             network_path: self.network_path.clone(),
         }
     }
@@ -586,6 +587,7 @@ impl TransportSession for SimSession {
                 datagrams: rx_pkts,
                 bytes: rx_bytes,
             },
+            carrier_tier: plugged_in_protocol::CarrierTier::from_network_path(&self.network_path()),
             network_path: self.network_path(),
         }
     }

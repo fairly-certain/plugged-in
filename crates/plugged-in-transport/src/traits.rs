@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
-use plugged_in_protocol::{ControlMessage, InputEvent, NetworkPath};
+use plugged_in_protocol::{CarrierTier, ControlMessage, InputEvent, NetworkPath};
 
 use crate::bulk::{BulkTransferStats, PerPathBulkYielder};
 use crate::quic::{NodeId, PathKind, SessionRole, TransportError};
@@ -53,6 +53,22 @@ pub struct TransportStats {
     pub udp_tx: TransportUdpStats,
     pub udp_rx: TransportUdpStats,
     pub network_path: NetworkPath,
+    /// Companion carrier tier (sovereign `iroh` direct vs relayed) alongside the canonical
+    /// 6-state `network_path` (which stays unchanged for ratchets).
+    pub carrier_tier: CarrierTier,
+}
+
+impl TransportStats {
+    /// Effective carrier tier: the explicit `carrier_tier` when set, else projected from the
+    /// canonical `network_path` (for `quinn` sessions).
+    #[must_use]
+    pub fn effective_carrier_tier(&self) -> CarrierTier {
+        if self.carrier_tier == CarrierTier::Unavailable {
+            CarrierTier::from_network_path(&self.network_path)
+        } else {
+            self.carrier_tier
+        }
+    }
 }
 
 /// Carrier-agnostic peer session boundary implemented by [`crate::PeerSession`] (QUIC)

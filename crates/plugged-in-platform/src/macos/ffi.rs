@@ -123,6 +123,11 @@ pub type CGDisplayReconfigurationCallBack = unsafe extern "C" fn(
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     pub fn CGMainDisplayID() -> CGDirectDisplayID;
+    /// Apple `<CoreGraphics/CGDisplayConfiguration.h>`: non-zero when the display is asleep.
+    pub fn CGDisplayIsAsleep(display: CGDirectDisplayID) -> u32;
+    /// Apple `<CoreGraphics/CGSession.h>`: +1 `CFDictionaryRef` describing the current GUI
+    /// login session, or null when the caller has no window-server session.
+    pub fn CGSessionCopyCurrentDictionary() -> CFTypeRef;
     pub fn CGGetOnlineDisplayList(
         max_displays: u32,
         online_displays: *mut CGDirectDisplayID,
@@ -212,6 +217,7 @@ unsafe extern "C" {
     pub static kCFTypeDictionaryKeyCallBacks: c_void;
     pub static kCFTypeDictionaryValueCallBacks: c_void;
     pub fn CFRelease(cf: CFTypeRef);
+    pub fn CFDictionaryGetValue(dict: CFTypeRef, key: *const c_void) -> CFTypeRef;
     pub fn CFDictionaryCreate(
         allocator: CFAllocatorRef,
         keys: *const *const c_void,

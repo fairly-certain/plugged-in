@@ -1,0 +1,363 @@
+//! Wave 6 `G3`: `LegPair::Iroh` end-to-end `VO` + `VI`, shared `SingleUseBindSlot` cross-tier
+//! replay rejection (both directions), 3-tier race consistency, and the `*.iroh.network`
+//! sovereignty blocklist.
+#![cfg(feature = "iroh-wan")]
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use plugged_in_platform::{BufferProfile, TrafficClass};
+use plugged_in_protocol::{CarrierTier, IrohSessionEndpoints};
+use plugged_in_session::iroh_wan::{
+    IrohDualRig, IrohDualRigConfig, IrohPeerTicket, IrohRelayConfig,
+};
+use plugged_in_session::{
+    BindLegRole, IrohTierDial, LegPair, QuinnTierDial, SingleUseBindSlot, StressController,
+    ThreeTierDial, accept_pinned_leg, accept_three_tier, dial_pinned_leg, dial_three_tier,
+    generate_session_binding_token,
+};
+use plugged_in_transport::{PathKind, QuicPeer, SessionRole, TransportSession};
+
+const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+}
+
+async fn rigs() -> (IrohDualRig, IrohDualRig) {
+    tokio::try_join!(
+        IrohDualRig::bind(IrohDualRigConfig::loopback_direct()),
+        IrohDualRig::bind(IrohDualRigConfig::loopback_direct()),
+    )
+    .expect("bind rigs")
+}
+
+fn ticket_for(host: &IrohDualRig, token: &str) -> IrohPeerTicket {
+    let block = host.session_endpoints(None);
+    IrohPeerTicket::from_session_endpoints(&block, token, now() + 60).expect("ticket")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legpair_iroh_end_to_end_vo_and_vi() {
+    let (host, viewer) = rigs().await;
+    let token = generate_session_binding_token().expect("token");
+    let sid = "scr-w6-iroh-e2e";
+    let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+    let ticket = ticket_for(&host, &token);
+
+    let (host_pair, viewer_pair) = tokio::join!(
+        accept_three_tier(
+            None,
+            Some((
+                &host,
+                Some(viewer.vo_input().endpoint_id()),
+                Some(viewer.vi_media().endpoint_id()),
+            )),
+            Arc::clone(&slot),
+            &token,
+            Duration::from_secs(10),
+        ),
+        dial_three_tier(ThreeTierDial {
+            quinn: None,
+            iroh: Some(IrohTierDial {
+                rig: &viewer,
+                ticket,
+            }),
+            session_id: sid,
+            token: &token,
+            deadline: Duration::from_secs(10),
+        }),
+    );
+    let host_pair = host_pair.expect("host tier3 accept");
+    let viewer_pair = viewer_pair.expect("viewer tier3 dial");
+    assert!(host_pair.is_iroh() && viewer_pair.is_iroh());
+    assert_eq!(viewer_pair.carrier_tier(), CarrierTier::IrohDirect);
+    assert!(slot.is_consumed(BindLegRole::Control) && slot.is_consumed(BindLegRole::Media));
+
+    let stress = StressController::new_shared();
+    let (host_vo, host_vi) = host_pair.into_legs(&stress);
+    let (viewer_vo, viewer_vi) = viewer_pair.into_legs(&stress);
+    assert!(host_vo.is_iroh() && viewer_vi.is_iroh());
+    assert_eq!(host_vi.stats().carrier_tier, CarrierTier::IrohDirect);
+
+    // `VO`: viewer -> host control/input datagram.
+    viewer_vo
+        .send_raw_datagram(Bytes::from_static(b"PIIN-test-input"))
+        .expect("send VO");
+    let got = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let d = host_vo.recv_raw_datagram().await.expect("recv VO");
+            if &d[..] == b"PIIN-test-input" {
+                return d;
+            }
+        }
+    })
+    .await
+    .expect("VO datagram");
+    assert_eq!(&got[..], b"PIIN-test-input");
+
+    // `VI`: host -> viewer media datagram on the separate media connection.
+    host_vi
+        .send_raw_datagram(Bytes::from_static(b"PIVD-test-slice"))
+        .expect("send VI");
+    let got = tokio::time::timeout(Duration::from_secs(3), viewer_vi.recv_raw_datagram())
+        .await
+        .expect("VI datagram")
+        .expect("recv VI");
+    assert_eq!(&got[..], b"PIVD-test-slice");
+
+    // Invariant #1: distinct connections per leg.
+    assert_ne!(host_vo.remote_addr(), host_vi.remote_addr());
+
+    host_vo.close();
+    host_vi.close();
+    tokio::join!(host.close(), viewer.close());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quinn_consumed_slot_rejects_tier3_iroh_replay() {
+    let (host, viewer) = rigs().await;
+    let token = generate_session_binding_token().expect("token");
+    let sid = "scr-w6-replay-q2i";
+    let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+    // Tier 1 `quinn` already consumed the `VO` leg with this token.
+    slot.verify_and_consume(sid, BindLegRole::Control, token.as_bytes())
+        .expect("quinn control bind");
+
+    let ticket = ticket_for(&host, &token);
+    let (host_res, viewer_res) = tokio::join!(
+        accept_three_tier(
+            None,
+            Some((&host, None, None)),
+            Arc::clone(&slot),
+            &token,
+            Duration::from_secs(5),
+        ),
+        dial_three_tier(ThreeTierDial {
+            quinn: None,
+            iroh: Some(IrohTierDial {
+                rig: &viewer,
+                ticket,
+            }),
+            session_id: sid,
+            token: &token,
+            deadline: Duration::from_secs(5),
+        }),
+    );
+    let host_err = host_res.expect_err("tier3 replay must be rejected by the shared slot");
+    assert!(
+        host_err.contains("rejected") || host_err.contains("replay"),
+        "{host_err}"
+    );
+    assert!(
+        viewer_res.is_err(),
+        "viewer must never adopt a rejected tier"
+    );
+    // The media leg stays available to its own `quinn` tier (no split consumption).
+    assert!(!slot.is_consumed(BindLegRole::Media));
+    tokio::join!(host.close(), viewer.close());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn iroh_consumed_slot_rejects_quinn_replay() {
+    let (host, viewer) = rigs().await;
+    let token = generate_session_binding_token().expect("token");
+    let sid = "scr-w6-replay-i2q";
+    let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+    let ticket = ticket_for(&host, &token);
+    let (h, v) = tokio::join!(
+        accept_three_tier(
+            None,
+            Some((&host, None, None)),
+            Arc::clone(&slot),
+            &token,
+            Duration::from_secs(10),
+        ),
+        dial_three_tier(ThreeTierDial {
+            quinn: None,
+            iroh: Some(IrohTierDial {
+                rig: &viewer,
+                ticket,
+            }),
+            session_id: sid,
+            token: &token,
+            deadline: Duration::from_secs(10),
+        }),
+    );
+    let (h, v) = (h.expect("host iroh"), v.expect("viewer iroh"));
+
+    // A real Tier 1 `quinn` leg replaying the same token is refused by the shared slot.
+    let viewer_ctrl = QuicPeer::bind_client_only(
+        SocketAddr::new(LOOPBACK, 0),
+        TrafficClass::InteractiveVoice,
+        BufferProfile::Input,
+    )
+    .expect("viewer ctrl");
+    let host_ctrl = QuicPeer::bind_mutual_pinned(
+        SocketAddr::new(LOOPBACK, 0),
+        PathKind::DirectLan,
+        TrafficClass::InteractiveVoice,
+        BufferProfile::Input,
+        viewer_ctrl.node_id(),
+    )
+    .expect("host ctrl");
+    let cands = [(host_ctrl.local_addr().expect("addr"), PathKind::DirectLan)];
+    let (accepted, dialed) = tokio::join!(
+        accept_pinned_leg(
+            &host_ctrl,
+            BindLegRole::Control,
+            Arc::clone(&slot),
+            Duration::from_secs(2),
+        ),
+        dial_pinned_leg(
+            &viewer_ctrl,
+            &cands,
+            SessionRole::Input,
+            host_ctrl.node_id(),
+            sid,
+            BindLegRole::Control,
+            &token,
+            Duration::from_secs(2),
+        ),
+    );
+    assert!(
+        accepted.is_err(),
+        "host must refuse the replayed quinn bind"
+    );
+    assert!(
+        dialed.is_err(),
+        "viewer quinn bind must fail after iroh consumed the token"
+    );
+    assert_eq!(
+        slot.verify_and_consume(sid, BindLegRole::Media, token.as_bytes())
+            .map_err(|e| e.to_string())
+            .is_err(),
+        true
+    );
+
+    h.close();
+    v.close();
+    host_ctrl.close();
+    viewer_ctrl.close();
+    tokio::join!(host.close(), viewer.close());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_tier_race_settles_on_one_consistent_tier() {
+    let (host_rig, viewer_rig) = rigs().await;
+    let viewer_ctrl = QuicPeer::bind_client_only(
+        SocketAddr::new(LOOPBACK, 0),
+        TrafficClass::InteractiveVoice,
+        BufferProfile::Input,
+    )
+    .expect("viewer ctrl");
+    let viewer_media = QuicPeer::bind_client_only(
+        SocketAddr::new(LOOPBACK, 0),
+        TrafficClass::InteractiveVideo,
+        BufferProfile::Media,
+    )
+    .expect("viewer media");
+    let host_ctrl = QuicPeer::bind_mutual_pinned(
+        SocketAddr::new(LOOPBACK, 0),
+        PathKind::DirectLan,
+        TrafficClass::InteractiveVoice,
+        BufferProfile::Input,
+        viewer_ctrl.node_id(),
+    )
+    .expect("host ctrl");
+    let host_media = QuicPeer::bind_mutual_pinned(
+        SocketAddr::new(LOOPBACK, 0),
+        PathKind::DirectLan,
+        TrafficClass::InteractiveVideo,
+        BufferProfile::Media,
+        viewer_media.node_id(),
+    )
+    .expect("host media");
+    let token = generate_session_binding_token().expect("token");
+    let sid = "scr-w6-race";
+    let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+    let ctrl_c = [(host_ctrl.local_addr().expect("addr"), PathKind::DirectLan)];
+    let media_c = [(host_media.local_addr().expect("addr"), PathKind::DirectLan)];
+    let ticket = ticket_for(&host_rig, &token);
+
+    let (h, v) = tokio::join!(
+        accept_three_tier(
+            Some((&host_ctrl, &host_media)),
+            Some((&host_rig, None, None)),
+            Arc::clone(&slot),
+            &token,
+            Duration::from_secs(10),
+        ),
+        dial_three_tier(ThreeTierDial {
+            quinn: Some(QuinnTierDial {
+                control_peer: &viewer_ctrl,
+                media_peer: &viewer_media,
+                control_candidates: &ctrl_c,
+                media_candidates: &media_c,
+                expected_control: host_ctrl.node_id(),
+                expected_media: host_media.node_id(),
+                local_scope_ids: &[],
+            }),
+            iroh: Some(IrohTierDial {
+                rig: &viewer_rig,
+                ticket,
+            }),
+            session_id: sid,
+            token: &token,
+            deadline: Duration::from_secs(10),
+        }),
+    );
+    let (h, v): (LegPair, LegPair) = (h.expect("host"), v.expect("viewer"));
+    // Tier 1 DirectLan starts 250 ms ahead of Tier 3 on loopback, and both peers must agree:
+    // a session is never split across tiers.
+    assert_eq!(
+        h.is_iroh(),
+        v.is_iroh(),
+        "host and viewer settled on different tiers"
+    );
+    assert!(!v.is_iroh(), "Tier 1 DirectLan must win the loopback race");
+    assert!(slot.is_consumed(BindLegRole::Control) && slot.is_consumed(BindLegRole::Media));
+
+    h.close();
+    v.close();
+    for p in [&host_ctrl, &host_media, &viewer_ctrl, &viewer_media] {
+        p.close();
+    }
+    tokio::join!(host_rig.close(), viewer_rig.close());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_n0_relays_are_rejected_fail_closed() {
+    for forbidden in [
+        "https://use1-1.relay.iroh.network",
+        "https://euw1-1.relay.iroh.network/",
+        "https://foo.iroh.network",
+        "https://relay.n0.computer",
+    ] {
+        let cfg = IrohDualRigConfig {
+            vo_relay_config: IrohRelayConfig::Custom(vec![forbidden.into()]),
+            vi_relay_config: IrohRelayConfig::Custom(vec![forbidden.into()]),
+            ..IrohDualRigConfig::loopback_direct()
+        };
+        assert!(
+            IrohDualRig::bind(cfg).await.is_err(),
+            "{forbidden} must be refused"
+        );
+
+        let block = IrohSessionEndpoints {
+            vo_endpoint_id: "a".repeat(64),
+            vi_endpoint_id: "b".repeat(64),
+            relay_urls: vec![forbidden.into()],
+            ..IrohSessionEndpoints::default()
+        };
+        assert!(block.validate().is_err());
+        assert!(
+            IrohPeerTicket::from_session_endpoints(&block, "0".repeat(32), now() + 60).is_err()
+        );
+    }
+}

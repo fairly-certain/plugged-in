@@ -37,6 +37,17 @@ use plugged_in_protocol::{
     ScreenShareOffer, SeatAnswer, SeatDescriptor, SeatOffer, SeatReadiness, SeatRequest,
     SeatResponse, SeatRole, ViewerSessionGrant, is_valid_session_binding_token,
 };
+use plugged_in_protocol::{
+    CarrierTier, IrohSessionEndpoints, RelayDescriptor, RelayFallbackPolicy, SourceMode,
+    SourceResolution, resolve_source_mode,
+};
+use plugged_in_session::iroh_wan::{
+    IrohDualRig, IrohDualRigConfig, IrohEndpointId, IrohRelayConfig, MediaRelayPolicy,
+};
+use plugged_in_session::{
+    LegPair, RelayClampGovernor, SessionFlightRecorder, StressController, WaterfallSnapshot,
+    accept_three_tier,
+};
 use plugged_in_session::{
     BindLegRole, HostSourceMode, PinnedHostConfig, PinnedHostStats, PinnedViewerTransport,
     PrestartedMonitorCapture, SingleUseBindSlot, VtDataRateLimitsMode, accept_pinned_leg,
@@ -44,7 +55,7 @@ use plugged_in_session::{
     run_pinned_host_streamer_prestarted,
 };
 use plugged_in_transport::{
-    NodeId, PathKind, PeerSession, QuicPeer, SessionRole, SocketAddressFamily,
+    NodeId, PathKind, PeerSession, QuicPeer, SessionRole, SocketAddressFamily, TransportSession,
     gather_candidates_for_peer, gather_local_candidates, is_link_local_socket_addr,
     normalize_wire_candidate_addr, preferred_wildcard_bind_ip,
 };
@@ -92,6 +103,12 @@ pub struct SeatOptions {
     /// Explicit `seat.sock` peer authorization policy. When set it is used verbatim (no
     /// environment reads); resolved once at startup and immutable for the service lifetime.
     pub auth_policy: Option<SeatAuthPolicy>,
+    /// Tier 3 sovereign `iroh` WAN media (`LegPair::Iroh`) configuration.
+    pub iroh_tier: IrohTierOptions,
+    /// An interactive (seated) consent dialog may be shown for `virtual` / `auto` sources.
+    /// When `false` (unattended), requests without a ready source fail fast with
+    /// `needs_consent` instead of hanging on an invisible portal dialog.
+    pub interactive_consent: bool,
 }
 
 impl Default for SeatOptions {
@@ -102,7 +119,64 @@ impl Default for SeatOptions {
             loopback_only: false,
             enforce_peer_allowlist: false,
             auth_policy: None,
+            iroh_tier: IrohTierOptions::default(),
+            interactive_consent: false,
         }
+    }
+}
+
+/// Tier 3 sovereign `iroh` WAN options (`PLUGGED_IN_IROH_WAN`, `PLUGGED_IN_IROH_RELAY_URLS`,
+/// `PLUGGED_IN_IROH_RELAY_TOKEN`, `PLUGGED_IN_RELAY_FALLBACK`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IrohTierOptions {
+    /// Bind a sovereign `IrohDualRig` alongside the `quinn` listeners (`ViewerDialsHost`).
+    pub enabled: bool,
+    /// Operator `iroh-relay` URLs (validated fail-closed against public N0 domains).
+    pub relay_urls: Vec<String>,
+    /// Optional opaque relay admission token advertised to viewers.
+    pub admission_token: Option<String>,
+    /// Locked Decision 3 relayed-media policy (default `CappedRecovery`).
+    pub fallback: RelayFallbackPolicy,
+}
+
+impl IrohTierOptions {
+    /// Parse the `PLUGGED_IN_IROH_*` / `PLUGGED_IN_RELAY_FALLBACK` environment.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let relay_urls: Vec<String> = std::env::var("PLUGGED_IN_IROH_RELAY_URLS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let enabled = std::env::var("PLUGGED_IN_IROH_WAN")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+            || !relay_urls.is_empty();
+        let fallback = match std::env::var("PLUGGED_IN_RELAY_FALLBACK").as_deref() {
+            Ok("direct_only_pause") => RelayFallbackPolicy::DirectOnlyPause,
+            _ => RelayFallbackPolicy::CappedRecovery,
+        };
+        Self {
+            enabled,
+            relay_urls,
+            admission_token: std::env::var("PLUGGED_IN_IROH_RELAY_TOKEN").ok(),
+            fallback,
+        }
+    }
+
+    /// Validated relay descriptor (`None` without relays). Any forbidden URL disables relays.
+    #[must_use]
+    pub fn relay_descriptor(&self) -> Option<RelayDescriptor> {
+        let desc = RelayDescriptor {
+            urls: self.relay_urls.clone(),
+            admission_token: self.admission_token.clone(),
+            region: None,
+        };
+        (!desc.urls.is_empty() && desc.validate().is_ok()).then_some(desc)
     }
 }
 
@@ -203,6 +277,8 @@ struct ActiveScreenSessionRuntime {
     stats: Arc<PinnedHostStats>,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+    /// Host-side bounded flight recorder (capture/encode telemetry + 10 Hz waterfall).
+    flight: Option<Arc<SessionFlightRecorder>>,
 }
 
 impl Drop for ActiveScreenSessionRuntime {
@@ -245,6 +321,8 @@ impl ActiveScreenSessionRuntime {
             bitrate_kbps: self.stats.bitrate_kbps(),
             width: self.stats.width(),
             height: self.stats.height(),
+            carrier_tier: self.stats.carrier_tier(),
+            is_relayed_low_bandwidth: self.stats.is_relayed_low_bandwidth(),
         }
     }
 }
@@ -257,6 +335,8 @@ struct SeatState {
     accepting_screen_session: Option<String>,
     active_screen: Option<ActiveScreenSessionRuntime>,
     last_logs: Vec<String>,
+    /// Most recent host flight recorder (kept after the session ends for export).
+    last_flight: Option<(String, Arc<SessionFlightRecorder>)>,
 }
 
 struct CachedProbe {
@@ -367,6 +447,7 @@ impl SeatService {
                 accepting_screen_session: None,
                 active_screen: None,
                 last_logs: Vec::new(),
+                last_flight: None,
             }),
             probe_cache: Mutex::new(None),
             shutdown_tx,
@@ -625,6 +706,9 @@ impl SeatService {
                     message: e.to_string(),
                 },
             },
+            SeatRequest::ExportTelemetry { session_id } => {
+                self.handle_export_telemetry(session_id).await
+            }
             SeatRequest::Yield => {
                 self.shutdown_active().await;
                 let _ = self.shutdown_tx.send(true);
@@ -731,6 +815,46 @@ impl SeatService {
             active_session,
             active_screen_session,
             recent_logs,
+            sources: if self.options.capture_os {
+                plugged_in_platform::probe_source_statuses()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// Export the active (or most recent) host flight recorder as a `SCHEMA.md` JSON bundle.
+    async fn handle_export_telemetry(&self, session_id: Option<String>) -> SeatResponse {
+        let st = self.state.lock().await;
+        let active = st.active_screen.as_ref().and_then(|a| {
+            a.flight
+                .as_ref()
+                .map(|f| (a.session_id.clone(), Arc::clone(f), a.stats.carrier_tier()))
+        });
+        let candidate = active.or_else(|| {
+            st.last_flight
+                .as_ref()
+                .map(|(sid, f)| (sid.clone(), Arc::clone(f), CarrierTier::Unavailable))
+        });
+        drop(st);
+        let Some((sid, flight, tier)) = candidate else {
+            return error_response("no_telemetry", "no host flight recorder is available");
+        };
+        if session_id.as_deref().is_some_and(|want| want != sid) {
+            return error_response(
+                "unknown_session",
+                format!("no flight recorder for session {}", session_id.unwrap_or_default()),
+            );
+        }
+        let path = match tier {
+            CarrierTier::DirectLan => plugged_in_protocol::NetworkPath::DirectLan,
+            CarrierTier::TailscaleDirect => plugged_in_protocol::NetworkPath::TailscaleDirect,
+            _ => plugged_in_protocol::NetworkPath::Unavailable,
+        };
+        let bundle_json = flight.export_bundle_json(Some(&sid), path, tier, 0);
+        SeatResponse::Telemetry {
+            session_id: Some(sid),
+            bundle_json,
         }
     }
 
@@ -1317,6 +1441,10 @@ impl SeatService {
             session_binding_token: token.clone(),
             expires_at_unix_s,
             ttl_secs: OFFER_TTL_SECS,
+            iroh: None,
+            // Advertise Tier 3 WAN capability (and the operator relay) when enabled.
+            relay: (self.options.iroh_tier.enabled && direction == ScreenDialDirection::ViewerDialsHost)
+                .then(|| self.options.iroh_tier.relay_descriptor().unwrap_or_default()),
         };
         let pending = PendingScreenViewerOffer {
             session_id,
@@ -1430,8 +1558,39 @@ impl SeatService {
             ScreenDialDirection::ViewerDialsHost => None,
         };
 
-        let source_mode = validated.source_mode;
         let (permissions, topology) = self.probe_cached(true);
+        // Unattended per-source resolution: `auto` picks `display` when the physical display is
+        // awake & unlocked, else `virtual`; `auto` / `virtual` without a ready source fail fast
+        // (`needs_consent`, `display_asleep`, ...) instead of hanging on an invisible dialog.
+        let requested_mode = SourceMode::parse(&offer.source_mode).unwrap_or_default();
+        let source_explicit_display = requested_mode == SourceMode::Display;
+        let source_mode = if matches!(requested_mode, SourceMode::Auto | SourceMode::Virtual) {
+            if self.options.capture_os {
+                match resolve_source_mode(
+                    requested_mode,
+                    &plugged_in_platform::probe_source_statuses(),
+                    self.options.interactive_consent,
+                ) {
+                    SourceResolution::Use(mode) => mode.as_str().to_owned(),
+                    SourceResolution::Refuse(readiness) => {
+                        return error_response(
+                            "source_unavailable",
+                            format!(
+                                "{}: no ready {} capture source for unattended session (run `plugged-in-agent --arm-unattended` while seated)",
+                                readiness.as_str(),
+                                requested_mode.as_str()
+                            ),
+                        );
+                    }
+                }
+            } else if requested_mode == SourceMode::Auto {
+                SourceMode::Display.as_str().to_owned()
+            } else {
+                validated.source_mode
+            }
+        } else {
+            validated.source_mode
+        };
 
         if self.options.capture_os
             && source_mode != "synthetic"
@@ -1456,6 +1615,8 @@ impl SeatService {
                     topology,
                     readiness: SeatReadiness::NeedsConsent,
                     os_permissions: permissions,
+                    iroh: None,
+                    relay: None,
                 },
             };
         }
@@ -1474,6 +1635,7 @@ impl SeatService {
                 viewer_legs,
                 validated.requested_interactive,
                 &source_mode,
+                source_explicit_display,
                 &permissions,
                 peer_daemon_id,
             )
@@ -1503,10 +1665,54 @@ impl SeatService {
                     topology,
                     readiness: SeatReadiness::Ready,
                     os_permissions: permissions,
+                    iroh: started.iroh,
+                    relay: started.relay,
                 },
             },
             Err(r) => reject(r),
         }
+    }
+
+    /// Bind a Tier 3 sovereign `iroh` rig when enabled and the viewer advertised WAN
+    /// capability (`relay` / `iroh` block). Failures degrade to `quinn`-only (never fatal).
+    async fn bind_iroh_tier(&self, offer: &ScreenShareOffer) -> Option<HostIrohTier> {
+        let opts = &self.options.iroh_tier;
+        if !opts.enabled
+            || offer.direction != ScreenDialDirection::ViewerDialsHost
+            || (offer.relay.is_none() && offer.iroh.is_none())
+        {
+            return None;
+        }
+        let relay_config = match opts.relay_descriptor() {
+            Some(desc) => IrohRelayConfig::Custom(desc.urls),
+            None => IrohRelayConfig::Disabled,
+        };
+        let mut cfg = if self.options.loopback_only {
+            IrohDualRigConfig::loopback_direct()
+        } else {
+            IrohDualRigConfig::default()
+        };
+        cfg.vo_relay_config = relay_config.clone();
+        cfg.vi_relay_config = relay_config;
+        cfg.media_relay_policy = MediaRelayPolicy::from_relay_fallback(opts.fallback);
+        let rig = match IrohDualRig::bind(cfg).await {
+            Ok(rig) => rig,
+            Err(e) => {
+                eprintln!("[plugged-in-seat] tier3 iroh rig bind failed (quinn-only): {e}");
+                return None;
+            }
+        };
+        let (expected_vo, expected_vi) = offer.iroh.as_ref().map_or((None, None), |b| {
+            (
+                IrohEndpointId::from_hex(&b.vo_endpoint_id).ok(),
+                IrohEndpointId::from_hex(&b.vi_endpoint_id).ok(),
+            )
+        });
+        Some(HostIrohTier {
+            rig: Arc::new(rig),
+            expected_vo,
+            expected_vi,
+        })
     }
 
     async fn reserve_accepting_screen(&self, session_id: &str) -> Result<(), Reject> {
@@ -1552,6 +1758,7 @@ impl SeatService {
         viewer_legs: Option<(OrderedCandidates, OrderedCandidates)>,
         requested_interactive: bool,
         source_mode: &str,
+        source_explicit_display: bool,
         os_permissions: &plugged_in_protocol::PermissionReport,
         peer_daemon_id: Option<String>,
     ) -> Result<HostCustodyStarted, Reject> {
@@ -1618,12 +1825,15 @@ impl SeatService {
                 }
                 let accept_timeout =
                     Duration::from_secs(offer.ttl_secs.clamp(5, 60).saturating_add(15));
+                let iroh = self.bind_iroh_tier(offer).await;
                 (
                     HostLegs::Listen {
                         control: Arc::new(control),
                         media: Arc::new(media),
                         slot: Arc::new(slot),
                         timeout: accept_timeout,
+                        token: offer.session_binding_token.clone(),
+                        iroh,
                     },
                     ctrl_c,
                     media_c,
@@ -1672,6 +1882,7 @@ impl SeatService {
             }
         };
 
+        let (iroh_block, relay_block) = legs.iroh_advertisement(&self.options.iroh_tier);
         let (control_peer, media_peer) = legs.peers();
         let host_node_id = control_peer.node_id().to_hex();
         let host_media_node_id = media_peer.node_id().to_hex();
@@ -1697,6 +1908,15 @@ impl SeatService {
         let running = Arc::new(AtomicBool::new(true));
         let stats = Arc::new(PinnedHostStats::new());
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        // Bounded host-side flight recorder (closes `telemetry: None`) with a session-scoped
+        // stress controller so `STRS` directives never leak into other sessions.
+        let stress = StressController::new_shared();
+        let flight = Arc::new(SessionFlightRecorder::new("host", Arc::clone(&stress)));
+        let flight_task = Arc::clone(&flight);
+        let relay_clamp = Arc::new(RelayClampGovernor::new(self.options.iroh_tier.fallback));
+        let resolved_mode = SourceMode::parse(source_mode).unwrap_or_default();
+        let physical_wake_policy =
+            PhysicalWakePolicy::from_env().for_source(resolved_mode, source_explicit_display);
 
         let peer_slot_task = Arc::clone(&peer_addr_slot);
         let conn_task = Arc::clone(&connected);
@@ -1723,7 +1943,13 @@ impl SeatService {
                     },
                 }
             };
-            if let Some((control_session, media_session)) = established {
+            if let Some(pair) = established {
+                let (control_session, media_session) = pair.into_legs(&stress);
+                let sampler = spawn_waterfall_sampler(
+                    Arc::clone(&flight_task),
+                    Arc::clone(&stats_task),
+                    shutdown_rx.clone(),
+                );
                 *peer_slot_task
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -1739,11 +1965,11 @@ impl SeatService {
                         seat_lease: Some(Arc::clone(&host_lease)),
                         use_noop_injector,
                         custom_injector,
-                        telemetry: None,
+                        telemetry: Some(flight_task.hub()),
                         shutdown: shutdown_rx.clone(),
                         stats: Arc::clone(&stats_task),
                         power: power_task,
-                        physical_wake_policy: PhysicalWakePolicy::default(),
+                        physical_wake_policy,
                         network: network_task,
                         control_peer: Some(control_handle),
                         media_peer: Some(media_handle),
@@ -1755,6 +1981,8 @@ impl SeatService {
                         high_entropy_synthetic: false,
                         vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
                         receiver_video_capability: None,
+                        diagnostics_stress: false,
+                        relay_clamp: Some(relay_clamp),
                     },
                     prestarted_capture,
                 )
@@ -1764,11 +1992,12 @@ impl SeatService {
                 }
                 control_session.close();
                 media_session.close();
+                sampler.abort();
                 run_display_restore(restore_task.as_ref()).await;
             }
             conn_task.store(false, Ordering::Release);
             run_task.store(false, Ordering::Release);
-            legs.close();
+            legs.close_all().await;
         });
 
         self.install_active_screen(ActiveScreenSessionRuntime {
@@ -1785,8 +2014,10 @@ impl SeatService {
             stats,
             shutdown_tx,
             task,
+            flight: Some(Arc::clone(&flight)),
         })
         .await;
+        self.state.lock().await.last_flight = Some((offer.session_id.clone(), flight));
 
         Ok(HostCustodyStarted {
             host_node_id,
@@ -1794,6 +2025,8 @@ impl SeatService {
             permissions: granted_permissions,
             control_candidates,
             media_candidates,
+            iroh: iroh_block,
+            relay: relay_block,
         })
     }
 
@@ -1884,6 +2117,9 @@ impl SeatService {
             media_candidates: grant_media,
             session_binding_token: pending.session_binding_token.clone(),
             expires_at_unix_s: pending.expires_at_unix_s,
+            carrier_tier: None,
+            iroh: answer.iroh.clone(),
+            relay: answer.relay.clone(),
         };
         let allow_input = answer.permissions == ScreenPermission::Interactive;
         let label = pending.peer_label.clone();
@@ -1929,6 +2165,7 @@ impl SeatService {
                     stats: Arc::new(PinnedHostStats::new()),
                     shutdown_tx,
                     task,
+                    flight: Default::default(),
                 })
                 .await;
                 SeatResponse::ScreenCommitted {
@@ -2022,6 +2259,7 @@ impl SeatService {
                     stats: Arc::new(PinnedHostStats::new()),
                     shutdown_tx,
                     task,
+                    flight: Default::default(),
                 })
                 .await;
 
@@ -2065,6 +2303,15 @@ impl SeatService {
                     answer.session_id
                 ),
             ));
+        }
+        if let Some(relay) = &answer.relay {
+            relay
+                .validate()
+                .map_err(|e| ("forbidden_relay", e.to_string()))?;
+        }
+        if let Some(iroh) = &answer.iroh {
+            iroh.validate()
+                .map_err(|e| ("invalid_iroh_endpoints", e.to_string()))?;
         }
         if answer.readiness != SeatReadiness::Ready {
             return Err((
@@ -2179,6 +2426,49 @@ struct HostCustodyStarted {
     permissions: ScreenPermission,
     control_candidates: Vec<CandidateAddr>,
     media_candidates: Vec<CandidateAddr>,
+    iroh: Option<IrohSessionEndpoints>,
+    relay: Option<RelayDescriptor>,
+}
+
+/// Tier 3 rig bound for one host session plus the viewer's expected `VO` / `VI` ids.
+struct HostIrohTier {
+    rig: Arc<IrohDualRig>,
+    expected_vo: Option<IrohEndpointId>,
+    expected_vi: Option<IrohEndpointId>,
+}
+
+/// 10 Hz host waterfall sampler feeding the session flight recorder until shutdown.
+fn spawn_waterfall_sampler(
+    flight: Arc<SessionFlightRecorder>,
+    stats: Arc<PinnedHostStats>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let started = Instant::now();
+        let mut last_frames = stats.frames_sent();
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown_rx) => return,
+                _ = tick.tick() => {}
+            }
+            let frames = stats.frames_sent();
+            let fps = (frames.saturating_sub(last_frames)) as f32 * 10.0;
+            last_frames = frames;
+            let tier = stats.carrier_tier();
+            flight.record_waterfall(WaterfallSnapshot {
+                ts_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                bitrate_kbps: stats.bitrate_kbps(),
+                fps,
+                dropped_frames: stats.oversized_datagram_drops(),
+                carrier_tier: tier,
+                relayed_low_bandwidth: stats.is_relayed_low_bandwidth(),
+                ..WaterfallSnapshot::default()
+            });
+        }
+    })
 }
 
 struct ValidatedScreenAnswer {
@@ -2196,6 +2486,9 @@ enum HostLegs {
         media: Arc<QuicPeer>,
         slot: Arc<SingleUseBindSlot>,
         timeout: Duration,
+        token: String,
+        /// Optional Tier 3 sovereign `iroh` rig sharing `slot` with the `quinn` listeners.
+        iroh: Option<HostIrohTier>,
     },
     /// `HostDialsViewer`: two client-only dialers proving the token to the viewer listeners.
     Dial {
@@ -2228,22 +2521,46 @@ impl HostLegs {
         }
     }
 
-    /// Establish + bind BOTH legs concurrently (`VO` control and `VI` media).
+    /// Seat v2 `iroh` grant block + relay descriptor advertised in the answer.
+    fn iroh_advertisement(
+        &self,
+        opts: &IrohTierOptions,
+    ) -> (Option<IrohSessionEndpoints>, Option<RelayDescriptor>) {
+        match self {
+            Self::Listen {
+                iroh: Some(tier), ..
+            } => (
+                Some(tier.rig.session_endpoints(opts.admission_token.clone())),
+                opts.relay_descriptor(),
+            ),
+            _ => (None, None),
+        }
+    }
+
+    /// Establish + bind BOTH legs concurrently (`VO` control and `VI` media). `Listen` races
+    /// Tiers 1/2 (`quinn`) against Tier 3 (`iroh`) over one shared single-use bind slot.
     async fn establish(
         &self,
         network: Option<&Arc<NetworkCoordinator>>,
-    ) -> Result<(PeerSession, PeerSession), String> {
+    ) -> Result<LegPair, String> {
         match self {
             Self::Listen {
                 control,
                 media,
                 slot,
                 timeout,
+                token,
+                iroh,
             } => {
-                tokio::try_join!(
-                    accept_pinned_leg(control, BindLegRole::Control, Arc::clone(slot), *timeout),
-                    accept_pinned_leg(media, BindLegRole::Media, Arc::clone(slot), *timeout),
+                accept_three_tier(
+                    Some((control.as_ref(), media.as_ref())),
+                    iroh.as_ref()
+                        .map(|t| (t.rig.as_ref(), t.expected_vo, t.expected_vi)),
+                    Arc::clone(slot),
+                    token,
+                    *timeout,
                 )
+                .await
             }
             Self::Dial {
                 control,
@@ -2281,7 +2598,10 @@ impl HostLegs {
                         &media_scopes,
                     ),
                 )?;
-                Ok((c, m))
+                Ok(LegPair::Quinn {
+                    control: c,
+                    media: m,
+                })
             }
         }
     }
@@ -2290,6 +2610,17 @@ impl HostLegs {
         let (c, m) = self.peers();
         c.close();
         m.close();
+    }
+
+    /// Close the `quinn` endpoints and any Tier 3 `iroh` rig.
+    async fn close_all(&self) {
+        self.close();
+        if let Self::Listen {
+            iroh: Some(tier), ..
+        } = self
+        {
+            tier.rig.close().await;
+        }
     }
 }
 
@@ -2415,6 +2746,15 @@ fn validate_screen_offer(offer: &ScreenShareOffer) -> Result<ValidatedScreenOffe
         ));
     }
     require_active_pin_scheme(offer.pin_scheme)?;
+    if let Some(relay) = &offer.relay {
+        relay
+            .validate()
+            .map_err(|e| ("forbidden_relay", e.to_string()))?;
+    }
+    if let Some(iroh) = &offer.iroh {
+        iroh.validate()
+            .map_err(|e| ("invalid_iroh_endpoints", e.to_string()))?;
+    }
     if offer.permissions == ScreenPermission::Interactive && !offer.allow_input {
         return Err((
             "invalid_offer",
@@ -2501,6 +2841,10 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
 }
 
 fn normalize_screen_source(raw: &str) -> &'static str {
+    // `auto` is resolved host-side against live per-source readiness at accept time.
+    if SourceMode::parse(raw) == Some(SourceMode::Auto) {
+        return SourceMode::Auto.as_str();
+    }
     HostSourceMode::from_wire_str(raw).as_wire_str()
 }
 
@@ -2876,6 +3220,8 @@ mod tests {
             loopback_only: true,
             enforce_peer_allowlist: false,
             auth_policy: Some(SeatAuthPolicy::DevSameUid),
+            interactive_consent: Default::default(),
+            iroh_tier: Default::default(),
         }
     }
 
@@ -3839,6 +4185,8 @@ mod tests {
             session_binding_token: "0123456789abcdef".repeat(2),
             expires_at_unix_s: now_unix_secs() + 60,
             ttl_secs: 30,
+            iroh: None,
+            relay: None,
         }
     }
 
@@ -3867,6 +4215,8 @@ mod tests {
             topology: DisplayTopology::default(),
             readiness: SeatReadiness::Ready,
             os_permissions: PermissionReport::default(),
+            iroh: None,
+            relay: None,
         }
     }
 

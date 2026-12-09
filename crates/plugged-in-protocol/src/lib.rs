@@ -14,6 +14,7 @@ pub mod key_state;
 pub mod mobile;
 pub mod permissions;
 pub mod seat;
+pub mod wan;
 
 pub use barrier::{Edge, EdgeBarrier, EdgeBarrierConfig};
 pub use control::{
@@ -44,4 +45,11 @@ pub use seat::{
     ScreenDialDirection, ScreenPermission, ScreenShareAnswer, ScreenShareOffer, SeatAnswer,
     SeatDescriptor, SeatOffer, SeatReadiness, SeatRequest, SeatResponse, SeatRole, SeatSummary,
     ViewerSessionGrant, is_valid_session_binding_token,
+};
+pub use wan::{
+    CarrierTier, FORBIDDEN_PUBLIC_RELAY_DOMAINS, IrohEndpointsError, IrohSessionEndpoints,
+    RELAYED_LOW_BANDWIDTH_LABEL, RELAYED_MAX_BITRATE_BPS, RELAYED_MAX_FPS, RelayDescriptor,
+    RelayFallbackPolicy, RelayUrlError, SeatSourceStatus, SourceMode, SourceReadiness,
+    SourceResolution, StressDirective, StressPreset, is_forbidden_public_relay_host,
+    is_https_relayed, resolve_source_mode, validate_sovereign_relay_url,
 };

@@ -203,8 +203,64 @@ pub(crate) fn write_token(filename: &str, token: &str) {
     }
 }
 
+/// Outcome class of a failed `xdg-desktop-portal` request, used to decide whether the
+/// persisted `restore_token` must be forgotten.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortalFailure {
+    /// The portal answered with an explicit `org.freedesktop.portal.Request::Response`
+    /// code (`1` = user cancelled / denied, `2` = interaction ended otherwise).
+    ResponseCode(u32),
+    /// Anything else: D-Bus timeouts, portal service restarts, stream disconnects, transient
+    /// compositor errors. The persisted token stays valid and MUST be kept.
+    Transient,
+}
+
+/// Delete the persisted restore token ONLY on explicit user denial / cancellation response
+/// codes `1` or `2`; never on transient D-Bus or stream failures.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[must_use]
+pub const fn portal_failure_forgets_token(failure: PortalFailure) -> bool {
+    matches!(failure, PortalFailure::ResponseCode(1 | 2))
+}
+
+/// Unattended guard: when `PLUGGED_IN_UNATTENDED=1` and no restore token is persisted, fail
+/// fast with `needs_consent` instead of waiting 30 s on an invisible consent dialog.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn unattended_requires_token() -> bool {
+    std::env::var("PLUGGED_IN_UNATTENDED")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_is_forgotten_only_on_denial_codes_1_and_2() {
+        assert!(portal_failure_forgets_token(PortalFailure::ResponseCode(1)));
+        assert!(portal_failure_forgets_token(PortalFailure::ResponseCode(2)));
+        assert!(!portal_failure_forgets_token(PortalFailure::ResponseCode(0)));
+        assert!(!portal_failure_forgets_token(PortalFailure::ResponseCode(3)));
+        assert!(!portal_failure_forgets_token(PortalFailure::Transient));
+    }
+
+    #[test]
+    fn transient_failure_preserves_persisted_token_file_but_denial_removes_it() {
+        let dir = unique_test_dir("portal-failure");
+        let path = dir.join("screencast_virtual_token.txt");
+        write_token_at(&path, "restore-abc").expect("write token");
+        // Transient D-Bus timeout / service restart / stream disconnect: keep.
+        if portal_failure_forgets_token(PortalFailure::Transient) {
+            let _ = std::fs::remove_file(&path);
+        }
+        assert_eq!(read_token_at(&path).as_deref(), Some("restore-abc"));
+        // Explicit user denial (code 1): forget.
+        if portal_failure_forgets_token(PortalFailure::ResponseCode(1)) {
+            let _ = std::fs::remove_file(&path);
+        }
+        assert_eq!(read_token_at(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use std::os::unix::fs::symlink;
 

@@ -16,6 +16,7 @@ pub mod power;
 #[cfg(unix)]
 pub(crate) mod portal_token;
 pub mod seat_lease;
+pub mod source_probe;
 pub mod traits;
 
 #[cfg(target_os = "macos")]
@@ -63,6 +64,10 @@ pub use power::{
     MockPowerOp, PhysicalWakePolicy, PowerBackend, PowerCoordinator, PowerEvent, PowerEventSink,
     PowerListenerGuard, PowerSubscription, SleepAck, TeardownReason, TeardownReport, TeardownStep,
     native_power_backend,
+};
+pub use source_probe::{
+    ArmSourceResult, ArmUnattendedReport, PHYSICAL_WAKE_ENV, SourceProbeFacts,
+    arm_unattended_sources, probe_source_statuses, statuses_from_facts,
 };
 pub use seat_lease::{
     ALLOWED_MACOS_SEAT_IDENTIFIERS, AgentAuthPolicyInputs, AuditToken, PeerCodeIdentity,

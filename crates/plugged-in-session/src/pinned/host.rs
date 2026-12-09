@@ -14,11 +14,11 @@ use plugged_in_platform::{
     PowerListenerGuard, SeatLease, SleepAck,
 };
 use plugged_in_protocol::{
-    ControlMessage, CursorOwner, CursorOwnershipDecision, InputEvent, InputKind, KeyTransition,
-    ReceiverKeyState, ScreenPermission, SeqWindow,
+    CarrierTier, ControlMessage, CursorOwner, CursorOwnershipDecision, InputEvent, InputKind,
+    KeyTransition, ReceiverKeyState, ScreenPermission, SeqWindow,
 };
 use plugged_in_transport::{
-    BulkPressureFeed, BulkTransferStats, BulkYieldMode, BulkYieldPolicy, NetworkPath, PeerSession,
+    BulkPressureFeed, BulkTransferStats, BulkYieldMode, BulkYieldPolicy, NetworkPath,
     PerPathBulkYielder, QuicPeer, RebindCoordinator, RebindEvent, TransportSession,
 };
 
@@ -38,8 +38,11 @@ use crate::recovery::{
 };
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
+use crate::leg_pair::LegSession;
+use crate::relay_clamp::RelayClampGovernor;
 use crate::{
-    MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_SYNC, MAGIC_VACK, encode_vcfg_datagram, telemetry,
+    MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_STRS, MAGIC_SYNC, MAGIC_VACK,
+    decode_stress_directive, encode_vcfg_datagram, telemetry,
 };
 
 /// Lock-free live telemetry updated by [`run_pinned_host_streamer`].
@@ -96,12 +99,37 @@ pub struct PinnedHostStats {
     pub vt_data_rate_limits_readback_bytes: AtomicI64,
     /// Readback window duration in milliseconds (`1000` for `1.0 s`, `0` if unset/none).
     pub vt_data_rate_limits_readback_window_ms: AtomicU32,
+    /// Live `VI` carrier tier ([`CarrierTier::to_code`]).
+    pub carrier_tier: AtomicU8,
+    /// `true` while the `VI` leg is relayed over HTTPS/TCP and `CappedRecovery`-clamped.
+    pub relayed_low_bandwidth: AtomicBool,
+    /// Bulk transfers aborted because the leg entered `IrohRelay` (`HardNoRelay`).
+    pub bulk_relay_suppressed: AtomicU64,
+    /// Accepted `STRS` stress directives.
+    pub stress_directives_applied: AtomicU64,
+    /// Refused (unauthorized) `STRS` stress directives.
+    pub stress_directives_refused: AtomicU64,
 }
 
 impl PinnedHostStats {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        let s = Self::default();
+        s.carrier_tier
+            .store(CarrierTier::Unavailable.to_code(), Ordering::Release);
+        s
+    }
+
+    /// Live companion carrier tier of the `VI` leg.
+    #[must_use]
+    pub fn carrier_tier(&self) -> CarrierTier {
+        CarrierTier::from_code(self.carrier_tier.load(Ordering::Acquire))
+    }
+
+    /// `Relayed · Low-Bandwidth` HUD pill state.
+    #[must_use]
+    pub fn is_relayed_low_bandwidth(&self) -> bool {
+        self.relayed_low_bandwidth.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -297,9 +325,9 @@ impl VtDataRateLimitsMode {
 pub struct PinnedHostConfig {
     /// `VO` control/input leg (`SessionRole::Input`): `VCFG`, `CLKP`/`CLKR`, `SYNC`, `RDY0`,
     /// `VACK`, `PICR`, and `PIIN` (only when `permissions == Interactive`).
-    pub control_session: PeerSession,
+    pub control_session: LegSession,
     /// `VI` media leg (`SessionRole::Media`): `PIVD` FEC video slices only.
-    pub media_session: PeerSession,
+    pub media_session: LegSession,
     pub source: HostSourceMode,
     /// Host-authoritative interaction scope. `ViewOnly` never instantiates an injector and
     /// hard-refuses every `PIIN` frame.
@@ -355,6 +383,12 @@ pub struct PinnedHostConfig {
     /// Optional receiver hardware decoder ceiling (e.g. `ReceiverVideoCapability::hevc_1080p60()`
     /// for mobile SoCs such as Qualcomm SM6375 with a hard `1920x1088` HEVC ceiling).
     pub receiver_video_capability: Option<ReceiverVideoCapability>,
+    /// Locked Decision 3 relay governor (`None` = fresh default `CappedRecovery` governor).
+    /// Clamps video to `<= 1.5 Mbps` / `<= 30 fps` while the `VI` leg is relayed over
+    /// HTTPS/TCP and lifts the clamp the instant a direct path returns.
+    pub relay_clamp: Option<Arc<RelayClampGovernor>>,
+    /// Host-side `diagnostics_stress` / owner permission gating `STRS` stress directives.
+    pub diagnostics_stress: bool,
 }
 
 impl PinnedHostConfig {
@@ -879,7 +913,8 @@ async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
 /// [`PerPathBulkYielder`] fed by its own [`BulkPressureFeed`]. Internal shutdown (disconnect,
 /// shutdown, `SystemWillSleep`) cancels the transfer at once.
 fn spawn_bulk_sender(
-    control_session: PeerSession,
+    control_session: LegSession,
+    relay_clamp: Arc<RelayClampGovernor>,
     workload: PinnedBulkWorkloadConfig,
     feed: BulkPressureFeed,
     stats: Arc<PinnedHostStats>,
@@ -887,22 +922,47 @@ fn spawn_bulk_sender(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut yielder = PerPathBulkYielder::new(workload.yield_policy).with_pressure_feed(feed);
-        let send = control_session.send_clipboard_bulk_stream_paced(
-            PINNED_BULK_WORKLOAD_OFFER_ID,
-            PINNED_BULK_WORKLOAD_MIME,
-            workload.payload_bytes,
-            &mut yielder,
-            fill_bulk_workload_chunk,
-        );
-        tokio::select! {
-            biased;
-            () = wait_for_shutdown(&mut shutdown_rx) => {}
-            res = send => match res {
-                Ok(transfer) => stats.store_bulk_completed(&transfer),
-                Err(e) => {
-                    if !control_session.is_closed() {
-                        eprintln!("[plugged-in-session] pinned host bulk workload failed: {e}");
+        loop {
+            // `HardNoRelay`: never start (or continue) bulk clipboard bytes on `IrohRelay`;
+            // resume automatically once a direct path returns.
+            while !relay_clamp.clipboard_allowed() {
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut shutdown_rx) => return,
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+            let send = control_session.send_clipboard_bulk_stream_paced(
+                PINNED_BULK_WORKLOAD_OFFER_ID,
+                PINNED_BULK_WORKLOAD_MIME,
+                workload.payload_bytes,
+                &mut yielder,
+                fill_bulk_workload_chunk,
+            );
+            let relay_entered = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if matches!(relay_clamp.carrier_tier(), CarrierTier::IrohRelay { .. }) {
+                        return;
                     }
+                }
+            };
+            tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown_rx) => return,
+                () = relay_entered => {
+                    stats.bulk_relay_suppressed.fetch_add(1, Ordering::AcqRel);
+                }
+                res = send => {
+                    match res {
+                        Ok(transfer) => stats.store_bulk_completed(&transfer),
+                        Err(e) => {
+                            if !control_session.is_closed() {
+                                eprintln!("[plugged-in-session] pinned host bulk workload failed: {e}");
+                            }
+                        }
+                    }
+                    return;
                 }
             }
         }
@@ -1128,6 +1188,19 @@ pub async fn run_pinned_host_streamer_prestarted(
     let allow_input = cfg.permissions == ScreenPermission::Interactive;
     let stats = cfg.stats;
     let telemetry = cfg.telemetry;
+    let relay_clamp = cfg
+        .relay_clamp
+        .take()
+        .unwrap_or_else(|| Arc::new(RelayClampGovernor::default()));
+    let stress = Arc::clone(media_session.stress());
+    let diagnostics_stress = cfg.diagnostics_stress;
+    relay_clamp.observe(media_session.carrier_tier(), &media_session.network_path());
+    stats
+        .carrier_tier
+        .store(relay_clamp.carrier_tier().to_code(), Ordering::Release);
+    stats
+        .relayed_low_bandwidth
+        .store(relay_clamp.is_relayed_low_bandwidth(), Ordering::Release);
     let remote_ip: IpAddr = media_session.remote_addr().ip();
     // Strictly per-session bulk pressure feed (caller-supplied, or private when a workload runs).
     let bulk_workload = cfg.bulk_workload.filter(|w| w.payload_bytes > 0);
@@ -1208,6 +1281,7 @@ pub async fn run_pinned_host_streamer_prestarted(
     let ctrl_input_seq = Arc::clone(&last_injected_input_seq);
     let ctrl_input_wake = Arc::clone(&input_wake);
     let ctrl_tele = telemetry.clone();
+    let ctrl_stress = Arc::clone(&stress);
     let ctrl_bulk_feed = bulk_feed.clone();
 
     let ctrl_task = tokio::spawn(async move {
@@ -1377,6 +1451,22 @@ pub async fn run_pinned_host_streamer_prestarted(
                         publish_abr_pressure(feed, &g, rx_us, drain_pause_ms);
                     }
                 }
+            } else if dgram.len() > 4 && dgram[0..4] == MAGIC_STRS {
+                // Authorized stress directive (`diagnostics_stress` / owner gate).
+                if let Some(directive) = decode_stress_directive(&dgram) {
+                    match ctrl_stress.apply_directive(
+                        directive,
+                        diagnostics_stress,
+                        now_monotonic_us(),
+                    ) {
+                        Ok(()) => ctrl_stats
+                            .stress_directives_applied
+                            .fetch_add(1, Ordering::AcqRel),
+                        Err(_) => ctrl_stats
+                            .stress_directives_refused
+                            .fetch_add(1, Ordering::AcqRel),
+                    };
+                }
             } else if dgram.len() == PINNED_INPUT_WIRE_LEN && dgram[0..4] == MAGIC_PIIN {
                 // Hard refusal: `PIIN` frames on a `ViewOnly` session are never decoded,
                 // counted as viewer activity, or injected.
@@ -1511,6 +1601,10 @@ pub async fn run_pinned_host_streamer_prestarted(
     let enc_stats = Arc::clone(&stats);
     let enc_display_id = Arc::clone(&active_display_id);
     let enc_bulk_feed = bulk_feed.clone();
+    let enc_wan_hooks = super::encoder::EncoderWanHooks::new(
+        Arc::clone(&relay_clamp),
+        Arc::clone(&stress),
+    );
 
     let enc_thread = match std::thread::Builder::new()
         .name("plugged-in-screen-host".into())
@@ -1532,6 +1626,7 @@ pub async fn run_pinned_host_streamer_prestarted(
                 vt_data_rate_limits_mode,
                 receiver_video_capability,
                 prestarted_capture,
+                enc_wan_hooks,
             ) {
                 let _ = err_tx.send(err);
             }
@@ -1555,6 +1650,7 @@ pub async fn run_pinned_host_streamer_prestarted(
     let bulk_task = bulk_workload.zip(bulk_feed.clone()).map(|(workload, feed)| {
         spawn_bulk_sender(
             control_session.clone(),
+            Arc::clone(&relay_clamp),
             workload,
             feed,
             Arc::clone(&stats),
@@ -1567,13 +1663,30 @@ pub async fn run_pinned_host_streamer_prestarted(
     let mut shutdown_requested = false;
     let mut sleep_ack: Option<SleepAck> = None;
     let mut last_media_network_path: NetworkPath = media_session.network_path();
+    // 10 Hz path/tier observation so relay clamping engages and lifts even on a static screen
+    // (no frames flowing) and time-driven stress presets advance.
+    let mut path_tick = tokio::time::interval(Duration::from_millis(100));
+    path_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         // A route change (e.g. `DirectLan` 5 ms -> `TailscaleDirect` 30 ms) re-anchors ABR
         // `min_rtt` at once instead of reading the higher base RTT as a standing queue.
         let current_path = media_session.network_path();
-        if current_path != last_media_network_path {
+        if relay_clamp.observe(media_session.carrier_tier(), &current_path) {
+            // Entering / leaving `CappedRecovery`: re-anchor ABR on the new path and refresh
+            // the picture with an IDR at the new (clamped or lifted) rate.
+            reanchor_abr_on_path_switch(&abr, &stats, true);
+        } else if current_path != last_media_network_path {
             reanchor_abr_on_path_switch(&abr, &stats, false);
-            last_media_network_path = current_path;
+        }
+        last_media_network_path = current_path;
+        stats
+            .carrier_tier
+            .store(relay_clamp.carrier_tier().to_code(), Ordering::Release);
+        stats
+            .relayed_low_bandwidth
+            .store(relay_clamp.is_relayed_low_bandwidth(), Ordering::Release);
+        if stress.is_armed() {
+            stress.tick(now_monotonic_us());
         }
         // The paired `VI` leg shares the physical link with `VO` bulk: feed its RTT/CE/loss.
         if let Some(ref feed) = bulk_feed
@@ -1610,9 +1723,14 @@ pub async fn run_pinned_host_streamer_prestarted(
                 // The rebind already re-anchored ABR for whatever path is current now.
                 last_media_network_path = media_session.network_path();
             }
+            _ = path_tick.tick() => {}
             maybe_frame = frame_rx.recv() => {
                 match maybe_frame {
                     Some((mut ef, fec_group, enc_start_us)) => {
+                        if relay_clamp.video_paused() {
+                            // `DirectOnlyPause`: drop video while relayed; `VO` stays live.
+                            continue;
+                        }
                         let send_us = now_monotonic_us();
                         ef.send_ts_us = send_us;
                         let (abr_kbps, need_vcfg_reannounce) = abr

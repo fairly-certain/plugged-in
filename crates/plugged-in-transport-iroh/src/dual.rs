@@ -64,6 +64,12 @@ pub struct IrohDualSession {
 }
 
 impl IrohDualSession {
+    /// Live carrier tier of the `VI` media leg (drives `CappedRecovery` clamping).
+    #[must_use]
+    pub fn carrier_tier(&self) -> plugged_in_protocol::CarrierTier {
+        self.vi_media.carrier_tier()
+    }
+
     /// Close both `VO` and `VI` sessions gracefully.
     pub fn close(&self) {
         plugged_in_transport::TransportSession::close(&self.vo_input);
@@ -234,8 +240,22 @@ impl IrohDualRig {
         })
     }
 
+    /// Mint the Seat v2 `iroh` grant block (`IrohSessionEndpoints`) advertising this rig.
+    #[must_use]
+    pub fn session_endpoints(&self, admission_token: Option<String>) -> plugged_in_protocol::IrohSessionEndpoints {
+        plugged_in_protocol::IrohSessionEndpoints {
+            vo_endpoint_id: self.vo_input.endpoint_id().to_hex(),
+            vi_endpoint_id: self.vi_media.endpoint_id().to_hex(),
+            vo_direct_addrs: self.vo_input.bound_sockets(),
+            vi_direct_addrs: self.vi_media.bound_sockets(),
+            relay_urls: self.advertised_relay_url.iter().cloned().collect(),
+            admission_token,
+        }
+    }
+
     /// Propagate a mobile network callback (`ConnectivityManager` / `NWPathMonitor`) to
-    /// BOTH `VO` and `VI` endpoints in parallel.
+    /// BOTH `VO` and `VI` endpoints in parallel. A Wi-Fi <-> cellular switch triggers an
+    /// immediate (debounced) `iroh` rebind + hole-punch on both legs.
     pub async fn on_mobile_network_change(
         &self,
         kind: MobileNetworkKind,

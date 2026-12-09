@@ -15,7 +15,7 @@ use plugged_in_protocol::{
     CandidateAddr, CandidateKind, Edge, PermissionKind, PinScheme, SEAT_PROTOCOL_VERSION,
     ScreenDialDirection, ScreenPermission, ScreenShareAnswer, ScreenShareOffer, SeatAnswer,
     SeatDescriptor, SeatOffer, SeatRequest, SeatResponse, ViewerSessionGrant,
-    is_valid_session_binding_token,
+    IrohSessionEndpoints, RelayDescriptor, is_valid_session_binding_token,
 };
 use thiserror::Error;
 
@@ -70,6 +70,27 @@ fn version_skew(message: String) -> SeatClientError {
         code: "agent_version_skew".into(),
         message,
     }
+}
+
+/// Fail-closed sovereignty check for Seat v2 `relay` / `iroh` grant blocks: any public
+/// `*.iroh.network` / `*.n0.computer` relay URL or merged `VO`/`VI` id is rejected.
+pub fn validate_wan_blocks(
+    relay: Option<&RelayDescriptor>,
+    iroh: Option<&IrohSessionEndpoints>,
+) -> Result<(), SeatClientError> {
+    if let Some(relay) = relay {
+        relay.validate().map_err(|e| SeatClientError::Remote {
+            code: "forbidden_relay".into(),
+            message: e.to_string(),
+        })?;
+    }
+    if let Some(iroh) = iroh {
+        iroh.validate().map_err(|e| SeatClientError::Remote {
+            code: "invalid_iroh_endpoints".into(),
+            message: e.to_string(),
+        })?;
+    }
+    Ok(())
 }
 
 fn node_id_matches(got: &str, expected: &str) -> bool {
@@ -319,6 +340,7 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
                 message: "plugged-in-agent returned a screen offer without a valid 32-hex session_binding_token".into(),
             });
         }
+        validate_wan_blocks(offer.relay.as_ref(), offer.iroh.as_ref())?;
         Ok(offer)
     }
 
@@ -326,12 +348,16 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
         &self,
         offer: ScreenShareOffer,
     ) -> Result<ScreenShareAnswer, SeatClientError> {
+        validate_wan_blocks(offer.relay.as_ref(), offer.iroh.as_ref())?;
         let req = SeatRequest::AcceptScreenOffer {
             offer,
             peer_daemon_id: None,
         };
         match self.request(&req)? {
-            SeatResponse::ScreenAnswer { answer } => Ok(answer),
+            SeatResponse::ScreenAnswer { answer } => {
+                validate_wan_blocks(answer.relay.as_ref(), answer.iroh.as_ref())?;
+                Ok(answer)
+            }
             SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
             other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
         }
@@ -387,6 +413,7 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
                             message: "plugged-in-agent returned a viewer_grant without a valid 32-hex session_binding_token".into(),
                         });
                     }
+                    validate_wan_blocks(grant.relay.as_ref(), grant.iroh.as_ref())?;
                 }
                 Ok((message, viewer_grant))
             }
@@ -423,6 +450,15 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
     fn request_yield(&self) -> Result<String, SeatClientError> {
         match self.request(&SeatRequest::Yield)? {
             SeatResponse::Ok { message } => Ok(message),
+            SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
+            other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    /// Export the host-side seat flight-recorder as a JSON bundle (`SCHEMA.md` compatible).
+    fn export_telemetry(&self, session_id: Option<String>) -> Result<String, SeatClientError> {
+        match self.request(&SeatRequest::ExportTelemetry { session_id })? {
+            SeatResponse::Telemetry { bundle_json, .. } => Ok(bundle_json),
             SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
             other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
         }
@@ -685,6 +721,8 @@ impl SeatClient for FakeSeatClient {
                     session_binding_token: session.session_binding_token.clone(),
                     expires_at_unix_s: session.expires_at_unix_s,
                     ttl_secs: 30,
+                    iroh: None,
+                    relay: None,
                 };
                 self.screen_sessions().insert(session_id.clone(), session);
                 Ok(SeatResponse::ScreenOffer { offer })
@@ -715,6 +753,17 @@ impl SeatClient for FakeSeatClient {
                         topology: desc.topology.clone(),
                         readiness: desc.readiness,
                         os_permissions: desc.permissions,
+                        iroh: offer.iroh.as_ref().map(|_| IrohSessionEndpoints {
+                            vo_endpoint_id: "55".repeat(32),
+                            vi_endpoint_id: "66".repeat(32),
+                            relay_urls: offer
+                                .relay
+                                .as_ref()
+                                .map(|r| r.urls.clone())
+                                .unwrap_or_default(),
+                            ..IrohSessionEndpoints::default()
+                        }),
+                        relay: offer.relay.clone(),
                     },
                 })
             }
@@ -751,6 +800,9 @@ impl SeatClient for FakeSeatClient {
                         media_candidates,
                         session_binding_token: session.session_binding_token,
                         expires_at_unix_s: session.expires_at_unix_s,
+                        carrier_tier: None,
+                        iroh: answer.iroh.clone(),
+                        relay: answer.relay.clone(),
                     }),
                 })
             }
@@ -772,6 +824,10 @@ impl SeatClient for FakeSeatClient {
             | SeatRequest::RevealAgentInFinder
             | SeatRequest::Yield => Ok(SeatResponse::Ok {
                 message: "ok".into(),
+            }),
+            SeatRequest::ExportTelemetry { session_id } => Ok(SeatResponse::Telemetry {
+                session_id: session_id.clone(),
+                bundle_json: r#"{"schema":"plugged-in-flight-recorder/1","records":[]}"#.into(),
             }),
         }
     }
@@ -817,6 +873,8 @@ mod tests {
             session_binding_token: "cd".repeat(16),
             expires_at_unix_s: 1_800_000_000,
             ttl_secs: 30,
+            iroh: None,
+            relay: None,
         }
     }
 
@@ -898,6 +956,8 @@ mod tests {
             topology: DisplayTopology::default(),
             readiness: SeatReadiness::Ready,
             os_permissions: PermissionReport::default(),
+            iroh: None,
+            relay: None,
         };
         let resp = SeatResponse::ScreenAnswer { answer };
         let resp_json = serde_json::to_string(&resp).expect("serialize resp");
@@ -1189,6 +1249,9 @@ mod tests {
             media_candidates: vec![lan("127.0.0.1:41001")],
             session_binding_token: "cd".repeat(16),
             expires_at_unix_s: 1_800_000_000,
+            carrier_tier: None,
+            iroh: None,
+            relay: None,
         };
         let answer = ScreenShareAnswer {
             protocol_version: SEAT_PROTOCOL_VERSION,
@@ -1207,6 +1270,8 @@ mod tests {
             topology: DisplayTopology::default(),
             readiness: SeatReadiness::Ready,
             os_permissions: PermissionReport::default(),
+            iroh: None,
+            relay: None,
         };
         let committed = |grant: Option<ViewerSessionGrant>| {
             CannedSeatClient(SeatResponse::ScreenCommitted {
@@ -1255,6 +1320,39 @@ mod tests {
         .commit_screen_viewer("scr-v2", answer)
         .expect("legacy Ok response");
         assert_eq!(msg, "legacy");
+    }
+
+    #[test]
+    fn wan_blocks_fail_closed_on_public_n0_relays_and_export_telemetry() {
+        let fake = FakeSeatClient::new(SeatDescriptor::default());
+        let mut offer = v2_offer();
+        offer.relay = Some(RelayDescriptor {
+            urls: vec!["https://use1-1.relay.iroh.network".into()],
+            ..RelayDescriptor::default()
+        });
+        let err = fake.accept_screen_offer(offer.clone()).expect_err("n0 relay rejected");
+        assert!(matches!(err, SeatClientError::Remote { ref code, .. } if code == "forbidden_relay"));
+
+        offer.relay = Some(RelayDescriptor {
+            urls: vec!["https://relay.example.org".into()],
+            ..RelayDescriptor::default()
+        });
+        offer.iroh = Some(IrohSessionEndpoints {
+            vo_endpoint_id: "77".repeat(32),
+            vi_endpoint_id: "88".repeat(32),
+            relay_urls: vec!["https://relay.example.org".into()],
+            ..IrohSessionEndpoints::default()
+        });
+        let answer = fake.accept_screen_offer(offer).expect("sovereign relay accepted");
+        assert_eq!(
+            answer.relay.as_ref().map(|r| r.urls.clone()),
+            Some(vec!["https://relay.example.org".to_owned()])
+        );
+        assert!(answer.iroh.as_ref().is_some_and(|i| i.validate().is_ok()));
+
+        let bundle = fake.export_telemetry(Some("scr-1".into())).expect("export");
+        let v: serde_json::Value = serde_json::from_str(&bundle).expect("json bundle");
+        assert!(v["records"].is_array());
     }
 
     #[test]

@@ -15,7 +15,9 @@ use bytes::Bytes;
 use iroh::TransportAddr;
 use iroh::endpoint::{Connection, ConnectionError, PathId, PathList, RecvStream, SendDatagramError};
 use noq_proto::StreamAffinity;
-use plugged_in_protocol::{ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, NetworkPath};
+use plugged_in_protocol::{
+    CarrierTier, ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, NetworkPath,
+};
 use plugged_in_transport::{
     BulkTransferStats, BulkYieldPolicy, ConnectionFailure, DatagramSendFailure, PathKind,
     PerPathBulkYielder, SessionRole, StreamReadFailure, StreamWriteFailure, TransportError,
@@ -404,6 +406,55 @@ impl IrohSession {
         self.inner.path_gate.is_direct_allowed()
     }
 
+    /// Companion [`CarrierTier`] for this sovereign `iroh` leg:
+    /// - [`CarrierTier::IrohDirect`] while a direct (hole-punched) UDP IP path is selected;
+    /// - [`CarrierTier::IrohRelay`] while traffic flows through the sovereign `iroh-relay`
+    ///   (`capped_recovery = true` when relayed media is admitted under the clamped
+    ///   `CappedRecovery` / `ExplicitLowRateFallback` budget);
+    /// - [`CarrierTier::Unavailable`] when offline or no path exists.
+    #[must_use]
+    pub fn carrier_tier(&self) -> CarrierTier {
+        let capped = self.inner.media_relay_policy.is_capped_recovery();
+        if self.inner.path_gate.mobile_offline.load(Ordering::Acquire) {
+            return CarrierTier::Unavailable;
+        }
+        if self
+            .inner
+            .path_gate
+            .direct_path_lost_override
+            .load(Ordering::Acquire)
+        {
+            return if self.inner.relay_configured {
+                CarrierTier::IrohRelay {
+                    capped_recovery: capped,
+                }
+            } else {
+                CarrierTier::Unavailable
+            };
+        }
+        let paths = self.inner.conn.paths();
+        match paths.iter().find(|p| p.is_selected()).map(|p| p.remote_addr().clone()) {
+            Some(TransportAddr::Ip(_)) => CarrierTier::IrohDirect,
+            Some(TransportAddr::Relay(_)) => CarrierTier::IrohRelay {
+                capped_recovery: capped,
+            },
+            Some(_) => CarrierTier::Idle,
+            None if paths.is_empty() => CarrierTier::Unavailable,
+            None => CarrierTier::Idle,
+        }
+    }
+
+    /// `true` while this leg is relayed over HTTPS/TCP and clamped (`Relayed · Low-Bandwidth`).
+    #[must_use]
+    pub fn is_relayed_low_bandwidth(&self) -> bool {
+        matches!(
+            self.carrier_tier(),
+            CarrierTier::IrohRelay {
+                capped_recovery: true
+            }
+        )
+    }
+
     /// Live snapshot of media/clipboard/grant gate counters.
     #[must_use]
     pub fn gate_stats(&self) -> SessionGateStats {
@@ -759,6 +810,7 @@ impl TransportSession for IrohSession {
                 bytes: raw.udp_rx.bytes,
             },
             network_path: self.network_path(),
+            carrier_tier: self.carrier_tier(),
         }
     }
 

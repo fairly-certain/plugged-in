@@ -1,9 +1,10 @@
 //! Optional standalone sovereign WAN & mobile `iroh 1.6` transport backend (`W4-05`).
 //!
 //! ## Architectural Invariants
-//! 1. **Strictly isolated sibling crate:** Never linked by `plugged-in-transport`,
-//!    `plugged-in-core`, `plugged-in-session`, `plugged-in-wgpu`, `plugged-in-uniffi`,
-//!    or `somewhere-desktop` default builds.
+//! 1. **Isolated sibling crate:** Never linked by `plugged-in-transport`, `plugged-in-core`,
+//!    `plugged-in-wgpu`, or `plugged-in-uniffi`. `plugged-in-session` links it only behind its
+//!    default-on `iroh-wan` feature (Tier 3 `LegPair::Iroh`); `default-features = false`
+//!    callers stay iroh-free.
 //! 2. **Dual `VO`/`VI` QUIC Split (Invariant #1):** `SessionRole::Input` (`VO`,
 //!    `plugged-in-vo/2`, `1 MiB` datagram send buffer) and `SessionRole::Media` (`VI`,
 //!    `plugged-in-vi/2`, `48 KiB` datagram send buffer) run on strictly separate
@@ -42,7 +43,7 @@ pub mod grant;
 pub mod session;
 
 pub use config::{
-    ALPN_VI, ALPN_VO, ClipboardRelayPolicy, IROH_TICKET_VERSION, IrohEndpointConfig,
+    ALPN_VI, ALPN_VO, ClipboardRelayPolicy, FORBIDDEN_PUBLIC_N0_DOMAINS, IROH_TICKET_VERSION, IrohEndpointConfig,
     IrohEndpointId, IrohPeerTicket, IrohRelayConfig, IrohSecretKey,
     LOW_RATE_RELAY_MAX_BITRATE_BPS, LOW_RATE_RELAY_MAX_FPS, LOW_RATE_RELAY_MIN_BITRATE_BPS,
     MediaRelayPolicy, alpn_for_role, is_forbidden_public_n0_host,

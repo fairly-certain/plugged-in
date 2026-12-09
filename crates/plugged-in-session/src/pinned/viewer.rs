@@ -2166,6 +2166,9 @@ mod tests {
                 media_candidates: vec![lan("127.0.0.1:41001")],
                 session_binding_token: "ab".repeat(16),
                 expires_at_unix_s: 0,
+                carrier_tier: None,
+                iroh: None,
+                relay: None,
             };
             let cfg = PinnedViewerConfig::from_grant(&grant, transport).expect("grant shape ok");
             let Err(err) = establish_legs(&cfg).await else {

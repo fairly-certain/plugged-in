@@ -1837,8 +1837,8 @@ fn pinned_host_config(
     vt_data_rate_limits_mode: VtDataRateLimitsMode,
 ) -> PinnedHostConfig {
     PinnedHostConfig {
-        control_session,
-        media_session,
+        control_session: control_session.into(),
+        media_session: media_session.into(),
         source,
         permissions: ScreenPermission::Interactive,
         seat_lease: None,
@@ -1861,6 +1861,8 @@ fn pinned_host_config(
         high_entropy_synthetic,
         vt_data_rate_limits_mode,
         receiver_video_capability: None,
+        diagnostics_stress: false,
+        relay_clamp: None,
     }
 }
 
@@ -2126,6 +2128,9 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         media_candidates,
         session_binding_token: token,
         expires_at_unix_s: future_unix_s(120),
+        carrier_tier: None,
+        iroh: None,
+        relay: None,
     };
     let handshake_start_us = now_monotonic_us();
     let viewer_bulk_stats = Arc::new(PinnedViewerBulkStats::default());

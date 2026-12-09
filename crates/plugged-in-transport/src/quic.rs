@@ -1868,6 +1868,7 @@ impl PeerSession {
                 datagrams: raw.udp_rx.datagrams,
                 bytes: raw.udp_rx.bytes,
             },
+            carrier_tier: plugged_in_protocol::CarrierTier::from_network_path(&self.network_path()),
             network_path: self.network_path(),
         }
     }

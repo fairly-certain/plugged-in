@@ -10,8 +10,12 @@
 #![forbid(unsafe_code)]
 
 pub mod binding;
+pub mod leg_pair;
 pub mod recovery;
+pub mod relay_clamp;
+pub mod stress;
 pub mod telemetry;
+pub mod three_tier;
 
 mod capture_loop;
 mod config;
@@ -58,7 +62,22 @@ pub use plugged_in_media::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,
     ReceiverVideoCapability, VideoFrame, VideoModeRequest, clamp_negotiated_video_mode,
 };
+pub use leg_pair::{LegPair, LegSession, LegTransport};
+pub use relay_clamp::{RELAYED_MAX_KBPS, RelayClampGovernor};
+pub use stress::{
+    FlightBundleInput, NetemFaultConfig, SessionFlightRecorder, StressController, StressError,
+    StressSnapshot, StressStage, WaterfallRecorder, WaterfallSnapshot,
+    export_flight_recorder_bundle_json,
+};
 pub use telemetry_hub::TelemetryHub;
+pub use three_tier::{ThreeTierSchedule, three_tier_schedule};
+#[cfg(feature = "iroh-wan")]
+pub use three_tier::{
+    IrohTierDial, QuinnTierDial, ThreeTierDial, accept_iroh_tier, accept_quinn_tier,
+    accept_three_tier, dial_three_tier,
+};
+#[cfg(feature = "iroh-wan")]
+pub use plugged_in_transport_iroh as iroh_wan;
 pub use recovery::{
     DEFAULT_FIRST_PICTURE_MAX_RETRIES, DEFAULT_FIRST_PICTURE_RETRY_CADENCE_US,
     FirstPictureAckResult, FirstPictureAction, FirstPictureRecovery, FirstPictureRecoveryConfig,
@@ -84,7 +103,30 @@ pub(crate) const MAGIC_VCFG: [u8; 4] = *b"VCFG";
 /// opt into `FLAG_HAS_EXT_META` (32-byte extended frame metadata). Legacy viewers never send
 /// `EXTM` and continue receiving legacy frames without breakage.
 pub(crate) const MAGIC_EXTM: [u8; 4] = *b"EXTM";
+/// Authorized stress directive datagram (`VO`, viewer -> host): `STRS` + JSON
+/// [`plugged_in_protocol::StressDirective`]. Applied only with the host-side
+/// `diagnostics_stress` / owner permission.
+pub const MAGIC_STRS: [u8; 4] = *b"STRS";
 pub(crate) const MAX_HOLD_US: u32 = 10_000_000;
+
+/// Encode an `STRS` stress directive datagram.
+#[must_use]
+pub fn encode_stress_directive(directive: &plugged_in_protocol::StressDirective) -> Option<Bytes> {
+    let payload = serde_json::to_vec(directive).ok()?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&MAGIC_STRS);
+    out.extend_from_slice(&payload);
+    Some(Bytes::from(out))
+}
+
+/// Decode an `STRS` stress directive datagram (`None` when malformed).
+#[must_use]
+pub fn decode_stress_directive(dgram: &[u8]) -> Option<plugged_in_protocol::StressDirective> {
+    if dgram.len() <= 4 || dgram[..4] != MAGIC_STRS || dgram.len() > 512 {
+        return None;
+    }
+    serde_json::from_slice(&dgram[4..]).ok()
+}
 /// Minimum interval between prompt decoded-frame `VACK` datagrams (12 ms => up to ~60-83 Hz
 /// live ABR feedback cadence, with the 50 ms `ack_tick` acting as the idle fallback timer).
 pub(crate) const PROMPT_VACK_MIN_INTERVAL_US: u64 = 12_000;

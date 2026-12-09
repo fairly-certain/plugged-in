@@ -5,7 +5,8 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use plugged_in_protocol::{
-    DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, is_valid_session_binding_token,
+    DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, IrohSessionEndpoints, RelayFallbackPolicy,
+    is_valid_session_binding_token,
 };
 use plugged_in_transport::{NodeId, PathKind, SessionRole, TransportError};
 use serde::{Deserialize, Serialize};
@@ -34,13 +35,9 @@ pub const LOW_RATE_RELAY_MAX_FPS: u8 = 30;
 ///
 /// `plugged-in-transport-iroh` is strictly sovereign (`Builder::empty()`): traffic to
 /// public `*.relay.iroh.network`, `*.iroh.link`, `*.iroh.network`, or `*.n0.computer`
-/// infrastructure is unconditionally rejected.
-const FORBIDDEN_PUBLIC_N0_DOMAINS: &[&str] = &[
-    "relay.iroh.network",
-    "iroh.network",
-    "iroh.link",
-    "n0.computer",
-];
+/// infrastructure is unconditionally rejected. Shared verbatim with
+/// `plugged-in-protocol` (single source of truth for Seat v2 grant validation).
+pub use plugged_in_protocol::FORBIDDEN_PUBLIC_RELAY_DOMAINS as FORBIDDEN_PUBLIC_N0_DOMAINS;
 
 /// Return the canonical ALPN bytes for a [`SessionRole`].
 #[must_use]
@@ -221,10 +218,7 @@ impl IrohRelayConfig {
 /// Returns `true` if `host` belongs to forbidden public Number 0 / `iroh` infrastructure.
 #[must_use]
 pub fn is_forbidden_public_n0_host(host: &str) -> bool {
-    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    FORBIDDEN_PUBLIC_N0_DOMAINS.iter().any(|suffix| {
-        normalized == *suffix || normalized.ends_with(&format!(".{suffix}"))
-    })
+    plugged_in_protocol::is_forbidden_public_relay_host(host)
 }
 
 fn is_loopback_host(url: &Url) -> bool {
@@ -248,6 +242,9 @@ pub(crate) fn validate_sovereign_relay_url(raw: &str) -> Result<iroh::RelayUrl, 
     if trimmed.is_empty() {
         return Err(TransportError::Config("relay URL must not be empty".into()));
     }
+    // Shared dependency-free protocol blocklist first (identical verdicts across crates).
+    plugged_in_protocol::validate_sovereign_relay_url(trimmed)
+        .map_err(|e| TransportError::Config(format!("relay URL '{trimmed}': {e}")))?;
     let parsed = Url::parse(trimmed)
         .map_err(|e| TransportError::Config(format!("invalid relay URL '{trimmed}': {e}")))?;
     match parsed.scheme() {
@@ -299,6 +296,25 @@ pub enum MediaRelayPolicy {
 }
 
 impl MediaRelayPolicy {
+    /// Map the Seat-level [`RelayFallbackPolicy`] (Locked Decision 3) onto the iroh media gate:
+    /// `CappedRecovery` -> `ExplicitLowRateFallback { 1.5 Mbps, 30 fps }`.
+    #[must_use]
+    pub const fn from_relay_fallback(policy: RelayFallbackPolicy) -> Self {
+        match policy {
+            RelayFallbackPolicy::CappedRecovery => Self::explicit_low_rate_fallback(
+                plugged_in_protocol::RELAYED_MAX_BITRATE_BPS,
+                plugged_in_protocol::RELAYED_MAX_FPS as u8,
+            ),
+            RelayFallbackPolicy::DirectOnlyPause => Self::DirectOnlyPause,
+        }
+    }
+
+    /// `true` when relayed media is admitted under a clamped `CappedRecovery` budget.
+    #[must_use]
+    pub const fn is_capped_recovery(self) -> bool {
+        matches!(self, Self::ExplicitLowRateFallback { .. })
+    }
+
     /// Construct an [`Self::ExplicitLowRateFallback`] clamped to `1–2 Mbps` and `1–30 fps`.
     #[must_use]
     pub const fn explicit_low_rate_fallback(max_bitrate_bps: u32, max_fps: u8) -> Self {
@@ -398,6 +414,41 @@ impl IrohPeerTicket {
             ));
         }
         Ok(())
+    }
+
+    /// Project this ticket onto the Seat v2 `iroh` grant block (token stays out-of-band in
+    /// `session_binding_token` on the offer / grant).
+    #[must_use]
+    pub fn to_session_endpoints(&self, admission_token: Option<String>) -> IrohSessionEndpoints {
+        IrohSessionEndpoints {
+            vo_endpoint_id: self.vo_endpoint_id.to_hex(),
+            vi_endpoint_id: self.vi_endpoint_id.to_hex(),
+            vo_direct_addrs: self.vo_direct_addrs.clone(),
+            vi_direct_addrs: self.vi_direct_addrs.clone(),
+            relay_urls: self.relay_url.iter().cloned().collect(),
+            admission_token,
+        }
+    }
+
+    /// Rebuild a dialable ticket from a validated Seat v2 `iroh` grant block.
+    pub fn from_session_endpoints(
+        endpoints: &IrohSessionEndpoints,
+        session_binding_token: impl Into<String>,
+        expires_at_unix_secs: u64,
+    ) -> Result<Self, TransportError> {
+        endpoints
+            .validate()
+            .map_err(|e| TransportError::Config(format!("iroh grant block: {e}")))?;
+        Ok(Self {
+            version: IROH_TICKET_VERSION,
+            vo_endpoint_id: IrohEndpointId::from_hex(&endpoints.vo_endpoint_id)?,
+            vi_endpoint_id: IrohEndpointId::from_hex(&endpoints.vi_endpoint_id)?,
+            vo_direct_addrs: endpoints.vo_direct_addrs.clone(),
+            vi_direct_addrs: endpoints.vi_direct_addrs.clone(),
+            relay_url: endpoints.relay_urls.first().cloned(),
+            session_binding_token: session_binding_token.into(),
+            expires_at_unix_secs,
+        })
     }
 
     /// Check that all direct addresses on both legs are loopback-only (useful for offline tests).
@@ -535,6 +586,57 @@ mod tests {
                 "expected acceptance for {good:?}"
             );
         }
+    }
+
+    #[test]
+    fn capped_recovery_maps_to_1_5_mbps_30_fps_and_blocklist_is_shared() {
+        assert_eq!(
+            MediaRelayPolicy::from_relay_fallback(RelayFallbackPolicy::CappedRecovery),
+            MediaRelayPolicy::ExplicitLowRateFallback {
+                max_bitrate_bps: 1_500_000,
+                max_fps: 30,
+            }
+        );
+        assert_eq!(
+            MediaRelayPolicy::from_relay_fallback(RelayFallbackPolicy::DirectOnlyPause),
+            MediaRelayPolicy::DirectOnlyPause
+        );
+        for host in ["foo.iroh.network", "n0.computer", "x.iroh.link", "myiroh.network"] {
+            assert_eq!(
+                is_forbidden_public_n0_host(host),
+                plugged_in_protocol::is_forbidden_public_relay_host(host)
+            );
+        }
+    }
+
+    #[test]
+    fn ticket_session_endpoints_roundtrip() {
+        let vo = IrohSecretKey::generate().endpoint_id();
+        let vi = IrohSecretKey::generate().endpoint_id();
+        let addr: SocketAddr = "127.0.0.1:40000".parse().expect("addr");
+        let ticket = IrohPeerTicket {
+            version: IROH_TICKET_VERSION,
+            vo_endpoint_id: vo,
+            vi_endpoint_id: vi,
+            vo_direct_addrs: vec![addr],
+            vi_direct_addrs: vec![addr],
+            relay_url: Some("https://relay.example.org".into()),
+            session_binding_token: "0123456789abcdef0123456789abcdef".into(),
+            expires_at_unix_secs: 200,
+        };
+        let block = ticket.to_session_endpoints(None);
+        assert!(block.validate().is_ok());
+        let back = IrohPeerTicket::from_session_endpoints(
+            &block,
+            ticket.session_binding_token.clone(),
+            200,
+        )
+        .expect("rebuild");
+        assert_eq!(back.vo_endpoint_id, ticket.vo_endpoint_id);
+        assert_eq!(back.vi_endpoint_id, ticket.vi_endpoint_id);
+        let mut n0 = block;
+        n0.relay_urls = vec!["https://use1-1.relay.iroh.network".into()];
+        assert!(IrohPeerTicket::from_session_endpoints(&n0, "0".repeat(32), 200).is_err());
     }
 
     #[test]

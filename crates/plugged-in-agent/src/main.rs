@@ -132,8 +132,20 @@ fn restore_display_mode(context: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("plugged-in-agent [--takeover]");
+        println!("plugged-in-agent [--takeover] [--arm-unattended]");
         println!("Single-owner graphical seat agent for Plugged-In & Somewhere.");
+        println!(
+            "  --arm-unattended  run the one-time interactive capture consent flow while seated \
+             (Linux portal restore tokens for display + virtual) and print JSON status"
+        );
+        return;
+    }
+    if args.iter().any(|a| a == "--arm-unattended") {
+        let report = plugged_in_platform::arm_unattended_sources();
+        println!("{}", report.to_json());
+        if !report.ok {
+            std::process::exit(2);
+        }
         return;
     }
     let takeover = args.iter().any(|a| a == "--takeover");
