@@ -1754,6 +1754,7 @@ impl SeatService {
                         target_bitrate_kbps: None,
                         high_entropy_synthetic: false,
                         vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
+                        receiver_video_capability: None,
                     },
                     prestarted_capture,
                 )

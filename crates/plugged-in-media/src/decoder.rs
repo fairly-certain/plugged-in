@@ -350,6 +350,15 @@ pub fn prewarm_platform_decoder_async() {
                 .spawn(crate::linux::prewarm_vaapi_decoder_plugins);
         });
     }
+    #[cfg(target_os = "android")]
+    {
+        static SPAWNED: std::sync::Once = std::sync::Once::new();
+        SPAWNED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-mc-dec-prewarm".into())
+                .spawn(crate::android::prewarm_hevc_decoder_service);
+        });
+    }
 }
 
 /// Trigger one-shot asynchronous warmup of platform hardware encoder services (macOS

@@ -1,6 +1,6 @@
 //! OS-native socket QoS / WMM queue selection:
-//! - macOS: `SO_NET_SERVICE_TYPE` (`NET_SERVICE_TYPE_VO` / `NET_SERVICE_TYPE_VI`), which
-//!   instructs Apple's Wi-Fi firmware (`AppleBCMWLANCore`) to map into WMM hardware queues
+//! - macOS & iOS/iPadOS: `SO_NET_SERVICE_TYPE` (`NET_SERVICE_TYPE_VO` / `NET_SERVICE_TYPE_VI`),
+//!   which instructs Apple's Wi-Fi firmware (`AppleBCMWLANCore`) to map into WMM hardware queues
 //!   and disable aggressive power-save coalescing.
 //! - Linux & Android: `IP_TOS` (DSCP EF / AF41) + best-effort `SO_PRIORITY` for WMM queue selection.
 
@@ -93,7 +93,7 @@ pub fn tune_udp_buffers(_socket: &UdpSocket, _profile: BufferProfile) -> Granted
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn apply_udp_qos(socket: &UdpSocket, class: TrafficClass) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
@@ -167,7 +167,12 @@ pub fn apply_udp_qos(socket: &UdpSocket, class: TrafficClass) -> std::io::Result
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+)))]
 pub fn apply_udp_qos(_socket: &UdpSocket, _class: TrafficClass) -> std::io::Result<()> {
     Ok(())
 }

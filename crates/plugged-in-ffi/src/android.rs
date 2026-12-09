@@ -2,22 +2,32 @@
 //! the official Android NDK `<jni.h>`, `<android/native_window_jni.h>`, and `<android/log.h>`
 //! C ABIs with zero external JNI crates.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use plugged_in_core::{TouchGestureEngine, TouchPhase, TouchPoint, empty_gesture_event_buf};
+use plugged_in_core::{
+    TouchGestureEngine, TouchMode, TouchPhase, TouchPoint, empty_gesture_event_buf,
+};
 use plugged_in_media::android::{ANativeWindow, AndroidSurfaceDecoderFactory, SendNativeWindow};
-use plugged_in_media::{DecoderFactory, VideoFrame, now_monotonic_us};
+use plugged_in_media::{DecoderFactory, ReceiverVideoCapability, VideoFrame, now_monotonic_us};
+use plugged_in_protocol::{ScreenDialDirection, ViewerSessionGrant};
 use plugged_in_session::{
-    FramePresentation, PeerDirectory, ScreenShareHandle, ScreenShareHost, SessionCommand,
-    SessionConfig, SessionLinkStatus, SessionStats, SessionTransportKind, StaticPeerDirectory,
+    CursorUpdate, FramePresentation, PeerDirectory, PinnedViewerConfig, PinnedViewerTransport,
+    ScreenShareHandle, ScreenShareHost, SessionConfig, SessionLinkStatus, SessionStats,
+    SessionTransportKind, StaticPeerDirectory, TelemetryHub, spawn_pinned_viewer,
 };
 
-use crate::{ProbeStatsSnapshot, link_status_str};
+use crate::{
+    CursorSnapshot, MobileSessionMetaContext, PinnedReadyPayload, ProbeStatsSnapshot,
+    TOUCH_ACTION_POINTER_DOWN, TOUCH_ACTION_POINTER_UP, TOUCH_MODE_TRACKPAD, ViewerSessionBackend,
+    android_keycode_to_hid, link_status_str, make_key_event, make_mouse_button_event,
+    make_pointer_move_event, make_scroll_continuous_event,
+};
 
 /// C `JNIEnv` (`const struct JNINativeInterface*` from `<jni.h>`).
 /// JNI native methods receive `env: *mut JNIEnv` (`JNIEnv*` in C).
@@ -28,6 +38,57 @@ pub type JString = JObject;
 pub type JInt = i32;
 pub type JLong = i64;
 pub type JFloat = f32;
+pub type JBoolean = u8;
+
+struct VsyncNotify {
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+}
+
+impl VsyncNotify {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn signal_frame(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.0 = true;
+            self.cv.notify_one();
+        }
+    }
+
+    fn stop(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_pending(&self) -> bool {
+        let Ok(mut g) = self.state.lock() else {
+            return false;
+        };
+        while !g.0 && !g.1 {
+            match self.cv.wait(g) {
+                Ok(next) => g = next,
+                Err(_) => return false,
+            }
+        }
+        if g.1 {
+            return false;
+        }
+        g.0 = false;
+        true
+    }
+}
+
+fn vsync_registry() -> &'static Mutex<HashMap<JLong, Arc<VsyncNotify>>> {
+    static REG: OnceLock<Mutex<HashMap<JLong, Arc<VsyncNotify>>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Verified 0-based vtable slot indices in `struct JNINativeInterface` (`<jni.h>`).
 const JNI_IDX_NEW_STRING_UTF: usize = 167;
@@ -129,10 +190,6 @@ unsafe fn rust_str_to_jstring(env: *mut JNIEnv, text: &str) -> JString {
 
 const MAX_PENDING_VSYNC_FRAMES: usize = 256;
 
-/// Android `MotionEvent.ACTION_POINTER_DOWN` / `ACTION_POINTER_UP`.
-const TOUCH_ACTION_POINTER_DOWN: i32 = 5;
-const TOUCH_ACTION_POINTER_UP: i32 = 6;
-
 /// Map an Android `Choreographer` `frameTimeNanos` (`CLOCK_MONOTONIC` boot-origin nanoseconds)
 /// into the process-origin [`now_monotonic_us`] clock domain.
 fn android_monotonic_ns_to_session_us(frame_time_ns: i64) -> u64 {
@@ -170,11 +227,17 @@ struct ProbeState {
 }
 
 impl ProbeState {
-    fn new(listen_port: u16, dial_host: Option<String>, surface_attached: bool) -> Self {
+    fn new(
+        listen_port: u16,
+        dial_host: Option<String>,
+        surface_attached: bool,
+        pinned: bool,
+    ) -> Self {
         let mut snapshot = ProbeStatsSnapshot {
             listen_port,
             dial_host,
             surface_attached,
+            pinned,
             ..ProbeStatsSnapshot::default()
         };
         snapshot.backend = if surface_attached {
@@ -195,6 +258,10 @@ struct ProbeHost {
     state: Arc<Mutex<ProbeState>>,
     decoder_factory: Arc<AndroidSurfaceDecoderFactory>,
     pending_vsync_frames: Arc<Mutex<VecDeque<(u32, u64)>>>,
+    vsync_notify: Arc<VsyncNotify>,
+    cursor_packed: Arc<AtomicU64>,
+    connected_us: Arc<AtomicU64>,
+    first_frame_us: Arc<AtomicU64>,
 }
 
 impl ScreenShareHost for ProbeHost {
@@ -212,12 +279,19 @@ impl ScreenShareHost for ProbeHost {
         _decode_done_us: u64,
     ) {
         let render_us = now_monotonic_us();
+        let _ = self.first_frame_us.compare_exchange(
+            0,
+            render_us,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
         if let Ok(mut pending) = self.pending_vsync_frames.lock() {
             if pending.len() >= MAX_PENDING_VSYNC_FRAMES {
                 let _ = pending.pop_front();
             }
             pending.push_back((frame_id, render_us));
         }
+        self.vsync_notify.signal_frame();
         if let Ok(mut st) = self.state.lock() {
             st.snapshot.last_frame_id = frame_id;
             st.snapshot.width = width;
@@ -243,6 +317,12 @@ impl ScreenShareHost for ProbeHost {
     }
 
     fn on_peer_connected(&self, peer_addr: SocketAddr) {
+        let _ = self.connected_us.compare_exchange(
+            0,
+            now_monotonic_us(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
         log_android(ANDROID_LOG_INFO, &format!("peer connected: {peer_addr}"));
         if let Ok(mut st) = self.state.lock() {
             st.snapshot.peer_addr = Some(peer_addr.to_string());
@@ -301,6 +381,16 @@ impl ScreenShareHost for ProbeHost {
         }
     }
 
+    fn on_cursor(&self, cursor: CursorUpdate) {
+        let snap = CursorSnapshot::from_update(cursor);
+        self.cursor_packed
+            .store(CursorSnapshot::pack_u64(cursor), Ordering::Release);
+        self.vsync_notify.signal_frame();
+        if let Ok(mut st) = self.state.lock() {
+            st.snapshot.cursor = Some(snap);
+        }
+    }
+
     fn on_drop_event(
         &self,
         stage: &'static str,
@@ -320,11 +410,21 @@ impl ScreenShareHost for ProbeHost {
     }
 }
 
+struct PreparedAndroidPinnedViewer {
+    transport: PinnedViewerTransport,
+    ready_json: String,
+}
+
 struct AndroidViewerHandle {
-    session: ScreenShareHandle,
+    session: Option<ViewerSessionBackend>,
     decoder_factory: Arc<AndroidSurfaceDecoderFactory>,
     state: Arc<Mutex<ProbeState>>,
     pending_vsync_frames: Arc<Mutex<VecDeque<(u32, u64)>>>,
+    cursor_packed: Arc<AtomicU64>,
+    input_seq: AtomicU64,
+    connected_us: Arc<AtomicU64>,
+    first_frame_us: Arc<AtomicU64>,
+    meta_ctx: Option<MobileSessionMetaContext>,
     default_flight_path: Option<PathBuf>,
 }
 
@@ -338,8 +438,235 @@ fn parse_dial_addr(raw: &str, default_port: u16) -> Result<SocketAddr, String> {
     Err(format!("invalid dial_host '{raw}'"))
 }
 
-/// Start a live `plugged-in-session` Android viewer with hardware `AMediaCodec` decoding onto
-/// the supplied Android `Surface` (`ANativeWindow`).
+/// Bind dual-channel (`VO` + `VI`) Seat v2 mutually-pinned viewer endpoints in `ViewerDialsHost`
+/// mode and return an opaque prepared handle. Query the `PINNED_READY` JSON via
+/// `nativeGetPreparedReadyJson(handle)`.
+///
+/// # Safety
+/// Called by the JVM via JNI for `dev.pluggedin.probe.NativeBridge.nativePreparePinnedViewer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativePreparePinnedViewer(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+) -> JLong {
+    // Overlap Android `AMediaCodec` / Qualcomm Codec2 HAL warm-up with QUIC setup.
+    plugged_in_media::prewarm_platform_decoder_async();
+    let (transport, advert) = match PinnedViewerTransport::bind_for_direction(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        ScreenDialDirection::ViewerDialsHost,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            log_android(
+                ANDROID_LOG_ERROR,
+                &format!("prepare_pinned_viewer bind failed: {e}"),
+            );
+            return 0;
+        }
+    };
+    let payload = PinnedReadyPayload::viewer_from_advertisement(&advert);
+    let Ok(ready_json) = serde_json::to_string(&payload) else {
+        return 0;
+    };
+    log_android(ANDROID_LOG_INFO, &format!("PINNED_READY {ready_json}"));
+    let prepared = Box::new(PreparedAndroidPinnedViewer {
+        transport,
+        ready_json,
+    });
+    Box::into_raw(prepared) as JLong
+}
+
+/// Return the `PINNED_READY` JSON string for a prepared handle returned by
+/// `nativePreparePinnedViewer`.
+///
+/// # Safety
+/// `prepared_handle` must be `0` or a live pointer returned by `nativePreparePinnedViewer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeGetPreparedReadyJson(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    prepared_handle: JLong,
+) -> JString {
+    if prepared_handle == 0 {
+        // SAFETY: `env` is a valid JNI environment pointer supplied by the JVM.
+        return unsafe { rust_str_to_jstring(env, "") };
+    }
+    // SAFETY: Caller guarantees `prepared_handle` is a live `PreparedAndroidPinnedViewer`.
+    let prepared = unsafe { &*(prepared_handle as *const PreparedAndroidPinnedViewer) };
+    // SAFETY: `env` is a valid JNI environment pointer supplied by the JVM.
+    unsafe { rust_str_to_jstring(env, &prepared.ready_json) }
+}
+
+/// Cancel and free a prepared pinned viewer handle without starting a session.
+///
+/// # Safety
+/// `prepared_handle` must be `0` or a live pointer returned by `nativePreparePinnedViewer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeCancelPreparedPinnedViewer(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    prepared_handle: JLong,
+) {
+    if prepared_handle == 0 {
+        return;
+    }
+    // SAFETY: Reclaims `Box<PreparedAndroidPinnedViewer>` exactly once.
+    unsafe { drop(Box::from_raw(prepared_handle as *mut PreparedAndroidPinnedViewer)) };
+}
+
+/// Consume `prepared_handle`, parse `grant_json` (`ViewerSessionGrant`), and spawn a Seat v2
+/// dual-channel mutually-pinned viewer (`spawn_pinned_viewer`) with zero-copy `AMediaCodec` ->
+/// `ANativeWindow` hardware decode.
+///
+/// # Safety
+/// Called by the JVM via JNI for `dev.pluggedin.probe.NativeBridge.nativeStartPinnedViewer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStartPinnedViewer(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    prepared_handle: JLong,
+    surface: JObject,
+    grant_json: JString,
+    trace_path: JString,
+    flight_path: JString,
+) -> JLong {
+    if prepared_handle == 0 {
+        return 0;
+    }
+    // SAFETY: Caller transfers ownership of `PreparedAndroidPinnedViewer` to this call.
+    let prepared = unsafe { Box::from_raw(prepared_handle as *mut PreparedAndroidPinnedViewer) };
+
+    // SAFETY: `env` and JNI string arguments are supplied by the JVM on this thread.
+    let Some(grant_str) = (unsafe { jstring_to_option(env, grant_json) }) else {
+        log_android(ANDROID_LOG_ERROR, "start_pinned_viewer: empty grant_json");
+        return 0;
+    };
+    // SAFETY: `env` and `trace_path` are supplied by the JVM on this thread.
+    let trace_str = unsafe { jstring_to_option(env, trace_path) };
+    // SAFETY: `env` and `flight_path` are supplied by the JVM on this thread.
+    let flight_str = unsafe { jstring_to_option(env, flight_path) };
+
+    let grant = match serde_json::from_str::<ViewerSessionGrant>(&grant_str) {
+        Ok(g) => g,
+        Err(e) => {
+            log_android(
+                ANDROID_LOG_ERROR,
+                &format!("start_pinned_viewer: invalid grant JSON: {e}"),
+            );
+            return 0;
+        }
+    };
+
+    let meta_ctx = MobileSessionMetaContext::from_grant("android", &grant);
+    let dial_hint = grant
+        .control_candidates
+        .first()
+        .map(|c| c.addr.to_string());
+    let listen_port = prepared
+        .transport
+        .peers()
+        .0
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(0);
+
+    let window = if !env.is_null() && !surface.is_null() {
+        // SAFETY: `ANativeWindow_fromSurface` acquires a reference on the returned
+        // `ANativeWindow*`, which `SendNativeWindow::from_retained_raw` adopts and releases on drop.
+        let raw_win = unsafe { ANativeWindow_fromSurface(env, surface) };
+        // SAFETY: `raw_win` is either null or newly acquired by `ANativeWindow_fromSurface`.
+        unsafe { SendNativeWindow::from_retained_raw(raw_win) }
+    } else {
+        None
+    };
+
+    let surface_attached = window.is_some();
+    let decoder_factory = Arc::new(AndroidSurfaceDecoderFactory::new(window));
+    let state = Arc::new(Mutex::new(ProbeState::new(
+        listen_port,
+        dial_hint,
+        surface_attached,
+        true,
+    )));
+
+    let mut cfg = match PinnedViewerConfig::from_grant(&grant, prepared.transport) {
+        Ok(c) => c,
+        Err(e) => {
+            log_android(
+                ANDROID_LOG_ERROR,
+                &format!("start_pinned_viewer: PinnedViewerConfig::from_grant failed: {e}"),
+            );
+            return 0;
+        }
+    };
+
+    let telemetry = match trace_str {
+        Some(ref tp) => match TelemetryHub::with_trace_out(&PathBuf::from(tp)) {
+            Ok(hub) => Arc::new(hub),
+            Err(e) => {
+                log_android(ANDROID_LOG_WARN, &format!("trace open failed: {e}"));
+                Arc::new(TelemetryHub::in_memory())
+            }
+        },
+        None => Arc::new(TelemetryHub::in_memory()),
+    };
+
+    cfg = cfg
+        .with_decoder_factory(Arc::clone(&decoder_factory) as Arc<dyn DecoderFactory>)
+        .with_telemetry(Arc::clone(&telemetry));
+
+    let pending_vsync_frames = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+    let vsync_notify = Arc::new(VsyncNotify::new());
+    let cursor_packed = Arc::new(AtomicU64::new(0));
+    let connected_us = Arc::new(AtomicU64::new(0));
+    let first_frame_us = Arc::new(AtomicU64::new(0));
+    let probe_host = Arc::new(ProbeHost {
+        state: Arc::clone(&state),
+        decoder_factory: Arc::clone(&decoder_factory),
+        pending_vsync_frames: Arc::clone(&pending_vsync_frames),
+        vsync_notify: Arc::clone(&vsync_notify),
+        cursor_packed: Arc::clone(&cursor_packed),
+        connected_us: Arc::clone(&connected_us),
+        first_frame_us: Arc::clone(&first_frame_us),
+    });
+
+    plugged_in_media::prewarm_platform_decoder_async();
+
+    log_android(
+        ANDROID_LOG_INFO,
+        &format!(
+            "starting Seat v2 pinned Android viewer: sid={} surface={} trace={:?}",
+            grant.session_id, surface_attached, trace_str
+        ),
+    );
+
+    let pinned_handle = spawn_pinned_viewer(cfg, probe_host);
+
+    let handle = Box::new(AndroidViewerHandle {
+        session: Some(ViewerSessionBackend::Pinned {
+            handle: pinned_handle,
+            telemetry,
+        }),
+        decoder_factory,
+        state,
+        pending_vsync_frames,
+        cursor_packed,
+        input_seq: AtomicU64::new(0),
+        connected_us,
+        first_frame_us,
+        meta_ctx: Some(meta_ctx),
+        default_flight_path: flight_str.map(PathBuf::from),
+    });
+
+    let raw_id = Box::into_raw(handle) as JLong;
+    if let Ok(mut reg) = vsync_registry().lock() {
+        reg.insert(raw_id, vsync_notify);
+    }
+    raw_id
+}
+
+/// Start a legacy unpinned `plugged-in-session` Android viewer with hardware `AMediaCodec`
+/// decoding onto the supplied Android `Surface` (`ANativeWindow`).
 ///
 /// # Safety
 /// Called by the JVM via JNI for `dev.pluggedin.probe.NativeBridge.nativeStartViewer`.
@@ -382,12 +709,14 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStartViewer
         port,
         dial_str.clone(),
         surface_attached,
+        false,
     )));
 
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
     let mut cfg = SessionConfig::new(listen_addr)
         .with_decoder_factory(Arc::clone(&decoder_factory) as Arc<dyn DecoderFactory>)
-        .with_peer_directory(Arc::new(StaticPeerDirectory::default()) as Arc<dyn PeerDirectory>);
+        .with_peer_directory(Arc::new(StaticPeerDirectory::default()) as Arc<dyn PeerDirectory>)
+        .with_receiver_video_capability(ReceiverVideoCapability::hevc_1080p60());
     cfg.use_noop_injector = true;
 
     if let Some(ref dial) = dial_str {
@@ -409,11 +738,21 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStartViewer
     }
 
     let pending_vsync_frames = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+    let vsync_notify = Arc::new(VsyncNotify::new());
+    let cursor_packed = Arc::new(AtomicU64::new(0));
+    let connected_us = Arc::new(AtomicU64::new(0));
+    let first_frame_us = Arc::new(AtomicU64::new(0));
     let probe_host = Arc::new(ProbeHost {
         state: Arc::clone(&state),
         decoder_factory: Arc::clone(&decoder_factory),
         pending_vsync_frames: Arc::clone(&pending_vsync_frames),
+        vsync_notify: Arc::clone(&vsync_notify),
+        cursor_packed: Arc::clone(&cursor_packed),
+        connected_us: Arc::clone(&connected_us),
+        first_frame_us: Arc::clone(&first_frame_us),
     });
+
+    plugged_in_media::prewarm_platform_decoder_async();
 
     log_android(
         ANDROID_LOG_INFO,
@@ -426,21 +765,30 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStartViewer
     let session = ScreenShareHandle::spawn(cfg, probe_host);
 
     let handle = Box::new(AndroidViewerHandle {
-        session,
+        session: Some(ViewerSessionBackend::Legacy(session)),
         decoder_factory,
         state,
         pending_vsync_frames,
+        cursor_packed,
+        input_seq: AtomicU64::new(0),
+        connected_us,
+        first_frame_us,
+        meta_ctx: None,
         default_flight_path: flight_str.map(PathBuf::from),
     });
 
-    Box::into_raw(handle) as JLong
+    let raw_id = Box::into_raw(handle) as JLong;
+    if let Ok(mut reg) = vsync_registry().lock() {
+        reg.insert(raw_id, vsync_notify);
+    }
+    raw_id
 }
 
 /// Swap or clear the active Android `Surface` (`ANativeWindow`) attached to the hardware decoder.
 ///
 /// # Safety
-/// `handle` must be `0` or a live pointer returned by `nativeStartViewer` not yet freed by
-/// `nativeStopViewer`.
+/// `handle` must be `0` or a live pointer returned by `nativeStartViewer` or
+/// `nativeStartPinnedViewer` not yet freed by `nativeStopViewer`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeUpdateSurface(
     env: *mut JNIEnv,
@@ -485,7 +833,8 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeUpdateSurfa
 /// from Android `CLOCK_MONOTONIC`) for all surface-rendered frames awaiting vsync confirmation.
 ///
 /// # Safety
-/// `handle` must be `0` or a live pointer returned by `nativeStartViewer`.
+/// `handle` must be `0` or a live pointer returned by `nativeStartViewer` /
+/// `nativeStartPinnedViewer`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeNotifyVsync(
     _env: *mut JNIEnv,
@@ -499,6 +848,9 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeNotifyVsync
     }
     // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
     let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
 
     let drained: VecDeque<(u32, u64)> = viewer
         .pending_vsync_frames
@@ -513,14 +865,14 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeNotifyVsync
 
     let vsync_us = android_monotonic_ns_to_session_us(frame_time_ns);
     if drained.is_empty() {
-        viewer.session.frame_presented(last_frame_id as u32, vsync_us);
+        session.frame_presented(last_frame_id as u32, vsync_us);
         return;
     }
 
     for (fid, render_us) in drained {
         // Clamp only if `frameTimeNanos` slightly precedes `render_us` due to vsync phase.
         let present_ts_us = vsync_us.max(render_us);
-        viewer.session.frame_presented(fid, present_ts_us);
+        session.frame_presented(fid, present_ts_us);
     }
 }
 
@@ -532,7 +884,8 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeNotifyVsync
 /// single-pointer callers passing raw `MotionEvent.getActionMasked()` with pointer_id 0).
 ///
 /// # Safety
-/// `handle` must be `0` or a live pointer returned by `nativeStartViewer`.
+/// `handle` must be `0` or a live pointer returned by `nativeStartViewer` /
+/// `nativeStartPinnedViewer`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendTouch(
     _env: *mut JNIEnv,
@@ -558,6 +911,9 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendTouch(
 
     // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
     let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
     let event_ts_us = if ts_us > 0 {
         ts_us as u64
     } else {
@@ -570,20 +926,195 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendTouch(
         .lock()
         .ok()
         .map(|mut st| {
-            st.gesture
-                .process_touch(TouchPoint::new(pointer_id, norm_x, norm_y), phase, event_ts_us, &mut events)
+            st.gesture.process_touch(
+                TouchPoint::new(pointer_id, norm_x, norm_y),
+                phase,
+                event_ts_us,
+                &mut events,
+            )
         })
         .unwrap_or(0);
 
     for ev in &events[..count] {
-        viewer.session.send(SessionCommand::ForwardInput(*ev));
+        session.forward_input(*ev);
     }
+}
+
+/// Switch Android touch gesture mode (`0 = Direct`, `1 = Trackpad`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSetTouchMode(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    mode: JInt,
+) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let target = if mode == TOUCH_MODE_TRACKPAD {
+        TouchMode::Trackpad
+    } else {
+        TouchMode::Direct
+    };
+    if let Ok(mut st) = viewer.state.lock() {
+        st.gesture.set_mode(target);
+    }
+}
+
+/// Forward a direct normalized pointer move (mouse or stylus hover).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendPointerMove(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    norm_x: JFloat,
+    norm_y: JFloat,
+    ts_us: JLong,
+) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
+    let event_ts_us = if ts_us > 0 { ts_us as u64 } else { now_monotonic_us() };
+    session.forward_input(make_pointer_move_event(
+        &viewer.input_seq,
+        norm_x,
+        norm_y,
+        event_ts_us,
+    ));
+}
+
+/// Forward a mouse/stylus button press or release (`0=left`, `1=right`, `2=middle`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendMouseButton(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    button: JInt,
+    pressed: JBoolean,
+    ts_us: JLong,
+) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
+    let event_ts_us = if ts_us > 0 { ts_us as u64 } else { now_monotonic_us() };
+    session.forward_input(make_mouse_button_event(
+        &viewer.input_seq,
+        button.clamp(0, 15) as u16,
+        pressed != 0,
+        event_ts_us,
+    ));
+}
+
+/// Forward a continuous pixel-precision scroll event (mouse wheel / trackpad scroll).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendScroll(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    dx_px: JFloat,
+    dy_px: JFloat,
+    phase: JInt,
+    ts_us: JLong,
+) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
+    let event_ts_us = if ts_us > 0 { ts_us as u64 } else { now_monotonic_us() };
+    session.forward_input(make_scroll_continuous_event(
+        &viewer.input_seq,
+        dx_px,
+        dy_px,
+        phase,
+        event_ts_us,
+    ));
+}
+
+/// Forward a hardware keyboard `KeyEvent` (`androidKeyCode` -> USB HID Usage Page `0x07`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendKey(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    android_keycode: JInt,
+    pressed: JBoolean,
+    ts_us: JLong,
+) -> JBoolean {
+    if handle == 0 {
+        return 0;
+    }
+    let Some(hid) = android_keycode_to_hid(android_keycode) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(ref session) = viewer.session else {
+        return 0;
+    };
+    let event_ts_us = if ts_us > 0 { ts_us as u64 } else { now_monotonic_us() };
+    session.forward_input(make_key_event(
+        &viewer.input_seq,
+        hid,
+        pressed != 0,
+        event_ts_us,
+    ));
+    1
+}
+
+/// Lock-free 64-bit packed separated `PICR` cursor snapshot for 120 Hz `CursorOverlayView` updates.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeGetPackedCursor(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JLong {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    viewer.cursor_packed.load(Ordering::Acquire) as JLong
 }
 
 /// Freeze and dump the always-on ~1 MiB `rtrb` flight-recorder ring to `path`.
 ///
 /// # Safety
-/// `handle` must be `0` or a live pointer returned by `nativeStartViewer`.
+/// `handle` must be `0` or a live pointer returned by `nativeStartViewer` /
+/// `nativeStartPinnedViewer`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeDumpFlightRecorder(
     env: *mut JNIEnv,
@@ -597,6 +1128,9 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeDumpFlightR
     }
     // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
     let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
     // SAFETY: `env` and JNI string args are valid on this thread.
     let path_opt = unsafe { jstring_to_option(env, path) }
         .map(PathBuf::from)
@@ -613,14 +1147,15 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeDumpFlightR
                 out_path.display()
             ),
         );
-        viewer.session.dump_flight_recorder(out_path, reason_str);
+        session.dump_flight_recorder(out_path, reason_str);
     }
 }
 
 /// Return the latest live viewer stats snapshot serialized as a JSON string.
 ///
 /// # Safety
-/// `handle` must be `0` or a live pointer returned by `nativeStartViewer`.
+/// `handle` must be `0` or a live pointer returned by `nativeStartViewer` /
+/// `nativeStartPinnedViewer`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeGetStatsJson(
     env: *mut JNIEnv,
@@ -644,11 +1179,38 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeGetStatsJso
     unsafe { rust_str_to_jstring(env, &json) }
 }
 
-/// Shut down the live Android viewer session and free the boxed native handle.
+/// Block until at least one hardware-decoded frame has rendered to the Android surface and needs
+/// an on-demand `Choreographer` vsync callback, or return `false` (`0`) when `handle` stops.
+///
+/// Memory-safe even if called concurrently with `nativeStopViewer` (looks up an `Arc<VsyncNotify>`
+/// from the synchronized registry without dereferencing the raw handle pointer).
 ///
 /// # Safety
-/// `handle` must be `0` or a live pointer returned by `nativeStartViewer` that is not used again
-/// after this call.
+/// Called by the JVM via JNI for `dev.pluggedin.probe.NativeBridge.nativeWaitPendingVsync`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeWaitPendingVsync(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JBoolean {
+    if handle == 0 {
+        return 0;
+    }
+    let notify = vsync_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| reg.get(&handle).cloned());
+    match notify {
+        Some(n) => u8::from(n.wait_pending()),
+        None => 0,
+    }
+}
+
+/// Shut down the live Android viewer session, emit final `SessionMeta` + flush traces (when
+/// running in Seat v2 pinned mode), and free the boxed native handle.
+///
+/// # Safety
+/// `handle` must be `0` or a live pointer that is not used again after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStopViewer(
     _env: *mut JNIEnv,
@@ -659,10 +1221,44 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStopViewer(
         return;
     }
     log_android(ANDROID_LOG_INFO, "stopping Android viewer handle");
-    // SAFETY: Reconstructs the `Box<AndroidViewerHandle>` originally created by
-    // `nativeStartViewer` via `Box::into_raw`, shutting down and freeing it exactly once.
-    let viewer = unsafe { Box::from_raw(handle as *mut AndroidViewerHandle) };
+    if let Ok(mut reg) = vsync_registry().lock()
+        && let Some(notify) = reg.remove(&handle)
+    {
+        notify.stop();
+    }
+    // SAFETY: Reconstructs the `Box<AndroidViewerHandle>` allocated on start, shutting down,
+    // joining the viewer thread, flushing telemetry, and freeing it exactly once.
+    let mut viewer = unsafe { Box::from_raw(handle as *mut AndroidViewerHandle) };
     viewer.decoder_factory.set_window(None);
-    viewer.session.shutdown();
+
+    let telemetry = viewer
+        .session
+        .as_ref()
+        .and_then(|s| s.pinned_telemetry().cloned());
+    if let Some(session) = viewer.session.take() {
+        session.shutdown();
+        drop(session);
+    }
+
+    if let (Some(hub), Some(meta_ctx)) = (telemetry, viewer.meta_ctx.as_ref()) {
+        let (width, height) = viewer
+            .state
+            .lock()
+            .ok()
+            .map(|st| (st.snapshot.width, st.snapshot.height))
+            .unwrap_or((1920, 1080));
+        meta_ctx.emit_to_hub(
+            &hub,
+            width,
+            height,
+            viewer.connected_us.load(Ordering::Acquire),
+            viewer.first_frame_us.load(Ordering::Acquire),
+            "nominal",
+        );
+        if let Some(ref flight_path) = viewer.default_flight_path {
+            let _ = hub.dump_flight_recorder(flight_path, "android_session_stop");
+        }
+        drop(hub);
+    }
     drop(viewer);
 }

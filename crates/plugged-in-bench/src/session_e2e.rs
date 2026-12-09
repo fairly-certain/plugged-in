@@ -220,6 +220,8 @@ pub struct SessionE2eConfig {
     /// Optional runtime override for macOS VideoToolbox `DataRateLimits` headroom multiplier
     /// (`--vt-data-rate-limit-mult <off|1.25|1.5|1.75|2.0>`).
     pub vt_data_rate_limits_mode: VtDataRateLimitsMode,
+    /// Optional mobile/receiver capability ceiling (`--receiver-cap <1080p60|4k120>`).
+    pub receiver_video_capability: Option<plugged_in_media::ReceiverVideoCapability>,
 }
 
 fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str, hint: &str) -> Result<&'a str, String> {
@@ -273,6 +275,7 @@ impl SessionE2eConfig {
             bitrate_kbps: None,
             high_entropy_synthetic: false,
             vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
+            receiver_video_capability: None,
         }
     }
 
@@ -515,6 +518,19 @@ impl SessionE2eConfig {
                         }
                         VtDataRateLimitsMode::Multiplier(parsed)
                     };
+                }
+                "--receiver-cap" => {
+                    let val = take_value(args, &mut i, "--receiver-cap", "1080p60|4k60|4k120")?;
+                    cfg.receiver_video_capability = Some(match val.to_ascii_lowercase().as_str() {
+                        "1080p60" | "mobile" => plugged_in_media::ReceiverVideoCapability::hevc_1080p60(),
+                        "4k60" => plugged_in_media::ReceiverVideoCapability::hevc_4k60(),
+                        "4k120" => plugged_in_media::ReceiverVideoCapability::hevc_4k120(),
+                        other => {
+                            return Err(format!(
+                                "invalid --receiver-cap '{other}' (expected 1080p60, 4k60, or 4k120)"
+                            ));
+                        }
+                    });
                 }
                 other => {
                     return Err(format!("unknown flag '{other}'\n{USAGE}"));
@@ -1844,6 +1860,7 @@ fn pinned_host_config(
         target_bitrate_kbps,
         high_entropy_synthetic,
         vt_data_rate_limits_mode,
+        receiver_video_capability: None,
     }
 }
 
@@ -2425,20 +2442,24 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     let tele = open_trace_hub(cfg.trace_out.as_deref())?;
     let stats = Arc::new(PinnedHostStats::new());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut host_cfg = pinned_host_config(
+        cs,
+        ms,
+        cfg.source,
+        cfg.source == HostSourceMode::Synthetic,
+        Arc::clone(&tele),
+        shutdown_rx,
+        Arc::clone(&stats),
+        cfg.bulk_workload_config(),
+        cfg.bitrate_kbps,
+        cfg.high_entropy_synthetic,
+        cfg.vt_data_rate_limits_mode,
+    );
+    if let Some(cap) = cfg.receiver_video_capability {
+        host_cfg = host_cfg.with_receiver_video_capability(cap);
+    }
     let task = rt.spawn(run_pinned_host_streamer_prestarted(
-        pinned_host_config(
-            cs,
-            ms,
-            cfg.source,
-            cfg.source == HostSourceMode::Synthetic,
-            Arc::clone(&tele),
-            shutdown_rx,
-            Arc::clone(&stats),
-            cfg.bulk_workload_config(),
-            cfg.bitrate_kbps,
-            cfg.high_entropy_synthetic,
-            cfg.vt_data_rate_limits_mode,
-        ),
+        host_cfg,
         prestarted_capture,
     ));
 

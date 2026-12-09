@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, A
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use plugged_in_media::{EncodedFrame, now_monotonic_us};
+use plugged_in_media::{EncodedFrame, ReceiverVideoCapability, now_monotonic_us};
 use plugged_in_platform::{
     DisplaySleepAssertionGuard, HostCursorSampler, InputInjector, ModifierPolicy,
     NetworkCoordinator, NoopInjector, PhysicalWakePolicy, PowerCoordinator, PowerEvent,
@@ -352,6 +352,9 @@ pub struct PinnedHostConfig {
     pub high_entropy_synthetic: bool,
     /// Optional per-session override for macOS VideoToolbox `kVTCompressionPropertyKey_DataRateLimits`.
     pub vt_data_rate_limits_mode: VtDataRateLimitsMode,
+    /// Optional receiver hardware decoder ceiling (e.g. `ReceiverVideoCapability::hevc_1080p60()`
+    /// for mobile SoCs such as Qualcomm SM6375 with a hard `1920x1088` HEVC ceiling).
+    pub receiver_video_capability: Option<ReceiverVideoCapability>,
 }
 
 impl PinnedHostConfig {
@@ -395,6 +398,13 @@ impl PinnedHostConfig {
     #[must_use]
     pub fn with_bulk_workload(mut self, workload: PinnedBulkWorkloadConfig) -> Self {
         self.bulk_workload = Some(workload);
+        self
+    }
+
+    /// Clamp host capture/encode resolution to `capability` (e.g. `1920x1080` for mobile viewers).
+    #[must_use]
+    pub fn with_receiver_video_capability(mut self, capability: ReceiverVideoCapability) -> Self {
+        self.receiver_video_capability = Some(capability);
         self
     }
 }
@@ -1137,6 +1147,7 @@ pub async fn run_pinned_host_streamer_prestarted(
     let max_kbps = cfg.target_bitrate_kbps.map_or(35_000, |k| k.clamp(750, 120_000));
     let high_entropy_synthetic = cfg.high_entropy_synthetic;
     let vt_data_rate_limits_mode = cfg.vt_data_rate_limits_mode;
+    let receiver_video_capability = cfg.receiver_video_capability.unwrap_or_default();
     let abr = Arc::new(std::sync::Mutex::new(GenerationFencedAbrGate::new(
         stream_generation,
         initial_kbps,
@@ -1519,6 +1530,7 @@ pub async fn run_pinned_host_streamer_prestarted(
                 initial_kbps,
                 high_entropy_synthetic,
                 vt_data_rate_limits_mode,
+                receiver_video_capability,
                 prestarted_capture,
             ) {
                 let _ = err_tx.send(err);

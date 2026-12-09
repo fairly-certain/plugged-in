@@ -1,23 +1,36 @@
 //! Clean-room Apple iPadOS/iOS C FFI bridge for `CAMetalLayer` / `IOSurface` zero-copy video
-//! presentation and `plugged-in-session` viewer lifecycle management.
+//! presentation and `plugged-in-session` (legacy unpinned + Seat v2 mutually-pinned) viewer
+//! lifecycle management.
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use plugged_in_core::{
+    TouchGestureEngine, TouchMode, TouchPhase, TouchPoint, empty_gesture_event_buf,
+};
 use plugged_in_media::apple::ca_media_time_to_monotonic_us;
 use plugged_in_media::{
-    DecoderFactory, FrameBacking, NativeDecoderFactory, VideoFrame, now_monotonic_us,
+    DecoderFactory, FrameBacking, NativeDecoderFactory, ReceiverVideoCapability, VideoFrame,
+    now_monotonic_us,
 };
+use plugged_in_protocol::{ScreenDialDirection, ViewerSessionGrant};
+use plugged_in_session::telemetry::TraceRole;
 use plugged_in_session::{
-    FramePresentation, PeerDirectory, ScreenShareHandle, ScreenShareHost, SessionCommand,
-    SessionConfig, SessionLinkStatus, SessionStats, SessionTransportKind, StaticPeerDirectory,
+    CursorUpdate, FramePresentation, PeerDirectory, PinnedViewerConfig, PinnedViewerTransport,
+    ScreenShareHandle, ScreenShareHost, SessionConfig, SessionLinkStatus, SessionStats,
+    SessionTransportKind, StaticPeerDirectory, TelemetryHub, spawn_pinned_viewer,
 };
 
-use crate::{ProbeStatsSnapshot, link_status_str, touch_to_input_events};
+use crate::{
+    CursorSnapshot, MobileSessionMetaContext, PinnedReadyPayload, ProbeStatsSnapshot,
+    TOUCH_ACTION_POINTER_DOWN, TOUCH_ACTION_POINTER_UP, TOUCH_MODE_TRACKPAD, ViewerSessionBackend,
+    link_status_str, make_key_event, make_mouse_button_event, make_pointer_move_event,
+    make_scroll_continuous_event,
+};
 
 /// C callback invoked from the session decode thread whenever a new hardware-decoded video frame
 /// is ready for zero-copy Metal presentation.
@@ -33,29 +46,54 @@ pub type IosFrameCallback = extern "C" fn(
     iosurface_retained: *mut c_void,
 );
 
+/// C callback invoked from the `VO` control leg whenever a separated `PICR` cursor update arrives.
+/// Respects `CursorOwner::picr_renders_overlay()`: `visible` is `0` when the cursor is embedded
+/// in video or hidden.
+pub type IosCursorCallback = extern "C" fn(
+    ctx: *mut c_void,
+    visible: u8,
+    norm_x: f32,
+    norm_y: f32,
+    shape_kind: u16,
+    hotspot_x: f32,
+    hotspot_y: f32,
+    scale: f32,
+);
+
 /// Opaque callback context pointer passed by Swift/C caller.
 struct SendCtx(*mut c_void);
 
-// SAFETY: The caller of `plugged_in_ios_start_viewer` guarantees `cb_ctx` is safe to pass to
-// `frame_cb` from background threads and remains valid until `plugged_in_ios_stop_viewer` returns.
+// SAFETY: The caller of `plugged_in_ios_start_viewer` / `plugged_in_ios_start_pinned_viewer`
+// guarantees `cb_ctx` is safe to pass to callbacks from background threads and remains valid
+// until `plugged_in_ios_stop_viewer` returns.
 unsafe impl Send for SendCtx {}
-// SAFETY: `cb_ctx` is only forwarded as an opaque pointer to the thread-safe `frame_cb`.
+// SAFETY: `cb_ctx` is only forwarded as an opaque pointer to thread-safe callbacks.
 unsafe impl Sync for SendCtx {}
 
 struct AppleProbeState {
     snapshot: ProbeStatsSnapshot,
+    gesture: TouchGestureEngine,
 }
 
 impl AppleProbeState {
-    fn new(listen_port: u16, dial_host: Option<String>, surface_attached: bool) -> Self {
+    fn new(
+        listen_port: u16,
+        dial_host: Option<String>,
+        surface_attached: bool,
+        pinned: bool,
+    ) -> Self {
         let mut snapshot = ProbeStatsSnapshot {
             listen_port,
             dial_host,
             surface_attached,
+            pinned,
             ..ProbeStatsSnapshot::default()
         };
         snapshot.backend = "videotoolbox-hevc".to_owned();
-        Self { snapshot }
+        Self {
+            snapshot,
+            gesture: TouchGestureEngine::default(),
+        }
     }
 }
 
@@ -63,8 +101,11 @@ struct AppleProbeHost {
     state: Arc<Mutex<AppleProbeState>>,
     active: Arc<AtomicBool>,
     presented_frames: Arc<AtomicU64>,
+    connected_us: Arc<AtomicU64>,
+    first_frame_us: Arc<AtomicU64>,
     frame_cb: Option<IosFrameCallback>,
     cb_ctx: SendCtx,
+    cursor_cb: Arc<Mutex<Option<(IosCursorCallback, SendCtx)>>>,
 }
 
 impl ScreenShareHost for AppleProbeHost {
@@ -83,6 +124,12 @@ impl ScreenShareHost for AppleProbeHost {
                 if let Some(cb) = self.frame_cb {
                     let iosurface = pb.iosurface_retained_ptr();
                     if !iosurface.is_null() {
+                        let _ = self.first_frame_us.compare_exchange(
+                            0,
+                            now_monotonic_us(),
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
                         cb(
                             self.cb_ctx.0,
                             frame.frame_id,
@@ -156,6 +203,12 @@ impl ScreenShareHost for AppleProbeHost {
     }
 
     fn on_peer_connected(&self, peer_addr: SocketAddr) {
+        let _ = self.connected_us.compare_exchange(
+            0,
+            now_monotonic_us(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
         if let Ok(mut st) = self.state.lock() {
             st.snapshot.peer_addr = Some(peer_addr.to_string());
             st.snapshot.notice = Some(format!("connected to {peer_addr}"));
@@ -168,7 +221,14 @@ impl ScreenShareHost for AppleProbeHost {
             st.snapshot.peer_addr = None;
             st.snapshot.fps = 0.0;
             st.snapshot.bitrate_mbps = 0.0;
-            st.snapshot.notice = Some(format!("waiting on {listen_addr}"));
+            let keep_error = st
+                .snapshot
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("failed") || n.contains("error"));
+            if !keep_error {
+                st.snapshot.notice = Some(format!("waiting on {listen_addr}"));
+            }
         }
     }
 
@@ -204,14 +264,45 @@ impl ScreenShareHost for AppleProbeHost {
             st.snapshot.notice = Some(message);
         }
     }
+
+    fn on_cursor(&self, cursor: CursorUpdate) {
+        let snap = CursorSnapshot::from_update(cursor);
+        if let Ok(mut st) = self.state.lock() {
+            st.snapshot.cursor = Some(snap);
+        }
+        if self.active.load(Ordering::Acquire)
+            && let Ok(cb_guard) = self.cursor_cb.lock()
+            && let Some((cb, ref ctx)) = *cb_guard
+        {
+            cb(
+                ctx.0,
+                u8::from(snap.visible),
+                snap.norm_x,
+                snap.norm_y,
+                cursor.shape.as_u16(),
+                snap.hotspot_x,
+                snap.hotspot_y,
+                snap.scale,
+            );
+        }
+    }
+}
+
+struct PreparedIosPinnedViewer {
+    transport: PinnedViewerTransport,
 }
 
 struct IosViewerHandle {
-    session: ScreenShareHandle,
+    session: Option<ViewerSessionBackend>,
     state: Arc<Mutex<AppleProbeState>>,
     active: Arc<AtomicBool>,
     presented_frames: Arc<AtomicU64>,
+    connected_us: Arc<AtomicU64>,
+    first_frame_us: Arc<AtomicU64>,
+    cursor_cb: Arc<Mutex<Option<(IosCursorCallback, SendCtx)>>>,
     input_seq: AtomicU64,
+    meta_ctx: Option<MobileSessionMetaContext>,
+    default_flight_path: Option<PathBuf>,
 }
 
 /// Convert an optional NUL-terminated C string pointer into `Option<String>`.
@@ -227,6 +318,14 @@ unsafe fn cstr_to_option(ptr: *const c_char) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+fn alloc_c_string(text: &str) -> *mut c_char {
+    let clean = text.replace('\0', "");
+    match CString::new(clean) {
+        Ok(cstr) => cstr.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
 fn parse_dial_addr(raw: &str, default_port: u16) -> Result<SocketAddr, String> {
     if let Ok(sa) = raw.parse::<SocketAddr>() {
         return Ok(sa);
@@ -237,8 +336,192 @@ fn parse_dial_addr(raw: &str, default_port: u16) -> Result<SocketAddr, String> {
     Err(format!("invalid dial_host '{raw}'"))
 }
 
-/// Start a live `plugged-in-session` iPadOS/iOS viewer backed by Apple hardware `VideoToolbox`
-/// HEVC decode (`IOSurface` zero-copy) and register `frame_cb` for `CAMetalLayer` presentation.
+/// Bind dual-channel (`VO` + `VI`) Seat v2 mutually-pinned viewer endpoints for the requested
+/// dial direction (`0` = `ViewerDialsHost`, `1` = `HostDialsViewer` late-armed mutual-mTLS
+/// listeners) and return an opaque prepared handle plus a heap-allocated `PINNED_READY` JSON C
+/// string via `ready_json_out`.
+///
+/// # Safety
+/// `ready_json_out` must be null or point to writable `*mut c_char` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_prepare_pinned_viewer_for_direction(
+    direction_code: i32,
+    ready_json_out: *mut *mut c_char,
+) -> *mut c_void {
+    if !ready_json_out.is_null() {
+        // SAFETY: Caller guarantees `ready_json_out` points to valid writable storage.
+        unsafe { *ready_json_out = ptr::null_mut() };
+    }
+    let direction = if direction_code == 1 {
+        ScreenDialDirection::HostDialsViewer
+    } else {
+        ScreenDialDirection::ViewerDialsHost
+    };
+    let Ok((transport, advert)) =
+        PinnedViewerTransport::bind_for_direction(IpAddr::V4(Ipv4Addr::UNSPECIFIED), direction)
+    else {
+        return ptr::null_mut();
+    };
+    let payload = PinnedReadyPayload::viewer_from_advertisement(&advert);
+    let Ok(ready_json) = serde_json::to_string(&payload) else {
+        return ptr::null_mut();
+    };
+    if !ready_json_out.is_null() {
+        // SAFETY: Caller guarantees `ready_json_out` points to valid writable storage.
+        unsafe { *ready_json_out = alloc_c_string(&ready_json) };
+    }
+    let prepared = Box::new(PreparedIosPinnedViewer { transport });
+    Box::into_raw(prepared).cast::<c_void>()
+}
+
+/// Bind dual-channel (`VO` + `VI`) Seat v2 mutually-pinned viewer endpoints in `ViewerDialsHost`
+/// mode and return an opaque prepared handle plus a heap-allocated `PINNED_READY` JSON C string
+/// (`{ role, control_node_id, media_node_id, control_addr, media_addr }`) via `ready_json_out`.
+///
+/// The caller MUST free `*ready_json_out` with [`plugged_in_ios_free_string`] and either consume
+/// the returned prepared handle via [`plugged_in_ios_start_pinned_viewer`] or release it via
+/// [`plugged_in_ios_cancel_prepared_pinned_viewer`].
+///
+/// # Safety
+/// `ready_json_out` must be null or point to writable `*mut c_char` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_prepare_pinned_viewer(
+    ready_json_out: *mut *mut c_char,
+) -> *mut c_void {
+    // SAFETY: Delegates directly to `plugged_in_ios_prepare_pinned_viewer_for_direction`.
+    unsafe { plugged_in_ios_prepare_pinned_viewer_for_direction(0, ready_json_out) }
+}
+
+/// Release a prepared pinned viewer handle returned by [`plugged_in_ios_prepare_pinned_viewer`]
+/// without starting a session.
+///
+/// # Safety
+/// `prepared` must be null or a live pointer returned by [`plugged_in_ios_prepare_pinned_viewer`]
+/// that has not yet been passed to [`plugged_in_ios_start_pinned_viewer`] or canceled.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_cancel_prepared_pinned_viewer(prepared: *mut c_void) {
+    if prepared.is_null() {
+        return;
+    }
+    // SAFETY: Reclaims the `Box<PreparedIosPinnedViewer>` allocated above.
+    unsafe { drop(Box::from_raw(prepared.cast::<PreparedIosPinnedViewer>())) };
+}
+
+/// Consume `prepared`, validate `grant_json` (`ViewerSessionGrant`), and spawn a Seat v2
+/// dual-channel mutually-pinned viewer (`spawn_pinned_viewer`) backed by hardware `VideoToolbox`
+/// zero-copy `IOSurface` decode.
+///
+/// Always consumes `prepared` (even on error, returning null on invalid grant). Returns an opaque
+/// handle compatible with [`plugged_in_ios_frame_presented`], [`plugged_in_ios_send_touch`],
+/// [`plugged_in_ios_get_stats_json`], [`plugged_in_ios_dump_flight_recorder`], and
+/// [`plugged_in_ios_stop_viewer`].
+///
+/// # Safety
+/// - `prepared` must be a live handle from [`plugged_in_ios_prepare_pinned_viewer`].
+/// - `grant_json`, `trace_path`, and `flight_path` must be null or valid UTF-8 C strings.
+/// - `cb_ctx` must remain valid and thread-safe until [`plugged_in_ios_stop_viewer`] completes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
+    prepared: *mut c_void,
+    grant_json: *const c_char,
+    trace_path: *const c_char,
+    flight_path: *const c_char,
+    frame_cb: Option<IosFrameCallback>,
+    cb_ctx: *mut c_void,
+) -> *mut c_void {
+    if prepared.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: Caller hands ownership of `PreparedIosPinnedViewer` to this call.
+    let prepared_box = unsafe { Box::from_raw(prepared.cast::<PreparedIosPinnedViewer>()) };
+
+    // SAFETY: Caller guarantees string pointers are null or valid UTF-8 C strings.
+    let Some(grant_str) = (unsafe { cstr_to_option(grant_json) }) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: Caller guarantees `trace_path` is null or a valid UTF-8 C string.
+    let trace_str = unsafe { cstr_to_option(trace_path) };
+    // SAFETY: Caller guarantees `flight_path` is null or a valid UTF-8 C string.
+    let flight_str = unsafe { cstr_to_option(flight_path) };
+
+    let Ok(grant) = serde_json::from_str::<ViewerSessionGrant>(&grant_str) else {
+        return ptr::null_mut();
+    };
+    let meta_ctx = MobileSessionMetaContext::from_grant("ios", &grant);
+    let dial_hint = grant
+        .control_candidates
+        .first()
+        .map(|c| c.addr.to_string());
+    let listen_port = prepared_box
+        .transport
+        .peers()
+        .0
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(0);
+
+    let Ok(mut cfg) = PinnedViewerConfig::from_grant(&grant, prepared_box.transport) else {
+        return ptr::null_mut();
+    };
+
+    let telemetry = match trace_str {
+        Some(ref tp) => match TelemetryHub::with_trace_out(&PathBuf::from(tp)) {
+            Ok(hub) => Arc::new(hub),
+            Err(_) => Arc::new(TelemetryHub::in_memory()),
+        },
+        None => Arc::new(TelemetryHub::in_memory()),
+    };
+    cfg = cfg.with_telemetry(Arc::clone(&telemetry));
+
+    let state = Arc::new(Mutex::new(AppleProbeState::new(
+        listen_port,
+        dial_hint,
+        frame_cb.is_some(),
+        true,
+    )));
+    let active = Arc::new(AtomicBool::new(true));
+    let presented_frames = Arc::new(AtomicU64::new(0));
+    let connected_us = Arc::new(AtomicU64::new(0));
+    let first_frame_us = Arc::new(AtomicU64::new(0));
+    let cursor_cb: Arc<Mutex<Option<(IosCursorCallback, SendCtx)>>> = Arc::new(Mutex::new(None));
+
+    let host = Arc::new(AppleProbeHost {
+        state: Arc::clone(&state),
+        active: Arc::clone(&active),
+        presented_frames: Arc::clone(&presented_frames),
+        connected_us: Arc::clone(&connected_us),
+        first_frame_us: Arc::clone(&first_frame_us),
+        frame_cb,
+        cb_ctx: SendCtx(cb_ctx),
+        cursor_cb: Arc::clone(&cursor_cb),
+    });
+
+    // Leave `cfg.decoder_factory` as `None` so `spawn_pinned_viewer` uses `NativeDecoderFactory`
+    // AND overlaps `prewarm_platform_decoder_async()` with the QUIC handshake.
+    let pinned_handle = spawn_pinned_viewer(cfg, host);
+
+    let handle = Box::new(IosViewerHandle {
+        session: Some(ViewerSessionBackend::Pinned {
+            handle: pinned_handle,
+            telemetry,
+        }),
+        state,
+        active,
+        presented_frames,
+        connected_us,
+        first_frame_us,
+        cursor_cb,
+        input_seq: AtomicU64::new(0),
+        meta_ctx: Some(meta_ctx),
+        default_flight_path: flight_str.map(PathBuf::from),
+    });
+
+    Box::into_raw(handle).cast::<c_void>()
+}
+
+/// Start a legacy unpinned `plugged-in-session` iPadOS/iOS viewer backed by Apple hardware
+/// `VideoToolbox` HEVC decode (`IOSurface` zero-copy) and register `frame_cb` for `CAMetalLayer`
+/// presentation.
 ///
 /// Returns an opaque non-null handle that must later be released with
 /// [`plugged_in_ios_stop_viewer`].
@@ -266,14 +549,19 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
         port,
         dial_str.clone(),
         frame_cb.is_some(),
+        false,
     )));
     let active = Arc::new(AtomicBool::new(true));
     let presented_frames = Arc::new(AtomicU64::new(0));
+    let connected_us = Arc::new(AtomicU64::new(0));
+    let first_frame_us = Arc::new(AtomicU64::new(0));
+    let cursor_cb: Arc<Mutex<Option<(IosCursorCallback, SendCtx)>>> = Arc::new(Mutex::new(None));
 
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
     let mut cfg = SessionConfig::new(listen_addr)
         .with_decoder_factory(Arc::new(NativeDecoderFactory) as Arc<dyn DecoderFactory>)
-        .with_peer_directory(Arc::new(StaticPeerDirectory::default()) as Arc<dyn PeerDirectory>);
+        .with_peer_directory(Arc::new(StaticPeerDirectory::default()) as Arc<dyn PeerDirectory>)
+        .with_receiver_video_capability(ReceiverVideoCapability::hevc_1080p60());
     cfg.use_noop_injector = true;
 
     if let Some(ref dial) = dial_str {
@@ -297,18 +585,26 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
         state: Arc::clone(&state),
         active: Arc::clone(&active),
         presented_frames: Arc::clone(&presented_frames),
+        connected_us: Arc::clone(&connected_us),
+        first_frame_us: Arc::clone(&first_frame_us),
         frame_cb,
         cb_ctx: SendCtx(cb_ctx),
+        cursor_cb: Arc::clone(&cursor_cb),
     });
 
     let session = ScreenShareHandle::spawn(cfg, host);
 
     let handle = Box::new(IosViewerHandle {
-        session,
+        session: Some(ViewerSessionBackend::Legacy(session)),
         state,
         active,
         presented_frames,
+        connected_us,
+        first_frame_us,
+        cursor_cb,
         input_seq: AtomicU64::new(0),
+        meta_ctx: None,
+        default_flight_path: None,
     });
 
     Box::into_raw(handle).cast::<c_void>()
@@ -318,8 +614,8 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
 /// clock) back into `plugged-in-session` telemetry (`to_vsync` boundary).
 ///
 /// # Safety
-/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`] not yet
-/// freed by [`plugged_in_ios_stop_viewer`].
+/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`] or
+/// [`plugged_in_ios_start_pinned_viewer`] not yet freed by [`plugged_in_ios_stop_viewer`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugged_in_ios_frame_presented(
     handle: *mut c_void,
@@ -333,14 +629,87 @@ pub unsafe extern "C" fn plugged_in_ios_frame_presented(
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
     let present_ts_us = ca_media_time_to_monotonic_us(ca_presented_time_secs);
     viewer.presented_frames.fetch_add(1, Ordering::Relaxed);
-    viewer.session.frame_presented(frame_id, present_ts_us);
+    if let Some(ref session) = viewer.session {
+        session.frame_presented(frame_id, present_ts_us);
+    }
 }
 
-/// Translate a normalized touch event (`norm_x, norm_y in [0.0, 1.0]`) into 32-byte wire
-/// `InputEvent`s (`MouseAbs` / `MouseButton`) and forward over `SessionRole::Input`.
+/// Register or clear the 120 Hz separated `PICR` cursor overlay callback.
 ///
 /// # Safety
-/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`].
+/// - `handle` must be null or a live handle.
+/// - `cb_ctx` must remain valid and thread-safe until cleared or [`plugged_in_ios_stop_viewer`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_cursor_callback(
+    handle: *mut c_void,
+    cursor_cb: Option<IosCursorCallback>,
+    cb_ctx: *mut c_void,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    if let Ok(mut slot) = viewer.cursor_cb.lock() {
+        *slot = cursor_cb.map(|cb| (cb, SendCtx(cb_ctx)));
+    }
+}
+
+/// Attribute a frame coalesced in the Swift `MetalVideoRenderer` latest-frame-wins slot so
+/// `analyze-trace` always records zero unattributed drops even during Wi-Fi bursts.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_frame_overwritten(handle: *mut c_void, frame_id: u32) {
+    if handle.is_null() || frame_id == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    if let Some(hub) = viewer
+        .session
+        .as_ref()
+        .and_then(ViewerSessionBackend::pinned_telemetry)
+    {
+        hub.record_drop_event(
+            TraceRole::Viewer,
+            "viewer_surface_overwritten",
+            0,
+            Some(frame_id),
+            "MetalVideoRenderer latest-frame-wins slot overwritten before render",
+        );
+    }
+}
+
+/// Switch iPadOS touch gesture mode (`0 = Direct`, `1 = Trackpad`).
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_touch_mode(handle: *mut c_void, mode: i32) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let target = if mode == TOUCH_MODE_TRACKPAD {
+        TouchMode::Trackpad
+    } else {
+        TouchMode::Direct
+    };
+    if let Ok(mut st) = viewer.state.lock() {
+        st.gesture.set_mode(target);
+    }
+}
+
+/// Translate a multi-touch event (`action` packs `action_masked | ((pointer_id & 0xFFFF) << 8)`)
+/// through [`TouchGestureEngine`] into zero-alloc 32-byte wire [`InputEvent`]s (`MouseAbs`,
+/// `MouseButton`, `ScrollContinuous`) and forward over `SessionRole::Input`.
+///
+/// # Safety
+/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`] or
+/// [`plugged_in_ios_start_pinned_viewer`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugged_in_ios_send_touch(
     handle: *mut c_void,
@@ -352,19 +721,142 @@ pub unsafe extern "C" fn plugged_in_ios_send_touch(
     if handle.is_null() {
         return;
     }
+    let action_masked = action & 0xFF;
+    let pointer_id = ((action >> 8) & 0xFFFF) as u32;
+    let phase = match action_masked {
+        crate::TOUCH_ACTION_DOWN | TOUCH_ACTION_POINTER_DOWN => TouchPhase::Down,
+        crate::TOUCH_ACTION_MOVE => TouchPhase::Move,
+        crate::TOUCH_ACTION_UP | TOUCH_ACTION_POINTER_UP => TouchPhase::Up,
+        crate::TOUCH_ACTION_CANCEL => TouchPhase::Cancel,
+        _ => return,
+    };
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
     let event_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
-    let events = touch_to_input_events(&viewer.input_seq, action, norm_x, norm_y, event_ts_us);
-    for ev in events.into_iter().flatten() {
-        viewer.session.send(SessionCommand::ForwardInput(ev));
+    let mut events = empty_gesture_event_buf();
+    let count = viewer
+        .state
+        .lock()
+        .ok()
+        .map(|mut st| {
+            st.gesture.process_touch(
+                TouchPoint::new(pointer_id, norm_x, norm_y),
+                phase,
+                event_ts_us,
+                &mut events,
+            )
+        })
+        .unwrap_or(0);
+    for ev in &events[..count] {
+        session.forward_input(*ev);
     }
+}
+
+/// Forward a direct absolute pointer move (Apple Pencil hover/draw, Magic Keyboard trackpad hover).
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_send_pointer_move(
+    handle: *mut c_void,
+    norm_x: f32,
+    norm_y: f32,
+    ts_us: u64,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
+    let event_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let ev = make_pointer_move_event(&viewer.input_seq, norm_x, norm_y, event_ts_us);
+    session.forward_input(ev);
+}
+
+/// Forward a mouse/pencil button press or release (`button`: `0=left`, `1=right`, `2=middle`).
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_send_mouse_button(
+    handle: *mut c_void,
+    button: u16,
+    pressed: u8,
+    ts_us: u64,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
+    let event_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let ev = make_mouse_button_event(&viewer.input_seq, button, pressed != 0, event_ts_us);
+    session.forward_input(ev);
+}
+
+/// Forward a continuous pixel-precision two-finger / trackpad scroll event.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_send_scroll(
+    handle: *mut c_void,
+    dx_px: f32,
+    dy_px: f32,
+    phase: i32,
+    ts_us: u64,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
+    let event_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let ev = make_scroll_continuous_event(&viewer.input_seq, dx_px, dy_px, phase, event_ts_us);
+    session.forward_input(ev);
+}
+
+/// Forward a hardware keyboard event (`UIKeyboardHIDUsage` -> USB HID Usage Page `0x07`).
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_send_key(
+    handle: *mut c_void,
+    hid_usage: u16,
+    pressed: u8,
+    ts_us: u64,
+) {
+    if handle.is_null() || hid_usage == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
+    let event_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let ev = make_key_event(&viewer.input_seq, hid_usage, pressed != 0, event_ts_us);
+    session.forward_input(ev);
 }
 
 /// Request an immediate recovery IDR keyframe (useful after foreground resume on iPadOS).
 ///
 /// # Safety
-/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`].
+/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`] or
+/// [`plugged_in_ios_start_pinned_viewer`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugged_in_ios_force_keyframe(handle: *mut c_void) {
     if handle.is_null() {
@@ -372,13 +864,16 @@ pub unsafe extern "C" fn plugged_in_ios_force_keyframe(handle: *mut c_void) {
     }
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
-    viewer.session.send(SessionCommand::ForceKeyframe);
+    if let Some(ref session) = viewer.session {
+        session.force_keyframe();
+    }
 }
 
 /// Send an ungated 3x redundant `ReleaseAll` burst (call when iPadOS app moves to background).
 ///
 /// # Safety
-/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`].
+/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`] or
+/// [`plugged_in_ios_start_pinned_viewer`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugged_in_ios_release_all_keys(handle: *mut c_void) {
     if handle.is_null() {
@@ -386,13 +881,15 @@ pub unsafe extern "C" fn plugged_in_ios_release_all_keys(handle: *mut c_void) {
     }
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
-    viewer.session.send(SessionCommand::ReleaseAllNow);
+    if let Some(ref session) = viewer.session {
+        session.release_all_now();
+    }
 }
 
 /// Freeze and dump the always-on ~1 MiB `rtrb` flight-recorder ring to `path` as JSONL.
 ///
 /// # Safety
-/// - `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`].
+/// - `handle` must be null or a live handle.
 /// - `path` and `reason` must be null or valid NUL-terminated UTF-8 C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugged_in_ios_dump_flight_recorder(
@@ -405,15 +902,19 @@ pub unsafe extern "C" fn plugged_in_ios_dump_flight_recorder(
     }
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
     // SAFETY: Caller guarantees `path` and `reason` are null or valid C strings.
-    let Some(out_path) = (unsafe { cstr_to_option(path) }) else {
+    let out_path = unsafe { cstr_to_option(path) }
+        .map(PathBuf::from)
+        .or_else(|| viewer.default_flight_path.clone());
+    let Some(out_path) = out_path else {
         return;
     };
     // SAFETY: Caller guarantees `reason` is null or a valid C string.
     let reason_str = unsafe { cstr_to_option(reason) }.unwrap_or_else(|| "ios_probe".to_owned());
-    viewer
-        .session
-        .dump_flight_recorder(PathBuf::from(out_path), reason_str);
+    session.dump_flight_recorder(out_path, reason_str);
 }
 
 /// Return the latest live viewer stats snapshot serialized as a heap-allocated NUL-terminated
@@ -421,7 +922,7 @@ pub unsafe extern "C" fn plugged_in_ios_dump_flight_recorder(
 /// [`plugged_in_ios_free_string`].
 ///
 /// # Safety
-/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`].
+/// `handle` must be null or a live handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugged_in_ios_get_stats_json(handle: *mut c_void) -> *mut c_char {
     let json = if handle.is_null() {
@@ -437,41 +938,66 @@ pub unsafe extern "C" fn plugged_in_ios_get_stats_json(handle: *mut c_void) -> *
             .unwrap_or_else(|| "{\"status\":\"error\"}".to_owned())
     };
 
-    let clean = json.replace('\0', "");
-    match CString::new(clean) {
-        Ok(cstr) => cstr.into_raw(),
-        Err(_) => ptr::null_mut(),
-    }
+    alloc_c_string(&json)
 }
 
-/// Free a C string previously returned by [`plugged_in_ios_get_stats_json`].
+/// Free a C string previously returned by `plugged_in_ios_*` functions.
 ///
 /// # Safety
-/// `ptr` must be null or a pointer returned by [`plugged_in_ios_get_stats_json`] that has not
-/// yet been freed.
+/// `ptr` must be null or a pointer returned by a `plugged_in_ios_*` function that has not yet
+/// been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugged_in_ios_free_string(ptr: *mut c_char) {
     if ptr.is_null() {
         return;
     }
-    // SAFETY: Reclaims the `CString` allocated by `CString::into_raw` in `plugged_in_ios_get_stats_json`.
+    // SAFETY: Reclaims the `CString` allocated by `CString::into_raw`.
     unsafe { drop(CString::from_raw(ptr)) };
 }
 
-/// Shut down the live iPadOS/iOS viewer session and free the opaque native handle.
+/// Shut down the live iPadOS/iOS viewer session, emit final `SessionMeta` + flush traces (when
+/// running in Seat v2 pinned mode), and free the opaque native handle.
 ///
 /// # Safety
-/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`] that is not
-/// used again after this call.
+/// `handle` must be null or a live handle that is not used again after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugged_in_ios_stop_viewer(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
-    // SAFETY: Reconstructs the `Box<IosViewerHandle>` originally created by
-    // `plugged_in_ios_start_viewer`, disables frame callbacks, shuts down the session, and frees it.
-    let viewer = unsafe { Box::from_raw(handle.cast::<IosViewerHandle>()) };
+    // SAFETY: Reconstructs the `Box<IosViewerHandle>` created on start, stops callbacks, joins
+    // the viewer thread, flushes telemetry, and frees it.
+    let mut viewer = unsafe { Box::from_raw(handle.cast::<IosViewerHandle>()) };
     viewer.active.store(false, Ordering::Release);
-    viewer.session.shutdown();
+
+    let telemetry = viewer
+        .session
+        .as_ref()
+        .and_then(|s| s.pinned_telemetry().cloned());
+    if let Some(session) = viewer.session.take() {
+        session.shutdown();
+        drop(session);
+    }
+
+    if let (Some(hub), Some(meta_ctx)) = (telemetry, viewer.meta_ctx.as_ref()) {
+        let (width, height) = viewer
+            .state
+            .lock()
+            .ok()
+            .map(|st| (st.snapshot.width, st.snapshot.height))
+            .unwrap_or((1920, 1080));
+        meta_ctx.emit_to_hub(
+            &hub,
+            width,
+            height,
+            viewer.connected_us.load(Ordering::Acquire),
+            viewer.first_frame_us.load(Ordering::Acquire),
+            "nominal",
+        );
+        if let Some(ref flight_path) = viewer.default_flight_path {
+            let _ = hub.dump_flight_recorder(flight_path, "ios_session_stop");
+        }
+        drop(hub);
+    }
     drop(viewer);
 }

@@ -62,12 +62,19 @@ const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
 const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
 
 const MIME_HEVC: &CStr = c"video/hevc";
+/// Qualcomm Codec2 (`c2.qti.hevc.decoder`) vendor keys disabling multi-frame DPB reorder
+/// buffering on SM6375 / Snapdragon SoCs that do not expose a `.low_latency` XML alias.
+const KEY_QTI_DEC_LOW_LATENCY: &CStr = c"vendor.qti-ext-dec-low-latency.enable";
+const KEY_QTI_DEC_PICTURE_ORDER: &CStr = c"vendor.qti-ext-dec-picture-order.enable";
+const KEY_RTC_DEC_LOW_LATENCY: &CStr = c"vendor.rtc-ext-dec-low-latency.enable";
 const OPERATING_RATE_FPS: i32 = 120;
 const PRIORITY_REALTIME: i32 = 0;
-const INPUT_DEQUEUE_TIMEOUT_US: i64 = 5_000;
-/// 4 ms blocking output poll on the dedicated drain thread so `c2.qti.hevc.decoder` wakes
-/// `< 1 ms` after completing a frame while still stopping cleanly in `<= 4 ms` on teardown/reset.
-const OUTPUT_DRAIN_POLL_TIMEOUT_US: i64 = 4_000;
+/// Allow up to 25 ms for `AMediaCodec_dequeueInputBuffer` so cold first-frame buffer allocation
+/// on Qualcomm `c2.qti.hevc.decoder` never spuriously drops frames #5/#6 at session startup.
+const INPUT_DEQUEUE_TIMEOUT_US: i64 = 25_000;
+/// 2 ms blocking output poll on the dedicated drain thread so `c2.qti.hevc.decoder` wakes
+/// immediately after completing a frame while still stopping cleanly in `<= 2 ms` on teardown.
+const OUTPUT_DRAIN_POLL_TIMEOUT_US: i64 = 2_000;
 const MAX_IN_FLIGHT_META: usize = 64;
 
 #[link(name = "android")]
@@ -474,6 +481,9 @@ impl AndroidHevcDecoder {
             AMediaFormat_setInt32(fmt.as_ptr(), AMEDIAFORMAT_KEY_WIDTH, width as i32);
             AMediaFormat_setInt32(fmt.as_ptr(), AMEDIAFORMAT_KEY_HEIGHT, height as i32);
             AMediaFormat_setInt32(fmt.as_ptr(), AMEDIAFORMAT_KEY_LOW_LATENCY, 1);
+            AMediaFormat_setInt32(fmt.as_ptr(), KEY_QTI_DEC_LOW_LATENCY.as_ptr(), 1);
+            AMediaFormat_setInt32(fmt.as_ptr(), KEY_QTI_DEC_PICTURE_ORDER.as_ptr(), 1);
+            AMediaFormat_setInt32(fmt.as_ptr(), KEY_RTC_DEC_LOW_LATENCY.as_ptr(), 1);
             AMediaFormat_setInt32(fmt.as_ptr(), AMEDIAFORMAT_KEY_PRIORITY, PRIORITY_REALTIME);
             AMediaFormat_setInt32(
                 fmt.as_ptr(),
@@ -552,6 +562,18 @@ impl AndroidHevcDecoder {
             return Err(err);
         }
         Ok(())
+    }
+}
+
+/// Pre-warm the Android MediaCodec / Codec2 HEVC HAL service (`vendor.qti.media.c2` /
+/// `media.swcodec`) off the critical path so binder initialization and codec component discovery
+/// overlap with QUIC handshake rather than stalling Frame #1 TTFF.
+pub fn prewarm_hevc_decoder_service() {
+    // SAFETY: `MIME_HEVC` is a static NUL-terminated C string `"video/hevc"`.
+    let raw = unsafe { AMediaCodec_createDecoderByType(MIME_HEVC.as_ptr()) };
+    if !raw.is_null() {
+        // SAFETY: `raw` is a newly created unstarted `AMediaCodec*`.
+        let _ = unsafe { AMediaCodec_delete(raw) };
     }
 }
 

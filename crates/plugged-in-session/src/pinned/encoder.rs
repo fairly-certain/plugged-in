@@ -1,15 +1,18 @@
 //! Blocking capture + hardware encode loop for the pinned host streamer.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::atomic::Ordering;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::{
-    ColorMatrix, IdleDecision, IdleDetector, MediaError, PixelFormat, ReceiverVideoCapability,
-    VideoModeRequest, clamp_negotiated_video_mode, now_monotonic_us,
+    ColorMatrix, IdleDecision, IdleDetector, MediaError, PixelFormat, VideoModeRequest,
+    clamp_negotiated_video_mode, now_monotonic_us,
 };
-use plugged_in_media::EncodedFrame;
+use plugged_in_media::{EncodedFrame, ReceiverVideoCapability};
 use plugged_in_protocol::CursorOwnershipDecision;
 use plugged_in_transport::BulkPressureFeed;
 
@@ -181,8 +184,11 @@ pub(super) fn run_pinned_blocking_encoder(
     initial_bitrate_kbps: u32,
     high_entropy_synthetic: bool,
     vt_data_rate_limits_mode: VtDataRateLimitsMode,
+    receiver_video_capability: ReceiverVideoCapability,
     prestarted_capture: Option<super::host::PrestartedMonitorCapture>,
 ) -> Result<(), String> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = receiver_video_capability;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let tele = telemetry.as_deref();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -208,7 +214,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 height: 1080,
                 fps: 60,
             },
-            ReceiverVideoCapability::default(),
+            receiver_video_capability,
         );
         let width = clamped.width;
         let height = clamped.height;
@@ -549,7 +555,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 height,
                 fps: 60,
             },
-            ReceiverVideoCapability::default(),
+            receiver_video_capability,
         );
         let width = clamped.width;
         let height = clamped.height;

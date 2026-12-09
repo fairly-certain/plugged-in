@@ -79,6 +79,19 @@ impl TelemetryHub {
         self.drain_producers();
     }
 
+    /// Record an attributed frame drop from an external frontend (e.g., mobile compositor
+    /// latest-frame-wins overwrite) into both the flight recorder and JSONL trace stream.
+    pub fn record_drop_event(
+        &self,
+        role: telemetry::TraceRole,
+        stage_name: &'static str,
+        capture_seq: u64,
+        frame_id: Option<u32>,
+        detail: &str,
+    ) {
+        self.record_drop(None, role, stage_name, capture_seq, frame_id, detail);
+    }
+
     pub(crate) fn new(trace_out: Option<&std::path::Path>, host: &dyn ScreenShareHost) -> Self {
         let writer = trace_out.and_then(|p| match telemetry::TraceWriter::open(p) {
             Ok(w) => Some(w),

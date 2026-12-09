@@ -21,6 +21,9 @@ pub mod traits;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+#[cfg(target_os = "ios")]
+pub mod ios_power;
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 
@@ -93,12 +96,21 @@ pub fn now_monotonic_us() -> u64 {
     ORIGIN.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
-/// Elevate the calling thread to interactive priority (macOS `QOS_CLASS_USER_INTERACTIVE`
+/// Elevate the calling thread to interactive priority (macOS/iOS `QOS_CLASS_USER_INTERACTIVE`
 /// for Apple Silicon P-core scheduling; no-op on other OSes).
 pub fn elevate_current_thread_interactive() {
     #[cfg(target_os = "macos")]
     {
         macos::elevate_current_thread_interactive();
+    }
+    #[cfg(target_os = "ios")]
+    {
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        // SAFETY: Standard Apple libpthread QoS hint for the current thread.
+        let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
     }
 }
 

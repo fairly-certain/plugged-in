@@ -5,4 +5,5 @@ pub mod codec;
 
 pub use codec::{
     ANativeWindow, AndroidHevcDecoder, AndroidSurfaceDecoderFactory, SendNativeWindow,
+    prewarm_hevc_decoder_service,
 };

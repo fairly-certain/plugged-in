@@ -99,6 +99,11 @@ struct ContentView: View {
 
             VStack(alignment: .trailing, spacing: 8) {
                 HStack(spacing: 8) {
+                    Button(controller.trackpadMode ? "Trackpad" : "Direct") {
+                        controller.setTrackpadMode(!controller.trackpadMode)
+                    }
+                    .buttonStyle(HudPillButtonStyle(tint: controller.trackpadMode ? .cyan : .white))
+
                     Button(showHud ? "Hide HUD" : "HUD") {
                         showHud.toggle()
                     }

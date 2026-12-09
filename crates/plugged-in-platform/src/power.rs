@@ -240,20 +240,24 @@ pub fn native_power_backend() -> Arc<dyn PowerBackend> {
     {
         Arc::new(crate::macos::power::MacPowerBackend::new())
     }
+    #[cfg(target_os = "ios")]
+    {
+        Arc::new(crate::ios_power::IosPowerBackend::new())
+    }
     #[cfg(target_os = "linux")]
     {
         Arc::new(crate::linux::power::LinuxPowerBackend::new())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
     {
         Arc::new(NoopPowerBackend)
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
 struct NoopPowerBackend;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
 impl PowerBackend for NoopPowerBackend {
     fn begin_latency_critical(&self) -> Result<(), PlatformError> {
         Ok(())

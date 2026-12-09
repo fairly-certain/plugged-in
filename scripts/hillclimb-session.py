@@ -59,6 +59,10 @@ DEFAULT_ANDROID_BIN = (
 )
 ADB_REMOTE_BIN = "/data/local/tmp/plugged-in-bench"
 ADB_REMOTE_TRACE_DIR = "/data/local/tmp/plugged-in-traces"
+IOS_PROBE_BUNDLE_ID = "dev.pluggedin.iosprobe"
+ANDROID_PROBE_PKG = "dev.pluggedin.probe"
+ANDROID_PROBE_ACTIVITY = "dev.pluggedin.probe/.ProbeActivity"
+ANDROID_PROBE_EXT_DIR = "/sdcard/Android/data/dev.pluggedin.probe/files"
 DIFF_THRESHOLD_PCT = 5.0
 
 DESKTOP_WORKLOADS = {"rapid_mouse_sweep", "burst_scroll_and_type"}
@@ -73,8 +77,8 @@ VERDICT_OVERRIDES = ("BASELINE", "KEEP", "REVERT", "NO_SHIP")
 
 @dataclasses.dataclass(frozen=True)
 class NodeSpec:
-    kind: str  # "local" | "ssh" | "adb"
-    target: str  # label, ssh host, or adb serial ("auto" allowed for adb)
+    kind: str  # "local" | "ssh" | "adb" | "adb-apk" | "devicectl"
+    target: str  # label, ssh host, adb serial ("auto" allowed), or devicectl UDID
     raw: str
 
 
@@ -87,13 +91,26 @@ def parse_node_spec(raw: str) -> NodeSpec:
         if not host:
             raise ValueError(f"invalid ssh node spec {raw!r}: missing host")
         return NodeSpec(kind="ssh", target=host, raw=raw)
+    if raw.startswith("adb-apk:"):
+        serial = raw.split(":", 1)[1].strip()
+        if not serial:
+            raise ValueError(
+                f"invalid adb-apk node spec {raw!r}: missing serial (or use adb-apk:auto)"
+            )
+        return NodeSpec(kind="adb-apk", target=serial, raw=raw)
     if raw.startswith("adb:"):
         serial = raw.split(":", 1)[1].strip()
         if not serial:
             raise ValueError(f"invalid adb node spec {raw!r}: missing serial (or use adb:auto)")
         return NodeSpec(kind="adb", target=serial, raw=raw)
+    if raw.startswith("devicectl:"):
+        udid = raw.split(":", 1)[1].strip()
+        if not udid:
+            raise ValueError(f"invalid devicectl node spec {raw!r}: missing UDID")
+        return NodeSpec(kind="devicectl", target=udid, raw=raw)
     raise ValueError(
-        f"unsupported node spec {raw!r} (expected local[:label], ssh:<host>, or adb:<serial>)"
+        f"unsupported node spec {raw!r} "
+        "(expected local[:label], ssh:<host>, adb:<serial>, adb-apk:<serial>, or devicectl:<udid>)"
     )
 
 
@@ -384,6 +401,7 @@ def snapshot_adb_node(adb: str, serial: str) -> dict[str, Any]:
     ).stdout
     return {
         "kind": "adb",
+        "os": "android",
         "serial": serial,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "model": parts[0],
@@ -396,6 +414,99 @@ def snapshot_adb_node(adb: str, serial: str) -> dict[str, Any]:
         "network": parse_ip_addr_linux(ip_raw),
         "thermal": parse_thermalservice(thermal_raw),
         "wifi": parse_wifi_dumpsys(wifi_raw),
+    }
+
+
+def snapshot_adb_apk_node(adb: str, serial: str) -> dict[str, Any]:
+    # Keep screen awake over USB during unattended benchmarks (never lock/sleep).
+    adb_shell(
+        adb,
+        serial,
+        "settings put global stay_on_while_plugged_in 7; svc power stayon true; input keyevent KEYCODE_WAKEUP",
+        timeout=8.0,
+        check=False,
+    )
+    snap = snapshot_adb_node(adb, serial)
+    snap["kind"] = "adb-apk"
+    snap["os"] = "android"
+    return snap
+
+
+def resolve_devicectl_lan_ip(local_hostnames: list[str]) -> str | None:
+    fallback_ll: str | None = None
+    for hn in local_hostnames:
+        cand = hn
+        if cand.endswith(".coredevice.local"):
+            cand = cand[: -len(".coredevice.local")] + ".local"
+        try:
+            infos = socket.getaddrinfo(cand, None, socket.AF_INET)
+        except OSError:
+            continue
+        for info in infos:
+            ip = str(info[4][0])
+            if not ip or ip.startswith("127."):
+                continue
+            try:
+                ip_obj = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            if ip_obj.is_link_local:
+                if fallback_ll is None:
+                    fallback_ll = ip
+            else:
+                return ip
+    return fallback_ll
+
+
+def snapshot_devicectl_node(udid: str) -> dict[str, Any]:
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix="devicectl-info-", suffix=".json")
+    os.close(tmp_fd)
+    details: dict[str, Any] = {}
+    try:
+        res = run_cmd(
+            [
+                "xcrun",
+                "devicectl",
+                "device",
+                "info",
+                "details",
+                "--device",
+                udid,
+                "--json-output",
+                tmp_path,
+            ],
+            timeout=20.0,
+            check=False,
+        )
+        if res.returncode == 0 and Path(tmp_path).exists():
+            parsed = json.loads(Path(tmp_path).read_text(encoding="utf-8"))
+            details = parsed.get("result") or {}
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    dev_props = details.get("deviceProperties") or {}
+    hw_props = details.get("hardwareProperties") or {}
+    conn_props = details.get("connectionProperties") or {}
+    hostnames = list(conn_props.get("localHostnames") or [])
+    lan_ip = resolve_devicectl_lan_ip(hostnames)
+    device_type = str(hw_props.get("deviceType") or "iPad")
+    os_label = "ipados" if "ipad" in device_type.lower() else "ios"
+    return {
+        "kind": "devicectl",
+        "os": os_label,
+        "udid": udid,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "name": dev_props.get("name"),
+        "os_version": dev_props.get("osVersionNumber"),
+        "product_type": hw_props.get("productType"),
+        "marketing_name": hw_props.get("marketingName"),
+        "local_hostnames": hostnames,
+        "network": {
+            "lan_ip": lan_ip,
+            "tailscale_ip": None,
+        },
     }
 
 
@@ -688,6 +799,9 @@ def spawn_on_node(
         )
     if node.kind == "ssh":
         remote_cmd = " ".join(shlex.quote(a) for a in argv)
+        flock_path = os.environ.get("PLUGGED_IN_SSH_FLOCK", "").strip()
+        if flock_path:
+            remote_cmd = f"flock {shlex.quote(flock_path)} bash -lc {shlex.quote(remote_cmd)}"
         return subprocess.Popen(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", node.target, remote_cmd],
             stdin=stdin,
@@ -733,10 +847,33 @@ def pull_file_from_node(
             check=False,
         )
         return res.returncode == 0 and local_dest.exists()
-    if node.kind == "adb":
+    if node.kind in ("adb", "adb-apk"):
         assert adb_bin and adb_serial
         res = run_cmd(
             adb_cmd(adb_bin, adb_serial, "pull", remote_path, str(local_dest)),
+            timeout=30.0,
+            check=False,
+        )
+        return res.returncode == 0 and local_dest.exists()
+    if node.kind == "devicectl":
+        res = run_cmd(
+            [
+                "xcrun",
+                "devicectl",
+                "device",
+                "copy",
+                "from",
+                "--device",
+                node.target,
+                "--domain-type",
+                "appDataContainer",
+                "--domain-identifier",
+                IOS_PROBE_BUNDLE_ID,
+                "--source",
+                remote_path,
+                "--destination",
+                str(local_dest),
+            ],
             timeout=30.0,
             check=False,
         )
@@ -1113,6 +1250,428 @@ def run_pinned_session_e2e(
     return ok
 
 
+class MobileRendezvousServer:
+    """Short-lived TCP rendezvous server for physical mobile probe apps (`devicectl` & `adb-apk`)."""
+
+    def __init__(self) -> None:
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("0.0.0.0", 0))
+        self._srv.listen(2)
+        self.port: int = int(self._srv.getsockname()[1])
+        self._conn: socket.socket | None = None
+        self._rfile: Any = None
+        self._wfile: Any = None
+
+    def accept_ready(self, timeout_s: float = 25.0) -> dict[str, Any]:
+        self._srv.settimeout(timeout_s)
+        conn, _ = self._srv.accept()
+        conn.settimeout(timeout_s)
+        self._conn = conn
+        self._rfile = conn.makefile("r", encoding="utf-8", newline="\n")
+        self._wfile = conn.makefile("w", encoding="utf-8", newline="\n")
+        line = self._rfile.readline()
+        if not line:
+            raise RuntimeError("mobile viewer closed rendezvous socket before PINNED_READY")
+        stripped = line.strip()
+        prefix = PINNED_READY_PREFIX.strip()
+        if not stripped.startswith(prefix):
+            raise RuntimeError(f"unexpected mobile rendezvous line: {stripped!r}")
+        payload = stripped[len(prefix) :].strip()
+        return json.loads(payload)
+
+    def send_grant(self, grant: dict[str, Any]) -> None:
+        assert self._wfile is not None
+        self._wfile.write(json.dumps(grant, separators=(",", ":")) + "\n")
+        self._wfile.flush()
+
+    def wait_done(self, timeout_s: float) -> dict[str, Any] | None:
+        if self._conn is None or self._rfile is None:
+            return None
+        self._conn.settimeout(timeout_s)
+        try:
+            line = self._rfile.readline()
+        except TimeoutError:
+            return None
+        except OSError:
+            return None
+        if not line:
+            return None
+        stripped = line.strip()
+        if stripped.startswith("DONE "):
+            try:
+                return json.loads(stripped[5:].strip())
+            except json.JSONDecodeError:
+                return {"raw": stripped}
+        return {"raw": stripped}
+
+    def close(self) -> None:
+        for fh in (self._rfile, self._wfile, self._conn, self._srv):
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+        self._rfile = None
+        self._wfile = None
+        self._conn = None
+
+
+def run_pinned_mobile_session_e2e(
+    *,
+    args: argparse.Namespace,
+    run_idx: int,
+    ts_slug: str,
+    run_dir: Path,
+    direction: str,
+    host_node: NodeSpec,
+    viewer_node: NodeSpec,
+    host_bin: str,
+    host_ip: str,
+    viewer_ip: str,
+    host_bind_ip: str,
+    host_trace_remote: str,
+    viewer_trace_remote: str,
+    adb_bin: str | None,
+    adb_serials: dict[str, str],
+) -> bool:
+    """Seat v2 pinned run with a physical mobile app viewer (`devicectl:<udid>` or `adb-apk:<serial>`)."""
+    if viewer_node.kind == "adb-apk" and direction != "viewer-dials-host":
+        raise RuntimeError(
+            f"adb-apk pinned viewer ({viewer_node.raw}) requires --direction viewer-dials-host"
+        )
+    session_id = f"scr-mobile-{ts_slug}-r{run_idx}"
+    binding_token = secrets.token_hex(16)
+    rdv = MobileRendezvousServer()
+    adb_reversed = False
+    host_col: StreamCollector | None = None
+    ok = True
+    viewer_dur = args.duration + 2
+
+    try:
+        if viewer_node.kind == "devicectl":
+            trace_name = viewer_trace_remote
+            if trace_name.startswith("Documents/"):
+                trace_name = trace_name[len("Documents/") :]
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "-", args.tag).strip("-") or "run"
+            run_prefix = f"{ts_slug}-{safe}-r{run_idx}"
+            ready_name = f"{run_prefix}-ready.json"
+            grant_name = f"{run_prefix}-grant.json"
+            done_name = f"{run_prefix}-done.json"
+
+            launch_cmd = [
+                "xcrun",
+                "devicectl",
+                "device",
+                "process",
+                "launch",
+                "--terminate-existing",
+                "--device",
+                viewer_node.target,
+                IOS_PROBE_BUNDLE_ID,
+                "--pinned-bench",
+                "--direction",
+                direction,
+                "--ready-file",
+                ready_name,
+                "--grant-file",
+                grant_name,
+                "--done-file",
+                done_name,
+                "--duration-s",
+                str(viewer_dur),
+                "--trace-out",
+                trace_name,
+            ]
+            res = run_cmd(launch_cmd, timeout=25.0, check=False)
+            (run_dir / "viewer.launch.log").write_text(
+                res.stdout + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""),
+                encoding="utf-8",
+            )
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"devicectl launch failed (code {res.returncode}): "
+                    f"{(res.stderr or res.stdout).strip()}"
+                )
+
+            ready_local = run_dir / "viewer.ready.json"
+            deadline = time.monotonic() + 25.0
+            viewer_ready_raw: dict[str, Any] | None = None
+            while time.monotonic() < deadline:
+                if pull_file_from_node(
+                    viewer_node,
+                    f"Documents/{ready_name}",
+                    ready_local,
+                    adb_bin=None,
+                    adb_serial=None,
+                ):
+                    text = ready_local.read_text(encoding="utf-8").strip()
+                    if text:
+                        viewer_ready_raw = json.loads(text)
+                        break
+                time.sleep(0.25)
+            if viewer_ready_raw is None:
+                raise RuntimeError(
+                    f"timed out waiting for iOS Documents/{ready_name} via CoreDevice"
+                )
+            viewer_ready = validate_ready(viewer_ready_raw, "viewer")
+            print(
+                f"  mobile viewer READY: VO={viewer_ready['control_addr']} "
+                f"VI={viewer_ready['media_addr']}"
+            )
+
+            host_argv = build_pinned_role_command(
+                role="host",
+                direction=direction,
+                transport=args.transport,
+                bin_path=host_bin,
+                bind_ip=host_bind_ip,
+                source=args.source,
+                workload=args.workload,
+                duration_s=args.duration,
+                trace_path=host_trace_remote,
+                readback_mode="off",
+                hover_interval_ms=args.hover_interval_ms,
+                hover_timeout_ms=args.hover_timeout_ms,
+                bulk_paste_mib=args.bulk_paste_mib,
+                bulk_yielding=args.bulk_yielding,
+                session_id=session_id,
+                binding_token=binding_token,
+                viewer_ready=viewer_ready,
+                viewer_ip=viewer_ip if direction == "host-dials-viewer" else None,
+            )
+            host_proc = spawn_on_node(
+                host_node,
+                host_argv,
+                adb_bin=adb_bin,
+                adb_serial=adb_serials.get(host_node.raw),
+            )
+            host_col = StreamCollector(host_proc)
+            host_ready = validate_ready(host_col.wait_ready(PINNED_READY_TIMEOUT_S), "host")
+            print(f"  host READY:   VO={host_ready['control_addr']} VI={host_ready['media_addr']}")
+
+            grant = build_viewer_session_grant(
+                session_id=session_id,
+                host_label=host_node.raw,
+                host_ready=host_ready,
+                host_ip=host_ip,
+                direction=direction,
+                transport=args.transport,
+                binding_token=binding_token,
+            )
+            (run_dir / "grant.redacted.json").write_text(
+                json.dumps({**grant, "session_binding_token": "<redacted>"}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            grant_tmp = run_dir / ".grant.tmp.json"
+            try:
+                grant_tmp.write_text(
+                    json.dumps(grant, separators=(",", ":")) + "\n", encoding="utf-8"
+                )
+                push_res = run_cmd(
+                    [
+                        "xcrun",
+                        "devicectl",
+                        "device",
+                        "copy",
+                        "to",
+                        "--device",
+                        viewer_node.target,
+                        "--domain-type",
+                        "appDataContainer",
+                        "--domain-identifier",
+                        IOS_PROBE_BUNDLE_ID,
+                        "--source",
+                        str(grant_tmp),
+                        "--destination",
+                        f"Documents/{grant_name}",
+                    ],
+                    timeout=15.0,
+                    check=False,
+                )
+                if push_res.returncode != 0:
+                    raise RuntimeError(
+                        f"devicectl copy grant failed: {(push_res.stderr or push_res.stdout).strip()}"
+                    )
+            finally:
+                try:
+                    grant_tmp.unlink()
+                except OSError:
+                    pass
+
+            host_out, host_err, host_code = host_col.finish(float(args.duration) + 25.0)
+            (run_dir / "host.log").write_text(
+                host_out
+                + (f"\n--- STDERR ---\n{host_err}" if host_err else "")
+                + f"\n--- EXIT {host_code} ---\n",
+                encoding="utf-8",
+            )
+            if host_code != 0:
+                ok = False
+                tail = (host_err or host_out).strip().splitlines()[-3:]
+                print(f"  host exited with code {host_code}: {' | '.join(tail)}", file=sys.stderr)
+
+            done_local = run_dir / "viewer.final_stats.json"
+            done_deadline = time.monotonic() + 25.0
+            final_stats: dict[str, Any] | None = None
+            while time.monotonic() < done_deadline:
+                if pull_file_from_node(
+                    viewer_node,
+                    f"Documents/{done_name}",
+                    done_local,
+                    adb_bin=None,
+                    adb_serial=None,
+                ):
+                    text = done_local.read_text(encoding="utf-8").strip()
+                    if text:
+                        final_stats = json.loads(text)
+                        break
+                time.sleep(0.35)
+            if final_stats is not None:
+                print(
+                    f"  mobile viewer DONE: frames={final_stats.get('frames_rendered')} "
+                    f"zc={final_stats.get('zero_copy')} fps={final_stats.get('fps')} "
+                    f"dec_ms={final_stats.get('decode_ms')} rtt_ms={final_stats.get('rtt_ms')}"
+                )
+            else:
+                print(
+                    f"WARNING: iOS viewer did not write Documents/{done_name} before timeout",
+                    file=sys.stderr,
+                )
+                ok = False
+            return ok
+        elif viewer_node.kind == "adb-apk":
+            assert adb_bin is not None
+            serial = adb_serials[viewer_node.raw]
+            adb_shell(
+                adb_bin,
+                serial,
+                "settings put global stay_on_while_plugged_in 7; svc power stayon true; input keyevent KEYCODE_WAKEUP",
+                timeout=8.0,
+                check=False,
+            )
+            run_cmd(
+                adb_cmd(adb_bin, serial, "reverse", f"tcp:{rdv.port}", f"tcp:{rdv.port}"),
+                timeout=10.0,
+            )
+            adb_reversed = True
+            am_cmd = (
+                f"am start -S -W -n {ANDROID_PROBE_ACTIVITY} "
+                f"--ez pinned_bench true "
+                f"--es rendezvous 127.0.0.1:{rdv.port} "
+                f"--ei duration_s {viewer_dur} "
+                f"--es trace_out {shlex.quote(viewer_trace_remote)}"
+            )
+            res = adb_shell(adb_bin, serial, am_cmd, timeout=20.0, check=False)
+            (run_dir / "viewer.launch.log").write_text(
+                res.stdout + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""),
+                encoding="utf-8",
+            )
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"adb am start failed (code {res.returncode}): "
+                    f"{(res.stderr or res.stdout).strip()}"
+                )
+        else:
+            raise RuntimeError(f"unsupported mobile viewer node: {viewer_node.raw}")
+
+        viewer_ready = validate_ready(rdv.accept_ready(timeout_s=25.0), "viewer")
+        print(
+            f"  mobile viewer READY: VO={viewer_ready['control_addr']} "
+            f"VI={viewer_ready['media_addr']}"
+        )
+
+        host_argv = build_pinned_role_command(
+            role="host",
+            direction=direction,
+            transport=args.transport,
+            bin_path=host_bin,
+            bind_ip=host_bind_ip,
+            source=args.source,
+            workload=args.workload,
+            duration_s=args.duration,
+            trace_path=host_trace_remote,
+            readback_mode="off",
+            hover_interval_ms=args.hover_interval_ms,
+            hover_timeout_ms=args.hover_timeout_ms,
+            bulk_paste_mib=args.bulk_paste_mib,
+            bulk_yielding=args.bulk_yielding,
+            session_id=session_id,
+            binding_token=binding_token,
+            viewer_ready=viewer_ready,
+            viewer_ip=None,
+        )
+        host_proc = spawn_on_node(
+            host_node,
+            host_argv,
+            adb_bin=adb_bin,
+            adb_serial=adb_serials.get(host_node.raw),
+        )
+        host_col = StreamCollector(host_proc)
+        host_ready = validate_ready(host_col.wait_ready(PINNED_READY_TIMEOUT_S), "host")
+        print(f"  host READY:   VO={host_ready['control_addr']} VI={host_ready['media_addr']}")
+
+        grant = build_viewer_session_grant(
+            session_id=session_id,
+            host_label=host_node.raw,
+            host_ready=host_ready,
+            host_ip=host_ip,
+            direction=direction,
+            transport=args.transport,
+            binding_token=binding_token,
+        )
+        (run_dir / "grant.redacted.json").write_text(
+            json.dumps({**grant, "session_binding_token": "<redacted>"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        rdv.send_grant(grant)
+
+        # Wait for host to finish streaming (exact `args.duration`), then wait for mobile viewer
+        # to flush `viewer.trace.jsonl` and report `DONE`.
+        host_out, host_err, host_code = host_col.finish(float(args.duration) + 25.0)
+        (run_dir / "host.log").write_text(
+            host_out
+            + (f"\n--- STDERR ---\n{host_err}" if host_err else "")
+            + f"\n--- EXIT {host_code} ---\n",
+            encoding="utf-8",
+        )
+        if host_code != 0:
+            ok = False
+            tail = (host_err or host_out).strip().splitlines()[-3:]
+            print(f"  host exited with code {host_code}: {' | '.join(tail)}", file=sys.stderr)
+
+        final_stats = rdv.wait_done(timeout_s=25.0)
+        if final_stats is not None:
+            (run_dir / "viewer.final_stats.json").write_text(
+                json.dumps(final_stats, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            print(
+                f"  mobile viewer DONE: frames={final_stats.get('frames_rendered')} "
+                f"zc={final_stats.get('zero_copy')} fps={final_stats.get('fps')} "
+                f"dec_ms={final_stats.get('decode_ms')} rtt_ms={final_stats.get('rtt_ms')}"
+            )
+        else:
+            print("WARNING: mobile viewer did not send DONE before timeout", file=sys.stderr)
+            ok = False
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: mobile pinned run {run_idx} failed: {exc}", file=sys.stderr)
+        ok = False
+        if host_col is not None:
+            host_col.finish(3.0)
+    finally:
+        rdv.close()
+        if adb_reversed and adb_bin:
+            serial = adb_serials.get(viewer_node.raw)
+            if serial:
+                run_cmd(
+                    adb_cmd(adb_bin, serial, "reverse", "--remove", f"tcp:{rdv.port}"),
+                    timeout=5.0,
+                    check=False,
+                )
+    return ok
+
+
 # ---------------------------------------------------------------------------
 # Environment fallbacks (`env_state` fields the traces did not carry)
 # ---------------------------------------------------------------------------
@@ -1175,7 +1734,7 @@ def _run_probe(node: NodeSpec, script: str, adb_bin: str | None, adb_serial: str
             return run_cmd(["sh", "-c", script], timeout=8.0, check=False).stdout
         if node.kind == "ssh":
             return ssh_run(node.target, script, timeout=10.0, check=False).stdout
-        if node.kind == "adb" and adb_bin and adb_serial:
+        if node.kind in ("adb", "adb-apk") and adb_bin and adb_serial:
             return adb_shell(adb_bin, adb_serial, script, timeout=8.0, check=False).stdout
     except (subprocess.SubprocessError, OSError):
         return ""
@@ -1183,6 +1742,8 @@ def _run_probe(node: NodeSpec, script: str, adb_bin: str | None, adb_serial: str
 
 
 def probe_node_thermal(node: NodeSpec, adb_bin: str | None, adb_serial: str | None) -> str:
+    if node.kind == "devicectl":
+        return "nominal"
     raw = _run_probe(node, THERMAL_PROBE_SH, adb_bin, adb_serial)
     if not raw.strip():
         return "unknown"
@@ -1194,6 +1755,8 @@ def probe_node_thermal(node: NodeSpec, adb_bin: str | None, adb_serial: str | No
 
 
 def probe_node_awdl(node: NodeSpec, adb_bin: str | None, adb_serial: str | None) -> str:
+    if node.kind in ("devicectl", "adb-apk"):
+        return "down"
     raw = _run_probe(node, AWDL_PROBE_SH, adb_bin, adb_serial)
     return classify_ifconfig_awdl(raw) if raw.strip() else "down"
 
@@ -1561,15 +2124,23 @@ def evaluate_ratchets(
         return []
     doc = json.loads(ratchets_path.read_text(encoding="utf-8"))
     profiles = doc.get("profiles") or {}
-    is_linux_viewer = "linux" in viewer_os.lower()
+    os_low = viewer_os.lower()
+    is_ipados_viewer = "ipad" in os_low or "ios" in os_low
+    is_android_viewer = "android" in os_low
+    is_linux_viewer = "linux" in os_low and not is_android_viewer
     if source == "display" and transport == "lan":
         profile_name = "direct_lan_display"
     elif transport == "tailscale" and source != "display":
         profile_name = "tailscale_direct_synthetic"
     elif transport == "lan" and source != "display":
-        profile_name = (
-            "direct_lan_synthetic_linux_viewer" if is_linux_viewer else "direct_lan_synthetic"
-        )
+        if is_ipados_viewer:
+            profile_name = "direct_lan_synthetic_ipados_viewer"
+        elif is_android_viewer:
+            profile_name = "direct_lan_synthetic_android_viewer"
+        elif is_linux_viewer:
+            profile_name = "direct_lan_synthetic_linux_viewer"
+        else:
+            profile_name = "direct_lan_synthetic"
     else:
         return []
     limits = profiles.get(profile_name)
@@ -2239,7 +2810,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.direction == "auto" and pinned:
-        direction = "viewer-dials-host"  # ADR-004 default (works behind CGNAT / stateful NAT)
+        if viewer_node.kind == "devicectl" and args.transport == "lan":
+            # Seat v2 HostDialsViewer (late-armed mutual-mTLS listeners on iPad) avoids
+            # unattended iOS Local Network outbound-consent blocks while running the exact
+            # same dual-channel VO+VI `spawn_pinned_viewer` data plane.
+            direction = "host-dials-viewer"
+        else:
+            direction = "viewer-dials-host"  # ADR-004 default (works behind CGNAT / stateful NAT)
     elif args.direction == "auto":
         direction = (
             "viewer-dials-host"
@@ -2265,16 +2842,16 @@ def main(argv: list[str] | None = None) -> int:
 
     adb_bin: str | None = None
     adb_serials: dict[str, str] = {}
-    if host_node.kind == "adb" or viewer_node.kind == "adb":
+    if host_node.kind in ("adb", "adb-apk") or viewer_node.kind in ("adb", "adb-apk"):
         if args.dry_run:
             adb_bin = args.adb or "adb"
             for n in (host_node, viewer_node):
-                if n.kind == "adb":
+                if n.kind in ("adb", "adb-apk"):
                     adb_serials[n.raw] = n.target
         else:
             adb_bin = find_adb(args.adb)
             for n in (host_node, viewer_node):
-                if n.kind == "adb":
+                if n.kind in ("adb", "adb-apk"):
                     adb_serials[n.raw] = resolve_adb_serial(adb_bin, n.target)
 
     # Resolve binaries.
@@ -2298,6 +2875,10 @@ def main(argv: list[str] | None = None) -> int:
             return str(local_driver_bin)
         if node.kind == "adb":
             return ADB_REMOTE_BIN
+        if node.kind == "adb-apk":
+            return ANDROID_PROBE_ACTIVITY
+        if node.kind == "devicectl":
+            return IOS_PROBE_BUNDLE_ID
         if args.dry_run:
             return args.ssh_bin or (
                 "plugged-in-desktop" if args.mode == "desktop-app" else "plugged-in-bench"
@@ -2308,6 +2889,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             return {
                 "kind": node.kind,
+                "os": "ipados" if node.kind == "devicectl" else ("android" if node.kind == "adb-apk" else ""),
                 "target": node.target,
                 "network": {
                     "lan_ip": "127.0.0.1" if node.kind == "local" else "192.0.2.10",
@@ -2318,6 +2900,11 @@ def main(argv: list[str] | None = None) -> int:
             return snapshot_local_node(node.target)
         if node.kind == "ssh":
             return snapshot_ssh_node(node.target, args.ssh_repo)
+        if node.kind == "devicectl":
+            return snapshot_devicectl_node(node.target)
+        if node.kind == "adb-apk":
+            assert adb_bin is not None
+            return snapshot_adb_apk_node(adb_bin, adb_serials[node.raw])
         assert adb_bin is not None
         return snapshot_adb_node(adb_bin, adb_serials[node.raw])
 
@@ -2342,13 +2929,22 @@ def main(argv: list[str] | None = None) -> int:
 
     # Resolve IPs (loopback shortcut when both nodes are local).
     both_local = host_node.kind == "local" and viewer_node.kind == "local"
+    mobile_viewer = viewer_node.kind in ("devicectl", "adb-apk")
     if both_local:
         host_ip = args.host_ip or "127.0.0.1"
         viewer_ip = args.viewer_ip or "127.0.0.1"
     else:
         try:
             host_ip = args.host_ip or pick_node_ip(host_node, host_snap_pre, args.transport)
-            viewer_ip = args.viewer_ip or pick_node_ip(viewer_node, viewer_snap_pre, args.transport)
+            if mobile_viewer and direction == "viewer-dials-host":
+                # Viewer dials the host; viewer IP is informational only.
+                viewer_ip = args.viewer_ip or (
+                    (viewer_snap_pre.get("network") or {}).get("lan_ip") or "mobile-dialer"
+                )
+            else:
+                viewer_ip = args.viewer_ip or pick_node_ip(
+                    viewer_node, viewer_snap_pre, args.transport
+                )
         except RuntimeError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -2393,6 +2989,10 @@ def main(argv: list[str] | None = None) -> int:
             return str(run_root / f"run-{run_idx}" / name)
         if node.kind == "adb":
             return f"{ADB_REMOTE_TRACE_DIR}/{ts_slug}-{safe_tag}-r{run_idx}-{name}"
+        if node.kind == "adb-apk":
+            return f"{ANDROID_PROBE_EXT_DIR}/{ts_slug}-{safe_tag}-r{run_idx}-{name}"
+        if node.kind == "devicectl":
+            return f"Documents/{ts_slug}-{safe_tag}-r{run_idx}-{name}"
         return f"/tmp/plugged-in-{ts_slug}-{safe_tag}-r{run_idx}-{name}"
 
     for run_idx in range(1, args.runs + 1):
@@ -2482,25 +3082,44 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 continue
             print(f"\n--- Run {run_idx}/{args.runs} (pinned {direction}) ---")
-            run_ok = run_pinned_session_e2e(
-                args=args,
-                run_idx=run_idx,
-                ts_slug=ts_slug,
-                run_dir=run_dir,
-                direction=direction,
-                host_node=host_node,
-                viewer_node=viewer_node,
-                host_bin=host_bin,
-                viewer_bin=viewer_bin,
-                host_ip=host_ip,
-                viewer_ip=viewer_ip,
-                host_bind_ip=host_bind_ip,
-                viewer_bind_ip=viewer_bind_ip,
-                host_trace_remote=host_trace_remote,
-                viewer_trace_remote=viewer_trace_remote,
-                adb_bin=adb_bin,
-                adb_serials=adb_serials,
-            )
+            if mobile_viewer:
+                run_ok = run_pinned_mobile_session_e2e(
+                    args=args,
+                    run_idx=run_idx,
+                    ts_slug=ts_slug,
+                    run_dir=run_dir,
+                    direction=direction,
+                    host_node=host_node,
+                    viewer_node=viewer_node,
+                    host_bin=host_bin,
+                    host_ip=host_ip,
+                    viewer_ip=viewer_ip,
+                    host_bind_ip=host_bind_ip,
+                    host_trace_remote=host_trace_remote,
+                    viewer_trace_remote=viewer_trace_remote,
+                    adb_bin=adb_bin,
+                    adb_serials=adb_serials,
+                )
+            else:
+                run_ok = run_pinned_session_e2e(
+                    args=args,
+                    run_idx=run_idx,
+                    ts_slug=ts_slug,
+                    run_dir=run_dir,
+                    direction=direction,
+                    host_node=host_node,
+                    viewer_node=viewer_node,
+                    host_bin=host_bin,
+                    viewer_bin=viewer_bin,
+                    host_ip=host_ip,
+                    viewer_ip=viewer_ip,
+                    host_bind_ip=host_bind_ip,
+                    viewer_bind_ip=viewer_bind_ip,
+                    host_trace_remote=host_trace_remote,
+                    viewer_trace_remote=viewer_trace_remote,
+                    adb_bin=adb_bin,
+                    adb_serials=adb_serials,
+                )
             if not run_ok:
                 any_run_failed = True
         else:

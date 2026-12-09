@@ -12,12 +12,13 @@ struct PluggedInProbeApp: App {
                 .onAppear {
                     UIApplication.shared.isIdleTimerDisabled = true
                     if !controller.isRunning {
-                        controller.startViewer()
+                        controller.startFromLaunchConfiguration()
                     }
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     switch newPhase {
                     case .active:
+                        UIApplication.shared.isIdleTimerDisabled = true
                         controller.handleScenePhaseChanged(isActive: true)
                     case .background:
                         controller.handleScenePhaseChanged(isActive: false)

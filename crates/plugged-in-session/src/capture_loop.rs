@@ -2,19 +2,22 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::atomic::Ordering;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use plugged_in_media::{MediaError, clamp_negotiated_video_mode};
 use plugged_in_media::{
-    ColorMatrix, EncodedFrame, PixelFormat, ReceiverVideoCapability, VideoModeRequest,
-    now_monotonic_us,
+    ColorMatrix, MediaError, PixelFormat, clamp_negotiated_video_mode, now_monotonic_us,
 };
+use plugged_in_media::{EncodedFrame, ReceiverVideoCapability, VideoModeRequest};
 use plugged_in_protocol::CursorOwnershipDecision;
 
 use crate::config::{HostSourceMode, ScreenShareHost};
 use crate::recovery::GenerationFencedAbrGate;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::telemetry;
 use crate::telemetry_hub::TelemetryHub;
 
