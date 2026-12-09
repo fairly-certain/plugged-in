@@ -31,6 +31,7 @@ let package = Package(
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("Network"),
+                .linkedLibrary("resolv"),
             ]
         ),
     ]

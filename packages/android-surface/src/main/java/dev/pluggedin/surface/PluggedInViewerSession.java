@@ -209,6 +209,17 @@ public final class PluggedInViewerSession implements AutoCloseable {
         return PluggedInNativeBridge.getStatsJson(nativeHandle);
     }
 
+    /**
+     * Forward an OS {@code ConnectivityManager.NetworkCallback} transition ({@code NETWORK_*}) so
+     * the pinned viewer rebinds its QUIC endpoints and active Tier 3 iroh rig immediately.
+     */
+    public void notifyNetworkChange(int kind, String networkId) {
+        long h = nativeHandle;
+        if (h != 0L) {
+            PluggedInNativeBridge.notifyNetworkChange(h, kind, networkId != null ? networkId : "");
+        }
+    }
+
     /** Live carrier tier code ({@code PluggedInNativeBridge.CARRIER_*}). */
     public int getCarrierTier() {
         return PluggedInNativeBridge.getCarrierTier(nativeHandle);
