@@ -1,6 +1,7 @@
 import Combine
 import Darwin
 import Foundation
+import Network
 import PluggedInAppleSurface
 import SwiftUI
 import UIKit
@@ -89,6 +90,17 @@ final class ProbeSessionController: ObservableObject {
     @Published var traceFileName: String = "viewer.trace.jsonl"
     @Published var flightFileName: String = ""
     @Published var lastFlightDumpMessage: String?
+    /// Active uplink as seen by `NWPathMonitor` (`wifi en0`, `cellular pdp_ip0`, `offline`).
+    @Published private(set) var networkLabel: String = "unknown"
+    /// Count of path transitions forwarded to `notifyNetworkChange` (rebinds).
+    @Published private(set) var networkChangeCount: Int = 0
+
+    /// Wi-Fi <-> cellular / ethernet transitions: forwarded to the native session so the Tier 1/2
+    /// `quinn` endpoints and the Tier 3 `iroh` rig rebind at once instead of waiting for idle
+    /// timeouts.
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "dev.pluggedin.probe.network-path", qos: .userInitiated)
+    private var lastPathSignature: String?
 
     private var pinnedBenchMode = false
     private var pinnedDirection: String = "viewer-dials-host"
@@ -103,6 +115,61 @@ final class ProbeSessionController: ObservableObject {
 
     init() {
         parseLaunchConfiguration()
+        startNetworkMonitor()
+    }
+
+    deinit {
+        pathMonitor.cancel()
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let (kind, interfaceName) = Self.classify(path)
+            Task { @MainActor [weak self] in
+                self?.handlePathUpdate(kind: kind, interfaceName: interfaceName)
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
+
+    /// Primary physical uplink of `path` (ignoring `utun` / Tailscale and loopback).
+    nonisolated private static func classify(_ path: NWPath) -> (PluggedInNetworkKind, String?) {
+        guard path.status == .satisfied else { return (.offline, nil) }
+        let physical = path.availableInterfaces.first {
+            $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet
+        }
+        switch physical?.type {
+        case .cellular?:
+            return (.cellular, physical?.name)
+        case .wiredEthernet?:
+            return (.ethernet, physical?.name)
+        case .wifi?:
+            return (.wifi, physical?.name)
+        default:
+            if path.usesInterfaceType(.cellular) { return (.cellular, nil) }
+            if path.usesInterfaceType(.wiredEthernet) { return (.ethernet, nil) }
+            return (.wifi, nil)
+        }
+    }
+
+    private func handlePathUpdate(kind: PluggedInNetworkKind, interfaceName: String?) {
+        let label = Self.label(kind) + (interfaceName.map { " \($0)" } ?? "")
+        let signature = "\(kind.rawValue)|\(interfaceName ?? "-")"
+        networkLabel = label
+        defer { lastPathSignature = signature }
+        // The first callback reports the launch path: nothing to rebind yet.
+        guard let previous = lastPathSignature, previous != signature else { return }
+        networkChangeCount += 1
+        session.notifyNetworkChange(kind, interfaceName: interfaceName)
+    }
+
+    private static func label(_ kind: PluggedInNetworkKind) -> String {
+        switch kind {
+        case .wifi: return "wifi"
+        case .cellular: return "cellular"
+        case .ethernet: return "ethernet"
+        case .offline: return "offline"
+        }
     }
 
     private func parseLaunchConfiguration() {
@@ -171,7 +238,7 @@ final class ProbeSessionController: ObservableObject {
         return documentsDirectory().appendingPathComponent(nameOrPath)
     }
 
-    private static func splitHostPort(_ raw: String) -> (String, UInt16)? {
+    nonisolated private static func splitHostPort(_ raw: String) -> (String, UInt16)? {
         guard let colon = raw.lastIndex(of: ":") else { return nil }
         let host = String(raw[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
         let portStr = String(raw[raw.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -234,6 +301,18 @@ final class ProbeSessionController: ObservableObject {
         let dumpURL = documentsDirectory().appendingPathComponent("flight-\(stamp).jsonl")
         session.dumpFlightRecorder(to: dumpURL.path, reason: reason)
         lastFlightDumpMessage = "Dumped \(dumpURL.lastPathComponent)"
+    }
+
+    /// Persist an exported flight-recorder bundle (`benchmarks/SCHEMA.md` JSON) to Documents.
+    func saveFlightBundle(_ json: String) {
+        let stamp = Int(Date().timeIntervalSince1970)
+        let url = documentsDirectory().appendingPathComponent("flight-bundle-\(stamp).json")
+        do {
+            try json.write(to: url, atomically: true, encoding: .utf8)
+            lastFlightDumpMessage = "Exported \(url.lastPathComponent)"
+        } catch {
+            lastFlightDumpMessage = "Bundle export failed: \(error.localizedDescription)"
+        }
     }
 
     /// Headless Seat v2 pinned benchmark driver using `PluggedInViewerSession.preparePinnedViewer`

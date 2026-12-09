@@ -108,6 +108,15 @@ if [[ -z "${DEVELOPMENT_TEAM:-}" ]]; then
   DEVELOPMENT_TEAM="$(detect_team_id || true)"
 fi
 
+# CFBundleVersion must be a strictly numeric, monotonic build integer: CI sets BUILD_NUMBER,
+# local builds fall back to the commit count. The commit SHA goes in PluggedInBuildSHA/SWBuildSHA.
+BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || echo 1)}"
+if ! [[ "${BUILD_NUMBER}" =~ ^[0-9]+$ ]] || [[ "${BUILD_NUMBER}" -lt 1 ]]; then
+  echo "ERROR: BUILD_NUMBER '${BUILD_NUMBER}' must be a positive integer for CFBundleVersion." >&2
+  exit 2
+fi
+BUILD_SHA="${PLUGGED_IN_BUILD_SHA:-$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || echo dev)}"
+
 DERIVED_DATA="${CARGO_TARGET_DIR}/xcode-derived"
 echo "==> [2/3] Building PluggedInProbe.app via xcodebuild (${CONFIGURATION}, iphoneos arm64)..."
 
@@ -120,7 +129,10 @@ XCODE_ARGS=(
   ARCHS=arm64
   ONLY_ACTIVE_ARCH=YES
   PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}"
+  CURRENT_PROJECT_VERSION="${BUILD_NUMBER}"
+  PLUGGED_IN_BUILD_SHA="${BUILD_SHA}"
 )
+echo "    Version 0.2.0 build ${BUILD_NUMBER} (${BUILD_SHA})"
 
 if [[ -n "${DEVELOPMENT_TEAM:-}" ]]; then
   echo "    Using DEVELOPMENT_TEAM=${DEVELOPMENT_TEAM} (bundle=${BUNDLE_ID})"
@@ -144,6 +156,15 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
   exit 1
 fi
 echo "    Built app bundle: ${APP_BUNDLE}"
+PLIST="${APP_BUNDLE}/Info.plist"
+SHORT_VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "${PLIST}")"
+BUNDLE_VERSION="$(plutil -extract CFBundleVersion raw -o - "${PLIST}")"
+PLIST_SHA="$(plutil -extract PluggedInBuildSHA raw -o - "${PLIST}")"
+if [[ "${SHORT_VERSION}" != "0.2.0" ]] || ! [[ "${BUNDLE_VERSION}" =~ ^[0-9]+$ ]] || [[ "${PLIST_SHA}" != "${BUILD_SHA}" ]]; then
+  echo "ERROR: bundle versioning check failed (short=${SHORT_VERSION} build=${BUNDLE_VERSION} sha=${PLIST_SHA})" >&2
+  exit 1
+fi
+echo "    Info.plist: CFBundleShortVersionString=${SHORT_VERSION} CFBundleVersion=${BUNDLE_VERSION} PluggedInBuildSHA=${PLIST_SHA}"
 
 if [[ "${DO_INSTALL}" -eq 1 ]]; then
   if [[ -z "${DEVICE_UDID}" ]]; then

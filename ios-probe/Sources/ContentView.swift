@@ -6,6 +6,7 @@ struct ContentView: View {
     @ObservedObject var session: PluggedInViewerSession
     @State private var showHud: Bool = true
     @State private var showControls: Bool = false
+    @State private var showWaterfall: Bool = false
 
     private var statusColor: Color {
         switch session.stats.status {
@@ -76,6 +77,9 @@ struct ContentView: View {
                         Text("frames \(session.stats.framesRendered)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.white.opacity(0.75))
+                        Text("net \(controller.networkLabel) (\(controller.networkChangeCount) rebinds)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.75))
                     }
 
                     if let notice = session.stats.notice, !notice.isEmpty {
@@ -98,6 +102,16 @@ struct ContentView: View {
                 .padding(.top, 12)
                 .padding(.leading, 12)
             }
+
+            // Carrier tier + `Relayed · Low-Bandwidth` pill, toggleable 10 Hz waterfall,
+            // stress presets and flight-recorder bundle export.
+            PluggedInWaterfallHudOverlay(session: session, isExpanded: $showWaterfall) { json in
+                controller.saveFlightBundle(json)
+            }
+            .frame(maxWidth: 420)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            .padding(.bottom, 12)
+            .padding(.leading, 4)
 
             VStack(alignment: .trailing, spacing: 8) {
                 HStack(spacing: 8) {
