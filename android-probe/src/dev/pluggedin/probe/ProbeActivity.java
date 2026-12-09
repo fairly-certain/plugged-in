@@ -5,6 +5,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -17,6 +21,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
+import dev.pluggedin.surface.PluggedInHudOverlayView;
 import dev.pluggedin.surface.PluggedInNativeBridge;
 import dev.pluggedin.surface.PluggedInSurfaceView;
 import dev.pluggedin.surface.PluggedInViewerSession;
@@ -30,6 +35,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -50,6 +57,15 @@ public final class ProbeActivity extends Activity {
     private PluggedInSurfaceView surfaceView;
     private TextView hudView;
     private TextView modeButton;
+    private TextView waterfallButton;
+    private PluggedInHudOverlayView wanHudView;
+
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    /** Last forwarded uplink signature ({@code kind|interface}); {@code null} before the first. */
+    private String lastNetworkSignature;
+    private volatile String networkLabel = "unknown";
+    private volatile int networkChangeCount = 0;
 
     private int listenPort = 24940;
     private String dialHost = "";
@@ -125,7 +141,37 @@ public final class ProbeActivity extends Activity {
         modeLp.setMargins(pad, pad, pad, pad);
         root.addView(modeButton, modeLp);
 
+        // Carrier tier + "Relayed · Low-Bandwidth" pill, toggleable 10 Hz waterfall, stress
+        // presets and flight-recorder bundle export.
+        float density = getResources().getDisplayMetrics().density;
+        wanHudView = new PluggedInHudOverlayView(this);
+        wanHudView.setSession(session);
+        wanHudView.setExpanded(false);
+        wanHudView.setExportListener(this::saveFlightBundle);
+        FrameLayout.LayoutParams wanLp = new FrameLayout.LayoutParams(
+                (int) (340 * density),
+                (int) (150 * density),
+                Gravity.BOTTOM | Gravity.START);
+        wanLp.setMargins(pad, pad, pad, pad);
+        root.addView(wanHudView, wanLp);
+
+        waterfallButton = new TextView(this);
+        waterfallButton.setTypeface(Typeface.MONOSPACE);
+        waterfallButton.setTextSize(11f);
+        waterfallButton.setTextColor(Color.WHITE);
+        waterfallButton.setBackgroundColor(Color.argb(180, 20, 24, 30));
+        waterfallButton.setPadding(pad, pad / 2, pad, pad / 2);
+        waterfallButton.setText("WAN HUD: ON");
+        waterfallButton.setOnClickListener(v -> toggleWanHud());
+        FrameLayout.LayoutParams wfLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.END);
+        wfLp.setMargins(pad, pad, pad, pad);
+        root.addView(waterfallButton, wfLp);
+
         setContentView(root);
+        registerNetworkCallback();
         applyLaunchIntent(getIntent());
         startProbeSession();
     }
@@ -153,6 +199,7 @@ public final class ProbeActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        unregisterNetworkCallback();
         stopProbeSession();
         session.close();
         super.onDestroy();
@@ -174,6 +221,141 @@ public final class ProbeActivity extends Activity {
         if (modeButton != null) {
             modeButton.setText(nextTrackpad ? "MODE: TRACKPAD" : "MODE: DIRECT");
             modeButton.setTextColor(nextTrackpad ? Color.CYAN : Color.WHITE);
+        }
+    }
+
+    private void toggleWanHud() {
+        if (wanHudView == null) {
+            return;
+        }
+        boolean show = wanHudView.getVisibility() != android.view.View.VISIBLE;
+        wanHudView.setVisibility(show ? android.view.View.VISIBLE : android.view.View.GONE);
+        waterfallButton.setText(show ? "WAN HUD: ON" : "WAN HUD: OFF");
+    }
+
+    /** Persist an exported {@code SCHEMA.md} flight-recorder bundle next to the trace files. */
+    private void saveFlightBundle(String json) {
+        final File out = resolveWritableFile("", "flight-bundle-" + (System.currentTimeMillis() / 1000L) + ".json");
+        new Thread(() -> {
+            writeTextFile(out, json + "\n");
+            Log.i(TAG, "FLIGHT_BUNDLE " + out.getAbsolutePath() + " bytes=" + json.length());
+        }, "plugged-in-flight-bundle").start();
+    }
+
+    // --- Network-change rebind (Wi-Fi <-> cellular) ------------------------------------------
+
+    private void registerNetworkCallback() {
+        connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (connectivityManager == null) {
+            return;
+        }
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                onDefaultNetworkChanged(network, connectivityManager.getNetworkCapabilities(network));
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                onDefaultNetworkChanged(network, caps);
+            }
+
+            @Override
+            public void onLost(Network network) {
+                forwardNetworkChange(PluggedInNativeBridge.NETWORK_OFFLINE, null);
+            }
+        };
+        try {
+            // Default-network callback: fires on the uplink the QUIC / iroh sockets actually use.
+            connectivityManager.registerDefaultNetworkCallback(networkCallback, mainHandler);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "registerDefaultNetworkCallback failed: " + e.getMessage());
+            networkCallback = null;
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        if (connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        networkCallback = null;
+    }
+
+    private void onDefaultNetworkChanged(Network network, NetworkCapabilities caps) {
+        int kind;
+        if (caps == null) {
+            kind = PluggedInNativeBridge.NETWORK_WIFI;
+        } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+            kind = PluggedInNativeBridge.NETWORK_CELLULAR;
+        } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+            kind = PluggedInNativeBridge.NETWORK_ETHERNET;
+        } else {
+            kind = PluggedInNativeBridge.NETWORK_WIFI;
+        }
+        String iface = null;
+        LinkProperties lp = connectivityManager.getLinkProperties(network);
+        if (lp != null) {
+            iface = lp.getInterfaceName();
+        }
+        forwardNetworkChange(kind, iface != null ? iface : String.valueOf(network.getNetworkHandle()));
+    }
+
+    /**
+     * Forward a real uplink transition to the native viewer so the Tier 1/2 {@code quinn}
+     * endpoints and the Tier 3 {@code iroh} rig rebind at once. Capability churn on the same
+     * uplink (signal strength, bandwidth estimates) is ignored, as is the launch network.
+     */
+    private void forwardNetworkChange(int kind, String networkId) {
+        String signature = kind + "|" + (networkId != null ? networkId : "-");
+        networkLabel = networkKindLabel(kind) + (networkId != null ? " " + networkId : "");
+        String previous = lastNetworkSignature;
+        lastNetworkSignature = signature;
+        if (previous == null || previous.equals(signature)) {
+            return;
+        }
+        networkChangeCount++;
+        Log.i(TAG, "NETWORK_CHANGE " + previous + " -> " + signature);
+        notifySessionNetworkChange(kind, networkId);
+    }
+
+    /**
+     * {@code session.notifyNetworkChange(kind, networkId)}. The current AAR exposes only the
+     * static {@link PluggedInNativeBridge#notifyNetworkChange(long, int, String)} entry point, so
+     * prefer a session-level method when present and otherwise forward with the session's live
+     * native handle.
+     */
+    private void notifySessionNetworkChange(int kind, String networkId) {
+        try {
+            Method m = PluggedInViewerSession.class.getMethod("notifyNetworkChange", int.class, String.class);
+            m.invoke(session, kind, networkId);
+            return;
+        } catch (NoSuchMethodException ignored) {
+            // Fall through to the bridge.
+        } catch (Exception e) {
+            Log.w(TAG, "notifyNetworkChange failed: " + e.getMessage());
+            return;
+        }
+        try {
+            Field f = PluggedInViewerSession.class.getDeclaredField("nativeHandle");
+            f.setAccessible(true);
+            long handle = f.getLong(session);
+            if (handle != 0L) {
+                PluggedInNativeBridge.notifyNetworkChange(handle, kind, networkId);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "notifyNetworkChange bridge fallback failed: " + e.getMessage());
+        }
+    }
+
+    private static String networkKindLabel(int kind) {
+        switch (kind) {
+            case PluggedInNativeBridge.NETWORK_WIFI: return "wifi";
+            case PluggedInNativeBridge.NETWORK_CELLULAR: return "cellular";
+            case PluggedInNativeBridge.NETWORK_ETHERNET: return "ethernet";
+            default: return "offline";
         }
     }
 
@@ -501,6 +683,13 @@ public final class ProbeActivity extends Activity {
             sb.append("DEC: ").append(backend).append('\n');
             sb.append("WIFI_LOCK: ").append(lockHeld ? "LOW_LATENCY" : "OFF")
                     .append(" | ").append(wifiInfo).append('\n');
+            sb.append("NET: ").append(networkLabel)
+                    .append(" (").append(networkChangeCount).append(" rebinds)")
+                    .append(" | TIER: ").append(obj.optString("carrier_tier_slug", "unavailable"));
+            if (obj.optBoolean("is_relayed_low_bandwidth", false)) {
+                sb.append(" | ").append(obj.optString("relayed_pill", "Relayed · Low-Bandwidth"));
+            }
+            sb.append('\n');
             sb.append("THERMAL: ").append(thermal)
                     .append(" | PORT: ").append(listenPort);
             if (!dialHost.isEmpty()) {

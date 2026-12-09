@@ -74,6 +74,15 @@ ADB="$ANDROID_SDK_ROOT/platform-tools/adb"
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target-android}"
 
+# versionName is the workspace release; versionCode must be a strictly numeric, monotonic build
+# integer (CI sets BUILD_NUMBER, local builds fall back to the commit count).
+VERSION_NAME="0.2.0"
+BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "$REPO_ROOT" rev-list --count HEAD 2>/dev/null || echo 2)}"
+if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || [[ "$BUILD_NUMBER" -lt 1 ]]; then
+  echo "error: BUILD_NUMBER '$BUILD_NUMBER' must be a positive integer for versionCode" >&2
+  exit 1
+fi
+
 echo "=== [1/4] Building plugged-in-android-surface.aar (profile=$PROFILE) ==="
 bash "$SCRIPT_DIR/build-android-aar.sh" --profile "$PROFILE"
 
@@ -130,6 +139,9 @@ echo "=== [3/4] Packaging & 16 KB-aligning APK (extractNativeLibs=false) ==="
   --manifest "$PROBE_DIR/AndroidManifest.xml" \
   --min-sdk-version 30 \
   --target-sdk-version 34 \
+  --version-code "$BUILD_NUMBER" \
+  --version-name "$VERSION_NAME" \
+  --replace-version \
   -o "$WORK_DIR/unsigned-unaligned.apk"
 
 cp "$WORK_DIR/dex/classes.dex" "$WORK_DIR/stage/classes.dex"
@@ -169,6 +181,13 @@ fi
   "$WORK_DIR/unsigned-aligned.apk"
 
 "$APKSIGNER" verify "$OUT_APK"
+
+BADGING="$("$BUILD_TOOLS_DIR/aapt2" dump badging "$OUT_APK" | head -1)"
+echo "$BADGING"
+if ! grep -q "versionCode='$BUILD_NUMBER' versionName='$VERSION_NAME'" <<<"$BADGING"; then
+  echo "error: APK versioning check failed (want versionCode=$BUILD_NUMBER versionName=$VERSION_NAME)" >&2
+  exit 1
+fi
 
 echo ""
 echo "=== Built Signed Android Probe APK ==="
