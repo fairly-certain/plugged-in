@@ -32,8 +32,8 @@ use crate::{
 };
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn maybe_send_vack(
-    ctrl_for_ack: &PeerSession,
+pub(crate) fn maybe_send_vack<S: plugged_in_transport::TransportSession>(
+    ctrl_for_ack: &S,
     reassembler: &FrameReassembler,
     stream_gen: u32,
     manual_keyframe_req: &mut bool,

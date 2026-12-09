@@ -360,3 +360,174 @@ async fn public_n0_relays_are_rejected_fail_closed() {
         );
     }
 }
+
+struct LabelSink {
+    labels: std::sync::Mutex<Vec<String>>,
+    connected: std::sync::atomic::AtomicBool,
+}
+
+impl plugged_in_session::ScreenShareHost for LabelSink {
+    fn on_video_frame(
+        &self,
+        _frame: &plugged_in_session::VideoFrame,
+        _is_warmup: bool,
+    ) -> plugged_in_session::FramePresentation {
+        plugged_in_session::FramePresentation {
+            presented: true,
+            zero_copy: true,
+            used_nv12_renderer: false,
+            gpu_ms: 0.0,
+        }
+    }
+
+    fn on_transport_discovered(
+        &self,
+        _kind: plugged_in_session::SessionTransportKind,
+        label: String,
+    ) {
+        self.labels.lock().expect("labels").push(label);
+    }
+
+    fn on_peer_connected(&self, _peer_addr: SocketAddr) {
+        self.connected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The pinned viewer itself dials Tier 3 from a grant that carries only an `iroh` block
+/// (UDP-reachable WAN host with no LAN / Tailscale candidates) and streams from a pinned host
+/// running over `LegPair::Iroh`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_viewer_streams_over_tier3_iroh_only_grant() {
+    use std::sync::atomic::Ordering;
+
+    use plugged_in_protocol::{
+        PinScheme, ScreenDialDirection, ScreenPermission, ViewerSessionGrant,
+    };
+    use plugged_in_session::{
+        HostSourceMode, PinnedHostConfig, PinnedHostStats, PinnedViewerConfig,
+        PinnedViewerTransport, VtDataRateLimitsMode, run_pinned_host_streamer, spawn_pinned_viewer,
+    };
+
+    let host_rig = IrohDualRig::bind(IrohDualRigConfig::loopback_direct())
+        .await
+        .expect("host rig");
+    let token = generate_session_binding_token().expect("token");
+    let sid = "scr-w6-viewer-tier3";
+    let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+    let grant = ViewerSessionGrant {
+        session_id: sid.into(),
+        host_label: "tier3-host".into(),
+        host_node_id: "a".repeat(64),
+        host_media_node_id: Some("b".repeat(64)),
+        pin_scheme: PinScheme::SpkiDerSha256V2,
+        direction: ScreenDialDirection::ViewerDialsHost,
+        permissions: ScreenPermission::ViewOnly,
+        session_binding_token: token.clone(),
+        expires_at_unix_s: now() + 120,
+        iroh: Some(host_rig.session_endpoints(None)),
+        ..ViewerSessionGrant::default()
+    };
+
+    let stats = Arc::new(PinnedHostStats::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let host_task = {
+        let (stats, slot, token) = (Arc::clone(&stats), Arc::clone(&slot), token.clone());
+        tokio::spawn(async move {
+            let pair = accept_three_tier(
+                None,
+                Some((&host_rig, None, None)),
+                slot,
+                &token,
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("host tier3 accept");
+            assert!(pair.is_iroh());
+            let (control, media) = pair.into_legs(&StressController::new_shared());
+            let res = run_pinned_host_streamer(PinnedHostConfig {
+                control_session: control,
+                media_session: media,
+                source: HostSourceMode::Synthetic,
+                permissions: ScreenPermission::ViewOnly,
+                seat_lease: None,
+                use_noop_injector: true,
+                custom_injector: None,
+                telemetry: None,
+                shutdown: shutdown_rx,
+                stats,
+                power: None,
+                physical_wake_policy: plugged_in_platform::PhysicalWakePolicy::default(),
+                network: None,
+                control_peer: None,
+                media_peer: None,
+                cursor_owner: None,
+                cursor_sampler: None,
+                bulk_pressure_feed: None,
+                bulk_workload: None,
+                target_bitrate_kbps: Some(4_000),
+                high_entropy_synthetic: false,
+                vt_data_rate_limits_mode: VtDataRateLimitsMode::Off,
+                receiver_video_capability: None,
+                relay_clamp: None,
+                diagnostics_stress: false,
+            })
+            .await;
+            host_rig.close().await;
+            res
+        })
+    };
+
+    let (transport, _advert) =
+        PinnedViewerTransport::bind_for_direction(LOOPBACK, ScreenDialDirection::ViewerDialsHost)
+            .expect("viewer transport");
+    let cfg = PinnedViewerConfig::from_grant(&grant, transport)
+        .expect("iroh-only grant is dialable")
+        .with_decoder_factory(Arc::new(plugged_in_media::NullDecoderFactory));
+    let sink = Arc::new(LabelSink {
+        labels: std::sync::Mutex::new(Vec::new()),
+        connected: std::sync::atomic::AtomicBool::new(false),
+    });
+    let viewer = spawn_pinned_viewer(
+        cfg,
+        Arc::clone(&sink) as Arc<dyn plugged_in_session::ScreenShareHost>,
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline
+        && !(sink.connected.load(Ordering::SeqCst) && stats.frames_sent() >= 3)
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        sink.connected.load(Ordering::SeqCst),
+        "viewer must connect over tier 3"
+    );
+    assert!(
+        stats.frames_sent() >= 3,
+        "host must stream video over LegPair::Iroh"
+    );
+    assert!(
+        stats.control_packets_rx() >= 1,
+        "viewer VO traffic must reach the host"
+    );
+    assert_eq!(stats.carrier_tier(), CarrierTier::IrohDirect);
+    assert_eq!(
+        viewer.carrier_tier(),
+        CarrierTier::IrohDirect,
+        "viewer HUD must report Tier 3"
+    );
+    assert!(
+        sink.labels
+            .lock()
+            .expect("labels")
+            .iter()
+            .any(|l| l.contains("iroh")),
+        "transport label must name the iroh tier"
+    );
+
+    viewer.shutdown();
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), host_task).await;
+}

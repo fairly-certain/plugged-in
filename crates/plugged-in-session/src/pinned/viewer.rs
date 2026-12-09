@@ -22,11 +22,13 @@ use plugged_in_protocol::{
     ScreenPermission, ViewerSessionGrant, is_valid_session_binding_token,
 };
 use plugged_in_transport::{
-    LateArmedPinHandle, NodeId, PathKind, PeerSession, QuicPeer, RebindCoordinator, RebindEvent,
-    SessionRole, TransportError, expand_dial_candidates, normalize_wire_candidate_addr,
+    LateArmedPinHandle, NodeId, PathKind, QuicPeer, RebindCoordinator, RebindEvent,
+    SessionRole, TransportError, TransportSession, expand_dial_candidates,
+    normalize_wire_candidate_addr,
 };
 
 use super::legs::local_scope_ids_for;
+use crate::leg_pair::LegSession;
 use super::{
     PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE, accept_pinned_leg,
     dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, hex_lower,
@@ -166,7 +168,7 @@ impl PinnedViewerBulkStats {
 /// hashing as it streams (never buffers the payload), then verify it. Viewer shutdown, sleep,
 /// or disconnect (`shutdown_rx`) cancels it at once.
 async fn receive_bulk_workload(
-    control: PeerSession,
+    control: LegSession,
     expected_bytes: usize,
     stats: Arc<PinnedViewerBulkStats>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -382,6 +384,12 @@ pub struct PinnedViewerConfig {
     pub bulk_expected_bytes: usize,
     /// Results of the concurrent bulk workload receiver.
     pub bulk_stats: Option<Arc<PinnedViewerBulkStats>>,
+    /// Seat v2 `iroh` grant block: when present (and built with `iroh-wan`), `ViewerDialsHost`
+    /// races Tier 1/2 `quinn` against Tier 3 sovereign `iroh` (`+250 ms`, or at once when no
+    /// `quinn` candidates exist).
+    pub iroh: Option<plugged_in_protocol::IrohSessionEndpoints>,
+    /// Grant expiry (bounds the Tier 3 ticket).
+    pub expires_at_unix_s: u64,
 }
 
 impl fmt::Debug for PinnedViewerConfig {
@@ -489,8 +497,14 @@ impl PinnedViewerConfig {
             expand_grant_candidates(&grant.control_candidates, control_peer, network.as_ref());
         let media_candidates =
             expand_grant_candidates(&grant.media_candidates, media_peer, network.as_ref());
+        let iroh = grant
+            .iroh
+            .clone()
+            .filter(|_| grant.direction == ScreenDialDirection::ViewerDialsHost)
+            .filter(|b| b.validate().is_ok() && cfg!(feature = "iroh-wan"));
         if grant.direction == ScreenDialDirection::ViewerDialsHost
             && (control_candidates.is_empty() || media_candidates.is_empty())
+            && iroh.is_none()
         {
             return Err("ViewerDialsHost grant needs dialable control AND media candidates".into());
         }
@@ -511,6 +525,8 @@ impl PinnedViewerConfig {
             network,
             bulk_expected_bytes: 0,
             bulk_stats: None,
+            iroh,
+            expires_at_unix_s: grant.expires_at_unix_s,
         })
     }
 
@@ -593,7 +609,7 @@ impl Drop for PinnedViewerShutdownGuard {
 }
 
 struct DirectInputState {
-    control: OnceLock<PeerSession>,
+    control: OnceLock<LegSession>,
     active: AtomicBool,
     telemetry: std::sync::Weak<TelemetryHub>,
 }
@@ -607,7 +623,7 @@ impl DirectInputState {
         }
     }
 
-    fn publish_control(&self, control: PeerSession) {
+    fn publish_control(&self, control: LegSession) {
         let _ = self.control.set(control);
         self.active.store(true, Ordering::Release);
     }
@@ -616,7 +632,7 @@ impl DirectInputState {
         self.active.store(false, Ordering::Release);
     }
 
-    fn live_control(&self) -> Option<&PeerSession> {
+    fn live_control(&self) -> Option<&LegSession> {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }
@@ -766,10 +782,9 @@ impl PinnedViewerHandle {
     /// Live companion carrier tier of the established `VO` leg (`Unavailable` before connect).
     #[must_use]
     pub fn carrier_tier(&self) -> plugged_in_protocol::CarrierTier {
-        self.direct_input.live_control().map_or(
-            plugged_in_protocol::CarrierTier::Unavailable,
-            |c| plugged_in_protocol::CarrierTier::from_network_path(&c.network_path()),
-        )
+        self.direct_input
+            .live_control()
+            .map_or(plugged_in_protocol::CarrierTier::Unavailable, LegSession::carrier_tier)
     }
 
     /// Canonical 6-state network path of the established `VO` leg.
@@ -858,10 +873,96 @@ pub fn spawn_pinned_viewer(
 }
 
 struct EstablishedLegs {
-    control: PeerSession,
-    media: PeerSession,
+    control: LegSession,
+    media: LegSession,
     label_addr: SocketAddr,
     path: PathKind,
+    carrier: plugged_in_protocol::CarrierTier,
+    /// Tier 3 viewer rig kept alive for the session (closed on teardown).
+    #[cfg(feature = "iroh-wan")]
+    iroh_rig: Option<plugged_in_transport_iroh::IrohDualRig>,
+}
+
+/// Tier 3 (`iroh`) + Tier 1/2 (`quinn`) 3-tier viewer dial for `ViewerDialsHost`.
+#[cfg(feature = "iroh-wan")]
+async fn establish_three_tier(
+    cfg: &PinnedViewerConfig,
+    block: &plugged_in_protocol::IrohSessionEndpoints,
+    control_peer: &QuicPeer,
+    media_peer: &QuicPeer,
+    scope_ids: &[u32],
+) -> Result<EstablishedLegs, String> {
+    use plugged_in_transport_iroh::{
+        IrohDualRig, IrohDualRigConfig, IrohPeerTicket, IrohRelayConfig, MediaRelayPolicy,
+    };
+    let expires = if cfg.expires_at_unix_s > 0 {
+        cfg.expires_at_unix_s
+    } else {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+            .saturating_add(60)
+    };
+    let ticket = IrohPeerTicket::from_session_endpoints(block, &cfg.session_binding_token, expires)
+        .map_err(|e| format!("tier3 iroh grant: {e}"))?;
+    let relay = if block.relay_urls.is_empty() {
+        IrohRelayConfig::Disabled
+    } else {
+        IrohRelayConfig::Custom(block.relay_urls.clone())
+    };
+    let rig = IrohDualRig::bind(IrohDualRigConfig {
+        vo_relay_config: relay.clone(),
+        vi_relay_config: relay,
+        media_relay_policy: MediaRelayPolicy::from_relay_fallback(
+            plugged_in_protocol::RelayFallbackPolicy::CappedRecovery,
+        ),
+        ..IrohDualRigConfig::default()
+    })
+    .await
+    .map_err(|e| format!("tier3 iroh rig bind: {e}"))?;
+    let quinn = (!cfg.control_candidates.is_empty() && !cfg.media_candidates.is_empty()).then(|| {
+        crate::three_tier::QuinnTierDial {
+            control_peer,
+            media_peer,
+            control_candidates: &cfg.control_candidates,
+            media_candidates: &cfg.media_candidates,
+            expected_control: cfg.expected_host_control,
+            expected_media: cfg.expected_host_media,
+            local_scope_ids: scope_ids,
+        }
+    });
+    let pair = crate::three_tier::dial_three_tier(crate::three_tier::ThreeTierDial {
+        quinn,
+        iroh: Some(crate::three_tier::IrohTierDial { rig: &rig, ticket }),
+        session_id: &cfg.session_id,
+        token: &cfg.session_binding_token,
+        deadline: PINNED_VIEWER_DIAL_DEADLINE,
+    })
+    .await;
+    let pair = match pair {
+        Ok(pair) => pair,
+        Err(e) => {
+            rig.close().await;
+            return Err(e);
+        }
+    };
+    let carrier = pair.carrier_tier();
+    let is_iroh = pair.is_iroh();
+    let (control, media) = pair.into_legs(crate::stress::StressController::global());
+    let label_addr = control.remote_addr();
+    Ok(EstablishedLegs {
+        control,
+        media,
+        label_addr,
+        path: PathKind::classify_ip(label_addr.ip()),
+        carrier,
+        iroh_rig: if is_iroh {
+            Some(rig)
+        } else {
+            rig.close().await;
+            None
+        },
+    })
 }
 
 /// Establish + bind BOTH legs for the configured direction.
@@ -888,6 +989,11 @@ async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, Str
                 all.extend_from_slice(&cfg.media_candidates);
                 local_scope_ids_for(&all, cfg.network.as_ref())
             };
+            #[cfg(feature = "iroh-wan")]
+            if let Some(block) = cfg.iroh.as_ref() {
+                return establish_three_tier(cfg, block, control_peer, media_peer, &scope_ids)
+                    .await;
+            }
             let ((control, ctrl_addr, ctrl_path), (media, _, _)) = tokio::try_join!(
                 dial_pinned_leg_with_scope_ids(
                     control_peer,
@@ -912,11 +1018,15 @@ async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, Str
                     &scope_ids,
                 ),
             )?;
+            let carrier = plugged_in_protocol::CarrierTier::from_network_path(&control.network_path());
             Ok(EstablishedLegs {
-                control,
-                media,
+                control: control.into(),
+                media: media.into(),
                 label_addr: ctrl_addr,
                 path: ctrl_path,
+                carrier,
+                #[cfg(feature = "iroh-wan")]
+                iroh_rig: None,
             })
         }
         PinnedViewerTransport::ListenLateArmed {
@@ -949,11 +1059,15 @@ async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, Str
                 ),
             )?;
             let label_addr = control.remote_addr();
+            let carrier = plugged_in_protocol::CarrierTier::from_network_path(&control.network_path());
             Ok(EstablishedLegs {
-                control,
-                media,
+                control: control.into(),
+                media: media.into(),
                 label_addr,
                 path: PathKind::classify_ip(label_addr.ip()),
+                carrier,
+                #[cfg(feature = "iroh-wan")]
+                iroh_rig: None,
             })
         }
     }
@@ -987,7 +1101,7 @@ fn record_viewer_input_trace(
 
 /// Send the redundant `ReleaseAll` burst on `VO` and record its `InputTrace`.
 fn release_all_traced(
-    control: &PeerSession,
+    control: &LegSession,
     telemetry: &TelemetryHub,
     prod: &mut telemetry::FlightRecorderProducer,
 ) {
@@ -1050,7 +1164,7 @@ impl ViewerSleepListener {
 }
 
 /// Send one `CLKP` RTT probe on `VO`.
-fn send_clkp_probe(control: &PeerSession) {
+fn send_clkp_probe(control: &LegSession) {
     let mut ping = [0u8; 12];
     ping[0..4].copy_from_slice(&MAGIC_CLKP);
     ping[4..12].copy_from_slice(&now_monotonic_us().to_le_bytes());
@@ -1061,7 +1175,7 @@ fn send_clkp_probe(control: &PeerSession) {
 /// endpoints, then an immediate `CLKP` so the host sees the (possibly migrated) path at once.
 async fn rebind_viewer_endpoints(
     transport: &PinnedViewerTransport,
-    control: &PeerSession,
+    control: &LegSession,
     ev: &RebindEvent,
     host: &dyn ScreenShareHost,
     telemetry: &TelemetryHub,
@@ -1236,7 +1350,7 @@ fn spawn_pinned_decoder_thread(
     decoder_factory: Arc<dyn DecoderFactory>,
     host: Arc<dyn ScreenShareHost>,
     telemetry: Arc<TelemetryHub>,
-    control: PeerSession,
+    control: LegSession,
 ) -> std::thread::JoinHandle<HashMap<u32, PendingViewerFrameMeta>> {
     std::thread::Builder::new()
         .name("plugged-in-pinned-decoder".into())
@@ -1652,14 +1766,29 @@ async fn run_pinned_viewer(
         media,
         label_addr,
         path,
+        carrier,
+        #[cfg(feature = "iroh-wan")]
+        iroh_rig,
     } = legs;
 
-    let (transport_kind, transport_label) = match path {
-        PathKind::DirectLan => (
+    let (transport_kind, transport_label) = match (carrier, path) {
+        (plugged_in_protocol::CarrierTier::IrohRelay { .. }, _) => (
+            SessionTransportKind::DerpRelay,
+            format!("Pinned iroh Relay ({label_addr})"),
+        ),
+        (plugged_in_protocol::CarrierTier::IrohDirect, PathKind::DirectLan) => (
+            SessionTransportKind::DirectLan,
+            format!("Pinned iroh Direct ({label_addr})"),
+        ),
+        (plugged_in_protocol::CarrierTier::IrohDirect, PathKind::Tailscale) => (
+            SessionTransportKind::TailscaleDirect,
+            format!("Pinned iroh Direct ({label_addr})"),
+        ),
+        (_, PathKind::DirectLan) => (
             SessionTransportKind::DirectLan,
             format!("Pinned QUIC Direct LAN ({label_addr})"),
         ),
-        PathKind::Tailscale => (
+        (_, PathKind::Tailscale) => (
             SessionTransportKind::TailscaleDirect,
             format!("Pinned QUIC Tailscale ({label_addr})"),
         ),
@@ -2161,6 +2290,10 @@ async fn run_pinned_viewer(
     media.close();
     control.close();
     cfg.transport.close();
+    #[cfg(feature = "iroh-wan")]
+    if let Some(rig) = iroh_rig {
+        let _ = tokio::time::timeout(Duration::from_millis(250), rig.close()).await;
+    }
     let (control_peer, media_peer) = cfg.transport.peers();
     let _ = tokio::time::timeout(Duration::from_millis(250), async {
         tokio::join!(control_peer.wait_idle(), media_peer.wait_idle());

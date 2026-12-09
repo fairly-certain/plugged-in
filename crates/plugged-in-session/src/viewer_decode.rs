@@ -4,7 +4,6 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use plugged_in_media::{DecodedOutput, FrameReassembler, VideoDecoder, now_monotonic_us};
-use plugged_in_transport::PeerSession;
 
 use crate::config::ScreenShareHost;
 use crate::telemetry_hub::TelemetryHub;
@@ -134,14 +133,14 @@ pub(crate) fn record_viewer_frame_telemetry(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn drain_decoder_outputs(
+pub(crate) fn drain_decoder_outputs<S: plugged_in_transport::TransportSession>(
     dec: &mut dyn VideoDecoder,
     host: &dyn ScreenShareHost,
     telemetry: &TelemetryHub,
     flight_prod: &mut telemetry::FlightRecorderProducer,
     anomaly_detector: &mut telemetry::AnomalyDetector,
     pending_meta: &mut HashMap<u32, PendingViewerFrameMeta>,
-    ctrl_for_ack: &PeerSession,
+    ctrl_for_ack: &S,
     reassembler: &mut FrameReassembler,
     last_decoded_frame: &mut u32,
     last_presented_frame: &mut u32,
@@ -182,14 +181,14 @@ pub(crate) fn drain_decoder_outputs(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn drain_decoder_outputs_core(
+pub(crate) fn drain_decoder_outputs_core<S: plugged_in_transport::TransportSession>(
     dec: &mut dyn VideoDecoder,
     host: &dyn ScreenShareHost,
     telemetry: &TelemetryHub,
     flight_prod: &mut telemetry::FlightRecorderProducer,
     anomaly_detector: &mut telemetry::AnomalyDetector,
     pending_meta: &mut HashMap<u32, PendingViewerFrameMeta>,
-    ctrl_for_ack: &PeerSession,
+    ctrl_for_ack: &S,
     last_decoded_frame: &mut u32,
     last_presented_frame: &mut u32,
     frames_rendered: &mut u64,
