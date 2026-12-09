@@ -239,6 +239,19 @@ impl ViewerSessionBackend {
         }
     }
 
+    /// Mobile network transition (`NWPathMonitor` / `ConnectivityManager`): rebind the pinned
+    /// viewer's `quinn` endpoints and its active Tier 3 `iroh` rig (Wi-Fi <-> cellular).
+    /// No-op on the legacy unpinned backend.
+    pub fn notify_network_change(
+        &self,
+        kind: plugged_in_protocol::MobileNetworkKind,
+        network_id: Option<String>,
+    ) {
+        if let Self::Pinned { handle, .. } = self {
+            handle.notify_network_change(kind, network_id);
+        }
+    }
+
     /// Request an immediate recovery IDR keyframe from the host.
     pub fn force_keyframe(&self) {
         match self {
@@ -546,6 +559,18 @@ pub const fn android_keycode_to_hid(keycode: i32) -> Option<u16> {
         58 => Some(0xE6),  // ALT_RIGHT
         118 => Some(0xE7), // META_RIGHT
         _ => None,
+    }
+}
+
+/// FFI mobile network kind code: `0` Wi-Fi, `1` cellular, `2` ethernet, anything else offline.
+#[must_use]
+pub fn mobile_network_kind_from_code(code: i32) -> plugged_in_protocol::MobileNetworkKind {
+    use plugged_in_protocol::MobileNetworkKind;
+    match code {
+        0 => MobileNetworkKind::Wifi,
+        1 => MobileNetworkKind::Cellular,
+        2 => MobileNetworkKind::Ethernet,
+        _ => MobileNetworkKind::Offline,
     }
 }
 

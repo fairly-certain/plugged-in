@@ -11,7 +11,7 @@ use plugged_in_transport::{PathKind, SessionRole, TransportEndpoint, TransportEr
 
 use crate::config::{
     ClipboardRelayPolicy, IROH_TICKET_VERSION, IrohEndpointConfig, IrohEndpointId, IrohPeerTicket,
-    IrohRelayConfig, MediaRelayPolicy,
+    IrohRelayAuthToken, IrohRelayConfig, MediaRelayPolicy,
 };
 use crate::endpoint::IrohEndpoint;
 use crate::session::IrohSession;
@@ -27,6 +27,8 @@ pub struct IrohDualRigConfig {
     pub clipboard_relay_policy: ClipboardRelayPolicy,
     pub enable_portmapper: bool,
     pub mobile_debounce_ms: u64,
+    /// Relay admission token applied to BOTH endpoints' relay maps (`Debug` redacts it).
+    pub relay_auth_token: Option<IrohRelayAuthToken>,
 }
 
 impl Default for IrohDualRigConfig {
@@ -40,6 +42,7 @@ impl Default for IrohDualRigConfig {
             clipboard_relay_policy: ClipboardRelayPolicy::HardNoRelay,
             enable_portmapper: false,
             mobile_debounce_ms: plugged_in_protocol::DEFAULT_MOBILE_REBIND_DEBOUNCE_MS,
+            relay_auth_token: None,
         }
     }
 }
@@ -100,7 +103,8 @@ impl IrohDualRig {
             .with_bind_addrs(config.bind_addrs.clone())
             .with_media_relay_policy(config.media_relay_policy)
             .with_clipboard_relay_policy(config.clipboard_relay_policy)
-            .with_mobile_debounce_ms(config.mobile_debounce_ms);
+            .with_mobile_debounce_ms(config.mobile_debounce_ms)
+            .with_relay_auth_token(config.relay_auth_token.clone());
         vo_cfg.enable_portmapper = config.enable_portmapper;
 
         let mut vi_cfg = IrohEndpointConfig::new(SessionRole::Media)
@@ -109,7 +113,8 @@ impl IrohDualRig {
             .with_bind_addrs(config.bind_addrs)
             .with_media_relay_policy(config.media_relay_policy)
             .with_clipboard_relay_policy(config.clipboard_relay_policy)
-            .with_mobile_debounce_ms(config.mobile_debounce_ms);
+            .with_mobile_debounce_ms(config.mobile_debounce_ms)
+            .with_relay_auth_token(config.relay_auth_token);
         vi_cfg.enable_portmapper = config.enable_portmapper;
 
         let (vo_input, vi_media) = tokio::try_join!(
@@ -241,6 +246,9 @@ impl IrohDualRig {
     }
 
     /// Mint the Seat v2 `iroh` grant block (`IrohSessionEndpoints`) advertising this rig.
+    ///
+    /// The JSON wire form carries only `vo_endpoint_id`, `vi_endpoint_id`, `relay_urls`, and
+    /// `admission_token`; the bound sockets ride along in-process only (`#[serde(skip)]`).
     #[must_use]
     pub fn session_endpoints(&self, admission_token: Option<String>) -> plugged_in_protocol::IrohSessionEndpoints {
         plugged_in_protocol::IrohSessionEndpoints {
@@ -266,6 +274,15 @@ impl IrohDualRig {
                 .on_mobile_network_change(kind, network_id.clone()),
             self.vi_media.on_mobile_network_change(kind, network_id),
         )
+    }
+
+    /// Undebounced rebind + re-probe of BOTH `VO` and `VI` endpoints in parallel (callers
+    /// that already debounce, e.g. a desktop `RebindCoordinator` wake / network event).
+    pub async fn network_change(&self) {
+        tokio::join!(
+            self.vo_input.network_change(),
+            self.vi_media.network_change()
+        );
     }
 
     /// Close both `VO` and `VI` endpoints gracefully.

@@ -163,7 +163,9 @@ impl std::fmt::Debug for IrohEndpoint {
 impl IrohEndpoint {
     /// Bind a new sovereign single-role `iroh 1.6` endpoint from [`Builder::empty()`].
     pub async fn bind(config: IrohEndpointConfig) -> Result<Self, TransportError> {
-        let relay_mode = config.relay_config.to_iroh_relay_mode()?;
+        let relay_mode = config
+            .relay_config
+            .to_iroh_relay_mode_with_token(config.relay_auth_token.as_ref())?;
         let alpn = alpn_for_role(config.role);
         let transport_config = build_iroh_transport_config(config.path_kind, config.role);
         let crypto_provider = build_pq_crypto_provider();
@@ -372,6 +374,12 @@ impl IrohEndpoint {
         }
 
         transition
+    }
+
+    /// Undebounced rebind + re-probe (`iroh::Endpoint::network_change`) for callers that
+    /// already debounce (desktop `RebindCoordinator`, ~75 ms).
+    pub async fn network_change(&self) {
+        self.endpoint.network_change().await;
     }
 
     /// Current mobile network kind tracked by this endpoint.

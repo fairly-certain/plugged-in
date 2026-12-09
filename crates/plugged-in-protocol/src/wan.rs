@@ -126,7 +126,7 @@ pub fn validate_sovereign_relay_url(raw: &str) -> Result<String, RelayUrlError> 
 }
 
 /// Pluggable sovereign relay descriptor carried on Seat v2 offers / answers / grants.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RelayDescriptor {
     /// Operator-hosted `iroh-relay` URLs (validated fail-closed against public N0 domains).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -137,6 +137,19 @@ pub struct RelayDescriptor {
     /// Optional human-readable relay region code (e.g. `"fra"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+}
+
+impl std::fmt::Debug for RelayDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayDescriptor")
+            .field("urls", &self.urls)
+            .field(
+                "admission_token",
+                &self.admission_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("region", &self.region)
+            .finish()
+    }
 }
 
 impl RelayDescriptor {
@@ -151,24 +164,47 @@ impl RelayDescriptor {
 
 /// Seat v2 `iroh` grant block: the peer's separate `VO` (`plugged-in-vo/2`) and `VI`
 /// (`plugged-in-vi/2`) Ed25519 endpoint ids plus sovereign relay hints.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// The JSON wire shape is exactly `{ vo_endpoint_id, vi_endpoint_id, relay_urls,
+/// admission_token }`, matching `swd`'s `IrohMediaEndpointsWire`
+/// (`#[serde(deny_unknown_fields)]`). Local socket addresses NEVER reach Seat v2 signaling
+/// JSON (Wave 6 sovereignty guardrail): `vo_direct_addrs` / `vi_direct_addrs` are
+/// `#[serde(skip)]` in-process hole-punch seeds only (loopback tests, same-process rigs).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct IrohSessionEndpoints {
     /// 64 lowercase hex Ed25519 public key of the `VO` endpoint.
     pub vo_endpoint_id: String,
     /// 64 lowercase hex Ed25519 public key of the `VI` endpoint (must differ from `VO`).
     pub vi_endpoint_id: String,
-    /// Direct UDP candidates of the `VO` endpoint (hole-punch seeds).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// In-process-only direct UDP seeds of the `VO` endpoint (never serialized).
+    #[serde(skip)]
     pub vo_direct_addrs: Vec<std::net::SocketAddr>,
-    /// Direct UDP candidates of the `VI` endpoint (hole-punch seeds).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// In-process-only direct UDP seeds of the `VI` endpoint (never serialized).
+    #[serde(skip)]
     pub vi_direct_addrs: Vec<std::net::SocketAddr>,
-    /// Sovereign `iroh-relay` URLs reachable by both peers.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Sovereign `iroh-relay` URLs reachable by both peers. May be empty on a viewer offer
+    /// block (the host supplies its relay URLs in the answer).
+    #[serde(default)]
     pub relay_urls: Vec<String>,
-    /// Optional opaque relay admission token.
+    /// Optional opaque relay admission token (never logged; `Debug` redacts it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_token: Option<String>,
+}
+
+impl std::fmt::Debug for IrohSessionEndpoints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IrohSessionEndpoints")
+            .field("vo_endpoint_id", &self.vo_endpoint_id)
+            .field("vi_endpoint_id", &self.vi_endpoint_id)
+            .field("vo_direct_addrs", &self.vo_direct_addrs.len())
+            .field("vi_direct_addrs", &self.vi_direct_addrs.len())
+            .field("relay_urls", &self.relay_urls)
+            .field(
+                "admission_token",
+                &self.admission_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Validation failure for an [`IrohSessionEndpoints`] grant block.
@@ -194,7 +230,11 @@ impl std::fmt::Display for IrohEndpointsError {
 impl std::error::Error for IrohEndpointsError {}
 
 impl IrohSessionEndpoints {
-    /// Validate ids, the `VO`/`VI` split, routability, and relay sovereignty (fail-closed).
+    /// Validate ids, the `VO`/`VI` split, and relay sovereignty (fail-closed).
+    ///
+    /// Empty `relay_urls` is accepted (a viewer offer block names only its endpoint ids;
+    /// the host supplies relay URLs in the answer). Use [`Self::validate_dialable`] before
+    /// actually dialing.
     pub fn validate(&self) -> Result<(), IrohEndpointsError> {
         if !crate::identity::is_valid_sha256_hex(&self.vo_endpoint_id)
             || !crate::identity::is_valid_sha256_hex(&self.vi_endpoint_id)
@@ -207,11 +247,32 @@ impl IrohSessionEndpoints {
         for url in &self.relay_urls {
             validate_sovereign_relay_url(url).map_err(IrohEndpointsError::Relay)?;
         }
+        Ok(())
+    }
+
+    /// [`Self::validate`] plus routability: at least one sovereign relay URL, or (in-process
+    /// only) direct seeds for BOTH legs.
+    pub fn validate_dialable(&self) -> Result<(), IrohEndpointsError> {
+        self.validate()?;
         let has_relay = !self.relay_urls.is_empty();
         if !has_relay && (self.vo_direct_addrs.is_empty() || self.vi_direct_addrs.is_empty()) {
             return Err(IrohEndpointsError::NoRoute);
         }
         Ok(())
+    }
+
+    /// Fill empty `relay_urls` / `admission_token` from a host [`RelayDescriptor`].
+    #[must_use]
+    pub fn with_relay_fallback(mut self, relay: Option<&RelayDescriptor>) -> Self {
+        if let Some(relay) = relay {
+            if self.relay_urls.is_empty() {
+                self.relay_urls.clone_from(&relay.urls);
+            }
+            if self.admission_token.is_none() {
+                self.admission_token.clone_from(&relay.admission_token);
+            }
+        }
+        self
     }
 }
 
@@ -739,9 +800,59 @@ mod tests {
         assert!(matches!(n0.validate(), Err(IrohEndpointsError::Relay(_))));
         let no_route = IrohSessionEndpoints {
             relay_urls: Vec::new(),
-            ..ok
+            ..ok.clone()
         };
-        assert_eq!(no_route.validate(), Err(IrohEndpointsError::NoRoute));
+        // Viewer offer blocks may omit relays (host supplies them); dialing still needs one.
+        assert!(no_route.validate().is_ok());
+        assert_eq!(
+            no_route.validate_dialable(),
+            Err(IrohEndpointsError::NoRoute)
+        );
+        let filled = no_route.with_relay_fallback(Some(&RelayDescriptor {
+            urls: vec!["https://relay.example.org".into()],
+            admission_token: Some("s3cret".into()),
+            region: None,
+        }));
+        assert!(filled.validate_dialable().is_ok());
+        assert_eq!(filled.admission_token.as_deref(), Some("s3cret"));
+        assert!(!format!("{filled:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn iroh_endpoints_wire_is_exactly_swd_four_fields() {
+        let block = IrohSessionEndpoints {
+            vo_endpoint_id: "a".repeat(64),
+            vi_endpoint_id: "b".repeat(64),
+            vo_direct_addrs: vec!["192.168.1.20:40000".parse().expect("addr")],
+            vi_direct_addrs: vec!["10.0.0.7:40001".parse().expect("addr")],
+            relay_urls: vec!["https://relay.example.org".into()],
+            admission_token: Some("tok".into()),
+        };
+        let v = serde_json::to_value(&block).expect("json");
+        let keys: std::collections::BTreeSet<&str> = v
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let allowed: std::collections::BTreeSet<&str> = [
+            "vo_endpoint_id",
+            "vi_endpoint_id",
+            "relay_urls",
+            "admission_token",
+        ]
+        .into();
+        assert!(keys.is_subset(&allowed), "{keys:?}");
+        let text = v.to_string();
+        assert!(!text.contains("192.168.1.20") && !text.contains("10.0.0.7"));
+        // swd payloads (4 fields, maybe no relays) round-trip.
+        let swd: IrohSessionEndpoints = serde_json::from_str(&format!(
+            r#"{{"vo_endpoint_id":"{}","vi_endpoint_id":"{}","relay_urls":[]}}"#,
+            "c".repeat(64),
+            "d".repeat(64)
+        ))
+        .expect("swd wire");
+        assert!(swd.validate().is_ok());
     }
 
     #[test]

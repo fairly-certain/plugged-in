@@ -313,9 +313,17 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
 
         let frameId = frame.frameId
         let presentedCallback = self.onFramePresented
+        #if !targetEnvironment(simulator)
         drawable.addPresentedHandler { presentedDrawable in
             presentedCallback?(frameId, presentedDrawable.presentedTime)
         }
+        #else
+        // The iOS Simulator SDK has no `addPresentedHandler`: approximate the present time on
+        // GPU completion so present telemetry still advances.
+        commandBuffer.addCompletedHandler { _ in
+            presentedCallback?(frameId, CACurrentMediaTime())
+        }
+        #endif
 
         // Submit drawable on GPU-scheduled boundary for lowest compositor latency.
         commandBuffer.addScheduledHandler { _ in

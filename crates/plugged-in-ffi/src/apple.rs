@@ -960,6 +960,26 @@ pub unsafe extern "C" fn plugged_in_ios_get_carrier_tier(handle: *mut c_void) ->
     hud.carrier_tier_code
 }
 
+/// Forward an `NWPathMonitor.pathUpdateHandler` transition (`kind`: `0` Wi-Fi, `1` cellular,
+/// `2` ethernet, other = offline; `interface_name` optional, e.g. `"en0"`). Rebinds the pinned
+/// viewer's `quinn` endpoints and, when Tier 3 is active, its `iroh` rig at once.
+///
+/// # Safety
+/// `handle` must be null or a live handle; `interface_name` must be null or a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_notify_network_change(
+    handle: *mut c_void,
+    kind: i32,
+    interface_name: *const c_char,
+) {
+    // SAFETY: Caller guarantees `interface_name` is null or a valid NUL-terminated C string.
+    let interface_name = unsafe { cstr_to_option(interface_name) };
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    if let Some(session) = unsafe { viewer_session(handle) } {
+        session.notify_network_change(crate::mobile_network_kind_from_code(kind), interface_name);
+    }
+}
+
 /// `1` while the media leg is relayed over HTTPS/TCP and clamped (`Relayed · Low-Bandwidth`).
 ///
 /// # Safety

@@ -6,7 +6,9 @@
 //!   `<= 1.5 Mbps` and frame pacing to `<= 30 fps`, keep `0.0 Mbps` static-screen idle skip,
 //!   and leave `VO` HID input + `PICR` cursor at full rate (never touched here).
 //! - [`RelayFallbackPolicy::DirectOnlyPause`]: pause video entirely.
-//! - `HardNoRelay` clipboard guard: refuse bulk clipboard on `IrohRelay`.
+//! - `HardNoRelay` clipboard guard: refuse bulk clipboard while relayed over HTTPS/TCP
+//!   (`IrohRelay` AND `TailscaleDerp`); `DirectLan`, `TailscaleDirect`,
+//!   `TailscalePeerRelay`, and `IrohDirect` allow it.
 //!
 //! The clamp lifts the instant the tier returns to `IrohDirect` / `DirectLan` /
 //! `TailscaleDirect` (one [`RelayClampGovernor::observe`] call). Lock-free; safe to read
@@ -186,13 +188,14 @@ impl RelayClampGovernor {
         true
     }
 
-    /// `HardNoRelay` guard: bulk clipboard is refused while the leg is on `IrohRelay`.
+    /// `HardNoRelay` guard: bulk clipboard is refused while the media leg is relayed over
+    /// HTTPS/TCP (`IrohRelay` or `TailscaleDerp`), i.e. whenever [`Self::is_relayed`].
     pub fn clipboard_allowed(&self) -> bool {
-        let on_iroh_relay = matches!(self.carrier_tier(), CarrierTier::IrohRelay { .. });
-        if on_iroh_relay {
+        let relayed = self.is_relayed();
+        if relayed {
             self.clipboard_refusals.fetch_add(1, Ordering::Relaxed);
         }
-        !on_iroh_relay
+        !relayed
     }
 
     #[must_use]
@@ -263,14 +266,47 @@ mod tests {
         );
         assert!(g.is_relayed_low_bandwidth());
         assert!(
-            g.clipboard_allowed(),
-            "HardNoRelay only applies to IrohRelay"
+            !g.clipboard_allowed(),
+            "HardNoRelay suppresses clipboard on TailscaleDerp too"
         );
+        assert_eq!(g.clipboard_refusals(), 1);
         g.observe(
             CarrierTier::TailscaleRelay,
             &NetworkPath::TailscalePeerRelay,
         );
         assert!(!g.is_relayed_low_bandwidth());
+        assert!(g.clipboard_allowed(), "peer relay is not HTTPS-relayed");
+    }
+
+    #[test]
+    fn hard_no_relay_clipboard_matrix() {
+        let cases = [
+            (CarrierTier::DirectLan, NetworkPath::DirectLan, true),
+            (
+                CarrierTier::TailscaleDirect,
+                NetworkPath::TailscaleDirect,
+                true,
+            ),
+            (
+                CarrierTier::TailscaleRelay,
+                NetworkPath::TailscalePeerRelay,
+                true,
+            ),
+            (CarrierTier::IrohDirect, NetworkPath::DirectLan, true),
+            (RELAY, NetworkPath::Idle, false),
+            (
+                CarrierTier::TailscaleRelay,
+                NetworkPath::TailscaleDerp {
+                    region: "fra".into(),
+                },
+                false,
+            ),
+        ];
+        for (tier, path, allowed) in cases {
+            let g = RelayClampGovernor::default();
+            g.observe(tier, &path);
+            assert_eq!(g.clipboard_allowed(), allowed, "{tier:?} / {path:?}");
+        }
     }
 
     #[test]

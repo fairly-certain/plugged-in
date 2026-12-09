@@ -270,6 +270,36 @@ impl SingleUseBindSlot {
             })
     }
 
+    /// Verify a proof WITHOUT consuming anything (deferred pair commit). Fails with
+    /// [`BindError::Replay`] when any leg was already consumed on any tier.
+    pub fn verify_proof(&self, session_id: &str, token_ascii: &[u8]) -> Result<(), BindError> {
+        self.check_proof(session_id, token_ascii)?;
+        let cur = self.consumed.load(Ordering::Acquire);
+        if cur != 0 {
+            return Err(BindError::Replay(if cur & 1 != 0 {
+                BindLegRole::Control
+            } else {
+                BindLegRole::Media
+            }));
+        }
+        Ok(())
+    }
+
+    /// Atomically commit BOTH legs (`compare_exchange(0, 3)`) after each leg's proof already
+    /// passed [`Self::verify_proof`]. Fails with [`BindError::Replay`] when another tier won.
+    pub(crate) fn commit_verified_pair(&self) -> Result<(), BindError> {
+        self.consumed
+            .compare_exchange(0, 3, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|cur| {
+                BindError::Replay(if cur & 1 != 0 {
+                    BindLegRole::Control
+                } else {
+                    BindLegRole::Media
+                })
+            })
+    }
+
     /// Verify a proof and atomically consume the `(session_id, leg_role)` slot.
     ///
     /// Checks the exact `session_id`, compares the token in constant time, and only then
@@ -488,10 +518,82 @@ pub async fn verify_incoming_bind<S: TransportSession>(
     }
 }
 
+/// Listener side, deferred-commit variant of [`verify_incoming_bind`]: the first datagram must
+/// be a valid `MAGIC_BIND` for `expected_leg` on an UNCONSUMED `slot`, but nothing is consumed
+/// and no `MAGIC_BOK` is sent. The caller commits both legs at once
+/// ([`SingleUseBindSlot::commit_verified_pair`]) and then calls [`acknowledge_bind`]; until
+/// then the dialer keeps retransmitting `MAGIC_BIND`, which later steady-state loops absorb.
+pub(crate) async fn verify_incoming_bind_deferred<S: TransportSession>(
+    session: &S,
+    expected_leg: BindLegRole,
+    slot: &SingleUseBindSlot,
+    timeout: Duration,
+) -> Result<(), String> {
+    let first = match tokio::time::timeout(timeout, session.recv_raw_datagram()).await {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => {
+            session.close();
+            return Err(format!("{expected_leg} leg closed before bind proof: {e}"));
+        }
+        Err(_) => {
+            session.close();
+            return Err(format!(
+                "{expected_leg} leg sent no bind proof within {timeout:?}"
+            ));
+        }
+    };
+    let verdict = decode_bind_frame(&first).and_then(|frame| {
+        if frame.leg_role != expected_leg {
+            return Err(BindError::WrongLegRole {
+                expected: expected_leg,
+                got: frame.leg_role,
+            });
+        }
+        slot.verify_proof(frame.session_id, frame.token)
+    });
+    verdict.map_err(|e| {
+        session.close();
+        format!("{expected_leg} leg bind rejected: {e}")
+    })
+}
+
+/// Send `MAGIC_BOK` for `leg_role` twice (loss cover; the dialer retransmits `MAGIC_BIND`
+/// until one arrives and bound legs re-acknowledge late retransmits).
+pub(crate) fn acknowledge_bind<S: TransportSession>(session: &S, leg_role: BindLegRole) {
+    let bok = encode_bok_frame(leg_role);
+    let _ = session.send_raw_datagram(bok.clone());
+    let _ = session.send_raw_datagram(bok);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use plugged_in_transport::{NetProfile, SimSession};
+
+    #[test]
+    fn deferred_pair_commit_never_consumes_a_single_leg() {
+        let tok = token();
+        let slot = SingleUseBindSlot::new(SID, &tok).expect("slot");
+        // A half-open `VO` proof verifies but consumes nothing.
+        slot.verify_proof(SID, tok.as_bytes()).expect("verify");
+        assert!(!slot.is_consumed(BindLegRole::Control));
+        assert!(!slot.is_consumed(BindLegRole::Media));
+        // Another tier can still take the whole pair.
+        slot.verify_and_consume_pair(SID, tok.as_bytes())
+            .expect("tier3 pair");
+        assert!(matches!(
+            slot.verify_proof(SID, tok.as_bytes()),
+            Err(BindError::Replay(_))
+        ));
+        assert!(matches!(
+            slot.commit_verified_pair(),
+            Err(BindError::Replay(_))
+        ));
+        assert!(matches!(
+            slot.verify_proof(SID, b"0123456789abcdef0123456789abcdeX"),
+            Err(BindError::TokenMismatch)
+        ));
+    }
 
     const SID: &str = "scr-0123456789abcdef";
 

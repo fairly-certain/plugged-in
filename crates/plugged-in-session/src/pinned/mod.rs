@@ -390,6 +390,7 @@ mod tests {
             receiver_video_capability: None,
             diagnostics_stress: false,
             relay_clamp: None,
+            iroh_rig: None,
         }
     }
 

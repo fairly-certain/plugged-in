@@ -497,11 +497,24 @@ impl PinnedViewerConfig {
             expand_grant_candidates(&grant.control_candidates, control_peer, network.as_ref());
         let media_candidates =
             expand_grant_candidates(&grant.media_candidates, media_peer, network.as_ref());
-        let iroh = grant
-            .iroh
-            .clone()
-            .filter(|_| grant.direction == ScreenDialDirection::ViewerDialsHost)
-            .filter(|b| b.validate().is_ok() && cfg!(feature = "iroh-wan"));
+        // Fail closed: a present-but-invalid `iroh` block (forbidden `*.iroh.network` relay,
+        // merged `VO == VI`, malformed ids, no route) rejects the whole grant, even when
+        // `quinn` candidates exist. It is never silently dropped.
+        let iroh = match grant.iroh.as_ref() {
+            Some(block) if grant.direction == ScreenDialDirection::ViewerDialsHost => {
+                if let Some(relay) = grant.relay.as_ref() {
+                    relay
+                        .validate()
+                        .map_err(|e| format!("viewer grant relay descriptor rejected: {e}"))?;
+                }
+                let block = block.clone().with_relay_fallback(grant.relay.as_ref());
+                block
+                    .validate_dialable()
+                    .map_err(|e| format!("viewer grant iroh block rejected: {e}"))?;
+                cfg!(feature = "iroh-wan").then_some(block)
+            }
+            _ => None,
+        };
         if grant.direction == ScreenDialDirection::ViewerDialsHost
             && (control_candidates.is_empty() || media_candidates.is_empty())
             && iroh.is_none()
@@ -580,6 +593,9 @@ impl PinnedViewerConfig {
 #[derive(Debug, Clone)]
 enum PinnedViewerCommand {
     ForwardInput(InputEvent),
+    /// Mobile `NWPathMonitor` / `ConnectivityManager` transition: rebind `quinn` endpoints
+    /// and the active Tier 3 `iroh` rig at once.
+    NetworkChange(plugged_in_protocol::MobileNetworkKind, Option<String>),
     ReleaseAllNow,
     ForceKeyframe,
     /// Compositor/vsync confirmation `(frame_id, present_ts_us)`.
@@ -610,6 +626,8 @@ impl Drop for PinnedViewerShutdownGuard {
 
 struct DirectInputState {
     control: OnceLock<LegSession>,
+    /// `VI` media leg (carrier tier / network path telemetry source).
+    media: OnceLock<LegSession>,
     active: AtomicBool,
     telemetry: std::sync::Weak<TelemetryHub>,
 }
@@ -618,14 +636,28 @@ impl DirectInputState {
     fn new(telemetry: &Arc<TelemetryHub>) -> Self {
         Self {
             control: OnceLock::new(),
+            media: OnceLock::new(),
             active: AtomicBool::new(false),
             telemetry: Arc::downgrade(telemetry),
         }
     }
 
-    fn publish_control(&self, control: LegSession) {
+    fn publish_legs(&self, control: LegSession, media: LegSession) {
         let _ = self.control.set(control);
+        let _ = self.media.set(media);
         self.active.store(true, Ordering::Release);
+    }
+
+    fn live_media(&self) -> Option<&LegSession> {
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.media.get().filter(|m| !m.is_closed())
+    }
+
+    /// Live `VI` media leg first (actual video transport), else the `VO` control leg.
+    fn live_telemetry_leg(&self) -> Option<&LegSession> {
+        self.live_media().or_else(|| self.live_control())
     }
 
     fn deactivate(&self) {
@@ -779,20 +811,34 @@ impl PinnedViewerHandle {
         a || b
     }
 
-    /// Live companion carrier tier of the established `VO` leg (`Unavailable` before connect).
+    /// Live companion carrier tier of the established `VI` media leg (falling back to `VO`;
+    /// `Unavailable` before connect), so it reflects the actual video transport.
     #[must_use]
     pub fn carrier_tier(&self) -> plugged_in_protocol::CarrierTier {
         self.direct_input
-            .live_control()
+            .live_telemetry_leg()
             .map_or(plugged_in_protocol::CarrierTier::Unavailable, LegSession::carrier_tier)
     }
 
-    /// Canonical 6-state network path of the established `VO` leg.
+    /// Canonical 6-state network path of the established `VI` media leg (falling back to `VO`).
     #[must_use]
     pub fn network_path(&self) -> plugged_in_protocol::NetworkPath {
         self.direct_input
-            .live_control()
+            .live_telemetry_leg()
             .map_or(plugged_in_protocol::NetworkPath::Unavailable, |c| c.network_path())
+    }
+
+    /// Mobile network transition (`NWPathMonitor` / `ConnectivityManager`): rebind both
+    /// `quinn` endpoints and, when Tier 3 is active, the `iroh` rig (debounced Wi-Fi <->
+    /// cellular rebind + hole-punch). Non-blocking.
+    pub fn notify_network_change(
+        &self,
+        kind: plugged_in_protocol::MobileNetworkKind,
+        network_id: Option<String>,
+    ) {
+        let _ = self
+            .tx
+            .send(PinnedViewerCommand::NetworkChange(kind, network_id));
     }
 
     /// Report that `frame_id` reached the display at `present_ts_us` (compositor/vsync
@@ -893,7 +939,8 @@ async fn establish_three_tier(
     scope_ids: &[u32],
 ) -> Result<EstablishedLegs, String> {
     use plugged_in_transport_iroh::{
-        IrohDualRig, IrohDualRigConfig, IrohPeerTicket, IrohRelayConfig, MediaRelayPolicy,
+        IrohDualRig, IrohDualRigConfig, IrohPeerTicket, IrohRelayAuthToken, IrohRelayConfig,
+        MediaRelayPolicy,
     };
     let expires = if cfg.expires_at_unix_s > 0 {
         cfg.expires_at_unix_s
@@ -916,6 +963,8 @@ async fn establish_three_tier(
         media_relay_policy: MediaRelayPolicy::from_relay_fallback(
             plugged_in_protocol::RelayFallbackPolicy::CappedRecovery,
         ),
+        // Sovereign relay admission (`Authorization: Bearer`), redacted in `Debug`.
+        relay_auth_token: IrohRelayAuthToken::from_option(block.admission_token.as_deref()),
         ..IrohDualRigConfig::default()
     })
     .await
@@ -1795,7 +1844,7 @@ async fn run_pinned_viewer(
     };
     // Publish the live `VO` control session before `on_peer_connected` so `forward_input`
     // immediately uses the lock-free direct datagram fast-path.
-    direct_input.publish_control(control.clone());
+    direct_input.publish_legs(control.clone(), media.clone());
     host.on_transport_discovered(transport_kind, transport_label);
     host.on_peer_connected(label_addr);
 
@@ -1892,6 +1941,34 @@ async fn run_pinned_viewer(
                 Some(PinnedViewerCommand::ReleaseAllNow) => {
                     if allow_input {
                         release_all_traced(&control, &telemetry, &mut flight_prod);
+                    }
+                }
+                Some(PinnedViewerCommand::NetworkChange(kind, network_id)) => {
+                    #[cfg(feature = "iroh-wan")]
+                    if let Some(rig) = iroh_rig.as_ref() {
+                        // Debounced (75 ms) inside the rig; never stall the media loop.
+                        let rig = rig.clone();
+                        let network_id = network_id.clone();
+                        tokio::spawn(async move {
+                            let _ = rig.on_mobile_network_change(kind, network_id).await;
+                        });
+                    }
+                    let _ = &network_id;
+                    if kind != plugged_in_protocol::MobileNetworkKind::Offline {
+                        let ev = plugged_in_transport::RebindEvent {
+                            seq: 0,
+                            reason: plugged_in_transport::RebindReason::NetworkChange,
+                            coalesced_events: 1,
+                        };
+                        rebind_viewer_endpoints(
+                            &cfg.transport,
+                            &control,
+                            &ev,
+                            host.as_ref(),
+                            &telemetry,
+                            media_path_code,
+                        )
+                        .await;
                     }
                 }
                 Some(PinnedViewerCommand::FramePresented(frame_id, present_ts_us)) => {
@@ -2077,6 +2154,12 @@ async fn run_pinned_viewer(
                 );
             }
             ev = rebind.next_rebind() => {
+                // Tier 3: rebind the active `iroh` rig at once (wake / network change).
+                #[cfg(feature = "iroh-wan")]
+                if let Some(rig) = iroh_rig.as_ref() {
+                    let rig = rig.clone();
+                    tokio::spawn(async move { rig.network_change().await });
+                }
                 rebind_viewer_endpoints(
                     &cfg.transport,
                     &control,

@@ -389,6 +389,10 @@ pub struct PinnedHostConfig {
     pub relay_clamp: Option<Arc<RelayClampGovernor>>,
     /// Host-side `diagnostics_stress` / owner permission gating `STRS` stress directives.
     pub diagnostics_stress: bool,
+    /// Active Tier 3 `iroh` rig owning `control_session` / `media_session` when they are
+    /// `LegSession::Iroh`: rebound (`network_change`) alongside the `quinn` endpoints on
+    /// every debounced wake / network change. Always `None` without `iroh-wan`.
+    pub iroh_rig: Option<crate::IrohRigHandle>,
 }
 
 impl PinnedHostConfig {
@@ -923,8 +927,8 @@ fn spawn_bulk_sender(
     tokio::spawn(async move {
         let mut yielder = PerPathBulkYielder::new(workload.yield_policy).with_pressure_feed(feed);
         loop {
-            // `HardNoRelay`: never start (or continue) bulk clipboard bytes on `IrohRelay`;
-            // resume automatically once a direct path returns.
+            // `HardNoRelay`: never start (or continue) bulk clipboard bytes while relayed over
+            // HTTPS/TCP (`IrohRelay` or `TailscaleDerp`); resume once a direct path returns.
             while !relay_clamp.clipboard_allowed() {
                 tokio::select! {
                     biased;
@@ -942,7 +946,7 @@ fn spawn_bulk_sender(
             let relay_entered = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    if matches!(relay_clamp.carrier_tier(), CarrierTier::IrohRelay { .. }) {
+                    if !relay_clamp.clipboard_allowed() {
                         return;
                     }
                 }
@@ -1710,6 +1714,12 @@ pub async fn run_pinned_host_streamer_prestarted(
             () = control_session.closed() => break,
             () = media_session.closed() => break,
             ev = rebind.next_rebind() => {
+                // Tier 3: rebind the active `iroh` rig at once (Wi-Fi <-> cellular / wake).
+                #[cfg(feature = "iroh-wan")]
+                if let Some(rig) = cfg.iroh_rig.as_ref() {
+                    let rig = Arc::clone(rig);
+                    tokio::spawn(async move { rig.network_change().await });
+                }
                 rebind_host_endpoints(
                     cfg.control_peer.as_deref(),
                     cfg.media_peer.as_deref(),
@@ -1723,7 +1733,13 @@ pub async fn run_pinned_host_streamer_prestarted(
                 // The rebind already re-anchored ABR for whatever path is current now.
                 last_media_network_path = media_session.network_path();
             }
-            _ = path_tick.tick() => {}
+            _ = path_tick.tick() => {
+                // Drain the lock-free `rtrb` producer rings into the flight recorder every
+                // 100 ms so they never fill (256 KiB) on long sessions.
+                if let Some(ref tele) = telemetry {
+                    tele.drain_producers();
+                }
+            }
             maybe_frame = frame_rx.recv() => {
                 match maybe_frame {
                     Some((mut ef, fec_group, enc_start_us)) => {

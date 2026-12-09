@@ -396,6 +396,70 @@ impl IrohSession {
         Ok(grant)
     }
 
+    /// Dialer side of a reliable 4-byte commit handshake on a fresh bidirectional QUIC stream
+    /// (after the [`SessionGrant`]): write `request`, finish, then wait for exactly `ack`.
+    ///
+    /// QUIC stream retransmission makes this immune to single-datagram loss on lossy relays.
+    /// Fails when the acceptor closes the connection or answers with anything else.
+    pub async fn request_commit(
+        &self,
+        request: [u8; 4],
+        ack: [u8; 4],
+    ) -> Result<(), TransportError> {
+        self.require_grant_verified()?;
+        let (mut send, mut recv) = self
+            .inner
+            .conn
+            .open_bi()
+            .await
+            .map_err(connection_error_to_transport)?;
+        let _ = send.set_priority(20);
+        send.write_all(&request)
+            .await
+            .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
+        send.finish()
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        let mut buf = [0u8; 4];
+        recv.read_exact(&mut buf)
+            .await
+            .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+        if buf != ack {
+            return Err(TransportError::Identity(
+                "iroh commit handshake refused by acceptor".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Acceptor side of [`Self::request_commit`]: accept the dialer's commit stream and check
+    /// its `request`. The returned [`IrohCommitResponder`] sends the acknowledgement once the
+    /// caller has committed (dropping it without acknowledging refuses the commit).
+    pub async fn accept_commit_request(
+        &self,
+        request: [u8; 4],
+    ) -> Result<IrohCommitResponder, TransportError> {
+        self.require_grant_verified()?;
+        let (send, mut recv) = self
+            .inner
+            .conn
+            .accept_bi()
+            .await
+            .map_err(connection_error_to_transport)?;
+        if recv.is_0rtt() {
+            return Err(TransportError::Identity(
+                "0-RTT early data rejected on iroh commit stream".into(),
+            ));
+        }
+        let mut buf = [0u8; 4];
+        recv.read_exact(&mut buf)
+            .await
+            .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+        if buf != request {
+            return Err(TransportError::InvalidDatagram);
+        }
+        Ok(IrohCommitResponder { send })
+    }
+
     /// Returns `true` when an active direct UDP IP path is currently selected (and neither
     /// mobile offline nor simulated direct-path loss is active).
     #[must_use]
@@ -729,6 +793,32 @@ impl IrohSession {
             .clipboard_direct_transfers
             .fetch_add(1, Ordering::Relaxed);
         Ok(transfer)
+    }
+}
+
+/// Pending acknowledgement half of an accepted [`IrohSession::accept_commit_request`].
+pub struct IrohCommitResponder {
+    send: iroh::endpoint::SendStream,
+}
+
+impl std::fmt::Debug for IrohCommitResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IrohCommitResponder")
+            .finish_non_exhaustive()
+    }
+}
+
+impl IrohCommitResponder {
+    /// Reliably deliver `ack` to the dialer and finish the commit stream.
+    pub async fn acknowledge(mut self, ack: [u8; 4]) -> Result<(), TransportError> {
+        let _ = self.send.set_priority(20);
+        self.send
+            .write_all(&ack)
+            .await
+            .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
+        self.send
+            .finish()
+            .map_err(|e| TransportError::Config(e.to_string()))
     }
 }
 

@@ -167,6 +167,16 @@ void plugged_in_ios_free_string(char *ptr);
 #define PLUGGED_IN_CARRIER_UNAVAILABLE 6
 #define PLUGGED_IN_CARRIER_CAPPED_RECOVERY_FLAG 0x80
 
+/* NWPathMonitor network kinds for plugged_in_ios_notify_network_change. */
+#define PLUGGED_IN_NETWORK_WIFI 0
+#define PLUGGED_IN_NETWORK_CELLULAR 1
+#define PLUGGED_IN_NETWORK_ETHERNET 2
+#define PLUGGED_IN_NETWORK_OFFLINE 3
+
+/* Forward an NWPathMonitor transition: rebinds the pinned viewer's QUIC endpoints and, when
+ * Tier 3 is active, its iroh rig at once. interface_name may be NULL (e.g. "en0"). */
+void plugged_in_ios_notify_network_change(void *handle, int32_t kind, const char *interface_name);
+
 /* Live carrier tier code of the viewer link (null handle -> UNAVAILABLE). */
 uint8_t plugged_in_ios_get_carrier_tier(void *handle);
 

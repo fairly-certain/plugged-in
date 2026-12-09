@@ -1311,6 +1311,28 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     c_int::from(crate::wan_hud::global().snapshot(tier, path).carrier_tier_code)
 }
 
+/// Forward a `ConnectivityManager.NetworkCallback` transition (`kind`: `0` Wi-Fi, `1`
+/// cellular, `2` ethernet, other = offline; optional `networkHandle` string). Rebinds the
+/// pinned viewer's `quinn` endpoints and, when Tier 3 is active, its `iroh` rig at once.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle; `env` must be valid; `network_id` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeNotifyNetworkChange(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    kind: c_int,
+    network_id: JString,
+) {
+    // SAFETY: `env` is a valid JNI env and `network_id` is null or a live `jstring`.
+    let network_id = unsafe { jstring_to_option(env, network_id) };
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    if let Some(session) = unsafe { viewer_session(handle) } {
+        session.notify_network_change(crate::mobile_network_kind_from_code(kind), network_id);
+    }
+}
+
 /// `true` while relayed over HTTPS/TCP and clamped (`Relayed · Low-Bandwidth` pill).
 ///
 /// # Safety

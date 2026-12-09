@@ -44,7 +44,7 @@ pub mod session;
 
 pub use config::{
     ALPN_VI, ALPN_VO, ClipboardRelayPolicy, FORBIDDEN_PUBLIC_N0_DOMAINS, IROH_TICKET_VERSION, IrohEndpointConfig,
-    IrohEndpointId, IrohPeerTicket, IrohRelayConfig, IrohSecretKey,
+    IrohEndpointId, IrohPeerTicket, IrohRelayAuthToken, IrohRelayConfig, IrohSecretKey,
     LOW_RATE_RELAY_MAX_BITRATE_BPS, LOW_RATE_RELAY_MAX_FPS, LOW_RATE_RELAY_MIN_BITRATE_BPS,
     MediaRelayPolicy, alpn_for_role, is_forbidden_public_n0_host,
     validate_sovereign_relay_url_str,
@@ -57,4 +57,4 @@ pub use plugged_in_protocol::{
     DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, MobileNetworkAction, MobileNetworkKind,
     MobileNetworkStateMachine, MobileNetworkTransition,
 };
-pub use session::{IrohSession, MediaDatagramOutcome, SessionGateStats};
+pub use session::{IrohCommitResponder, IrohSession, MediaDatagramOutcome, SessionGateStats};

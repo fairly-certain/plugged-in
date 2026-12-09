@@ -78,6 +78,13 @@ pub use three_tier::{
 };
 #[cfg(feature = "iroh-wan")]
 pub use plugged_in_transport_iroh as iroh_wan;
+
+/// Shared handle to an active Tier 3 `iroh` dual rig (`PinnedHostConfig::iroh_rig`).
+#[cfg(feature = "iroh-wan")]
+pub type IrohRigHandle = std::sync::Arc<plugged_in_transport_iroh::IrohDualRig>;
+/// Uninhabited without `iroh-wan`: `Option<IrohRigHandle>` is always `None`.
+#[cfg(not(feature = "iroh-wan"))]
+pub type IrohRigHandle = std::convert::Infallible;
 pub use recovery::{
     DEFAULT_FIRST_PICTURE_MAX_RETRIES, DEFAULT_FIRST_PICTURE_RETRY_CADENCE_US,
     FirstPictureAckResult, FirstPictureAction, FirstPictureRecovery, FirstPictureRecoveryConfig,

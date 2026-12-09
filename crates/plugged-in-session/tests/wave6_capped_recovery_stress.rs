@@ -194,6 +194,7 @@ fn host_cfg(
         vt_data_rate_limits_mode: VtDataRateLimitsMode::Off,
         receiver_video_capability: None,
         relay_clamp: None,
+        iroh_rig: None,
         diagnostics_stress: true,
     }
 }

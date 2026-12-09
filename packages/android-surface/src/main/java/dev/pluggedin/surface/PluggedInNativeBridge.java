@@ -34,6 +34,12 @@ public final class PluggedInNativeBridge {
     /** Set on {@link #CARRIER_IROH_RELAY} while {@code CappedRecovery} clamps media. */
     public static final int CARRIER_CAPPED_RECOVERY_FLAG = 0x80;
 
+    /** Network kinds accepted by {@link #notifyNetworkChange(long, int, String)}. */
+    public static final int NETWORK_WIFI = 0;
+    public static final int NETWORK_CELLULAR = 1;
+    public static final int NETWORK_ETHERNET = 2;
+    public static final int NETWORK_OFFLINE = 3;
+
     /** Stress presets accepted by {@link #stressStart(long, String)}. */
     public static final String STRESS_PATH_ROAM = "path_roam";
     public static final String STRESS_NETEM_LOSS_2PCT = "netem_loss_2pct";
@@ -200,6 +206,16 @@ public final class PluggedInNativeBridge {
         }
     }
 
+    /**
+     * Forward a {@code ConnectivityManager.NetworkCallback} transition ({@code NETWORK_*}) so the
+     * pinned viewer rebinds its QUIC endpoints and, when Tier 3 is active, its iroh rig at once.
+     */
+    public static void notifyNetworkChange(long handle, int kind, String networkId) {
+        if (LOADED) {
+            nativeNotifyNetworkChange(handle, kind, networkId);
+        }
+    }
+
     /** Live carrier tier code (see {@code CARRIER_*}); {@link #CARRIER_UNAVAILABLE} when stopped. */
     public static int getCarrierTier(long handle) {
         return LOADED ? nativeGetCarrierTier(handle) : CARRIER_UNAVAILABLE;
@@ -311,6 +327,8 @@ public final class PluggedInNativeBridge {
     private static native String nativeGetStatsJson(long handle);
 
     private static native void nativeStopViewer(long handle);
+
+    private static native void nativeNotifyNetworkChange(long handle, int kind, String networkId);
 
     private static native int nativeGetCarrierTier(long handle);
 

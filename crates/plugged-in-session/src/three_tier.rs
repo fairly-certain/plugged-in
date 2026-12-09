@@ -21,8 +21,13 @@ use plugged_in_transport::PathKind;
 pub const TIER2_HEADSTART: Duration = Duration::from_millis(120);
 /// Tier 3 (`iroh`) headstart behind Tier 1.
 pub const TIER3_HEADSTART: Duration = Duration::from_millis(250);
-/// Tier 3 acceptance acknowledgement datagram (`VO`), sent by the acceptor after it consumed
-/// the shared bind slot, so the dialer never adopts a tier the acceptor rejected.
+/// Tier 3 commit request (`VO`), written by the dialer on a dedicated bidirectional QUIC
+/// stream right after the `SessionGrant` on both legs.
+pub const MAGIC_TIER3_REQ: [u8; 4] = *b"T3RQ";
+/// Tier 3 acceptance acknowledgement (`VO`), written by the acceptor on the same reliable
+/// stream after it consumed the shared bind slot, so the dialer never adopts a tier the
+/// acceptor rejected. Being a stream byte (not a datagram), one lost packet on a lossy relay
+/// is retransmitted by QUIC instead of failing Tier 3 setup.
 pub const MAGIC_TIER3_OK: [u8; 4] = *b"T3OK";
 
 /// Start offsets of each non-empty tier.
@@ -75,15 +80,15 @@ mod iroh_tier {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use bytes::Bytes;
-    use plugged_in_transport::{NodeId, PathKind, QuicPeer, TransportSession};
+    use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer};
     use plugged_in_transport_iroh::{IrohDualRig, IrohDualSession, IrohEndpointId, IrohPeerTicket};
     use tokio::time::Instant;
 
-    use super::{MAGIC_TIER3_OK, schedule_for_candidates};
-    use crate::binding::{BindLegRole, SingleUseBindSlot};
+    use super::{MAGIC_TIER3_OK, MAGIC_TIER3_REQ, schedule_for_candidates};
+    use crate::binding::{BindLegRole, SingleUseBindSlot, acknowledge_bind};
     use crate::leg_pair::LegPair;
-    use crate::pinned::{accept_pinned_leg, dial_pinned_leg_with_scope_ids};
+    use crate::pairing::accept_bound_leg_mode;
+    use crate::pinned::dial_pinned_leg_with_scope_ids;
 
     fn now_unix_secs() -> u64 {
         std::time::SystemTime::now()
@@ -165,23 +170,20 @@ mod iroh_tier {
             .connect_ticket(&i.ticket, now_unix_secs())
             .await
             .map_err(|e| format!("tier3 iroh dial: {e}"))?;
-        // Wait for the acceptor's slot-consumed acknowledgement on `VO`.
+        // Reliable commit handshake on a `VO` bidirectional stream: the acceptor answers
+        // `T3OK` only after it consumed the shared bind slot for BOTH legs.
         let remaining = deadline.saturating_sub(started.elapsed());
-        let ack = tokio::time::timeout(remaining, async {
-            loop {
-                match dual.vo_input.recv_raw_datagram().await {
-                    Ok(d) if d.len() >= 4 && d[..4] == MAGIC_TIER3_OK => return Ok(()),
-                    Ok(_) => {}
-                    Err(e) => return Err(format!("tier3 iroh rejected by acceptor: {e}")),
-                }
-            }
-        })
+        let ack = tokio::time::timeout(
+            remaining,
+            dual.vo_input
+                .request_commit(MAGIC_TIER3_REQ, MAGIC_TIER3_OK),
+        )
         .await;
         match ack {
             Ok(Ok(())) => Ok(LegPair::Iroh(dual)),
             Ok(Err(e)) => {
                 dual.close();
-                Err(e)
+                Err(format!("tier3 iroh rejected by acceptor: {e}"))
             }
             Err(_) => {
                 dual.close();
@@ -248,16 +250,35 @@ mod iroh_tier {
                 }
                 Err(_) => return Err("tier3 iroh accept timed out".into()),
             };
+            // Wait for the dialer's reliable `T3RQ` (proves it is still live on this tier)
+            // BEFORE consuming the slot, so a stalled Tier 3 attempt never poisons it.
+            let remaining = deadline_at.saturating_duration_since(Instant::now());
+            let responder = match tokio::time::timeout(
+                remaining,
+                dual.vo_input.accept_commit_request(MAGIC_TIER3_REQ),
+            )
+            .await
+            {
+                Ok(Ok(responder)) => responder,
+                Ok(Err(_)) => {
+                    dual.close();
+                    continue;
+                }
+                Err(_) => {
+                    dual.close();
+                    return Err("tier3 iroh commit request timed out".into());
+                }
+            };
             match slot.verify_and_consume_pair(slot.session_id(), token.as_bytes()) {
                 Ok(()) => {
-                    for _ in 0..3 {
-                        let _ = dual
-                            .vo_input
-                            .send_raw_datagram(Bytes::from_static(&MAGIC_TIER3_OK));
+                    if let Err(e) = responder.acknowledge(MAGIC_TIER3_OK).await {
+                        dual.close();
+                        return Err(format!("tier3 iroh commit ack failed: {e}"));
                     }
                     return Ok(LegPair::Iroh(dual));
                 }
                 Err(e) => {
+                    drop(responder);
                     dual.close();
                     return Err(format!("tier3 iroh bind rejected: {e}"));
                 }
@@ -265,22 +286,73 @@ mod iroh_tier {
         }
     }
 
+    /// Closes the held leg on drop unless disarmed (half-open legs never linger).
+    struct CloseOnDrop(Option<PeerSession>);
+
+    impl CloseOnDrop {
+        fn take(mut self) -> PeerSession {
+            self.0.take().expect("armed leg")
+        }
+    }
+
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.take() {
+                s.close();
+            }
+        }
+    }
+
+    async fn accept_verified_quinn_leg(
+        peer: &QuicPeer,
+        leg: BindLegRole,
+        slot: Arc<SingleUseBindSlot>,
+        deadline_at: Instant,
+    ) -> Result<CloseOnDrop, String> {
+        if leg == BindLegRole::Media {
+            plugged_in_media::prewarm_platform_encoder_async();
+        }
+        accept_bound_leg_mode(peer, leg, slot, deadline_at, true)
+            .await
+            .map(|s| CloseOnDrop(Some(s)))
+    }
+
     /// Acceptor side of Tiers 1/2: accept both `quinn` legs against the shared `slot`.
+    ///
+    /// Each leg's `MAGIC_BIND` proof is VERIFIED first without consuming anything; only once
+    /// BOTH `VO` and `VI` verified is the pair committed atomically
+    /// (`compare_exchange(0, 3)`, like Tier 3). A stalled half-open attempt (`VO` without
+    /// `VI`) therefore never poisons the slot and never blocks the `+250 ms` Tier 3 fallback.
+    /// Any half-open leg is closed when the join fails, the commit loses to another tier, or
+    /// this future is dropped by the 3-tier race.
     pub async fn accept_quinn_tier(
         control_peer: &QuicPeer,
         media_peer: &QuicPeer,
         slot: Arc<SingleUseBindSlot>,
         deadline: Duration,
     ) -> Result<LegPair, String> {
+        let deadline_at = Instant::now() + deadline;
         let (control, media) = tokio::try_join!(
-            accept_pinned_leg(
+            accept_verified_quinn_leg(
                 control_peer,
                 BindLegRole::Control,
                 Arc::clone(&slot),
-                deadline
+                deadline_at,
             ),
-            accept_pinned_leg(media_peer, BindLegRole::Media, slot, deadline),
+            accept_verified_quinn_leg(
+                media_peer,
+                BindLegRole::Media,
+                Arc::clone(&slot),
+                deadline_at
+            ),
         )?;
+        // Both guards still armed: a lost commit closes both legs on drop.
+        slot.commit_verified_pair()
+            .map_err(|e| format!("tier1/2 quinn bind rejected: {e}"))?;
+        let control = control.take();
+        let media = media.take();
+        acknowledge_bind(&control, BindLegRole::Control);
+        acknowledge_bind(&media, BindLegRole::Media);
         Ok(LegPair::Quinn { control, media })
     }
 

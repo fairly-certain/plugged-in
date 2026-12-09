@@ -168,6 +168,45 @@ impl fmt::Debug for IrohSecretKey {
     }
 }
 
+/// Opaque sovereign relay admission token (`PLUGGED_IN_IROH_RELAY_TOKEN`,
+/// `RelayDescriptor.admission_token`, `IrohSessionEndpoints.admission_token`).
+///
+/// Held in [`Zeroizing`] memory, never serialized, and `Debug` prints `"<redacted>"`. Sent to
+/// every configured relay as `Authorization: Bearer <token>` on the relay WebSocket upgrade
+/// via `iroh 1.6`'s `RelayMap::with_auth_token` (same API as `somewhere`'s mobile client).
+#[derive(Clone, PartialEq, Eq)]
+pub struct IrohRelayAuthToken(Zeroizing<String>);
+
+impl IrohRelayAuthToken {
+    /// Wrap a non-empty token (`None` for empty / whitespace-only input).
+    #[must_use]
+    pub fn new(token: impl Into<String>) -> Option<Self> {
+        let token: String = token.into();
+        if token.trim().is_empty() {
+            return None;
+        }
+        Some(Self(Zeroizing::new(token)))
+    }
+
+    /// Wrap an optional token (`None` / empty -> `None`).
+    #[must_use]
+    pub fn from_option(token: Option<&str>) -> Option<Self> {
+        token.and_then(|t| Self::new(t.to_owned()))
+    }
+
+    /// Borrow the raw token. Never log the result.
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for IrohRelayAuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// Operator/user-configured relay policy for [`crate::IrohEndpoint`].
 ///
 /// Defaults to [`Self::Disabled`] (zero relay connections; pure direct UDP / hole-punching).
@@ -197,6 +236,15 @@ impl IrohRelayConfig {
     }
 
     pub(crate) fn to_iroh_relay_mode(&self) -> Result<iroh::RelayMode, TransportError> {
+        self.to_iroh_relay_mode_with_token(None)
+    }
+
+    /// As [`Self::to_iroh_relay_mode`], attaching `auth_token` to every relay
+    /// (`Authorization: Bearer` on the relay handshake, `iroh 1.6` `RelayMap::with_auth_token`).
+    pub(crate) fn to_iroh_relay_mode_with_token(
+        &self,
+        auth_token: Option<&IrohRelayAuthToken>,
+    ) -> Result<iroh::RelayMode, TransportError> {
         match self {
             Self::Disabled => Ok(iroh::RelayMode::Disabled),
             Self::Custom(urls) => {
@@ -209,7 +257,11 @@ impl IrohRelayConfig {
                 for raw in urls {
                     parsed.push(validate_sovereign_relay_url(raw)?);
                 }
-                Ok(iroh::RelayMode::Custom(iroh::RelayMap::from_iter(parsed)))
+                let map = iroh::RelayMap::from_iter(parsed);
+                Ok(iroh::RelayMode::Custom(match auth_token {
+                    Some(token) => map.with_auth_token(token.expose_secret()),
+                    None => map,
+                }))
             }
         }
     }
@@ -437,7 +489,7 @@ impl IrohPeerTicket {
         expires_at_unix_secs: u64,
     ) -> Result<Self, TransportError> {
         endpoints
-            .validate()
+            .validate_dialable()
             .map_err(|e| TransportError::Config(format!("iroh grant block: {e}")))?;
         Ok(Self {
             version: IROH_TICKET_VERSION,
@@ -488,6 +540,8 @@ pub struct IrohEndpointConfig {
     pub enable_portmapper: bool,
     /// Debounce window for mobile network callbacks (default: `75 ms`).
     pub mobile_debounce_ms: u64,
+    /// Optional relay admission token (redacted in `Debug`).
+    pub relay_auth_token: Option<IrohRelayAuthToken>,
 }
 
 impl IrohEndpointConfig {
@@ -505,7 +559,15 @@ impl IrohEndpointConfig {
             clipboard_relay_policy: ClipboardRelayPolicy::HardNoRelay,
             enable_portmapper: false,
             mobile_debounce_ms: DEFAULT_MOBILE_REBIND_DEBOUNCE_MS,
+            relay_auth_token: None,
         }
+    }
+
+    /// Attach a relay admission token (sent only when a custom relay is configured).
+    #[must_use]
+    pub fn with_relay_auth_token(mut self, token: Option<IrohRelayAuthToken>) -> Self {
+        self.relay_auth_token = token;
+        self
     }
 
     #[must_use]
@@ -607,6 +669,32 @@ mod tests {
                 plugged_in_protocol::is_forbidden_public_relay_host(host)
             );
         }
+    }
+
+    #[test]
+    fn relay_auth_token_is_redacted_and_attached() {
+        let token = IrohRelayAuthToken::new("super-secret-relay-token").expect("token");
+        assert_eq!(format!("{token:?}"), "<redacted>");
+        assert!(IrohRelayAuthToken::new("  ").is_none());
+        let cfg = IrohEndpointConfig::new(SessionRole::Input)
+            .with_relay_config(IrohRelayConfig::Custom(vec![
+                "https://relay.example.org".into(),
+            ]))
+            .with_relay_auth_token(Some(token.clone()));
+        assert!(!format!("{cfg:?}").contains("super-secret"));
+        let mode = cfg
+            .relay_config
+            .to_iroh_relay_mode_with_token(cfg.relay_auth_token.as_ref())
+            .expect("mode");
+        let iroh::RelayMode::Custom(map) = mode else {
+            panic!("custom relay mode expected");
+        };
+        let url: iroh::RelayUrl = "https://relay.example.org".parse().expect("url");
+        let relay = map.get(&url).expect("relay entry");
+        assert_eq!(
+            relay.auth_token.as_deref(),
+            Some("super-secret-relay-token")
+        );
     }
 
     #[test]

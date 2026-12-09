@@ -328,6 +328,17 @@ final class PluggedInSessionCore: @unchecked Sendable {
         return String(cString: rawJson)
     }
 
+    func notifyNetworkChange(kind: Int32, interfaceName: String?) {
+        lock.lock()
+        let handle = viewerHandle
+        lock.unlock()
+        if let interfaceName {
+            interfaceName.withCString { plugged_in_ios_notify_network_change(handle, kind, $0) }
+        } else {
+            plugged_in_ios_notify_network_change(handle, kind, nil)
+        }
+    }
+
     func carrierTierCode() -> UInt8 {
         lock.lock()
         let handle = viewerHandle
@@ -586,6 +597,12 @@ public final class PluggedInViewerSession: ObservableObject {
         core.dumpFlightRecorder(to: target, reason: reason)
     }
 
+    /// Forward an `NWPathMonitor.pathUpdateHandler` transition so the pinned viewer rebinds its
+    /// QUIC endpoints and, when Tier 3 is active, its `iroh` rig (Wi-Fi <-> 5G) at once.
+    public func notifyNetworkChange(_ kind: PluggedInNetworkKind, interfaceName: String? = nil) {
+        core.notifyNetworkChange(kind: kind.rawValue, interfaceName: interfaceName)
+    }
+
     /// Live companion carrier tier (`IrohDirect` vs `IrohRelay` etc).
     public var carrierTier: PluggedInCarrierTier {
         PluggedInCarrierTier(code: core.carrierTierCode())
@@ -656,4 +673,12 @@ public final class PluggedInViewerSession: ObservableObject {
             }
         }
     }
+}
+
+/// Uplink kind reported by `NWPathMonitor` (matches `PLUGGED_IN_NETWORK_*`).
+public enum PluggedInNetworkKind: Int32, Sendable {
+    case wifi = 0
+    case cellular = 1
+    case ethernet = 2
+    case offline = 3
 }

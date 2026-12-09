@@ -42,7 +42,8 @@ use plugged_in_protocol::{
     SourceResolution, resolve_source_mode,
 };
 use plugged_in_session::iroh_wan::{
-    IrohDualRig, IrohDualRigConfig, IrohEndpointId, IrohRelayConfig, MediaRelayPolicy,
+    IrohDualRig, IrohDualRigConfig, IrohEndpointId, IrohRelayAuthToken, IrohRelayConfig,
+    MediaRelayPolicy,
 };
 use plugged_in_session::{
     LegPair, RelayClampGovernor, SessionFlightRecorder, StressController, WaterfallSnapshot,
@@ -131,7 +132,7 @@ impl Default for SeatOptions {
 
 /// Tier 3 sovereign `iroh` WAN options (`PLUGGED_IN_IROH_WAN`, `PLUGGED_IN_IROH_RELAY_URLS`,
 /// `PLUGGED_IN_IROH_RELAY_TOKEN`, `PLUGGED_IN_RELAY_FALLBACK`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct IrohTierOptions {
     /// Bind a sovereign `IrohDualRig` alongside the `quinn` listeners (`ViewerDialsHost`).
     pub enabled: bool,
@@ -141,6 +142,20 @@ pub struct IrohTierOptions {
     pub admission_token: Option<String>,
     /// Locked Decision 3 relayed-media policy (default `CappedRecovery`).
     pub fallback: RelayFallbackPolicy,
+}
+
+impl std::fmt::Debug for IrohTierOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IrohTierOptions")
+            .field("enabled", &self.enabled)
+            .field("relay_urls", &self.relay_urls)
+            .field(
+                "admission_token",
+                &self.admission_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("fallback", &self.fallback)
+            .finish()
+    }
 }
 
 impl IrohTierOptions {
@@ -167,7 +182,9 @@ impl IrohTierOptions {
         Self {
             enabled,
             relay_urls,
-            admission_token: std::env::var("PLUGGED_IN_IROH_RELAY_TOKEN").ok(),
+            admission_token: std::env::var("PLUGGED_IN_IROH_RELAY_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty()),
             fallback,
         }
     }
@@ -1677,27 +1694,36 @@ impl SeatService {
         }
     }
 
-    /// Bind a Tier 3 sovereign `iroh` rig when enabled and the viewer advertised WAN
-    /// capability (`relay` / `iroh` block). Failures degrade to `quinn`-only (never fatal).
+    /// Bind a Tier 3 sovereign `iroh` rig for every `ViewerDialsHost` offer whenever the host
+    /// operator enabled Tier 3 (`PLUGGED_IN_IROH_WAN` / `PLUGGED_IN_IROH_RELAY_URLS`), even when
+    /// the viewer's offer omits `relay` and `iroh` (`swd` sends neither). Relay URLs come from
+    /// the host options, else from a valid sovereign `offer.relay`. Without any relay URL the
+    /// rig is unreachable over Seat v2 JSON (no socket addresses on the wire), so it is skipped.
+    /// Failures degrade to `quinn`-only (never fatal).
     async fn bind_iroh_tier(&self, offer: &ScreenShareOffer) -> Option<HostIrohTier> {
         let opts = &self.options.iroh_tier;
-        if !opts.enabled
-            || offer.direction != ScreenDialDirection::ViewerDialsHost
-            || (offer.relay.is_none() && offer.iroh.is_none())
-        {
+        if !opts.enabled || offer.direction != ScreenDialDirection::ViewerDialsHost {
             return None;
         }
-        let relay_config = match opts.relay_descriptor() {
-            Some(desc) => IrohRelayConfig::Custom(desc.urls),
-            None => IrohRelayConfig::Disabled,
+        let offer_relay = offer
+            .relay
+            .as_ref()
+            .filter(|d| !d.urls.is_empty() && d.validate().is_ok())
+            .cloned();
+        let Some(relay) = opts.relay_descriptor().or(offer_relay) else {
+            eprintln!(
+                "[plugged-in-seat] tier3 iroh enabled but no sovereign relay URL configured (quinn-only)"
+            );
+            return None;
         };
         let mut cfg = if self.options.loopback_only {
             IrohDualRigConfig::loopback_direct()
         } else {
             IrohDualRigConfig::default()
         };
-        cfg.vo_relay_config = relay_config.clone();
-        cfg.vi_relay_config = relay_config;
+        cfg.vo_relay_config = IrohRelayConfig::Custom(relay.urls.clone());
+        cfg.vi_relay_config = IrohRelayConfig::Custom(relay.urls.clone());
+        cfg.relay_auth_token = IrohRelayAuthToken::from_option(relay.admission_token.as_deref());
         cfg.media_relay_policy = MediaRelayPolicy::from_relay_fallback(opts.fallback);
         let rig = match IrohDualRig::bind(cfg).await {
             Ok(rig) => rig,
@@ -1716,6 +1742,7 @@ impl SeatService {
             rig: Arc::new(rig),
             expected_vo,
             expected_vi,
+            relay,
         })
     }
 
@@ -1886,7 +1913,8 @@ impl SeatService {
             }
         };
 
-        let (iroh_block, relay_block) = legs.iroh_advertisement(&self.options.iroh_tier);
+        let (iroh_block, relay_block) = legs.iroh_advertisement();
+        let host_iroh_rig = legs.iroh_rig();
         let (control_peer, media_peer) = legs.peers();
         let host_node_id = control_peer.node_id().to_hex();
         let host_media_node_id = media_peer.node_id().to_hex();
@@ -1949,6 +1977,7 @@ impl SeatService {
                 }
             };
             if let Some(pair) = established {
+                let iroh_rig = host_iroh_rig.filter(|_| pair.is_iroh());
                 let (control_session, media_session) = pair.into_legs(&stress);
                 let sampler = spawn_waterfall_sampler(
                     Arc::clone(&flight_task),
@@ -1988,6 +2017,7 @@ impl SeatService {
                         receiver_video_capability: None,
                         diagnostics_stress,
                         relay_clamp: Some(relay_clamp),
+                        iroh_rig,
                     },
                     prestarted_capture,
                 )
@@ -2344,6 +2374,23 @@ impl SeatService {
             ));
         }
         let host_candidates = match answer.direction {
+            // Iroh-only WAN grant: no `quinn` candidates, but a dialable `iroh` block (its
+            // relay URLs possibly supplied by the answer's relay descriptor).
+            ScreenDialDirection::ViewerDialsHost
+                if answer.control_candidates.is_empty()
+                    && answer.media_candidates.is_empty()
+                    && answer.iroh.is_some() =>
+            {
+                let block = answer
+                    .iroh
+                    .clone()
+                    .unwrap_or_default()
+                    .with_relay_fallback(answer.relay.as_ref());
+                block
+                    .validate_dialable()
+                    .map_err(|e| ("invalid_iroh_endpoints", e.to_string()))?;
+                Some((Vec::new(), Vec::new()))
+            }
             ScreenDialDirection::ViewerDialsHost => Some(
                 validate_role_candidates(
                     &answer.control_candidates,
@@ -2440,6 +2487,8 @@ struct HostIrohTier {
     rig: Arc<IrohDualRig>,
     expected_vo: Option<IrohEndpointId>,
     expected_vi: Option<IrohEndpointId>,
+    /// Sovereign relay set (and admission token) the rig was bound with.
+    relay: RelayDescriptor,
 }
 
 /// 10 Hz host waterfall sampler feeding the session flight recorder until shutdown.
@@ -2527,18 +2576,28 @@ impl HostLegs {
     }
 
     /// Seat v2 `iroh` grant block + relay descriptor advertised in the answer.
-    fn iroh_advertisement(
-        &self,
-        opts: &IrohTierOptions,
-    ) -> (Option<IrohSessionEndpoints>, Option<RelayDescriptor>) {
+    fn iroh_advertisement(&self) -> (Option<IrohSessionEndpoints>, Option<RelayDescriptor>) {
         match self {
             Self::Listen {
                 iroh: Some(tier), ..
-            } => (
-                Some(tier.rig.session_endpoints(opts.admission_token.clone())),
-                opts.relay_descriptor(),
-            ),
+            } => {
+                let mut block = tier
+                    .rig
+                    .session_endpoints(tier.relay.admission_token.clone());
+                block.relay_urls.clone_from(&tier.relay.urls);
+                (Some(block), Some(tier.relay.clone()))
+            }
             _ => (None, None),
+        }
+    }
+
+    /// Shared handle to the Tier 3 rig (rebound on host network changes).
+    fn iroh_rig(&self) -> Option<Arc<IrohDualRig>> {
+        match self {
+            Self::Listen {
+                iroh: Some(tier), ..
+            } => Some(Arc::clone(&tier.rig)),
+            _ => None,
         }
     }
 
@@ -2652,6 +2711,12 @@ async fn establish_viewer_legs(
             let Some((ctrl_cands, media_cands)) = validated.host_candidates.as_ref() else {
                 return Err("viewer_dials_host answer carried no host candidates".into());
             };
+            if ctrl_cands.is_empty() || media_cands.is_empty() {
+                return Err(
+                    "iroh-only grant (no quinn host candidates) requires the delegated pinned viewer"
+                        .into(),
+                );
+            }
             let control_scopes = local_scope_ids(ctrl_cands, network);
             let media_scopes = local_scope_ids(media_cands, network);
             let ((control, addr, _), (media, _, _)) = tokio::try_join!(
@@ -4255,6 +4320,73 @@ mod tests {
             readiness: SeatReadiness::Ready,
             permissions: PermissionReport::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn gate1b_iroh_only_viewer_dials_host_answer_is_accepted() {
+        let seat = test_seat("g1b-iroh-only", None);
+        let vdh = ScreenDialDirection::ViewerDialsHost;
+        let iroh_only = |relay_in_block: bool, relay_desc: bool| {
+            let mut a = v2_answer("scr-iroh", vdh);
+            a.control_candidates.clear();
+            a.media_candidates.clear();
+            a.iroh = Some(IrohSessionEndpoints {
+                vo_endpoint_id: "e".repeat(64),
+                vi_endpoint_id: "f".repeat(64),
+                relay_urls: if relay_in_block {
+                    vec!["https://relay.example.org".into()]
+                } else {
+                    Vec::new()
+                },
+                ..IrohSessionEndpoints::default()
+            });
+            a.relay = relay_desc.then(|| RelayDescriptor {
+                urls: vec!["https://relay.example.org".into()],
+                admission_token: Some("tok".into()),
+                region: None,
+            });
+            a
+        };
+        // Relay URLs in the block, or supplied by the answer's relay descriptor.
+        for (in_block, desc) in [(true, false), (false, true), (true, true)] {
+            let v = seat
+                .svc
+                .validate_screen_answer("scr-iroh", &iroh_only(in_block, desc))
+                .unwrap_or_else(|e| panic!("iroh-only answer rejected: {e:?}"));
+            let (c, m) = v.host_candidates.expect("viewer_dials_host");
+            assert!(c.is_empty() && m.is_empty());
+        }
+        // No route at all (no relay anywhere, no wire direct addrs) fails closed.
+        let err = seat
+            .svc
+            .validate_screen_answer("scr-iroh", &iroh_only(false, false))
+            .err()
+            .expect("undialable iroh-only answer");
+        assert_eq!(err.0, "invalid_iroh_endpoints");
+        // Without an iroh block, empty quinn candidates still fail.
+        let mut a = v2_answer("scr-iroh", vdh);
+        a.control_candidates.clear();
+        a.media_candidates.clear();
+        assert_eq!(
+            seat.svc
+                .validate_screen_answer("scr-iroh", &a)
+                .err()
+                .expect("no route")
+                .0,
+            "invalid_answer"
+        );
+    }
+
+    #[test]
+    fn iroh_tier_options_debug_redacts_token() {
+        let opts = IrohTierOptions {
+            enabled: true,
+            relay_urls: vec!["https://relay.example.org".into()],
+            admission_token: Some("super-secret".into()),
+            fallback: RelayFallbackPolicy::CappedRecovery,
+        };
+        let dbg = format!("{opts:?}");
+        assert!(!dbg.contains("super-secret") && dbg.contains("<redacted>"));
     }
 
     #[tokio::test]

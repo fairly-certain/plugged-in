@@ -330,6 +330,91 @@ async fn three_tier_race_settles_on_one_consistent_tier() {
     tokio::join!(host_rig.close(), viewer_rig.close());
 }
 
+/// Gate 1B fix 5: a stalled half-open `quinn` attempt (`VO` bound, `VI` never arrives) must
+/// not consume the shared slot, so the `+250 ms` Tier 3 `iroh` fallback still wins, and the
+/// half-open `VO` is closed (never acknowledged).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn half_open_quinn_vo_never_blocks_tier3_iroh() {
+    let (host_rig, viewer_rig) = rigs().await;
+    let viewer_ctrl = QuicPeer::bind_client_only(
+        SocketAddr::new(LOOPBACK, 0),
+        TrafficClass::InteractiveVoice,
+        BufferProfile::Input,
+    )
+    .expect("viewer ctrl");
+    let host_ctrl = QuicPeer::bind_mutual_pinned(
+        SocketAddr::new(LOOPBACK, 0),
+        PathKind::DirectLan,
+        TrafficClass::InteractiveVoice,
+        BufferProfile::Input,
+        viewer_ctrl.node_id(),
+    )
+    .expect("host ctrl");
+    let host_media = QuicPeer::bind_mutual_pinned(
+        SocketAddr::new(LOOPBACK, 0),
+        PathKind::DirectLan,
+        TrafficClass::InteractiveVideo,
+        BufferProfile::Media,
+        viewer_ctrl.node_id(),
+    )
+    .expect("host media");
+    let token = generate_session_binding_token().expect("token");
+    let sid = "scr-w6-half-open";
+    let slot = Arc::new(SingleUseBindSlot::new(sid, &token).expect("slot"));
+    let ctrl_c = [(host_ctrl.local_addr().expect("addr"), PathKind::DirectLan)];
+    let ticket = ticket_for(&host_rig, &token);
+
+    let (h, half_open, v) = tokio::join!(
+        accept_three_tier(
+            Some((&host_ctrl, &host_media)),
+            Some((&host_rig, None, None)),
+            Arc::clone(&slot),
+            &token,
+            Duration::from_secs(10),
+        ),
+        // Only the `VO` quinn leg ever dials: it verifies but must never be acknowledged.
+        dial_pinned_leg(
+            &viewer_ctrl,
+            &ctrl_c,
+            SessionRole::Input,
+            host_ctrl.node_id(),
+            sid,
+            BindLegRole::Control,
+            &token,
+            Duration::from_secs(3),
+        ),
+        async {
+            // Tier 3 starts after the half-open `VO` already verified.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            dial_three_tier(ThreeTierDial {
+                quinn: None,
+                iroh: Some(IrohTierDial {
+                    rig: &viewer_rig,
+                    ticket,
+                }),
+                session_id: sid,
+                token: &token,
+                deadline: Duration::from_secs(10),
+            })
+            .await
+        },
+    );
+    let h = h.expect("host settles on tier3");
+    let v = v.expect("viewer tier3");
+    assert!(h.is_iroh() && v.is_iroh(), "tier3 iroh must win over a half-open quinn VO");
+    assert!(
+        half_open.is_err(),
+        "half-open quinn VO must never receive MAGIC_BOK"
+    );
+    assert!(slot.is_consumed(BindLegRole::Control) && slot.is_consumed(BindLegRole::Media));
+    h.close();
+    v.close();
+    for p in [&host_ctrl, &host_media, &viewer_ctrl] {
+        p.close();
+    }
+    tokio::join!(host_rig.close(), viewer_rig.close());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_n0_relays_are_rejected_fail_closed() {
     for forbidden in [
@@ -471,6 +556,7 @@ async fn pinned_viewer_streams_over_tier3_iroh_only_grant() {
                 vt_data_rate_limits_mode: VtDataRateLimitsMode::Off,
                 receiver_video_capability: None,
                 relay_clamp: None,
+                iroh_rig: None,
                 diagnostics_stress: false,
             })
             .await;
@@ -527,7 +613,90 @@ async fn pinned_viewer_streams_over_tier3_iroh_only_grant() {
         "transport label must name the iroh tier"
     );
 
+    // Gate 1B fix 6: a Wi-Fi -> cellular transition rebinds the active iroh rig at once and
+    // the Tier 3 session keeps streaming.
+    let before = stats.frames_sent();
+    viewer.notify_network_change(
+        plugged_in_protocol::MobileNetworkKind::Cellular,
+        Some("pdp_ip0".into()),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && stats.frames_sent() < before + 3 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        stats.frames_sent() >= before + 3,
+        "tier3 must keep streaming across a mobile network change"
+    );
+    assert!(sink.connected.load(Ordering::SeqCst));
+
     viewer.shutdown();
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), host_task).await;
+}
+
+/// Gate 1B fix 6: a present-but-invalid `grant.iroh` fails the whole grant closed, even when
+/// dialable `quinn` candidates exist (never silently filtered away).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_iroh_grant_block_fails_closed_even_with_quinn_candidates() {
+    use plugged_in_protocol::{
+        CandidateAddr, CandidateKind, PinScheme, ScreenDialDirection, ScreenPermission,
+        ViewerSessionGrant,
+    };
+    use plugged_in_session::{PinnedViewerConfig, PinnedViewerTransport};
+
+    let token = generate_session_binding_token().expect("token");
+    let base = ViewerSessionGrant {
+        session_id: "scr-w6-fail-closed".into(),
+        host_label: "host".into(),
+        host_node_id: "a".repeat(64),
+        host_media_node_id: Some("b".repeat(64)),
+        pin_scheme: PinScheme::SpkiDerSha256V2,
+        direction: ScreenDialDirection::ViewerDialsHost,
+        permissions: ScreenPermission::ViewOnly,
+        session_binding_token: token,
+        expires_at_unix_s: now() + 120,
+        control_candidates: vec![CandidateAddr {
+            addr: "127.0.0.1:40001".parse().expect("addr"),
+            kind: CandidateKind::DirectLan,
+        }],
+        media_candidates: vec![CandidateAddr {
+            addr: "127.0.0.1:40002".parse().expect("addr"),
+            kind: CandidateKind::DirectLan,
+        }],
+        ..ViewerSessionGrant::default()
+    };
+    let bad_blocks = [
+        IrohSessionEndpoints {
+            vo_endpoint_id: "c".repeat(64),
+            vi_endpoint_id: "d".repeat(64),
+            relay_urls: vec!["https://use1-1.relay.iroh.network".into()],
+            ..IrohSessionEndpoints::default()
+        },
+        IrohSessionEndpoints {
+            vo_endpoint_id: "c".repeat(64),
+            vi_endpoint_id: "c".repeat(64),
+            relay_urls: vec!["https://relay.example.org".into()],
+            ..IrohSessionEndpoints::default()
+        },
+    ];
+    for block in bad_blocks {
+        let grant = ViewerSessionGrant {
+            iroh: Some(block),
+            ..base.clone()
+        };
+        let (transport, _advert) = PinnedViewerTransport::bind_for_direction(
+            LOOPBACK,
+            ScreenDialDirection::ViewerDialsHost,
+        )
+        .expect("viewer transport");
+        let err = PinnedViewerConfig::from_grant(&grant, transport)
+            .expect_err("invalid iroh block must fail the grant closed");
+        assert!(err.contains("iroh"), "{err}");
+    }
+    // The same grant without an `iroh` block stays a plain quinn grant.
+    let (transport, _advert) =
+        PinnedViewerTransport::bind_for_direction(LOOPBACK, ScreenDialDirection::ViewerDialsHost)
+            .expect("viewer transport");
+    assert!(PinnedViewerConfig::from_grant(&base, transport).is_ok());
 }

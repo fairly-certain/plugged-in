@@ -26,6 +26,7 @@ use tokio::time::Instant;
 use crate::binding::{
     BIND_RETRANSMIT_INTERVAL, BindLegRole, MAX_BIND_SESSION_ID_LEN, SingleUseBindSlot,
     generate_session_binding_token, send_bind_proof, verify_incoming_bind,
+    verify_incoming_bind_deferred,
 };
 
 /// Media-port + binding-token announcement sent by the listener on `ctrl_session`.
@@ -97,6 +98,18 @@ pub(crate) async fn accept_bound_leg(
     slot: Arc<SingleUseBindSlot>,
     deadline: Instant,
 ) -> Result<PeerSession, String> {
+    accept_bound_leg_mode(peer, leg, slot, deadline, false).await
+}
+
+/// [`accept_bound_leg`] that only VERIFIES the `MAGIC_BIND` proof (`deferred = true`): no slot
+/// bit is consumed and no `MAGIC_BOK` is sent, so the caller can commit `VO` + `VI` together.
+pub(crate) async fn accept_bound_leg_mode(
+    peer: &QuicPeer,
+    leg: BindLegRole,
+    slot: Arc<SingleUseBindSlot>,
+    deadline: Instant,
+    deferred: bool,
+) -> Result<PeerSession, String> {
     let mut handshakes: tokio::task::JoinSet<Option<PeerSession>> = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -118,7 +131,13 @@ pub(crate) async fn accept_bound_leg(
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     let session = tokio::time::timeout(remaining, incoming).await.ok()?.ok()?;
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    verify_incoming_bind(&session, leg, &slot, remaining).await.ok()?;
+                    if deferred {
+                        verify_incoming_bind_deferred(&session, leg, &slot, remaining)
+                            .await
+                            .ok()?;
+                    } else {
+                        verify_incoming_bind(&session, leg, &slot, remaining).await.ok()?;
+                    }
                     Some(session)
                 });
             }
