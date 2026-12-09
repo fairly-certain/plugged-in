@@ -1271,9 +1271,129 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         .state
         .lock()
         .ok()
-        .and_then(|st| serde_json::to_string(&st.snapshot).ok())
+        .map(|st| st.snapshot.clone())
+        .and_then(|mut snap| {
+            crate::wan_hud::global().decorate(&mut snap, viewer.session.as_ref());
+            serde_json::to_string(&snap).ok()
+        })
         .unwrap_or_else(|| "{\"status\":\"error\"}".to_owned());
 
+    // SAFETY: `env` is a valid JNI environment pointer supplied by the JVM.
+    unsafe { rust_str_to_jstring(env, &json) }
+}
+
+/// Borrow the session backend of a live handle (`None` for `0` / stopped handles).
+///
+/// # Safety
+/// `handle` must be `0` or a live `AndroidViewerHandle` pointer for the returned lifetime.
+unsafe fn viewer_session<'a>(handle: JLong) -> Option<&'a ViewerSessionBackend> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    viewer.session.as_ref()
+}
+
+/// Live companion carrier tier code (`CarrierTier::to_code`; `IrohRelay` clamped = `0x84`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetCarrierTier(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> c_int {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let session = unsafe { viewer_session(handle) };
+    let (tier, path) = crate::wan_hud::backend_link(session);
+    c_int::from(crate::wan_hud::global().snapshot(tier, path).carrier_tier_code)
+}
+
+/// `true` while relayed over HTTPS/TCP and clamped (`Relayed · Low-Bandwidth` pill).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeIsRelayedLowBandwidth(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JBoolean {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let session = unsafe { viewer_session(handle) };
+    let (tier, path) = crate::wan_hud::backend_link(session);
+    JBoolean::from(crate::wan_hud::global().is_relayed_low_bandwidth(tier, &path))
+}
+
+/// WAN HUD JSON (tier, pill, stress state, latest 10 Hz waterfall sample).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle; `env` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetWanHudJson(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JString {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let session = unsafe { viewer_session(handle) };
+    let (tier, path) = crate::wan_hud::backend_link(session);
+    let json = serde_json::to_string(&crate::wan_hud::global().snapshot(tier, path))
+        .unwrap_or_else(|_| "{}".to_owned());
+    // SAFETY: `env` is a valid JNI environment pointer supplied by the JVM.
+    unsafe { rust_str_to_jstring(env, &json) }
+}
+
+/// Start a stress preset (`path_roam`, `netem_loss_2pct`, `abr_keyframe_sweep`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle; `env` / `preset` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeStressStart(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    preset: JString,
+) -> JBoolean {
+    // SAFETY: `env` and `preset` are valid on this thread.
+    let Some(preset) = (unsafe { jstring_to_option(env, preset) }) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let session = unsafe { viewer_session(handle) };
+    JBoolean::from(crate::wan_hud::global().stress_start(&preset, session))
+}
+
+/// Stop any running stress preset locally and on the host.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeStressStop(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let session = unsafe { viewer_session(handle) };
+    crate::wan_hud::global().stress_stop(session);
+}
+
+/// Export the ratchet-compatible flight-recorder bundle JSON (`SCHEMA.md`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle; `env` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeExportFlightRecorderBundleJson(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JString {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let session = unsafe { viewer_session(handle) };
+    let json = crate::wan_hud::global().export_bundle_json(session);
     // SAFETY: `env` is a valid JNI environment pointer supplied by the JVM.
     unsafe { rust_str_to_jstring(env, &json) }
 }

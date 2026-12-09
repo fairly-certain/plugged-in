@@ -934,11 +934,113 @@ pub unsafe extern "C" fn plugged_in_ios_get_stats_json(handle: *mut c_void) -> *
             .state
             .lock()
             .ok()
-            .and_then(|st| serde_json::to_string(&st.snapshot).ok())
+            .map(|st| st.snapshot.clone())
+            .and_then(|mut snap| {
+                crate::wan_hud::global().decorate(&mut snap, viewer.session.as_ref());
+                serde_json::to_string(&snap).ok()
+            })
             .unwrap_or_else(|| "{\"status\":\"error\"}".to_owned())
     };
 
     alloc_c_string(&json)
+}
+
+/// Live companion carrier tier code (`CarrierTier::to_code`: `0` DirectLan, `1`
+/// TailscaleDirect, `2` TailscaleRelay, `3` IrohDirect, `4` IrohRelay (`| 0x80` when
+/// `CappedRecovery`-clamped), `5` Idle, `6` Unavailable).
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_get_carrier_tier(handle: *mut c_void) -> u8 {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let session = unsafe { viewer_session(handle) };
+    let (tier, path) = crate::wan_hud::backend_link(session);
+    let hud = crate::wan_hud::global().snapshot(tier, path);
+    hud.carrier_tier_code
+}
+
+/// `1` while the media leg is relayed over HTTPS/TCP and clamped (`Relayed · Low-Bandwidth`).
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_is_relayed_low_bandwidth(handle: *mut c_void) -> u8 {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let session = unsafe { viewer_session(handle) };
+    let (tier, path) = crate::wan_hud::backend_link(session);
+    u8::from(crate::wan_hud::global().is_relayed_low_bandwidth(tier, &path))
+}
+
+/// WAN HUD JSON (tier, pill, stress state, latest 10 Hz waterfall sample). Free with
+/// [`plugged_in_ios_free_string`].
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_get_wan_hud_json(handle: *mut c_void) -> *mut c_char {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let session = unsafe { viewer_session(handle) };
+    let (tier, path) = crate::wan_hud::backend_link(session);
+    let snap = crate::wan_hud::global().snapshot(tier, path);
+    alloc_c_string(&serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned()))
+}
+
+/// Start a stress preset (`"path_roam"`, `"netem_loss_2pct"`, `"abr_keyframe_sweep"`).
+/// Returns `1` when the preset is known (host applies it only with `diagnostics_stress`).
+///
+/// # Safety
+/// `handle` must be null or a live handle; `preset` must be null or a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_stress_start(
+    handle: *mut c_void,
+    preset: *const c_char,
+) -> u8 {
+    // SAFETY: Caller guarantees `preset` is null or a valid NUL-terminated C string.
+    let Some(preset) = (unsafe { cstr_to_option(preset) }) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let session = unsafe { viewer_session(handle) };
+    u8::from(crate::wan_hud::global().stress_start(&preset, session))
+}
+
+/// Stop any running stress preset locally and on the host.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_stress_stop(handle: *mut c_void) {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let session = unsafe { viewer_session(handle) };
+    crate::wan_hud::global().stress_stop(session);
+}
+
+/// Export the ratchet-compatible flight-recorder bundle JSON (`SCHEMA.md`). Free with
+/// [`plugged_in_ios_free_string`].
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_export_flight_recorder_bundle_json(
+    handle: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let session = unsafe { viewer_session(handle) };
+    alloc_c_string(&crate::wan_hud::global().export_bundle_json(session))
+}
+
+/// Borrow the session backend of a live handle (`None` for null / stopped handles).
+///
+/// # Safety
+/// `handle` must be null or a live `IosViewerHandle` pointer for the returned lifetime.
+unsafe fn viewer_session<'a>(handle: *mut c_void) -> Option<&'a ViewerSessionBackend> {
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    viewer.session.as_ref()
 }
 
 /// Free a C string previously returned by `plugged_in_ios_*` functions.

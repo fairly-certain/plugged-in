@@ -24,6 +24,8 @@ pub mod android;
 #[cfg(target_os = "ios")]
 pub mod apple;
 
+pub mod wan_hud;
+
 /// Android `MotionEvent.ACTION_DOWN`.
 pub const TOUCH_ACTION_DOWN: i32 = 0;
 /// Android `MotionEvent.ACTION_UP`.
@@ -169,6 +171,15 @@ pub struct ProbeStatsSnapshot {
     pub pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<CursorSnapshot>,
+    /// Companion carrier tier slug (`direct_lan`, `iroh_direct`, `iroh_relay`, ...).
+    pub carrier_tier_slug: &'static str,
+    /// Compact carrier tier code (`CarrierTier::to_code`).
+    pub carrier_tier_code: u8,
+    /// `true` while relayed over HTTPS/TCP and `CappedRecovery`-clamped.
+    pub is_relayed_low_bandwidth: bool,
+    /// `"Relayed · Low-Bandwidth"` HUD pill when relayed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relayed_pill: Option<&'static str>,
 }
 
 impl Default for ProbeStatsSnapshot {
@@ -193,6 +204,10 @@ impl Default for ProbeStatsSnapshot {
             transport: None,
             pinned: false,
             cursor: None,
+            carrier_tier_slug: "unavailable",
+            carrier_tier_code: plugged_in_protocol::CarrierTier::Unavailable.to_code(),
+            is_relayed_low_bandwidth: false,
+            relayed_pill: None,
         }
     }
 }

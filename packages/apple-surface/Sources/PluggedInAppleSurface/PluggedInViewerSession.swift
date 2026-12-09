@@ -318,6 +318,47 @@ final class PluggedInSessionCore: @unchecked Sendable {
         defer { plugged_in_ios_free_string(rawJson) }
         return String(cString: rawJson)
     }
+
+    func currentWanHudJson() -> String {
+        lock.lock()
+        let handle = viewerHandle
+        lock.unlock()
+        guard let rawJson = plugged_in_ios_get_wan_hud_json(handle) else { return "{}" }
+        defer { plugged_in_ios_free_string(rawJson) }
+        return String(cString: rawJson)
+    }
+
+    func carrierTierCode() -> UInt8 {
+        lock.lock()
+        let handle = viewerHandle
+        lock.unlock()
+        return plugged_in_ios_get_carrier_tier(handle)
+    }
+
+    func startStress(_ preset: PluggedInStressPreset) -> Bool {
+        lock.lock()
+        let handle = viewerHandle
+        lock.unlock()
+        return preset.rawValue.withCString { plugged_in_ios_stress_start(handle, $0) } != 0
+    }
+
+    func stopStress() {
+        lock.lock()
+        let handle = viewerHandle
+        lock.unlock()
+        plugged_in_ios_stress_stop(handle)
+    }
+
+    func exportFlightRecorderBundleJson() -> String {
+        lock.lock()
+        let handle = viewerHandle
+        lock.unlock()
+        guard let rawJson = plugged_in_ios_export_flight_recorder_bundle_json(handle) else {
+            return "{}"
+        }
+        defer { plugged_in_ios_free_string(rawJson) }
+        return String(cString: rawJson)
+    }
 }
 
 /// High-level `@MainActor` viewer session controller for embedding a zero-copy VideoToolbox +
@@ -327,6 +368,10 @@ public final class PluggedInViewerSession: ObservableObject {
     @Published public private(set) var stats = PluggedInViewerStats()
     @Published public private(set) var cursorSnapshot = PluggedInCursorSnapshot.hidden
     @Published public private(set) var isRunning = false
+    /// 3-tier WAN HUD state (carrier tier, `Relayed · Low-Bandwidth` pill, stress counters).
+    @Published public private(set) var wanHud = PluggedInWanHud()
+    /// Rolling 10 Hz waterfall history (last ~10 s) for HUD overlays.
+    @Published public private(set) var waterfallHistory: [PluggedInWaterfallSample] = []
     @Published public var touchMode: PluggedInTouchMode = .direct {
         didSet {
             core.setTouchMode(touchMode)
@@ -541,6 +586,28 @@ public final class PluggedInViewerSession: ObservableObject {
         core.dumpFlightRecorder(to: target, reason: reason)
     }
 
+    /// Live companion carrier tier (`IrohDirect` vs `IrohRelay` etc).
+    public var carrierTier: PluggedInCarrierTier {
+        PluggedInCarrierTier(code: core.carrierTierCode())
+    }
+
+    /// Start a live stress preset (armed locally and sent to the host as an authorized `STRS`
+    /// directive; the host applies it only with the `diagnostics_stress` permission).
+    @discardableResult
+    public func startStress(_ preset: PluggedInStressPreset) -> Bool {
+        core.startStress(preset)
+    }
+
+    /// Stop any running stress preset locally and on the host.
+    public func stopStress() {
+        core.stopStress()
+    }
+
+    /// Export the ratchet-compatible flight-recorder bundle (`benchmarks/SCHEMA.md` JSON).
+    public func exportFlightRecorderBundleJson() -> String {
+        core.exportFlightRecorderBundleJson()
+    }
+
     /// Return the latest raw `ProbeStatsSnapshot` JSON string directly from the native layer.
     public func currentStatsJson() -> String {
         core.currentStatsJson()
@@ -556,7 +623,8 @@ public final class PluggedInViewerSession: ObservableObject {
 
     private func startPolling() {
         stopPolling()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        // 10 Hz: drives the HUD waterfall cadence (each poll records one native sample).
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshStats()
             }
@@ -577,5 +645,15 @@ public final class PluggedInViewerSession: ObservableObject {
             return
         }
         stats = decoded
+        if let hudData = core.currentWanHudJson().data(using: .utf8),
+           let hud = try? decoder.decode(PluggedInWanHud.self, from: hudData) {
+            wanHud = hud
+            if let sample = hud.waterfall, sample.tsUs != waterfallHistory.last?.tsUs {
+                waterfallHistory.append(sample)
+                if waterfallHistory.count > 100 {
+                    waterfallHistory.removeFirst(waterfallHistory.count - 100)
+                }
+            }
+        }
     }
 }

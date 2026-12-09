@@ -237,7 +237,11 @@ impl ArmUnattendedReport {
 /// - macOS: requests Screen Recording consent (`CGVirtualDisplay` needs no further token).
 #[must_use]
 pub fn arm_unattended_sources() -> ArmUnattendedReport {
-    let mut armed = Vec::new();
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_mut)
+    )]
+    let mut armed: Vec<ArmSourceResult> = Vec::new();
     #[cfg(target_os = "linux")]
     {
         use crate::linux::{

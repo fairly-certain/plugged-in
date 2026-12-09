@@ -115,6 +115,17 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
     public var peerAddr: String?
     public var transport: String?
     public var pinned: Bool = false
+    /// Companion carrier tier slug (`direct_lan`, `tailscale_direct`, `iroh_direct`, `iroh_relay`, ...).
+    public var carrierTierSlug: String = "unavailable"
+    /// Compact carrier tier code (see `PluggedInCarrierTier`).
+    public var carrierTierCode: UInt8 = 6
+    /// `true` while relayed over HTTPS/TCP and `CappedRecovery`-clamped.
+    public var isRelayedLowBandwidth: Bool = false
+    /// `"Relayed · Low-Bandwidth"` while relayed.
+    public var relayedPill: String?
+
+    /// Typed carrier tier.
+    public var carrierTier: PluggedInCarrierTier { PluggedInCarrierTier(code: carrierTierCode) }
 
     public init() {}
 
@@ -137,6 +148,10 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
         case peerAddr = "peer_addr"
         case transport
         case pinned
+        case carrierTierSlug = "carrier_tier_slug"
+        case carrierTierCode = "carrier_tier_code"
+        case isRelayedLowBandwidth = "is_relayed_low_bandwidth"
+        case relayedPill = "relayed_pill"
     }
 
     public init(from decoder: Decoder) throws {
@@ -159,5 +174,177 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
         peerAddr = try c.decodeIfPresent(String.self, forKey: .peerAddr)
         transport = try c.decodeIfPresent(String.self, forKey: .transport)
         pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        carrierTierSlug = try c.decodeIfPresent(String.self, forKey: .carrierTierSlug) ?? "unavailable"
+        carrierTierCode = try c.decodeIfPresent(UInt8.self, forKey: .carrierTierCode) ?? 6
+        isRelayedLowBandwidth = try c.decodeIfPresent(Bool.self, forKey: .isRelayedLowBandwidth) ?? false
+        relayedPill = try c.decodeIfPresent(String.self, forKey: .relayedPill)
+    }
+}
+
+/// Companion 3-tier carrier classification (`plugged_in_protocol::CarrierTier`), exposing
+/// sovereign `iroh` direct vs relayed state next to the canonical 6-state network path.
+public enum PluggedInCarrierTier: Equatable, Sendable {
+    case directLan
+    case tailscaleDirect
+    case tailscaleRelay
+    case irohDirect
+    case irohRelay(cappedRecovery: Bool)
+    case idle
+    case unavailable
+
+    /// Decode a `CarrierTier::to_code` value (`0x80` flags `CappedRecovery` on `IrohRelay`).
+    public init(code: UInt8) {
+        switch code & 0x7F {
+        case 0: self = .directLan
+        case 1: self = .tailscaleDirect
+        case 2: self = .tailscaleRelay
+        case 3: self = .irohDirect
+        case 4: self = .irohRelay(cappedRecovery: code & 0x80 != 0)
+        case 5: self = .idle
+        default: self = .unavailable
+        }
+    }
+
+    /// Short HUD label.
+    public var label: String {
+        switch self {
+        case .directLan: return "Direct LAN"
+        case .tailscaleDirect: return "Tailscale Direct"
+        case .tailscaleRelay: return "Tailscale Relay"
+        case .irohDirect: return "Iroh Direct"
+        case .irohRelay(true): return "Relayed · Low-Bandwidth"
+        case .irohRelay(false): return "Iroh Relay"
+        case .idle: return "Idle"
+        case .unavailable: return "Unavailable"
+        }
+    }
+}
+
+/// Built-in live stress presets (`plugged_in_protocol::StressPreset`).
+public enum PluggedInStressPreset: String, CaseIterable, Sendable, Identifiable {
+    /// Force-mask DirectLan -> Tailscale -> IrohDirect -> IrohRelay roaming.
+    case pathRoam = "path_roam"
+    /// Steady 2 % netem loss + 20 ms burst jitter.
+    case netemLoss2Pct = "netem_loss_2pct"
+    /// Bitrate 1.5 -> 50 Mbps, 30 <-> 60 <-> 120 Hz, periodic keyframe storm.
+    case abrKeyframeSweep = "abr_keyframe_sweep"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .pathRoam: return "Path roam"
+        case .netemLoss2Pct: return "Netem 2 % loss"
+        case .abrKeyframeSweep: return "ABR + keyframe sweep"
+        }
+    }
+}
+
+/// One 10 Hz waterfall sample (`plugged_in_session::WaterfallSnapshot`).
+public struct PluggedInWaterfallSample: Codable, Equatable, Sendable {
+    public var tsUs: UInt64 = 0
+    public var encodeUs: UInt32 = 0
+    public var wireRttUs: UInt32 = 0
+    public var decodeUs: UInt32 = 0
+    public var presentToVsyncUs: UInt32 = 0
+    public var totalToVsyncUs: UInt32 = 0
+    public var bitrateKbps: UInt32 = 0
+    public var fps: Float = 0
+    public var droppedFrames: UInt64 = 0
+    public var picrCursorHz: Float = 0
+    public var relayedLowBandwidth: Bool = false
+    public var activeStressStage: String = "idle"
+
+    public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case tsUs = "ts_us"
+        case encodeUs = "encode_us"
+        case wireRttUs = "wire_rtt_us"
+        case decodeUs = "decode_us"
+        case presentToVsyncUs = "present_to_vsync_us"
+        case totalToVsyncUs = "total_to_vsync_us"
+        case bitrateKbps = "bitrate_kbps"
+        case fps
+        case droppedFrames = "dropped_frames"
+        case picrCursorHz = "picr_cursor_hz"
+        case relayedLowBandwidth = "relayed_low_bandwidth"
+        case activeStressStage = "active_stress_stage"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tsUs = try c.decodeIfPresent(UInt64.self, forKey: .tsUs) ?? 0
+        encodeUs = try c.decodeIfPresent(UInt32.self, forKey: .encodeUs) ?? 0
+        wireRttUs = try c.decodeIfPresent(UInt32.self, forKey: .wireRttUs) ?? 0
+        decodeUs = try c.decodeIfPresent(UInt32.self, forKey: .decodeUs) ?? 0
+        presentToVsyncUs = try c.decodeIfPresent(UInt32.self, forKey: .presentToVsyncUs) ?? 0
+        totalToVsyncUs = try c.decodeIfPresent(UInt32.self, forKey: .totalToVsyncUs) ?? 0
+        bitrateKbps = try c.decodeIfPresent(UInt32.self, forKey: .bitrateKbps) ?? 0
+        fps = try c.decodeIfPresent(Float.self, forKey: .fps) ?? 0
+        droppedFrames = try c.decodeIfPresent(UInt64.self, forKey: .droppedFrames) ?? 0
+        picrCursorHz = try c.decodeIfPresent(Float.self, forKey: .picrCursorHz) ?? 0
+        relayedLowBandwidth = try c.decodeIfPresent(Bool.self, forKey: .relayedLowBandwidth) ?? false
+        activeStressStage = try c.decodeIfPresent(String.self, forKey: .activeStressStage) ?? "idle"
+    }
+}
+
+/// WAN HUD state decoded from `plugged_in_ios_get_wan_hud_json`.
+public struct PluggedInWanHud: Decodable, Equatable, Sendable {
+    public struct Stress: Decodable, Equatable, Sendable {
+        public var armed: Bool = false
+        public var stage: String = "idle"
+        public var dropped: UInt64 = 0
+        public var delayed: UInt64 = 0
+        public var tierSwitches: UInt64 = 0
+        public var keyframeRequests: UInt64 = 0
+
+        public init() {}
+
+        private enum CodingKeys: String, CodingKey {
+            case armed, stage, dropped, delayed
+            case tierSwitches = "tier_switches"
+            case keyframeRequests = "keyframe_requests"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            armed = try c.decodeIfPresent(Bool.self, forKey: .armed) ?? false
+            stage = try c.decodeIfPresent(String.self, forKey: .stage) ?? "idle"
+            dropped = try c.decodeIfPresent(UInt64.self, forKey: .dropped) ?? 0
+            delayed = try c.decodeIfPresent(UInt64.self, forKey: .delayed) ?? 0
+            tierSwitches = try c.decodeIfPresent(UInt64.self, forKey: .tierSwitches) ?? 0
+            keyframeRequests = try c.decodeIfPresent(UInt64.self, forKey: .keyframeRequests) ?? 0
+        }
+    }
+
+    public var carrierTierSlug: String = "unavailable"
+    public var carrierTierCode: UInt8 = 6
+    public var isRelayedLowBandwidth: Bool = false
+    public var pillLabel: String?
+    public var stress = Stress()
+    public var waterfall: PluggedInWaterfallSample?
+
+    public var carrierTier: PluggedInCarrierTier { PluggedInCarrierTier(code: carrierTierCode) }
+
+    public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case carrierTierSlug = "carrier_tier_slug"
+        case carrierTierCode = "carrier_tier_code"
+        case isRelayedLowBandwidth = "is_relayed_low_bandwidth"
+        case pillLabel = "pill_label"
+        case stress
+        case waterfall
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        carrierTierSlug = try c.decodeIfPresent(String.self, forKey: .carrierTierSlug) ?? "unavailable"
+        carrierTierCode = try c.decodeIfPresent(UInt8.self, forKey: .carrierTierCode) ?? 6
+        isRelayedLowBandwidth = try c.decodeIfPresent(Bool.self, forKey: .isRelayedLowBandwidth) ?? false
+        pillLabel = try c.decodeIfPresent(String.self, forKey: .pillLabel)
+        stress = try c.decodeIfPresent(Stress.self, forKey: .stress) ?? Stress()
+        waterfall = try c.decodeIfPresent(PluggedInWaterfallSample.self, forKey: .waterfall)
     }
 }

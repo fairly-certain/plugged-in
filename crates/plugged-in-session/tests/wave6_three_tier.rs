@@ -233,11 +233,10 @@ async fn iroh_consumed_slot_rejects_quinn_replay() {
         dialed.is_err(),
         "viewer quinn bind must fail after iroh consumed the token"
     );
-    assert_eq!(
+    assert!(
         slot.verify_and_consume(sid, BindLegRole::Media, token.as_bytes())
-            .map_err(|e| e.to_string())
             .is_err(),
-        true
+        "media leg must also be consumed by the iroh pair"
     );
 
     h.close();

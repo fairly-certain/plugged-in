@@ -154,6 +154,40 @@ char *plugged_in_ios_get_stats_json(void *handle);
 
 void plugged_in_ios_free_string(char *ptr);
 
+/* ---- Wave 6: 3-tier WAN HUD, stress engine, flight-recorder bundle ---- */
+
+/* Companion carrier tier codes (`CarrierTier::to_code`). `IrohRelay` while
+ * `CappedRecovery`-clamped is reported as `PLUGGED_IN_CARRIER_IROH_RELAY | 0x80`. */
+#define PLUGGED_IN_CARRIER_DIRECT_LAN 0
+#define PLUGGED_IN_CARRIER_TAILSCALE_DIRECT 1
+#define PLUGGED_IN_CARRIER_TAILSCALE_RELAY 2
+#define PLUGGED_IN_CARRIER_IROH_DIRECT 3
+#define PLUGGED_IN_CARRIER_IROH_RELAY 4
+#define PLUGGED_IN_CARRIER_IDLE 5
+#define PLUGGED_IN_CARRIER_UNAVAILABLE 6
+#define PLUGGED_IN_CARRIER_CAPPED_RECOVERY_FLAG 0x80
+
+/* Live carrier tier code of the viewer link (null handle -> UNAVAILABLE). */
+uint8_t plugged_in_ios_get_carrier_tier(void *handle);
+
+/* 1 while relayed over HTTPS/TCP and clamped ("Relayed · Low-Bandwidth" pill). */
+uint8_t plugged_in_ios_is_relayed_low_bandwidth(void *handle);
+
+/* WAN HUD JSON: tier, pill, stress state, latest 10 Hz waterfall sample.
+ * Free with plugged_in_ios_free_string. */
+char *plugged_in_ios_get_wan_hud_json(void *handle);
+
+/* Start a stress preset: "path_roam", "netem_loss_2pct", "abr_keyframe_sweep".
+ * Returns 1 for a known preset (the host applies it only with diagnostics_stress). */
+uint8_t plugged_in_ios_stress_start(void *handle, const char *preset);
+
+/* Stop any running stress preset locally and on the host. */
+void plugged_in_ios_stress_stop(void *handle);
+
+/* Ratchet-compatible flight-recorder bundle JSON (benchmarks/SCHEMA.md schema_version 1).
+ * Free with plugged_in_ios_free_string. */
+char *plugged_in_ios_export_flight_recorder_bundle_json(void *handle);
+
 void plugged_in_ios_stop_viewer(void *handle);
 
 #ifdef __cplusplus

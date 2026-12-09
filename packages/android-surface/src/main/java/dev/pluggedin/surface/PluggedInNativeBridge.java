@@ -23,6 +23,22 @@ public final class PluggedInNativeBridge {
     public static final int DIRECTION_VIEWER_DIALS_HOST = 0;
     public static final int DIRECTION_HOST_DIALS_VIEWER = 1;
 
+    /** Companion carrier tier codes ({@code CarrierTier::to_code}). */
+    public static final int CARRIER_DIRECT_LAN = 0;
+    public static final int CARRIER_TAILSCALE_DIRECT = 1;
+    public static final int CARRIER_TAILSCALE_RELAY = 2;
+    public static final int CARRIER_IROH_DIRECT = 3;
+    public static final int CARRIER_IROH_RELAY = 4;
+    public static final int CARRIER_IDLE = 5;
+    public static final int CARRIER_UNAVAILABLE = 6;
+    /** Set on {@link #CARRIER_IROH_RELAY} while {@code CappedRecovery} clamps media. */
+    public static final int CARRIER_CAPPED_RECOVERY_FLAG = 0x80;
+
+    /** Stress presets accepted by {@link #stressStart(long, String)}. */
+    public static final String STRESS_PATH_ROAM = "path_roam";
+    public static final String STRESS_NETEM_LOSS_2PCT = "netem_loss_2pct";
+    public static final String STRESS_ABR_KEYFRAME_SWEEP = "abr_keyframe_sweep";
+
     static {
         boolean ok = false;
         String err = null;
@@ -184,6 +200,38 @@ public final class PluggedInNativeBridge {
         }
     }
 
+    /** Live carrier tier code (see {@code CARRIER_*}); {@link #CARRIER_UNAVAILABLE} when stopped. */
+    public static int getCarrierTier(long handle) {
+        return LOADED ? nativeGetCarrierTier(handle) : CARRIER_UNAVAILABLE;
+    }
+
+    /** {@code true} while relayed over HTTPS/TCP and clamped ("Relayed · Low-Bandwidth"). */
+    public static boolean isRelayedLowBandwidth(long handle) {
+        return LOADED && nativeIsRelayedLowBandwidth(handle);
+    }
+
+    /** WAN HUD JSON: tier, pill, stress state, latest 10 Hz waterfall sample. */
+    public static String getWanHudJson(long handle) {
+        return LOADED ? nativeGetWanHudJson(handle) : "{}";
+    }
+
+    /** Start a stress preset; the host applies it only with {@code diagnostics_stress}. */
+    public static boolean stressStart(long handle, String preset) {
+        return LOADED && preset != null && nativeStressStart(handle, preset);
+    }
+
+    /** Stop any running stress preset locally and on the host. */
+    public static void stressStop(long handle) {
+        if (LOADED) {
+            nativeStressStop(handle);
+        }
+    }
+
+    /** Ratchet-compatible flight-recorder bundle JSON ({@code benchmarks/SCHEMA.md}). */
+    public static String exportFlightRecorderBundleJson(long handle) {
+        return LOADED ? nativeExportFlightRecorderBundleJson(handle) : "{}";
+    }
+
     private static native long nativePreparePinnedViewer();
 
     private static native long nativePreparePinnedViewerForDirection(int directionCode);
@@ -263,4 +311,16 @@ public final class PluggedInNativeBridge {
     private static native String nativeGetStatsJson(long handle);
 
     private static native void nativeStopViewer(long handle);
+
+    private static native int nativeGetCarrierTier(long handle);
+
+    private static native boolean nativeIsRelayedLowBandwidth(long handle);
+
+    private static native String nativeGetWanHudJson(long handle);
+
+    private static native boolean nativeStressStart(long handle, String preset);
+
+    private static native void nativeStressStop(long handle);
+
+    private static native String nativeExportFlightRecorderBundleJson(long handle);
 }

@@ -209,6 +209,36 @@ public final class PluggedInViewerSession implements AutoCloseable {
         return PluggedInNativeBridge.getStatsJson(nativeHandle);
     }
 
+    /** Live carrier tier code ({@code PluggedInNativeBridge.CARRIER_*}). */
+    public int getCarrierTier() {
+        return PluggedInNativeBridge.getCarrierTier(nativeHandle);
+    }
+
+    /** {@code true} while the "Relayed · Low-Bandwidth" pill should be shown. */
+    public boolean isRelayedLowBandwidth() {
+        return PluggedInNativeBridge.isRelayedLowBandwidth(nativeHandle);
+    }
+
+    /** WAN HUD JSON (tier, pill, stress state, latest 10 Hz waterfall sample). */
+    public String getWanHudJson() {
+        return PluggedInNativeBridge.getWanHudJson(nativeHandle);
+    }
+
+    /** Start a stress preset ({@code path_roam}, {@code netem_loss_2pct}, {@code abr_keyframe_sweep}). */
+    public boolean startStress(String preset) {
+        return PluggedInNativeBridge.stressStart(nativeHandle, preset);
+    }
+
+    /** Stop any running stress preset. */
+    public void stopStress() {
+        PluggedInNativeBridge.stressStop(nativeHandle);
+    }
+
+    /** Export the ratchet-compatible flight-recorder bundle JSON. */
+    public String exportFlightRecorderBundleJson() {
+        return PluggedInNativeBridge.exportFlightRecorderBundleJson(nativeHandle);
+    }
+
     public void dumpFlightRecorder(String path, String reason) {
         long h = nativeHandle;
         if (h != 0L) {

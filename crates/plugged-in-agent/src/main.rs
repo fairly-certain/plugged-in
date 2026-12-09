@@ -21,6 +21,12 @@ use plugged_in_seat_client::{SeatClient, UnixSeatClient};
 
 const EXIT_LEASE_HELD: i32 = if cfg!(target_os = "macos") { 0 } else { 75 };
 
+/// `true` when environment variable `name` is `1` / `true` / `yes` / `on`.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
 fn acquire_lease_with_optional_takeover(takeover: bool) -> Result<SeatLease, (i32, String)> {
     match SeatLease::acquire("plugged-in-agent") {
         Ok(lease) => Ok(lease),
@@ -210,6 +216,9 @@ async fn run_agent(takeover: bool) -> i32 {
     let opts = SeatOptions {
         enforce_peer_allowlist: enforce_peer_allowlist_for(&auth_policy),
         auth_policy: Some(auth_policy.clone()),
+        iroh_tier: plugged_in_seat::IrohTierOptions::from_env(),
+        interactive_consent: env_flag("PLUGGED_IN_INTERACTIVE_CONSENT"),
+        diagnostics_stress: env_flag("PLUGGED_IN_DIAGNOSTICS_STRESS"),
         ..SeatOptions::default()
     };
     let restore_hook: DisplayRestoreHook = Arc::new(|| restore_display_mode("session end"));

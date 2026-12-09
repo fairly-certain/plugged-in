@@ -109,6 +109,9 @@ pub struct SeatOptions {
     /// When `false` (unattended), requests without a ready source fail fast with
     /// `needs_consent` instead of hanging on an invisible portal dialog.
     pub interactive_consent: bool,
+    /// Host-side `diagnostics_stress` permission: accept authorized `STRS` stress directives
+    /// from the viewer (`PLUGGED_IN_DIAGNOSTICS_STRESS=1`; default OFF).
+    pub diagnostics_stress: bool,
 }
 
 impl Default for SeatOptions {
@@ -121,6 +124,7 @@ impl Default for SeatOptions {
             auth_policy: None,
             iroh_tier: IrohTierOptions::default(),
             interactive_consent: false,
+            diagnostics_stress: false,
         }
     }
 }
@@ -1914,6 +1918,7 @@ impl SeatService {
         let flight = Arc::new(SessionFlightRecorder::new("host", Arc::clone(&stress)));
         let flight_task = Arc::clone(&flight);
         let relay_clamp = Arc::new(RelayClampGovernor::new(self.options.iroh_tier.fallback));
+        let diagnostics_stress = self.options.diagnostics_stress;
         let resolved_mode = SourceMode::parse(source_mode).unwrap_or_default();
         let physical_wake_policy =
             PhysicalWakePolicy::from_env().for_source(resolved_mode, source_explicit_display);
@@ -1981,7 +1986,7 @@ impl SeatService {
                         high_entropy_synthetic: false,
                         vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
                         receiver_video_capability: None,
-                        diagnostics_stress: false,
+                        diagnostics_stress,
                         relay_clamp: Some(relay_clamp),
                     },
                     prestarted_capture,
@@ -3222,6 +3227,7 @@ mod tests {
             auth_policy: Some(SeatAuthPolicy::DevSameUid),
             interactive_consent: Default::default(),
             iroh_tier: Default::default(),
+            diagnostics_stress: false,
         }
     }
 

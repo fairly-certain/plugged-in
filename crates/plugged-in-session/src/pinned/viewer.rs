@@ -616,6 +616,13 @@ impl DirectInputState {
         self.active.store(false, Ordering::Release);
     }
 
+    fn live_control(&self) -> Option<&PeerSession> {
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.control.get().filter(|c| !c.is_closed())
+    }
+
     fn try_send_input(&self, ev: &InputEvent) -> bool {
         if !self.active.load(Ordering::Acquire) {
             return false;
@@ -739,6 +746,38 @@ impl PinnedViewerHandle {
     /// Request an immediate recovery IDR keyframe from the host.
     pub fn force_keyframe(&self) {
         let _ = self.tx.send(PinnedViewerCommand::ForceKeyframe);
+    }
+
+    /// Send an authorized `STRS` stress directive to the host on `VO` (applied host-side only
+    /// with the `diagnostics_stress` / owner permission). Returns `false` before `VO` is up.
+    pub fn send_stress_directive(&self, directive: &plugged_in_protocol::StressDirective) -> bool {
+        let Some(control) = self.direct_input.live_control() else {
+            return false;
+        };
+        let Some(pkt) = crate::encode_stress_directive(directive) else {
+            return false;
+        };
+        // Small control datagram: send twice for loss tolerance (host apply is idempotent).
+        let a = control.send_raw_datagram(pkt.clone()).is_ok();
+        let b = control.send_raw_datagram(pkt).is_ok();
+        a || b
+    }
+
+    /// Live companion carrier tier of the established `VO` leg (`Unavailable` before connect).
+    #[must_use]
+    pub fn carrier_tier(&self) -> plugged_in_protocol::CarrierTier {
+        self.direct_input.live_control().map_or(
+            plugged_in_protocol::CarrierTier::Unavailable,
+            |c| plugged_in_protocol::CarrierTier::from_network_path(&c.network_path()),
+        )
+    }
+
+    /// Canonical 6-state network path of the established `VO` leg.
+    #[must_use]
+    pub fn network_path(&self) -> plugged_in_protocol::NetworkPath {
+        self.direct_input
+            .live_control()
+            .map_or(plugged_in_protocol::NetworkPath::Unavailable, |c| c.network_path())
     }
 
     /// Report that `frame_id` reached the display at `present_ts_us` (compositor/vsync
