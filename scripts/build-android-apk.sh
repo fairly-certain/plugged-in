@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build `libplugged_in_ffi.so` (aarch64-linux-android, 16 KB ELF page-aligned) and package the
-# thin Android probe APK (`dev.pluggedin.probe`, extractNativeLibs="false", zipalign -P 16)
+# Build `plugged-in-android-surface.aar` (via `scripts/build-android-aar.sh`) and package the
+# thin Android probe consumer APK (`dev.pluggedin.probe`, extractNativeLibs="false", zipalign -P 16)
 # completely offline using the installed Android SDK build-tools (`aapt2`, `javac`, `d8`,
 # `zipalign`, `apksigner`). Optionally installs onto a connected ADB device with `--install`.
 
@@ -10,8 +10,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROBE_DIR="$REPO_ROOT/android-probe"
 
-TARGET="aarch64-linux-android"
-API_LEVEL="${ANDROID_API_LEVEL:-30}"
 PROFILE="${CARGO_PROFILE:-release}"
 INSTALL=0
 ADB_SERIAL="${ANDROID_SERIAL:-}"
@@ -48,27 +46,6 @@ if [[ ! -d "$ANDROID_SDK_ROOT" ]]; then
   exit 1
 fi
 
-# Resolve Android NDK (prefer 27.1 LTS or 29.0 for 16 KB page-size alignment)
-if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
-  for candidate in "27.1.12297006" "29.0.14206865" "27.0.12077973"; do
-    if [[ -d "$ANDROID_SDK_ROOT/ndk/$candidate" ]]; then
-      ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/$candidate"
-      break
-    fi
-  done
-  if [[ -z "${ANDROID_NDK_HOME:-}" && -d "$ANDROID_SDK_ROOT/ndk" ]]; then
-    latest="$(ls -1 "$ANDROID_SDK_ROOT/ndk" | sort -V | tail -n 1 || true)"
-    if [[ -n "$latest" ]]; then
-      ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/$latest"
-    fi
-  fi
-fi
-
-if [[ -z "${ANDROID_NDK_HOME:-}" || ! -d "$ANDROID_NDK_HOME" ]]; then
-  echo "error: Android NDK not found under $ANDROID_SDK_ROOT/ndk" >&2
-  exit 1
-fi
-
 # Resolve Android SDK platform jar (android-34)
 ANDROID_JAR="$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
 if [[ ! -f "$ANDROID_JAR" ]]; then
@@ -95,102 +72,32 @@ ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
 APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
 ADB="$ANDROID_SDK_ROOT/platform-tools/adb"
 
-case "$(uname -s)" in
-  Darwin) HOST_TAG="darwin-x86_64" ;;
-  Linux)  HOST_TAG="linux-x86_64" ;;
-  *)      echo "error: unsupported host OS $(uname -s)" >&2; exit 1 ;;
-esac
-
-TOOLCHAIN_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin"
-CLANG="$TOOLCHAIN_BIN/${TARGET}${API_LEVEL}-clang"
-CLANGXX="$TOOLCHAIN_BIN/${TARGET}${API_LEVEL}-clang++"
-LLVM_AR="$TOOLCHAIN_BIN/llvm-ar"
-LLVM_RANLIB="$TOOLCHAIN_BIN/llvm-ranlib"
-LLVM_READELF="$TOOLCHAIN_BIN/llvm-readelf"
-
-if [[ ! -x "$CLANG" ]]; then
-  echo "error: NDK clang wrapper not found: $CLANG" >&2
-  exit 1
-fi
-
-# Ensure cmake is on PATH if aws-lc-sys needs it
-if ! command -v cmake >/dev/null 2>&1 && [[ -d "$ANDROID_SDK_ROOT/cmake" ]]; then
-  if [[ -x "$ANDROID_SDK_ROOT/cmake/3.22.1/bin/cmake" ]]; then
-    export PATH="$ANDROID_SDK_ROOT/cmake/3.22.1/bin:$PATH"
-  else
-    cmake_dir="$(ls -1 "$ANDROID_SDK_ROOT/cmake" | sort -V | tail -n 1 || true)"
-    if [[ -n "$cmake_dir" && -x "$ANDROID_SDK_ROOT/cmake/$cmake_dir/bin/cmake" ]]; then
-      export PATH="$ANDROID_SDK_ROOT/cmake/$cmake_dir/bin:$PATH"
-    fi
-  fi
-fi
-
-# Ensure Rust target is installed
-if ! rustup target list --installed | grep -qx "$TARGET"; then
-  echo "Installing Rust target $TARGET..."
-  rustup target add "$TARGET"
-fi
-
-# Strictly isolated Cargo target directory
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target-android}"
 
-export ANDROID_NDK_HOME
-export CC_aarch64_linux_android="$CLANG"
-export CXX_aarch64_linux_android="$CLANGXX"
-export AR_aarch64_linux_android="$LLVM_AR"
-export RANLIB_aarch64_linux_android="$LLVM_RANLIB"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$LLVM_AR"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
-export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
-export ANDROID_ABI="arm64-v8a"
-export ANDROID_PLATFORM="android-${API_LEVEL}"
+echo "=== [1/4] Building plugged-in-android-surface.aar (profile=$PROFILE) ==="
+bash "$SCRIPT_DIR/build-android-aar.sh" --profile "$PROFILE"
 
-PROFILE_ARGS=()
-OUT_SUBDIR="$PROFILE"
-if [[ "$PROFILE" == "release" ]]; then
-  PROFILE_ARGS=(--release)
-elif [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-  PROFILE_ARGS=()
-  OUT_SUBDIR="debug"
-else
-  PROFILE_ARGS=(--profile "$PROFILE")
-fi
-
-echo "=== [1/4] Building libplugged_in_ffi.so ($TARGET, API $API_LEVEL, profile=$PROFILE) ==="
-echo "  NDK:         $ANDROID_NDK_HOME"
-echo "  Build-Tools: $BUILD_TOOLS_DIR"
-echo "  Target dir:  $CARGO_TARGET_DIR"
-
-(
-  cd "$REPO_ROOT"
-  cargo build \
-    -p plugged-in-ffi \
-    --target "$TARGET" \
-    ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"}
-)
-
-SO_PATH="$CARGO_TARGET_DIR/$TARGET/$OUT_SUBDIR/libplugged_in_ffi.so"
-if [[ ! -f "$SO_PATH" ]]; then
-  echo "error: expected shared library not found at $SO_PATH" >&2
+AAR_PATH="$CARGO_TARGET_DIR/aar/plugged-in-android-surface.aar"
+if [[ ! -f "$AAR_PATH" ]]; then
+  echo "error: expected AAR not found at $AAR_PATH" >&2
   exit 1
 fi
 
-echo "=== Verifying 16 KB (0x4000) ELF LOAD segment alignment ==="
-"$LLVM_READELF" -lW "$SO_PATH" | awk '/LOAD/ { printf "  %s\n", $0 }'
-if "$LLVM_READELF" -lW "$SO_PATH" | awk '/LOAD/ { if ($NF != "0x4000" && $NF != "0x10000") bad=1 } END { exit bad }'; then
-  echo "  OK: all LOAD segments are >= 16 KB page-aligned."
-else
-  echo "error: ELF LOAD segment alignment check failed for $SO_PATH" >&2
-  exit 1
-fi
-
-echo "=== [2/4] Compiling Android Probe Java sources + DEX ==="
+echo "=== [2/4] Compiling thin android-probe consumer against plugged-in-android-surface.aar ==="
 WORK_DIR="$CARGO_TARGET_DIR/apk-build"
 APK_OUT_DIR="$CARGO_TARGET_DIR/apk"
 OUT_APK="$APK_OUT_DIR/plugged-in-probe-debug.apk"
 rm -rf "$WORK_DIR"
-mkdir -p "$WORK_DIR/classes" "$WORK_DIR/dex" "$WORK_DIR/stage/lib/arm64-v8a" "$APK_OUT_DIR"
+mkdir -p "$WORK_DIR/aar-unpacked" "$WORK_DIR/classes" "$WORK_DIR/dex" "$WORK_DIR/stage/lib/arm64-v8a" "$APK_OUT_DIR"
+
+unzip -q "$AAR_PATH" -d "$WORK_DIR/aar-unpacked"
+AAR_CLASSES_JAR="$WORK_DIR/aar-unpacked/classes.jar"
+AAR_SO_PATH="$WORK_DIR/aar-unpacked/jni/arm64-v8a/libplugged_in_ffi.so"
+
+if [[ ! -f "$AAR_CLASSES_JAR" || ! -f "$AAR_SO_PATH" ]]; then
+  echo "error: unpacked AAR missing classes.jar or jni/arm64-v8a/libplugged_in_ffi.so" >&2
+  exit 1
+fi
 
 JAVA_SRCS=()
 while IFS= read -r src; do
@@ -201,7 +108,7 @@ javac \
   -source 11 \
   -target 11 \
   -Xlint:-options \
-  -classpath "$ANDROID_JAR" \
+  -classpath "$ANDROID_JAR:$AAR_CLASSES_JAR" \
   -d "$WORK_DIR/classes" \
   "${JAVA_SRCS[@]}"
 
@@ -214,7 +121,8 @@ done < <(find "$WORK_DIR/classes" -name '*.class' | sort)
   --min-api 30 \
   --lib "$ANDROID_JAR" \
   --output "$WORK_DIR/dex" \
-  "${CLASS_FILES[@]}"
+  "${CLASS_FILES[@]}" \
+  "$AAR_CLASSES_JAR"
 
 echo "=== [3/4] Packaging & 16 KB-aligning APK (extractNativeLibs=false) ==="
 "$AAPT2" link \
@@ -225,7 +133,7 @@ echo "=== [3/4] Packaging & 16 KB-aligning APK (extractNativeLibs=false) ==="
   -o "$WORK_DIR/unsigned-unaligned.apk"
 
 cp "$WORK_DIR/dex/classes.dex" "$WORK_DIR/stage/classes.dex"
-cp "$SO_PATH" "$WORK_DIR/stage/lib/arm64-v8a/libplugged_in_ffi.so"
+cp "$AAR_SO_PATH" "$WORK_DIR/stage/lib/arm64-v8a/libplugged_in_ffi.so"
 
 # Add classes.dex (deflated) and libplugged_in_ffi.so (STORED uncompressed, required for extractNativeLibs=false)
 (
@@ -265,7 +173,7 @@ fi
 echo ""
 echo "=== Built Signed Android Probe APK ==="
 ls -lh "$OUT_APK"
-ls -lh "$SO_PATH"
+ls -lh "$AAR_PATH"
 
 if [[ "$INSTALL" -eq 1 ]]; then
   echo ""

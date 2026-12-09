@@ -7,27 +7,21 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
-import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.os.Process;
 import android.util.Log;
-import android.view.Choreographer;
-import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
-import android.view.MotionEvent;
 import android.view.Surface;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
-import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
-import org.json.JSONObject;
+import dev.pluggedin.surface.PluggedInNativeBridge;
+import dev.pluggedin.surface.PluggedInSurfaceView;
+import dev.pluggedin.surface.PluggedInViewerSession;
 
-import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -41,34 +35,22 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Minimal thin Android probe activity hosting a full-screen zero-copy {@link SurfaceView},
- * translucent monospace HUD overlay, unbuffered touch forwarding, Choreographer Vsync
- * feedback, and headless ADB intent launch parameters (legacy unpinned + Seat v2 pinned)
- * for automated agentic benchmarks.
+ * Thin Android probe consumer activity embedding {@link PluggedInSurfaceView} and
+ * {@link PluggedInViewerSession} from {@code dev.pluggedin.surface}, plus a monospace HUD overlay
+ * and headless ADB intent launch parameters (legacy unpinned + Seat v2 pinned) for automated
+ * physical-device benchmarks.
  */
-public final class ProbeActivity extends Activity implements SurfaceHolder.Callback {
+public final class ProbeActivity extends Activity {
     private static final String TAG = "PluggedInProbe";
     private static final long HUD_INTERVAL_MS = 250L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final Object surfaceWaitLock = new Object();
+    private final PluggedInViewerSession session = new PluggedInViewerSession();
 
-    private HandlerThread vsyncThread;
-    private Handler vsyncHandler;
-    private FrameLayout rootLayout;
-    private SurfaceView surfaceView;
-    private CursorOverlayView cursorView;
+    private PluggedInSurfaceView surfaceView;
     private TextView hudView;
     private TextView modeButton;
-    private volatile Surface currentSurface;
-    private Surface lastNotifiedSurface;
-    private int lastVideoWidth = 1920;
-    private int lastVideoHeight = 1080;
-    private long lastPackedCursor = 0L;
-    private boolean trackpadMode = false;
-    private final AtomicBoolean vsyncScheduled = new AtomicBoolean(false);
 
-    private volatile long nativeHandle = 0L;
     private int listenPort = 24940;
     private String dialHost = "";
     private boolean wifiLockEnabled = true;
@@ -85,127 +67,6 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
     private BufferedWriter benchWriter;
     private volatile boolean benchStopping = false;
 
-    private final Choreographer.FrameCallback vsyncCallback = new Choreographer.FrameCallback() {
-        @Override
-        public void doFrame(long frameTimeNanos) {
-            vsyncScheduled.set(false);
-            long h = nativeHandle;
-            if (h != 0L && NativeBridge.isLoaded()) {
-                NativeBridge.nativeNotifyVsync(h, 0, frameTimeNanos);
-                long packed = NativeBridge.nativeGetPackedCursor(h);
-                if (packed != lastPackedCursor) {
-                    lastPackedCursor = packed;
-                    final long cursorBits = packed;
-                    mainHandler.post(() -> applyCursorOverlay(cursorBits));
-                }
-            }
-        }
-    };
-
-    private void applyCursorOverlay(long packed) {
-        if (cursorView == null || surfaceView == null) {
-            return;
-        }
-        cursorView.updateFromPacked(
-                packed,
-                surfaceView.getX(),
-                surfaceView.getY(),
-                surfaceView.getWidth(),
-                surfaceView.getHeight());
-    }
-
-    private void ensureVsyncThread() {
-        if (vsyncThread != null && vsyncThread.isAlive()) {
-            return;
-        }
-        vsyncThread = new HandlerThread("plugged-in-choreo", Process.THREAD_PRIORITY_DISPLAY);
-        vsyncThread.start();
-        vsyncHandler = new Handler(vsyncThread.getLooper());
-    }
-
-    private void startVsyncWaiterThread(final long handle) {
-        ensureVsyncThread();
-        final Handler vh = vsyncHandler;
-        Thread waiter = new Thread(() -> {
-            while (nativeHandle == handle && NativeBridge.nativeWaitPendingVsync(handle)) {
-                if (vsyncScheduled.compareAndSet(false, true)) {
-                    vh.post(() -> {
-                        if (nativeHandle == handle) {
-                            Choreographer.getInstance().postFrameCallback(vsyncCallback);
-                        } else {
-                            vsyncScheduled.set(false);
-                        }
-                    });
-                }
-            }
-        }, "plugged-in-vsync-waiter");
-        waiter.setDaemon(true);
-        waiter.start();
-    }
-
-    @Override
-    public void onAttachedToWindow() {
-        super.onAttachedToWindow();
-        optIntoMaxDisplayRefreshRate();
-    }
-
-    private void optIntoMaxDisplayRefreshRate() {
-        Display display = getDisplay();
-        if (display == null) {
-            return;
-        }
-        Display.Mode active = display.getMode();
-        if (active == null) {
-            return;
-        }
-        Display.Mode best = active;
-        for (Display.Mode mode : display.getSupportedModes()) {
-            if (mode.getPhysicalWidth() == active.getPhysicalWidth()
-                    && mode.getPhysicalHeight() == active.getPhysicalHeight()
-                    && mode.getRefreshRate() > best.getRefreshRate()) {
-                best = mode;
-            }
-        }
-        WindowManager.LayoutParams lp = getWindow().getAttributes();
-        if (lp.preferredDisplayModeId != best.getModeId()) {
-            lp.preferredDisplayModeId = best.getModeId();
-            getWindow().setAttributes(lp);
-            Log.i(TAG, "opted into display mode id=" + best.getModeId()
-                    + " " + best.getPhysicalWidth() + "x" + best.getPhysicalHeight()
-                    + " @" + best.getRefreshRate() + "Hz (was mode=" + active.getModeId()
-                    + " @" + active.getRefreshRate() + "Hz)");
-        }
-    }
-
-    private void updateSurfaceAspectFit(int videoW, int videoH) {
-        if (rootLayout == null || surfaceView == null || videoW <= 0 || videoH <= 0) {
-            return;
-        }
-        int containerW = rootLayout.getWidth();
-        int containerH = rootLayout.getHeight();
-        if (containerW <= 0 || containerH <= 0) {
-            return;
-        }
-        double containerAspect = (double) containerW / (double) containerH;
-        double videoAspect = (double) videoW / (double) videoH;
-        int fitW;
-        int fitH;
-        if (videoAspect > containerAspect) {
-            fitW = containerW;
-            fitH = Math.max(1, (int) Math.round(containerW / videoAspect));
-        } else {
-            fitH = containerH;
-            fitW = Math.max(1, (int) Math.round(containerH * videoAspect));
-        }
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
-        if (lp.width != fitW || lp.height != fitH || lp.gravity != Gravity.CENTER) {
-            lp.width = fitW;
-            lp.height = fitH;
-            lp.gravity = Gravity.CENTER;
-            surfaceView.setLayoutParams(lp);
-        }
-    }
-
     private final Runnable hudPoller = new Runnable() {
         @Override
         public void run() {
@@ -214,12 +75,7 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
         }
     };
 
-    private final Runnable autoStopper = new Runnable() {
-        @Override
-        public void run() {
-            finalizeBenchmarkSession();
-        }
-    };
+    private final Runnable autoStopper = this::finalizeBenchmarkSession;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -227,37 +83,24 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
         setShowWhenLocked(true);
         setTurnScreenOn(true);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        optIntoMaxDisplayRefreshRate();
+        PluggedInSurfaceView.applyPreferredHighRefreshRate(getWindow());
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
-        rootLayout = root;
 
-        surfaceView = new SurfaceView(this);
-        surfaceView.getHolder().addCallback(this);
-        surfaceView.setOnTouchListener(this::handleSurfaceTouch);
-        surfaceView.setOnGenericMotionListener(this::handleGenericMotion);
+        surfaceView = new PluggedInSurfaceView(this);
+        session.attachSurfaceView(surfaceView);
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER));
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
-        cursorView = new CursorOverlayView(this);
-        int cursorPx = cursorView.getCursorSizePx();
-        root.addView(cursorView, new FrameLayout.LayoutParams(cursorPx, cursorPx));
-
-        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> {
-            if (lastVideoWidth > 0 && lastVideoHeight > 0) {
-                updateSurfaceAspectFit(lastVideoWidth, lastVideoHeight);
-            }
-        });
+        int pad = (int) (10 * getResources().getDisplayMetrics().density);
 
         hudView = new TextView(this);
         hudView.setTypeface(Typeface.MONOSPACE);
         hudView.setTextSize(11f);
         hudView.setTextColor(Color.rgb(0, 255, 136));
         hudView.setBackgroundColor(Color.argb(168, 0, 0, 0));
-        int pad = (int) (10 * getResources().getDisplayMetrics().density);
         hudView.setPadding(pad, pad, pad, pad);
         hudView.setText("Plugged-In Probe initializing...");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
@@ -288,6 +131,12 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
     }
 
     @Override
+    public void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        PluggedInSurfaceView.applyPreferredHighRefreshRate(getWindow());
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
@@ -297,179 +146,35 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        session.releaseAllInputs();
+    }
+
+    @Override
     protected void onDestroy() {
         stopProbeSession();
-        if (vsyncThread != null) {
-            vsyncThread.quitSafely();
-            vsyncThread = null;
-            vsyncHandler = null;
-        }
+        session.close();
         super.onDestroy();
     }
 
     @Override
-    public void surfaceCreated(SurfaceHolder holder) {
-        Surface s = holder.getSurface();
-        if (s != null && s.isValid()) {
-            try {
-                s.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
-            } catch (Exception e) {
-                Log.w(TAG, "setFrameRate(120) failed: " + e.getMessage());
-            }
-        }
-        synchronized (surfaceWaitLock) {
-            currentSurface = s;
-            surfaceWaitLock.notifyAll();
-        }
-        Log.i(TAG, "SurfaceView surfaceCreated (120Hz opt-in)");
-        long h = nativeHandle;
-        if (h != 0L && NativeBridge.isLoaded() && s != lastNotifiedSurface) {
-            lastNotifiedSurface = s;
-            NativeBridge.nativeUpdateSurface(h, s);
-        }
-    }
-
-    @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        Surface s = holder.getSurface();
-        if (s != null && s.isValid()) {
-            try {
-                s.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
-            } catch (Exception ignored) {
-            }
-        }
-        synchronized (surfaceWaitLock) {
-            currentSurface = s;
-            surfaceWaitLock.notifyAll();
-        }
-        Log.i(TAG, "SurfaceView surfaceChanged " + width + "x" + height + " fmt=" + format);
-        long h = nativeHandle;
-        // Avoid redundant `AMediaCodec_setOutputSurface` reconfigures when only layout bounds changed.
-        if (h != 0L && NativeBridge.isLoaded() && s != lastNotifiedSurface) {
-            lastNotifiedSurface = s;
-            NativeBridge.nativeUpdateSurface(h, s);
-        }
-    }
-
-    @Override
-    public void surfaceDestroyed(SurfaceHolder holder) {
-        synchronized (surfaceWaitLock) {
-            currentSurface = null;
-            lastNotifiedSurface = null;
-        }
-        Log.i(TAG, "SurfaceView surfaceDestroyed");
-        long h = nativeHandle;
-        if (h != 0L && NativeBridge.isLoaded()) {
-            NativeBridge.nativeUpdateSurface(h, null);
-        }
-    }
-
-    private void toggleTouchMode() {
-        trackpadMode = !trackpadMode;
-        if (modeButton != null) {
-            modeButton.setText(trackpadMode ? "MODE: TRACKPAD" : "MODE: DIRECT");
-            modeButton.setTextColor(trackpadMode ? Color.CYAN : Color.WHITE);
-        }
-        long h = nativeHandle;
-        if (h != 0L && NativeBridge.isLoaded()) {
-            NativeBridge.nativeSetTouchMode(
-                    h,
-                    trackpadMode ? NativeBridge.TOUCH_MODE_TRACKPAD : NativeBridge.TOUCH_MODE_DIRECT);
-        }
-    }
-
-    @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        long h = nativeHandle;
-        if (h != 0L && NativeBridge.isLoaded()) {
-            int action = event.getAction();
-            if (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP) {
-                boolean pressed = (action == KeyEvent.ACTION_DOWN);
-                if (NativeBridge.nativeSendKey(h, event.getKeyCode(), pressed, 0L)) {
-                    return true;
-                }
-            }
+        if (surfaceView != null && surfaceView.handleKeyEvent(event)) {
+            return true;
         }
         return super.dispatchKeyEvent(event);
     }
 
-    private boolean handleGenericMotion(View view, MotionEvent event) {
-        long h = nativeHandle;
-        if (h == 0L || !NativeBridge.isLoaded()) {
-            return false;
+    private void toggleTouchMode() {
+        boolean nextTrackpad = !session.isTrackpadMode();
+        session.setTouchMode(nextTrackpad
+                ? PluggedInNativeBridge.TOUCH_MODE_TRACKPAD
+                : PluggedInNativeBridge.TOUCH_MODE_DIRECT);
+        if (modeButton != null) {
+            modeButton.setText(nextTrackpad ? "MODE: TRACKPAD" : "MODE: DIRECT");
+            modeButton.setTextColor(nextTrackpad ? Color.CYAN : Color.WHITE);
         }
-        int w = view.getWidth();
-        int hPx = view.getHeight();
-        if (w <= 0 || hPx <= 0) {
-            return false;
-        }
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_HOVER_MOVE || action == MotionEvent.ACTION_HOVER_ENTER) {
-            int history = event.getHistorySize();
-            for (int k = 0; k < history; k++) {
-                float hx = event.getHistoricalX(0, k) / (float) w;
-                float hy = event.getHistoricalY(0, k) / (float) hPx;
-                NativeBridge.nativeSendPointerMove(h, hx, hy, 0L);
-            }
-            NativeBridge.nativeSendPointerMove(h, event.getX() / (float) w, event.getY() / (float) hPx, 0L);
-            return true;
-        }
-        if (action == MotionEvent.ACTION_SCROLL) {
-            float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 48f;
-            float hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 48f;
-            NativeBridge.nativeSendScroll(h, hScroll, vScroll, NativeBridge.SCROLL_PHASE_CHANGED, 0L);
-            return true;
-        }
-        if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
-            boolean pressed = (action == MotionEvent.ACTION_BUTTON_PRESS);
-            int btn = event.getActionButton();
-            int wireBtn = (btn == MotionEvent.BUTTON_SECONDARY) ? 1
-                    : (btn == MotionEvent.BUTTON_TERTIARY) ? 2 : 0;
-            NativeBridge.nativeSendMouseButton(h, wireBtn, pressed, 0L);
-            return true;
-        }
-        return false;
-    }
-
-    private boolean handleSurfaceTouch(View view, MotionEvent event) {
-        view.requestUnbufferedDispatch(event);
-        long h = nativeHandle;
-        if (h == 0L || !NativeBridge.isLoaded()) {
-            return true;
-        }
-        int w = view.getWidth();
-        int hPx = view.getHeight();
-        if (w <= 0 || hPx <= 0) {
-            return true;
-        }
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_MOVE) {
-            int pointerCount = event.getPointerCount();
-            int historySize = event.getHistorySize();
-            for (int hist = 0; hist < historySize; hist++) {
-                for (int i = 0; i < pointerCount; i++) {
-                    int pid = event.getPointerId(i) & 0xFFFF;
-                    float normX = event.getHistoricalX(i, hist) / (float) w;
-                    float normY = event.getHistoricalY(i, hist) / (float) hPx;
-                    NativeBridge.nativeSendTouch(h, action | (pid << 8), normX, normY, 0L);
-                }
-            }
-            for (int i = 0; i < pointerCount; i++) {
-                int pid = event.getPointerId(i) & 0xFFFF;
-                float normX = event.getX(i) / (float) w;
-                float normY = event.getY(i) / (float) hPx;
-                NativeBridge.nativeSendTouch(h, action | (pid << 8), normX, normY, 0L);
-            }
-        } else if (action == MotionEvent.ACTION_CANCEL) {
-            NativeBridge.nativeSendTouch(h, action, 0f, 0f, 0L);
-        } else {
-            int idx = event.getActionIndex();
-            int pid = event.getPointerId(idx) & 0xFFFF;
-            float normX = event.getX(idx) / (float) w;
-            float normY = event.getY(idx) / (float) hPx;
-            NativeBridge.nativeSendTouch(h, action | (pid << 8), normX, normY, 0L);
-        }
-        return true;
     }
 
     private File resolveWritableFile(String raw, String defaultName) {
@@ -553,8 +258,8 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
         svc.putExtra(ProbeForegroundService.EXTRA_WIFI_LOCK, wifiLockEnabled);
         startForegroundService(svc);
 
-        if (!NativeBridge.isLoaded()) {
-            hudView.setText("NATIVE LOAD ERROR:\n" + NativeBridge.getLoadError());
+        if (!PluggedInNativeBridge.isLoaded()) {
+            hudView.setText("NATIVE LOAD ERROR:\n" + PluggedInNativeBridge.getLoadError());
             return;
         }
 
@@ -563,28 +268,8 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
             return;
         }
 
-        if (currentSurface == null && surfaceView != null) {
-            Surface s = surfaceView.getHolder().getSurface();
-            if (s != null && s.isValid()) {
-                currentSurface = s;
-            }
-        }
-
-        nativeHandle = NativeBridge.nativeStartViewer(
-                currentSurface,
-                listenPort,
-                dialHost,
-                traceOut,
-                flightOut);
+        session.startUnpinnedViewer(listenPort, dialHost, traceOut, flightOut);
         hudTickCount = 0L;
-
-        Log.i(TAG, "nativeStartViewer returned handle=0x" + Long.toHexString(nativeHandle));
-
-        Choreographer.getInstance().removeFrameCallback(vsyncCallback);
-        vsyncScheduled.set(false);
-        if (nativeHandle != 0L) {
-            startVsyncWaiterThread(nativeHandle);
-        }
 
         mainHandler.removeCallbacks(hudPoller);
         mainHandler.post(hudPoller);
@@ -592,31 +277,6 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
         mainHandler.removeCallbacks(autoStopper);
         if (durationSecs > 0) {
             mainHandler.postDelayed(autoStopper, durationSecs * 1000L);
-        }
-    }
-
-    private Surface waitForSurface(long timeoutMs) {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        synchronized (surfaceWaitLock) {
-            while (currentSurface == null) {
-                if (surfaceView != null) {
-                    Surface s = surfaceView.getHolder().getSurface();
-                    if (s != null && s.isValid()) {
-                        currentSurface = s;
-                        break;
-                    }
-                }
-                long rem = deadline - System.currentTimeMillis();
-                if (rem <= 0) {
-                    break;
-                }
-                try {
-                    surfaceWaitLock.wait(Math.min(rem, 100L));
-                } catch (InterruptedException ignored) {
-                    break;
-                }
-            }
-            return currentSurface;
         }
     }
 
@@ -639,16 +299,16 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
         }
 
         Thread t = new Thread(() -> {
-            Surface surf = waitForSurface(3000L);
+            Surface surf = surfaceView.waitForSurface(3000L);
             Log.i(TAG, "pinned bench surface ready=" + (surf != null && surf.isValid()));
 
-            long prepared = NativeBridge.nativePreparePinnedViewer();
-            if (prepared == 0L) {
-                Log.e(TAG, "nativePreparePinnedViewer failed");
-                mainHandler.post(() -> hudView.setText("ERROR: nativePreparePinnedViewer failed"));
+            PluggedInViewerSession.PreparedPinnedSession prepared = session.preparePinnedViewer();
+            if (prepared == null) {
+                Log.e(TAG, "preparePinnedViewer failed");
+                mainHandler.post(() -> hudView.setText("ERROR: preparePinnedViewer failed"));
                 return;
             }
-            String readyJson = NativeBridge.nativeGetPreparedReadyJson(prepared);
+            String readyJson = prepared.getReadyJson();
             writeTextFile(readyFile, readyJson + "\n");
             Log.i(TAG, "PINNED_READY " + readyJson);
 
@@ -712,32 +372,24 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
             }
 
             if (grantJson == null || grantJson.isEmpty()) {
-                NativeBridge.nativeCancelPreparedPinnedViewer(prepared);
+                prepared.cancel();
                 closeQuietly(sock);
                 Log.e(TAG, "pinned bench timed out waiting for grant");
                 mainHandler.post(() -> hudView.setText("ERROR: timed out waiting for grant"));
                 return;
             }
 
-            long h = NativeBridge.nativeStartPinnedViewer(
+            boolean started = session.startPinnedViewer(
                     prepared,
-                    surf,
                     grantJson,
                     resolvedTrace,
                     resolvedFlight);
-            lastNotifiedSurface = surf;
-            nativeHandle = h;
             benchSocket = sock;
             benchWriter = writer;
             hudTickCount = 0L;
-            Log.i(TAG, "nativeStartPinnedViewer returned handle=0x" + Long.toHexString(h));
+            Log.i(TAG, "startPinnedViewer started=" + started);
 
             mainHandler.post(() -> {
-                Choreographer.getInstance().removeFrameCallback(vsyncCallback);
-                vsyncScheduled.set(false);
-                if (nativeHandle != 0L) {
-                    startVsyncWaiterThread(nativeHandle);
-                }
                 mainHandler.removeCallbacks(hudPoller);
                 mainHandler.post(hudPoller);
                 mainHandler.removeCallbacks(autoStopper);
@@ -763,13 +415,11 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
 
         Thread finisher = new Thread(() -> {
             String finalStats = "{\"status\":\"stopped\"}";
-            long h = nativeHandle;
-            if (h != 0L && NativeBridge.isLoaded()) {
-                finalStats = NativeBridge.nativeGetStatsJson(h);
+            if (session.isRunning()) {
+                finalStats = session.getStatsJson();
                 Log.i(TAG, "FINAL_STATS " + finalStats);
                 if (flightOut != null && !flightOut.isEmpty()) {
-                    NativeBridge.nativeDumpFlightRecorder(
-                            h,
+                    session.dumpFlightRecorder(
                             resolveWritableFile(flightOut, "viewer.flight.jsonl").getAbsolutePath(),
                             "duration_complete");
                 }
@@ -801,20 +451,11 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
     }
 
     private void stopProbeSession() {
-        if (vsyncHandler != null) {
-            vsyncHandler.post(() -> Choreographer.getInstance().removeFrameCallback(vsyncCallback));
-        }
-        vsyncScheduled.set(false);
         mainHandler.post(() -> {
             mainHandler.removeCallbacks(hudPoller);
             mainHandler.removeCallbacks(autoStopper);
         });
-        long h = nativeHandle;
-        nativeHandle = 0L;
-        lastNotifiedSurface = null;
-        if (h != 0L && NativeBridge.isLoaded()) {
-            NativeBridge.nativeStopViewer(h);
-        }
+        session.stop();
         closeQuietly(benchSocket);
         benchSocket = null;
         benchWriter = null;
@@ -822,11 +463,10 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
     }
 
     private void refreshHud() {
-        long h = nativeHandle;
-        if (h == 0L || !NativeBridge.isLoaded()) {
+        if (!session.isRunning()) {
             return;
         }
-        String json = NativeBridge.nativeGetStatsJson(h);
+        String json = session.getStatsJson();
         String thermal = thermalStatusLabel();
         boolean lockHeld = ProbeForegroundService.isWifiLockHeld();
         String wifiInfo = ProbeForegroundService.getWifiSummary();
@@ -843,10 +483,8 @@ public final class ProbeActivity extends Activity implements SurfaceHolder.Callb
             String backend = obj.optString("backend", "mediacodec-hevc");
             int w = obj.optInt("width", 0);
             int hPx = obj.optInt("height", 0);
-            if (w > 0 && hPx > 0 && (w != lastVideoWidth || hPx != lastVideoHeight)) {
-                lastVideoWidth = w;
-                lastVideoHeight = hPx;
-                updateSurfaceAspectFit(w, hPx);
+            if (w > 0 && hPx > 0) {
+                surfaceView.setVideoSize(w, hPx);
             }
             String notice = obj.optString("notice", "");
             boolean isPinned = obj.optBoolean("pinned", false);

@@ -9,18 +9,14 @@
 /* Begin PBXBuildFile section */
 		AA1000010000000000000001 /* PluggedInProbeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000010000000000000001 /* PluggedInProbeApp.swift */; };
 		AA1000020000000000000001 /* ProbeSessionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000020000000000000001 /* ProbeSessionController.swift */; };
-		AA1000030000000000000001 /* MetalVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000030000000000000001 /* MetalVideoView.swift */; };
 		AA1000040000000000000001 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000040000000000000001 /* ContentView.swift */; };
-		AA1000050000000000000001 /* Shaders.metal in Resources */ = {isa = PBXBuildFile; fileRef = AA2000050000000000000001 /* Shaders.metal */; };
+		AA1000100000000000000001 /* PluggedInAppleSurface in Frameworks */ = {isa = PBXBuildFile; productRef = AA1200010000000000000001 /* PluggedInAppleSurface */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		AA2000010000000000000001 /* PluggedInProbeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluggedInProbeApp.swift; sourceTree = "<group>"; };
 		AA2000020000000000000001 /* ProbeSessionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeSessionController.swift; sourceTree = "<group>"; };
-		AA2000030000000000000001 /* MetalVideoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalVideoView.swift; sourceTree = "<group>"; };
 		AA2000040000000000000001 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
-		AA2000050000000000000001 /* Shaders.metal */ = {isa = PBXFileReference; explicitFileType = text; path = Shaders.metal; sourceTree = "<group>"; };
-		AA2000060000000000000001 /* plugged_in_ffi.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = plugged_in_ffi.h; sourceTree = "<group>"; };
 		AA2000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA2000080000000000000001 /* PluggedInProbe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PluggedInProbe.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -30,6 +26,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AA1000100000000000000001 /* PluggedInAppleSurface in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -40,7 +37,6 @@
 			isa = PBXGroup;
 			children = (
 				AA4000020000000000000001 /* Sources */,
-				AA4000030000000000000001 /* include */,
 				AA2000070000000000000001 /* Info.plist */,
 				AA4000040000000000000001 /* Products */,
 			);
@@ -51,19 +47,9 @@
 			children = (
 				AA2000010000000000000001 /* PluggedInProbeApp.swift */,
 				AA2000020000000000000001 /* ProbeSessionController.swift */,
-				AA2000030000000000000001 /* MetalVideoView.swift */,
 				AA2000040000000000000001 /* ContentView.swift */,
-				AA2000050000000000000001 /* Shaders.metal */,
 			);
 			path = Sources;
-			sourceTree = "<group>";
-		};
-		AA4000030000000000000001 /* include */ = {
-			isa = PBXGroup;
-			children = (
-				AA2000060000000000000001 /* plugged_in_ffi.h */,
-			);
-			path = include;
 			sourceTree = "<group>";
 		};
 		AA4000040000000000000001 /* Products */ = {
@@ -90,6 +76,9 @@
 			dependencies = (
 			);
 			name = PluggedInProbe;
+			packageProductDependencies = (
+				AA1200010000000000000001 /* PluggedInAppleSurface */,
+			);
 			productName = PluggedInProbe;
 			productReference = AA2000080000000000000001 /* PluggedInProbe.app */;
 			productType = "com.apple.product-type.application";
@@ -113,6 +102,9 @@
 				Base,
 			);
 			mainGroup = AA4000010000000000000001;
+			packageReferences = (
+				AA1100010000000000000001 /* XCLocalSwiftPackageReference "../packages/apple-surface" */,
+			);
 			productRefGroup = AA4000040000000000000001 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -127,7 +119,6 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				AA1000050000000000000001 /* Shaders.metal in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -140,7 +131,6 @@
 			files = (
 				AA1000010000000000000001 /* PluggedInProbeApp.swift in Sources */,
 				AA1000020000000000000001 /* ProbeSessionController.swift in Sources */,
-				AA1000030000000000000001 /* MetalVideoView.swift in Sources */,
 				AA1000040000000000000001 /* ContentView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -196,41 +186,10 @@
 				DEVELOPMENT_TEAM = "";
 				ENABLE_BITCODE = NO;
 				GENERATE_INFOPLIST_FILE = NO;
-				HEADER_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/include",
-				);
 				INFOPLIST_FILE = Info.plist;
-				LIBRARY_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/lib",
-				);
 				MARKETING_VERSION = 0.1.0;
-				OTHER_LDFLAGS = (
-					"$(inherited)",
-					"-lplugged_in_ffi",
-					"-framework",
-					"VideoToolbox",
-					"-framework",
-					"CoreVideo",
-					"-framework",
-					"CoreMedia",
-					"-framework",
-					"IOSurface",
-					"-framework",
-					"Metal",
-					"-framework",
-					"QuartzCore",
-					"-framework",
-					"Security",
-					"-framework",
-					"SystemConfiguration",
-					"-framework",
-					"Network",
-				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.pluggedin.iosprobe;
 				PRODUCT_NAME = PluggedInProbe;
-				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/include/plugged_in_ffi.h";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
@@ -243,41 +202,10 @@
 				DEVELOPMENT_TEAM = "";
 				ENABLE_BITCODE = NO;
 				GENERATE_INFOPLIST_FILE = NO;
-				HEADER_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/include",
-				);
 				INFOPLIST_FILE = Info.plist;
-				LIBRARY_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/lib",
-				);
 				MARKETING_VERSION = 0.1.0;
-				OTHER_LDFLAGS = (
-					"$(inherited)",
-					"-lplugged_in_ffi",
-					"-framework",
-					"VideoToolbox",
-					"-framework",
-					"CoreVideo",
-					"-framework",
-					"CoreMedia",
-					"-framework",
-					"IOSurface",
-					"-framework",
-					"Metal",
-					"-framework",
-					"QuartzCore",
-					"-framework",
-					"Security",
-					"-framework",
-					"SystemConfiguration",
-					"-framework",
-					"Network",
-				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.pluggedin.iosprobe;
 				PRODUCT_NAME = PluggedInProbe;
-				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/include/plugged_in_ffi.h";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
@@ -304,6 +232,21 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		AA1100010000000000000001 /* XCLocalSwiftPackageReference "../packages/apple-surface" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../packages/apple-surface;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AA1200010000000000000001 /* PluggedInAppleSurface */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA1100010000000000000001 /* XCLocalSwiftPackageReference "../packages/apple-surface" */;
+			productName = PluggedInAppleSurface;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = AA8000010000000000000001 /* Project object */;
 }

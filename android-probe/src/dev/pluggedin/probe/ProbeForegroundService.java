@@ -7,35 +7,29 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
-import android.net.wifi.WifiInfo;
-import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
-import android.os.PowerManager;
-import android.util.Log;
+
+import dev.pluggedin.surface.PluggedInLowLatencyLock;
 
 /**
- * Foreground service keeping the Android viewer active in low-latency mode with
- * {@link WifiManager#WIFI_MODE_FULL_LOW_LATENCY} and a partial wake lock when enabled.
+ * Foreground service keeping the Android probe active in low-latency mode using
+ * {@link PluggedInLowLatencyLock} ({@code WIFI_MODE_FULL_LOW_LATENCY} + partial wake lock).
  */
 public final class ProbeForegroundService extends Service {
-    public static final String TAG = "PluggedInProbe";
     public static final String EXTRA_WIFI_LOCK = "wifi_lock";
     private static final String CHANNEL_ID = "plugged_in_probe";
     private static final int NOTIFICATION_ID = 1001;
 
-    private static volatile boolean sWifiLockHeld = false;
-    private static volatile String sWifiSummary = "wifi=unknown";
-
-    private WifiManager.WifiLock wifiLock;
-    private PowerManager.WakeLock wakeLock;
+    private static final PluggedInLowLatencyLock LOW_LATENCY_LOCK =
+            new PluggedInLowLatencyLock("PluggedInProbe");
 
     public static boolean isWifiLockHeld() {
-        return sWifiLockHeld;
+        return LOW_LATENCY_LOCK.isWifiLockHeld();
     }
 
     public static String getWifiSummary() {
-        return sWifiSummary;
+        return LOW_LATENCY_LOCK.getWifiSummary();
     }
 
     @Override
@@ -48,13 +42,13 @@ public final class ProbeForegroundService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         boolean wantWifiLock = intent == null || intent.getBooleanExtra(EXTRA_WIFI_LOCK, true);
         startForegroundWithType(wantWifiLock);
-        applyLocks(wantWifiLock);
+        LOW_LATENCY_LOCK.acquire(this, wantWifiLock);
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        releaseLocks();
+        LOW_LATENCY_LOCK.release();
         super.onDestroy();
     }
 
@@ -91,72 +85,5 @@ public final class ProbeForegroundService extends Service {
         } else {
             startForeground(NOTIFICATION_ID, notif);
         }
-    }
-
-    @SuppressWarnings("deprecation")
-    private void applyLocks(boolean wantWifiLock) {
-        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-
-        if (wantWifiLock) {
-            if (wm != null && wifiLock == null) {
-                wifiLock = wm.createWifiLock(
-                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
-                        "PluggedInProbe:LowLatencyWifi");
-                wifiLock.setReferenceCounted(false);
-            }
-            if (wifiLock != null && !wifiLock.isHeld()) {
-                wifiLock.acquire();
-            }
-            sWifiLockHeld = wifiLock != null && wifiLock.isHeld();
-
-            if (pm != null && wakeLock == null) {
-                wakeLock = pm.newWakeLock(
-                        PowerManager.PARTIAL_WAKE_LOCK,
-                        "PluggedInProbe:WakeLock");
-                wakeLock.setReferenceCounted(false);
-            }
-            if (wakeLock != null && !wakeLock.isHeld()) {
-                wakeLock.acquire();
-            }
-        } else {
-            releaseLocks();
-        }
-
-        String wifiDetails = queryWifiInfo(wm);
-        sWifiSummary = wifiDetails;
-        Log.i(TAG, "ProbeForegroundService: WIFI_MODE_FULL_LOW_LATENCY held="
-                + sWifiLockHeld + " requested=" + wantWifiLock + " | " + wifiDetails);
-    }
-
-    @SuppressWarnings("deprecation")
-    private static String queryWifiInfo(WifiManager wm) {
-        if (wm == null) {
-            return "wifi=unavailable";
-        }
-        try {
-            WifiInfo info = wm.getConnectionInfo();
-            if (info == null) {
-                return "wifi=disconnected";
-            }
-            return "rssi=" + info.getRssi() + "dBm freq=" + info.getFrequency()
-                    + "MHz link=" + info.getLinkSpeed() + "Mbps";
-        } catch (SecurityException e) {
-            return "wifi=permission_denied";
-        }
-    }
-
-    private void releaseLocks() {
-        if (wifiLock != null && wifiLock.isHeld()) {
-            wifiLock.release();
-        }
-        wifiLock = null;
-        sWifiLockHeld = false;
-
-        if (wakeLock != null && wakeLock.isHeld()) {
-            wakeLock.release();
-        }
-        wakeLock = null;
-        Log.i(TAG, "ProbeForegroundService: released Wi-Fi and wake locks");
     }
 }

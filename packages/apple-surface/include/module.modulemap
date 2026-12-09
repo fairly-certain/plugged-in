@@ -1,0 +1,4 @@
+module PluggedInFFI {
+    header "plugged_in_ffi.h"
+    export *
+}

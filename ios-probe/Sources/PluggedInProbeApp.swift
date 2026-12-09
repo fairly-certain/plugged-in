@@ -1,3 +1,4 @@
+import PluggedInAppleSurface
 import SwiftUI
 import UIKit
 
@@ -8,25 +9,18 @@ struct PluggedInProbeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(controller: controller)
+            ContentView(controller: controller, session: controller.session)
                 .onAppear {
                     UIApplication.shared.isIdleTimerDisabled = true
-                    if !controller.isRunning {
+                    if !controller.session.isRunning {
                         controller.startFromLaunchConfiguration()
                     }
                 }
                 .onChange(of: scenePhase) { _, newPhase in
-                    switch newPhase {
-                    case .active:
+                    if newPhase == .active {
                         UIApplication.shared.isIdleTimerDisabled = true
-                        controller.handleScenePhaseChanged(isActive: true)
-                    case .background:
-                        controller.handleScenePhaseChanged(isActive: false)
-                    case .inactive:
-                        controller.releaseAllKeys()
-                    @unknown default:
-                        break
                     }
+                    controller.handleScenePhase(newPhase)
                 }
         }
     }

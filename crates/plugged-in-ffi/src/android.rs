@@ -1,5 +1,5 @@
-//! Clean-room Android JNI bridge (`dev.pluggedin.probe.NativeBridge`) built directly against
-//! the official Android NDK `<jni.h>`, `<android/native_window_jni.h>`, and `<android/log.h>`
+//! Clean-room Android JNI bridge (`dev.pluggedin.surface.PluggedInNativeBridge`) built directly
+//! against the official Android NDK `<jni.h>`, `<android/native_window_jni.h>`, and `<android/log.h>`
 //! C ABIs with zero external JNI crates.
 
 use std::collections::{HashMap, VecDeque};
@@ -438,22 +438,29 @@ fn parse_dial_addr(raw: &str, default_port: u16) -> Result<SocketAddr, String> {
     Err(format!("invalid dial_host '{raw}'"))
 }
 
-/// Bind dual-channel (`VO` + `VI`) Seat v2 mutually-pinned viewer endpoints in `ViewerDialsHost`
-/// mode and return an opaque prepared handle. Query the `PINNED_READY` JSON via
-/// `nativeGetPreparedReadyJson(handle)`.
+/// Bind dual-channel (`VO` + `VI`) Seat v2 mutually-pinned viewer endpoints for the requested
+/// dial direction (`0` = `ViewerDialsHost`, `1` = `HostDialsViewer`) and return an opaque prepared
+/// handle. Query the `PINNED_READY` JSON via `nativeGetPreparedReadyJson(handle)`.
 ///
 /// # Safety
-/// Called by the JVM via JNI for `dev.pluggedin.probe.NativeBridge.nativePreparePinnedViewer`.
+/// Called by the JVM via JNI for
+/// `dev.pluggedin.surface.PluggedInNativeBridge.nativePreparePinnedViewerForDirection`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativePreparePinnedViewer(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativePreparePinnedViewerForDirection(
     _env: *mut JNIEnv,
     _clazz: JClass,
+    direction_code: JInt,
 ) -> JLong {
     // Overlap Android `AMediaCodec` / Qualcomm Codec2 HAL warm-up with QUIC setup.
     plugged_in_media::prewarm_platform_decoder_async();
+    let direction = if direction_code == 1 {
+        ScreenDialDirection::HostDialsViewer
+    } else {
+        ScreenDialDirection::ViewerDialsHost
+    };
     let (transport, advert) = match PinnedViewerTransport::bind_for_direction(
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        ScreenDialDirection::ViewerDialsHost,
+        direction,
     ) {
         Ok(pair) => pair,
         Err(e) => {
@@ -476,13 +483,33 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativePreparePinn
     Box::into_raw(prepared) as JLong
 }
 
+/// Bind dual-channel (`VO` + `VI`) Seat v2 mutually-pinned viewer endpoints in `ViewerDialsHost`
+/// mode and return an opaque prepared handle. Query the `PINNED_READY` JSON via
+/// `nativeGetPreparedReadyJson(handle)`.
+///
+/// # Safety
+/// Called by the JVM via JNI for
+/// `dev.pluggedin.surface.PluggedInNativeBridge.nativePreparePinnedViewer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativePreparePinnedViewer(
+    env: *mut JNIEnv,
+    clazz: JClass,
+) -> JLong {
+    // SAFETY: Delegates directly to `nativePreparePinnedViewerForDirection` in ViewerDialsHost mode.
+    unsafe {
+        Java_dev_pluggedin_surface_PluggedInNativeBridge_nativePreparePinnedViewerForDirection(
+            env, clazz, 0,
+        )
+    }
+}
+
 /// Return the `PINNED_READY` JSON string for a prepared handle returned by
 /// `nativePreparePinnedViewer`.
 ///
 /// # Safety
 /// `prepared_handle` must be `0` or a live pointer returned by `nativePreparePinnedViewer`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeGetPreparedReadyJson(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetPreparedReadyJson(
     env: *mut JNIEnv,
     _clazz: JClass,
     prepared_handle: JLong,
@@ -502,7 +529,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeGetPrepared
 /// # Safety
 /// `prepared_handle` must be `0` or a live pointer returned by `nativePreparePinnedViewer`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeCancelPreparedPinnedViewer(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeCancelPreparedPinnedViewer(
     _env: *mut JNIEnv,
     _clazz: JClass,
     prepared_handle: JLong,
@@ -519,9 +546,10 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeCancelPrepa
 /// `ANativeWindow` hardware decode.
 ///
 /// # Safety
-/// Called by the JVM via JNI for `dev.pluggedin.probe.NativeBridge.nativeStartPinnedViewer`.
+/// Called by the JVM via JNI for
+/// `dev.pluggedin.surface.PluggedInNativeBridge.nativeStartPinnedViewer`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStartPinnedViewer(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeStartPinnedViewer(
     env: *mut JNIEnv,
     _clazz: JClass,
     prepared_handle: JLong,
@@ -669,9 +697,9 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStartPinned
 /// decoding onto the supplied Android `Surface` (`ANativeWindow`).
 ///
 /// # Safety
-/// Called by the JVM via JNI for `dev.pluggedin.probe.NativeBridge.nativeStartViewer`.
+/// Called by the JVM via JNI for `dev.pluggedin.surface.PluggedInNativeBridge.nativeStartViewer`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStartViewer(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeStartViewer(
     env: *mut JNIEnv,
     _clazz: JClass,
     surface: JObject,
@@ -790,7 +818,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStartViewer
 /// `handle` must be `0` or a live pointer returned by `nativeStartViewer` or
 /// `nativeStartPinnedViewer` not yet freed by `nativeStopViewer`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeUpdateSurface(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeUpdateSurface(
     env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -836,7 +864,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeUpdateSurfa
 /// `handle` must be `0` or a live pointer returned by `nativeStartViewer` /
 /// `nativeStartPinnedViewer`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeNotifyVsync(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeNotifyVsync(
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -887,7 +915,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeNotifyVsync
 /// `handle` must be `0` or a live pointer returned by `nativeStartViewer` /
 /// `nativeStartPinnedViewer`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendTouch(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSendTouch(
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -945,7 +973,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendTouch(
 /// # Safety
 /// `handle` must be `0` or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSetTouchMode(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSetTouchMode(
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -971,7 +999,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSetTouchMod
 /// # Safety
 /// `handle` must be `0` or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendPointerMove(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSendPointerMove(
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -1001,7 +1029,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendPointer
 /// # Safety
 /// `handle` must be `0` or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendMouseButton(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSendMouseButton(
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -1031,7 +1059,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendMouseBu
 /// # Safety
 /// `handle` must be `0` or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendScroll(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSendScroll(
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -1063,7 +1091,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendScroll(
 /// # Safety
 /// `handle` must be `0` or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendKey(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSendKey(
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -1092,12 +1120,83 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeSendKey(
     1
 }
 
-/// Lock-free 64-bit packed separated `PICR` cursor snapshot for 120 Hz `CursorOverlayView` updates.
+/// Forward a direct USB HID Usage Page `0x07` key press or release event.
 ///
 /// # Safety
 /// `handle` must be `0` or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeGetPackedCursor(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSendKeyHid(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    hid_usage: JInt,
+    pressed: JBoolean,
+    ts_us: JLong,
+) {
+    if handle == 0 || hid_usage <= 0 || hid_usage > i32::from(u16::MAX) {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(ref session) = viewer.session else {
+        return;
+    };
+    let event_ts_us = if ts_us > 0 { ts_us as u64 } else { now_monotonic_us() };
+    session.forward_input(make_key_event(
+        &viewer.input_seq,
+        hid_usage as u16,
+        pressed != 0,
+        event_ts_us,
+    ));
+}
+
+/// Send an ungated 3x redundant `ReleaseAll` burst to clear any held remote keys/buttons.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeReleaseAll(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    if let Some(ref session) = viewer.session {
+        session.release_all_now();
+    }
+}
+
+/// Request an immediate recovery IDR keyframe from the remote host.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeForceKeyframe(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    if let Some(ref session) = viewer.session {
+        session.force_keyframe();
+    }
+}
+
+/// Lock-free 64-bit packed separated `PICR` cursor snapshot for 120 Hz `PluggedInCursorOverlayView`
+/// updates.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetPackedCursor(
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -1116,7 +1215,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeGetPackedCu
 /// `handle` must be `0` or a live pointer returned by `nativeStartViewer` /
 /// `nativeStartPinnedViewer`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeDumpFlightRecorder(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeDumpFlightRecorder(
     env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -1157,7 +1256,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeDumpFlightR
 /// `handle` must be `0` or a live pointer returned by `nativeStartViewer` /
 /// `nativeStartPinnedViewer`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeGetStatsJson(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetStatsJson(
     env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -1186,9 +1285,10 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeGetStatsJso
 /// from the synchronized registry without dereferencing the raw handle pointer).
 ///
 /// # Safety
-/// Called by the JVM via JNI for `dev.pluggedin.probe.NativeBridge.nativeWaitPendingVsync`.
+/// Called by the JVM via JNI for
+/// `dev.pluggedin.surface.PluggedInNativeBridge.nativeWaitPendingVsync`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeWaitPendingVsync(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeWaitPendingVsync(
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,
@@ -1212,7 +1312,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeWaitPending
 /// # Safety
 /// `handle` must be `0` or a live pointer that is not used again after this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_dev_pluggedin_probe_NativeBridge_nativeStopViewer(
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeStopViewer(
     _env: *mut JNIEnv,
     _clazz: JClass,
     handle: JLong,

@@ -1,4 +1,4 @@
-package dev.pluggedin.probe;
+package dev.pluggedin.surface;
 
 import android.content.Context;
 import android.graphics.Canvas;
@@ -13,7 +13,7 @@ import android.view.View;
  * Positioned purely via RenderThread {@link #setTranslationX} / {@link #setTranslationY} so
  * cursor motion never triggers a layout pass or CPU bitmap redraw.
  */
-public final class CursorOverlayView extends View {
+public final class PluggedInCursorOverlayView extends View {
     private static final int SHAPE_IBEAM = 2;
     private static final int SHAPE_CROSSHAIR = 6;
 
@@ -24,7 +24,7 @@ public final class CursorOverlayView extends View {
 
     private int shapeKind = 1;
 
-    public CursorOverlayView(Context context) {
+    public PluggedInCursorOverlayView(Context context) {
         super(context);
         this.dp = context.getResources().getDisplayMetrics().density;
         setLayerType(View.LAYER_TYPE_HARDWARE, null);
@@ -66,12 +66,16 @@ public final class CursorOverlayView extends View {
         return 2f * dp;
     }
 
+    public void hide() {
+        if (getVisibility() != View.GONE) {
+            setVisibility(View.GONE);
+        }
+    }
+
     public void updateFromPacked(long packed, float surfaceLeft, float surfaceTop, float surfaceW, float surfaceH) {
         boolean visible = ((packed >>> 40) & 1L) != 0L;
         if (!visible || surfaceW <= 0f || surfaceH <= 0f) {
-            if (getVisibility() != View.GONE) {
-                setVisibility(View.GONE);
-            }
+            hide();
             return;
         }
         int xQ16 = (int) (packed & 0xFFFFL);

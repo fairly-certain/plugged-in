@@ -1,12 +1,14 @@
+import PluggedInAppleSurface
 import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var controller: ProbeSessionController
+    @ObservedObject var session: PluggedInViewerSession
     @State private var showHud: Bool = true
     @State private var showControls: Bool = false
 
     private var statusColor: Color {
-        switch controller.stats.status {
+        switch session.stats.status {
         case "live":
             return .green
         case "idle_skipping":
@@ -24,7 +26,7 @@ struct ContentView: View {
         ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
 
-            MetalVideoView(controller: controller)
+            PluggedInVideoSurface(session: session)
                 .ignoresSafeArea()
 
             if showHud {
@@ -35,10 +37,10 @@ struct ContentView: View {
                             .frame(width: 9, height: 9)
                         Text("Plugged-In iPadOS")
                             .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        Text(controller.stats.status.uppercased())
+                        Text(session.stats.status.uppercased())
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
                             .foregroundColor(statusColor)
-                        if controller.stats.zero_copy {
+                        if session.stats.zeroCopy {
                             Text("IOSurface 0-COPY")
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .padding(.horizontal, 6)
@@ -52,31 +54,31 @@ struct ContentView: View {
                     Text(
                         String(
                             format: "%ux%u | %.1f fps | dec %.2f ms | %.2f Mbps | RTT %.1f ms",
-                            controller.stats.width,
-                            controller.stats.height,
-                            controller.stats.fps,
-                            controller.stats.decode_ms,
-                            controller.stats.bitrate_mbps,
-                            controller.stats.rtt_ms
+                            session.stats.width,
+                            session.stats.height,
+                            session.stats.fps,
+                            session.stats.decodeMs,
+                            session.stats.bitrateMbps,
+                            session.stats.rttMs
                         )
                     )
                     .font(.system(size: 12, design: .monospaced))
 
                     HStack(spacing: 10) {
-                        Text(controller.stats.transport ?? "Listen :\(controller.stats.listen_port)")
+                        Text(session.stats.transport ?? "Listen :\(session.stats.listenPort)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.white.opacity(0.8))
-                        if let peer = controller.stats.peer_addr {
+                        if let peer = session.stats.peerAddr {
                             Text("peer \(peer)")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundColor(.cyan)
                         }
-                        Text("frames \(controller.stats.frames_rendered)")
+                        Text("frames \(session.stats.framesRendered)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.white.opacity(0.75))
                     }
 
-                    if let notice = controller.stats.notice, !notice.isEmpty {
+                    if let notice = session.stats.notice, !notice.isEmpty {
                         Text(notice)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(.white.opacity(0.7))
@@ -99,10 +101,10 @@ struct ContentView: View {
 
             VStack(alignment: .trailing, spacing: 8) {
                 HStack(spacing: 8) {
-                    Button(controller.trackpadMode ? "Trackpad" : "Direct") {
-                        controller.setTrackpadMode(!controller.trackpadMode)
+                    Button(session.touchMode == .trackpad ? "Trackpad" : "Direct") {
+                        session.touchMode = (session.touchMode == .trackpad) ? .direct : .trackpad
                     }
-                    .buttonStyle(HudPillButtonStyle(tint: controller.trackpadMode ? .cyan : .white))
+                    .buttonStyle(HudPillButtonStyle(tint: session.touchMode == .trackpad ? .cyan : .white))
 
                     Button(showHud ? "Hide HUD" : "HUD") {
                         showHud.toggle()
@@ -129,12 +131,12 @@ struct ContentView: View {
                             .font(.system(size: 12, design: .monospaced))
 
                         HStack(spacing: 8) {
-                            Button(controller.isRunning ? "Restart" : "Start") {
+                            Button(session.isRunning ? "Restart" : "Start") {
                                 controller.startViewer()
                             }
                             .buttonStyle(HudPillButtonStyle(tint: .green))
 
-                            if controller.isRunning {
+                            if session.isRunning {
                                 Button("Stop") {
                                     controller.stopViewer()
                                 }
@@ -142,7 +144,7 @@ struct ContentView: View {
                             }
 
                             Button("IDR") {
-                                controller.forceKeyframe()
+                                session.forceKeyframe()
                             }
                             .buttonStyle(HudPillButtonStyle(tint: .cyan))
 

@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build the plugged-in iPadOS/iOS probe app:
-#   1. Ensures the Rust `aarch64-apple-ios` target is installed.
-#   2. Builds release `libplugged_in_ffi.a` in an isolated `target-ios` directory.
-#   3. Stages `libplugged_in_ffi.a` into `ios-probe/lib/` and builds `PluggedInProbe.app`
-#      via `xcodebuild` for `iphoneos` (arm64).
-#   4. Optionally installs & launches on a connected physical iPad via `xcrun devicectl`
+# Build the plugged-in iPadOS/iOS probe consumer app:
+#   1. Builds `packages/apple-surface/PluggedInFFI.xcframework` via `scripts/build-apple-xcframework.sh`.
+#   2. Builds `PluggedInProbe.app` via `xcodebuild` for `iphoneos` (arm64), consuming the local
+#      `PluggedInAppleSurface` Swift Package (`../packages/apple-surface`).
+#   3. Optionally installs & launches on a connected physical iPad via `xcrun devicectl`
 #      when `--install` (and optional `--device <UDID>` / `--launch`) is passed.
 #
 # Environment overrides:
@@ -21,7 +20,6 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 IOS_PROBE_DIR="${REPO_ROOT}/ios-probe"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target-ios}"
 export CARGO_TARGET_DIR
-export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 
 CONFIGURATION="${CONFIGURATION:-Release}"
 BUNDLE_ID="${BUNDLE_ID:-dev.pluggedin.iosprobe}"
@@ -67,7 +65,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '3,20p' "$0"
+      sed -n '4,18p' "$0"
       exit 0
       ;;
     *)
@@ -77,28 +75,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-echo "==> [1/4] Ensuring Rust target aarch64-apple-ios is installed..."
-if ! rustup target list --installed | grep -qx "aarch64-apple-ios"; then
-  rustup target add aarch64-apple-ios
-fi
-
-echo "==> [2/4] Building libplugged_in_ffi.a (aarch64-apple-ios, release)..."
-cargo build \
-  --manifest-path "${REPO_ROOT}/Cargo.toml" \
-  --release \
-  --target aarch64-apple-ios \
-  -p plugged-in-ffi
-
-STATIC_LIB="${CARGO_TARGET_DIR}/aarch64-apple-ios/release/libplugged_in_ffi.a"
-if [[ ! -f "${STATIC_LIB}" ]]; then
-  echo "ERROR: Expected static library not found at ${STATIC_LIB}" >&2
-  exit 1
-fi
-
-mkdir -p "${IOS_PROBE_DIR}/lib"
-cp -f "${STATIC_LIB}" "${IOS_PROBE_DIR}/lib/libplugged_in_ffi.a"
-echo "    Staged ${IOS_PROBE_DIR}/lib/libplugged_in_ffi.a ($(du -h "${STATIC_LIB}" | awk '{print $1}'))"
-lipo -info "${IOS_PROBE_DIR}/lib/libplugged_in_ffi.a"
+echo "==> [1/3] Building PluggedInFFI.xcframework..."
+bash "${SCRIPT_DIR}/build-apple-xcframework.sh"
 
 # Auto-detect a local Apple Developer Team ID from any installed wildcard provisioning profile
 # (or first valid provisioning profile matching the requested device UDID) if DEVELOPMENT_TEAM is unset.
@@ -131,7 +109,7 @@ if [[ -z "${DEVELOPMENT_TEAM:-}" ]]; then
 fi
 
 DERIVED_DATA="${CARGO_TARGET_DIR}/xcode-derived"
-echo "==> [3/4] Building PluggedInProbe.app via xcodebuild (${CONFIGURATION}, iphoneos arm64)..."
+echo "==> [2/3] Building PluggedInProbe.app via xcodebuild (${CONFIGURATION}, iphoneos arm64)..."
 
 XCODE_ARGS=(
   -project "${IOS_PROBE_DIR}/PluggedInProbe.xcodeproj"
@@ -175,7 +153,7 @@ if [[ "${DO_INSTALL}" -eq 1 ]]; then
     echo "ERROR: No paired available iOS/iPadOS device found. Pass --device <UDID>." >&2
     exit 1
   fi
-  echo "==> [4/4] Installing PluggedInProbe.app onto device ${DEVICE_UDID}..."
+  echo "==> [3/3] Installing PluggedInProbe.app onto device ${DEVICE_UDID}..."
   xcrun devicectl device install app --device "${DEVICE_UDID}" "${APP_BUNDLE}"
 
   if [[ "${DO_LAUNCH}" -eq 1 ]]; then
@@ -190,5 +168,5 @@ if [[ "${DO_INSTALL}" -eq 1 ]]; then
     fi
   fi
 else
-  echo "==> [4/4] Done (pass --install or --launch to deploy via xcrun devicectl)."
+  echo "==> [3/3] Done (pass --install or --launch to deploy via xcrun devicectl)."
 fi
