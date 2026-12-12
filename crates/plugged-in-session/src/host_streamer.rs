@@ -100,19 +100,74 @@ const CURSOR_TICK: Duration = Duration::from_micros(8_333);
 /// Stop-flag poll cadence while the cursor is embedded in video (no `PICR` sampling).
 const CURSOR_EMBEDDED_IDLE_TICK: Duration = Duration::from_millis(50);
 
-/// Resolves the single cursor owner once per stream: the `PICR` overlay owns the cursor only
-/// when requested (default) and the sampler can produce `PICR` metadata.
-pub(crate) fn resolve_host_cursor(
-    cursor_owner: Option<CursorOwner>,
-    cursor_sampler: Option<Arc<dyn HostCursorSampler>>,
-) -> (Arc<dyn HostCursorSampler>, CursorOwnershipDecision) {
-    let cursor_sampler: Arc<dyn HostCursorSampler> =
-        cursor_sampler.unwrap_or_else(plugged_in_platform::native_cursor_sampler);
-    let cursor_decision = resolve_cursor_ownership(
-        cursor_owner.unwrap_or(CursorOwner::PicrOverlay),
-        cursor_sampler.supports_picr(),
-    );
-    (cursor_sampler, cursor_decision)
+/// The portal may downgrade an overlay request. Share its final answer with
+/// the encoder, PICR sender and VCFG announcements before sending any frames.
+#[derive(Clone)]
+pub(crate) struct HostCursor {
+    #[cfg(target_os = "linux")]
+    pub(crate) requested: CursorOwner,
+    #[cfg(target_os = "linux")]
+    pub(crate) external: bool,
+    #[cfg(target_os = "linux")]
+    fallback: Arc<dyn HostCursorSampler>,
+    resolved: Arc<std::sync::OnceLock<ResolvedCursor>>,
+}
+
+struct ResolvedCursor {
+    sampler: Arc<dyn HostCursorSampler>,
+    decision: CursorOwnershipDecision,
+}
+
+impl HostCursor {
+    pub(crate) fn new(
+        source: HostSourceMode,
+        owner: Option<CursorOwner>,
+        sampler: Option<Arc<dyn HostCursorSampler>>,
+    ) -> Self {
+        let requested = owner.unwrap_or(CursorOwner::PicrOverlay);
+        #[cfg(target_os = "linux")]
+        let supplied = sampler.is_some();
+        let sampler = sampler.unwrap_or_else(plugged_in_platform::native_cursor_sampler);
+        let decision = resolve_cursor_ownership(requested, sampler.supports_picr());
+        let cursor = Self {
+            #[cfg(target_os = "linux")]
+            requested: if supplied { decision.owner } else { requested },
+            #[cfg(target_os = "linux")]
+            external: supplied && decision.cursor_separated,
+            #[cfg(target_os = "linux")]
+            fallback: sampler.clone(),
+            resolved: Arc::default(),
+        };
+        if !cfg!(target_os = "linux") || source == HostSourceMode::Synthetic {
+            cursor.resolved.get_or_init(|| ResolvedCursor { sampler, decision });
+        }
+        cursor
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finish_linux(
+        &self,
+        capture: &plugged_in_platform::linux::LinuxScreenCastSession,
+    ) -> CursorOwnershipDecision {
+        self.resolve(capture.cursor_owner(), capture.cursor_sampler())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve(
+        &self,
+        owner: CursorOwner,
+        native: Option<Arc<dyn HostCursorSampler>>,
+    ) -> CursorOwnershipDecision {
+        self.resolved.get_or_init(|| {
+            let sampler = native.unwrap_or_else(|| self.fallback.clone());
+            let decision = resolve_cursor_ownership(owner, sampler.supports_picr());
+            ResolvedCursor { sampler, decision }
+        }).decision
+    }
+
+    pub(crate) fn decision(&self) -> Option<CursorOwnershipDecision> {
+        self.resolved.get().map(|c| c.decision)
+    }
 }
 
 /// Platform-agnostic `PICR` sender over the control session.
@@ -124,8 +179,7 @@ pub(crate) fn resolve_host_cursor(
 ///
 /// `send` returns `false` once the session is closed, which ends the task.
 pub(crate) fn spawn_cursor_sender<F, P>(
-    sampler: Arc<dyn HostCursorSampler>,
-    decision: CursorOwnershipDecision,
+    cursor: HostCursor,
     active_display_id: Arc<AtomicU32>,
     stream_gen: u32,
     mut send: F,
@@ -136,6 +190,15 @@ where
     P: Fn() -> bool + Send + Sync + 'static,
 {
     tokio::spawn(async move {
+        let ResolvedCursor { decision, sampler } = loop {
+            if let Some(resolved) = cursor.resolved.get() {
+                break resolved;
+            }
+            if stopped() {
+                return;
+            }
+            tokio::time::sleep(CURSOR_TICK).await;
+        };
         if decision.owner == CursorOwner::EmbeddedInVideo {
             let pkt = CursorDatagram::embedded_in_video(stream_gen, 1, 1).encode();
             if !send(Bytes::copy_from_slice(&pkt)) {
@@ -198,8 +261,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
     cfg_cursor_owner: Option<CursorOwner>,
     cfg_cursor_sampler: Option<Arc<dyn HostCursorSampler>>,
 ) {
-    let (cursor_sampler, cursor_decision) =
-        resolve_host_cursor(cfg_cursor_owner, cfg_cursor_sampler);
+    let cursor = HostCursor::new(source, cfg_cursor_owner, cfg_cursor_sampler);
     // `0` = primary/default display; the encoder thread stores the virtual display id.
     let active_display_id = Arc::new(AtomicU32::new(0));
     let label_addr = match endpoint_mode {
@@ -432,14 +494,16 @@ pub(crate) async fn run_host_streamer_with_cursor(
         }),
         receiver_video_capability.unwrap_or_default(),
     );
-    if let Some(pkt) = encode_vcfg_datagram(
-        wire_gen,
-        negotiated_preview.width,
-        negotiated_preview.height,
-        negotiated_preview.fps,
-        source == HostSourceMode::Virtual,
-        cursor_decision.cursor_separated,
-    ) {
+    if let Some(decision) = cursor.decision()
+        && let Some(pkt) = encode_vcfg_datagram(
+            wire_gen,
+            negotiated_preview.width,
+            negotiated_preview.height,
+            negotiated_preview.fps,
+            source == HostSourceMode::Virtual,
+            decision.cursor_separated,
+        )
+    {
         let _ = ctrl_session.send_raw_datagram(pkt);
     }
 
@@ -583,8 +647,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
         let cur_stop = Arc::clone(&host_stop);
         let g_stop = Arc::clone(&global_stop);
         spawn_cursor_sender(
-            cursor_sampler,
-            cursor_decision,
+            cursor.clone(),
             Arc::clone(&active_display_id),
             wire_gen,
             move |pkt| cur_ctrl.send_raw_datagram(pkt).is_ok(),
@@ -599,6 +662,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
     let enc_global_stop = Arc::clone(&global_stop);
     let enc_host = Arc::clone(&host);
     let enc_tele = Arc::clone(&telemetry);
+    let enc_cursor = cursor.clone();
     let enc_display_id = Arc::clone(&active_display_id);
 
     let enc_thread = std::thread::Builder::new()
@@ -617,7 +681,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 requested_video_mode,
                 receiver_video_capability,
                 enc_display_id,
-                cursor_decision,
+                enc_cursor,
             );
         });
 
@@ -696,7 +760,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
                         ef.height,
                         negotiated_preview.fps,
                         source == HostSourceMode::Virtual,
-                        cursor_decision.cursor_separated,
+                        cursor.decision().is_some_and(|d| d.cursor_separated),
                     )
                 {
                     let _ = ctrl_session.send_raw_datagram(pkt);
@@ -886,6 +950,119 @@ mod tests {
     use super::*;
     use crate::config::FramePresentation;
     use crate::media_send::MIN_EFFECTIVE_MAX_DGRAM;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_cursor_waits_for_the_portal_and_honours_fallback() {
+        use plugged_in_platform::MockCursorSampler;
+        let cursor = HostCursor::new(HostSourceMode::Display, None, None);
+        assert!(cursor.decision().is_none());
+        assert_eq!(cursor.requested, CursorOwner::PicrOverlay);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = spawn_cursor_sender(
+            cursor.clone(),
+            Arc::default(),
+            9,
+            move |bytes| tx.send(CursorDatagram::decode(&bytes).unwrap()).is_ok(),
+            || false,
+        );
+        tokio::time::sleep(CURSOR_TICK * 2).await;
+        assert!(rx.try_recv().is_err());
+        let decision = cursor.resolve(CursorOwner::EmbeddedInVideo, None);
+        assert!(decision.capture_shows_cursor && !decision.cursor_separated);
+        let packet = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet, CursorDatagram::embedded_in_video(9, 1, 1));
+        task.abort();
+
+        let unsupported = HostCursor::new(
+            HostSourceMode::Virtual,
+            None,
+            Some(Arc::new(MockCursorSampler::unsupported())),
+        );
+        assert_eq!(unsupported.requested, CursorOwner::EmbeddedInVideo);
+        assert!(!unsupported.external);
+        assert!(HostCursor::new(HostSourceMode::Synthetic, None, None).decision().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires approved monitor, PipeWire metadata, and VA-API HEVC"]
+    async fn monitor_cursor_alongside_video() {
+        use plugged_in_media::linux::{LinuxEncoderSource, LinuxVaapiHevcEncoder};
+        use plugged_in_media::{ColorMatrix, EncoderConfig, PixelFormat};
+        use plugged_in_platform::linux::{
+            LinuxScreenCastSession, PendingLinuxScreenCast, ScreenCastMode,
+            has_persisted_screencast_token,
+        };
+
+        assert!(has_persisted_screencast_token());
+        for (warm, owner) in [
+            (false, CursorOwner::PicrOverlay),
+            (true, CursorOwner::PicrOverlay),
+            (false, CursorOwner::EmbeddedInVideo),
+        ] {
+            let cursor = HostCursor::new(HostSourceMode::Display, Some(owner), None);
+            let mut session = if warm {
+                PendingLinuxScreenCast::prestart_stream(cursor.requested, cursor.external)
+                    .expect("prestart")
+                    .finish(None)
+            } else {
+                LinuxScreenCastSession::start_for_stream(
+                    ScreenCastMode::Monitor,
+                    cursor.requested,
+                    cursor.external,
+                    None,
+                )
+            }
+            .expect("restore approved monitor");
+            let decision = cursor.finish_linux(&session);
+            assert_eq!(decision.owner, owner);
+            let source = LinuxEncoderSource::PipeWire {
+                fd: session.take_pipewire_fd().unwrap(),
+                node_id: session.node_id(),
+            };
+            let encoder = LinuxVaapiHevcEncoder::new(
+                EncoderConfig {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    target_bitrate_bps: 20_000_000,
+                    codec: VideoCodec::Hevc,
+                    pixel_format: PixelFormat::Nv12,
+                    matrix: ColorMatrix::Bt709Full,
+                    data_rate_limit_multiplier: None,
+                },
+                source,
+            )
+            .unwrap();
+            let frame = encoder.recv_timeout(Duration::from_secs(5)).expect("frame").unwrap();
+            assert!(frame.is_keyframe);
+            assert!(!session.cursor_failed());
+            assert_eq!(session.cursor_sampler().is_some(), decision.cursor_separated);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let sender = spawn_cursor_sender(
+                cursor,
+                Arc::default(),
+                9,
+                move |bytes| {
+                    tx.send(CursorDatagram::decode(&bytes).unwrap()).unwrap();
+                    false
+                },
+                || false,
+            );
+            let packet = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            sender.await.unwrap();
+            assert_eq!(packet.owner, owner);
+            assert!(owner.enforces_single_owner(decision.capture_shows_cursor, packet.visible));
+            eprintln!("warm={warm} owner={owner:?} visible={}", packet.visible);
+        }
+    }
 
     #[derive(Default)]
     struct DropSink {

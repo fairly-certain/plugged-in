@@ -13,7 +13,7 @@ use plugged_in_media::{
     ColorMatrix, MediaError, PixelFormat, clamp_negotiated_video_mode, now_monotonic_us,
 };
 use plugged_in_media::{EncodedFrame, ReceiverVideoCapability, VideoModeRequest};
-use plugged_in_protocol::CursorOwnershipDecision;
+use crate::host_streamer::HostCursor;
 
 use crate::config::{HostSourceMode, ScreenShareHost};
 use crate::recovery::GenerationFencedAbrGate;
@@ -35,7 +35,7 @@ pub(crate) fn run_blocking_host_encoder(
     requested_video_mode: Option<VideoModeRequest>,
     receiver_video_capability: Option<ReceiverVideoCapability>,
     active_display_id: Arc<AtomicU32>,
-    cursor_decision: CursorOwnershipDecision,
+    cursor: HostCursor,
 ) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut enc_flight_prod = telemetry.create_producer();
@@ -121,7 +121,7 @@ pub(crate) fn run_blocking_host_encoder(
                 pixel_format: PixelFormat::Nv12,
                 matrix: ColorMatrix::Bt709Full,
                 // Single cursor owner: capture draws the cursor only when embedded in video.
-                shows_cursor: cursor_decision.capture_shows_cursor,
+                shows_cursor: cursor.decision().expect("macOS cursor resolved").capture_shows_cursor,
                 queue_depth: 4,
             };
             match MacScreenCapturer::start(cap_cfg, None) {
@@ -323,7 +323,7 @@ pub(crate) fn run_blocking_host_encoder(
 
         // Linux cursor sampling always targets the default display.
         let _ = &active_display_id;
-        let mut _sc_guard: Option<LinuxScreenCastSession> = None;
+        let mut capture: Option<LinuxScreenCastSession> = None;
         let (width, height, enc_source) = if source != HostSourceMode::Synthetic {
             let mode = if source == HostSourceMode::Virtual {
                 ScreenCastMode::Virtual
@@ -332,18 +332,18 @@ pub(crate) fn run_blocking_host_encoder(
             };
             // Single cursor owner: `EMBEDDED` when embedded in video, `HIDDEN`/`METADATA` only
             // when the `PICR` overlay owns the cursor.
-            match LinuxScreenCastSession::start_with_cursor_owner_cancelable(
+            match LinuxScreenCastSession::start_for_stream(
                 mode,
-                cursor_decision.owner,
-                false,
-                cursor_decision.owner.picr_renders_overlay(),
+                cursor.requested,
+                cursor.external,
                 Some(host_stop.as_ref()),
             ) {
                 Ok(mut sc) => {
+                    cursor.finish_linux(&sc);
                     let (sw, sh) = sc.size();
                     let node_id = sc.node_id();
                     if let Some(fd) = sc.take_pipewire_fd() {
-                        _sc_guard = Some(sc);
+                        capture = Some(sc);
                         (sw, sh, LinuxEncoderSource::PipeWire { fd, node_id })
                     } else {
                         host.on_host_state(
@@ -421,6 +421,15 @@ pub(crate) fn run_blocking_host_encoder(
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !host_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
+            if capture.as_ref().is_some_and(LinuxScreenCastSession::cursor_failed) {
+                host.on_host_state(
+                    false,
+                    Some(target_ctrl),
+                    source,
+                    "PipeWire cursor stream stopped".into(),
+                );
+                return;
+            }
             let loop_start = Instant::now();
             let input_seq = last_injected_input_seq.load(Ordering::Acquire);
             let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
@@ -558,7 +567,7 @@ pub(crate) fn run_blocking_host_encoder(
             requested_video_mode,
             receiver_video_capability,
             active_display_id,
-            cursor_decision,
+            cursor,
         );
         host.on_host_state(
             false,

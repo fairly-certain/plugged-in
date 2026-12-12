@@ -241,8 +241,12 @@ impl LinuxVaapiHevcEncoder {
                 // Do NOT insert bare `video/x-raw` caps after `pipewiresrc`, as empty caps features
                 // exclude `memory:DMABuf` negotiation into `vapostproc`.
                 let raw_fd = fd.as_raw_fd();
+                // WirePlumber needs an explicit media type when the cursor stream
+                // is already linked to this portal node.
                 let src = format!(
-                    "pipewiresrc name=pwsrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000"
+                    "pipewiresrc name=pwsrc fd={raw_fd} path={node_id} \
+                     stream-properties=\"props,media.type=(string)Video,media.category=(string)Capture\" \
+                     do-timestamp=true keepalive-time=1000"
                 );
                 (live_pipeline(&src), false, Some(fd))
             }

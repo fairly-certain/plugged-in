@@ -18,6 +18,37 @@ Designed on the **`libghostty` model**: the core library owns zero UI and zero w
 | `plugged-in-uniffi` | Idiomatic Swift (`async/await`) and Kotlin (`coroutines`/`Flow`) control-plane bindings for iOS & Android |
 | `plugged-in-bench` | Two-tier hill-climbing harness: deterministic synthetic loopback/fault-injection sim + real Mac↔Linux hardware latency/wake/video/power runner |
 
+## Separate the pointer from Linux screen video
+
+Build the Linux host with `pkg-config` and the PipeWire development headers
+(`libpipewire-0.3-dev` on Ubuntu). Without the SDK, the default host requests
+a cursor embedded in the video. A viewer needs no new protocol support.
+
+Monitor and virtual captures request cursor metadata when supported. A second
+PipeWire connection reads only metadata from the same authorised portal source.
+The host waits for a valid cursor update before announcing a separate pointer.
+It sends position and visibility through PICR. Viewers draw their standard
+pointer with its own hotspot. Custom bitmap artwork is not transmitted.
+
+If the reader cannot start, the host retries once with an embedded cursor when
+it can restore the same source mode. Missing consent or a failed reader during
+a live stream ends capture. Reconnect or select `CursorOwner::EmbeddedInVideo`
+to keep the compositor's exact pointer artwork. An explicit supported sampler
+uses hidden capture where available.
+
+On an already approved Linux monitor with VA-API HEVC, run these checks from
+the active desktop session. The first checks cold and prewarmed capture, an
+encoded keyframe and the outgoing cursor packet. The second disables PipeWire
+modules in the test process to exercise embedded recovery.
+
+```sh
+PLUGGED_IN_UNATTENDED=1 cargo test -p plugged-in-session --lib monitor_cursor_alongside_video -- --ignored --nocapture
+PLUGGED_IN_UNATTENDED=1 PIPEWIRE_MODULE_DIR=/nonexistent cargo test -p plugged-in-platform --lib unavailable_observer_restores_embedded_monitor -- --ignored
+```
+
+With `GST_DEBUG=GST_CAPS:5`, compare the current caps on `pwsrc:src` for all
+three starts. On a DMA-BUF host, check that each still uses `memory:DMABuf`.
+
 ## Verify hover from decoded pixels on Linux
 
 Use a release build with the default GPU features and a working hardware video

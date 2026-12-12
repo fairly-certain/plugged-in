@@ -13,7 +13,7 @@ use plugged_in_media::{
     clamp_negotiated_video_mode, now_monotonic_us,
 };
 use plugged_in_media::{EncodedFrame, ReceiverVideoCapability};
-use plugged_in_protocol::CursorOwnershipDecision;
+use crate::host_streamer::HostCursor;
 use plugged_in_transport::BulkPressureFeed;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -216,7 +216,7 @@ fn wait_frame_period_or_input_wake(
 /// Dedicated-thread capture + encode loop. Sends `(frame, fec_group, enc_start_us)` so the
 /// async sender can attribute every host stage.
 ///
-/// Capture honours the single cursor owner in `cursor_decision`, and a macOS virtual display
+/// Capture honours the single cursor owner in `cursor`, and a macOS virtual display
 /// publishes its id into `active_display_id` so `PICR` sampling follows the captured display.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_pinned_blocking_encoder(
@@ -229,7 +229,7 @@ pub(super) fn run_pinned_blocking_encoder(
     stop_flag: Arc<AtomicBool>,
     stats: Arc<PinnedHostStats>,
     active_display_id: Arc<AtomicU32>,
-    cursor_decision: CursorOwnershipDecision,
+    cursor: HostCursor,
     bulk_pressure: Option<BulkPressureFeed>,
     initial_bitrate_kbps: u32,
     high_entropy_synthetic: bool,
@@ -375,7 +375,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 pixel_format: PixelFormat::Nv12,
                 matrix: ColorMatrix::Bt709Full,
                 // Single cursor owner: capture draws the cursor only when embedded in video.
-                shows_cursor: cursor_decision.capture_shows_cursor,
+                shows_cursor: cursor.decision().expect("macOS cursor resolved").capture_shows_cursor,
                 queue_depth: 4,
             };
             let cap = MacScreenCapturer::start(cap_cfg, None)
@@ -593,7 +593,7 @@ pub(super) fn run_pinned_blocking_encoder(
 
         // Linux cursor sampling always targets the default display.
         let _ = &active_display_id;
-        let mut _sc_guard: Option<LinuxScreenCastSession> = None;
+        let mut capture: Option<LinuxScreenCastSession> = None;
         let (width, height, enc_source) = if source != HostSourceMode::Synthetic {
             let mode = if source == HostSourceMode::Virtual {
                 ScreenCastMode::Virtual
@@ -609,21 +609,21 @@ pub(super) fn run_pinned_blocking_encoder(
                     .finish(Some(stop_flag.as_ref()))
                     .map_err(|e| format!("Linux ScreenCast failed: {e}"))?
             } else {
-                LinuxScreenCastSession::start_with_cursor_owner_cancelable(
+                LinuxScreenCastSession::start_for_stream(
                     mode,
-                    cursor_decision.owner,
-                    false,
-                    cursor_decision.owner.picr_renders_overlay(),
+                    cursor.requested,
+                    cursor.external,
                     Some(stop_flag.as_ref()),
                 )
                 .map_err(|e| format!("Linux ScreenCast failed: {e}"))?
             };
+            stats.store_cursor_decision(cursor.finish_linux(&sc));
             let (sw, sh) = sc.size();
             let node_id = sc.node_id();
             let fd = sc
                 .take_pipewire_fd()
                 .ok_or_else(|| "Linux ScreenCast missing PipeWire FD".to_owned())?;
-            _sc_guard = Some(sc);
+            capture = Some(sc);
             (sw, sh, LinuxEncoderSource::PipeWire { fd, node_id })
         } else {
             (1920, 1080, LinuxEncoderSource::AppSrcNv12)
@@ -682,6 +682,9 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut desired_abr_kbps: u32 = initial_bitrate_kbps;
 
         while !stop_flag.load(Ordering::Relaxed) {
+            if capture.as_ref().is_some_and(LinuxScreenCastSession::cursor_failed) {
+                return Err("PipeWire cursor stream stopped".into());
+            }
             let loop_start = Instant::now();
             let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
             let mut enc_start_us = now_monotonic_us();
@@ -864,7 +867,7 @@ pub(super) fn run_pinned_blocking_encoder(
             stop_flag,
             stats,
             active_display_id,
-            cursor_decision,
+            cursor,
             bulk_pressure,
             initial_bitrate_kbps,
             high_entropy_synthetic,

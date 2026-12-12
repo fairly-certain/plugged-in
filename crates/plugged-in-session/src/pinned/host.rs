@@ -30,7 +30,7 @@ use super::{
 };
 use crate::binding::{BindLegRole, absorb_post_bind_datagram};
 use crate::config::HostSourceMode;
-use crate::host_streamer::{resolve_host_cursor, spawn_cursor_sender};
+use crate::host_streamer::{HostCursor, spawn_cursor_sender};
 use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_sliced};
 use crate::recovery::{
     FirstPictureRecoveryConfig, GateAckOutcome, GenerationFencedAbrGate, next_stream_generation,
@@ -262,7 +262,7 @@ impl PinnedHostStats {
         self.bulk_completed.store(true, Ordering::Release);
     }
 
-    fn store_cursor_decision(&self, decision: CursorOwnershipDecision) {
+    pub(super) fn store_cursor_decision(&self, decision: CursorOwnershipDecision) {
         self.cursor_owner
             .store(decision.owner as u8, Ordering::Release);
         self.capture_shows_cursor
@@ -1096,12 +1096,9 @@ impl PrestartedMonitorCapture {
             if source != HostSourceMode::Display {
                 return None;
             }
-            let (_, decision) = resolve_host_cursor(cursor_owner, None);
-            let owner = decision.owner;
-            let pending = plugged_in_platform::linux::PendingLinuxScreenCast::start_monitor_if_persisted(
-                owner,
-                false,
-                owner.picr_renders_overlay(),
+            let owner = cursor_owner.unwrap_or(CursorOwner::PicrOverlay);
+            let pending = plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(
+                owner, false,
             )?;
             Some(Self {
                 owner,
@@ -1176,10 +1173,10 @@ async fn run_streamer(
     renderer: Option<SyntheticRenderer>,
 ) -> Result<(), String> {
     plugged_in_media::prewarm_platform_encoder_async();
-    // Resolve the single cursor owner once, before anything else, and publish it.
-    let (cursor_sampler, cursor_decision) =
-        resolve_host_cursor(cfg.cursor_owner, cfg.cursor_sampler.take());
-    cfg.stats.store_cursor_decision(cursor_decision);
+    let cursor = HostCursor::new(cfg.source, cfg.cursor_owner, cfg.cursor_sampler.take());
+    if let Some(decision) = cursor.decision() {
+        cfg.stats.store_cursor_decision(decision);
+    }
     // `0` = primary/default display; the encoder thread stores the virtual display id.
     let active_display_id = Arc::new(AtomicU32::new(0));
     let control_session = cfg.control_session;
@@ -1196,16 +1193,17 @@ async fn run_streamer(
     // (keep `Virtual` and tokenless `Monitor` strictly gated on `first_viewer_activity`).
     #[cfg(target_os = "linux")]
     let prestarted_capture = prestarted_capture
-        .filter(|p| source == HostSourceMode::Display && p.matches_owner(cursor_decision.owner))
+        .filter(|p| {
+            source == HostSourceMode::Display && !cursor.external && p.matches_owner(cursor.requested)
+        })
         .or_else(|| {
             if source == HostSourceMode::Display {
-                plugged_in_platform::linux::PendingLinuxScreenCast::start_monitor_if_persisted(
-                    cursor_decision.owner,
-                    false,
-                    cursor_decision.owner.picr_renders_overlay(),
+                plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(
+                    cursor.requested,
+                    cursor.external,
                 )
                 .map(|pending| PrestartedMonitorCapture {
-                    owner: cursor_decision.owner,
+                    owner: cursor.requested,
                     pending: Some(pending),
                 })
             } else {
@@ -1616,8 +1614,7 @@ async fn run_streamer(
         let cur_stop = Arc::clone(&stop_flag);
         let cur_shutdown_rx = internal_shutdown_rx.clone();
         spawn_cursor_sender(
-            cursor_sampler,
-            cursor_decision,
+            cursor.clone(),
             Arc::clone(&active_display_id),
             wire_gen,
             move |pkt| cur_session.send_raw_datagram(pkt).is_ok(),
@@ -1634,6 +1631,7 @@ async fn run_streamer(
     let enc_tele = telemetry.clone();
     let enc_stop = Arc::clone(&stop_flag);
     let enc_stats = Arc::clone(&stats);
+    let enc_cursor = cursor.clone();
     let enc_display_id = Arc::clone(&active_display_id);
     let enc_bulk_feed = bulk_feed.clone();
     let enc_wan_hooks = super::encoder::EncoderWanHooks::new(
@@ -1654,7 +1652,7 @@ async fn run_streamer(
                 enc_stop,
                 enc_stats,
                 enc_display_id,
-                cursor_decision,
+                enc_cursor,
                 enc_bulk_feed,
                 initial_kbps,
                 high_entropy_synthetic,
@@ -1797,7 +1795,7 @@ async fn run_streamer(
                                 ef.height,
                                 60,
                                 source == HostSourceMode::Virtual,
-                                cursor_decision.cursor_separated,
+                                cursor.decision().is_some_and(|d| d.cursor_separated),
                             )
                         {
                             let _ = control_session.send_raw_datagram(pkt);
