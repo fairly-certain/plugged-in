@@ -237,7 +237,10 @@ pub(super) fn run_pinned_blocking_encoder(
     receiver_video_capability: ReceiverVideoCapability,
     prestarted_capture: Option<super::host::PrestartedMonitorCapture>,
     wan_hooks: EncoderWanHooks,
+    renderer: Option<super::host::SyntheticRenderer>,
 ) -> Result<(), String> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = renderer;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = receiver_video_capability;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -664,7 +667,8 @@ pub(super) fn run_pinned_blocking_encoder(
 
         // Emit real frame #1 directly as the initial IDR instead of dummy frame #0 `prewarm()`.
         let mut idle_detector = IdleDetector::new();
-        let mut fast_test_card = (!is_pipewire && !high_entropy_synthetic)
+        let mut renderer = renderer;
+        let mut fast_test_card = (!is_pipewire && !high_entropy_synthetic && renderer.is_none())
             .then(|| FastTestCardNv12Generator::new(width, height));
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
@@ -694,16 +698,20 @@ pub(super) fn run_pinned_blocking_encoder(
                     // already an IDR with VPS/SPS/PPS; skip redundant `force_keyframe()`.
                     idle_detector.invalidate();
                 }
-                let high_entropy_buf = high_entropy_synthetic.then(|| {
-                    generate_high_entropy_test_card_with_format(
-                        width,
-                        height,
-                        frame_id,
-                        PixelFormat::Nv12,
-                    )
-                    .0
-                });
-                let planes = if let Some(ref yuv) = high_entropy_buf {
+                let generated = if let Some(render) = &mut renderer {
+                    Some(render(width, height, frame_id))
+                } else {
+                    high_entropy_synthetic.then(|| {
+                        generate_high_entropy_test_card_with_format(
+                            width,
+                            height,
+                            frame_id,
+                            PixelFormat::Nv12,
+                        )
+                        .0
+                    })
+                };
+                let planes = if let Some(ref yuv) = generated {
                     yuv.planes()
                 } else {
                     fast_test_card

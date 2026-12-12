@@ -420,6 +420,9 @@ pub struct Scorecard {
     /// Unique-ID hover-to-highlight oracle verdict (present when hover stimuli were sent).
     #[serde(default)]
     pub hover_oracle: Option<HoverOracleReport>,
+    /// This run requires a decoded ID and visible highlight for every sent stimulus.
+    #[serde(default)]
+    pub pixel_hover_required: bool,
     /// Static colour/text fidelity (present when golden-pair `visual_*` tags were traced).
     #[serde(default)]
     pub static_visual: Option<StaticVisualScore>,
@@ -1189,6 +1192,19 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
     // 4b. Unique-ID Hover-to-Highlight Oracle (strictly on viewer monotonic clock).
     let meta = summarize_session_meta(host_events, viewer_events);
     let mut hover_gap_reasons: Vec<String> = Vec::new();
+    let pixel_meta = viewer_events.iter().find(|ev| {
+        ev.role == TraceRole::Viewer && tag_is_true(ev, "pixel_hover_required") == Some(true)
+    });
+    let pixel_hover_required = pixel_meta.is_some();
+    if let Some(ev) = pixel_meta
+        && (hover_stimuli.is_empty()
+            || ev.counters.get("pixel_hover_sent").copied() != Some(hover_stimuli.len() as u64)
+            || viewer_frames.iter().any(|frame| {
+                !matches!(frame.explicit_hover, Some((0, None)) | Some((1.., Some(_))))
+            }))
+    {
+        hover_gap_reasons.push("incomplete pixel hover evidence".to_owned());
+    }
     let hover_oracle = if hover_stimuli.is_empty() {
         None
     } else {
@@ -1218,6 +1234,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
                 continue;
             }
             let obs = match vf.explicit_hover {
+                Some((_, None)) | None if pixel_hover_required => continue,
                 Some(explicit) => explicit,
                 None if vf.last_injected_input_seq > 0
                     && !non_hover_seqs.contains(&vf.last_injected_input_seq) =>
@@ -1237,7 +1254,12 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
                 frame_id: vf.frame_id,
             });
         }
-        Some(oracle.evaluate())
+        let mut report = oracle.evaluate();
+        if pixel_hover_required {
+            report.passes_gate &= report.matched_with_zone == report.stimuli_sent
+                && hover_gap_reasons.is_empty();
+        }
+        Some(report)
     };
 
     // 5. Frame Conservation & Per-Domain Telemetry-Gap Audit.
@@ -1456,6 +1478,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         handshake_ms: meta.handshake_ms,
         time_to_first_frame_ms: meta.time_to_first_frame_ms,
         hover_oracle,
+        pixel_hover_required,
         static_visual: extract_static_visual(host_events, viewer_events),
         motion_cadence,
         env_state: meta.env_state,
@@ -2646,6 +2669,30 @@ mod tests {
         // Untagged traces never fabricate a hover verdict.
         let (host2, viewer2) = make_clean_pair(10, 0.0, 0.0, false, None);
         assert!(analyze_traces(&host2, &viewer2).hover_oracle.is_none());
+    }
+
+    #[test]
+    fn pixel_hover_requires_every_visible_zone_even_with_perfect_echoes() {
+        let (host, mut viewer) = make_clean_pair(60, 0.0, 10_000.0, false, None);
+        tag_hover_stimuli(&mut viewer);
+        viewer[0].tags.insert("pixel_hover_required".into(), "true".into());
+        viewer[0].counters.insert("pixel_hover_sent".into(), 60);
+        let report = |events: &[TraceEvent]| analyze_traces(&host, events).hover_oracle.unwrap();
+        assert_eq!(report(&viewer).matched, 0);
+        for id in 1..=60 {
+            let frame = frame_viewer_mut(&mut viewer, id);
+            frame.tags.insert("observed_stimulus_id".into(), id.to_string());
+            frame.tags.insert("observed_zone".into(), (id % 16).to_string());
+        }
+        assert!(report(&viewer).passes_gate);
+        frame_viewer_mut(&mut viewer, 10).tags.remove("observed_zone");
+        let missing = report(&viewer);
+        assert_eq!(missing.misses, 1);
+        assert!(!missing.p95_censored_by_misses);
+        assert!(!missing.passes_gate);
+        frame_viewer_mut(&mut viewer, 10).tags.insert("observed_zone".into(), "2".into());
+        assert_eq!(report(&viewer).wrong_matches, 1);
+        assert!(!report(&viewer).passes_gate);
     }
 
     #[test]

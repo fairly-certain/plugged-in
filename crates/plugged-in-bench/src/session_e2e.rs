@@ -20,6 +20,8 @@
 //! `plugged-in-bench --no-default-features` cross-compiles cleanly to `aarch64-linux-android`
 //! (Stage M0/M1 headless CLI) with a CPU NV12 readback fallback.
 
+mod pixel_hover;
+
 use std::fs;
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -63,7 +65,7 @@ Usage: plugged-in-bench session-e2e --role <host|viewer|loopback>
   [--peer-control-addr <ip:port>] [--peer-media-addr <ip:port>]
   [--session-id <str>] [--binding-token <32-hex>]
   [--readback-mode <final_frame_only|periodic_golden|off>]
-  [--hover-interval-ms <N>] [--hover-timeout-ms <ms>]
+  [--pixel-hover] [--hover-interval-ms <N>] [--hover-timeout-ms <ms>]
   Concurrent bulk clipboard workload over the VO leg (W3-05, pinned only):
   [--bulk-paste-mib <0..=32>] [--bulk-yielding <on|off>]
   VideoToolbox DataRateLimits headroom sweep (WX-02b):
@@ -207,6 +209,8 @@ pub struct SessionE2eConfig {
     pub binding_token: Option<String>,
     pub readback_mode: ReadbackMode,
     pub hover_interval_ms: u32,
+    /// Require visible hover evidence on Linux synthetic pinned loopback.
+    pub pixel_hover: bool,
     pub hover_timeout_ms: f64,
     /// Concurrent synthetic bulk clipboard workload size in MiB (`0` = off, max 32).
     pub bulk_paste_mib: u32,
@@ -269,6 +273,7 @@ impl SessionE2eConfig {
             binding_token: None,
             readback_mode: ReadbackMode::FinalFrameOnly,
             hover_interval_ms: DEFAULT_HOVER_INTERVAL_MS,
+            pixel_hover: false,
             hover_timeout_ms: oracles::DEFAULT_HOVER_TIMEOUT_MS,
             bulk_paste_mib: 0,
             bulk_yielding: true,
@@ -378,6 +383,7 @@ impl SessionE2eConfig {
                 "--null-decoder" => {
                     cfg.null_decoder = true;
                 }
+                "--pixel-hover" => cfg.pixel_hover = true,
                 "--pinned" => {
                     cfg.pinned = true;
                 }
@@ -549,6 +555,18 @@ impl SessionE2eConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self.pixel_hover
+            && (!cfg!(target_os = "linux")
+                || self.role != SessionRoleMode::Loopback
+                || !self.pinned
+                || self.source != HostSourceMode::Synthetic
+                || self.workload != HOVER_WORKLOAD
+                || self.use_null_decoder()
+                || self.high_entropy_synthetic
+                || self.readback_mode == ReadbackMode::Off)
+        {
+            return Err("--pixel-hover requires Linux --role loopback --pinned --source synthetic --workload hover_to_highlight with a real decoder, readback and no high-entropy override".into());
+        }
         if self.pinned {
             if self.role == SessionRoleMode::Host {
                 for (present, flag) in [
@@ -681,6 +699,7 @@ struct HeadlessSessionSink {
     last_host_status: Mutex<Option<String>>,
     readback_mode: ReadbackMode,
     high_entropy_synthetic: bool,
+    pixel_hover: Option<pixel_hover::Evidence>,
     capture_golden_now: AtomicBool,
     golden_captured: AtomicBool,
     readback_overhead_us: AtomicU64,
@@ -784,6 +803,7 @@ impl HeadlessSessionSink {
             last_host_status: Mutex::new(None),
             readback_mode: ReadbackMode::Off,
             high_entropy_synthetic: false,
+            pixel_hover: None,
             capture_golden_now: AtomicBool::new(false),
             golden_captured: AtomicBool::new(false),
             readback_overhead_us: AtomicU64::new(0),
@@ -928,13 +948,17 @@ impl HeadlessSessionSink {
             .fetch_max(overhead_us, Ordering::Relaxed);
         match rgba {
             Ok(test_rgba) => {
-                let (_, ref_rgba) = if self.high_entropy_synthetic {
-                    generate_high_entropy_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12)
+                let result = if self.pixel_hover.is_some() {
+                    pixel_hover::score(&test_rgba, w, h, frame.frame_id)
                 } else {
-                    generate_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12)
+                    let (_, ref_rgba) = if self.high_entropy_synthetic {
+                        generate_high_entropy_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12)
+                    } else {
+                        generate_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12)
+                    };
+                    oracles::score_static_visual_quality(&ref_rgba, &test_rgba, w, h, frame.frame_id)
                 };
-                match oracles::score_static_visual_quality(&ref_rgba, &test_rgba, w, h, frame.frame_id)
-                {
+                match result {
                     Ok(score) => {
                         if let Ok(mut g) = self.visual_score.lock() {
                             *g = Some(match g.take() {
@@ -959,7 +983,19 @@ impl ScreenShareHost for HeadlessSessionSink {
     fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
         if !is_warmup {
             let n = self.note_frame(frame.width, frame.height);
-            // Steady state never reads pixels back: present immediately.
+            if let Some(evidence) = &self.pixel_hover {
+                let start = Instant::now();
+                let result = self.readback_rgba(frame)
+                    .and_then(|rgba| pixel_hover::observe(&rgba, frame.width, frame.height));
+                self.readback_overhead_us.fetch_max(
+                    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+                match result {
+                    Ok(stamp) => evidence.record(frame.frame_id, stamp),
+                    Err(err) => self.set_readback_error(format!("frame {}: {err}", frame.frame_id)),
+                }
+            }
             self.report_presented(frame.frame_id, now_monotonic_us());
             if self.golden_due(n) {
                 // Stash only; readback + SSIM/PSNR run after the decode loop exits.
@@ -1562,6 +1598,9 @@ fn emit_viewer_session_meta(
             "readback_overhead_us",
             sink.readback_overhead_us.load(Ordering::Relaxed).to_string(),
         );
+    if cfg.pixel_hover {
+        ev = ev.with_tag("pixel_hover_required", "true");
+    }
     if cfg.source == HostSourceMode::Synthetic
         && cfg.readback_mode != ReadbackMode::Off
         && !cfg.use_null_decoder()
@@ -2012,6 +2051,9 @@ pub struct LoopbackRunOutcome {
 
 /// Execute a full local host + viewer loopback session (pinned when `cfg.pinned`).
 pub fn run_loopback(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, String> {
+    if cfg.pixel_hover {
+        cfg.validate()?;
+    }
     if cfg.pinned {
         run_loopback_pinned(cfg)
     } else {
@@ -2026,8 +2068,9 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
     let direction = cfg.direction();
     let bind_ip = cfg.pinned_bind_ip();
 
-    let sink = HeadlessSessionSink::new_viewer(cfg.readback_mode)
+    let mut sink = HeadlessSessionSink::new_viewer(cfg.readback_mode)
         .with_high_entropy_synthetic(cfg.high_entropy_synthetic);
+    sink.pixel_hover = cfg.pixel_hover.then(pixel_hover::Evidence::default);
     #[cfg(feature = "gpu-bench")]
     let sink = if cfg.wants_gpu_readback() { sink.with_gpu(&rt) } else { sink };
     let sink = Arc::new(sink);
@@ -2084,6 +2127,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         let (sid, tok, source) = (session_id.clone(), token.clone(), cfg.source);
         let bulk_workload = cfg.bulk_workload_config();
         let bitrate_kbps = cfg.bitrate_kbps;
+        let pixel_hover = cfg.pixel_hover;
         let high_entropy_synthetic = cfg.high_entropy_synthetic;
         let vt_data_rate_limits_mode = cfg.vt_data_rate_limits_mode;
         let peer_ctrl = (advert.control_node_id, Some(advert.control_addr));
@@ -2101,7 +2145,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
                         PINNED_LOOPBACK_LEG_DEADLINE,
                     )
                     .await?;
-                run_pinned_host_streamer(pinned_host_config(
+                let config = pinned_host_config(
                     cs,
                     ms,
                     source,
@@ -2113,8 +2157,12 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
                     bitrate_kbps,
                     high_entropy_synthetic,
                     vt_data_rate_limits_mode,
-                ))
-                .await
+                );
+                if pixel_hover {
+                    pixel_hover::run_host(config).await
+                } else {
+                    run_pinned_host_streamer(config).await
+                }
             }
             .await;
             host.close();
@@ -2220,7 +2268,13 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
     }
 
     let host_events = analyze::load_trace_jsonl(&host_trace_tmp)?;
-    let viewer_events = analyze::load_trace_jsonl(&viewer_trace_tmp)?;
+    let mut viewer_events = analyze::load_trace_jsonl(&viewer_trace_tmp)?;
+    if let Some(evidence) = &sink.pixel_hover {
+        evidence.attach(&mut viewer_events, phase_value.drive.hover_stimuli)?;
+        if cfg.trace_out.is_some() {
+            pixel_hover::write_trace(&viewer_trace_tmp, &viewer_events)?;
+        }
+    }
     let scorecard = analyze::analyze_traces(&host_events, &viewer_events);
 
     if let Some(ref trace_out) = cfg.trace_out {
@@ -2868,6 +2922,26 @@ mod tests {
 
     fn to_args(slice: &[&str]) -> Vec<String> {
         slice.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn pixel_hover_is_limited_to_real_decode_on_pinned_synthetic_loopback() {
+        let args = ["--role", "loopback", "--pinned", "--pixel-hover", "--workload", HOVER_WORKLOAD];
+        assert_eq!(SessionE2eConfig::parse(&to_args(&args)).is_ok(), cfg!(target_os = "linux"));
+        for extra in [
+            &["--null-decoder"][..],
+            &["--readback-mode", "off"],
+            &["--high-entropy-synthetic"],
+            &["--source", "display"],
+            &["--workload", "motion_60"],
+        ] {
+            let mut invalid = to_args(&args);
+            invalid.extend(to_args(extra));
+            assert!(SessionE2eConfig::parse(&invalid).is_err());
+        }
+        assert!(SessionE2eConfig::parse(&to_args(&[
+            "--role", "loopback", "--pixel-hover", "--workload", HOVER_WORKLOAD,
+        ])).is_err());
     }
 
     #[test]

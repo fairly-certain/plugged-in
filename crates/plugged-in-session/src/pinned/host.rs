@@ -396,6 +396,22 @@ pub struct PinnedHostConfig {
 }
 
 impl PinnedHostConfig {
+    /// Linux benchmark hook. The caller supplies synthetic NV12 pixels for each frame and
+    /// may observe accepted input through a custom in-memory injector.
+    #[cfg(target_os = "linux")]
+    pub async fn run_synthetic_benchmark(
+        self,
+        render: impl FnMut(u32, u32, u32) -> plugged_in_media::Nv12Buffer + Send + 'static,
+    ) -> Result<(), String> {
+        if self.source != HostSourceMode::Synthetic
+            || !self.use_noop_injector
+            || self.high_entropy_synthetic
+        {
+            return Err("benchmark requires synthetic source and no OS injection".into());
+        }
+        run_streamer(self, None, Some(Box::new(render))).await
+    }
+
     /// Rebind the session endpoints (debounced ~75 ms) on network changes from `network`.
     #[must_use]
     pub fn with_network(mut self, network: Arc<NetworkCoordinator>) -> Self {
@@ -1143,10 +1159,21 @@ pub async fn run_pinned_host_streamer(cfg: PinnedHostConfig) -> Result<(), Strin
 /// Variant of [`run_pinned_host_streamer`] that accepts a [`PrestartedMonitorCapture`] initiated
 /// during QUIC handshake/accept so persisted Linux `Display` sessions overlap portal D-Bus setup
 /// with QUIC establishment (`W3-03`).
-#[allow(clippy::too_many_lines)]
 pub async fn run_pinned_host_streamer_prestarted(
+    cfg: PinnedHostConfig,
+    prestarted_capture: Option<PrestartedMonitorCapture>,
+) -> Result<(), String> {
+    run_streamer(cfg, prestarted_capture, None).await
+}
+
+pub(super) type SyntheticRenderer =
+    Box<dyn FnMut(u32, u32, u32) -> plugged_in_media::Nv12Buffer + Send>;
+
+#[allow(clippy::too_many_lines)]
+async fn run_streamer(
     mut cfg: PinnedHostConfig,
     prestarted_capture: Option<PrestartedMonitorCapture>,
+    renderer: Option<SyntheticRenderer>,
 ) -> Result<(), String> {
     plugged_in_media::prewarm_platform_encoder_async();
     // Resolve the single cursor owner once, before anything else, and publish it.
@@ -1635,6 +1662,7 @@ pub async fn run_pinned_host_streamer_prestarted(
                 receiver_video_capability,
                 prestarted_capture,
                 enc_wan_hooks,
+                renderer,
             ) {
                 let _ = err_tx.send(err);
             }

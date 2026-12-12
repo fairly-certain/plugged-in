@@ -18,6 +18,31 @@ Designed on the **`libghostty` model**: the core library owns zero UI and zero w
 | `plugged-in-uniffi` | Idiomatic Swift (`async/await`) and Kotlin (`coroutines`/`Flow`) control-plane bindings for iOS & Android |
 | `plugged-in-bench` | Two-tier hill-climbing harness: deterministic synthetic loopback/fault-injection sim + real Mac↔Linux hardware latency/wake/video/power runner |
 
+## Verify hover from decoded pixels on Linux
+
+Use a release build with the default GPU features and a working hardware video
+decoder. The synthetic host records absolute pointer input in memory. It draws
+the highlighted zone from the received position. No OS input or screen capture
+is needed.
+
+```sh
+set -e
+for direction in viewer-dials-host host-dials-viewer; do
+    target/release/plugged-in-bench session-e2e --role loopback --pinned \
+        --direction "$direction" --source synthetic --workload hover_to_highlight \
+        --pixel-hover --duration-s 5 --hover-interval-ms 250 \
+        --readback-mode periodic_golden --scorecard-out "hover-$direction.json"
+done
+```
+
+In each scorecard, require `pixel_hover_required`, a passing `hover_oracle`,
+equal nonzero `matched_with_zone` and `stimuli_sent`, zero misses and wrong
+matches, and a passing `static_visual.passes_lan_gate`. The viewer reads the
+stimulus ID and checks the highlighted region on every decoded frame. The
+readback mode controls the separate full-image quality checks. Pixel inspection
+adds work on the decode path. These timings describe a headless test and
+cannot establish physical display latency.
+
 ## Sibling Repositories
 
 - [`../plugged-in-desktop`](../plugged-in-desktop) — Standalone native desktop app (Rune) and mobile companion apps
