@@ -66,6 +66,10 @@ jobs:
 
   external-types-nightly:
     name: cargo-check-external-types (nightly)
+    # cargo-check-external-types 0.5.0 requires rustdoc JSON schema 57.
+    # Update the tool and nightly together.
+    env:
+      API_NIGHTLY: nightly-2026-06-15
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 25
@@ -78,7 +82,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
-          toolchain: nightly
+          toolchain: ${{ env.API_NIGHTLY }}
 
       - name: Install native build dependencies (for aws-lc-sys)
         run: |
@@ -86,16 +90,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends mold pkg-config cmake clang libclang-dev
 
       - name: Install cargo-check-external-types
-        run: cargo +nightly install --locked cargo-check-external-types
+        run: cargo "+$API_NIGHTLY" install --locked cargo-check-external-types --version 0.5.0
 
       - name: Offline external-types guard
         run: python3 scripts/check-external-types.py
 
       - name: plugged-in-transport public API
-        run: cargo +nightly check-external-types --manifest-path crates/plugged-in-transport/Cargo.toml
+        run: cargo "+$API_NIGHTLY" check-external-types --manifest-path crates/plugged-in-transport/Cargo.toml
 
       - name: plugged-in-protocol public API
-        run: cargo +nightly check-external-types --manifest-path crates/plugged-in-protocol/Cargo.toml
+        run: cargo "+$API_NIGHTLY" check-external-types --manifest-path crates/plugged-in-protocol/Cargo.toml
 
       - name: plugged-in-core lean public API (--no-default-features)
         run: |
@@ -104,12 +108,13 @@ jobs:
           allowed_external_types = [
               "arc_swap::*",
               "plugged_in_protocol::*",
-              "serde::*",
           ]
           EOF
-          cargo +nightly check-external-types \
+          # In 0.5.0 an empty resolved feature list drops --no-default-features
+          # from the rustdoc invocation. Pass the empty list explicitly.
+          cargo "+$API_NIGHTLY" check-external-types \
             --manifest-path crates/plugged-in-core/Cargo.toml \
-            --no-default-features \
+            --no-default-features --features "" \
             --config "$config"
 
   video:
