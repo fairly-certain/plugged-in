@@ -1025,6 +1025,9 @@ pub struct HoverObservation {
 pub struct HoverOracleReport {
     pub stimuli_sent: u64,
     pub matched: u64,
+    /// Matches that included the expected zone. An echoed sequence alone provides no zone.
+    #[serde(default)]
+    pub matched_with_zone: u64,
     pub misses: u64,
     pub wrong_matches: u64,
     pub stale_rejections: u64,
@@ -1101,6 +1104,7 @@ impl HoverOracle {
     pub fn evaluate(&self) -> HoverOracleReport {
         let timeout_ms = self.timeout_ms;
         let mut matched_dt: BTreeMap<u64, f64> = BTreeMap::new();
+        let mut matched_with_zone = 0u64;
         let mut max_matched_id = 0u64;
         let mut wrong_matches = 0u64;
         let mut stale_rejections = 0u64;
@@ -1137,6 +1141,7 @@ impl HoverOracle {
             }
             let dt_ms = (obs.observed_ts_us - s.sent_ts_us) as f64 / 1_000.0;
             if dt_ms <= timeout_ms {
+                matched_with_zone += u64::from(obs.observed_zone.is_some());
                 matched_dt.insert(s.stimulus_id, dt_ms);
                 max_matched_id = max_matched_id.max(s.stimulus_id);
             }
@@ -1171,6 +1176,7 @@ impl HoverOracle {
         HoverOracleReport {
             stimuli_sent,
             matched,
+            matched_with_zone,
             misses,
             wrong_matches,
             stale_rejections,
@@ -1287,6 +1293,24 @@ pub struct StaticVisualScore {
 }
 
 impl StaticVisualScore {
+    /// Aggregate each metric independently so a higher-PSNR frame cannot hide a bad barcode or SSIM.
+    pub(crate) fn worst_with(&self, other: &Self) -> Self {
+        let mut out = Self {
+            psnr_db: self.psnr_db.min(other.psnr_db),
+            luma_psnr_db: self.luma_psnr_db.min(other.luma_psnr_db),
+            ssim: self.ssim.min(other.ssim),
+            max_chroma_delta: self.max_chroma_delta.max(other.max_chroma_delta),
+            mean_chroma_delta: self.mean_chroma_delta.max(other.mean_chroma_delta),
+            text_region_psnr_db: self.text_region_psnr_db.min(other.text_region_psnr_db),
+            text_region_ssim: self.text_region_ssim.min(other.text_region_ssim),
+            color_bar_max_err: self.color_bar_max_err.max(other.color_bar_max_err),
+            barcode_ok: self.barcode_ok && other.barcode_ok,
+            passes_lan_gate: false,
+        };
+        out.passes_lan_gate = out.lan_gate();
+        out
+    }
+
     /// Recompute [`Self::passes_lan_gate`] from the current fields.
     #[must_use]
     pub fn lan_gate(&self) -> bool {
@@ -2344,6 +2368,7 @@ mod tests {
         // (a) 3% misses: never omitted (max/P99 hit the 250 ms ceiling) but P95 stays uncensored.
         let few = hover_run(100, &[10, 40, 70]);
         assert_eq!((few.stimuli_sent, few.matched, few.misses), (100, 97, 3));
+        assert_eq!(few.matched_with_zone, 97);
         assert!((few.reaction_p50_ms - 20.0).abs() < 1e-9);
         assert!((few.reaction_p95_ms - 20.0).abs() < 1e-9);
         assert!(few.reaction_p99_ms >= DEFAULT_HOVER_TIMEOUT_MS);

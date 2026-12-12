@@ -693,25 +693,13 @@ fn extract_static_visual(host_events: &[TraceEvent], viewer_events: &[TraceEvent
             barcode_ok: ev
                 .tags
                 .get("visual_barcode_ok")
-                .is_none_or(|v| matches!(v.trim(), "true" | "1" | "yes")),
+                .is_some_and(|v| matches!(v.trim(), "true" | "1" | "yes")),
             passes_lan_gate: false,
         };
-        let merged = match worst {
+        worst = Some(match worst {
+            Some(prev) => prev.worst_with(&cur),
             None => cur,
-            Some(w) => StaticVisualScore {
-                psnr_db: w.psnr_db.min(cur.psnr_db),
-                luma_psnr_db: w.luma_psnr_db.min(cur.luma_psnr_db),
-                ssim: w.ssim.min(cur.ssim),
-                max_chroma_delta: w.max_chroma_delta.max(cur.max_chroma_delta),
-                mean_chroma_delta: w.mean_chroma_delta.max(cur.mean_chroma_delta),
-                text_region_psnr_db: w.text_region_psnr_db.min(cur.text_region_psnr_db),
-                text_region_ssim: w.text_region_ssim.min(cur.text_region_ssim),
-                color_bar_max_err: w.color_bar_max_err.max(cur.color_bar_max_err),
-                barcode_ok: w.barcode_ok && cur.barcode_ok,
-                passes_lan_gate: false,
-            },
-        };
-        worst = Some(merged);
+        });
     }
     worst.map(|mut w| {
         w.passes_lan_gate = w.lan_gate();
@@ -1297,6 +1285,13 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
     let viewer_unexp_stats = LatencyStats::from_samples(&viewer_unexplained_ms);
 
     let mut gap_reasons = Vec::new();
+    if viewer_events.iter().any(|e| {
+        tag_is_true(e, "visual_required") == Some(true)
+            && (e.tags.contains_key("readback_error")
+                || extract_static_visual(&[], std::slice::from_ref(e)).is_none())
+    }) {
+        gap_reasons.push("requested synthetic frame readback incomplete".to_owned());
+    }
     if host_sent_active.is_empty() && host_keepalives.is_empty() {
         gap_reasons.push("missing host frames (empty host trace)".to_owned());
     }
@@ -1901,10 +1896,11 @@ pub fn format_scorecard_report(sc: &Scorecard) -> String {
     ));
     if let Some(h) = &sc.hover_oracle {
         out.push_str(&format!(
-            "Hover Oracle:          {} sent={}, matched={}, misses={}, wrong_matches={}, stale_rejected={}\n",
+            "Hover Oracle:          {} sent={}, matched={}, with_zone={}, misses={}, wrong_matches={}, stale_rejected={}\n",
             if h.passes_gate { "PASS" } else { "FAIL" },
             h.stimuli_sent,
             h.matched,
+            h.matched_with_zone,
             h.misses,
             h.wrong_matches,
             h.stale_rejections,
@@ -2120,7 +2116,8 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
         println!("HOVER_GATE: FAIL (wrong matches or P95 censored by misses)");
     }
     let mut failed =
-        scorecard.stuck_keys > 0 || (scorecard.telemetry_gap && !allow_gap) || hover_failed;
+        scorecard.stuck_keys > 0 || (scorecard.telemetry_gap && !allow_gap) || hover_failed
+            || scorecard.static_visual.as_ref().is_some_and(|v| !v.lan_gate());
 
     if let Some(base_str) = baseline_path {
         let raw = fs::read_to_string(base_str)
@@ -2639,6 +2636,7 @@ mod tests {
         let sc = analyze_traces(&host, &viewer);
         let h = sc.hover_oracle.as_ref().expect("hover oracle");
         assert_eq!((h.stimuli_sent, h.matched, h.misses), (60, 60, 0));
+        assert_eq!(h.matched_with_zone, 0);
         assert_eq!((h.wrong_matches, h.stale_rejections), (0, 0));
         assert!((h.reaction_p95_ms - 12.0).abs() < 0.01, "{h:?}");
         assert!(h.passes_gate);
@@ -2747,6 +2745,21 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_readback_requires_complete_evidence_even_with_clean_hover() {
+        let (host, mut viewer) = make_clean_pair(30, 0.0, 10_000.0, false, None);
+        tag_hover_stimuli(&mut viewer);
+        viewer[0].tags.insert("visual_required".into(), "true".into());
+        assert!(analyze_traces(&host, &viewer).telemetry_gap);
+        viewer[0].tags.insert("visual_psnr_db".into(), "39".into());
+        viewer[0].tags.insert("visual_ssim".into(), "0.98".into());
+        assert_eq!(write_pair_and_run_cli("missing-barcode", &host, &viewer), 1);
+        viewer[0].tags.insert("visual_barcode_ok".into(), "true".into());
+        assert_eq!(write_pair_and_run_cli("complete-image", &host, &viewer), 0);
+        viewer[0].tags.insert("readback_error".into(), "partial".into());
+        assert!(analyze_traces(&host, &viewer).telemetry_gap);
+    }
+
+    #[test]
     fn static_visual_and_motion_cadence_are_reported_independently() {
         // (d) Golden-pair tags with blurred text fail static quality; motion still passes.
         let (mut host, viewer) = make_clean_pair(30, 0.0, 10_000.0, false, None);
@@ -2807,7 +2820,8 @@ mod tests {
                 host_total_us: 0,
             })
             .with_tag("visual_psnr_db", "99.99")
-            .with_tag("visual_ssim", "1.0"),
+            .with_tag("visual_ssim", "1.0")
+            .with_tag("visual_barcode_ok", "true"),
         );
         let sc2 = analyze_traces(&host2, &viewer2);
         assert!(sc2.static_visual.as_ref().expect("static").passes_lan_gate);

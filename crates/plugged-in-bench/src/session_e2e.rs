@@ -540,6 +540,10 @@ impl SessionE2eConfig {
         }
 
         cfg.role = role.ok_or_else(|| format!("missing required --role\n{USAGE}"))?;
+        // Only a synthetic source has a matching reference image.
+        if cfg.source != HostSourceMode::Synthetic {
+            cfg.readback_mode = ReadbackMode::Off;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -876,7 +880,7 @@ impl HeadlessSessionSink {
             return Ok(rgba);
         }
         frame
-            .with_nv12_planes(plugged_in_media::nv12_to_rgba_bt709_full)
+            .with_nv12_planes(plugged_in_media::nv12_to_rgba_bt709)
             .map_err(|e| format!("NV12 readback failed: {e}"))
     }
 
@@ -933,11 +937,10 @@ impl HeadlessSessionSink {
                 {
                     Ok(score) => {
                         if let Ok(mut g) = self.visual_score.lock() {
-                            // Keep the worst golden pair (periodic mode captures several).
-                            let replace = g.as_ref().is_none_or(|prev| score.psnr_db < prev.psnr_db);
-                            if replace {
-                                *g = Some(score);
-                            }
+                            *g = Some(match g.take() {
+                                Some(previous) => previous.worst_with(&score),
+                                None => score,
+                            });
                         }
                     }
                     Err(e) => self.set_readback_error(format!("visual scoring failed: {e}")),
@@ -1559,11 +1562,17 @@ fn emit_viewer_session_meta(
             "readback_overhead_us",
             sink.readback_overhead_us.load(Ordering::Relaxed).to_string(),
         );
+    if cfg.source == HostSourceMode::Synthetic
+        && cfg.readback_mode != ReadbackMode::Off
+        && !cfg.use_null_decoder()
+    {
+        ev = ev.with_tag("visual_required", "true");
+    }
     if let Some(v) = sink.visual_score() {
         ev = ev
-            .with_tag("visual_psnr_db", format!("{:.4}", v.psnr_db))
+            .with_tag("visual_psnr_db", v.psnr_db.to_string())
             .with_tag("visual_luma_psnr_db", format!("{:.4}", v.luma_psnr_db))
-            .with_tag("visual_ssim", format!("{:.6}", v.ssim))
+            .with_tag("visual_ssim", v.ssim.to_string())
             .with_tag("visual_max_chroma_delta", format!("{:.4}", v.max_chroma_delta))
             .with_tag("visual_mean_chroma_delta", format!("{:.4}", v.mean_chroma_delta))
             .with_tag("visual_text_psnr_db", format!("{:.4}", v.text_region_psnr_db))
@@ -2804,20 +2813,20 @@ fn run_viewer_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Loopback verdict: fail on a telemetry gap, stuck keys, or a failed hover gate (wrong
-/// matches or `passes_gate == false`), matching `analyze` and `hillclimb-session.py`.
+/// Reject a telemetry gap, stuck keys, failed hover check or failed synthetic image.
 fn loopback_scorecard_failed(scorecard: &Scorecard) -> bool {
     let hover_failed = scorecard
         .hover_oracle
         .as_ref()
         .is_some_and(|h| !h.passes_gate || h.wrong_matches > 0);
     scorecard.telemetry_gap || scorecard.stuck_keys > 0 || hover_failed
+        || scorecard.static_visual.as_ref().is_some_and(|v| !v.lan_gate())
 }
 
 /// CLI entrypoint for `plugged-in-bench session-e2e`.
 ///
-/// Returns `Ok(0)` on PASS, `Ok(1)` on `TELEMETRY_GAP`, `stuck_keys > 0`, or a failed hover
-/// gate (wrong matches or `passes_gate == false`), or `Err(msg)` on usage/IO errors.
+/// Returns `Ok(0)` on PASS, `Ok(1)` on `TELEMETRY_GAP`, `stuck_keys > 0`, or a failed image or hover
+/// gate, or `Err(msg)` on usage/IO errors.
 pub fn run_session_e2e_cli(args: &[String]) -> Result<i32, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
@@ -2908,6 +2917,7 @@ mod tests {
         assert!(host_vdh.viewer_dials_host);
         assert_eq!(host_vdh.direction(), ScreenDialDirection::ViewerDialsHost);
         assert_eq!(host_vdh.source, HostSourceMode::Display);
+        assert_eq!(host_vdh.readback_mode, ReadbackMode::Off);
 
         let viewer_vdh = SessionE2eConfig::parse(&to_args(&[
             "--role",
@@ -3325,6 +3335,27 @@ mod tests {
         assert!(sink.readback_overhead_us.load(Ordering::Relaxed) > 0);
         let stash = sink.golden_stash.lock().expect("stash");
         assert!(stash.periodic.is_empty() && stash.final_frame.is_none());
+    }
+
+    #[test]
+    fn periodic_score_preserves_failures_even_when_psnr_improves() {
+        let good = StaticVisualScore {
+            psnr_db: 38.0, ssim: 0.97, barcode_ok: true, passes_lan_gate: true,
+            ..Default::default()
+        };
+        for bad in [
+            StaticVisualScore { psnr_db: 42., ssim: 0.96, ..good.clone() },
+            StaticVisualScore { psnr_db: 41., barcode_ok: false, ..good.clone() },
+            StaticVisualScore { psnr_db: 37.99999, ..good.clone() },
+        ] {
+            let merged = good.worst_with(&bad);
+            assert_eq!(merged, bad.worst_with(&good));
+            assert!(!merged.passes_lan_gate);
+            assert!(loopback_scorecard_failed(&Scorecard {
+                static_visual: Some(merged), ..Default::default()
+            }));
+        }
+        assert!(good.worst_with(&good).passes_lan_gate);
     }
 
     #[test]
