@@ -3370,9 +3370,11 @@ mod tests {
     }
 
     /// Viewer sink decoding real host pixels: frame dimensions, the synthetic test card's
-    /// per-frame 16-bit barcode (read from the decoded Y plane), and luma diversity.
+    /// per-frame 16-bit barcode and luma diversity, including GPU-only Linux surfaces.
     #[derive(Default)]
     struct PixelSink {
+        #[cfg(target_os = "linux")]
+        renderer: Option<Mutex<plugged_in_wgpu::HeadlessVideoRenderer>>,
         frames: AtomicU64,
         dims: Mutex<(u32, u32)>,
         barcode_ids: Mutex<BTreeSet<u32>>,
@@ -3383,6 +3385,38 @@ mod tests {
     }
 
     impl PixelSink {
+        async fn inspecting_pixels() -> Self {
+            Self {
+                #[cfg(target_os = "linux")]
+                renderer: Some(Mutex::new(
+                    plugged_in_wgpu::HeadlessVideoRenderer::new().await.expect("Vulkan renderer"),
+                )),
+                ..Self::default()
+            }
+        }
+
+        fn inspect(&self, frame: &VideoFrame) -> Result<(Option<u32>, usize), String> {
+            #[cfg(target_os = "linux")]
+            if frame.is_gpu_backed() {
+                let Some(renderer) = &self.renderer else {
+                    return Ok((None, 0));
+                };
+                let mut renderer = renderer.lock().expect("renderer");
+                renderer.render_frame(frame).map_err(|e| e.to_string())?;
+                let rgba = renderer.readback_rgba().map_err(|e| e.to_string())?;
+                return Ok(inspect_samples(frame.width, frame.height, |x, y| {
+                    let i = (y as usize * frame.width as usize + x as usize) * 4;
+                    let rgb = rgba.get(i..i + 3)?;
+                    Some(((54 * u32::from(rgb[0]) + 183 * u32::from(rgb[1])
+                        + 19 * u32::from(rgb[2])) >> 8) as u8)
+                }));
+            }
+            frame.with_nv12_planes(|p| {
+                let wide = format!("{:?}", p.pixel_format) == "P422_10";
+                inspect_luma(p.y_plane, p.y_stride, p.width, p.height, wide)
+            }).map_err(|e| e.to_string())
+        }
+
         fn frames(&self) -> u64 {
             self.frames.load(Ordering::SeqCst)
         }
@@ -3410,6 +3444,14 @@ mod tests {
                 y_plane.get(y as usize * stride + x as usize).copied()
             }
         };
+        inspect_samples(width, height, luma)
+    }
+
+    fn inspect_samples(
+        width: u32,
+        height: u32,
+        luma: impl Fn(u32, u32) -> Option<u8>,
+    ) -> (Option<u32>, usize) {
         // 20-cell barcode band in rows 0..48: [START=1, CAL=0, 16 id bits LSB first, CAL=1, END=0].
         let cells = 20u32;
         let cell_w = width / cells;
@@ -3445,11 +3487,7 @@ mod tests {
             if !is_warmup {
                 self.frames.fetch_add(1, Ordering::SeqCst);
                 *self.dims.lock().expect("dims") = (frame.width, frame.height);
-                let inspected = frame.with_nv12_planes(|p| {
-                    let wide = format!("{:?}", p.pixel_format) == "P422_10";
-                    inspect_luma(p.y_plane, p.y_stride, p.width, p.height, wide)
-                });
-                match inspected {
+                match self.inspect(frame) {
                     Ok((barcode, levels)) => {
                         if let Some(id) = barcode {
                             self.barcode_ids.lock().expect("barcodes").insert(id);
@@ -3461,7 +3499,7 @@ mod tests {
                         .pixel_errors
                         .lock()
                         .expect("errors")
-                        .push(e.to_string()),
+                        .push(e),
                 }
             }
             FramePresentation {
@@ -3799,7 +3837,7 @@ mod tests {
         assert_eq!(viewer_lease.role, "viewer");
         assert_eq!(viewer_lease.session_id, sid);
 
-        let sink = Arc::new(PixelSink::default());
+        let sink = Arc::new(PixelSink::inspecting_pixels().await);
         let cfg = PinnedViewerConfig::from_grant(&n.grant, n.transport).expect("viewer config");
         let handle = spawn_pinned_viewer(cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
 
@@ -3963,7 +4001,7 @@ mod tests {
 
         // Session A streams real decoded pixels; session B binds raw legs with its genuine
         // token (proving none of the attacks above consumed B's single-use slots).
-        let sink_a = Arc::new(PixelSink::default());
+        let sink_a = Arc::new(PixelSink::inspecting_pixels().await);
         let handle_a = spawn_pinned_viewer(
             PinnedViewerConfig::from_grant(&a.grant, a.transport).expect("cfg a"),
             Arc::clone(&sink_a) as Arc<dyn ScreenShareHost>,
@@ -5195,26 +5233,53 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn serve_seat_unix_release_policy_rejects_unsigned_test_peer() {
         // macOS: the ad-hoc `cargo test` binary has no Apple-anchored `ZZZZZ99999` signature.
-        // Linux: the test binary is not an installed trusted client executable.
+        // Linux trusts the server executable itself. Run this exchange from a separate
+        // copy so the test actually supplies an untrusted executable to the policy.
+        #[cfg(target_os = "linux")]
+        if let Some(sock) = std::env::var_os("PI_TEST_UNTRUSTED_SEAT_SOCKET") {
+            assert_rejected(raw_status_exchange(std::path::Path::new(&sock)));
+            return;
+        }
+
+        fn assert_rejected(end: RawEnd) {
+            match end {
+                RawEnd::Closed(bytes) => assert!(bytes.is_empty(), "rejected peer received data"),
+                RawEnd::TimedOut => panic!("rejected peer must be disconnected, not left open"),
+            }
+        }
+
         let release = SeatAuthPolicy::Release {
             team_id: "ZZZZZ99999".into(),
         };
         let seat = serve_seat("auth-rel", release.clone(), |svc| svc);
         assert_eq!(seat.svc.auth_policy(), &release);
 
+        #[cfg(target_os = "linux")]
+        let peer = {
+            let client = seat.dir.join("untrusted-client");
+            std::fs::copy(std::env::current_exe().expect("test path"), &client).expect("copy peer");
+            client
+        };
         for _ in 0..2 {
             let sock = seat.sock.clone();
-            let end = tokio::task::spawn_blocking(move || raw_status_exchange(&sock))
-                .await
-                .expect("raw client");
-            match end {
-                RawEnd::Closed(bytes) => assert!(
-                    bytes.is_empty(),
-                    "rejected peer must receive zero bytes, got {:?}",
-                    String::from_utf8_lossy(&bytes)
-                ),
-                RawEnd::TimedOut => panic!("rejected peer must be disconnected, not left open"),
-            }
+            #[cfg(target_os = "linux")]
+            let peer = peer.clone();
+            tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    let output = std::process::Command::new(peer)
+                        .args(["--exact", "tests::serve_seat_unix_release_policy_rejects_unsigned_test_peer"])
+                        .env("PI_TEST_UNTRUSTED_SEAT_SOCKET", sock)
+                        .output()
+                        .expect("run untrusted peer");
+                    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+                    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+                }
+                #[cfg(not(target_os = "linux"))]
+                assert_rejected(raw_status_exchange(&sock));
+            })
+            .await
+            .expect("raw client");
         }
 
         seat.stop().await;

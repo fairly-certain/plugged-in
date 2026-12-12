@@ -18,5 +18,8 @@ tokio.workspace = true
 [dev-dependencies]
 plugged-in-seat-client = { path = "../plugged-in-seat-client" }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+plugged-in-wgpu = { path = "../plugged-in-wgpu" }
+
 [lints]
 workspace = true
