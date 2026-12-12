@@ -8,7 +8,7 @@ pre/post device telemetry snapshots, pulls paired host + viewer `schema_version:
 traces, runs `plugged-in-bench analyze-trace`, aggregates multi-run medians, diffs against
 a baseline scorecard, optionally records artifacts into `plugged-in-internal/benchmarks/`,
 and exits 0 on PASS or 1 on REGRESSION / TELEMETRY_GAP / stuck_keys > 0 / hover wrong matches
-/ hover P95 censored by misses.
+/ hover P95 censored by misses / failed synthetic image quality.
 
 `session-e2e` runs default to Seat Wire v2 dual-channel (`VO` + `VI`) pinned custody
 (ADR-004, `--pinned`): the viewer and host each print one `PINNED_READY {json}` line with
@@ -1799,6 +1799,7 @@ def aggregate_hover_oracle(scorecards: list[dict[str, Any]]) -> dict[str, Any] |
         "stimuli_sent": int(round(statistics.median(int(h.get("stimuli_sent", 0)) for h in items))),
         "stimuli_sent_total": sum(int(h.get("stimuli_sent", 0)) for h in items),
         "matched": int(round(statistics.median(int(h.get("matched", 0)) for h in items))),
+        "matched_with_zone": round(statistics.median(int(h.get("matched_with_zone", 0)) for h in items)),
         "misses": max(int(h.get("misses", 0)) for h in items),
         "wrong_matches": max(int(h.get("wrong_matches", 0)) for h in items),
         "stale_rejections": max(int(h.get("stale_rejections", 0)) for h in items),
@@ -2196,6 +2197,9 @@ def gate_failures(scorecard: dict[str, Any], allow_gap: bool) -> list[str]:
         reasons.append("HOVER_WRONG_MATCH")
     if bool(hover.get("p95_censored_by_misses")):
         reasons.append("HOVER_P95_CENSORED")
+    visual = scorecard.get("static_visual")
+    if isinstance(visual, dict) and not (visual.get("passes_lan_gate") and visual.get("barcode_ok")):
+        reasons.append("STATIC_VISUAL_FAILED")
     if int(scorecard.get("stuck_keys", 0) or 0) > 0:
         reasons.append("STUCK_KEYS")
     if bool(scorecard.get("telemetry_gap", False)) and not allow_gap:
@@ -2478,6 +2482,7 @@ def run_legacy_session(
 
     listener_proc: subprocess.Popen[str] | None = None
     dialer_proc: subprocess.Popen[str] | None = None
+    timed_out = False
     try:
         listener_proc = spawn_on_node(
             listener_node,
@@ -2503,10 +2508,12 @@ def run_legacy_session(
         try:
             dialer_out, dialer_err = dialer_proc.communicate(timeout=wait_timeout)
         except subprocess.TimeoutExpired:
+            timed_out = True
             dialer_out, dialer_err = terminate_proc(dialer_proc)
         try:
             listener_out, listener_err = listener_proc.communicate(timeout=15.0)
         except subprocess.TimeoutExpired:
+            timed_out = True
             listener_out, listener_err = terminate_proc(listener_proc)
 
         (run_dir / ("host.log" if listener_is_viewer else "viewer.log")).write_text(
@@ -2517,6 +2524,10 @@ def run_legacy_session(
             listener_out + ("\n--- STDERR ---\n" + listener_err if listener_err else ""),
             encoding="utf-8",
         )
+        return not timed_out and dialer_proc.returncode == 0 and listener_proc.returncode == 0
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: legacy session failed in run {run_idx}: {exc}", file=sys.stderr)
+        return False
     finally:
         if dialer_proc is not None and dialer_proc.poll() is None:
             terminate_proc(dialer_proc)
@@ -2528,7 +2539,6 @@ def run_legacy_session(
         cleanup_remote_node(
             viewer_node, adb_bin=adb_bin, adb_serial=adb_serials.get(viewer_node.raw)
         )
-        return True
 
 
 def build_parser() -> argparse.ArgumentParser:
