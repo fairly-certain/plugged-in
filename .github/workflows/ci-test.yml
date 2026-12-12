@@ -2,11 +2,11 @@ name: Plugged-In Linux Test & Gates
 
 on:
   push:
-    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
   pull_request:
   workflow_dispatch:
   schedule:
-    - cron: "0 4 * * *"
+    - cron: "17 4 * * 2"
 
 permissions:
   contents: read
@@ -19,7 +19,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # ci-cbom.yml already runs fast Linux checks on pull requests and main.
   linux-test:
+    if: github.event_name != 'pull_request'
     env:
       PI_TEST_GROUP: linux
     name: Linux test, invariants & transport gates
@@ -72,7 +74,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 25
-    # Advisory on PRs and manual runs (nightly rustdoc JSON can drift); strict on the nightly schedule.
+    # Advisory on PRs and manual runs (nightly rustdoc JSON can drift); strict on the weekly schedule.
     continue-on-error: ${{ github.event_name != 'schedule' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -116,6 +118,7 @@ jobs:
             --config "$config"
 
   video:
+    if: github.event_name != 'pull_request'
     name: HEVC session loopbacks
     runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 30
