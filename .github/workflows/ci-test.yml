@@ -32,7 +32,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
-          toolchain: "1.100.0"
           components: clippy, rustfmt
 
       - uses: ./.github/actions/setup-linux
@@ -80,9 +79,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
-        with:
-          toolchain: ${{ env.API_NIGHTLY }}
+      - name: Install the pinned Rustdoc toolchain
+        run: rustup toolchain install "$API_NIGHTLY" --profile minimal
 
       - name: Install native build dependencies (for aws-lc-sys)
         run: |
@@ -128,8 +126,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
-        with:
-          toolchain: "1.100.0"
       - name: HEVC session tests with all features
         run: bash scripts/test-workspace.sh --all-features
       - name: HEVC session tests with default features
