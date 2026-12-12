@@ -2339,7 +2339,9 @@ mod linux {
     }
 
     async fn scenario_dual_socket_fixed_port() -> Res<String> {
-        const LOAD: Duration = Duration::from_secs(2);
+        // Sample about 1,200 probes so a single scheduling burst in the
+        // nested lab cannot dominate the loss and p99 measurements.
+        const LOAD: Duration = Duration::from_secs(10);
         const BOTTLENECK_MBIT: u32 = 20;
         /// VI offers ~1.8x the bottleneck: 9 KiB frames every 2 ms (~37 Mbit/s).
         const FLOOD_FRAME_BYTES: usize = 9 * 1024;
