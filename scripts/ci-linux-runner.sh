@@ -4,8 +4,13 @@
 set -euo pipefail
 case "${1##*/}" in
   patchbay_roam-*)
-    printf -v command '%q ' "$@"
-    exec vng -r "${LAB_KERNEL:?missing Ubuntu lab kernel}" --cpus 4 -m 4G --exec "$command"
+    # virtme encodes --exec on the kernel command line. The workspace's
+    # libtest filters alone exceed its limit. Keep argv on the shared mount.
+    launcher=$(mktemp "$(dirname "$1")/run-patchbay.XXXXXXXX")
+    trap 'rm -f "$launcher"' EXIT
+    { printf 'exec '; printf '%q ' "$@"; } > "$launcher"
+    printf -v command 'bash %q' "$launcher"
+    timeout --kill-after=15s 3m vng -r "${LAB_KERNEL:?missing Ubuntu lab kernel}" --cpus 4 -m 4G --exec "$command"
     ;;
   *) exec "$@" ;;
 esac
