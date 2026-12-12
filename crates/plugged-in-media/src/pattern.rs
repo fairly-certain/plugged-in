@@ -197,7 +197,10 @@ pub fn generate_test_card_with_format(
 pub struct FastTestCardNv12Generator {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    last_id: u32,
+    caption: [u8; 32],
+    caption_y: usize,
+    glyphs: Nv12Buffer,
     nv12: Nv12Buffer,
 }
 
@@ -234,106 +237,156 @@ impl FastTestCardNv12Generator {
         let sw_y1_even = ((sweep_y1 as usize) + 1).min(h) & !1;
         Self::convert_rgba_rows_to_nv12(&rgba, &mut nv12, w, sw_y0_even, sw_y1_even);
 
+        // Cache caption cells on the same 2x2 chroma grid as the destination.
+        // Each cell is an even width, so adjacent glyphs never share a UV pair.
+        let caption_y = code_y0 + 5 * (10 * scale + 8);
+        let alphabet: String = (' '..='X').collect();
+        let gw = alphabet.len() as u32 * 6 * scale;
+        let gh = (7 * scale + (caption_y & 1) + 1) & !1;
+        let mut pixels = [24, 26, 32, 255].repeat((gw * gh) as usize);
+        draw_text(
+            &mut pixels,
+            gw,
+            gh,
+            0,
+            caption_y & 1,
+            &alphabet,
+            scale,
+            (220, 140, 255),
+        );
         Self {
             width,
             height,
-            rgba,
+            last_id: 0,
+            caption: Self::caption(0),
+            caption_y: caption_y as usize & !1,
+            glyphs: rgba_to_nv12_bt709_full(&pixels, gw, gh),
             nv12,
         }
+    }
+
+    fn caption(frame_id: u32) -> [u8; 32] {
+        use std::io::Write;
+        // Space padding erases the old suffix when the decimal ID shrinks.
+        let mut bytes = [b' '; 32];
+        write!(&mut bytes[..], "{frame_id:05}  1920X1080  BT709").expect("u32 caption fits");
+        bytes
     }
 
     /// Update the dynamic bands for `frame_id` in place and borrow the resulting NV12 planes.
     ///
     /// Output Y and UV planes are byte-identical to `generate_test_card_with_format(w, h, frame_id, Nv12).0`.
     pub fn render(&mut self, frame_id: u32) -> Nv12PlanesRef<'_> {
-        let width = self.width;
-        let height = self.height;
-        let w = width as usize;
-
-        let set_px = |rgba: &mut [u8], x: u32, y: u32, r: u8, g: u8, b: u8| {
-            if x < width && y < height {
-                let off = ((y * width + x) * 4) as usize;
-                rgba[off] = r;
-                rgba[off + 1] = g;
-                rgba[off + 2] = b;
-                rgba[off + 3] = 255;
-            }
-        };
-
-        // Band 1: Top barcode (`0..BARCODE_HEIGHT`).
-        let cell_w = width / BARCODE_CELLS;
-        for cell in 0..BARCODE_CELLS {
-            let bit_on = match cell {
-                0 => true,
-                1 => false,
-                2..=17 => ((frame_id >> (cell - 2)) & 1) != 0,
-                18 => true,
-                _ => false,
-            };
-            let v = if bit_on { 244 } else { 12 };
-            let x0 = cell * cell_w;
-            let x1 = if cell == BARCODE_CELLS - 1 {
-                width
-            } else {
-                (cell + 1) * cell_w
-            };
-            for y in 0..BARCODE_HEIGHT {
-                for x in x0..x1 {
-                    set_px(&mut self.rgba, x, y, v, v, v);
-                }
+        if frame_id == self.last_id {
+            return self.nv12.planes();
+        }
+        let w = self.width as usize;
+        // Even a mixed black/white pair has neutral chroma. Only luma changes.
+        let cell_w = w / BARCODE_CELLS as usize;
+        let mut changed = (frame_id ^ self.last_id) & 0xffff;
+        while changed != 0 {
+            let bit = changed.trailing_zeros();
+            changed &= changed - 1;
+            let x = (bit as usize + 2) * cell_w;
+            let value = if frame_id & (1 << bit) != 0 { 244 } else { 12 };
+            for row in self
+                .nv12
+                .y_plane
+                .chunks_exact_mut(w)
+                .take(BARCODE_HEIGHT as usize)
+            {
+                row[x..x + cell_w].fill(value);
             }
         }
-        Self::convert_rgba_rows_to_nv12(&self.rgba, &mut self.nv12, w, 0, BARCODE_HEIGHT as usize);
 
-        // Band 2: Dynamic `FRAME #NNNNN` text line (idx = 5).
-        let bar_h = (height / 5).max(64);
-        let code_y0 = BARCODE_HEIGHT + bar_h + 24;
-        let scale = if width >= 1280 { 3 } else { 2 };
-        let line5_y0 = code_y0 + 5 * (10 * scale + 8);
-        let line5_y1 = (line5_y0 + 7 * scale + 2).min(height);
-        // Clear line 5 back to `#181A20`, then redraw `FRAME #{frame_id:05}  1920X1080  BT709`.
-        for y in line5_y0..line5_y1 {
-            for x in 0..width {
-                set_px(&mut self.rgba, x, y, 24, 26, 32);
-            }
+        self.update_caption(frame_id);
+        let track = w - 64;
+        let len = (track / 8).max(48);
+        let position = |id: u32| 32 + (id as u64 * 37 % (track - len) as u64) as usize;
+        let old = position(self.last_id);
+        let new = position(frame_id);
+        if old != new {
+            self.paint_sweep(old, old + len, false);
+            self.paint_sweep(new, new + len, true);
         }
-        let caption = format!("FRAME #{frame_id:05}  1920X1080  BT709");
-        draw_text(
-            &mut self.rgba,
-            width,
-            height,
-            32,
-            line5_y0,
-            &caption,
-            scale,
-            (220, 140, 255),
-        );
-        let l5_y0_even = (line5_y0 as usize) & !1;
-        let l5_y1_even = ((line5_y1 as usize) + 1).min(height as usize) & !1;
-        Self::convert_rgba_rows_to_nv12(&self.rgba, &mut self.nv12, w, l5_y0_even, l5_y1_even);
-
-        // Band 3: Bottom moving sweep bar (`sweep_y0..sweep_y1`).
-        let sweep_h = 40;
-        let sweep_y0 = height.saturating_sub(sweep_h + 24);
-        let sweep_y1 = sweep_y0 + sweep_h;
-        for y in sweep_y0..sweep_y1 {
-            for x in 32..(width - 32) {
-                set_px(&mut self.rgba, x, y, 42, 46, 56);
-            }
-        }
-        let track_w = width - 64;
-        let bar_len = (track_w / 8).max(48);
-        let pos = ((frame_id as u64 * 37) % (track_w - bar_len) as u64) as u32;
-        for y in (sweep_y0 + 4)..(sweep_y1 - 4) {
-            for x in (32 + pos)..(32 + pos + bar_len) {
-                set_px(&mut self.rgba, x, y, 64, 210, 255);
-            }
-        }
-        let sw_y0_even = (sweep_y0 as usize) & !1;
-        let sw_y1_even = ((sweep_y1 as usize) + 1).min(height as usize) & !1;
-        Self::convert_rgba_rows_to_nv12(&self.rgba, &mut self.nv12, w, sw_y0_even, sw_y1_even);
-
+        self.last_id = frame_id;
         self.nv12.planes()
+    }
+
+    fn update_caption(&mut self, frame_id: u32) {
+        let caption = Self::caption(frame_id);
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let cell = if w >= 1280 { 18 } else { 12 };
+        let track = h - 64..h - 24;
+        for (i, &ch) in caption.iter().enumerate() {
+            if ch == self.caption[i] {
+                continue;
+            }
+            let x = 32 + ("FRAME #".len() + i) * cell;
+            if x >= w {
+                break;
+            }
+            let src = (ch - b' ') as usize * cell;
+            for dy in (0..self.glyphs.height as usize).step_by(2) {
+                let y = self.caption_y + dy;
+                if y >= h {
+                    break;
+                }
+                // On short cards the track covers part of the text, except in the margin.
+                let skip = if track.contains(&y) {
+                    (w - 32).saturating_sub(x).min(cell)
+                } else {
+                    0
+                };
+                if skip == cell {
+                    continue;
+                }
+                let n = cell.min(w - x) - skip;
+                let dst = y * w + x + skip;
+                let from = dy * self.glyphs.y_stride + src + skip;
+                for offset in 0..2 {
+                    let d = dst + offset * w;
+                    let s = from + offset * self.glyphs.y_stride;
+                    self.nv12.y_plane[d..d + n].copy_from_slice(&self.glyphs.y_plane[s..s + n]);
+                }
+                let d = y / 2 * w + x + skip;
+                let s = dy / 2 * self.glyphs.uv_stride + src + skip;
+                self.nv12.uv_plane[d..d + n].copy_from_slice(&self.glyphs.uv_plane[s..s + n]);
+            }
+        }
+        self.caption = caption;
+    }
+
+    fn paint_sweep(&mut self, start: usize, end: usize, bar: bool) {
+        let w = self.width as usize;
+        let top = self.height as usize - 60;
+        let (y, u, v) = if bar {
+            rgb_to_yuv_bt709_full(64, 210, 255)
+        } else {
+            rgb_to_yuv_bt709_full(42, 46, 56)
+        };
+        for row in self.nv12.y_plane[top * w..(top + 32) * w].chunks_exact_mut(w) {
+            row[start..end].fill(y);
+        }
+        // The reference averages RGB before conversion, truncating fractional channels.
+        let (_, mu, mv) = rgb_to_yuv_bt709_full(53, 128, 155);
+        let left = start & !1;
+        let right = (end + 1) & !1;
+        let uv = &mut self.nv12.uv_plane[top / 2 * w..(top / 2 + 16) * w];
+        let (first, rest) = uv.split_at_mut(w);
+        for pair in first[left..right].as_chunks_mut::<2>().0 {
+            *pair = [u, v];
+        }
+        if bar && start != left {
+            first[left..left + 2].copy_from_slice(&[mu, mv]);
+        }
+        if bar && end != right {
+            first[right - 2..right].copy_from_slice(&[mu, mv]);
+        }
+        for row in rest.chunks_exact_mut(w) {
+            row[left..right].copy_from_slice(&first[left..right]);
+        }
     }
 
     fn convert_rgba_rows_to_nv12(
@@ -876,15 +929,44 @@ mod tests {
 
     #[test]
     fn fast_test_card_nv12_generator_is_byte_identical_to_reference() {
-        for &(w, h) in &[(640u32, 360u32), (1920, 1080)] {
+        for &(w, h) in &[
+            (320u32, 240u32),
+            (342, 340),
+            (458, 378),
+            (640, 360),
+            (1282, 546),
+            (1920, 1080),
+        ] {
             let mut generator = FastTestCardNv12Generator::new(w, h);
-            for &fid in &[1u32, 2, 42, 0xA53C, 65_535] {
+            for &fid in &[
+                0u32,
+                1,
+                2,
+                42,
+                42,
+                0xA53C,
+                65_535,
+                65_536,
+                99_999,
+                100_000,
+                u32::MAX,
+                1,
+                0,
+            ] {
                 let fast = generator.render(fid);
                 let (ref_nv12, _) = generate_test_card_with_format(w, h, fid, PixelFormat::Nv12);
                 assert_eq!(fast.y_stride, ref_nv12.y_stride);
                 assert_eq!(fast.uv_stride, ref_nv12.uv_stride);
-                assert_eq!(fast.y_plane, ref_nv12.y_plane.as_slice(), "Y mismatch at {w}x{h} f#{fid}");
-                assert_eq!(fast.uv_plane, ref_nv12.uv_plane.as_slice(), "UV mismatch at {w}x{h} f#{fid}");
+                assert_eq!(
+                    fast.y_plane,
+                    ref_nv12.y_plane.as_slice(),
+                    "Y mismatch at {w}x{h} f#{fid}"
+                );
+                assert_eq!(
+                    fast.uv_plane,
+                    ref_nv12.uv_plane.as_slice(),
+                    "UV mismatch at {w}x{h} f#{fid}"
+                );
             }
         }
     }
