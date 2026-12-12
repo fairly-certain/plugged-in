@@ -20,6 +20,7 @@ use plugged_in_protocol::CursorOwner;
 
 static PORTAL_CAPS: OnceLock<(SourceType, CursorMode)> = OnceLock::new();
 
+use super::cursor::Observer;
 use crate::cursor::{LinuxPortalCursorChoice, select_linux_portal_cursor_mode};
 use crate::traits::PlatformError;
 
@@ -44,8 +45,8 @@ fn screencast_token_filename_for(mode: ScreenCastMode) -> &'static str {
 /// Map an `ashpd` error to a [`crate::portal_token::PortalFailure`]: only explicit portal
 /// `Response` codes (`1` cancelled / `2` other) count as denial; everything else is transient.
 pub(crate) fn classify_portal_error(e: &ashpd::Error) -> crate::portal_token::PortalFailure {
-    use ashpd::desktop::ResponseError;
     use crate::portal_token::PortalFailure;
+    use ashpd::desktop::ResponseError;
     match e {
         ashpd::Error::Response(ResponseError::Cancelled) => PortalFailure::ResponseCode(1),
         ashpd::Error::Response(ResponseError::Other) => PortalFailure::ResponseCode(2),
@@ -85,6 +86,7 @@ pub struct PipeWireStreamInfo {
 /// until [`LinuxScreenCastSession`] drops.
 pub struct LinuxScreenCastSession {
     pipewire_fd: Option<OwnedFd>,
+    observer: Option<Observer>,
     node_id: u32,
     width: u32,
     height: u32,
@@ -147,18 +149,40 @@ impl LinuxScreenCastSession {
         has_external_sampler: bool,
         stop_flag: Option<&AtomicBool>,
     ) -> Result<Self, PlatformError> {
+        Self::start_inner(
+            mode,
+            CursorPolicy {
+                requested,
+                has_metadata_consumer,
+                has_external_sampler,
+                native: false,
+            },
+            stop_flag,
+        )
+    }
+
+    /// Manage a native observer only for real streams without an external sampler.
+    pub fn start_for_stream(
+        mode: ScreenCastMode,
+        requested: CursorOwner,
+        external: bool,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Self, PlatformError> {
+        Self::start_inner(mode, CursorPolicy::stream(requested, external), stop)
+    }
+
+    fn start_inner(
+        mode: ScreenCastMode,
+        cursor_policy: CursorPolicy,
+        stop_flag: Option<&AtomicBool>,
+    ) -> Result<Self, PlatformError> {
         if stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(PlatformError::Unavailable(
                 "ScreenCast portal setup cancelled before start".into(),
             ));
         }
 
-        let cursor_policy = CursorPolicy {
-            requested,
-            has_metadata_consumer,
-            has_external_sampler,
-        };
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<PipeWireStreamInfo, PlatformError>>();
+        let (ready_tx, ready_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
 
         let handle = thread::Builder::new()
@@ -168,7 +192,12 @@ impl LinuxScreenCastSession {
                     .enable_all()
                     .build()
                     .expect("screencast current_thread rt");
-                rt.block_on(run_screencast_session(mode, cursor_policy, ready_tx, stop_rx));
+                rt.block_on(run_screencast_session(
+                    mode,
+                    cursor_policy,
+                    ready_tx,
+                    stop_rx,
+                ));
             })
             .map_err(PlatformError::Io)?;
 
@@ -215,7 +244,9 @@ impl LinuxScreenCastSession {
             }
         };
 
-        Ok(Self {
+        let (info, cursor_fd) = info;
+        let mut capture = Self {
+            observer: None,
             pipewire_fd: Some(info.pipewire_fd),
             node_id: info.node_id,
             width: info.width,
@@ -225,7 +256,37 @@ impl LinuxScreenCastSession {
             cursor_owner: info.cursor_owner,
             stop_tx: Some(stop_tx),
             handle: Some(handle),
-        })
+        };
+        if cursor_policy.native && info.cursor_metadata {
+            capture.observer =
+                cursor_fd.and_then(|fd| Observer::start(fd, info.node_id, stop_flag));
+            if capture.observer.is_none() {
+                // A failed consumer must never leave the viewer with cursorless video.
+                // Release the previous session before using its rotated restore token.
+                drop(capture);
+                if !has_persisted_screencast_token_for(mode) {
+                    return Err(PlatformError::Unavailable(
+                        "PipeWire cursor unavailable without a restore token".into(),
+                    ));
+                }
+                return Self::start_for_stream(
+                    mode,
+                    CursorOwner::EmbeddedInVideo,
+                    false,
+                    stop_flag,
+                );
+            }
+        }
+        Ok(capture)
+    }
+
+    /// The sampler never owns the portal or its worker.
+    pub fn cursor_sampler(&self) -> Option<Arc<dyn crate::HostCursorSampler>> {
+        self.observer.as_ref().map(|o| o.sampler.clone())
+    }
+
+    pub fn cursor_failed(&self) -> bool {
+        self.observer.as_ref().is_some_and(Observer::failed)
     }
 
     /// Take ownership of the PipeWire remote `OwnedFd` to hand to `LinuxVaapiHevcEncoder`.
@@ -280,6 +341,19 @@ impl PendingLinuxScreenCast {
         has_metadata_consumer: bool,
         has_external_sampler: bool,
     ) -> Option<Self> {
+        Self::prestart(CursorPolicy {
+            requested,
+            has_metadata_consumer,
+            has_external_sampler,
+            native: false,
+        })
+    }
+
+    pub fn prestart_stream(requested: CursorOwner, external: bool) -> Option<Self> {
+        Self::prestart(CursorPolicy::stream(requested, external))
+    }
+
+    fn prestart(policy: CursorPolicy) -> Option<Self> {
         if !has_persisted_screencast_token_for(ScreenCastMode::Monitor) {
             return None;
         }
@@ -288,11 +362,9 @@ impl PendingLinuxScreenCast {
         let handle = thread::Builder::new()
             .name("plugged-in-screencast-prestart".into())
             .spawn(move || {
-                LinuxScreenCastSession::start_with_cursor_owner_cancelable(
+                LinuxScreenCastSession::start_inner(
                     ScreenCastMode::Monitor,
-                    requested,
-                    has_metadata_consumer,
-                    has_external_sampler,
+                    policy,
                     Some(thread_stop.as_ref()),
                 )
             })
@@ -354,10 +426,24 @@ struct CursorPolicy {
     requested: CursorOwner,
     has_metadata_consumer: bool,
     has_external_sampler: bool,
+    native: bool,
+}
+
+impl CursorPolicy {
+    fn stream(requested: CursorOwner, external: bool) -> Self {
+        let native = cfg!(pipewire_cursor) && !external && requested.picr_renders_overlay();
+        Self {
+            requested,
+            has_metadata_consumer: native,
+            has_external_sampler: external,
+            native,
+        }
+    }
 }
 
 impl Drop for LinuxScreenCastSession {
     fn drop(&mut self) {
+        drop(self.observer.take());
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
@@ -374,7 +460,7 @@ async fn screencast_portal() -> Result<Screencast, ashpd::Error> {
 async fn run_screencast_session(
     mode: ScreenCastMode,
     cursor_policy: CursorPolicy,
-    ready_tx: mpsc::Sender<Result<PipeWireStreamInfo, PlatformError>>,
+    ready_tx: mpsc::Sender<Result<(PipeWireStreamInfo, Option<OwnedFd>), PlatformError>>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     let init_session = async {
@@ -413,8 +499,10 @@ async fn run_screencast_session(
             (sources, cursors, session)
         } else {
             // Cold Virtual path: validate `SourceType::VIRTUAL` before opening a portal session.
-            let (src_res, cur_res) =
-                tokio::join!(portal.available_source_types(), portal.available_cursor_modes());
+            let (src_res, cur_res) = tokio::join!(
+                portal.available_source_types(),
+                portal.available_cursor_modes()
+            );
             let sources = src_res.unwrap_or(SourceType::MONITOR);
             let cursors = cur_res.unwrap_or(CursorMode::HIDDEN | CursorMode::EMBEDDED);
             let _ = PORTAL_CAPS.set((sources, cursors));
@@ -453,13 +541,25 @@ async fn run_screencast_session(
             cursor_policy.has_metadata_consumer,
             cursor_policy.has_external_sampler,
         );
+        if choice == LinuxPortalCursorChoice::Hidden && !cursor_policy.has_external_sampler {
+            return Err(PlatformError::Unavailable(
+                "ScreenCast cannot provide an embedded or separate cursor".into(),
+            ));
+        }
         let cursor_mode = match choice {
             LinuxPortalCursorChoice::Metadata => CursorMode::METADATA,
             LinuxPortalCursorChoice::Hidden => CursorMode::HIDDEN,
             LinuxPortalCursorChoice::Embedded => CursorMode::EMBEDDED,
         };
 
-        Ok((portal, session, requested_source, cursor_mode, cursor_owner, cursor_metadata))
+        Ok((
+            portal,
+            session,
+            requested_source,
+            cursor_mode,
+            cursor_owner,
+            cursor_metadata,
+        ))
     };
 
     let init_res = tokio::select! {
@@ -506,7 +606,10 @@ async fn run_screencast_session(
             .await
             .map_err(|e| PlatformError::Unavailable(format!("Screencast select_sources: {e}")))?;
 
-        let started = match portal.start(&session, None, StartCastOptions::default()).await {
+        let started = match portal
+            .start(&session, None, StartCastOptions::default())
+            .await
+        {
             Ok(req) => match req.response() {
                 Ok(resp) => resp,
                 Err(e) => {
@@ -550,7 +653,12 @@ async fn run_screencast_session(
         let node_id = stream.pipe_wire_node_id();
         let (width, height) = stream
             .size()
-            .map(|(w, h)| (((w.max(2) as u32) & !1).max(2), ((h.max(2) as u32) & !1).max(2)))
+            .map(|(w, h)| {
+                (
+                    ((w.max(2) as u32) & !1).max(2),
+                    ((h.max(2) as u32) & !1).max(2),
+                )
+            })
             .unwrap_or((1920, 1080));
 
         let pipewire_fd = portal
@@ -560,15 +668,31 @@ async fn run_screencast_session(
                 PlatformError::Unavailable(format!("Screencast open_pipe_wire_remote: {e}"))
             })?;
 
-        Ok(PipeWireStreamInfo {
-            pipewire_fd,
-            node_id,
-            width,
-            height,
-            mode,
-            cursor_metadata,
-            cursor_owner,
-        })
+        // Open a second *connection* through the same authorised session. A dup
+        // of pipewire_fd would let two protocol readers race on one socket.
+        let cursor_fd = if cursor_metadata && cursor_policy.native {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                portal.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default()),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
+        Ok((
+            PipeWireStreamInfo {
+                pipewire_fd,
+                node_id,
+                width,
+                height,
+                mode,
+                cursor_metadata,
+                cursor_owner,
+            },
+            cursor_fd,
+        ))
     };
 
     let setup_res = tokio::select! {
@@ -598,6 +722,59 @@ async fn run_screencast_session(
 #[cfg(test)]
 mod portal_tests {
     use super::*;
+
+    #[test]
+    fn managed_cursor_needs_a_consumer_and_stops_before_portal_access() {
+        let native = CursorPolicy::stream(CursorOwner::PicrOverlay, false);
+        assert_eq!(native.has_metadata_consumer, cfg!(pipewire_cursor));
+        assert_eq!(native.native, native.has_metadata_consumer);
+        let external = CursorPolicy::stream(CursorOwner::PicrOverlay, true);
+        assert!(external.has_external_sampler && !external.native);
+        let embedded = CursorPolicy::stream(CursorOwner::EmbeddedInVideo, false);
+        assert!(!embedded.has_metadata_consumer && !embedded.has_external_sampler);
+        for mode in [ScreenCastMode::Monitor, ScreenCastMode::Virtual] {
+            let stop = AtomicBool::new(true);
+            let result = LinuxScreenCastSession::start_for_stream(
+                mode,
+                CursorOwner::PicrOverlay,
+                false,
+                Some(&stop),
+            );
+            assert!(
+                matches!(result, Err(PlatformError::Unavailable(msg)) if msg.contains("cancelled"))
+            );
+        }
+    }
+
+    #[cfg(pipewire_cursor)]
+    #[test]
+    #[ignore = "requires approved monitor and PIPEWIRE_MODULE_DIR=/nonexistent"]
+    fn unavailable_observer_restores_embedded_monitor() {
+        assert_eq!(
+            std::env::var("PIPEWIRE_MODULE_DIR").as_deref(),
+            Ok("/nonexistent")
+        );
+        assert!(has_persisted_screencast_token());
+        for warm in [false, true] {
+            let owner = CursorOwner::PicrOverlay;
+            let session = if warm {
+                PendingLinuxScreenCast::prestart_stream(owner, false)
+                    .unwrap()
+                    .finish(None)
+            } else {
+                LinuxScreenCastSession::start_for_stream(
+                    ScreenCastMode::Monitor,
+                    owner,
+                    false,
+                    None,
+                )
+            }
+            .unwrap();
+            assert_eq!(session.cursor_owner(), CursorOwner::EmbeddedInVideo);
+            assert!(!session.has_cursor_metadata());
+            assert!(session.cursor_sampler().is_none());
+        }
+    }
 
     /// Exercise the real session bus without requesting capture or reading any pixels.
     #[test]

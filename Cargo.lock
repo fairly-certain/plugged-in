@@ -2649,9 +2649,11 @@ name = "plugged-in-platform"
 version = "0.2.0"
 dependencies = [
  "ashpd",
+ "cc",
  "futures-util",
  "libc",
  "objc2",
+ "pkg-config",
  "plugged-in-protocol",
  "reis",
  "rtrb",

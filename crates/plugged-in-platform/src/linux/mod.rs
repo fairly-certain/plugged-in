@@ -2,6 +2,7 @@
 
 pub mod capture;
 pub mod clipboard;
+mod cursor;
 pub mod display_mode;
 pub mod driver;
 pub mod power;
