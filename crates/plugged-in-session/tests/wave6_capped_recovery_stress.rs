@@ -427,11 +427,39 @@ async fn capped_recovery_clamps_relayed_media_and_lifts_instantly_on_direct() {
         "wave6 available_parallelism={:?}",
         std::thread::available_parallelism()
     );
-    run_masked_host("scr-w6-control", CarrierTier::IrohDirect).await;
-    run_masked_host("scr-w6-capped", RELAY).await;
+    run_masked_host("scr-w6-control", Trial::Control).await;
+    run_masked_host("scr-w6-capped", Trial::Recovery).await;
 }
 
-async fn run_masked_host(sid: &str, initial: CarrierTier) {
+enum Trial {
+    Control,
+    Recovery,
+    PhaseSweep,
+    #[cfg(target_os = "linux")]
+    Frozen,
+}
+
+/// Exercise different positions in the 33 ms relay interval without changing
+/// the actual network. Run alone on an encoder host with --ignored --nocapture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "hardware encoder timing comparison, uses masked tiers on loopback"]
+async fn relay_lift_phase_sweep() {
+    run_masked_host("scr-w6-phases", Trial::PhaseSweep).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_lift_refreshes_an_unchanged_source() {
+    run_masked_host("scr-w6-static", Trial::Frozen).await;
+}
+
+async fn run_masked_host(sid: &str, trial: Trial) {
+    let (initial, frozen) = match trial {
+        Trial::Control => (CarrierTier::IrohDirect, false),
+        Trial::Recovery | Trial::PhaseSweep => (RELAY, false),
+        #[cfg(target_os = "linux")]
+        Trial::Frozen => (RELAY, true),
+    };
     let rig = bound_legs(sid).await;
     let stress = StressController::new_shared();
     stress.arm(NetemFaultConfig {
@@ -459,7 +487,26 @@ async fn run_masked_host(sid: &str, initial: CarrierTier) {
         Some(bulk),
     );
     cfg.relay_clamp = Some(Arc::clone(&governor));
-    let host = tokio::spawn(run_pinned_host_streamer(cfg));
+    let host = tokio::spawn(async move {
+        #[cfg(target_os = "linux")]
+        if frozen {
+            return cfg
+                .run_synthetic_benchmark(|w, h, id| {
+                    // Stop changing at frame five. Every subsequent encode
+                    // must be a refresh, never a new content hash.
+                    let mut card = plugged_in_media::Nv12Buffer::new(
+                        w,
+                        h,
+                        plugged_in_media::ColorMatrix::Bt709Full,
+                    );
+                    card.y_plane.fill(32 + id.min(5) as u8);
+                    card.uv_plane.fill(128);
+                    card
+                })
+                .await;
+        }
+        run_pinned_host_streamer(cfg).await
+    });
     let stop = Arc::new(AtomicBool::new(false));
     let pump = spawn_viewer_pump(&rig, Arc::clone(&stop));
 
@@ -468,7 +515,27 @@ async fn run_masked_host(sid: &str, initial: CarrierTier) {
         "host must stream with initial tier {initial:?}"
     );
     assert_eq!(stats.carrier_tier(), initial);
-    if initial == RELAY {
+    if matches!(trial, Trial::PhaseSweep) {
+        sweep_lift_offsets(&stats, &governor, &hub, &stress).await;
+    } else if frozen {
+        let requested = now_monotonic_us();
+        stress.arm(NetemFaultConfig {
+            mask_tier: Some(CarrierTier::IrohDirect),
+            ..NetemFaultConfig::default()
+        });
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                !stats.is_relayed_low_bandwidth()
+                    && hub.flight_recorder().to_trace_events("").iter().any(|e| {
+                        matches!(e.event, TraceEventKind::FrameHost {
+                            is_keyframe: true, source_pts_us, ..
+                        } if source_pts_us > requested)
+                    })
+            })
+            .await,
+            "idle detection suppressed the requested recovery keyframe"
+        );
+    } else if initial == RELAY {
         check_recovery(&stats, &governor, &hub, &stress).await;
     } else {
         fps_over(
@@ -491,6 +558,87 @@ async fn run_masked_host(sid: &str, initial: CarrierTier) {
     }
     if initial == CarrierTier::IrohDirect {
         report_source_cost(stats.width(), stats.height());
+    }
+}
+
+async fn sweep_lift_offsets(
+    stats: &PinnedHostStats,
+    governor: &RelayClampGovernor,
+    hub: &TelemetryHub,
+    stress: &StressController,
+) {
+    let mask = |tier| {
+        stress.arm(NetemFaultConfig {
+            mask_tier: Some(tier),
+            ..NetemFaultConfig::default()
+        });
+    };
+    for (index, delay_ms) in [0, 16, 8, 24, 4, 20, 12, 28].into_iter().enumerate() {
+        if index != 0 {
+            mask(RELAY);
+        }
+        let settle = stats.frames_sent() + 6;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !stats.is_relayed_low_bandwidth() || stats.frames_sent() < settle {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("relay must resume before each lift");
+        if delay_ms != 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        let requested = now_monotonic_us();
+        mask(CarrierTier::IrohDirect);
+        // Start at the request, never at the end of a polling interval. The
+        // observed lift is an upper bound and is reported separately.
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while stats.is_relayed_low_bandwidth() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("clamp must lift");
+        let observed = now_monotonic_us();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut previous = None;
+        let mut fresh = None;
+        let mut keyframe = None;
+        let mut buffered = 0;
+        for event in hub.flight_recorder().to_trace_events("") {
+            let TraceEventKind::FrameHost {
+                source_pts_us,
+                is_keyframe,
+                ..
+            } = event.event
+            else {
+                continue;
+            };
+            if event.ts_us < requested {
+                previous = Some(event.ts_us);
+            } else if source_pts_us <= requested {
+                buffered += 1;
+            } else {
+                assert!(source_pts_us <= event.ts_us);
+                fresh.get_or_insert(event.ts_us);
+                if is_keyframe {
+                    keyframe.get_or_insert(event.ts_us);
+                }
+            }
+        }
+        let prev = previous.expect("missing relay send");
+        let first = fresh.expect("no new source frame after lift");
+        let idr = keyframe.expect("no fresh recovery keyframe after lift");
+        eprintln!(
+            "wave6 lift offset_ms={delay_ms} since_prev_us={} observed_us={} fresh_us={} keyframe_us={} gap_us={} buffered={buffered}",
+            requested - prev,
+            observed - requested,
+            first - requested,
+            idr - requested,
+            first - prev
+        );
+        assert_eq!(governor.transitions(), 2 * (index as u64 + 1));
+        assert_eq!(governor.carrier_tier(), CarrierTier::IrohDirect);
     }
 }
 
