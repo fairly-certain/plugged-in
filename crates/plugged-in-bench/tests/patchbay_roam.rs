@@ -111,8 +111,8 @@ mod linux {
     const TICK_120HZ: Duration = Duration::from_micros(8_333);
     /// Focus epoch stamped on every input event.
     const INPUT_EPOCH: u32 = 1;
-    /// `SessionRole::Media` QUIC datagram send queue (invariant 1).
-    const VI_DATAGRAM_QUEUE: usize = 48 * 1024;
+    /// This lab binds and connects with DirectLan. The 48 KiB queue is for Tailscale.
+    const LAN_VI_DATAGRAM_QUEUE: usize = 128 * 1024;
     /// `SessionRole::Input` QUIC datagram send queue (invariant 1).
     const VO_DATAGRAM_QUEUE: usize = 1024 * 1024;
     /// QUIC base UDP payload (`initial_mtu`) that black-hole detection falls back to.
@@ -2352,7 +2352,8 @@ mod linux {
             pair.vi_listener.datagram_send_buffer_space(),
         );
         ensure!(
-            vi_queue <= VI_DATAGRAM_QUEUE && vo_queue >= VO_DATAGRAM_QUEUE / 2,
+            (LAN_VI_DATAGRAM_QUEUE / 2..=LAN_VI_DATAGRAM_QUEUE).contains(&vi_queue)
+                && vo_queue >= VO_DATAGRAM_QUEUE / 2,
             "QUIC datagram queues must follow the roles (VO {vo_queue} B, VI {vi_queue} B)"
         );
 
