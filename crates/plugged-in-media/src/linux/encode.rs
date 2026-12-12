@@ -590,9 +590,12 @@ impl LinuxVaapiHevcEncoder {
         };
         let w = self.width as usize;
         let h = self.height as usize;
-        let y_bytes = w * h;
+        // GStreamer uses four-byte row alignment for both NV12 planes without
+        // GstVideoMeta. A valid even width (e.g. 1918) may still need padding.
+        let stride = w.next_multiple_of(4);
+        let y_bytes = stride * h;
         let uv_h = h / 2;
-        let uv_bytes = w * uv_h;
+        let uv_bytes = stride * uv_h;
         let frame_bytes = y_bytes + uv_bytes;
 
         let pts = (frame_id as u64).saturating_mul(16_666_667);
@@ -637,23 +640,9 @@ impl LinuxVaapiHevcEncoder {
                 ));
             }
             let dst = std::slice::from_raw_parts_mut(map.data, frame_bytes);
-            if planes.y_stride == w && planes.y_plane.len() >= y_bytes {
-                dst[..y_bytes].copy_from_slice(&planes.y_plane[..y_bytes]);
-            } else {
-                for row in 0..h {
-                    let src = &planes.y_plane[row * planes.y_stride..row * planes.y_stride + w];
-                    dst[row * w..(row + 1) * w].copy_from_slice(src);
-                }
-            }
-            if planes.uv_stride == w && planes.uv_plane.len() >= uv_bytes {
-                dst[y_bytes..frame_bytes].copy_from_slice(&planes.uv_plane[..uv_bytes]);
-            } else {
-                for row in 0..uv_h {
-                    let src = &planes.uv_plane[row * planes.uv_stride..row * planes.uv_stride + w];
-                    let dst_off = y_bytes + row * w;
-                    dst[dst_off..dst_off + w].copy_from_slice(src);
-                }
-            }
+            let (y, uv) = dst.split_at_mut(y_bytes);
+            copy_nv12_rows(y, stride, planes.y_plane, planes.y_stride, w);
+            copy_nv12_rows(uv, stride, planes.uv_plane, planes.uv_stride, w);
             (self.api.gst_buffer_unmap)(gbuf, &mut map);
             let hdr = &mut *gbuf.cast::<GstBufferHeader>();
             hdr.pts = pts;
@@ -733,11 +722,33 @@ pub fn prewarm_vaapi_encoder_plugins() {
     });
 }
 
+fn copy_nv12_rows(dst: &mut [u8], stride: usize, src: &[u8], src_stride: usize, width: usize) {
+    if stride == width && src_stride == width {
+        dst.copy_from_slice(&src[..dst.len()]);
+        return;
+    }
+    for (row, out) in dst.chunks_exact_mut(stride).enumerate() {
+        let start = row * src_stride;
+        out[..width].copy_from_slice(&src[start..start + width]);
+        out[width..].fill(0);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pattern::generate_test_card_with_format;
     use crate::types::{ColorMatrix, PixelFormat, VideoCodec};
+
+    #[test]
+    fn appsrc_pads_nv12_rows_without_bleeding_into_the_next_row() {
+        let mut dst = [255; 8];
+        copy_nv12_rows(&mut dst, 4, &[1, 2, 3, 4], 2, 2);
+        assert_eq!(dst, [1, 2, 0, 0, 3, 4, 0, 0]);
+        copy_nv12_rows(&mut dst, 4, &[1, 2, 9, 3, 4], 3, 2);
+        assert_eq!(dst, [1, 2, 0, 0, 3, 4, 0, 0]);
+        copy_nv12_rows(&mut dst, 4, &[7; 8], 4, 4);
+        assert_eq!(dst, [7; 8]);
+    }
 
     #[test]
     fn linux_vaapi_encoder_supports_live_bitrate_change_and_force_keyframe() {
