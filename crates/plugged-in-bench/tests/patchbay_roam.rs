@@ -2214,8 +2214,10 @@ mod linux {
     }
 
     async fn degraded_rung(rung: &Rung) -> Res<String> {
-        /// 2.5 s of 120 Hz input and 60 Hz media per rung.
-        const TICKS: u32 = 300;
+        // A single burst can suppress dependent frames for several hundred
+        // milliseconds. Sample 600 frames per profile while retaining the
+        // independent one-second stall bound and all delivery thresholds.
+        const TICKS: u32 = 120 * 10;
 
         let cond = rung.cond;
         let lab = Lab::new().await?;
