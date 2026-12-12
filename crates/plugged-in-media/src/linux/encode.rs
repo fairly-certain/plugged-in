@@ -2,7 +2,7 @@
 //! `/dev/dri/renderD128`) using in-process `GstApi` (`dlopen`), supporting both live Wayland
 //! `ScreenCast` PipeWire (`pipewiresrc`) and headless NV12 `appsrc` test-card injection.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
@@ -26,6 +26,8 @@ pub enum LinuxEncoderSource {
     AppSrcNv12,
     /// Live Wayland desktop capture via `ashpd` `ScreenCast` PipeWire fd + stream node ID.
     PipeWire { fd: OwnedFd, node_id: u32 },
+    #[cfg(test)]
+    TestPattern,
 }
 
 struct SubmittedEncMeta {
@@ -44,11 +46,13 @@ struct PipeWireCaptureMeta {
     last_injected_input_seq: u64,
 }
 
+const CAPTURE_HISTORY: usize = 64;
+const ENCODED_BACKLOG: usize = 2;
+
 struct PipeWireIngressState {
     capture_seq: AtomicU64,
     input_seq_source: Mutex<Option<Arc<AtomicU64>>>,
-    by_pts: Mutex<HashMap<u64, PipeWireCaptureMeta>>,
-    fifo: Mutex<VecDeque<PipeWireCaptureMeta>>,
+    pending: Mutex<VecDeque<(u64, PipeWireCaptureMeta)>>,
 }
 
 impl PipeWireIngressState {
@@ -56,8 +60,7 @@ impl PipeWireIngressState {
         Self {
             capture_seq: AtomicU64::new(0),
             input_seq_source: Mutex::new(None),
-            by_pts: Mutex::new(HashMap::new()),
-            fifo: Mutex::new(VecDeque::new()),
+            pending: Mutex::new(VecDeque::with_capacity(CAPTURE_HISTORY)),
         }
     }
 
@@ -75,21 +78,26 @@ impl PipeWireIngressState {
             .unwrap_or(0)
     }
 
-    fn take_for_pts(&self, pts: u64) -> Option<PipeWireCaptureMeta> {
-        let matched = if pts != GST_CLOCK_TIME_NONE {
-            self.by_pts.lock().ok().and_then(|mut map| map.remove(&pts))
-        } else {
-            None
-        };
-        if let Some(meta) = matched {
-            if let Ok(mut q) = self.fifo.lock() {
-                while q.front().is_some_and(|front| front.capture_seq <= meta.capture_seq) {
-                    q.pop_front();
-                }
+    fn record(&self, pts: u64, meta: PipeWireCaptureMeta) {
+        if let Ok(mut pending) = self.pending.lock() {
+            if pending.len() == CAPTURE_HISTORY {
+                pending.pop_front();
             }
-            return Some(meta);
+            pending.push_back((pts, meta));
         }
-        self.fifo.lock().ok().and_then(|mut q| q.pop_front())
+    }
+
+    fn take_for_pts(&self, pts: u64) -> Option<PipeWireCaptureMeta> {
+        // The encoder has no B-frames. A later match retires skipped raw frames,
+        // and duplicate timestamps are consumed in capture order. A single
+        // small queue keeps the FIFO fallback and exact matches consistent.
+        let mut pending = self.pending.lock().ok()?;
+        if pts != GST_CLOCK_TIME_NONE
+            && let Some(index) = pending.iter().position(|(stamp, _)| *stamp == pts)
+        {
+            pending.drain(..index);
+        }
+        pending.pop_front().map(|(_, meta)| meta)
     }
 }
 
@@ -127,20 +135,7 @@ unsafe extern "C" fn pipewire_ingress_probe(
         last_injected_input_seq: state.current_input_seq(),
     };
 
-    if buf_pts != GST_CLOCK_TIME_NONE
-        && let Ok(mut map) = state.by_pts.lock()
-    {
-        if map.len() >= 64 {
-            map.retain(|_, v| seq.saturating_sub(v.capture_seq) < 32);
-        }
-        map.insert(buf_pts, meta);
-    }
-    if let Ok(mut q) = state.fifo.lock() {
-        while q.len() >= 64 {
-            q.pop_front();
-        }
-        q.push_back(meta);
-    }
+    state.record(buf_pts, meta);
 
     GST_PAD_PROBE_OK
 }
@@ -165,7 +160,7 @@ pub struct LinuxVaapiHevcEncoder {
     _pipewire_fd: Option<OwnedFd>,
     stop_flag: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
-    rx: mpsc::Receiver<Result<EncodedFrame, MediaError>>,
+    rx: Option<mpsc::Receiver<Result<EncodedFrame, MediaError>>>,
     pending_fifo: Arc<Mutex<VecDeque<SubmittedEncMeta>>>,
     pw_ingress: Arc<PipeWireIngressState>,
     appsrc_capture_seq: u64,
@@ -208,6 +203,19 @@ impl LinuxVaapiHevcEncoder {
             crate::types::ColorMatrix::Bt709Full => "1:3:5:1",
             crate::types::ColorMatrix::Bt709Video => "bt709",
         };
+        let live_pipeline = |src: &str| {
+            // Apply backpressure before encoding. Discarding an encoded P-frame
+            // at appsink would invalidate later references until the next IDR.
+            format!(
+                "{src} ! vapostproc \
+                 ! video/x-raw,format=NV12,width={},height={},colorimetry=bt709 \
+                 ! vah265enc name=vaenc b-frames=0 rate-control=vbr target-percentage=90 bitrate={bitrate_kbps} key-int-max={gop} ref-frames=1 aud=true \
+                 ! h265parse config-interval=-1 \
+                 ! video/x-h265,stream-format=byte-stream,alignment=au \
+                 ! appsink name=sink sync=false drop=false max-buffers=2",
+                cfg.width, cfg.height
+            )
+        };
         let (desc, has_appsrc, pw_fd_opt) = match source {
             LinuxEncoderSource::AppSrcNv12 => (
                 // Convert input BT.709 colorimetry to spec-standard BT.709 video-range via GPU
@@ -233,24 +241,17 @@ impl LinuxVaapiHevcEncoder {
                 // Do NOT insert bare `video/x-raw` caps after `pipewiresrc`, as empty caps features
                 // exclude `memory:DMABuf` negotiation into `vapostproc`.
                 let raw_fd = fd.as_raw_fd();
-                (
-                    format!(
-                        "pipewiresrc name=pwsrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 \
-                         ! vapostproc \
-                         ! video/x-raw,format=NV12,width={},height={},colorimetry=bt709 \
-                         ! vah265enc name=vaenc b-frames=0 rate-control=vbr target-percentage=90 bitrate={} key-int-max={} ref-frames=1 aud=true \
-                         ! h265parse config-interval=-1 \
-                         ! video/x-h265,stream-format=byte-stream,alignment=au \
-                         ! appsink name=sink sync=false drop=true max-buffers=2",
-                        cfg.width,
-                        cfg.height,
-                        bitrate_kbps,
-                        gop
-                    ),
-                    false,
-                    Some(fd),
-                )
+                let src = format!(
+                    "pipewiresrc name=pwsrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000"
+                );
+                (live_pipeline(&src), false, Some(fd))
             }
+            #[cfg(test)]
+            LinuxEncoderSource::TestPattern => (
+                live_pipeline("videotestsrc name=pwsrc is-live=true pattern=ball ! video/x-raw,format=NV12,width=640,height=360,framerate=60/1"),
+                false,
+                None,
+            ),
         };
 
         let pipeline = api.parse_launch(&desc).map_err(MediaError::Unavailable)?;
@@ -341,7 +342,9 @@ impl LinuxVaapiHevcEncoder {
             ));
         }
 
-        let (tx, rx) = mpsc::channel();
+        // The network sender can stall. Bound both sides of the reader so
+        // latency and memory cannot grow by a frame on every capture tick.
+        let (tx, rx) = mpsc::sync_channel(ENCODED_BACKLOG);
         let pending_fifo = Arc::new(Mutex::new(VecDeque::new()));
         let pending_rx = Arc::clone(&pending_fifo);
         let pw_ingress_rx = Arc::clone(&pw_ingress);
@@ -470,7 +473,7 @@ impl LinuxVaapiHevcEncoder {
             _pipewire_fd: pw_fd_opt,
             stop_flag,
             reader_thread: Some(reader_thread),
-            rx,
+            rx: Some(rx),
             pending_fifo,
             pw_ingress,
             appsrc_capture_seq: 0,
@@ -658,25 +661,42 @@ impl LinuxVaapiHevcEncoder {
             )));
         }
 
-        self.rx
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| MediaError::Unavailable("VA-API HEVC encoder timed out".into()))?
+        self.recv_timeout(Duration::from_secs(3))
+            .ok_or_else(|| MediaError::Unavailable("VA-API HEVC encoder timed out".into()))?
     }
 
     /// Pull the next live-encoded frame (used in `PipeWire` `ScreenCast` mode).
     pub fn recv_timeout(&self, timeout: Duration) -> Option<Result<EncodedFrame, MediaError>> {
-        self.rx.recv_timeout(timeout).ok()
+        receive_encoded(self.rx.as_ref()?, timeout)
     }
 
     /// Non-blocking poll for the next live-encoded frame.
     pub fn try_recv(&self) -> Option<Result<EncodedFrame, MediaError>> {
-        self.rx.try_recv().ok()
+        self.rx.as_ref()?.try_recv().ok()
+    }
+}
+
+fn receive_encoded(
+    rx: &mpsc::Receiver<Result<EncodedFrame, MediaError>>,
+    timeout: Duration,
+) -> Option<Result<EncodedFrame, MediaError>> {
+    match rx.recv_timeout(timeout) {
+        Ok(frame) => Some(frame),
+        Err(mpsc::RecvTimeoutError::Timeout) => None,
+        // An ended PipeWire stream cannot produce another frame. Treating
+        // disconnect as idle would spin the session loop indefinitely.
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(MediaError::Unavailable(
+            "VA-API HEVC encoder output closed".into(),
+        ))),
     }
 }
 
 impl Drop for LinuxVaapiHevcEncoder {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        // Unblock a full channel before waiting on either GStreamer or the
+        // reader thread. No GStreamer sample is held across the blocking send.
+        drop(self.rx.take());
         // SAFETY: Signal EOS and transition pipeline to NULL so the pull thread exits promptly.
         unsafe {
             if let Some(appsrc) = self.appsrc {
@@ -738,6 +758,112 @@ mod tests {
     use super::*;
     use crate::pattern::generate_test_card_with_format;
     use crate::types::{ColorMatrix, PixelFormat, VideoCodec};
+
+    fn capture(seq: u64) -> PipeWireCaptureMeta {
+        PipeWireCaptureMeta {
+            capture_seq: seq,
+            capture_ts_us: seq * 100,
+            source_pts_us: seq * 100,
+            last_injected_input_seq: seq * 3,
+        }
+    }
+
+    #[test]
+    fn ingress_consumes_each_capture_once_even_with_missing_or_duplicate_pts() {
+        let q = PipeWireIngressState::new();
+        for (i, pts) in [10, 20, 20, 30, GST_CLOCK_TIME_NONE]
+            .into_iter()
+            .enumerate()
+        {
+            q.record(pts, capture(i as u64 + 1));
+        }
+        // Skip frame 1. Consume the oldest duplicate, then take the FIFO fallback.
+        assert_eq!(q.take_for_pts(20).unwrap().capture_seq, 2);
+        assert_eq!(q.take_for_pts(GST_CLOCK_TIME_NONE).unwrap().capture_seq, 3);
+        // Neither the skipped frame nor a fallback can be looked up a second time.
+        assert_eq!(q.take_for_pts(10).unwrap().capture_seq, 4);
+        assert_eq!(q.take_for_pts(20).unwrap().last_injected_input_seq, 15);
+        assert!(q.take_for_pts(30).is_none());
+    }
+
+    #[test]
+    fn ingress_history_stays_bounded_when_the_encoder_skips_frames() {
+        let q = PipeWireIngressState::new();
+        for seq in 1..=1000 {
+            q.record(seq, capture(seq));
+        }
+        assert_eq!(
+            q.take_for_pts(1).unwrap().capture_seq,
+            1001 - CAPTURE_HISTORY as u64
+        );
+        assert_eq!(q.take_for_pts(1000).unwrap().capture_seq, 1000);
+        assert!(q.take_for_pts(GST_CLOCK_TIME_NONE).is_none());
+    }
+
+    #[test]
+    fn reader_exit_is_terminal_but_an_idle_stream_can_resume() {
+        let (tx, rx) = mpsc::sync_channel(ENCODED_BACKLOG);
+        assert!(receive_encoded(&rx, Duration::ZERO).is_none());
+        tx.send(Err(MediaError::InvalidBitstream("bad sample".into())))
+            .unwrap();
+        drop(tx);
+        assert!(matches!(
+            receive_encoded(&rx, Duration::ZERO),
+            Some(Err(MediaError::InvalidBitstream(_)))
+        ));
+        assert!(matches!(
+            receive_encoded(&rx, Duration::ZERO),
+            Some(Err(MediaError::Unavailable(_)))
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires Linux VA-API and the GStreamer test source"]
+    fn live_encoder_backpressure_preserves_order_and_shutdown() {
+        let cfg = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            target_bitrate_bps: 4_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Video,
+            data_rate_limit_multiplier: None,
+        };
+        let enc = LinuxVaapiHevcEncoder::new(cfg, LinuxEncoderSource::TestPattern)
+            .expect("live test source");
+        let pull = || {
+            enc.recv_timeout(Duration::from_secs(3))
+                .expect("frame")
+                .expect("encoded")
+        };
+        let first = pull();
+        assert!(first.is_keyframe);
+        assert!(enc.capture_seq_count() > 0);
+        // Let the Rust handoff and appsink fill. An unbounded reader would
+        // continue consuming 60 fps, while a leaky appsink would skip frame IDs.
+        thread::sleep(Duration::from_millis(400));
+        let stalled = enc.capture_seq_count();
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            enc.capture_seq_count(),
+            stalled,
+            "source must be backpressured"
+        );
+        for offset in 1..=12 {
+            let frame = pull();
+            assert_eq!(frame.capture_seq, first.capture_seq + offset);
+            assert!(!frame.hvcc_payload.is_empty());
+        }
+        thread::sleep(Duration::from_millis(400));
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            drop(enc);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("full output must not block teardown");
+    }
 
     #[test]
     fn appsrc_pads_nv12_rows_without_bleeding_into_the_next_row() {
