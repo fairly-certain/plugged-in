@@ -111,8 +111,8 @@ mod linux {
     const TICK_120HZ: Duration = Duration::from_micros(8_333);
     /// Focus epoch stamped on every input event.
     const INPUT_EPOCH: u32 = 1;
-    /// `SessionRole::Media` QUIC datagram send queue (invariant 1).
-    const VI_DATAGRAM_QUEUE: usize = 48 * 1024;
+    /// Both peers use DirectLan (128 KiB). The Tailscale media budget is 48 KiB.
+    const LAN_VI_DATAGRAM_QUEUE: usize = 128 * 1024;
     /// `SessionRole::Input` QUIC datagram send queue (invariant 1).
     const VO_DATAGRAM_QUEUE: usize = 1024 * 1024;
     /// QUIC base UDP payload (`initial_mtu`) that black-hole detection falls back to.
@@ -725,6 +725,7 @@ mod linux {
 
     struct InputRx {
         seen: SeqWindow,
+        order: plugged_in_protocol::TransitionOrder,
         keys: ReceiverKeyState,
         acc: MouseAccumulator,
         recv_dx: i64,
@@ -743,6 +744,7 @@ mod linux {
         fn new() -> Self {
             Self {
                 seen: SeqWindow::new(),
+                order: Default::default(),
                 keys: ReceiverKeyState::new(),
                 acc: MouseAccumulator::new(),
                 recv_dx: 0,
@@ -763,6 +765,9 @@ mod linux {
             self.unique += 1;
             self.rx_log.push((ev.seq, at));
             self.latency_us.push(rx_us.saturating_sub(ev.ts_us));
+            if !self.order.accept(&ev) {
+                return;
+            }
             match ev.kind {
                 InputKind::MouseAccum => {
                     if let Some((dx, dy)) = self.acc.apply_remote(ev.seq, ev.val_a, ev.val_b) {
@@ -2352,7 +2357,8 @@ mod linux {
             pair.vi_listener.datagram_send_buffer_space(),
         );
         ensure!(
-            vi_queue <= VI_DATAGRAM_QUEUE && vo_queue >= VO_DATAGRAM_QUEUE / 2,
+            (LAN_VI_DATAGRAM_QUEUE - 1500..=LAN_VI_DATAGRAM_QUEUE).contains(&vi_queue)
+                && vo_queue >= VO_DATAGRAM_QUEUE / 2,
             "QUIC datagram queues must follow the roles (VO {vo_queue} B, VI {vi_queue} B)"
         );
 

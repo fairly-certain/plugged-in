@@ -315,9 +315,71 @@ impl SeqWindow {
     }
 }
 
+/// Per-session ordering for discrete controls. A sequence window removes duplicates,
+/// but still admits a delayed press after a newer release of the same control.
+/// Independent keys and accumulated motion must not block each other.
+pub struct TransitionOrder {
+    keys: [u64; 256],
+    buttons: [u64; 16],
+    released_through: u64,
+}
+
+impl Default for TransitionOrder {
+    fn default() -> Self {
+        Self {
+            keys: [0; 256],
+            buttons: [0; 16],
+            released_through: 0,
+        }
+    }
+}
+
+impl TransitionOrder {
+    /// Call once per distinct event, before changing key state. Sequence zero is
+    /// unsequenced (including the pinned viewer's unconditional release burst).
+    pub fn accept(&mut self, ev: &InputEvent) -> bool {
+        if ev.seq == 0 {
+            return true;
+        }
+        let code = usize::from(ev.code);
+        let last = match ev.kind {
+            InputKind::KeyDown | InputKind::KeyUp => self.keys.get_mut(code),
+            InputKind::MouseButton => self.buttons.get_mut(code),
+            InputKind::ReleaseAll => {
+                self.released_through = self.released_through.max(ev.seq);
+                return true;
+            }
+            _ => return true,
+        };
+        let Some(last) = last else { return false };
+        if ev.seq <= (*last).max(self.released_through) {
+            return false;
+        }
+        *last = ev.seq;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_press_cannot_undo_a_release_or_block_an_independent_control() {
+        let mut order = TransitionOrder::default();
+        let event = |seq, kind, code, down| InputEvent::new(seq, 1, kind, code, down, 0);
+        use InputKind::{KeyDown, KeyUp, MouseAccum, MouseButton, ReleaseAll};
+        assert!(order.accept(&event(8, MouseButton, 0, 0)));
+        assert!(!order.accept(&event(7, MouseButton, 0, 1)));
+        assert!(order.accept(&event(6, MouseButton, 1, 1)));
+        assert!(order.accept(&event(5, KeyUp, 4, 0)));
+        assert!(!order.accept(&event(4, KeyDown, 4, 1)));
+        assert!(order.accept(&event(10, ReleaseAll, 0, 0)));
+        assert!(!order.accept(&event(9, KeyDown, 5, 1)));
+        assert!(order.accept(&event(3, MouseAccum, 0, 1)));
+        assert!(order.accept(&event(11, KeyDown, 5, 1)));
+        assert!(order.accept(&event(0, ReleaseAll, 0, 0)));
+    }
 
     #[test]
     fn round_trip_encode_decode() {

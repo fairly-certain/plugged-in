@@ -1330,6 +1330,7 @@ pub async fn run_pinned_host_streamer_prestarted(
         };
 
         let mut seq_window = SeqWindow::new();
+        let mut order = plugged_in_protocol::TransitionOrder::default();
         let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
         deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1486,6 +1487,9 @@ pub async fn run_pinned_host_streamer_prestarted(
                 ctrl_first_rx.notify_waiters();
                 if let Some(ref mut guard) = input_guard {
                     guard.key_state.on_keepalive(rx_us);
+                    if !order.accept(&ev) {
+                        continue;
+                    }
                     if ev.kind == InputKind::ReleaseAll {
                         let _ = guard.injector.release_all(&mut guard.key_state);
                         if let Some(ref tele) = ctrl_tele {

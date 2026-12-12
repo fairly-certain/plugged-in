@@ -32,7 +32,7 @@ pub use identity::{
     ML_DSA_65_ALGORITHM, PEER_TRUST_RECORD_SCHEMA_VERSION, PeerTrustRecord, PeerTrustStore,
     TrustAuthority, is_valid_sha256_hex,
 };
-pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow};
+pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow, TransitionOrder};
 pub use key_state::{KeyTransition, PressedKeys, ReceiverKeyState};
 pub use mobile::{
     DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, MobileNetworkAction, MobileNetworkKind,
