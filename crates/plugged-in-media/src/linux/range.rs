@@ -18,7 +18,9 @@ pub(super) fn negotiated(caps: &str, fallback: ColorMatrix) -> ColorMatrix {
         _ => {
             let mut fields = value.split(':');
             let range = fields.next();
-            if fields.next() != Some("3")
+            // VideoToolbox streams can negotiate 1:0:0:0. Matrix 0 leaves
+            // BT.709 implicit in this session, but the range is still explicit.
+            if !matches!(fields.next(), Some("0" | "3"))
                 || fields.next().and_then(|v| v.parse::<u32>().ok()).is_none()
                 || fields.next().and_then(|v| v.parse::<u32>().ok()).is_none()
                 || fields.next().is_some()
@@ -47,6 +49,11 @@ mod tests {
             ("1:3:5:1", Video, Full),
             ("\"1:3:7:1\"", Video, Full),
             ("2:3:5:1", Full, Video),
+            ("1:0:0:0", Video, Full),
+            ("2:0:0:0", Full, Video),
+            ("0:0:0:0", Video, Video),
+            ("1:0:0", Video, Video),
+            ("1:0:bad:0", Video, Video),
             ("1:3", Video, Video),
             ("1:4:5:1", Video, Video),
             ("0:3:5:1", Full, Full),
