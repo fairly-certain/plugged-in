@@ -1950,25 +1950,39 @@ mod linux {
         media.send_slices(frame_k.frame_id, &frame_k.slices[..half])?;
         // Drop the downstream L3 hop MTU mid-frame K (a genuine mid-path bottleneck invisible
         // to the host's local `eth0`, which stays at 1500 MTU).
-        collect(
-            access.spawn_command(command(
-                "sh",
-                &[
-                    "-c",
-                    "for d in $(ip -o link show | awk -F\": \" '{print $2}' | cut -d@ -f1 | grep -v '^lo$'); do ip link set dev \"$d\" mtu 1248; done",
-                ],
-            ))?,
-            "access router ip link set mtu",
-        )
-        .await?;
-        collect(
-            viewer.spawn_command(command(
-                "ip",
-                &["link", "set", "dev", "eth0", "mtu", LINK_MTU_AFTER],
-            ))?,
-            "viewer ip link set dev eth0 mtu",
-        )
-        .await?;
+        // The lab commands can take hundreds of milliseconds in KVM. Keep
+        // sending VO while they run, even though frame K is paused mid-slice.
+        let change_mtu = async {
+            collect(
+                access.spawn_command(command(
+                    "sh",
+                    &[
+                        "-c",
+                        "for d in $(ip -o link show | awk -F\": \" '{print $2}' | cut -d@ -f1 | grep -v '^lo$'); do ip link set dev \"$d\" mtu 1248; done",
+                    ],
+                ))?,
+                "access router ip link set mtu",
+            )
+            .await?;
+            collect(
+                viewer.spawn_command(command(
+                    "ip",
+                    &["link", "set", "dev", "eth0", "mtu", LINK_MTU_AFTER],
+                ))?,
+                "viewer ip link set dev eth0 mtu",
+            )
+            .await
+        };
+        tokio::pin!(change_mtu);
+        loop {
+            tokio::select! {
+                result = &mut change_mtu => {
+                    result?;
+                    break;
+                }
+                _ = tick.tick() => { input.mouse()?; }
+            }
+        }
         let dropped_at = Instant::now();
         // QUIC still believes ~1452 B: the downstream hop drops >1248 B DF packets, tearing K.
         media.send_slices(frame_k.frame_id, &frame_k.slices[half..])?;
