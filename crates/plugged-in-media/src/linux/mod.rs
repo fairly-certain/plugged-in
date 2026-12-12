@@ -8,6 +8,7 @@
 
 pub mod encode;
 pub mod gst_ffi;
+mod range;
 
 pub use encode::{LinuxEncoderSource, LinuxVaapiHevcEncoder, prewarm_vaapi_encoder_plugins};
 
@@ -355,6 +356,7 @@ impl LinuxVaapiHevcDecoder {
             .spawn(move || {
                 let appsink_ptr = appsink_addr as *mut c_void;
                 let mut cached_caps_ptr: usize = 0;
+                let mut negotiated_matrix = matrix;
                 let mut cached_fourcc: u32 = u32::from_le_bytes(*b"NV12");
                 let mut cached_modifier: u64 = 0;
 
@@ -378,7 +380,9 @@ impl LinuxVaapiHevcDecoder {
                     let extracted = unsafe {
                         let caps = (api.gst_sample_get_caps)(sample_raw);
                         if !caps.is_null() && (caps as usize) != cached_caps_ptr {
+                            negotiated_matrix = matrix;
                             if let Some(cs) = api.caps_to_string(caps) {
+                                negotiated_matrix = range::negotiated(&cs, matrix);
                                 let (fourcc, modifier) = parse_drm_format_caps(&cs);
                                 cached_fourcc = fourcc;
                                 cached_modifier = modifier;
@@ -503,7 +507,7 @@ impl LinuxVaapiHevcDecoder {
                         width: dmabuf.width,
                         height: dmabuf.height,
                         pixel_format: PixelFormat::Nv12,
-                        matrix,
+                        matrix: negotiated_matrix,
                         is_keyframe: meta.is_keyframe,
                         capture_ts_us: meta.capture_ts_us,
                         decode_done_us,

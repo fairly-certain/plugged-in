@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use plugged_in_media::{
-    ColorMatrix, CursorDatagram, CursorDatagramFilter, DecoderFactory, FrameReassembler,
+    CursorDatagram, CursorDatagramFilter, DecoderFactory, FrameReassembler,
     PixelFormat, ReassemblerDropReason, VideoDecoder, now_monotonic_us,
 };
 use plugged_in_platform::BufferProfile;
@@ -716,7 +716,7 @@ pub(crate) async fn run_receiver_loop(
                             dims.0,
                             dims.1,
                             PixelFormat::Nv12,
-                            ColorMatrix::Bt709Full,
+                            crate::HEVC_DECODE_FALLBACK,
                             Some(Arc::new(move || cb.notify_one())),
                         ) {
                             Ok(d) => {

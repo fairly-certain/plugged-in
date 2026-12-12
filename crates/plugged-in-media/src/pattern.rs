@@ -41,6 +41,10 @@ pub fn yuv_to_rgb_bt709_full(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
     let yf = y as f32;
     let uf = u as f32 - 128.0;
     let vf = v as f32 - 128.0;
+    bt709_rgb(yf, uf, vf)
+}
+
+fn bt709_rgb(yf: f32, uf: f32, vf: f32) -> (u8, u8, u8) {
     let r = (yf + 1.5748 * vf).round().clamp(0.0, 255.0) as u8;
     let g = (yf - 0.1873 * uf - 0.4681 * vf).round().clamp(0.0, 255.0) as u8;
     let b = (yf + 1.8556 * uf).round().clamp(0.0, 255.0) as u8;
@@ -542,6 +546,14 @@ pub fn rgba_to_nv12_bt709_full(rgba: &[u8], width: u32, height: u32) -> Nv12Buff
 
 /// Convert biplanar NV12 or P422_10 (`Bt709Full`) planes back to RGBA8 on CPU (for reference comparison & diffing).
 pub fn nv12_to_rgba_bt709_full(planes: Nv12PlanesRef<'_>) -> Vec<u8> {
+    nv12_to_rgba_bt709(Nv12PlanesRef {
+        matrix: ColorMatrix::Bt709Full,
+        ..planes
+    })
+}
+
+/// CPU reference for the full and video-range BT.709 renderer paths.
+pub fn nv12_to_rgba_bt709(planes: Nv12PlanesRef<'_>) -> Vec<u8> {
     let w = planes.width as usize;
     let h = planes.height as usize;
     let mut out = vec![0u8; w * h * 4];
@@ -555,7 +567,14 @@ pub fn nv12_to_rgba_bt709_full(planes: Nv12PlanesRef<'_>) -> Vec<u8> {
                     let uv_idx = uv_row + (x / 2) * 2;
                     let u = planes.uv_plane[uv_idx];
                     let v = planes.uv_plane[uv_idx + 1];
-                    let (r, g, b) = yuv_to_rgb_bt709_full(yy, u, v);
+                    let (r, g, b) = match planes.matrix {
+                        ColorMatrix::Bt709Full => yuv_to_rgb_bt709_full(yy, u, v),
+                        ColorMatrix::Bt709Video => bt709_rgb(
+                            (f32::from(yy) - 16.).clamp(0., 219.) * (255. / 219.),
+                            (f32::from(u) - 128.) * (255. / 224.),
+                            (f32::from(v) - 128.) * (255. / 224.),
+                        ),
+                    };
                     let off = (y * w + x) * 4;
                     out[off] = r;
                     out[off + 1] = g;
@@ -580,11 +599,21 @@ pub fn nv12_to_rgba_bt709_full(planes: Nv12PlanesRef<'_>) -> Vec<u8> {
                         planes.uv_plane[uv_idx + 2],
                         planes.uv_plane[uv_idx + 3],
                     ]);
-                    let yf = y16 as f32 / 65535.0;
-                    let uf = u16_val as f32 / 65535.0 - 0.5;
-                    let vf = v16_val as f32 / 65535.0 - 0.5;
+                    let (yf, uf, vf) = match planes.matrix {
+                        ColorMatrix::Bt709Full => (
+                            y16 as f32 / 65535.0,
+                            u16_val as f32 / 65535.0 - 0.5,
+                            v16_val as f32 / 65535.0 - 0.5,
+                        ),
+                        ColorMatrix::Bt709Video => (
+                            (f32::from(y16 >> 6) - 64.).clamp(0., 876.) / 876.,
+                            (f32::from(u16_val >> 6) - 512.) / 896.,
+                            (f32::from(v16_val >> 6) - 512.) / 896.,
+                        ),
+                    };
                     let r = ((yf + 1.5748 * vf).clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let g = ((yf - 0.1873 * uf - 0.4681 * vf).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let g =
+                        ((yf - 0.1873 * uf - 0.4681 * vf).clamp(0.0, 1.0) * 255.0).round() as u8;
                     let b = ((yf + 1.8556 * uf).clamp(0.0, 1.0) * 255.0).round() as u8;
                     let off = (y * w + x) * 4;
                     out[off] = r;
@@ -815,6 +844,21 @@ fn draw_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_range_preserves_black_and_white_without_stretching_full_range() {
+        let mut buf = Nv12Buffer::new(2, 2, ColorMatrix::Bt709Video);
+        buf.y_plane.copy_from_slice(&[16, 235, 0, 255]);
+        buf.uv_plane.fill(128);
+        let rgba = nv12_to_rgba_bt709(buf.planes());
+        assert_eq!(&rgba[..8], &[0, 0, 0, 255, 255, 255, 255, 255]);
+        assert_eq!(&rgba[8..], &rgba[..8]);
+        buf.matrix = ColorMatrix::Bt709Full;
+        assert_eq!(
+            &nv12_to_rgba_bt709(buf.planes())[..8],
+            &[16, 16, 16, 255, 235, 235, 235, 255]
+        );
+    }
 
     #[test]
     fn test_card_nv12_roundtrip_passes_barcode_and_color_oracle() {

@@ -29,6 +29,15 @@ mod telemetry_hub;
 mod viewer;
 mod viewer_decode;
 
+// Linux VA-API returns the coded samples. Untagged HEVC defaults to video range,
+// including the output of vah265enc. GStreamer caps can explicitly override it.
+// VideoToolbox instead outputs the range requested by its pixel buffer format.
+const HEVC_DECODE_FALLBACK: plugged_in_media::ColorMatrix = if cfg!(target_os = "linux") {
+    plugged_in_media::ColorMatrix::Bt709Video
+} else {
+    plugged_in_media::ColorMatrix::Bt709Full
+};
+
 pub use binding::{
     BindLegRole, SingleUseBindSlot, generate_session_binding_token, send_bind_proof,
     verify_incoming_bind,

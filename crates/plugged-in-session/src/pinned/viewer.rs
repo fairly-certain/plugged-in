@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use plugged_in_media::{
-    ColorMatrix, CursorDatagram, CursorDatagramFilter, DecoderFactory, EncodedFrame,
+    CursorDatagram, CursorDatagramFilter, DecoderFactory, EncodedFrame,
     FrameReassembler, NativeDecoderFactory, PixelFormat, ReassemblerDropReason, VideoDecoder,
     now_monotonic_us,
 };
@@ -1419,7 +1419,7 @@ fn spawn_pinned_decoder_thread(
                         1920,
                         1080,
                         PixelFormat::Nv12,
-                        ColorMatrix::Bt709Full,
+                        crate::HEVC_DECODE_FALLBACK,
                         Some(Arc::new(move || q_cb.notify_decoder_ready())),
                     )
                     .ok()
@@ -1580,7 +1580,7 @@ fn spawn_pinned_decoder_thread(
                             dims.0,
                             dims.1,
                             PixelFormat::Nv12,
-                            ColorMatrix::Bt709Full,
+                            crate::HEVC_DECODE_FALLBACK,
                             Some(Arc::new(move || q_cb.notify_decoder_ready())),
                         ) {
                             Ok(d) => {
