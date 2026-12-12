@@ -1498,31 +1498,31 @@ fn main() {
             let tg = rt.block_on(transport_gate::run_transport_gate());
             println!("\n=== REGRESSION BUDGET GATE SUMMARY ===");
             println!(
-                "  Clipboard split P99: {:.3}ms (budget < 1.0ms) -> PASS",
+                "  Clipboard split P99: {:.3}ms (budget < 1.0ms)",
                 res.clipboard_split_p99_ms
             );
             println!(
-                "  8000Hz mouse coalesce: {:.1}x packet reduction, drift={:?} -> PASS",
+                "  8000Hz mouse coalesce: {:.1}x packet reduction, drift={:?}",
                 res.coalesce_reduction_x, res.coalesce_drift
             );
             println!(
-                "  Idle VRR bandwidth saved: {:.1}%, wake={:.3}ms -> PASS",
+                "  Idle VRR bandwidth saved: {:.1}%, wake={:.3}ms",
                 res.idle_bw_saved_pct, res.idle_wake_ms
             );
             println!(
-                "  Blackhole roam rebind(): {:.2}ms (budget < 60ms) -> PASS",
+                "  Blackhole roam rebind(): {:.2}ms (budget < 60ms)",
                 res.roam_rebind_ms
             );
             println!(
-                "  Phone LTE Biometric Auth RTT: {:.2}ms (budget < 230ms) -> PASS",
+                "  Phone LTE Biometric Auth RTT: {:.2}ms (budget < 230ms)",
                 res.phone_auth_rtt_ms
             );
             println!(
-                "  Border Crossing (300/600px/s, 0-RTT): {:.1}ms / {:.1}ms / {:.2}ms (budgets <=18 / <=4 / <4ms) -> PASS",
+                "  Border Crossing (300/600px/s, 0-RTT): {:.1}ms / {:.1}ms / {:.2}ms (budgets <=18 / <=4 / <4ms)",
                 res.border_slow_300_ms, res.border_norm_600_ms, res.border_fast_enter_ms
             );
             println!(
-                "  Epoch Fencing & Transition Fuzz ({} cycles, 0-RTT ret={:.2}ms < 1.5ms): stale={} phantom={} dwarp={} rel_miss={} -> PASS",
+                "  Epoch Fencing & Transition Fuzz ({} cycles, 0-RTT ret={:.2}ms, budget < 1.5ms): stale={} phantom={} dwarp={} rel_miss={}",
                 res.epoch_oracle.transitions_tested,
                 res.epoch_oracle.fast_return_ms,
                 res.epoch_oracle.stale_injected,
@@ -1531,13 +1531,13 @@ fn main() {
                 res.epoch_oracle.release_all_missed,
             );
             println!(
-                "  Two-Lane Packing & MouseAbs Order: avg_mouse={:.1}B (<=35.2B), evictions={}, backward_snaps={} -> PASS",
+                "  Two-Lane Packing & MouseAbs Order: avg_mouse={:.1}B (budget <=35.2B), evictions={}, backward_snaps={}",
                 res.packing_oracle.avg_mouse_wire_bytes,
                 res.packing_oracle.discrete_fec_evictions,
                 res.packing_oracle.abs_backward_snaps,
             );
             println!(
-                "  Transport Lifecycle Gate (W1-06): mtu_drops={} (frame {:?}) cliff_min={}k peak_q={}B bulk={}/{}B idr_latency={:.1}ms stale_kbps {}->{} stuck={} -> PASS",
+                "  Transport Lifecycle Gate (W1-06): mtu_drops={} (frame {:?}) cliff_min={}k peak_q={}B bulk={}/{}B idr_latency={:.1}ms stale_kbps {}->{} stuck={}",
                 tg.mtu_path.frames_dropped,
                 tg.mtu_path.dropped_frame_id,
                 tg.cliff.cliff_min_kbps,
