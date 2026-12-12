@@ -5192,28 +5192,57 @@ mod tests {
         seat.stop().await;
     }
 
+    fn assert_rejected(end: RawEnd) {
+        match end {
+            RawEnd::Closed(bytes) => assert!(bytes.is_empty(), "rejected peer received data"),
+            RawEnd::TimedOut => panic!("rejected peer must be disconnected, not left open"),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn serve_seat_unix_release_policy_rejects_unsigned_test_peer() {
-        // macOS: the ad-hoc `cargo test` binary has no Apple-anchored `ZZZZZ99999` signature.
-        // Linux: the test binary is not an installed trusted client executable.
+        // Linux trusts the server's own executable. Run the same exchange from
+        // a separate, uninstalled binary so the peer is genuinely untrusted.
+        #[cfg(target_os = "linux")]
+        if let Some(sock) = std::env::var_os("PI_UNTRUSTED_TEST_SOCKET") {
+            assert_rejected(raw_status_exchange(std::path::Path::new(&sock)));
+            return;
+        }
+        // On macOS the test client lacks an Apple-anchored ZZZZZ99999 signature.
         let release = SeatAuthPolicy::Release {
             team_id: "ZZZZZ99999".into(),
         };
         let seat = serve_seat("auth-rel", release.clone(), |svc| svc);
         assert_eq!(seat.svc.auth_policy(), &release);
 
+        #[cfg(target_os = "linux")]
+        let peer = seat.dir.join("untrusted-client");
+        #[cfg(target_os = "linux")]
+        std::fs::copy(std::env::current_exe().expect("test binary"), &peer).expect("copy peer");
         for _ in 0..2 {
-            let sock = seat.sock.clone();
-            let end = tokio::task::spawn_blocking(move || raw_status_exchange(&sock))
-                .await
-                .expect("raw client");
-            match end {
-                RawEnd::Closed(bytes) => assert!(
-                    bytes.is_empty(),
-                    "rejected peer must receive zero bytes, got {:?}",
-                    String::from_utf8_lossy(&bytes)
-                ),
-                RawEnd::TimedOut => panic!("rejected peer must be disconnected, not left open"),
+            #[cfg(target_os = "linux")]
+            {
+                let output = std::process::Command::new(&peer)
+                    .args([
+                        "--exact",
+                        "tests::serve_seat_unix_release_policy_rejects_unsigned_test_peer",
+                    ])
+                    .env("PI_UNTRUSTED_TEST_SOCKET", &seat.sock)
+                    .output()
+                    .expect("run untrusted peer");
+                assert!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "{output:?}"
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let sock = seat.sock.clone();
+                let end = tokio::task::spawn_blocking(move || raw_status_exchange(&sock))
+                    .await
+                    .expect("raw client");
+                assert_rejected(end);
             }
         }
 
