@@ -216,7 +216,7 @@ async fn run_diagnosed_case(
     let video_sess_stats = video_sess.clone();
 
     let video_task = tokio::spawn(async move {
-        let mut sent_slices = 0u64;
+        let mut sent_bytes = 0u64;
         let end_at = Duration::from_secs(duration_secs);
         let mut next_frame = Duration::ZERO;
 
@@ -238,7 +238,9 @@ async fn run_diagnosed_case(
             };
             let frame_us = (1_000_000.0 / fps) as u64;
             let bytes_per_frame = ((mbps * 1_000_000.0 / 8.0) / fps).round() as usize;
-            let slices = (bytes_per_frame / slice_bytes).max(1);
+            // Include the short tail. Flooring to whole datagrams systematically
+            // underfeeds the link, especially at higher frame rates.
+            let slices = bytes_per_frame.div_ceil(slice_bytes);
 
             let mut sent_in_frame = 0usize;
             for tick in 0..sub_ticks {
@@ -249,10 +251,15 @@ async fn run_diagnosed_case(
                     let paused = opt_v4 && now_us < vid_drain_reader.load(Ordering::Relaxed);
                     let backpressured =
                         opt_v4 && video_sess.datagram_send_buffer_space() < 24 * 1024;
-                    if !paused && !backpressured
-                        && video_sess.send_raw_datagram(slice_payload.clone()).is_ok() {
-                            sent_slices += 1;
-                        }
+                    let len = (bytes_per_frame - sent_in_frame * slice_bytes).min(slice_bytes);
+                    if !paused
+                        && !backpressured
+                        && video_sess
+                            .send_raw_datagram(slice_payload.slice(..len))
+                            .is_ok()
+                    {
+                        sent_bytes += len as u64;
+                    }
                     sent_in_frame += 1;
                 }
                 if tick + 1 < sub_ticks {
@@ -265,7 +272,7 @@ async fn run_diagnosed_case(
             }
             next_frame += Duration::from_micros(frame_us);
         }
-        (sent_slices, origin.elapsed().as_secs_f64())
+        (sent_bytes, origin.elapsed().as_secs_f64())
     });
 
     let rtts_us = Arc::new(Mutex::new(Vec::<u64>::new()));
@@ -378,8 +385,8 @@ async fn run_diagnosed_case(
     }
 
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let (sent_slices, elapsed) = video_task.await.unwrap();
-    let avg_mbps = (sent_slices as f64 * slice_bytes as f64 * 8.0) / (elapsed * 1_000_000.0);
+    let (sent_bytes, elapsed) = video_task.await.unwrap();
+    let avg_mbps = (sent_bytes as f64 * 8.0) / (elapsed * 1_000_000.0);
 
     let st = srv_stats.lock().await;
     let direct = st.direct_hits;

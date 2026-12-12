@@ -732,6 +732,7 @@ mod linux {
         unique: u64,
         datagrams: u64,
         release_all: u32,
+        released_through: u64,
         key_syncs: u32,
         /// `(seq, arrival)` of every first-seen event.
         rx_log: Vec<(u64, Instant)>,
@@ -750,19 +751,44 @@ mod linux {
                 unique: 0,
                 datagrams: 0,
                 release_all: 0,
+                released_through: 0,
                 key_syncs: 0,
                 rx_log: Vec::with_capacity(4096),
                 latency_us: Vec::with_capacity(4096),
             }
         }
 
+        fn apply_bundle(&mut self, pkt: &[u8], at: Instant, rx_us: u64) {
+            self.datagrams += 1;
+            // TwoLanePacker puts the primary first. Replay older backups first,
+            // just like the engine, so a recovered press precedes its release.
+            for slot in pkt.as_chunks::<INPUT_EVENT_WIRE_LEN>().0.iter().rev() {
+                if let Some(ev) = InputEvent::decode(slot) {
+                    self.apply(ev, at, rx_us);
+                }
+            }
+        }
+
         fn apply(&mut self, ev: InputEvent, at: Instant, rx_us: u64) {
-            if ev.epoch != INPUT_EPOCH || !self.seen.mark_seen(ev.seq) {
+            if ev.epoch != INPUT_EPOCH {
+                return;
+            }
+            if !self.seen.mark_seen(ev.seq) {
                 return;
             }
             self.unique += 1;
             self.rx_log.push((ev.seq, at));
             self.latency_us.push(rx_us.saturating_sub(ev.ts_us));
+            // This lab uses a single epoch and sequence space. A delayed backup
+            // may count as delivered but cannot resurrect input after ReleaseAll.
+            if ev.seq <= self.released_through
+                && matches!(
+                    ev.kind,
+                    InputKind::MouseButton | InputKind::KeyDown | InputKind::KeyUp
+                )
+            {
+                return;
+            }
             match ev.kind {
                 InputKind::MouseAccum => {
                     if let Some((dx, dy)) = self.acc.apply_remote(ev.seq, ev.val_a, ev.val_b) {
@@ -787,6 +813,7 @@ mod linux {
                 }
                 InputKind::ReleaseAll => {
                     self.release_all += 1;
+                    self.released_through = self.released_through.max(ev.seq);
                     self.keys.release_all(|_| {});
                 }
                 _ => {}
@@ -849,12 +876,7 @@ mod linux {
                 while let Ok(pkt) = dgram_session.recv_raw_datagram().await {
                     let (at, rx_us) = (Instant::now(), now_us());
                     let mut rx = lock(&dgram_state);
-                    rx.datagrams += 1;
-                    for slot in pkt.as_chunks::<INPUT_EVENT_WIRE_LEN>().0 {
-                        if let Some(ev) = InputEvent::decode(slot) {
-                            rx.apply(ev, at, rx_us);
-                        }
-                    }
+                    rx.apply_bundle(&pkt, at, rx_us);
                 }
             })?;
             let (ctrl_session, ctrl_state) = (Arc::clone(session), Arc::clone(&state));
@@ -2143,6 +2165,30 @@ mod linux {
     }
 
     async fn scenario_degraded_links() -> Res<String> {
+        // Lose the original press. Both edges first arrive in the release bundle.
+        let mut rx = InputRx::new();
+        let mut pkt = [0; 2 * INPUT_EVENT_WIRE_LEN];
+        for (slot, (seq, down)) in pkt
+            .as_chunks_mut::<INPUT_EVENT_WIRE_LEN>()
+            .0
+            .iter_mut()
+            .zip([(2, 0), (1, 1)])
+        {
+            InputEvent::new_in_epoch(seq, seq, INPUT_EPOCH, InputKind::MouseButton, 0, down, 0)
+                .encode(slot);
+        }
+        rx.apply_bundle(&pkt, Instant::now(), 2);
+        ensure!(rx.unique == 2 && rx.stuck() == 0, "recovered click stuck");
+
+        let mut reordered = InputRx::new();
+        let release = InputEvent::new_in_epoch(3, 3, INPUT_EPOCH, InputKind::ReleaseAll, 0, 0, 0);
+        reordered.apply(release, Instant::now(), 3);
+        reordered.apply_bundle(&pkt[INPUT_EVENT_WIRE_LEN..], Instant::now(), 4);
+        ensure!(
+            reordered.unique == 2 && reordered.stuck() == 0,
+            "late press after ReleaseAll"
+        );
+
         let mut notes = Vec::new();
         for rung in rungs() {
             let note = degraded_rung(&rung)
