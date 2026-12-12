@@ -30,6 +30,13 @@ pub const RELAYED_MIN_FRAME_INTERVAL_US: u64 = 1_000_000 / RELAYED_MAX_FPS as u6
 /// the next slot, which would halve the effective rate. Never admits more than 30 fps over 1 s.
 const PACING_SLACK_US: u64 = 1_000;
 
+/// Direction of the transition at the atomic swap, even if the tier changes again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayTransition {
+    Entered,
+    Lifted,
+}
+
 /// Lock-free relay clamp state shared by the session loop and the encoder thread.
 #[derive(Debug)]
 pub struct RelayClampGovernor {
@@ -73,6 +80,14 @@ impl RelayClampGovernor {
     /// Feed the live media-leg tier + canonical path. Returns `true` when the clamp state
     /// flipped (entering or leaving the relayed state) so callers re-apply encoder targets.
     pub fn observe(&self, tier: CarrierTier, path: &NetworkPath) -> bool {
+        self.observe_transition(tier, path).is_some()
+    }
+
+    pub(crate) fn observe_transition(
+        &self,
+        tier: CarrierTier,
+        path: &NetworkPath,
+    ) -> Option<RelayTransition> {
         let relayed = is_https_relayed(tier, path);
         let capped = relayed && self.policy == RelayFallbackPolicy::CappedRecovery;
         let tier = tier.with_capped_recovery(capped);
@@ -80,9 +95,13 @@ impl RelayClampGovernor {
         let prev = self.relayed.swap(relayed, Ordering::AcqRel);
         if prev != relayed {
             self.transitions.fetch_add(1, Ordering::AcqRel);
-            true
+            Some(if relayed {
+                RelayTransition::Entered
+            } else {
+                RelayTransition::Lifted
+            })
         } else {
-            false
+            None
         }
     }
 
@@ -221,6 +240,21 @@ mod tests {
     const RELAY: CarrierTier = CarrierTier::IrohRelay {
         capped_recovery: false,
     };
+
+    #[test]
+    fn only_a_relay_exit_reports_a_lift() {
+        let g = RelayClampGovernor::default();
+        let direct = || g.observe_transition(CarrierTier::IrohDirect, &NetworkPath::DirectLan);
+        assert_eq!(direct(), None);
+        assert_eq!(
+            g.observe_transition(RELAY, &NetworkPath::Idle),
+            Some(RelayTransition::Entered)
+        );
+        assert_eq!(g.observe_transition(RELAY, &NetworkPath::Idle), None);
+        assert_eq!(direct(), Some(RelayTransition::Lifted));
+        assert_eq!(direct(), None);
+        assert_eq!(g.transitions(), 2);
+    }
 
     #[test]
     fn capped_recovery_clamps_and_lifts_instantly_on_iroh_direct() {

@@ -58,17 +58,16 @@ impl EncoderWanHooks {
         self.stress.is_armed() && self.stress.take_keyframe_request()
     }
 
-    /// Effective frame period: stress sweep fps override (if any), then the `<= 30 fps` clamp.
+    /// Apply the stress sweep before the wait checks the live relay clamp.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(super) fn frame_period(&self, native: Duration) -> Duration {
-        let base = if self.stress.is_armed()
+    fn base_period(&self, native: Duration) -> Duration {
+        if self.stress.is_armed()
             && let Some(o) = self.stress.encoder_override()
         {
             Duration::from_micros(1_000_000 / u64::from(o.fps.max(1)))
         } else {
             native
-        };
-        self.clamp.frame_period(base)
+        }
     }
 
     /// Pre-encode frame admission (only paces while relayed; direct paths always pass).
@@ -176,40 +175,56 @@ fn should_reconfigure_vaapi_vbr_bitrate(
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 const MIN_INPUT_WAKE_INTERVAL: Duration = Duration::from_micros(4_166);
 
-/// Sleep out the remainder of `frame_period`, waking early (once `min_wake_interval` has elapsed)
-/// when a fresh `PIIN` input event advances `input_wake` past `observed_input_seq` or `stop_flag`
-/// is raised. Eliminates half-frame phase-alignment dead wait between input injection and capture.
+/// A lift removes only the relay extension. Only fresh input can advance the
+/// next capture ahead of the native (or stress override) deadline.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn frame_wait_remaining(
+    clamp: &RelayClampGovernor,
+    base_period: Duration,
+    min_wake_interval: Duration,
+    fresh_input: bool,
+    elapsed: Duration,
+) -> Duration {
+    let period = clamp.frame_period(base_period);
+    let deadline = if fresh_input {
+        period.min(min_wake_interval)
+    } else {
+        period
+    };
+    deadline.saturating_sub(elapsed)
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn wait_frame_period_or_input_wake(
     loop_start: Instant,
-    frame_period: Duration,
+    base_period: Duration,
+    clamp: &RelayClampGovernor,
     min_wake_interval: Duration,
     observed_input_seq: u64,
     input_wake: &(std::sync::Mutex<u64>, std::sync::Condvar),
     stop_flag: &AtomicBool,
 ) {
-    let min_interval = min_wake_interval.min(frame_period);
-    if let Some(floor_rem) = min_interval.checked_sub(loop_start.elapsed()) {
-        if let Ok(guard) = input_wake.0.lock() {
-            let _ = input_wake
-                .1
-                .wait_timeout_while(guard, floor_rem, |_| !stop_flag.load(Ordering::Relaxed));
-        } else {
-            std::thread::sleep(floor_rem);
+    // Check under the notifier's mutex, including before the first sleep, so
+    // a lift cannot be lost between reading the clamp and parking.
+    let mut seq = input_wake
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !stop_flag.load(Ordering::Relaxed) {
+        let remaining = frame_wait_remaining(
+            clamp,
+            base_period,
+            min_wake_interval,
+            *seq > observed_input_seq,
+            loop_start.elapsed(),
+        );
+        if remaining.is_zero() {
+            break;
         }
-    }
-    if stop_flag.load(Ordering::Relaxed) {
-        return;
-    }
-    let Some(rem) = frame_period.checked_sub(loop_start.elapsed()) else {
-        return;
-    };
-    if let Ok(guard) = input_wake.0.lock() {
-        let _ = input_wake.1.wait_timeout_while(guard, rem, |seq| {
-            *seq <= observed_input_seq && !stop_flag.load(Ordering::Relaxed)
-        });
-    } else {
-        std::thread::sleep(rem);
+        (seq, _) = input_wake
+            .1
+            .wait_timeout(seq, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 }
 
@@ -571,7 +586,8 @@ pub(super) fn run_pinned_blocking_encoder(
             if capturer.is_none() {
                 wait_frame_period_or_input_wake(
                     loop_start,
-                    wan_hooks.frame_period(frame_period),
+                    wan_hooks.base_period(frame_period),
+                    &wan_hooks.clamp,
                     MIN_INPUT_WAKE_INTERVAL,
                     input_seq,
                     &input_wake,
@@ -688,6 +704,18 @@ pub(super) fn run_pinned_blocking_encoder(
             let loop_start = Instant::now();
             let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
             let mut enc_start_us = now_monotonic_us();
+            // AppSrc owns the next frame. Arm recovery before its idle check:
+            // a force-key-unit event alone cannot make unchanged pixels flow.
+            // Keep normal admission pacing even if the request arrived early.
+            let poll_after = is_pipewire || frame_id == 1;
+            let mut action = None;
+            if !poll_after {
+                action = poll_abr_and_publish(&abr, enc_start_us, false, bulk_pressure.as_ref());
+                if action.is_some_and(|act| act.force_keyframe) {
+                    idle_detector.invalidate();
+                    let _ = encoder.force_keyframe();
+                }
+            }
             let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
                 // PipeWire frames arrive already encoded inside GStreamer; dropping one would
                 // break the HEVC reference chain, so relayed sessions are clamped via bitrate.
@@ -740,8 +768,8 @@ pub(super) fn run_pinned_blocking_encoder(
                 }
             };
             let now_us = now_monotonic_us();
-            // Record a freshly-encoded frame in `FirstPictureRecovery` BEFORE polling ABR so
-            // frame #1's IDR satisfies `initial_emitted` instead of triggering a duplicate IDR on frame #2.
+            // Account for the pipeline's automatic first IDR before the first
+            // poll so it does not trigger a duplicate IDR on frame two.
             if let Some(Ok(ref ef)) = encode_attempt {
                 let wire_bytes = ef.hvcc_payload.len();
                 recent_encoded_bytes.push_back((now_us, wire_bytes));
@@ -760,15 +788,16 @@ pub(super) fn run_pinned_blocking_encoder(
             }
             let actual_1s_kbps = ((recent_encoded_sum as u64).saturating_mul(8) / 1_000)
                 .min(u64::from(u32::MAX)) as u32;
-            let is_idle = is_pipewire && encode_attempt.is_none();
-            let action = poll_abr_and_publish(&abr, now_us, is_idle, bulk_pressure.as_ref());
-            if let Some(act) = action {
-                if let Some(kbps) = act.set_bitrate_kbps {
-                    desired_abr_kbps = kbps;
-                }
-                if act.force_keyframe {
+            if poll_after {
+                let is_idle = is_pipewire && encode_attempt.is_none();
+                action = poll_abr_and_publish(&abr, now_us, is_idle, bulk_pressure.as_ref());
+                if action.is_some_and(|act| act.force_keyframe) {
+                    idle_detector.invalidate();
                     let _ = encoder.force_keyframe();
                 }
+            }
+            if let Some(kbps) = action.and_then(|act| act.set_bitrate_kbps) {
+                desired_abr_kbps = kbps;
             }
             let effective_kbps = wan_hooks.effective_kbps(desired_abr_kbps);
             if should_reconfigure_vaapi_vbr_bitrate(
@@ -783,6 +812,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     .store(encoder.current_bitrate_kbps(), Ordering::Release);
             }
             if wan_hooks.stress_keyframe() {
+                idle_detector.invalidate();
                 let _ = encoder.force_keyframe();
             }
             let fec_group = action.map_or(8, |a| a.fec_group_size);
@@ -844,7 +874,8 @@ pub(super) fn run_pinned_blocking_encoder(
             if !is_pipewire {
                 wait_frame_period_or_input_wake(
                     loop_start,
-                    wan_hooks.frame_period(frame_period),
+                    wan_hooks.base_period(frame_period),
+                    &wan_hooks.clamp,
                     MIN_INPUT_WAKE_INTERVAL,
                     input_seq,
                     &input_wake,
@@ -904,6 +935,32 @@ mod tests {
     }
 
     #[test]
+    fn relay_lift_rechecks_the_original_deadline_without_faking_input() {
+        use plugged_in_protocol::{CarrierTier, NetworkPath};
+
+        let clamp = super::RelayClampGovernor::default();
+        let relay = CarrierTier::IrohRelay {
+            capped_recovery: false,
+        };
+        let ms = Duration::from_millis;
+        let remaining = |base, elapsed, input| {
+            super::frame_wait_remaining(&clamp, ms(base), ms(4), input, ms(elapsed))
+        };
+        assert!(clamp.observe(relay, &NetworkPath::Idle));
+        assert_eq!(remaining(16, 20, false), Duration::from_micros(13_333));
+        assert!(clamp.observe(CarrierTier::IrohDirect, &NetworkPath::DirectLan));
+        // Lift before parking or during the wait uses the same loop start.
+        assert_eq!(remaining(16, 20, false), Duration::ZERO);
+        assert_eq!(remaining(16, 6, false), ms(10));
+        assert_eq!(remaining(50, 20, false), ms(30));
+        assert_eq!(remaining(16, 2, true), ms(2));
+        assert_eq!(remaining(16, 6, true), Duration::ZERO);
+        // A re-clamp before the waiter runs supersedes the earlier signal.
+        assert!(clamp.observe(relay, &NetworkPath::Idle));
+        assert_eq!(remaining(16, 20, false), Duration::from_micros(13_333));
+    }
+
+    #[test]
     fn input_wake_honors_min_interval_and_wakes_early_on_fresh_input() {
         let wake = Arc::new((Mutex::new(1u64), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -919,6 +976,7 @@ mod tests {
         wait_frame_period_or_input_wake(
             start,
             Duration::from_millis(80),
+            &super::RelayClampGovernor::default(),
             Duration::from_millis(10),
             1,
             &wake,

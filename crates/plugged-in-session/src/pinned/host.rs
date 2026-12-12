@@ -39,7 +39,7 @@ use crate::recovery::{
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::leg_pair::LegSession;
-use crate::relay_clamp::RelayClampGovernor;
+use crate::relay_clamp::{RelayClampGovernor, RelayTransition};
 use crate::{
     MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_STRS, MAGIC_SYNC, MAGIC_VACK,
     decode_stress_directive, encode_vcfg_datagram, telemetry,
@@ -1705,10 +1705,23 @@ async fn run_streamer(
         // A route change (e.g. `DirectLan` 5 ms -> `TailscaleDirect` 30 ms) re-anchors ABR
         // `min_rtt` at once instead of reading the higher base RTT as a standing queue.
         let current_path = media_session.network_path();
-        if relay_clamp.observe(media_session.carrier_tier(), &current_path) {
+        if let Some(transition) =
+            relay_clamp.observe_transition(media_session.carrier_tier(), &current_path)
+        {
             // Entering / leaving `CappedRecovery`: re-anchor ABR on the new path and refresh
             // the picture with an IDR at the new (clamped or lifted) rate.
             reanchor_abr_on_path_switch(&abr, &stats, true);
+            // Publish the recovery request before waking a capped wait. Pair
+            // with the encoder's predicate check without advancing PIIN.
+            if transition == RelayTransition::Lifted
+                && relay_clamp.policy() == plugged_in_protocol::RelayFallbackPolicy::CappedRecovery
+            {
+                let _guard = input_wake
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                input_wake.1.notify_one();
+            }
         } else if current_path != last_media_network_path {
             reanchor_abr_on_path_switch(&abr, &stats, false);
         }
