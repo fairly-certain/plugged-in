@@ -222,27 +222,38 @@ async fn run_eis_injector_loop(
     ready_tx: mpsc::Sender<Result<DisplayTopology, PlatformError>>,
 ) -> Result<(), PlatformError> {
     let setup = setup_eis_sender().await;
-    let (conn, mut ei_stream, mut abs_dev, mut rel_dev, mut kbd_dev, mut btn_dev, mut scroll_dev, region_bounds) =
-        match setup {
-            Ok(v) => {
-                let topo = DisplayTopology {
-                    generation: 1,
-                    displays: vec![DisplayRect {
-                        x: v.7.0,
-                        y: v.7.1,
-                        width: v.7.2,
-                        height: v.7.3,
-                        scale_milli: 1000,
-                    }],
-                };
-                let _ = ready_tx.send(Ok(topo));
-                v
-            }
-            Err(e) => {
-                let _ = ready_tx.send(Err(PlatformError::Unavailable(e.to_string())));
-                return Err(e);
-            }
-        };
+    // The EIS file descriptor does not own the portal connection. Keep the
+    // session alive until the loop exits, including when input is idle.
+    let (
+        conn,
+        mut ei_stream,
+        mut abs_dev,
+        mut rel_dev,
+        mut kbd_dev,
+        mut btn_dev,
+        mut scroll_dev,
+        region_bounds,
+        _portal_session,
+    ) = match setup {
+        Ok(v) => {
+            let topo = DisplayTopology {
+                generation: 1,
+                displays: vec![DisplayRect {
+                    x: v.7.0,
+                    y: v.7.1,
+                    width: v.7.2,
+                    height: v.7.3,
+                    scale_milli: 1000,
+                }],
+            };
+            let _ = ready_tx.send(Ok(topo));
+            v
+        }
+        Err(e) => {
+            let _ = ready_tx.send(Err(PlatformError::Unavailable(e.to_string())));
+            return Err(e);
+        }
+    };
 
     let (reg_x, reg_y, reg_w, reg_h) = region_bounds;
     let mut mouse_acc = MouseAccumulator::new();
@@ -392,12 +403,18 @@ type EisSetupTuple = (
     Option<reis::event::Device>,
     Option<reis::event::Device>,
     (i32, i32, u32, u32),
+    ashpd::desktop::Session<RemoteDesktop>,
 );
 
 async fn setup_eis_sender() -> Result<EisSetupTuple, PlatformError> {
-    let portal = RemoteDesktop::new().await.map_err(|e| {
-        PlatformError::Unavailable(format!("xdg-desktop-portal RemoteDesktop: {e}"))
-    })?;
+    let connection = super::portal_connection()
+        .await
+        .map_err(|e| PlatformError::Unavailable(format!("xdg-desktop-portal session bus: {e}")))?;
+    let portal = RemoteDesktop::with_connection(connection)
+        .await
+        .map_err(|e| {
+            PlatformError::Unavailable(format!("xdg-desktop-portal RemoteDesktop: {e}"))
+        })?;
     let session = portal
         .create_session(CreateSessionOptions::default())
         .await
@@ -519,5 +536,6 @@ async fn setup_eis_sender() -> Result<EisSetupTuple, PlatformError> {
         btn_dev,
         scroll_dev,
         region_bounds,
+        session,
     ))
 }

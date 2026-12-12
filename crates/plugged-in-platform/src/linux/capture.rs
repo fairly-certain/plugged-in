@@ -139,7 +139,10 @@ pub async fn run_wayland_capture(
     control: Arc<LinuxCaptureControl>,
     edge: Edge,
 ) -> Result<(), PlatformError> {
-    let portal = InputCapture::new()
+    let connection = super::portal_connection()
+        .await
+        .map_err(|e| PlatformError::Unavailable(format!("xdg-desktop-portal session bus: {e}")))?;
+    let portal = InputCapture::with_connection(connection)
         .await
         .map_err(|e| PlatformError::Unavailable(format!("xdg-desktop-portal InputCapture: {e}")))?;
 

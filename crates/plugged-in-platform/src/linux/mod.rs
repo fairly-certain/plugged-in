@@ -23,3 +23,10 @@ pub use screencast::{
     has_persisted_screencast_token, has_persisted_screencast_token_for,
 };
 pub use uinput::LinuxUinputInjector;
+
+// Each portal worker owns a short-lived Tokio runtime. ashpd's default proxy
+// caches a process-wide connection whose reader stops when that runtime exits.
+// Keep the bus and its driver on the same worker for the whole session.
+async fn portal_connection() -> Result<ashpd::zbus::Connection, ashpd::zbus::Error> {
+    ashpd::zbus::Connection::session().await
+}

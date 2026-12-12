@@ -3,7 +3,7 @@
 //! (`pipewiresrc -> vapostproc -> vah265enc`).
 //!
 //! Persists single-use `restore_token`s in `$XDG_STATE_HOME/plugged-in/screencast_token.txt`
-//! (`PersistMode::ExplicitlyRevoked`) so reconnects attach silently without re-prompting.
+//! (`PersistMode::ExplicitlyRevoked`) to request restoration on reconnect.
 
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -179,18 +179,18 @@ impl LinuxScreenCastSession {
                 let _ = stop_tx.send(());
                 let _ = handle.join();
                 return Err(PlatformError::Unavailable(format!(
-                    "ScreenCast portal setup cancelled while waiting for {mode:?} approval"
+                    "ScreenCast portal setup cancelled before the {mode:?} stream was ready"
                 )));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 eprintln!(
-                    "[plugged-in-platform] ScreenCast portal setup timed out after 30s (mode={mode:?}); approve the GNOME ScreenCast dialog on this host to save a restore token."
+                    "[plugged-in-platform] ScreenCast portal setup timed out after 30s (mode={mode:?}); check the desktop portal and approve sharing if prompted."
                 );
                 let _ = stop_tx.send(());
                 let _ = handle.join();
                 return Err(PlatformError::Unavailable(format!(
-                    "ScreenCast portal setup timed out (30s) waiting for {mode:?} approval"
+                    "ScreenCast portal setup timed out (30s) before the {mode:?} stream was ready"
                 )));
             }
             match ready_rx.recv_timeout(remaining.min(poll_slice)) {
@@ -367,6 +367,10 @@ impl Drop for LinuxScreenCastSession {
     }
 }
 
+async fn screencast_portal() -> Result<Screencast, ashpd::Error> {
+    Screencast::with_connection(super::portal_connection().await?).await
+}
+
 async fn run_screencast_session(
     mode: ScreenCastMode,
     cursor_policy: CursorPolicy,
@@ -374,7 +378,7 @@ async fn run_screencast_session(
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     let init_session = async {
-        let portal = Screencast::new().await.map_err(|e| {
+        let portal = screencast_portal().await.map_err(|e| {
             PlatformError::Unavailable(format!("xdg-desktop-portal Screencast: {e}"))
         })?;
 
@@ -587,6 +591,32 @@ async fn run_screencast_session(
             // Cancelled while portal dialog / start was pending: close the D-Bus portal session
             // promptly so GNOME dismisses any open ScreenCastDialog.
             let _ = tokio::time::timeout(Duration::from_millis(150), session.close()).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod portal_tests {
+    use super::*;
+
+    /// Exercise the real session bus without requesting capture or reading any pixels.
+    #[test]
+    #[ignore = "requires a desktop session with the ScreenCast portal"]
+    fn screencast_portal_survives_runtime_recreation() {
+        for attempt in 1..=3 {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("portal runtime");
+            runtime.block_on(async {
+                let sources = tokio::time::timeout(Duration::from_secs(3), async {
+                    let portal = screencast_portal().await.expect("ScreenCast proxy");
+                    portal.available_source_types().await.expect("source types")
+                })
+                .await
+                .unwrap_or_else(|_| panic!("portal stalled on attempt {attempt}"));
+                assert!(sources.contains(SourceType::MONITOR));
+            });
         }
     }
 }
