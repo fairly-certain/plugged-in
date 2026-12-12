@@ -462,8 +462,11 @@ pub async fn run_diagnose_suite() -> (DiagnoseResult, DiagnoseResult, DiagnoseRe
     let _ = run_diagnosed_case("lte_4g        | BASE (32B + ABRv1)", LinkCondition::LTE_4G, false, 0.0, false, 5).await;
     let lte_opt = run_diagnosed_case("lte_4g        | OPTv4(4xStr+ABRv4)", LinkCondition::LTE_4G, false, 0.0, true, 5).await;
 
-    let _ = run_diagnosed_case("wifi+15M_bg   | BASE (32B + ABRv1)", LinkCondition::CAFE_WIFI, false, 15.0, false, 5).await;
-    let wifi_opt = run_diagnosed_case("wifi+15M_bg   | OPTv4(4xStr+ABRv4)", LinkCondition::CAFE_WIFI, false, 15.0, true, 5).await;
+    // Measure both sides of the comparison over sustained contention. A
+    // five-second sample can end during the first ABR recovery cycle.
+    const WIFI_SECS: u64 = 15;
+    let _ = run_diagnosed_case("wifi+15M_bg   | BASE (32B + ABRv1)", LinkCondition::CAFE_WIFI, false, 15.0, false, WIFI_SECS).await;
+    let wifi_opt = run_diagnosed_case("wifi+15M_bg   | OPTv4(4xStr+ABRv4)", LinkCondition::CAFE_WIFI, false, 15.0, true, WIFI_SECS).await;
 
     let _ = run_diagnosed_case("shared_ch_awdl| BASE (32B + ABRv1)", LinkCondition::SHARED_CHANNEL_AWDL, false, 8.0, false, 5).await;
     let chan_opt = run_diagnosed_case("shared_ch_awdl| OPTv4(4xStr+ABRv4)", LinkCondition::SHARED_CHANNEL_AWDL, false, 8.0, true, 5).await;

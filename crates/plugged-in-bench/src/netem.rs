@@ -225,8 +225,11 @@ pub async fn spawn_udp_netem(upstream: SocketAddr, initial: LinkCondition) -> Ne
                 let front_r = front.clone();
                 let cond_r = cond_c2s.clone();
                 let drop_s2c = drop_loss_s2c_ref.clone();
+                // Keep reverse-path loss and jitter independent per flow and
+                // reproducible across ephemeral port assignments.
+                let flow_id = flows.len() as u64;
                 let rev_task = tokio::spawn(async move {
-                    let mut r_rng = ChaCha8Rng::seed_from_u64(0xCAFEBABE ^ peer.port() as u64);
+                    let mut r_rng = ChaCha8Rng::seed_from_u64(0xCAFEBABE ^ flow_id);
                     let mut rbuf = vec![0u8; 2048];
                     while let Ok(rn) = back_r.recv(&mut rbuf).await {
                         let cond = *cond_r.lock().await;
