@@ -230,6 +230,19 @@ impl ArmUnattendedReport {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn verify_reopen(mut open: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    open()?;
+    open().map_err(|e| format!("ScreenCast could not reopen after setup: {e}"))
+}
+
+/// Prepare the physical display without requesting a virtual monitor or input.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn arm_display() -> ArmUnattendedReport {
+    arm_sources(true)
+}
+
 /// Interactive one-time authorization while the user is seated, persisting what unattended
 /// sessions need later:
 /// - Linux: runs the `xdg-desktop-portal` ScreenCast consent flow for `display` (Monitor) and
@@ -237,6 +250,10 @@ impl ArmUnattendedReport {
 /// - macOS: requests Screen Recording consent (`CGVirtualDisplay` needs no further token).
 #[must_use]
 pub fn arm_unattended_sources() -> ArmUnattendedReport {
+    arm_sources(false)
+}
+
+fn arm_sources(_display_only: bool) -> ArmUnattendedReport {
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
         allow(unused_mut)
@@ -251,30 +268,29 @@ pub fn arm_unattended_sources() -> ArmUnattendedReport {
             (SourceMode::Display, ScreenCastMode::Monitor),
             (SourceMode::Virtual, ScreenCastMode::Virtual),
         ] {
-            if has_persisted_screencast_token_for(cast) {
-                armed.push(ArmSourceResult {
-                    mode,
-                    result: "already_persisted",
-                    error: None,
-                });
+            if _display_only && cast == ScreenCastMode::Virtual {
                 continue;
             }
-            match LinuxScreenCastSession::start_with_mode(cast, false) {
-                Ok(session) => {
-                    drop(session);
-                    let persisted = has_persisted_screencast_token_for(cast);
-                    armed.push(ArmSourceResult {
-                        mode,
-                        result: if persisted { "armed" } else { "failed" },
-                        error: (!persisted).then(|| "portal returned no restore token".to_owned()),
-                    });
+            let persisted = has_persisted_screencast_token_for(cast);
+            let result = verify_reopen(|| {
+                let session = LinuxScreenCastSession::start_with_mode(cast, false)
+                    .map_err(|e| e.to_string())?;
+                drop(session);
+                if has_persisted_screencast_token_for(cast) {
+                    Ok(())
+                } else {
+                    Err("portal returned no persistent grant".to_owned())
                 }
-                Err(e) => armed.push(ArmSourceResult {
-                    mode,
-                    result: "failed",
-                    error: Some(e.to_string()),
-                }),
-            }
+            });
+            armed.push(ArmSourceResult {
+                mode,
+                result: match (&result, persisted) {
+                    (Err(_), _) => "failed",
+                    (Ok(()), true) => "already_persisted",
+                    (Ok(()), false) => "armed",
+                },
+                error: result.err(),
+            });
         }
     }
     #[cfg(target_os = "macos")]
@@ -302,6 +318,29 @@ pub fn arm_unattended_sources() -> ArmUnattendedReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setup_checks_reopening_and_stops_on_denial() {
+        let mut calls = 0;
+        let result = verify_reopen(|| {
+            calls += 1;
+            if calls == 1 {
+                Ok(())
+            } else {
+                Err("stale bus".into())
+            }
+        });
+        assert_eq!(calls, 2);
+        assert!(result.unwrap_err().contains("stale bus"));
+        calls = 0;
+        let result = verify_reopen(|| {
+            calls += 1;
+            Err("denied".into())
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(result, Err("denied".into()));
+    }
 
     fn mac(f: impl FnOnce(&mut SourceProbeFacts)) -> Vec<SeatSourceStatus> {
         let mut facts = SourceProbeFacts {

@@ -4,6 +4,23 @@ An embeddable, ultra-low-latency, clean-room personal device fabric in Rust (`Ap
 
 Designed on the **`libghostty` model**: the core library owns zero UI and zero windowing, exposing a safe Rust API (for direct Cargo embedding into apps like `somewhere-desktop` and `plugged-in-desktop`), a C11 ABI (`plugged-in-ffi`), and Swift/Kotlin bindings (`plugged-in-uniffi`).
 
+## Set up remote display sharing on Linux
+
+Run `bash scripts/install-agent-linux.sh --arm-display` in your Wayland session.
+Choose the display and allow sharing when prompted. The agent opens the display
+twice to check that the desktop portal can restore your permission. This step
+requests only the physical display. Keyboard control and virtual displays have
+separate permissions.
+
+To check an existing installation, close any active sharing session and run
+`~/.local/bin/plugged-in-agent --arm-display` from the same Linux account.
+Over SSH, use the signed-in desktop session's user bus. A valid saved grant
+can be reused remotely. If the desktop asks for fresh consent, approve it
+from the graphical session before relying on unattended access.
+
+From a Mac, close the viewer and run `scripts/check-linux-display.sh ssh-host`
+to check a saved grant over SSH. Use the SSH alias of the signed-in desktop user.
+
 ## Workspace Layout
 
 | Crate | Role |

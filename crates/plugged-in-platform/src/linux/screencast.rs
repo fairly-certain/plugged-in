@@ -179,18 +179,18 @@ impl LinuxScreenCastSession {
                 let _ = stop_tx.send(());
                 let _ = handle.join();
                 return Err(PlatformError::Unavailable(format!(
-                    "ScreenCast portal setup cancelled while waiting for {mode:?} approval"
+                    "ScreenCast portal setup cancelled for {mode:?}"
                 )));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 eprintln!(
-                    "[plugged-in-platform] ScreenCast portal setup timed out after 30s (mode={mode:?}); approve the GNOME ScreenCast dialog on this host to save a restore token."
+                    "[plugged-in-platform] ScreenCast portal setup timed out after 30s (mode={mode:?}); check the desktop portal and any pending sharing prompt."
                 );
                 let _ = stop_tx.send(());
                 let _ = handle.join();
                 return Err(PlatformError::Unavailable(format!(
-                    "ScreenCast portal setup timed out (30s) waiting for {mode:?} approval"
+                    "ScreenCast portal setup timed out (30s) for {mode:?}"
                 )));
             }
             match ready_rx.recv_timeout(remaining.min(poll_slice)) {
@@ -374,7 +374,13 @@ async fn run_screencast_session(
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     let init_session = async {
-        let portal = Screencast::new().await.map_err(|e| {
+        // Each stream owns a short-lived Tokio runtime. ashpd's default session
+        // bus is process-wide, so its I/O task dies with the first stream.
+        // Keep the connection and the executor that drives it on the same lifetime.
+        let bus = ashpd::zbus::Connection::session()
+            .await
+            .map_err(|e| PlatformError::Unavailable(format!("ScreenCast session bus: {e}")))?;
+        let portal = Screencast::with_connection(bus).await.map_err(|e| {
             PlatformError::Unavailable(format!("xdg-desktop-portal Screencast: {e}"))
         })?;
 

@@ -65,6 +65,8 @@ pub use power::{
     PowerListenerGuard, PowerSubscription, SleepAck, TeardownReason, TeardownReport, TeardownStep,
     native_power_backend,
 };
+#[cfg(target_os = "linux")]
+pub use source_probe::arm_display;
 pub use source_probe::{
     ArmSourceResult, ArmUnattendedReport, PHYSICAL_WAKE_ENV, SourceProbeFacts,
     arm_unattended_sources, probe_source_statuses, statuses_from_facts,
