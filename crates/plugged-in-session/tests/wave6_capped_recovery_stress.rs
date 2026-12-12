@@ -11,17 +11,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use plugged_in_media::{FastTestCardNv12Generator, IdleDetector, now_monotonic_us};
 use plugged_in_platform::{
     BufferProfile, InputInjector, PhysicalWakePolicy, PlatformError, TrafficClass,
 };
 use plugged_in_protocol::{
     CarrierTier, InputEvent, InputKind, NetworkPath, ReceiverKeyState, ScreenPermission,
 };
+use plugged_in_session::telemetry::{TraceEventKind, host_stages};
 use plugged_in_session::{
     BindLegRole, HostSourceMode, LegSession, NetemFaultConfig, PinnedBulkWorkloadConfig,
-    PinnedHostConfig, PinnedHostStats, RELAYED_MAX_KBPS, SessionFlightRecorder, SingleUseBindSlot,
-    StressController, VtDataRateLimitsMode, WaterfallSnapshot, accept_pinned_leg, dial_pinned_leg,
-    generate_session_binding_token, run_pinned_host_streamer,
+    PinnedHostConfig, PinnedHostStats, RELAYED_MAX_KBPS, RelayClampGovernor, SessionFlightRecorder,
+    SingleUseBindSlot, StressController, TelemetryHub, VtDataRateLimitsMode, WaterfallSnapshot,
+    accept_pinned_leg, dial_pinned_leg, generate_session_binding_token, run_pinned_host_streamer,
 };
 use plugged_in_transport::{BulkYieldPolicy, PathKind, PeerSession, QuicPeer, SessionRole};
 
@@ -248,10 +250,164 @@ async fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     cond()
 }
 
-async fn fps_over(stats: &PinnedHostStats, window: Duration) -> f64 {
+// Linux truncates the encoder thread name to 15 bytes. Parallel sessions can
+// have the same name, so never attribute an ambiguous sample to this host.
+#[cfg(target_os = "linux")]
+fn encoder_schedstat() -> Option<(u32, u64, u64)> {
+    let mut tasks = std::fs::read_dir("/proc/self/task")
+        .ok()?
+        .flatten()
+        .filter(|task| {
+            std::fs::read_to_string(task.path().join("comm"))
+                .is_ok_and(|name| name.trim() == "plugged-in-scre")
+        });
+    let task = tasks.next()?;
+    if tasks.next().is_some() {
+        return None;
+    }
+    let tid = task.file_name().to_str()?.parse().ok()?;
+    let stat = std::fs::read_to_string(task.path().join("schedstat")).ok()?;
+    let mut fields = stat.split_whitespace();
+    Some((
+        tid,
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn encoder_schedstat() -> Option<(u32, u64, u64)> {
+    None
+}
+
+// Include stalls at both edges, including a completely silent window.
+fn max_gap(start: u64, end: u64, timestamps: impl Iterator<Item = u64>) -> u64 {
+    let mut previous = start;
+    let mut longest = 0;
+    for ts in timestamps.chain([end]) {
+        longest = longest.max(ts.saturating_sub(previous));
+        previous = ts;
+    }
+    longest
+}
+
+#[test]
+fn pacing_gaps_include_window_edges() {
+    assert_eq!(max_gap(100, 200, [].into_iter()), 100);
+    assert_eq!(max_gap(100, 200, [180, 190].into_iter()), 80);
+    assert_eq!(max_gap(100, 200, [110, 120].into_iter()), 80);
+    assert_eq!(max_gap(100, 200, [110, 190].into_iter()), 80);
+}
+
+async fn fps_over(
+    phase: &str,
+    stats: &PinnedHostStats,
+    governor: &RelayClampGovernor,
+    hub: &TelemetryHub,
+    window: Duration,
+) -> f64 {
+    let paced = governor.frames_paced_out();
+    let transitions = governor.transitions();
+    let start = now_monotonic_us();
     let f0 = stats.frames_sent();
-    tokio::time::sleep(window).await;
-    (stats.frames_sent() - f0) as f64 / window.as_secs_f64()
+    // Start the timer before reading procfs so diagnostics don't postpone recovery.
+    let timer = tokio::time::sleep(window);
+    let sched = encoder_schedstat();
+    timer.await;
+    let frames = stats.frames_sent() - f0;
+    let end = now_monotonic_us();
+    let cpu_and_runqueue_us =
+        sched
+            .zip(encoder_schedstat())
+            .and_then(|((tid, cpu, wait), (tid2, cpu2, wait2))| {
+                (tid == tid2).then_some(())?;
+                Some((
+                    cpu2.checked_sub(cpu)? / 1000,
+                    wait2.checked_sub(wait)? / 1000,
+                ))
+            });
+    // Keep the original frame-count gates. Report timer overrun separately.
+    let fps = frames as f64 / window.as_secs_f64();
+    let elapsed = Duration::from_micros(end - start);
+    let elapsed_fps = frames as f64 / elapsed.as_secs_f64();
+    let events = hub.flight_recorder().to_trace_events("");
+    let mut sends = Vec::new();
+    let mut sources = Vec::new();
+    let mut first_fresh_send_us = None;
+    let mut drops = 0;
+    let mut stages = [Vec::new(), Vec::new(), Vec::new()];
+    for event in events {
+        if !(start..end).contains(&event.ts_us) {
+            continue;
+        }
+        match event.event {
+            TraceEventKind::FrameHost { source_pts_us, .. } => {
+                sends.push(event.ts_us);
+                // Synthetic PTS is sampled AFTER card generation and idle hashing.
+                // This covers only frames sent in this window. It cannot isolate render time.
+                if (start..end).contains(&source_pts_us) {
+                    sources.push(source_pts_us);
+                    first_fresh_send_us.get_or_insert(event.ts_us - start);
+                }
+                for (samples, name) in stages.iter_mut().zip([
+                    host_stages::ENCODE,
+                    host_stages::CHANNEL_QUEUE,
+                    host_stages::QUIC_SLICE_TX,
+                ]) {
+                    if let Some(&us) = event.stages_us.get(name) {
+                        samples.push(us);
+                    }
+                }
+            }
+            TraceEventKind::DropEvent { .. } => drops += 1,
+            _ => {}
+        }
+    }
+    let stage_times = stages.map(|mut samples| {
+        samples.sort_unstable();
+        let max = *samples.last()?;
+        Some((samples.len(), samples[samples.len() / 2], max))
+    });
+    eprintln!(
+        "wave6 {phase} frames={frames} gate_fps={fps} elapsed={elapsed:?} elapsed_fps={elapsed_fps:.2} \
+         tier={:?} period={:?} paced_out={} transitions={} encoder_kbps={} \
+         traced={} drops={drops} first_fresh_send_us={first_fresh_send_us:?} max_send_gap_us={} in_window_sources={} max_source_gap_us={} \
+         encode_queue_tx_count_median_max_us={stage_times:?} encoder_cpu_runqueue_us={cpu_and_runqueue_us:?}",
+        governor.carrier_tier(),
+        governor.frame_period(Duration::from_micros(16_666)),
+        governor.frames_paced_out() - paced,
+        governor.transitions() - transitions,
+        stats.bitrate_kbps(),
+        sends.len(),
+        max_gap(start, end, sends.into_iter()),
+        sources.len(),
+        max_gap(start, end, sources.into_iter()),
+    );
+    fps
+}
+
+// The host timestamps the synthetic source only after both operations. Replay
+// them separately with the same dimensions and build profile, off the live path.
+fn report_source_cost(width: u32, height: u32) {
+    let mut card = FastTestCardNv12Generator::new(width, height);
+    let mut idle = IdleDetector::new();
+    let mut render = Duration::ZERO;
+    let mut hash = Duration::ZERO;
+    const SAMPLES: u32 = 12;
+    for id in 1..=SAMPLES {
+        let start = Instant::now();
+        let planes = card.render(id);
+        render += start.elapsed();
+        let start = Instant::now();
+        std::hint::black_box(idle.inspect_nv12(planes, id == 1));
+        hash += start.elapsed();
+    }
+    eprintln!(
+        "wave6 isolated_source={width}x{height} samples={SAMPLES} mean_render={:?} mean_idle_check={:?} skipped={}",
+        render / SAMPLES,
+        hash / SAMPLES,
+        idle.skipped_frames(),
+    );
 }
 
 fn piin(ev: &InputEvent) -> Bytes {
@@ -265,11 +421,21 @@ fn piin(ev: &InputEvent) -> Bytes {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn capped_recovery_clamps_relayed_media_and_lifts_instantly_on_direct() {
-    let rig = bound_legs("scr-w6-capped").await;
+    // Independent control with the same encoder, loopback and bulk workload. A slow
+    // control is diagnostic only and never excuses a slow recovery.
+    eprintln!(
+        "wave6 available_parallelism={:?}",
+        std::thread::available_parallelism()
+    );
+    run_masked_host("scr-w6-control", CarrierTier::IrohDirect).await;
+    run_masked_host("scr-w6-capped", RELAY).await;
+}
+
+async fn run_masked_host(sid: &str, initial: CarrierTier) {
+    let rig = bound_legs(sid).await;
     let stress = StressController::new_shared();
-    // Start relayed (UDP-blocked firewall): tier masked to `IrohRelay` before streaming.
     stress.arm(NetemFaultConfig {
-        mask_tier: Some(RELAY),
+        mask_tier: Some(initial),
         ..NetemFaultConfig::default()
     });
     let control = LegSession::from(rig.host_ctrl.clone()).with_stress(Arc::clone(&stress));
@@ -280,34 +446,72 @@ async fn capped_recovery_clamps_relayed_media_and_lifts_instantly_on_direct() {
         payload_bytes: 64 * 1024,
         yield_policy: BulkYieldPolicy::default(),
     };
-    let host = tokio::spawn(run_pinned_host_streamer(host_cfg(
+    let governor = Arc::new(RelayClampGovernor::default());
+    let hub = Arc::new(TelemetryHub::in_memory());
+    let mut cfg = host_cfg(
         control,
         media,
         ScreenPermission::ViewOnly,
         None,
         shutdown_rx,
         Arc::clone(&stats),
-        None,
+        Some(Arc::clone(&hub)),
         Some(bulk),
-    )));
+    );
+    cfg.relay_clamp = Some(Arc::clone(&governor));
+    let host = tokio::spawn(run_pinned_host_streamer(cfg));
     let stop = Arc::new(AtomicBool::new(false));
     let pump = spawn_viewer_pump(&rig, Arc::clone(&stop));
 
     assert!(
         wait_until(Duration::from_secs(8), || stats.frames_sent() >= 5).await,
-        "host must stream while relayed (CappedRecovery keeps video alive)"
+        "host must stream with initial tier {initial:?}"
     );
+    assert_eq!(stats.carrier_tier(), initial);
+    if initial == RELAY {
+        check_recovery(&stats, &governor, &hub, &stress).await;
+    } else {
+        fps_over(
+            "never_clamped",
+            &stats,
+            &governor,
+            &hub,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(governor.transitions(), 0);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), host).await;
+    pump.abort();
+    for p in &rig.peers {
+        p.close();
+    }
+    if initial == CarrierTier::IrohDirect {
+        report_source_cost(stats.width(), stats.height());
+    }
+}
+
+async fn check_recovery(
+    stats: &PinnedHostStats,
+    governor: &RelayClampGovernor,
+    hub: &TelemetryHub,
+    stress: &StressController,
+) {
     assert!(
         stats.is_relayed_low_bandwidth(),
         "Relayed · Low-Bandwidth pill"
     );
-    assert_eq!(stats.carrier_tier(), RELAY);
+    assert_eq!(governor.clamp_fps(60), 30);
+    assert_eq!(governor.clamp_kbps(8_000), RELAYED_MAX_KBPS);
     assert!(
         stats.bitrate_kbps() <= RELAYED_MAX_KBPS,
         "bitrate {} kbps must be clamped to <= 1.5 Mbps",
         stats.bitrate_kbps()
     );
-    let relayed_fps = fps_over(&stats, Duration::from_secs(2)).await;
+    let relayed_fps = fps_over("relay", stats, governor, hub, Duration::from_secs(2)).await;
     assert!(
         relayed_fps <= 30.5,
         "relayed fps {relayed_fps} must be <= 30"
@@ -320,7 +524,7 @@ async fn capped_recovery_clamps_relayed_media_and_lifts_instantly_on_direct() {
     assert!(!stats.bulk_completed.load(Ordering::Acquire));
     assert_eq!(stats.bulk_bytes_sent.load(Ordering::Acquire), 0);
 
-    // Hole-punch upgrade to `IrohDirect`: the clamp lifts at once.
+    // Only the tier changes. The transport remains direct loopback throughout.
     let lifted_at = Instant::now();
     stress.arm(NetemFaultConfig {
         mask_tier: Some(CarrierTier::IrohDirect),
@@ -330,16 +534,21 @@ async fn capped_recovery_clamps_relayed_media_and_lifts_instantly_on_direct() {
         wait_until(Duration::from_millis(500), || !stats
             .is_relayed_low_bandwidth())
         .await,
-        "clamp must lift within one 100 ms observation tick"
+        "clamp must lift within 500 ms"
     );
     assert!(lifted_at.elapsed() < Duration::from_millis(500));
     assert_eq!(stats.carrier_tier(), CarrierTier::IrohDirect);
     // The encoder target is no longer capped: it follows the (feedback-free, decaying) ABR
     // target again instead of the 1.5 Mbps relay ceiling.
-    let governor = plugged_in_session::RelayClampGovernor::default();
-    governor.observe(CarrierTier::IrohDirect, &NetworkPath::DirectLan);
+    let lift_delay = lifted_at.elapsed();
+    assert_eq!(governor.carrier_tier(), CarrierTier::IrohDirect);
+    assert_eq!(governor.clamp_fps(60), 60);
     assert_eq!(governor.clamp_kbps(8_000), 8_000);
-    let direct_fps = fps_over(&stats, Duration::from_secs(1)).await;
+    let paced = governor.frames_paced_out();
+    let direct_fps = fps_over("recovery", stats, governor, hub, Duration::from_secs(1)).await;
+    eprintln!("wave6 observed_lift_delay={lift_delay:?}");
+    assert_eq!(governor.transitions(), 2, "one clamp and one lift");
+    assert_eq!(governor.frames_paced_out(), paced, "residual direct pacing");
     assert!(
         direct_fps > 40.0,
         "native rate must resume on direct ({direct_fps} fps)"
@@ -352,14 +561,6 @@ async fn capped_recovery_clamps_relayed_media_and_lifts_instantly_on_direct() {
         .await,
         "bulk clipboard must resume on direct path"
     );
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), host).await;
-    pump.abort();
-    for p in &rig.peers {
-        p.close();
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
