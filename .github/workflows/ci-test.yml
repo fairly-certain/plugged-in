@@ -20,8 +20,10 @@ env:
 
 jobs:
   linux-test:
+    env:
+      PI_TEST_GROUP: linux
     name: Linux test, invariants & transport gates
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -33,28 +35,7 @@ jobs:
           toolchain: "1.100.0"
           components: clippy, rustfmt
 
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config cmake clang libclang-dev \
-            libwayland-dev libxkbcommon-dev \
-            libpipewire-0.3-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            libva-dev libdrm-dev libvulkan-dev \
-            nftables iproute2 conntrack
-
-      # patchbay_roam (W3-06) builds real NAT/roaming topologies in unprivileged user + network
-      # namespaces. Ubuntu 24.04 blocks unprivileged userns via AppArmor by default. This runs
-      # BEFORE scripts/check.sh because `cargo test --workspace` also executes patchbay_roam,
-      # which fails loudly (never skips) when namespaces, nft, tc, ip or conntrack are missing.
-      - name: Allow unprivileged user namespaces (patchbay)
-        run: |
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          unshare --user --map-current-user --net true
-          nft --version && tc -V && ip -V && conntrack --version
+      - uses: ./.github/actions/setup-linux
 
       - name: Offline external-types guard (self-test + repository scan)
         run: python3 scripts/check-external-types.py --self-test && python3 scripts/check-external-types.py
@@ -72,7 +53,7 @@ jobs:
         run: bash scripts/check.sh
 
       - name: Tests (default features)
-        run: cargo test --workspace
+        run: bash scripts/test-workspace.sh
 
       - name: Tests (lean plugged-in-core, no engine/tokio/quinn)
         run: cargo test -p plugged-in-core --no-default-features
@@ -86,7 +67,7 @@ jobs:
   external-types-nightly:
     name: cargo-check-external-types (nightly)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 25
     # Advisory on PRs and manual runs (nightly rustdoc JSON can drift); strict on the nightly schedule.
     continue-on-error: ${{ github.event_name != 'schedule' }}
@@ -102,7 +83,7 @@ jobs:
       - name: Install native build dependencies (for aws-lc-sys)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config cmake clang libclang-dev
+          sudo apt-get install -y --no-install-recommends mold pkg-config cmake clang libclang-dev
 
       - name: Install cargo-check-external-types
         run: cargo +nightly install --locked cargo-check-external-types
@@ -130,3 +111,21 @@ jobs:
             --manifest-path crates/plugged-in-core/Cargo.toml \
             --no-default-features \
             --config "$config"
+
+  video:
+    name: HEVC session loopbacks
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 30
+    env:
+      PI_TEST_GROUP: video
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: "1.100.0"
+      - name: HEVC session tests with all features
+        run: bash scripts/test-workspace.sh --all-features
+      - name: HEVC session tests with default features
+        run: bash scripts/test-workspace.sh
