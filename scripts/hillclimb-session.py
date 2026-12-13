@@ -2049,9 +2049,22 @@ def compare_scorecards(
     def add_nested(label: str, group: str, field: str, lower_is_better: bool = True) -> None:
         b = baseline.get(group)
         c = candidate.get(group)
-        if isinstance(b, dict) and isinstance(c, dict) and field in b and field in c:
+        if (
+            isinstance(b, dict)
+            and isinstance(c, dict)
+            and b.get(field) is not None
+            and c.get(field) is not None
+        ):
             metrics.append(_diff_metric(label, float(b[field]), float(c[field]), lower_is_better))
 
+    def add_top(label: str, field: str, lower_is_better: bool = True) -> None:
+        b = baseline.get(field)
+        c = candidate.get(field)
+        if b is not None and c is not None:
+            metrics.append(_diff_metric(label, float(b), float(c), lower_is_better))
+
+    add_top("handshake_ms", "handshake_ms", True)
+    add_top("time_to_first_frame_ms", "time_to_first_frame_ms", True)
     add_nested("to_present_call_p50_ms", "to_present_call_ms", "p50_ms", True)
     add_nested("to_present_call_p95_ms", "to_present_call_ms", "p95_ms", True)
     add_nested("to_vsync_p50_ms", "to_vsync_ms", "p50_ms", True)
@@ -2061,6 +2074,9 @@ def compare_scorecards(
         "passive_input_to_display_p95_ms", "passive_input_to_display_ms", "p95_ms", True
     )
     add_nested("cursor_plane_p99_ms", "cursor_plane_ms", "p99_ms", True)
+    add_nested("psnr_db", "static_visual", "psnr_db", False)
+    add_nested("ssim", "static_visual", "ssim", False)
+    add_nested("viewer_presented_frames", "domain_audit", "viewer_presented_frames", False)
 
     metrics.append(
         _diff_metric(
@@ -2098,12 +2114,31 @@ def compare_scorecards(
         )
     )
 
+    add_nested("hover_reaction_p50_ms", "hover_oracle", "reaction_p50_ms", True)
     add_nested("hover_reaction_p95_ms", "hover_oracle", "reaction_p95_ms", True)
     cand_hover = candidate.get("hover_oracle") or {}
+    cand_visual = candidate.get("static_visual") or {}
+    cand_domain = candidate.get("domain_audit") or {}
+    visual_failed = (
+        cand_visual.get("passes_lan_gate") is False
+        or cand_visual.get("barcode_ok") is False
+        or (
+            cand_visual.get("psnr_db") is not None
+            and float(cand_visual["psnr_db"]) < 38.0
+        )
+        or (
+            cand_visual.get("ssim") is not None
+            and float(cand_visual["ssim"]) < 0.97
+        )
+    )
     has_regression = (
         any(m["status"] == "REGRESSION" for m in metrics)
         or int(candidate.get("stuck_keys", 0)) > 0
         or int(cand_hover.get("wrong_matches", 0) or 0) > 0
+        or bool(cand_hover.get("p95_censored_by_misses", False))
+        or int(cand_domain.get("unattributed_drops", 0) or 0) > 0
+        or bool(candidate.get("telemetry_gap", False))
+        or visual_failed
     )
     return {
         "metrics": metrics,

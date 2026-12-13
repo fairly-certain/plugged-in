@@ -106,6 +106,55 @@ class SessionVerdictTests(unittest.TestCase):
                     self.assertEqual(cleanup.call_count, 2)
                     self.assertEqual(passed, outcome == "clean")
 
+    def test_compare_scorecards_catches_fake_speedup_regressions(self):
+        compare = driver["compare_scorecards"]
+        base = {
+            "handshake_ms": 120.0,
+            "time_to_first_frame_ms": 400.0,
+            "static_visual": {
+                "psnr_db": 40.0,
+                "ssim": 0.999,
+                "barcode_ok": True,
+                "passes_lan_gate": True,
+            },
+            "domain_audit": {
+                "viewer_received_frames": 300,
+                "viewer_presented_frames": 300,
+                "unattributed_drops": 0,
+            },
+            "hover_oracle": {
+                "reaction_p50_ms": 40.0,
+                "reaction_p95_ms": 55.0,
+                "wrong_matches": 0,
+                "p95_censored_by_misses": False,
+            },
+        }
+        # Genuine TTFF improvement with all guardrails intact passes.
+        better = {
+            **base,
+            "time_to_first_frame_ms": 280.0,
+        }
+        res_ok = compare(base, better)
+        self.assertFalse(res_ok["has_regression"])
+        ttff_row = next(m for m in res_ok["metrics"] if m["metric"] == "time_to_first_frame_ms")
+        self.assertEqual(ttff_row["status"], "WIN")
+
+        # SSIM below 0.97 fails even though 0.96 vs 0.999 is under 5% relative diff.
+        bad_ssim = {
+            **better,
+            "static_visual": {**base["static_visual"], "ssim": 0.96},
+        }
+        self.assertTrue(compare(base, bad_ssim)["has_regression"])
+
+        # Dropping presented frames, unattributed drops, or censored hover p95 fails.
+        for bad_cand in (
+            {**better, "domain_audit": {**base["domain_audit"], "viewer_presented_frames": 250}},
+            {**better, "domain_audit": {**base["domain_audit"], "unattributed_drops": 1}},
+            {**better, "hover_oracle": {**base["hover_oracle"], "p95_censored_by_misses": True}},
+            {**better, "telemetry_gap": True},
+        ):
+            self.assertTrue(compare(base, bad_cand)["has_regression"])
+
 
 if __name__ == "__main__":
     unittest.main()
