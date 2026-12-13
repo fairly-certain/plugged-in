@@ -74,6 +74,34 @@ impl EncoderWanHooks {
     pub(super) fn admit(&self, now_us: u64, force_keyframe: bool) -> bool {
         !self.clamp.is_relayed() || self.clamp.admit_frame(now_us, true, force_keyframe)
     }
+
+    /// Pre-encode minimum frame interval (nanoseconds) for live Linux PipeWire capture.
+    ///
+    /// - Direct / unclamped (and no stress FPS cap below `native_fps`): `0` (zero-overhead
+    ///   pass-through).
+    /// - Relayed `DirectOnlyPause`: `u64::MAX` (drop raw buffers before VA-API encode).
+    /// - Relayed `CappedRecovery` (`<= 30 fps`) or stress FPS cap below `native_fps`: minimum
+    ///   inter-frame interval in nanoseconds (e.g. `33_333_000` ns for `<= 30 fps`).
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn live_pre_encode_min_interval_ns(&self, native_fps: u32) -> u64 {
+        if self.clamp.video_paused() {
+            return u64::MAX;
+        }
+        let mut min_interval_ns = if self.clamp.is_relayed_low_bandwidth() {
+            crate::relay_clamp::RELAYED_MIN_FRAME_INTERVAL_US.saturating_mul(1_000)
+        } else {
+            0
+        };
+        if self.stress.is_armed()
+            && let Some(o) = self.stress.encoder_override()
+            && o.fps > 0
+            && u32::from(o.fps) < native_fps
+        {
+            let stress_ns = 1_000_000_000u64 / u64::from(o.fps);
+            min_interval_ns = min_interval_ns.max(stress_ns);
+        }
+        min_interval_ns
+    }
 }
 
 /// Record a host-side encoder-thread drop into `telemetry` (no-op when `None`).
@@ -688,6 +716,9 @@ pub(super) fn run_pinned_blocking_encoder(
         if is_pipewire {
             // Sample `last_injected_input_seq` at PipeWire buffer ingress (before encode).
             encoder.set_input_seq_source(Arc::clone(&last_injected_input_seq));
+            // Enforce pre-encode relay FPS admission before `vapostproc` + `vah265enc`
+            // (`0` on direct paths for zero-overhead 60 fps pass-through).
+            encoder.set_pre_encode_min_interval_ns(wan_hooks.live_pre_encode_min_interval_ns(fps));
         }
 
         // Emit real frame #1 directly as the initial IDR instead of dummy frame #0 `prewarm()`.
@@ -729,6 +760,12 @@ pub(super) fn run_pinned_blocking_encoder(
                     .bitrate_kbps
                     .store(encoder.current_bitrate_kbps(), Ordering::Release);
             }
+            if is_pipewire {
+                // Keep the GStreamer `pwsrc:src` pre-encode admission gate synchronized with
+                // live `RelayClampGovernor` clamp/lift transitions BEFORE recovery IDR arming.
+                encoder
+                    .set_pre_encode_min_interval_ns(wan_hooks.live_pre_encode_min_interval_ns(fps));
+            }
             let stress_idr = wan_hooks.stress_keyframe();
             let recovery = stress_idr || action.is_some_and(|act| act.force_keyframe);
             if recovery {
@@ -763,8 +800,10 @@ pub(super) fn run_pinned_blocking_encoder(
                     apply_action(action, &mut encoder, &mut idle_detector, recent_encoded_sum);
             }
             let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
-                // PipeWire frames arrive already encoded inside GStreamer; dropping one would
-                // break the HEVC reference chain, so relayed sessions are clamped via bitrate.
+                // Pre-encode relay FPS admission runs inside the GStreamer `pwsrc:src` pad probe
+                // BEFORE `vapostproc` + `vah265enc`; never drop already-encoded HEVC frames here.
+                encoder
+                    .set_pre_encode_min_interval_ns(wan_hooks.live_pre_encode_min_interval_ns(fps));
                 encoder.recv_timeout(Duration::from_millis(20))
             } else if !wan_hooks.admit(now_monotonic_us(), frame_id == 1) {
                 None
@@ -1040,5 +1079,80 @@ mod tests {
             elapsed >= Duration::from_millis(9) && elapsed < Duration::from_millis(60),
             "expected wake right after fresh input (10..60ms), got {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn pipewire_pre_encode_interval_tracks_relay_clamp_pause_lift_and_stress() {
+        use plugged_in_protocol::{
+            CarrierTier, NetworkPath, RelayFallbackPolicy, StressDirective, StressPreset,
+        };
+
+        let clamp = Arc::new(super::RelayClampGovernor::default());
+        let stress = super::StressController::new_shared();
+        let hooks = super::EncoderWanHooks::new(Arc::clone(&clamp), Arc::clone(&stress));
+
+        // Direct path: zero-overhead unclamped pass-through.
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60), 0);
+
+        // Relayed CappedRecovery: <= 30 fps pre-encode interval (`33_333_000` ns).
+        let relay = CarrierTier::IrohRelay {
+            capped_recovery: false,
+        };
+        assert!(clamp.observe(relay, &NetworkPath::Idle));
+        assert_eq!(
+            hooks.live_pre_encode_min_interval_ns(60),
+            crate::relay_clamp::RELAYED_MIN_FRAME_INTERVAL_US * 1_000
+        );
+
+        // Immediate lift back to DirectLan restores unclamped pass-through.
+        assert!(clamp.observe(CarrierTier::IrohDirect, &NetworkPath::DirectLan));
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60), 0);
+
+        // Tailscale DERP also engages pre-encode 30 fps clamp; direct lifts immediately.
+        assert!(clamp.observe(
+            CarrierTier::TailscaleRelay,
+            &NetworkPath::TailscaleDerp {
+                region: "dub".into(),
+            }
+        ));
+        assert_eq!(
+            hooks.live_pre_encode_min_interval_ns(60),
+            crate::relay_clamp::RELAYED_MIN_FRAME_INTERVAL_US * 1_000
+        );
+        assert!(clamp.observe(CarrierTier::TailscaleDirect, &NetworkPath::TailscaleDirect));
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60), 0);
+
+        // Stress sweep requesting 30 fps caps below native 60 fps; 60/120 fps stays unclamped.
+        stress
+            .apply_directive(
+                StressDirective::Start {
+                    preset: StressPreset::AbrKeyframeSweep,
+                },
+                true,
+                1_000_000,
+            )
+            .expect("start ABR keyframe sweep");
+        // Step 0 of ABR_SWEEP_STEPS is (1_500 kbps, 30 fps).
+        assert_eq!(
+            hooks.live_pre_encode_min_interval_ns(60),
+            1_000_000_000 / 30
+        );
+        // Advance to step 1: (5_000 kbps, 60 fps) -> not below native 60 fps, so unclamped.
+        stress.tick(2_100_000);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60), 0);
+
+        // DirectOnlyPause drops raw frames before encode while relayed, then lifts cleanly.
+        let pause_clamp = Arc::new(super::RelayClampGovernor::new(
+            RelayFallbackPolicy::DirectOnlyPause,
+        ));
+        let pause_hooks = super::EncoderWanHooks::new(
+            Arc::clone(&pause_clamp),
+            super::StressController::new_shared(),
+        );
+        assert_eq!(pause_hooks.live_pre_encode_min_interval_ns(60), 0);
+        assert!(pause_clamp.observe(relay, &NetworkPath::Idle));
+        assert_eq!(pause_hooks.live_pre_encode_min_interval_ns(60), u64::MAX);
+        assert!(pause_clamp.observe(CarrierTier::DirectLan, &NetworkPath::DirectLan));
+        assert_eq!(pause_hooks.live_pre_encode_min_interval_ns(60), 0);
     }
 }

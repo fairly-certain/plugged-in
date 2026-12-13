@@ -48,9 +48,101 @@ struct PipeWireCaptureMeta {
 
 const CAPTURE_HISTORY: usize = 64;
 const ENCODED_BACKLOG: usize = 2;
+/// GStreamer 1.x `GstPadProbeReturn::GST_PAD_PROBE_DROP` (`0`), dropping a raw buffer
+/// upstream before `vapostproc` + `vah265enc` without disturbing the HEVC reference chain.
+const GST_PAD_PROBE_DROP: c_int = 0;
+/// Scheduling slack (1 ms) matching `RelayClampGovernor` so 60 Hz compositor phase jitter
+/// landing slightly ahead of a 33.3 ms relay slot does not halve throughput to 20 fps.
+const PRE_ENCODE_PACING_SLACK_NS: u64 = 1_000_000;
+
+/// Lock-free pre-encode admission gate applied on `pipewiresrc`'s `src` pad before
+/// `vapostproc ! vah265enc`.
+///
+/// - `min_interval_ns == 0`: unclamped direct pass-through (single atomic load, zero drops).
+/// - `min_interval_ns == u64::MAX`: paused (`DirectOnlyPause`), dropping raw buffers before encode.
+/// - `0 < min_interval_ns < u64::MAX`: slot-paced admission (e.g. `<= 30 fps` under relay).
+/// - Pending recovery keyframes (`force_keyframe`) and relay lifts immediately reset the gate.
+#[derive(Debug, Default)]
+struct PreEncodeAdmissionGate {
+    min_interval_ns: AtomicU64,
+    next_admit_ns: AtomicU64,
+    force_next_pass: AtomicBool,
+    dropped_count: AtomicU64,
+}
+
+impl PreEncodeAdmissionGate {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn min_interval_ns(&self) -> u64 {
+        self.min_interval_ns.load(Ordering::Acquire)
+    }
+
+    fn dropped_count(&self) -> u64 {
+        self.dropped_count.load(Ordering::Relaxed)
+    }
+
+    fn set_min_interval_ns(&self, min_interval_ns: u64) {
+        if self.min_interval_ns.load(Ordering::Acquire) == min_interval_ns {
+            return;
+        }
+        if min_interval_ns == 0 {
+            // Lift clamp immediately: publish unclamped pass-through first, then clear state.
+            self.min_interval_ns.store(0, Ordering::Release);
+            self.next_admit_ns.store(0, Ordering::Release);
+            self.force_next_pass.store(false, Ordering::Release);
+        } else {
+            // Engage or update clamp: clear any stale slot before publishing the new interval so
+            // the first frame after transition passes immediately and subsequent frames pace cleanly.
+            self.next_admit_ns.store(0, Ordering::Release);
+            self.min_interval_ns
+                .store(min_interval_ns, Ordering::Release);
+        }
+    }
+
+    fn reset_for_keyframe(&self) {
+        let interval = self.min_interval_ns.load(Ordering::Acquire);
+        if interval > 0 && interval != u64::MAX {
+            self.force_next_pass.store(true, Ordering::Release);
+            self.next_admit_ns.store(0, Ordering::Release);
+        }
+    }
+
+    /// Decide whether a raw buffer arriving at `now_ns` enters `vapostproc ! vah265enc`.
+    fn admit_at_ns(&self, now_ns: u64) -> bool {
+        let min_interval_ns = self.min_interval_ns.load(Ordering::Acquire);
+        if min_interval_ns == 0 {
+            return true;
+        }
+        if min_interval_ns == u64::MAX {
+            self.dropped_count.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.force_next_pass.swap(false, Ordering::AcqRel) {
+            self.next_admit_ns
+                .store(now_ns.saturating_add(min_interval_ns), Ordering::Release);
+            return true;
+        }
+        let slack_ns = PRE_ENCODE_PACING_SLACK_NS.min(min_interval_ns / 8);
+        let next = self.next_admit_ns.load(Ordering::Acquire);
+        if next != 0 && now_ns.saturating_add(slack_ns) < next {
+            self.dropped_count.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let new_next = if next == 0 || now_ns > next.saturating_add(min_interval_ns) {
+            now_ns.saturating_add(min_interval_ns)
+        } else {
+            next.saturating_add(min_interval_ns)
+        };
+        self.next_admit_ns.store(new_next, Ordering::Release);
+        true
+    }
+}
 
 struct PipeWireIngressState {
     capture_seq: AtomicU64,
+    pre_encode_gate: PreEncodeAdmissionGate,
     input_seq_source: Mutex<Option<Arc<AtomicU64>>>,
     pending: Mutex<VecDeque<(u64, PipeWireCaptureMeta)>>,
 }
@@ -59,9 +151,49 @@ impl PipeWireIngressState {
     fn new() -> Self {
         Self {
             capture_seq: AtomicU64::new(0),
+            pre_encode_gate: PreEncodeAdmissionGate::new(),
             input_seq_source: Mutex::new(None),
             pending: Mutex::new(VecDeque::with_capacity(CAPTURE_HISTORY)),
         }
+    }
+
+    fn set_pre_encode_min_interval_ns(&self, min_interval_ns: u64) {
+        self.pre_encode_gate.set_min_interval_ns(min_interval_ns);
+    }
+
+    fn pre_encode_min_interval_ns(&self) -> u64 {
+        self.pre_encode_gate.min_interval_ns()
+    }
+
+    fn pre_encode_dropped_count(&self) -> u64 {
+        self.pre_encode_gate.dropped_count()
+    }
+
+    fn reset_admission_for_keyframe(&self) {
+        self.pre_encode_gate.reset_for_keyframe();
+    }
+
+    /// Evaluate pre-encode admission for one raw PipeWire buffer arriving at `ingress_us`
+    /// with GStreamer buffer PTS `buf_pts`.
+    ///
+    /// Dropped buffers are rejected BEFORE incrementing `capture_seq` or recording into the
+    /// bounded timestamp history so they never pollute encoded PTS matching.
+    fn on_raw_buffer(&self, ingress_us: u64, buf_pts: u64) -> bool {
+        if !self
+            .pre_encode_gate
+            .admit_at_ns(ingress_us.saturating_mul(1_000))
+        {
+            return false;
+        }
+        let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let meta = PipeWireCaptureMeta {
+            capture_seq: seq,
+            capture_ts_us: ingress_us,
+            source_pts_us: ingress_us,
+            last_injected_input_seq: self.current_input_seq(),
+        };
+        self.record(buf_pts, meta);
+        true
     }
 
     fn set_input_seq_source(&self, src: Arc<AtomicU64>) {
@@ -113,7 +245,6 @@ unsafe extern "C" fn pipewire_ingress_probe(
     // SAFETY: `user_data` is an `Arc::into_raw` pointer to `PipeWireIngressState` kept alive
     // until GStreamer invokes `pipewire_ingress_destroy`.
     let state = unsafe { &*(user_data as *const PipeWireIngressState) };
-    let seq = state.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
 
     let buf_pts = if !info.is_null() {
         // SAFETY: `info` is a valid `GstPadProbeInfo*` passed by GStreamer for a BUFFER probe.
@@ -128,16 +259,11 @@ unsafe extern "C" fn pipewire_ingress_probe(
         GST_CLOCK_TIME_NONE
     };
 
-    let meta = PipeWireCaptureMeta {
-        capture_seq: seq,
-        capture_ts_us: ingress_us,
-        source_pts_us: ingress_us,
-        last_injected_input_seq: state.current_input_seq(),
-    };
-
-    state.record(buf_pts, meta);
-
-    GST_PAD_PROBE_OK
+    if state.on_raw_buffer(ingress_us, buf_pts) {
+        GST_PAD_PROBE_OK
+    } else {
+        GST_PAD_PROBE_DROP
+    }
 }
 
 unsafe extern "C" fn pipewire_ingress_destroy(user_data: *mut c_void) {
@@ -500,6 +626,28 @@ impl LinuxVaapiHevcEncoder {
         self.pw_ingress.capture_seq.load(Ordering::Relaxed)
     }
 
+    /// Dynamically set the live PipeWire pre-encode minimum frame interval in nanoseconds
+    /// (`0` = unclamped direct pass-through, `u64::MAX` = paused / drop raw frames before encode).
+    ///
+    /// Raw buffers arriving faster than `min_interval_ns` are dropped on `pipewiresrc`'s `src`
+    /// pad BEFORE `vapostproc` and `vah265enc` (never dropping already-encoded HEVC P-frames).
+    /// Lifting the clamp (`0`) immediately resets the gate and restores unclamped pass-through.
+    pub fn set_pre_encode_min_interval_ns(&self, min_interval_ns: u64) {
+        self.pw_ingress
+            .set_pre_encode_min_interval_ns(min_interval_ns);
+    }
+
+    /// Current live PipeWire pre-encode minimum frame interval in nanoseconds (`0` = unclamped).
+    pub fn pre_encode_min_interval_ns(&self) -> u64 {
+        self.pw_ingress.pre_encode_min_interval_ns()
+    }
+
+    /// Cumulative count of raw PipeWire buffers dropped by the pre-encode admission gate before
+    /// `vapostproc` + `vah265enc`.
+    pub fn pre_encode_dropped_count(&self) -> u64 {
+        self.pw_ingress.pre_encode_dropped_count()
+    }
+
     pub fn is_hardware_accelerated(&self) -> bool {
         self.hw_accelerated
     }
@@ -541,6 +689,11 @@ impl LinuxVaapiHevcEncoder {
             }
             (self.api.gst_element_send_event)(self.pipeline, ev) != 0
         };
+        if accepted {
+            // Let the very next PipeWire raw frame pass immediately without waiting for the
+            // relay pacing slot so recovery IDRs are never delayed by 33 ms.
+            self.pw_ingress.reset_admission_for_keyframe();
+        }
         Ok(accepted)
     }
 
@@ -788,6 +941,124 @@ mod tests {
         assert_eq!(q.take_for_pts(10).unwrap().capture_seq, 4);
         assert_eq!(q.take_for_pts(20).unwrap().last_injected_input_seq, 15);
         assert!(q.take_for_pts(30).is_none());
+    }
+
+    #[test]
+    fn pre_encode_gate_unclamped_passes_every_frame_without_drops() {
+        let gate = PreEncodeAdmissionGate::new();
+        assert_eq!(gate.min_interval_ns(), 0);
+        for i in 0..120u64 {
+            assert!(
+                gate.admit_at_ns(i * 16_666_667),
+                "direct unclamped frame {i} must pass"
+            );
+        }
+        assert_eq!(gate.dropped_count(), 0);
+    }
+
+    #[test]
+    fn pre_encode_gate_relay_30fps_paces_60hz_and_handles_phase_jitter() {
+        let gate = PreEncodeAdmissionGate::new();
+        let relay_ns = 33_333_000u64;
+        gate.set_min_interval_ns(relay_ns);
+
+        // Simulate 1 second of 60 Hz PipeWire delivery with small negative phase jitter (-400 us)
+        // on even slots; must admit 30 frames and drop 30 frames rather than collapsing to 20 fps.
+        let mut admitted = 0u64;
+        for i in 0..60u64 {
+            let base_ns = 1_000_000_000 + i * 16_666_667;
+            let jittered_ns = if i > 0 && i.is_multiple_of(2) {
+                base_ns - 400_000
+            } else {
+                base_ns
+            };
+            if gate.admit_at_ns(jittered_ns) {
+                admitted += 1;
+            }
+        }
+        assert_eq!(
+            admitted, 30,
+            "60 Hz input under 30 fps clamp must admit 30 fps"
+        );
+        assert_eq!(gate.dropped_count(), 30);
+
+        // Static screen idle gap (> 500 ms): next frame passes immediately without burst credit.
+        assert!(gate.admit_at_ns(3_000_000_000));
+        assert!(!gate.admit_at_ns(3_016_666_667));
+        assert!(gate.admit_at_ns(3_033_333_334));
+    }
+
+    #[test]
+    fn pre_encode_gate_keyframe_and_lift_pass_immediately_without_waiting() {
+        let gate = PreEncodeAdmissionGate::new();
+        let relay_ns = 33_333_000u64;
+        gate.set_min_interval_ns(relay_ns);
+
+        // Admit frame at t = 100 ms; next regular slot is t = 133.333 ms.
+        assert!(gate.admit_at_ns(100_000_000));
+        assert!(!gate.admit_at_ns(110_000_000));
+
+        // Recovery keyframe resets the gate so the very next frame at t = 112 ms passes immediately.
+        gate.reset_for_keyframe();
+        assert!(
+            gate.admit_at_ns(112_000_000),
+            "pending recovery keyframe must pass immediately without waiting 33 ms"
+        );
+        // Subsequent frames resume 30 fps pacing anchored to the recovery frame.
+        assert!(!gate.admit_at_ns(128_000_000));
+        assert!(gate.admit_at_ns(145_500_000));
+
+        // Lifting the relay clamp immediately restores unclamped 60 fps pass-through.
+        gate.set_min_interval_ns(0);
+        assert!(gate.admit_at_ns(146_000_000));
+        assert!(gate.admit_at_ns(162_666_667));
+        assert!(gate.admit_at_ns(179_333_334));
+
+        // DirectOnlyPause (`u64::MAX`) drops all raw frames (even after keyframe reset) until lifted.
+        gate.set_min_interval_ns(u64::MAX);
+        gate.reset_for_keyframe();
+        assert!(!gate.admit_at_ns(200_000_000));
+        assert!(!gate.admit_at_ns(300_000_000));
+        gate.set_min_interval_ns(0);
+        assert!(gate.admit_at_ns(301_000_000));
+    }
+
+    #[test]
+    fn pre_encode_gate_dropped_frames_never_pollute_ingress_timestamp_history() {
+        let ingress = PipeWireIngressState::new();
+        let input_seq = Arc::new(AtomicU64::new(10));
+        ingress.set_input_seq_source(Arc::clone(&input_seq));
+        ingress.set_pre_encode_min_interval_ns(33_333_000);
+
+        // 4 raw frames at 60 Hz (16.667 ms apart): frames 0 and 2 pass, frames 1 and 3 drop.
+        assert!(ingress.on_raw_buffer(100_000, 1_000));
+        input_seq.store(11, Ordering::Release);
+        assert!(!ingress.on_raw_buffer(116_667, 2_000));
+        input_seq.store(12, Ordering::Release);
+        assert!(ingress.on_raw_buffer(133_334, 3_000));
+        input_seq.store(13, Ordering::Release);
+        assert!(!ingress.on_raw_buffer(150_000, 4_000));
+
+        assert_eq!(ingress.capture_seq.load(Ordering::Relaxed), 2);
+        assert_eq!(ingress.pre_encode_dropped_count(), 2);
+
+        // Only the 2 admitted frames exist in the timestamp history, with contiguous capture_seq.
+        let m1 = ingress
+            .take_for_pts(1_000)
+            .expect("admitted frame 1 in history");
+        assert_eq!(m1.capture_seq, 1);
+        assert_eq!(m1.capture_ts_us, 100_000);
+        assert_eq!(m1.last_injected_input_seq, 10);
+
+        let m2 = ingress
+            .take_for_pts(3_000)
+            .expect("admitted frame 2 in history");
+        assert_eq!(m2.capture_seq, 2);
+        assert_eq!(m2.capture_ts_us, 133_334);
+        assert_eq!(m2.last_injected_input_seq, 12);
+
+        // Dropped frames must NOT linger in the queue.
+        assert!(ingress.take_for_pts(GST_CLOCK_TIME_NONE).is_none());
     }
 
     #[test]
