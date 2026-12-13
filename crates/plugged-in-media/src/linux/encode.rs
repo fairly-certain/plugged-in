@@ -17,6 +17,7 @@ use crate::linux::gst_ffi::{
     GST_PAD_PROBE_TYPE_BUFFER, GST_STATE_CHANGE_FAILURE, GST_STATE_NULL, GST_STATE_PLAYING, GstApi,
     GstBufferHeader, GstMapInfo, GstPadProbeInfo,
 };
+use crate::linux::{OwnedPipeline, PipelineTeardown, activate_and_spawn_pipeline};
 use crate::now_monotonic_us;
 use crate::types::{EncodedFrame, EncoderConfig, MediaError, Nv12PlanesRef};
 
@@ -325,10 +326,10 @@ pub struct LinuxVaapiHevcEncoder {
     vaenc: *mut c_void,
     appsink: *mut c_void,
     /// Retained PipeWire portal `OwnedFd` kept alive until after `STATE_NULL` + pipeline unref.
-    _pipewire_fd: Option<OwnedFd>,
+    pipewire_fd: Option<OwnedFd>,
     stop_flag: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
-    rx: Option<mpsc::Receiver<Result<EncodedFrame, MediaError>>>,
+    rx: Option<EncoderChannel>,
     pending_fifo: Arc<Mutex<VecDeque<SubmittedEncMeta>>>,
     pw_ingress: Arc<PipeWireIngressState>,
     appsrc_capture_seq: u64,
@@ -406,7 +407,7 @@ impl LinuxVaapiHevcEncoder {
                 cfg.width, cfg.height
             )
         };
-        let (desc, has_appsrc, pw_fd_opt) = match source {
+        let (desc, has_appsrc, mut pw_fd_opt) = match source {
             LinuxEncoderSource::AppSrcNv12 => (
                 // Convert input BT.709 colorimetry to spec-standard BT.709 video-range via GPU
                 // `vapostproc` when input is full-range so `vah265enc` (whose default HEVC VUI
@@ -426,7 +427,7 @@ impl LinuxVaapiHevcEncoder {
                 None,
             ),
             LinuxEncoderSource::PipeWire { fd, node_id } => {
-                // Keep `fd` owned in `_pipewire_fd` until after `STATE_NULL` + pipeline unref so
+                // Keep `fd` owned in `pipewire_fd` until after `STATE_NULL` + pipeline unref so
                 // `pipewiresrc` never leaks the PipeWire remote descriptor.
                 // Do NOT insert bare `video/x-raw` caps after `pipewiresrc`, as empty caps features
                 // exclude `memory:DMABuf` negotiation into `vapostproc`.
@@ -454,8 +455,12 @@ impl LinuxVaapiHevcEncoder {
         let appsrc = if has_appsrc {
             // SAFETY: `pipeline` is a live `GstPipeline` just created by `parse_launch`.
             let s = unsafe { api.bin_get_by_name(pipeline, "src") }.map_err(|e| {
-                // SAFETY: Unref pipeline on error.
-                unsafe { (api.gst_object_unref)(pipeline) };
+                super::unref_gst_objects_bounded(
+                    "linux-encoder-partial-cleanup",
+                    api,
+                    vec![pipeline as usize],
+                    pw_fd_opt.take(),
+                );
                 MediaError::Unavailable(e)
             })?;
             Some(s)
@@ -464,221 +469,259 @@ impl LinuxVaapiHevcEncoder {
         };
         // SAFETY: `pipeline` is a live `GstPipeline` with named `vah265enc name=vaenc`.
         let vaenc = unsafe { api.bin_get_by_name(pipeline, "vaenc") }.map_err(|e| {
-            // SAFETY: Unref acquired elements on setup error.
-            unsafe {
-                if let Some(s) = appsrc {
-                    (api.gst_object_unref)(s);
-                }
-                (api.gst_object_unref)(pipeline);
+            let mut objs = Vec::with_capacity(2);
+            if let Some(s) = appsrc {
+                objs.push(s as usize);
             }
+            objs.push(pipeline as usize);
+            super::unref_gst_objects_bounded(
+                "linux-encoder-partial-cleanup",
+                api,
+                objs,
+                pw_fd_opt.take(),
+            );
             MediaError::Unavailable(e)
         })?;
         // SAFETY: `pipeline` is a live `GstPipeline` just created by `parse_launch`.
         let appsink = unsafe { api.bin_get_by_name(pipeline, "sink") }.map_err(|e| {
-            // SAFETY: Unref acquired elements on setup error.
-            unsafe {
-                if let Some(s) = appsrc {
-                    (api.gst_object_unref)(s);
-                }
-                (api.gst_object_unref)(vaenc);
-                (api.gst_object_unref)(pipeline);
+            let mut objs = Vec::with_capacity(3);
+            if let Some(s) = appsrc {
+                objs.push(s as usize);
             }
+            objs.push(vaenc as usize);
+            objs.push(pipeline as usize);
+            super::unref_gst_objects_bounded(
+                "linux-encoder-partial-cleanup",
+                api,
+                objs,
+                pw_fd_opt.take(),
+            );
             MediaError::Unavailable(e)
         })?;
 
         let pw_ingress = Arc::new(PipeWireIngressState::new_with_hold(hold_after_first));
-        if !has_appsrc {
-            // Attach a buffer probe on `pipewiresrc`'s `src` pad to stamp true capture ingress
-            // time (`capture_ts_us` / `source_pts_us`) and monotonic `capture_seq` BEFORE
-            // `vapostproc` + `vah265enc`.
-            let mut probe_installed = false;
-            // SAFETY: `pipeline` is a live `GstPipeline` containing `pipewiresrc name=pwsrc`.
-            if let Ok(pwsrc) = unsafe { api.bin_get_by_name(pipeline, "pwsrc") } {
-                // SAFETY: `pwsrc` is a live `GstElement`; `"src"` is a valid NUL-terminated pad name.
-                let pad = unsafe { (api.gst_element_get_static_pad)(pwsrc, c"src".as_ptr()) };
-                if !pad.is_null() {
-                    let probe_ptr = Arc::into_raw(Arc::clone(&pw_ingress)) as *mut c_void;
-                    // SAFETY: Registers a `GST_PAD_PROBE_TYPE_BUFFER` probe on `pad`; GStreamer
-                    // invokes `pipewire_ingress_destroy` to drop the `Arc` when the pad is destroyed.
-                    let probe_id = unsafe {
-                        (api.gst_pad_add_probe)(
-                            pad,
-                            GST_PAD_PROBE_TYPE_BUFFER,
-                            pipewire_ingress_probe,
-                            probe_ptr,
-                            Some(pipewire_ingress_destroy),
-                        )
-                    };
-                    if probe_id == 0 {
-                        // SAFETY: Probe registration failed, so reclaim `probe_ptr` immediately.
-                        unsafe { drop(Arc::from_raw(probe_ptr as *const PipeWireIngressState)) };
-                    } else {
-                        probe_installed = true;
-                    }
-                    // SAFETY: Release our temporary ref to `pad`.
-                    unsafe { (api.gst_object_unref)(pad) };
-                }
-                // SAFETY: Release our temporary ref to `pwsrc`.
-                unsafe { (api.gst_object_unref)(pwsrc) };
-            }
-            if hold_after_first && !probe_installed {
-                // SAFETY: Clean up all owned GStreamer handles before failing held construction.
-                unsafe {
-                    let _ = (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
-                    if let Some(s) = appsrc {
-                        (api.gst_object_unref)(s);
-                    }
-                    (api.gst_object_unref)(vaenc);
-                    (api.gst_object_unref)(appsink);
-                    (api.gst_object_unref)(pipeline);
-                }
-                return Err(MediaError::Unavailable(
-                    "failed to attach PipeWire ingress hold-gate pad probe".into(),
-                ));
-            }
-        }
-
-        // SAFETY: Transition newly built pipeline to PLAYING and fail cleanly on state error.
-        let state_res = unsafe { (api.gst_element_set_state)(pipeline, GST_STATE_PLAYING) };
-        if state_res == GST_STATE_CHANGE_FAILURE {
-            // SAFETY: Clean up all owned GStreamer handles on failed state change.
-            unsafe {
-                let _ = (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
-                if let Some(s) = appsrc {
-                    (api.gst_object_unref)(s);
-                }
-                (api.gst_object_unref)(vaenc);
-                (api.gst_object_unref)(appsink);
-                (api.gst_object_unref)(pipeline);
-            }
-            return Err(MediaError::Unavailable(
-                "VA-API HEVC encoder pipeline failed to enter PLAYING state".into(),
-            ));
-        }
-
-        // The network sender can stall. Bound both sides of the reader so
-        // latency and memory cannot grow by a frame on every capture tick.
-        let (tx, rx) = mpsc::sync_channel(ENCODED_BACKLOG);
-        let pending_fifo = Arc::new(Mutex::new(VecDeque::new()));
-        let pending_rx = Arc::clone(&pending_fifo);
-        let pw_ingress_rx = Arc::clone(&pw_ingress);
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_rx = Arc::clone(&stop_flag);
+        let native = EncoderPipeline {
+            api,
+            pipeline,
+            appsrc,
+            vaenc,
+            appsink,
+            stop_flag,
+            pipewire_fd: pw_fd_opt,
+            send_eos_on_stop: false,
+        };
+        let pw_ingress_activate = Arc::clone(&pw_ingress);
+        let pw_ingress_spawn = Arc::clone(&pw_ingress);
         let width = cfg.width;
         let height = cfg.height;
-        let appsink_addr = appsink as usize;
-        let pipeline_addr = pipeline as usize;
 
-        let reader_thread = thread::Builder::new()
-            .name("plugged-in-linux-vaapi-enc".into())
-            .spawn(move || {
-                let appsink_ptr = appsink_addr as *mut c_void;
-                let pipeline_ptr = pipeline_addr as *mut c_void;
-                let mut auto_frame_id = 0u32;
-
-                while !stop_rx.load(Ordering::Relaxed) {
-                    // SAFETY: `appsink_ptr` remains alive until this thread joins in `Drop`.
-                    let sample_raw =
-                        unsafe { (api.gst_app_sink_try_pull_sample)(appsink_ptr, 50_000_000) };
-                    if sample_raw.is_null() {
-                        // SAFETY: `pipeline_ptr` remains alive until this thread joins in `Drop`.
-                        if let Some(bus_err) = unsafe { api.pop_bus_error(pipeline_ptr) } {
-                            let _ = tx.send(Err(MediaError::Unavailable(format!(
-                                "GStreamer VA-API pipeline error: {bus_err}"
-                            ))));
-                            break;
-                        }
-                        // SAFETY: Query EOS on live `appsink_ptr`.
-                        if unsafe { (api.gst_app_sink_is_eos)(appsink_ptr) } != 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    let encode_done_us = now_monotonic_us();
-
-                    // SAFETY: Map the encoded Annex-B AU buffer read-only, parse to HVCC, then unmap+unref.
-                    let parsed = unsafe {
-                        let buf = (api.gst_sample_get_buffer)(sample_raw);
-                        if buf.is_null() {
-                            (api.gst_sample_unref)(sample_raw);
-                            Err(MediaError::InvalidBitstream(
-                                "encoder sample had null buffer".into(),
-                            ))
-                        } else {
-                            let out_pts = (*buf.cast::<GstBufferHeader>()).pts;
-                            let mut map: GstMapInfo = std::mem::zeroed();
-                            if (api.gst_buffer_map)(buf, &mut map, GST_MAP_READ) == 0 {
-                                (api.gst_sample_unref)(sample_raw);
-                                Err(MediaError::InvalidBitstream("gst_buffer_map failed".into()))
-                            } else {
-                                let slice = if map.data.is_null() || map.size == 0 {
-                                    &[]
-                                } else {
-                                    std::slice::from_raw_parts(map.data, map.size)
-                                };
-                                let meta = pending_rx
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut q| q.pop_front())
-                                    .unwrap_or_else(|| {
-                                        auto_frame_id = auto_frame_id.wrapping_add(1).max(1);
-                                        if let Some(pw) = pw_ingress_rx.take_for_pts(out_pts) {
-                                            SubmittedEncMeta {
-                                                frame_id: auto_frame_id,
-                                                capture_seq: pw.capture_seq,
-                                                capture_ts_us: pw.capture_ts_us,
-                                                source_pts_us: pw.source_pts_us,
-                                                last_injected_input_seq: pw.last_injected_input_seq,
-                                            }
-                                        } else {
-                                            SubmittedEncMeta {
-                                                frame_id: auto_frame_id,
-                                                capture_seq: u64::from(auto_frame_id),
-                                                capture_ts_us: encode_done_us,
-                                                source_pts_us: encode_done_us,
-                                                last_injected_input_seq: 0,
-                                            }
-                                        }
-                                    });
-                                let res = EncodedFrame::from_annex_b(
-                                    slice,
-                                    meta.frame_id,
-                                    meta.capture_ts_us,
-                                    encode_done_us,
-                                    width,
-                                    height,
+        let (native, reader_thread, (rx, pending_fifo)) = activate_and_spawn_pipeline(
+            native,
+            |native| {
+                if !has_appsrc {
+                    // Attach a buffer probe on `pipewiresrc`'s `src` pad to stamp true capture
+                    // ingress time (`capture_ts_us` / `source_pts_us`) and monotonic `capture_seq`
+                    // BEFORE `vapostproc` + `vah265enc`.
+                    let mut probe_installed = false;
+                    let pwsrc_res = {
+                        // SAFETY: `pipeline` is a live `GstPipeline` containing
+                        // `pipewiresrc name=pwsrc`.
+                        unsafe { native.api.bin_get_by_name(native.pipeline, "pwsrc") }
+                    };
+                    if let Ok(pwsrc) = pwsrc_res {
+                        // SAFETY: `pwsrc` is a live `GstElement`; `"src"` is a valid
+                        // NUL-terminated pad name.
+                        let pad = unsafe {
+                            (native.api.gst_element_get_static_pad)(pwsrc, c"src".as_ptr())
+                        };
+                        if !pad.is_null() {
+                            let probe_ptr =
+                                Arc::into_raw(Arc::clone(&pw_ingress_activate)) as *mut c_void;
+                            // SAFETY: Registers a `GST_PAD_PROBE_TYPE_BUFFER` probe on `pad`;
+                            // GStreamer invokes `pipewire_ingress_destroy` to drop the `Arc` when
+                            // the pad is destroyed.
+                            let probe_id = unsafe {
+                                (native.api.gst_pad_add_probe)(
+                                    pad,
+                                    GST_PAD_PROBE_TYPE_BUFFER,
+                                    pipewire_ingress_probe,
+                                    probe_ptr,
+                                    Some(pipewire_ingress_destroy),
                                 )
-                                .map(|mut ef| {
-                                    ef.capture_seq = meta.capture_seq;
-                                    ef.source_pts_us = meta.source_pts_us;
-                                    ef.last_injected_input_seq = meta.last_injected_input_seq;
-                                    ef
-                                });
-                                (api.gst_buffer_unmap)(buf, &mut map);
-                                (api.gst_sample_unref)(sample_raw);
-                                res
+                            };
+                            if probe_id == 0 {
+                                // SAFETY: Probe registration failed, so reclaim `probe_ptr`
+                                // immediately.
+                                unsafe {
+                                    drop(Arc::from_raw(probe_ptr as *const PipeWireIngressState));
+                                }
+                            } else {
+                                probe_installed = true;
+                            }
+                            // SAFETY: Release our temporary ref to `pad`.
+                            unsafe { (native.api.gst_object_unref)(pad) };
+                        }
+                        // SAFETY: Release our temporary ref to `pwsrc`.
+                        unsafe { (native.api.gst_object_unref)(pwsrc) };
+                    }
+                    if hold_after_first && !probe_installed {
+                        return Err(MediaError::Unavailable(
+                            "failed to attach PipeWire ingress hold-gate pad probe".into(),
+                        ));
+                    }
+                }
+
+                // SAFETY: Transition newly built pipeline to PLAYING and fail cleanly on state
+                // error.
+                let state_res = unsafe {
+                    (native.api.gst_element_set_state)(native.pipeline, GST_STATE_PLAYING)
+                };
+                if state_res == GST_STATE_CHANGE_FAILURE {
+                    return Err(MediaError::Unavailable(
+                        "VA-API HEVC encoder pipeline failed to enter PLAYING state".into(),
+                    ));
+                }
+                native.send_eos_on_stop = true;
+                Ok(())
+            },
+            |native| {
+                // The network sender can stall. Bound both sides of the reader so
+                // latency and memory cannot grow by a frame on every capture tick.
+                let (tx, rx) = mpsc::sync_channel(ENCODED_BACKLOG);
+                let pending_fifo = Arc::new(Mutex::new(VecDeque::new()));
+                let pending_rx = Arc::clone(&pending_fifo);
+                let pw_ingress_rx = Arc::clone(&pw_ingress_spawn);
+                let stop_rx = Arc::clone(&native.stop_flag);
+                let api = native.api;
+                let appsink_addr = native.appsink as usize;
+                let pipeline_addr = native.pipeline as usize;
+
+                let reader_thread = thread::Builder::new()
+                    .name("plugged-in-linux-vaapi-enc".into())
+                    .spawn(move || {
+                        let appsink_ptr = appsink_addr as *mut c_void;
+                        let pipeline_ptr = pipeline_addr as *mut c_void;
+                        let mut auto_frame_id = 0u32;
+
+                        while !stop_rx.load(Ordering::Relaxed) {
+                            // SAFETY: `appsink_ptr` remains alive until this thread joins in
+                            // `Drop`.
+                            let sample_raw = unsafe {
+                                (api.gst_app_sink_try_pull_sample)(appsink_ptr, 50_000_000)
+                            };
+                            if sample_raw.is_null() {
+                                // SAFETY: `pipeline_ptr` remains alive until this thread joins in
+                                // `Drop`.
+                                if let Some(bus_err) = unsafe { api.pop_bus_error(pipeline_ptr) } {
+                                    let _ = tx.send(Err(MediaError::Unavailable(format!(
+                                        "GStreamer VA-API pipeline error: {bus_err}"
+                                    ))));
+                                    break;
+                                }
+                                // SAFETY: Query EOS on live `appsink_ptr`.
+                                if unsafe { (api.gst_app_sink_is_eos)(appsink_ptr) } != 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let encode_done_us = now_monotonic_us();
+
+                            // SAFETY: Map the encoded Annex-B AU buffer read-only, parse to HVCC,
+                            // then unmap+unref.
+                            let parsed = unsafe {
+                                let buf = (api.gst_sample_get_buffer)(sample_raw);
+                                if buf.is_null() {
+                                    (api.gst_sample_unref)(sample_raw);
+                                    Err(MediaError::InvalidBitstream(
+                                        "encoder sample had null buffer".into(),
+                                    ))
+                                } else {
+                                    let out_pts = (*buf.cast::<GstBufferHeader>()).pts;
+                                    let mut map: GstMapInfo = std::mem::zeroed();
+                                    if (api.gst_buffer_map)(buf, &mut map, GST_MAP_READ) == 0 {
+                                        (api.gst_sample_unref)(sample_raw);
+                                        Err(MediaError::InvalidBitstream(
+                                            "gst_buffer_map failed".into(),
+                                        ))
+                                    } else {
+                                        let slice = if map.data.is_null() || map.size == 0 {
+                                            &[]
+                                        } else {
+                                            std::slice::from_raw_parts(map.data, map.size)
+                                        };
+                                        let meta = pending_rx
+                                            .lock()
+                                            .ok()
+                                            .and_then(|mut q| q.pop_front())
+                                            .unwrap_or_else(|| {
+                                                auto_frame_id =
+                                                    auto_frame_id.wrapping_add(1).max(1);
+                                                if let Some(pw) =
+                                                    pw_ingress_rx.take_for_pts(out_pts)
+                                                {
+                                                    SubmittedEncMeta {
+                                                        frame_id: auto_frame_id,
+                                                        capture_seq: pw.capture_seq,
+                                                        capture_ts_us: pw.capture_ts_us,
+                                                        source_pts_us: pw.source_pts_us,
+                                                        last_injected_input_seq: pw
+                                                            .last_injected_input_seq,
+                                                    }
+                                                } else {
+                                                    SubmittedEncMeta {
+                                                        frame_id: auto_frame_id,
+                                                        capture_seq: u64::from(auto_frame_id),
+                                                        capture_ts_us: encode_done_us,
+                                                        source_pts_us: encode_done_us,
+                                                        last_injected_input_seq: 0,
+                                                    }
+                                                }
+                                            });
+                                        let res = EncodedFrame::from_annex_b(
+                                            slice,
+                                            meta.frame_id,
+                                            meta.capture_ts_us,
+                                            encode_done_us,
+                                            width,
+                                            height,
+                                        )
+                                        .map(|mut ef| {
+                                            ef.capture_seq = meta.capture_seq;
+                                            ef.source_pts_us = meta.source_pts_us;
+                                            ef.last_injected_input_seq =
+                                                meta.last_injected_input_seq;
+                                            ef
+                                        });
+                                        (api.gst_buffer_unmap)(buf, &mut map);
+                                        (api.gst_sample_unref)(sample_raw);
+                                        res
+                                    }
+                                }
+                            };
+
+                            if tx.send(parsed).is_err() {
+                                break;
                             }
                         }
-                    };
+                    })
+                    .map_err(|e| MediaError::Unavailable(format!("spawn encoder reader: {e}")))?;
 
-                    if tx.send(parsed).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| {
-                // SAFETY: Clean up GStreamer elements if spawning the encoder reader thread failed.
-                unsafe {
-                    let _ = (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
-                    if let Some(s) = appsrc {
-                        (api.gst_object_unref)(s);
-                    }
-                    (api.gst_object_unref)(vaenc);
-                    (api.gst_object_unref)(appsink);
-                    (api.gst_object_unref)(pipeline);
-                }
-                MediaError::Unavailable(format!("spawn encoder reader: {e}"))
-            })?;
+                Ok((reader_thread, (rx, pending_fifo)))
+            },
+            "gst-encoder-init-teardown",
+        )?;
+
+        let EncoderPipeline {
+            api,
+            pipeline,
+            appsrc,
+            vaenc,
+            appsink,
+            stop_flag,
+            pipewire_fd,
+            ..
+        } = native;
 
         Ok(Self {
             api,
@@ -686,10 +729,10 @@ impl LinuxVaapiHevcEncoder {
             appsrc,
             vaenc,
             appsink,
-            _pipewire_fd: pw_fd_opt,
+            pipewire_fd,
             stop_flag,
             reader_thread: Some(reader_thread),
-            rx: Some(rx),
+            rx: Some(EncoderChannel::new(rx)),
             pending_fifo,
             pw_ingress,
             appsrc_capture_seq: 0,
@@ -854,6 +897,9 @@ impl LinuxVaapiHevcEncoder {
                 "encode_nv12 called on PipeWire-sourced encoder".into(),
             ));
         };
+        if self.rx.as_ref().is_some_and(EncoderChannel::is_closed) {
+            return Err(encoder_output_closed());
+        }
         let w = self.width as usize;
         let h = self.height as usize;
         // GStreamer uses four-byte row alignment for both NV12 planes without
@@ -923,8 +969,13 @@ impl LinuxVaapiHevcEncoder {
             )));
         }
 
-        self.recv_timeout(Duration::from_secs(3))
-            .ok_or_else(|| MediaError::Unavailable("VA-API HEVC encoder timed out".into()))?
+        self.recv_timeout(Duration::from_secs(3)).ok_or_else(|| {
+            if self.rx.as_ref().is_some_and(EncoderChannel::is_closed) {
+                encoder_output_closed()
+            } else {
+                MediaError::Unavailable("VA-API HEVC encoder timed out".into())
+            }
+        })?
     }
 
     /// Pull the next live-encoded frame (used in `PipeWire` `ScreenCast` mode).
@@ -934,22 +985,110 @@ impl LinuxVaapiHevcEncoder {
 
     /// Non-blocking poll for the next live-encoded frame.
     pub fn try_recv(&self) -> Option<Result<EncodedFrame, MediaError>> {
-        self.rx.as_ref()?.try_recv().ok()
+        try_receive_encoded(self.rx.as_ref()?)
+    }
+}
+
+struct EncoderChannel {
+    rx: mpsc::Receiver<Result<EncodedFrame, MediaError>>,
+    disconnect_reported: AtomicBool,
+}
+
+impl EncoderChannel {
+    fn new(rx: mpsc::Receiver<Result<EncodedFrame, MediaError>>) -> Self {
+        Self {
+            rx,
+            disconnect_reported: AtomicBool::new(false),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.disconnect_reported.load(Ordering::Acquire)
+    }
+
+    fn on_disconnected(&self) -> Option<Result<EncodedFrame, MediaError>> {
+        if !self.disconnect_reported.swap(true, Ordering::AcqRel) {
+            Some(Err(encoder_output_closed()))
+        } else {
+            None
+        }
+    }
+}
+
+fn encoder_output_closed() -> MediaError {
+    MediaError::Unavailable("VA-API HEVC encoder output closed".into())
+}
+
+fn try_receive_encoded(ch: &EncoderChannel) -> Option<Result<EncodedFrame, MediaError>> {
+    match ch.rx.try_recv() {
+        Ok(frame) => Some(frame),
+        Err(mpsc::TryRecvError::Empty) => None,
+        // Report unexpected disconnect once so `while let Some(res) = encoder.try_recv()`
+        // surfaces the terminal error and then terminates cleanly instead of spinning forever.
+        Err(mpsc::TryRecvError::Disconnected) => ch.on_disconnected(),
     }
 }
 
 fn receive_encoded(
-    rx: &mpsc::Receiver<Result<EncodedFrame, MediaError>>,
+    ch: &EncoderChannel,
     timeout: Duration,
 ) -> Option<Result<EncodedFrame, MediaError>> {
-    match rx.recv_timeout(timeout) {
+    match ch.rx.recv_timeout(timeout) {
         Ok(frame) => Some(frame),
         Err(mpsc::RecvTimeoutError::Timeout) => None,
-        // An ended PipeWire stream cannot produce another frame. Treating
-        // disconnect as idle would spin the session loop indefinitely.
-        Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(MediaError::Unavailable(
-            "VA-API HEVC encoder output closed".into(),
-        ))),
+        // An ended PipeWire stream cannot produce another frame. Report disconnect once so
+        // draining loops observe the terminal error and then terminate cleanly.
+        Err(mpsc::RecvTimeoutError::Disconnected) => ch.on_disconnected(),
+    }
+}
+
+/// Native half of a [`LinuxVaapiHevcEncoder`] handed to the bounded teardown worker.
+///
+/// It owns the element references and the PipeWire portal fd together, so the fd closes only
+/// after `STATE_NULL` and the final unref, even when the teardown is abandoned past its deadline.
+struct EncoderPipeline {
+    api: &'static GstApi,
+    pipeline: *mut c_void,
+    appsrc: Option<*mut c_void>,
+    vaenc: *mut c_void,
+    appsink: *mut c_void,
+    stop_flag: Arc<AtomicBool>,
+    pipewire_fd: Option<OwnedFd>,
+    send_eos_on_stop: bool,
+}
+
+// SAFETY: The encoder hands over exclusive ownership of these element references in `Drop` and
+// never touches them again; GStreamer state changes and unrefs may run on any thread.
+unsafe impl Send for EncoderPipeline {}
+
+impl OwnedPipeline for EncoderPipeline {
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        // SAFETY: Signal EOS (when activated) and transition the live pipeline to NULL so the
+        // pull thread exits.
+        unsafe {
+            if self.send_eos_on_stop
+                && let Some(appsrc) = self.appsrc
+            {
+                let _ = (self.api.gst_app_src_end_of_stream)(appsrc);
+            }
+            let _ = (self.api.gst_element_set_state)(self.pipeline, GST_STATE_NULL);
+        }
+    }
+
+    fn release(self) {
+        // SAFETY: `stop` returned and the reader thread joined; release each owned element
+        // reference exactly once.
+        unsafe {
+            if let Some(appsrc) = self.appsrc {
+                (self.api.gst_object_unref)(appsrc);
+            }
+            (self.api.gst_object_unref)(self.vaenc);
+            (self.api.gst_object_unref)(self.appsink);
+            (self.api.gst_object_unref)(self.pipeline);
+        }
+        // Hard contract #2: the PipeWire fd outlives `pipewiresrc`.
+        drop(self.pipewire_fd);
     }
 }
 
@@ -959,25 +1098,21 @@ impl Drop for LinuxVaapiHevcEncoder {
         // Unblock a full channel before waiting on either GStreamer or the
         // reader thread. No GStreamer sample is held across the blocking send.
         drop(self.rx.take());
-        // SAFETY: Signal EOS and transition pipeline to NULL so the pull thread exits promptly.
-        unsafe {
-            if let Some(appsrc) = self.appsrc {
-                let _ = (self.api.gst_app_src_end_of_stream)(appsrc);
-            }
-            let _ = (self.api.gst_element_set_state)(self.pipeline, GST_STATE_NULL);
-        }
-        if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
-        }
-        // SAFETY: Reader thread joined; release our owned element references.
-        unsafe {
-            if let Some(appsrc) = self.appsrc {
-                (self.api.gst_object_unref)(appsrc);
-            }
-            (self.api.gst_object_unref)(self.vaenc);
-            (self.api.gst_object_unref)(self.appsink);
-            (self.api.gst_object_unref)(self.pipeline);
-        }
+        let native = EncoderPipeline {
+            api: self.api,
+            pipeline: self.pipeline,
+            appsrc: self.appsrc,
+            vaenc: self.vaenc,
+            appsink: self.appsink,
+            stop_flag: Arc::clone(&self.stop_flag),
+            pipewire_fd: self.pipewire_fd.take(),
+            send_eos_on_stop: true,
+        };
+        // `STATE_NULL` and the reader join can wedge in the VA-API or PipeWire stack. Bound them
+        // so the caller can still close the portal session; a wedged worker keeps the fd and
+        // pipeline alive and is reported with its age.
+        let _ = PipelineTeardown::new(native, self.reader_thread.take())
+            .run_bounded("gst-encoder-teardown");
     }
 }
 
@@ -1225,18 +1360,58 @@ mod tests {
     #[test]
     fn reader_exit_is_terminal_but_an_idle_stream_can_resume() {
         let (tx, rx) = mpsc::sync_channel(ENCODED_BACKLOG);
-        assert!(receive_encoded(&rx, Duration::ZERO).is_none());
+        let ch = EncoderChannel::new(rx);
+        assert!(receive_encoded(&ch, Duration::ZERO).is_none());
+        assert!(try_receive_encoded(&ch).is_none());
+        assert!(!ch.is_closed());
         tx.send(Err(MediaError::InvalidBitstream("bad sample".into())))
             .unwrap();
         drop(tx);
         assert!(matches!(
-            receive_encoded(&rx, Duration::ZERO),
+            receive_encoded(&ch, Duration::ZERO),
             Some(Err(MediaError::InvalidBitstream(_)))
         ));
         assert!(matches!(
-            receive_encoded(&rx, Duration::ZERO),
+            receive_encoded(&ch, Duration::ZERO),
             Some(Err(MediaError::Unavailable(_)))
         ));
+        assert!(ch.is_closed());
+        // Reported once so drain loops terminate cleanly; closed latch stays set.
+        assert!(try_receive_encoded(&ch).is_none());
+        assert!(receive_encoded(&ch, Duration::ZERO).is_none());
+        assert!(ch.is_closed());
+    }
+
+    #[test]
+    fn disconnected_empty_encoder_channel_reports_error_once_then_terminates_drain_loop() {
+        let (tx, rx) = mpsc::sync_channel(ENCODED_BACKLOG);
+        let ch = EncoderChannel::new(rx);
+        drop(tx);
+
+        assert!(matches!(
+            try_receive_encoded(&ch),
+            Some(Err(MediaError::Unavailable(_)))
+        ));
+        assert!(try_receive_encoded(&ch).is_none());
+        assert!(ch.is_closed());
+
+        // Verify a standard `while let Some(res)` drain loop terminates after the one-shot error.
+        let (tx2, rx2) = mpsc::sync_channel(ENCODED_BACKLOG);
+        let ch2 = EncoderChannel::new(rx2);
+        drop(tx2);
+        let mut iterations = 0usize;
+        let mut saw_err = false;
+        while let Some(res) = try_receive_encoded(&ch2) {
+            iterations += 1;
+            assert!(
+                iterations <= 2,
+                "drain loop must terminate after one-shot disconnect error"
+            );
+            assert!(matches!(res, Err(MediaError::Unavailable(_))));
+            saw_err = true;
+        }
+        assert_eq!(iterations, 1);
+        assert!(saw_err);
     }
 
     #[test]

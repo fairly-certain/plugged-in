@@ -4,11 +4,15 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub use crate::apple::codec::{AppleHevcDecoder, ApplePixelBuffer, MacHevcDecoder, MacPixelBuffer};
 use crate::apple::codec::{
     CfGuard, cf_number_f64, cf_number_i32, cf_number_i64, cv_pixel_format_for, new_cf_dict,
+};
+use crate::bounded_native::{
+    CALLBACK_WAIT_BUDGET, CallbackFence, CallbackRegistry, CallbackWaitError, TEARDOWN_BUDGET,
+    run_bounded_teardown,
 };
 use crate::macos::ffi;
 use crate::now_monotonic_us;
@@ -72,11 +76,16 @@ unsafe fn apply_vt_data_rate_limits(
 }
 
 struct EncodeContext {
-    tx: mpsc::Sender<Result<EncodedFrame, MediaError>>,
+    /// Single in-flight frame slot. The ticket it issues is the `sourceFrameRefCon`.
+    fence: CallbackFence<EncodeFrameTag, Result<EncodedFrame, MediaError>>,
     width: u32,
     height: u32,
     dropped_frames: AtomicU64,
 }
+
+/// Live encoder callback contexts keyed by session token. The token is the
+/// `outputCallbackRefCon`, so `VideoToolbox` never holds a pointer into Rust-owned memory.
+static ENCODE_CONTEXTS: CallbackRegistry<EncodeContext> = CallbackRegistry::new();
 
 struct EncodeFrameTag {
     frame_id: u32,
@@ -86,6 +95,11 @@ struct EncodeFrameTag {
     last_injected_input_seq: u64,
 }
 
+/// `VTCompressionOutputCallback`.
+///
+/// Both refcons are opaque integers issued by [`ENCODE_CONTEXTS`] (session token) and
+/// [`CallbackFence::begin`] (frame ticket). A callback for a retired session or for a frame whose
+/// wait already timed out resolves to nothing and returns without touching any encoder state.
 unsafe extern "C" fn vt_encode_callback(
     output_callback_ref_con: *mut c_void,
     source_frame_ref_con: *mut c_void,
@@ -93,42 +107,45 @@ unsafe extern "C" fn vt_encode_callback(
     info_flags: ffi::VTEncodeInfoFlags,
     sample_buffer: ffi::CMSampleBufferRef,
 ) {
-    let tag = if source_frame_ref_con.is_null() {
-        EncodeFrameTag {
-            frame_id: 0,
-            capture_seq: 0,
-            capture_ts_us: 0,
-            source_pts_us: 0,
-            last_injected_input_seq: 0,
-        }
-    } else {
-        // SAFETY: `source_frame_ref_con` was allocated via `Box::into_raw` in `encode_pixel_buffer_with_meta`.
-        let boxed = unsafe { Box::from_raw(source_frame_ref_con.cast::<EncodeFrameTag>()) };
-        *boxed
-    };
-
-    if output_callback_ref_con.is_null() {
+    let Some(ctx) = ENCODE_CONTEXTS.resolve(output_callback_ref_con.addr()) else {
         return;
-    }
-    // SAFETY: `output_callback_ref_con` points to the pinned `EncodeContext` owned by `MacHevcEncoder`,
-    // which invalidates & flushes the session before dropping the box.
-    let ctx = unsafe { &*output_callback_ref_con.cast::<EncodeContext>() };
+    };
+    let ticket = source_frame_ref_con.addr();
+    let Some(tag) = ctx.fence.claim(ticket) else {
+        return;
+    };
+    // SAFETY: `sample_buffer` is the (possibly null) sample VideoToolbox passed to this callback
+    // and stays valid until the callback returns.
+    let result =
+        unsafe { encoded_frame_from_sample(&ctx, &tag, status, info_flags, sample_buffer) };
+    let _ = ctx.fence.deliver(ticket, result);
+}
 
+/// Convert one `VTCompressionOutputCallback` delivery into an [`EncodedFrame`].
+///
+/// # Safety
+///
+/// `sample_buffer` must be null or a `CMSampleBufferRef` that is valid for the whole call.
+unsafe fn encoded_frame_from_sample(
+    ctx: &EncodeContext,
+    tag: &EncodeFrameTag,
+    status: ffi::OSStatus,
+    info_flags: ffi::VTEncodeInfoFlags,
+    sample_buffer: ffi::CMSampleBufferRef,
+) -> Result<EncodedFrame, MediaError> {
     if (info_flags & ffi::kVTEncodeInfo_FrameDropped) != 0 {
         ctx.dropped_frames.fetch_add(1, Ordering::Relaxed);
-        let _ = ctx.tx.send(Err(MediaError::FrameDropped(format!(
+        return Err(MediaError::FrameDropped(format!(
             "VideoToolbox encoder dropped frame_id={} capture_seq={} (status={status}, info_flags={info_flags:#x})",
             tag.frame_id, tag.capture_seq
-        ))));
-        return;
+        )));
     }
 
     if status != 0 || sample_buffer.is_null() {
-        let _ = ctx.tx.send(Err(MediaError::OsStatus {
+        return Err(MediaError::OsStatus {
             context: "VTCompressionOutputCallback",
             status,
-        }));
-        return;
+        });
     }
 
     let encode_done_us = now_monotonic_us();
@@ -172,10 +189,9 @@ unsafe extern "C" fn vt_encode_callback(
     // SAFETY: `sample_buffer` is valid.
     let block = unsafe { ffi::CMSampleBufferGetDataBuffer(sample_buffer) };
     if block.is_null() {
-        let _ = ctx.tx.send(Err(MediaError::InvalidBitstream(
+        return Err(MediaError::InvalidBitstream(
             "VideoToolbox sample had null CMBlockBuffer".into(),
-        )));
-        return;
+        ));
     }
     // SAFETY: `block` is a non-null `CMBlockBufferRef`.
     let data_len = unsafe { ffi::CMBlockBufferGetDataLength(block) };
@@ -190,14 +206,13 @@ unsafe extern "C" fn vt_encode_callback(
         )
     };
     if copy_status != 0 {
-        let _ = ctx.tx.send(Err(MediaError::OsStatus {
+        return Err(MediaError::OsStatus {
             context: "CMBlockBufferCopyDataBytes",
             status: copy_status,
-        }));
-        return;
+        });
     }
 
-    let _ = ctx.tx.send(Ok(EncodedFrame {
+    Ok(EncodedFrame {
         frame_id: tag.frame_id,
         capture_seq: tag.capture_seq,
         capture_ts_us: tag.capture_ts_us,
@@ -213,7 +228,25 @@ unsafe extern "C" fn vt_encode_callback(
         is_keyframe,
         param_sets,
         hvcc_payload,
-    }));
+    })
+}
+
+/// Owned `VTCompressionSessionRef` handed to the bounded teardown worker.
+struct RetiredCompressionSession(ffi::VTCompressionSessionRef);
+
+// SAFETY: The session's callback token is retired before this value is built, the encoder never
+// touches the session again, and `VTCompressionSessionInvalidate` / `CFRelease` may be called
+// from any thread.
+unsafe impl Send for RetiredCompressionSession {}
+
+impl RetiredCompressionSession {
+    fn invalidate_and_release(self) {
+        // SAFETY: `self.0` is a live session owned exclusively by this value.
+        unsafe {
+            ffi::VTCompressionSessionInvalidate(self.0);
+            ffi::CFRelease(self.0.cast());
+        }
+    }
 }
 
 fn extract_hevc_param_sets(desc: ffi::CMFormatDescriptionRef) -> Option<HevcParamSets> {
@@ -267,8 +300,9 @@ fn extract_hevc_param_sets(desc: ffi::CMFormatDescriptionRef) -> Option<HevcPara
 /// Apple Silicon low-latency hardware HEVC encoder (`VideoToolbox`).
 pub struct MacHevcEncoder {
     session: ffi::VTCompressionSessionRef,
-    rx: mpsc::Receiver<Result<EncodedFrame, MediaError>>,
-    _ctx: Box<EncodeContext>,
+    ctx: Arc<EncodeContext>,
+    /// Session token registered in [`ENCODE_CONTEXTS`] and passed as `outputCallbackRefCon`.
+    callback_token: usize,
     config: EncoderConfig,
     frame_counter: i64,
     data_rate_limits_active: bool,
@@ -276,9 +310,10 @@ pub struct MacHevcEncoder {
     data_rate_limits_last_status: Option<ffi::OSStatus>,
 }
 
-// SAFETY: `VTCompressionSessionRef` and its pinned `EncodeContext` are accessed exclusively
-// under `&mut self`; moving an idle encoder between threads (e.g. from the one-shot prewarm
-// thread to the dedicated host encoder thread after frame #0 completes) has no concurrent access.
+// SAFETY: `VTCompressionSessionRef` is accessed exclusively under `&mut self` and its shared
+// `EncodeContext` is internally synchronized; moving an idle encoder between threads (e.g. from
+// the one-shot prewarm thread to the dedicated host encoder thread after frame #0 completes) has
+// no concurrent access.
 unsafe impl Send for MacHevcEncoder {}
 
 impl MacHevcEncoder {
@@ -294,14 +329,16 @@ impl MacHevcEncoder {
             });
         }
 
-        let (tx, rx) = mpsc::channel();
-        let mut ctx = Box::new(EncodeContext {
-            tx,
+        let ctx = Arc::new(EncodeContext {
+            fence: CallbackFence::new(),
             width: config.width,
             height: config.height,
             dropped_frames: AtomicU64::new(0),
         });
-        let ctx_ptr: *mut c_void = (&raw mut *ctx).cast::<c_void>();
+        // The refcon is an integer token, not a pointer: a callback that outlives this encoder
+        // resolves to nothing instead of dereferencing freed memory.
+        let callback_token = ENCODE_CONTEXTS.register(Arc::clone(&ctx));
+        let ctx_ptr: *mut c_void = ptr::without_provenance_mut(callback_token);
 
         // Request Apple Silicon hardware-accelerated HEVC encoder explicitly.
         // Empirical M3 Pro finding: do NOT set `EnableLowLatencyRateControl` on macOS 26/27,
@@ -347,7 +384,7 @@ impl MacHevcEncoder {
         }
 
         let mut session: ffi::VTCompressionSessionRef = ptr::null_mut();
-        // SAFETY: Valid arguments and stable boxed `ctx_ptr` (dropped only after session invalidation).
+        // SAFETY: Valid arguments; `ctx_ptr` is an opaque registry token that is never dereferenced.
         let status = unsafe {
             ffi::VTCompressionSessionCreate(
                 ptr::null(),
@@ -363,6 +400,7 @@ impl MacHevcEncoder {
             )
         };
         if status != 0 || session.is_null() {
+            ENCODE_CONTEXTS.retire(callback_token);
             return Err(MediaError::OsStatus {
                 context: "VTCompressionSessionCreate",
                 status,
@@ -450,8 +488,8 @@ impl MacHevcEncoder {
 
         Ok(Self {
             session,
-            rx,
-            _ctx: ctx,
+            ctx,
+            callback_token,
             config,
             frame_counter: 0,
             data_rate_limits_active,
@@ -615,7 +653,19 @@ impl MacHevcEncoder {
 
     /// Cumulative count of frames dropped by VideoToolbox (`kVTEncodeInfo_FrameDropped`).
     pub fn dropped_frames(&self) -> u64 {
-        self._ctx.dropped_frames.load(Ordering::Relaxed)
+        self.ctx.dropped_frames.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative count of encodes whose completion callback did not arrive within
+    /// [`CALLBACK_WAIT_BUDGET`].
+    pub fn callback_timeouts(&self) -> u64 {
+        self.ctx.fence.timeouts()
+    }
+
+    /// Cumulative count of completion callbacks that arrived after their frame had already timed
+    /// out (or failed synchronously) and were discarded.
+    pub fn late_callbacks(&self) -> u64 {
+        self.ctx.fence.late_callbacks()
     }
 
     /// Encode an `IOSurface`-backed [`MacPixelBuffer`] into a low-latency HEVC [`EncodedFrame`].
@@ -673,17 +723,19 @@ impl MacHevcEncoder {
         };
         let _ = &frame_props_guard;
 
-        let tag = Box::into_raw(Box::new(EncodeFrameTag {
+        // The frame metadata stays in Rust-owned memory. VideoToolbox only carries the ticket, so
+        // neither a timeout nor a synchronous error can free something a callback still uses.
+        let ticket = self.ctx.fence.begin(EncodeFrameTag {
             frame_id,
             capture_seq,
             capture_ts_us,
             source_pts_us,
             last_injected_input_seq,
-        }));
+        });
 
         let mut encode_info_flags: ffi::VTEncodeInfoFlags = 0;
-        // SAFETY: `self.session` and `buffer.raw_pixel_buffer()` are live; `tag` is freed inside
-        // `vt_encode_callback` (or below if `EncodeFrame` fails synchronously).
+        // SAFETY: `self.session` and `buffer.raw_pixel_buffer()` are live; the frame refcon is an
+        // opaque ticket that is never dereferenced.
         let status = unsafe {
             ffi::VTCompressionSessionEncodeFrame(
                 self.session,
@@ -691,15 +743,15 @@ impl MacHevcEncoder {
                 pts,
                 dur,
                 frame_props,
-                tag.cast::<c_void>(),
+                ptr::without_provenance_mut(ticket),
                 &mut encode_info_flags,
             )
         };
         if status != 0 {
-            // SAFETY: Callback will not run on synchronous error, so reclaim `tag` here.
-            unsafe { drop(Box::from_raw(tag)) };
+            // Fence the ticket. If VideoToolbox still invokes the callback it is discarded.
+            self.ctx.fence.cancel(ticket);
             if (encode_info_flags & ffi::kVTEncodeInfo_FrameDropped) != 0 {
-                self._ctx.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                self.ctx.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 return Err(MediaError::FrameDropped(format!(
                     "VTCompressionSessionEncodeFrame dropped frame_id={frame_id} capture_seq={capture_seq} (status={status})"
                 )));
@@ -712,21 +764,37 @@ impl MacHevcEncoder {
 
         // With `AllowFrameReordering = false`, Apple Silicon's hardware Media Engine invokes
         // `vt_encode_callback` immediately upon frame completion without needing a full
-        // `VTCompressionSessionCompleteFrames` pipeline drain.
-        self.rx
-            .recv()
-            .map_err(|_| MediaError::InvalidBitstream("encoder callback channel closed".into()))?
+        // `VTCompressionSessionCompleteFrames` pipeline drain. The wait is bounded: a wedged
+        // encoder service fails this frame instead of hanging the capture thread, and the late
+        // completion (if it ever arrives) is discarded by the fence.
+        match self.ctx.fence.wait(ticket, CALLBACK_WAIT_BUDGET) {
+            Ok(result) => result,
+            Err(CallbackWaitError::TimedOut { waited }) => Err(MediaError::Unavailable(format!(
+                "VideoToolbox encoder callback timed out after {} ms (frame_id={frame_id} capture_seq={capture_seq})",
+                waited.as_millis()
+            ))),
+            Err(CallbackWaitError::Superseded) => Err(MediaError::Unavailable(format!(
+                "VideoToolbox encoder frame_id={frame_id} was superseded before completion"
+            ))),
+        }
     }
 }
 
 impl Drop for MacHevcEncoder {
     fn drop(&mut self) {
+        // Fence first: from here on every callback of this session resolves to nothing, so no
+        // ordering between `VTCompressionSessionInvalidate` and a late callback can reach freed
+        // state.
+        ENCODE_CONTEXTS.retire(self.callback_token);
+        self.ctx.fence.invalidate();
         if !self.session.is_null() {
-            // SAFETY: Invalidate before releasing and before `_ctx` drops.
-            unsafe {
-                ffi::VTCompressionSessionInvalidate(self.session);
-                ffi::CFRelease(self.session.cast());
-            }
+            let session = RetiredCompressionSession(self.session);
+            self.session = ptr::null_mut();
+            // A wedged encoder service must not hang session shutdown. Past the deadline the
+            // invalidate call is abandoned and reported via `abandoned_native_workers()`.
+            let _ = run_bounded_teardown("vt-encoder-invalidate", TEARDOWN_BUDGET, move || {
+                session.invalidate_and_release();
+            });
         }
     }
 }
@@ -1184,14 +1252,14 @@ mod tests {
         ];
 
         for (label, codec, rt, max_pwr_false, speed, pass_src_attrs, sleep_ms) in variants {
-            let (tx, rx) = mpsc::channel();
-            let mut ctx = Box::new(EncodeContext {
-                tx,
+            let ctx = Arc::new(EncodeContext {
+                fence: CallbackFence::new(),
                 width,
                 height,
                 dropped_frames: AtomicU64::new(0),
             });
-            let ctx_ptr: *mut c_void = (&raw mut *ctx).cast::<c_void>();
+            let callback_token = ENCODE_CONTEXTS.register(Arc::clone(&ctx));
+            let ctx_ptr: *mut c_void = ptr::without_provenance_mut(callback_token);
 
             let enc_spec = new_cf_dict(2);
             let _g1 = CfGuard(enc_spec.cast());
@@ -1315,13 +1383,13 @@ mod tests {
             let mut times_us = Vec::new();
             for f in 0..35u32 {
                 let t0 = now_monotonic_us();
-                let tag = Box::into_raw(Box::new(EncodeFrameTag {
+                let ticket = ctx.fence.begin(EncodeFrameTag {
                     frame_id: f,
                     capture_seq: u64::from(f),
                     capture_ts_us: t0,
                     source_pts_us: t0,
                     last_injected_input_seq: 0,
-                }));
+                });
                 let pts = ffi::CMTime::new(f as i64, 60);
                 let dur = ffi::CMTime::new(1, 60);
                 // SAFETY: Valid session and pixel buffer.
@@ -1332,12 +1400,17 @@ mod tests {
                         pts,
                         dur,
                         ptr::null(),
-                        tag.cast(),
+                        ptr::without_provenance_mut(ticket),
                         ptr::null_mut(),
                     )
                 };
                 assert_eq!(est, 0, "{label}: encode failed {est}");
-                let ef = rx.recv().unwrap().unwrap();
+                let ef = ctx
+                    .fence
+                    .wait(ticket, std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(ef.frame_id, f, "{label}: callback matched the wrong frame");
                 if f >= 5 {
                     times_us.push(ef.encode_done_us.saturating_sub(t0));
                 }
@@ -1350,7 +1423,8 @@ mod tests {
             let p95 = times_us[(times_us.len() * 95) / 100] as f64 / 1000.0;
             println!("  {label:<28} P50={p50:.2}ms  P95={p95:.2}ms");
 
-            // SAFETY: Invalidate before dropping `ctx`.
+            ENCODE_CONTEXTS.retire(callback_token);
+            // SAFETY: `session` is live and owned by this test; its callback token is retired.
             unsafe {
                 ffi::VTCompressionSessionInvalidate(session);
                 ffi::CFRelease(session.cast());

@@ -5,17 +5,32 @@
 //! Includes [`HeadlessVideoRenderer`] for windowless GPU verification & PNG artifact
 //! capture on macOS (Metal zero-copy `IOSurface`) and Linux (Vulkan).
 
-#[cfg(target_os = "macos")]
-mod macos_iosurface;
 #[cfg(target_os = "linux")]
 mod linux_dmabuf;
+#[cfg(target_os = "macos")]
+mod macos_iosurface;
 
-use std::sync::mpsc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::FrameBacking;
-use plugged_in_media::{ColorMatrix, MediaError, Nv12PlanesRef, PixelFormat, VideoFrame, now_monotonic_us};
+use plugged_in_media::bounded_native::{
+    TEARDOWN_BUDGET, TeardownOutcome, TeardownRegistry, native_teardown_registry,
+};
+use plugged_in_media::{
+    ColorMatrix, MediaError, Nv12PlanesRef, PixelFormat, VideoFrame, now_monotonic_us,
+};
 use thiserror::Error;
+
+/// Maximum wait for one GPU submission (render, readback, or retirement drain) to complete.
+pub const GPU_WAIT_BUDGET: Duration = Duration::from_millis(1_000);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 const NV12_WGSL: &str = r#"
 struct VsOut {
@@ -72,6 +87,148 @@ pub enum WgpuMediaError {
     Media(#[from] MediaError),
     #[error("GPU buffer map failed: {0}")]
     BufferMap(String),
+    #[error("GPU did not finish {stage} within {waited_ms} ms")]
+    GpuTimeout { stage: &'static str, waited_ms: u64 },
+    #[error("GPU device lost: {0}")]
+    DeviceLost(String),
+    #[error("GPU error: {0}")]
+    Gpu(String),
+    #[error("headless video renderer was retired")]
+    Retired,
+}
+
+/// Device health shared with the `wgpu` device-lost and uncaptured-error callbacks.
+#[derive(Default)]
+struct GpuHealth {
+    lost: AtomicBool,
+    retiring: AtomicBool,
+    errors: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl GpuHealth {
+    fn record_error(&self, message: String) {
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(message);
+        self.errors.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn mark_lost(&self, message: String) {
+        self.record_error(message);
+        self.lost.store(true, Ordering::Release);
+    }
+
+    /// Device-lost hook. Loss during [`HeadlessVideoRenderer::retire`] is expected, not a fault.
+    fn on_device_lost(&self, reason: wgpu::DeviceLostReason, message: &str) {
+        if self.retiring.load(Ordering::Acquire) {
+            self.lost.store(true, Ordering::Release);
+            return;
+        }
+        eprintln!("  [fault] wgpu device lost ({reason:?}): {message}");
+        self.mark_lost(format!("device lost ({reason:?}): {message}"));
+    }
+
+    /// Uncaptured-error hook. Replaces the default panic so the next call returns an error.
+    fn on_uncaptured_error(&self, error: &wgpu::Error) {
+        eprintln!("  [warn] wgpu uncaptured error: {error}");
+        self.record_error(error.to_string());
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    fn error_count(&self) -> u64 {
+        self.errors.load(Ordering::Acquire)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The newest error message if any error was recorded after `before` was sampled.
+    fn error_since(&self, before: u64) -> Option<String> {
+        (self.error_count() > before).then(|| {
+            self.last_error()
+                .unwrap_or_else(|| "unknown GPU error".into())
+        })
+    }
+
+    /// Check for device loss or any uncaptured GPU error recorded after `last_observed`.
+    ///
+    /// Advances `last_observed` ONLY when reporting an error so errors arriving between
+    /// operations are never lost.
+    fn check_unobserved(&self, last_observed: &mut u64) -> Result<(), WgpuMediaError> {
+        if self.is_lost() {
+            *last_observed = self.error_count();
+            return Err(self.lost_error());
+        }
+        let current = self.error_count();
+        if current > *last_observed {
+            let message = self
+                .error_since(*last_observed)
+                .unwrap_or_else(|| "unknown GPU error".into());
+            *last_observed = current;
+            return Err(WgpuMediaError::Gpu(message));
+        }
+        Ok(())
+    }
+
+    fn lost_error(&self) -> WgpuMediaError {
+        WgpuMediaError::DeviceLost(self.last_error().unwrap_or_else(|| "device lost".into()))
+    }
+}
+
+/// Route `device` loss and uncaptured errors into `health`.
+fn install_device_hooks(device: &wgpu::Device, health: &Arc<GpuHealth>) {
+    let lost = Arc::clone(health);
+    device.set_device_lost_callback(move |reason, message| lost.on_device_lost(reason, &message));
+    let errors = Arc::clone(health);
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        errors.on_uncaptured_error(&error);
+    }));
+}
+
+/// Wait at most [`GPU_WAIT_BUDGET`] for `submission` (or all submitted work).
+///
+/// `wgpu` panics when a poll hits a lost device. That panic is contained here and reported as
+/// [`WgpuMediaError::DeviceLost`] so a lost GPU cannot unwind through shutdown.
+fn wait_for_gpu(
+    device: &wgpu::Device,
+    health: &GpuHealth,
+    submission: Option<wgpu::SubmissionIndex>,
+    stage: &'static str,
+) -> Result<(), WgpuMediaError> {
+    if health.is_lost() {
+        return Err(health.lost_error());
+    }
+    let started = Instant::now();
+    let polled = catch_unwind(AssertUnwindSafe(|| {
+        device.poll(wgpu::PollType::Wait {
+            submission_index: submission,
+            timeout: Some(GPU_WAIT_BUDGET),
+        })
+    }));
+    match polled {
+        Ok(Ok(_)) => {}
+        Ok(Err(wgpu::PollError::Timeout)) => {
+            return Err(WgpuMediaError::GpuTimeout {
+                stage,
+                waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        Ok(Err(e)) => return Err(WgpuMediaError::Gpu(format!("{stage} poll failed: {e}"))),
+        Err(_) => health.mark_lost(format!("wgpu panicked while polling during {stage}")),
+    }
+    if health.is_lost() {
+        return Err(health.lost_error());
+    }
+    Ok(())
 }
 
 /// Reusable `wgpu` NV12 (Y=`R8Unorm`, UV=`Rg8Unorm`) → RGB render pipeline.
@@ -88,14 +245,15 @@ pub struct Nv12Renderer {
     y_tex: Option<wgpu::Texture>,
     uv_tex: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
-    #[cfg(target_os = "macos")]
-    retained_pb: Option<plugged_in_media::macos::MacPixelBuffer>,
     #[cfg(target_os = "linux")]
     dmabuf_cache: linux_dmabuf::DmabufImportCache,
     #[cfg(target_os = "linux")]
-    retained_dmabuf: Option<plugged_in_media::linux::LinuxDmabufFrame>,
-    #[cfg(target_os = "linux")]
     active_dmabuf_bg: Option<wgpu::BindGroup>,
+    retired: bool,
+    #[cfg(target_os = "macos")]
+    retained_pb: Option<plugged_in_media::macos::MacPixelBuffer>,
+    #[cfg(target_os = "linux")]
+    retained_dmabuf: Option<plugged_in_media::linux::LinuxDmabufFrame>,
 }
 
 impl Nv12Renderer {
@@ -203,15 +361,30 @@ impl Nv12Renderer {
             y_tex: None,
             uv_tex: None,
             bind_group: None,
-            #[cfg(target_os = "macos")]
-            retained_pb: None,
             #[cfg(target_os = "linux")]
             dmabuf_cache: linux_dmabuf::DmabufImportCache::default(),
             #[cfg(target_os = "linux")]
-            retained_dmabuf: None,
-            #[cfg(target_os = "linux")]
             active_dmabuf_bg: None,
+            retired: false,
+            #[cfg(target_os = "macos")]
+            retained_pb: None,
+            #[cfg(target_os = "linux")]
+            retained_dmabuf: None,
         }
+    }
+
+    /// Mark this renderer retired after a terminal GPU fault (timeout or device loss).
+    ///
+    /// A retired renderer rejects all subsequent [`Self::bind_frame`] calls and ignores
+    /// [`Self::release_retained_frame`], keeping any GPU-pinned backing surface alive until the
+    /// renderer and all `wgpu` handles drop.
+    pub fn mark_retired(&mut self) {
+        self.retired = true;
+    }
+
+    /// `true` once [`Self::mark_retired`] has been called.
+    pub fn is_retired(&self) -> bool {
+        self.retired
     }
 
     fn write_color_matrix(&mut self, queue: &wgpu::Queue, matrix: ColorMatrix) {
@@ -337,6 +510,12 @@ impl Nv12Renderer {
         queue: &wgpu::Queue,
         frame: &VideoFrame,
     ) -> Result<bool, MediaError> {
+        if self.retired {
+            return Err(MediaError::Unavailable(
+                "NV12 renderer was retired after a terminal GPU fault; refusing to replace retained frame backing"
+                    .into(),
+            ));
+        }
         self.write_color_matrix(queue, frame.matrix);
 
         #[cfg(target_os = "macos")]
@@ -457,6 +636,9 @@ impl Nv12Renderer {
     /// Release any GPU-pinned backing frame (`IOSurface` / `DMA-BUF`) after GPU submission completes
     /// so upstream hardware decoder buffer pools never starve.
     pub fn release_retained_frame(&mut self) {
+        if self.retired {
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             self.retained_pb = None;
@@ -468,11 +650,7 @@ impl Nv12Renderer {
     }
 
     /// Encode the NV12 → RGB fullscreen render pass into `target_view`.
-    pub fn encode_pass(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target_view: &wgpu::TextureView,
-    ) {
+    pub fn encode_pass(&self, encoder: &mut wgpu::CommandEncoder, target_view: &wgpu::TextureView) {
         #[cfg(target_os = "linux")]
         let bg_opt = self.active_dmabuf_bg.as_ref().or(self.bind_group.as_ref());
         #[cfg(not(target_os = "linux"))]
@@ -512,19 +690,282 @@ pub struct GpuRenderTiming {
     pub used_zero_copy: bool,
 }
 
-/// Windowless GPU `wgpu` renderer for headless video verification, oracle checks, and PNG dumps.
-pub struct HeadlessVideoRenderer {
+/// Device, queue, and every GPU resource of one [`HeadlessVideoRenderer`].
+///
+/// Kept together so [`HeadlessVideoRenderer::retire`] can hand all of it to a bounded teardown
+/// worker: dropping a `wgpu::Queue` waits for the GPU to go idle with no deadline.
+struct GpuState {
+    target_view: Option<wgpu::TextureView>,
+    target_tex: Option<wgpu::Texture>,
+    readback_buf: Option<wgpu::Buffer>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    // Dropped last so every `wgpu` handle (and its `Device::drop` idle wait) finishes before any
+    // retained `IOSurface` or `DMA-BUF` backing frame is released.
+    nv12: Nv12Renderer,
+    target_dims: (u32, u32),
+    padded_bytes_per_row: u32,
+}
+
+impl GpuState {
+    fn ensure_target(&mut self, width: u32, height: u32, target_format: wgpu::TextureFormat) {
+        if self.target_dims == (width, height) && self.target_tex.is_some() {
+            return;
+        }
+        let target_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("plugged-in-headless-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let unpadded = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+
+        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("plugged-in-headless-readback"),
+            size: (padded as u64) * (height as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        self.target_dims = (width, height);
+        self.target_tex = Some(target_tex);
+        self.target_view = Some(target_view);
+        self.readback_buf = Some(readback_buf);
+        self.padded_bytes_per_row = padded;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalState {
+    Active,
+    Retired,
+    DeviceLost,
+}
+
+enum RetireStatus {
+    Active,
+    Completed,
+    Abandoned { finished: Arc<AtomicBool> },
+}
+
+struct MarkFinished(Arc<AtomicBool>);
+
+impl Drop for MarkFinished {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct RendererSlot<S> {
+    gpu: Option<S>,
+    terminal: TerminalState,
+    retire_status: RetireStatus,
+    last_observed_error_count: u64,
+}
+
+fn is_terminal_gpu_error(err: &WgpuMediaError) -> bool {
+    matches!(
+        err,
+        WgpuMediaError::GpuTimeout { .. } | WgpuMediaError::DeviceLost(_)
+    )
+}
+
+/// Lifecycle, error-count tracking, and terminal bounded retirement shared by
+/// [`HeadlessVideoRenderer`] and deterministic unit tests.
+struct RendererCore<S> {
+    state: Mutex<RendererSlot<S>>,
+    health: Arc<GpuHealth>,
+}
+
+impl<S: Send + 'static> RendererCore<S> {
+    fn new(
+        gpu: S,
+        health: Arc<GpuHealth>,
+        registry: &'static TeardownRegistry,
+        teardown_budget: Duration,
+    ) -> Result<Self, WgpuMediaError> {
+        let mut last_observed = 0u64;
+        if let Err(err) = health.check_unobserved(&mut last_observed) {
+            health.retiring.store(true, Ordering::Release);
+            let _ =
+                registry.run_bounded("wgpu-renderer-init-cleanup", teardown_budget, move || {
+                    drop(gpu);
+                });
+            return Err(err);
+        }
+        Ok(Self {
+            state: Mutex::new(RendererSlot {
+                gpu: Some(gpu),
+                terminal: TerminalState::Active,
+                retire_status: RetireStatus::Active,
+                last_observed_error_count: last_observed,
+            }),
+            health,
+        })
+    }
+
+    fn is_retired(&self) -> bool {
+        lock(&self.state).gpu.is_none()
+    }
+
+    fn run_retire_for_taken<D>(
+        &self,
+        gpu: S,
+        finished: Arc<AtomicBool>,
+        registry: &'static TeardownRegistry,
+        budget: Duration,
+        teardown: D,
+    ) -> TeardownOutcome
+    where
+        D: FnOnce(S, Arc<GpuHealth>) + Send + 'static,
+    {
+        self.health.retiring.store(true, Ordering::Release);
+        let health = Arc::clone(&self.health);
+        let worker_finished = Arc::clone(&finished);
+        let outcome = registry.run_bounded("wgpu-renderer-retire", budget, move || {
+            let _done = MarkFinished(worker_finished);
+            teardown(gpu, health);
+        });
+        let mut slot = lock(&self.state);
+        slot.retire_status = match outcome {
+            TeardownOutcome::Completed => RetireStatus::Completed,
+            TeardownOutcome::Abandoned => RetireStatus::Abandoned { finished },
+        };
+        outcome
+    }
+
+    fn retire_on<D>(
+        &self,
+        registry: &'static TeardownRegistry,
+        budget: Duration,
+        teardown: D,
+    ) -> TeardownOutcome
+    where
+        D: FnOnce(S, Arc<GpuHealth>) + Send + 'static,
+    {
+        let taken = {
+            let mut slot = lock(&self.state);
+            match slot.gpu.take() {
+                Some(gpu) => {
+                    if slot.terminal == TerminalState::Active {
+                        slot.terminal = TerminalState::Retired;
+                    }
+                    let finished = Arc::new(AtomicBool::new(false));
+                    slot.retire_status = RetireStatus::Abandoned {
+                        finished: Arc::clone(&finished),
+                    };
+                    Some((gpu, finished))
+                }
+                None => {
+                    return match &slot.retire_status {
+                        RetireStatus::Active | RetireStatus::Completed => {
+                            TeardownOutcome::Completed
+                        }
+                        RetireStatus::Abandoned { finished } => {
+                            if finished.load(Ordering::Acquire) {
+                                slot.retire_status = RetireStatus::Completed;
+                                TeardownOutcome::Completed
+                            } else {
+                                TeardownOutcome::Abandoned
+                            }
+                        }
+                    };
+                }
+            }
+        };
+        if let Some((gpu, finished)) = taken {
+            self.run_retire_for_taken(gpu, finished, registry, budget, teardown)
+        } else {
+            TeardownOutcome::Completed
+        }
+    }
+
+    fn with_gpu_on<T, F, M, D>(
+        &self,
+        registry: &'static TeardownRegistry,
+        teardown_budget: Duration,
+        op: F,
+        on_terminal: M,
+        teardown: D,
+    ) -> Result<T, WgpuMediaError>
+    where
+        F: FnOnce(&mut S, &GpuHealth, &mut u64) -> Result<T, WgpuMediaError>,
+        M: FnOnce(&mut S),
+        D: FnOnce(S, Arc<GpuHealth>) + Send + 'static,
+    {
+        let (result, retired_gpu) = {
+            let mut slot = lock(&self.state);
+            let RendererSlot {
+                gpu,
+                terminal,
+                retire_status,
+                last_observed_error_count,
+            } = &mut *slot;
+            let Some(gpu_ref) = gpu.as_mut() else {
+                return Err(match *terminal {
+                    TerminalState::DeviceLost => self.health.lost_error(),
+                    TerminalState::Active | TerminalState::Retired => WgpuMediaError::Retired,
+                });
+            };
+            let res = op(gpu_ref, &self.health, last_observed_error_count);
+            let retired_gpu = match &res {
+                Err(err) if is_terminal_gpu_error(err) => {
+                    on_terminal(gpu_ref);
+                    *terminal =
+                        if matches!(err, WgpuMediaError::DeviceLost(_)) || self.health.is_lost() {
+                            TerminalState::DeviceLost
+                        } else {
+                            TerminalState::Retired
+                        };
+                    let finished = Arc::new(AtomicBool::new(false));
+                    *retire_status = RetireStatus::Abandoned {
+                        finished: Arc::clone(&finished),
+                    };
+                    gpu.take().map(|taken| (taken, finished))
+                }
+                _ => None,
+            };
+            (res, retired_gpu)
+        };
+        if let Some((gpu, finished)) = retired_gpu {
+            let _ = self.run_retire_for_taken(gpu, finished, registry, teardown_budget, teardown);
+        }
+        result
+    }
+}
+
+fn retire_gpu_state(gpu: GpuState, health: Arc<GpuHealth>) {
+    if !health.is_lost() {
+        let _ = wait_for_gpu(&gpu.device, &health, None, "retire");
+    }
+    // Releases textures, device, queue (whose drop waits for GPU idle), and finally any retained
+    // `IOSurface` / `DMA-BUF` backing frame on this worker only.
+    drop(gpu);
+}
+
+/// Windowless GPU `wgpu` renderer for headless video verification, oracle checks, and PNG dumps.
+///
+/// Every GPU wait is bounded by [`GPU_WAIT_BUDGET`], device loss and uncaptured `wgpu` errors are
+/// recorded instead of panicking ([`Self::is_device_lost`], [`Self::last_device_error`]), and
+/// [`Self::retire`] (also run on `Drop`) releases the device within [`TEARDOWN_BUDGET`] even when
+/// the GPU is wedged.
+pub struct HeadlessVideoRenderer {
+    core: RendererCore<GpuState>,
     adapter_name: String,
     backend_name: String,
     target_format: wgpu::TextureFormat,
-    nv12: Nv12Renderer,
-    target_dims: (u32, u32),
-    target_tex: Option<wgpu::Texture>,
-    target_view: Option<wgpu::TextureView>,
-    readback_buf: Option<wgpu::Buffer>,
-    padded_bytes_per_row: u32,
 }
 
 impl HeadlessVideoRenderer {
@@ -577,20 +1018,33 @@ impl HeadlessVideoRenderer {
             .await
             .map_err(|e| WgpuMediaError::RequestDevice(e.to_string()))?;
 
+        let health = Arc::new(GpuHealth::default());
+        install_device_hooks(&device, &health);
+
         let nv12 = Nv12Renderer::new(&device, target_format);
+        // Fail construction if device loss or an uncaptured validation error fired during
+        // `Nv12Renderer::new`, retiring the partially initialized device boundedly.
+        let core = RendererCore::new(
+            GpuState {
+                device,
+                queue,
+                nv12,
+                target_dims: (0, 0),
+                target_tex: None,
+                target_view: None,
+                readback_buf: None,
+                padded_bytes_per_row: 0,
+            },
+            health,
+            native_teardown_registry(),
+            TEARDOWN_BUDGET,
+        )?;
 
         Ok(Self {
-            device,
-            queue,
+            core,
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
             target_format,
-            nv12,
-            target_dims: (0, 0),
-            target_tex: None,
-            target_view: None,
-            readback_buf: None,
-            padded_bytes_per_row: 0,
         })
     }
 
@@ -606,138 +1060,199 @@ impl HeadlessVideoRenderer {
         self.target_format
     }
 
-    fn ensure_target(&mut self, width: u32, height: u32) {
-        if self.target_dims == (width, height) && self.target_tex.is_some() {
-            return;
-        }
-        let target_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("plugged-in-headless-target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.target_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    /// `true` once `wgpu` reported the device lost (driver reset, GPU hang, removal). A lost
+    /// renderer never recovers: retire it and create a new one.
+    pub fn is_device_lost(&self) -> bool {
+        self.core.health.is_lost()
+    }
 
-        let unpadded = width * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded = unpadded.div_ceil(align) * align;
+    /// The most recent device-lost reason or uncaptured `wgpu` error, if any.
+    pub fn last_device_error(&self) -> Option<String> {
+        self.core.health.last_error()
+    }
 
-        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("plugged-in-headless-readback"),
-            size: (padded as u64) * (height as u64),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+    /// `true` after [`Self::retire`] or after a terminal GPU timeout / device loss retires the
+    /// renderer. A retired renderer rejects every call with [`WgpuMediaError::Retired`] (or
+    /// [`WgpuMediaError::DeviceLost`]).
+    pub fn is_retired(&self) -> bool {
+        self.core.is_retired()
+    }
 
-        self.target_dims = (width, height);
-        self.target_tex = Some(target_tex);
-        self.target_view = Some(target_view);
-        self.readback_buf = Some(readback_buf);
-        self.padded_bytes_per_row = padded;
+    /// Retire the renderer: stop accepting frames, give in-flight GPU work up to
+    /// [`GPU_WAIT_BUDGET`] to finish, then release the device, queue, and every texture.
+    ///
+    /// All of that runs on a bounded teardown worker. If the GPU is wedged past
+    /// [`TEARDOWN_BUDGET`] the worker is abandoned with the device it owns, this returns
+    /// [`TeardownOutcome::Abandoned`], and the worker is listed by
+    /// [`plugged_in_media::abandoned_native_workers`] until it returns. Repeated calls continue
+    /// reporting [`TeardownOutcome::Abandoned`] while the first teardown is still abandoned, and
+    /// return [`TeardownOutcome::Completed`] once it has actually finished. Also runs on `Drop`.
+    pub fn retire(&mut self) -> TeardownOutcome {
+        self.core.retire_on(
+            native_teardown_registry(),
+            TEARDOWN_BUDGET,
+            retire_gpu_state,
+        )
     }
 
     /// Bind (zero-copy `IOSurface` on macOS) and render a [`VideoFrame`] through the WGSL
-    /// NV12→RGB pipeline, waiting for GPU completion so `gpu_done_us` measures true GPU latency.
+    /// NV12→RGB pipeline, waiting (at most [`GPU_WAIT_BUDGET`]) for GPU completion so
+    /// `gpu_done_us` measures true GPU latency.
+    ///
+    /// A [`WgpuMediaError::GpuTimeout`] or [`WgpuMediaError::DeviceLost`] is terminal for this
+    /// renderer: the intact `GpuState` (including the currently retained `IOSurface` / `DMA-BUF`
+    /// backing frame) is immediately transferred into bounded retirement and every subsequent call
+    /// is rejected so the GPU never samples a recycled or overwritten decoder surface.
     pub fn render_frame(&mut self, frame: &VideoFrame) -> Result<GpuRenderTiming, WgpuMediaError> {
-        let t0 = now_monotonic_us();
-        self.ensure_target(frame.width, frame.height);
+        let target_format = self.target_format;
+        self.core.with_gpu_on(
+            native_teardown_registry(),
+            TEARDOWN_BUDGET,
+            |gpu, health, last_err| {
+                health.check_unobserved(last_err)?;
+                let t0 = now_monotonic_us();
+                gpu.ensure_target(frame.width, frame.height, target_format);
 
-        let used_zero_copy = self.nv12.bind_frame(&self.device, &self.queue, frame)?;
+                let used_zero_copy = gpu.nv12.bind_frame(&gpu.device, &gpu.queue, frame)?;
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("plugged-in-headless-encoder"),
-            });
-        let view = self.target_view.as_ref().expect("target allocated");
-        self.nv12.encode_pass(&mut encoder, view);
-        let sub_idx = self.queue.submit(Some(encoder.finish()));
-        let t_sub = now_monotonic_us();
+                let mut encoder =
+                    gpu.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("plugged-in-headless-encoder"),
+                        });
+                let view = gpu.target_view.as_ref().expect("target allocated");
+                gpu.nv12.encode_pass(&mut encoder, view);
+                let sub_idx = gpu.queue.submit(Some(encoder.finish()));
+                let t_sub = now_monotonic_us();
 
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(sub_idx),
-            timeout: None,
-        });
-        let t_done = now_monotonic_us();
-        self.nv12.release_retained_frame();
+                wait_for_gpu(&gpu.device, health, Some(sub_idx), "render")?;
+                let t_done = now_monotonic_us();
+                gpu.nv12.release_retained_frame();
+                health.check_unobserved(last_err)?;
 
-        Ok(GpuRenderTiming {
-            upload_and_submit_us: t_sub.saturating_sub(t0),
-            gpu_done_us: t_done.saturating_sub(t0),
-            present_ts_us: t_done,
-            used_zero_copy,
-        })
+                Ok(GpuRenderTiming {
+                    upload_and_submit_us: t_sub.saturating_sub(t0),
+                    gpu_done_us: t_done.saturating_sub(t0),
+                    present_ts_us: t_done,
+                    used_zero_copy,
+                })
+            },
+            |gpu| gpu.nv12.mark_retired(),
+            retire_gpu_state,
+        )
     }
 
     /// Read the most recently rendered offscreen frame back to CPU in the renderer's native
     /// `target_format` (packed 4 bytes/pixel, e.g. `Rgba8Unorm` or `Bgra8Unorm`).
+    ///
+    /// The copy and the buffer map are each bounded by [`GPU_WAIT_BUDGET`]. A timeout or device
+    /// loss is terminal and transfers the intact `GpuState` into bounded retirement.
     pub fn readback_bytes(&self) -> Result<Vec<u8>, WgpuMediaError> {
-        let (width, height) = self.target_dims;
-        let tex = self.target_tex.as_ref().expect("render_frame called first");
-        let buf = self.readback_buf.as_ref().expect("readback buffer");
+        self.core.with_gpu_on(
+            native_teardown_registry(),
+            TEARDOWN_BUDGET,
+            |gpu, health, last_err| {
+                health.check_unobserved(last_err)?;
+                let (width, height) = gpu.target_dims;
+                let (Some(tex), Some(buf)) = (gpu.target_tex.as_ref(), gpu.readback_buf.as_ref())
+                else {
+                    return Err(WgpuMediaError::BufferMap(
+                        "readback requested before any frame was rendered".into(),
+                    ));
+                };
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("plugged-in-headless-readback-copy"),
-            });
-        encoder.copy_texture_to_buffer(
-            tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: buf,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
+                let mut encoder =
+                    gpu.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("plugged-in-headless-readback-copy"),
+                        });
+                encoder.copy_texture_to_buffer(
+                    tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: buf,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(gpu.padded_bytes_per_row),
+                            rows_per_image: Some(height),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let sub_idx = gpu.queue.submit(Some(encoder.finish()));
+
+                let slice = buf.slice(..);
+                let (tx, rx) = mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+                let mapped =
+                    wait_for_gpu(&gpu.device, health, Some(sub_idx), "readback").and_then(|()| {
+                        // Native `wgpu` runs map callbacks inside the poll above, so this returns
+                        // at once in practice; the timeout only guards against a callback that
+                        // never fires.
+                        rx.recv_timeout(GPU_WAIT_BUDGET)
+                            .map_err(|e| match e {
+                                mpsc::RecvTimeoutError::Timeout => WgpuMediaError::GpuTimeout {
+                                    stage: "readback-map",
+                                    waited_ms: u64::try_from(GPU_WAIT_BUDGET.as_millis())
+                                        .unwrap_or(u64::MAX),
+                                },
+                                mpsc::RecvTimeoutError::Disconnected => {
+                                    WgpuMediaError::BufferMap(format!("map callback: {e}"))
+                                }
+                            })?
+                            .map_err(|e| WgpuMediaError::BufferMap(format!("{e:?}")))
+                    });
+                if let Err(e) = mapped {
+                    if !is_terminal_gpu_error(&e) && !health.is_lost() {
+                        // Abort the pending map (or undo a late one) so the next readback can map
+                        // again on a still-healthy device.
+                        let _ = catch_unwind(AssertUnwindSafe(|| buf.unmap()));
+                    }
+                    return Err(e);
+                }
+                if let Err(e) = health.check_unobserved(last_err) {
+                    if !is_terminal_gpu_error(&e) && !health.is_lost() {
+                        let _ = catch_unwind(AssertUnwindSafe(|| buf.unmap()));
+                    }
+                    return Err(e);
+                }
+
+                let mapped = slice
+                    .get_mapped_range()
+                    .map_err(|e| WgpuMediaError::BufferMap(format!("{e:?}")))?;
+                let row_bytes = (width * 4) as usize;
+                let stride = gpu.padded_bytes_per_row as usize;
+                let mut pixels = vec![0u8; row_bytes * height as usize];
+                for row in 0..height as usize {
+                    let src_start = row * stride;
+                    let dst_start = row * row_bytes;
+                    pixels[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&mapped[src_start..src_start + row_bytes]);
+                }
+                drop(mapped);
+                buf.unmap();
+                Ok(pixels)
             },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit(Some(encoder.finish()));
-
-        let slice = buf.slice(..);
-        let (tx, rx) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .map_err(|e| WgpuMediaError::BufferMap(e.to_string()))?
-            .map_err(|e| WgpuMediaError::BufferMap(format!("{e:?}")))?;
-
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| WgpuMediaError::BufferMap(format!("{e:?}")))?;
-        let row_bytes = (width * 4) as usize;
-        let stride = self.padded_bytes_per_row as usize;
-        let mut pixels = vec![0u8; row_bytes * height as usize];
-        for row in 0..height as usize {
-            let src_start = row * stride;
-            let dst_start = row * row_bytes;
-            pixels[dst_start..dst_start + row_bytes]
-                .copy_from_slice(&mapped[src_start..src_start + row_bytes]);
-        }
-        drop(mapped);
-        buf.unmap();
-        Ok(pixels)
+            |gpu| gpu.nv12.mark_retired(),
+            retire_gpu_state,
+        )
     }
 
     /// Read the most recently rendered offscreen `Rgba8Unorm` frame back to CPU RGBA8 bytes
     /// (for barcode verification, PSNR/SSIM oracle checks, and PNG visual dumps).
     pub fn readback_rgba(&self) -> Result<Vec<u8>, WgpuMediaError> {
         self.readback_bytes()
+    }
+}
+
+impl Drop for HeadlessVideoRenderer {
+    fn drop(&mut self) {
+        let _ = self.retire();
     }
 }
 
@@ -786,6 +1301,19 @@ mod tests {
             "GPU shader color bar err too high: {}",
             report.max_colorbar_err
         );
+        assert!(!renderer.is_device_lost());
+        assert_eq!(renderer.last_device_error(), None);
+        assert_eq!(renderer.retire(), TeardownOutcome::Completed);
+        assert!(renderer.is_retired());
+        assert_eq!(renderer.retire(), TeardownOutcome::Completed);
+        assert!(matches!(
+            renderer.readback_rgba(),
+            Err(WgpuMediaError::Retired)
+        ));
+        assert!(matches!(
+            renderer.render_frame(&frame),
+            Err(WgpuMediaError::Retired)
+        ));
     }
 
     #[test]
@@ -812,10 +1340,15 @@ mod tests {
             backing: FrameBacking::CpuNv12(yuv),
         };
 
-        let timing = renderer.render_frame(&frame).expect("render P422_10 on GPU");
+        let timing = renderer
+            .render_frame(&frame)
+            .expect("render P422_10 on GPU");
         let rendered_rgba = renderer.readback_rgba().expect("readback RGBA");
         let report = verify_rendered_rgba(&ref_rgba, &rendered_rgba, 640, 360, 0x2468);
-        assert!(report.barcode_ok, "GPU P422_10 barcode mismatch: {report:?}");
+        assert!(
+            report.barcode_ok,
+            "GPU P422_10 barcode mismatch: {report:?}"
+        );
         assert!(
             report.psnr_db > 39.0,
             "GPU P422_10 PSNR should beat 4:2:0: {:.2} dB (timing={timing:?})",
@@ -871,5 +1404,285 @@ mod tests {
             "GPU BGRA8 color bar err too high: {}",
             report.max_colorbar_err
         );
+    }
+
+    #[test]
+    fn gpu_health_records_device_lost_and_uncaptured_errors() {
+        let health = GpuHealth::default();
+        assert!(!health.is_lost());
+        assert_eq!(health.last_error(), None);
+        assert_eq!(health.error_since(0), None);
+
+        let before = health.error_count();
+        health.on_uncaptured_error(&wgpu::Error::Internal {
+            source: Box::new(std::io::Error::other("driver fault")),
+            description: "driver fault".into(),
+        });
+        assert!(!health.is_lost());
+        assert!(
+            health
+                .error_since(before)
+                .is_some_and(|msg| msg.contains("driver fault"))
+        );
+
+        health.on_device_lost(wgpu::DeviceLostReason::Unknown, "gpu reset");
+        assert!(health.is_lost());
+        assert!(
+            health
+                .last_error()
+                .is_some_and(|msg| msg.contains("gpu reset"))
+        );
+        assert!(matches!(health.lost_error(), WgpuMediaError::DeviceLost(_)));
+    }
+
+    #[test]
+    fn gpu_health_retiring_loss_is_not_recorded_as_fault() {
+        let health = GpuHealth::default();
+        health.retiring.store(true, Ordering::Release);
+        health.on_device_lost(wgpu::DeviceLostReason::Destroyed, "retiring");
+        assert!(health.is_lost());
+        assert_eq!(health.error_count(), 0);
+        assert_eq!(health.last_error(), None);
+    }
+
+    struct BackingProbe {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for BackingProbe {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct FakeGpuState {
+        retired: bool,
+        retained_backing: Option<Arc<BackingProbe>>,
+        teardown_gate: Option<mpsc::Receiver<()>>,
+    }
+
+    impl FakeGpuState {
+        fn bind(&mut self, backing: Arc<BackingProbe>) -> Result<(), WgpuMediaError> {
+            if self.retired {
+                return Err(WgpuMediaError::Retired);
+            }
+            self.retained_backing = Some(backing);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gpu_timeout_retires_renderer_retains_frame_a_backing_and_rejects_frame_b() {
+        static REGISTRY: TeardownRegistry = TeardownRegistry::new();
+        let budget = Duration::from_millis(50);
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let backing_a_dropped = Arc::new(AtomicBool::new(false));
+        let backing_a = Arc::new(BackingProbe {
+            dropped: Arc::clone(&backing_a_dropped),
+        });
+        let backing_b_dropped = Arc::new(AtomicBool::new(false));
+        let backing_b = Arc::new(BackingProbe {
+            dropped: Arc::clone(&backing_b_dropped),
+        });
+
+        let health = Arc::new(GpuHealth::default());
+        let core = RendererCore::new(
+            FakeGpuState {
+                retired: false,
+                retained_backing: None,
+                teardown_gate: Some(gate_rx),
+            },
+            health,
+            &REGISTRY,
+            budget,
+        )
+        .expect("clean init");
+
+        // Frame A binds its backing surface and then hits a GPU submission timeout.
+        let backing_a_for_render = Arc::clone(&backing_a);
+        let res_a: Result<(), WgpuMediaError> = core.with_gpu_on(
+            &REGISTRY,
+            budget,
+            move |gpu, _health, _last_err| {
+                gpu.bind(backing_a_for_render)?;
+                Err(WgpuMediaError::GpuTimeout {
+                    stage: "render",
+                    waited_ms: 1_000,
+                })
+            },
+            |gpu| gpu.retired = true,
+            |mut gpu, _health| {
+                assert!(
+                    gpu.retained_backing.is_some(),
+                    "timed-out frame A backing must transfer intact into bounded retirement"
+                );
+                if let Some(gate) = gpu.teardown_gate.take() {
+                    let _ = gate.recv();
+                }
+                drop(gpu);
+            },
+        );
+        drop(backing_a);
+
+        assert!(matches!(
+            res_a,
+            Err(WgpuMediaError::GpuTimeout {
+                stage: "render",
+                ..
+            })
+        ));
+        assert!(core.is_retired());
+        assert!(
+            !backing_a_dropped.load(Ordering::SeqCst),
+            "frame A backing must remain retained inside bounded retirement while GPU is wedged"
+        );
+        assert_eq!(REGISTRY.abandoned_count(), 1);
+
+        // Subsequent attempt with frame B must be rejected with `Retired` and never overwrite
+        // or drop frame A's backing.
+        let backing_b_for_render = Arc::clone(&backing_b);
+        let res_b: Result<(), WgpuMediaError> = core.with_gpu_on(
+            &REGISTRY,
+            budget,
+            move |gpu, _health, _last_err| gpu.bind(backing_b_for_render),
+            |gpu| gpu.retired = true,
+            |gpu, _health| drop(gpu),
+        );
+        assert!(matches!(res_b, Err(WgpuMediaError::Retired)));
+        assert!(
+            !backing_a_dropped.load(Ordering::SeqCst),
+            "frame A backing must still be retained after rejecting frame B"
+        );
+        drop(backing_b);
+        assert!(backing_b_dropped.load(Ordering::SeqCst));
+
+        // Repeated `retire()` while the first teardown is still abandoned must honestly report
+        // `Abandoned`, not `Completed`.
+        assert_eq!(
+            core.retire_on(&REGISTRY, budget, |gpu, _health| drop(gpu)),
+            TeardownOutcome::Abandoned
+        );
+
+        // Once the wedged GPU teardown finishes, frame A's backing releases, the abandoned fault
+        // clears, and subsequent `retire()` reports `Completed`.
+        gate_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!backing_a_dropped.load(Ordering::SeqCst) || REGISTRY.abandoned_count() != 0)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(backing_a_dropped.load(Ordering::SeqCst));
+        assert_eq!(REGISTRY.abandoned_count(), 0);
+        assert_eq!(
+            core.retire_on(&REGISTRY, budget, |gpu, _health| drop(gpu)),
+            TeardownOutcome::Completed
+        );
+    }
+
+    #[test]
+    fn init_fails_when_uncaptured_error_fires_during_construction() {
+        static REGISTRY: TeardownRegistry = TeardownRegistry::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let health = Arc::new(GpuHealth::default());
+        health.on_uncaptured_error(&wgpu::Error::Validation {
+            source: Box::new(std::io::Error::other("bad shader")),
+            description: "bad shader".into(),
+        });
+
+        let err = RendererCore::new(
+            BackingProbe {
+                dropped: Arc::clone(&dropped),
+            },
+            health,
+            &REGISTRY,
+            Duration::from_secs(5),
+        )
+        .err()
+        .expect("init must fail when uncaptured validation error fired");
+        assert!(
+            matches!(err, WgpuMediaError::Gpu(ref msg) if msg.contains("bad shader")),
+            "unexpected init error: {err:?}"
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn uncaptured_error_between_operations_is_surfaced_on_next_operation() {
+        static REGISTRY: TeardownRegistry = TeardownRegistry::new();
+        let budget = Duration::from_secs(5);
+        let health = Arc::new(GpuHealth::default());
+        let core = RendererCore::new(
+            FakeGpuState {
+                retired: false,
+                retained_backing: None,
+                teardown_gate: None,
+            },
+            Arc::clone(&health),
+            &REGISTRY,
+            budget,
+        )
+        .expect("clean init");
+
+        // Operation 1 succeeds cleanly.
+        let op1: Result<(), WgpuMediaError> = core.with_gpu_on(
+            &REGISTRY,
+            budget,
+            |_gpu, health, last_err| health.check_unobserved(last_err),
+            |gpu| gpu.retired = true,
+            |gpu, _health| drop(gpu),
+        );
+        assert!(op1.is_ok());
+
+        // Inject an uncaptured error BETWEEN operations; no callback fires during operation 2.
+        health.on_uncaptured_error(&wgpu::Error::Internal {
+            source: Box::new(std::io::Error::other("async shader fault")),
+            description: "async shader fault".into(),
+        });
+
+        let op2: Result<(), WgpuMediaError> = core.with_gpu_on(
+            &REGISTRY,
+            budget,
+            |_gpu, health, last_err| health.check_unobserved(last_err),
+            |gpu| gpu.retired = true,
+            |gpu, _health| drop(gpu),
+        );
+        assert!(
+            matches!(op2, Err(WgpuMediaError::Gpu(ref msg)) if msg.contains("async shader fault")),
+            "error between operations must surface on next check: {op2:?}"
+        );
+
+        // Once consumed, the next clean operation succeeds until another error arrives.
+        let op3: Result<(), WgpuMediaError> = core.with_gpu_on(
+            &REGISTRY,
+            budget,
+            |_gpu, health, last_err| health.check_unobserved(last_err),
+            |gpu| gpu.retired = true,
+            |gpu, _health| drop(gpu),
+        );
+        assert!(op3.is_ok());
+
+        // Device loss arriving between operations is terminal and retires the renderer.
+        health.on_device_lost(wgpu::DeviceLostReason::Unknown, "driver hang");
+        let op4: Result<(), WgpuMediaError> = core.with_gpu_on(
+            &REGISTRY,
+            budget,
+            |_gpu, health, last_err| health.check_unobserved(last_err),
+            |gpu| gpu.retired = true,
+            |gpu, _health| drop(gpu),
+        );
+        assert!(matches!(
+            op4,
+            Err(WgpuMediaError::DeviceLost(ref msg)) if msg.contains("driver hang")
+        ));
+        assert!(core.is_retired());
+        let op5: Result<(), WgpuMediaError> = core.with_gpu_on(
+            &REGISTRY,
+            budget,
+            |_gpu, health, last_err| health.check_unobserved(last_err),
+            |gpu| gpu.retired = true,
+            |gpu, _health| drop(gpu),
+        );
+        assert!(matches!(op5, Err(WgpuMediaError::DeviceLost(_))));
     }
 }

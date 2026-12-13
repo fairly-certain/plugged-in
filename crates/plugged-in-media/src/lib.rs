@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 pub mod abr;
+pub mod bounded_native;
 pub mod codec_limits;
 pub mod decoder;
 pub mod idle;
@@ -33,6 +34,10 @@ pub fn now_monotonic_us() -> u64 {
 }
 
 pub use abr::{LiveAbrAction, LiveVideoAbr, VirtualAbrV4};
+pub use bounded_native::{
+    AbandonedWorker, CALLBACK_WAIT_BUDGET, TEARDOWN_BUDGET, TeardownOutcome,
+    abandoned_native_worker_count, abandoned_native_worker_total, abandoned_native_workers,
+};
 pub use codec_limits::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,
     ReceiverVideoCapability, VideoModeRequest, clamp_negotiated_video_mode,
