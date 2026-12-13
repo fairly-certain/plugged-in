@@ -14,10 +14,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use plugged_in_core::{
@@ -66,6 +67,22 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 
 const OFFER_TTL_SECS: u64 = 30;
 const OFFER_CLOCK_SKEW_SECS: u64 = 300;
+const MAX_BOUNDED_OFFER_TTL_SECS: u64 = 60;
+/// Upper bound on a received offer's local lifetime, measured on the monotonic clock from its
+/// first receipt (the top of the `ttl_secs.clamp(5, 60)` accept window).
+const MAX_BOUNDED_OFFER_TTL: Duration = Duration::from_secs(MAX_BOUNDED_OFFER_TTL_SECS);
+/// Shortest time the ledger remembers a received offer after its first receipt: the longest
+/// local lifetime plus the wall-clock skew tolerance (360 s).
+const OFFER_REPLAY_RETENTION: Duration =
+    Duration::from_secs(MAX_BOUNDED_OFFER_TTL_SECS + OFFER_CLOCK_SKEW_SECS);
+/// Longest time one received offer may hold a ledger slot. Also the retention of an offer
+/// without a wall-clock expiry.
+const MAX_OFFER_RETENTION: Duration = Duration::from_secs(3_600);
+/// Received offers tracked at once. A full ledger refuses new offers; it never evicts an
+/// entry that is still inside its retention window.
+const MAX_TRACKED_INCOMING_OFFERS: usize = 1024;
+/// Retired screen session ids remembered; the oldest is forgotten first.
+const MAX_RETIRED_SCREEN_SESSIONS: usize = 4096;
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_SEAT_LOGS: usize = 40;
@@ -284,8 +301,22 @@ struct PendingScreenViewerOffer {
     custody: ViewerCustody,
 }
 
+impl PendingScreenViewerOffer {
+    /// Close the agent-owned `VO` + `VI` endpoints (a delegated viewer owns its own).
+    fn close(&self) {
+        if let ViewerCustody::AgentOwned(transport) = &self.custody {
+            close_transport(transport);
+        }
+    }
+}
+
 struct ActiveScreenSessionRuntime {
+    /// Custody generation of the reservation that installed this session.
+    custody_gen: u64,
     session_id: String,
+    /// The `session_binding_token` of the offer this session was built from. A host accept
+    /// under the same session id must present the same offer.
+    binding_token: String,
     peer_daemon_id: Option<String>,
     peer_label: String,
     role: String,
@@ -310,8 +341,15 @@ impl Drop for ActiveScreenSessionRuntime {
 }
 
 impl ActiveScreenSessionRuntime {
+    /// Signal the custody task to stop capture, input, and both legs. Never blocks, so it is
+    /// called under the state lock by whoever takes the session out of the active slot.
+    /// `send_replace` stores the value even when the task already dropped its receiver.
+    fn revoke(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+
     async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.send(true);
+        self.revoke();
         let handle = &mut self.task;
         if tokio::time::timeout(Duration::from_secs(2), handle)
             .await
@@ -348,16 +386,596 @@ impl ActiveScreenSessionRuntime {
     }
 }
 
+/// Stage of in-flight screen custody work that drops the state lock for async setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustodyStage {
+    /// `PrepareScreenViewer` binding endpoints and gathering candidates.
+    PreparingViewer,
+    /// `AcceptScreenOffer` probing, then binding the host legs.
+    AcceptingHost,
+    /// `CommitScreenViewer` granting or connecting the viewer legs.
+    ConnectingViewer,
+}
+
+impl CustodyStage {
+    /// The stage ends by installing a session into the single active screen slot.
+    fn installs_session(self) -> bool {
+        matches!(self, Self::AcceptingHost | Self::ConnectingViewer)
+    }
+}
+
+/// State-side record of one in-flight custody reservation.
+struct CustodyReservation {
+    stage: CustodyStage,
+    session_id: String,
+    generation: u64,
+    /// Set to `true` when the reservation is fenced, so in-flight awaits abort at once.
+    revoke_tx: watch::Sender<bool>,
+    /// Dangling once the holder's [`ReservationGuard`] is dropped.
+    holder: Weak<()>,
+}
+
+/// RAII handle on one custody reservation, taken under the state lock before it is dropped
+/// for async setup.
+///
+/// Dropping the guard ends the reservation. That covers every early return and a request
+/// future that is dropped or aborted mid-flight: the guard's liveness handle dies with it,
+/// and the fence discards a reservation without a holder before it makes any decision. A
+/// dropped future can therefore never leave a reservation that makes the seat `busy`.
+/// An install consumes the reservation through [`CustodyFence::claim_install`]; dropping the
+/// guard afterwards is harmless.
+struct ReservationGuard {
+    generation: u64,
+    /// Reads `true` (or closes) once the reservation is fenced or released.
+    revoked: watch::Receiver<bool>,
+    /// Only this guard holds it. The reservation keeps the matching `Weak`.
+    _holder: Arc<()>,
+}
+
+/// Monotonic custody generation fence over every in-flight screen prepare, accept, and commit.
+///
+/// Each of those drops the state lock for async setup (probe, bind, gather, dial). Before it
+/// does, it takes a reservation with the next generation. A stop fences reservations at once:
+/// a targeted stop revokes the reservations for its session, and a seat-wide stop (sleep,
+/// yield, shutdown, or `StopScreenSession` without a session id) revokes all of them and
+/// raises the watermark. The in-flight work may install or start capture and input only when
+/// [`claim_install`](Self::claim_install) (or [`release`](Self::release) for a pending viewer
+/// offer) reports under the state lock that the reservation is still live.
+///
+/// Generations are never reused, so a stale reservation cannot pass for a newer one that
+/// reuses its session id. `highest_installed_gen` outlives the active session: an older
+/// reservation stays refused after the newer session that overtook it has been taken down.
+#[derive(Default)]
+struct CustodyFence {
+    /// Last issued generation.
+    custody_gen: u64,
+    /// Seat-wide stop watermark: every generation at or below it is dead.
+    fenced_through: u64,
+    /// Generation of the newest session ever installed. Never lowered, also not when that
+    /// session leaves the active slot.
+    highest_installed_gen: u64,
+    in_flight: Vec<CustodyReservation>,
+}
+
+impl CustodyFence {
+    /// Discard reservations whose [`ReservationGuard`] was dropped. Every method that reads
+    /// or counts reservations calls this first.
+    fn prune_dropped(&mut self) {
+        self.in_flight.retain(|r| r.holder.strong_count() > 0);
+    }
+
+    /// Reserve `stage` for `session_id` under the next generation.
+    fn reserve(&mut self, stage: CustodyStage, session_id: &str) -> ReservationGuard {
+        self.prune_dropped();
+        self.custody_gen += 1;
+        let generation = self.custody_gen;
+        let (revoke_tx, revoked) = watch::channel(false);
+        let holder = Arc::new(());
+        self.in_flight.push(CustodyReservation {
+            stage,
+            session_id: session_id.to_owned(),
+            generation,
+            revoke_tx,
+            holder: Arc::downgrade(&holder),
+        });
+        ReservationGuard {
+            generation,
+            revoked,
+            _holder: holder,
+        }
+    }
+
+    /// The oldest in-flight reservation for `stage`, if any.
+    fn in_flight(&mut self, stage: CustodyStage) -> Option<&CustodyReservation> {
+        self.prune_dropped();
+        self.in_flight.iter().find(|r| r.stage == stage)
+    }
+
+    /// In-flight reservations that still have a holder.
+    #[cfg(test)]
+    fn live_reservations(&mut self) -> usize {
+        self.prune_dropped();
+        self.in_flight.len()
+    }
+
+    /// `token`'s reservation is still in flight and no stop has fenced it.
+    fn is_live(&self, token: &ReservationGuard) -> bool {
+        token.generation > self.fenced_through
+            && self
+                .in_flight
+                .iter()
+                .any(|r| r.generation == token.generation)
+    }
+
+    /// End `token`'s reservation (installed, failed, or aborted). Returns whether it was still
+    /// live. Releasing twice is harmless: the second call reports `false`.
+    fn release(&mut self, token: &ReservationGuard) -> bool {
+        let live = self.is_live(token);
+        self.in_flight.retain(|r| r.generation != token.generation);
+        live
+    }
+
+    /// End `token`'s reservation and report whether it may install a session now.
+    ///
+    /// It may when the reservation is still live and no session of a newer generation was
+    /// ever installed. A successful claim records the generation and revokes every older
+    /// reservation that would install into the same slot, so none of them can install later,
+    /// whatever happens to this session meanwhile.
+    fn claim_install(&mut self, token: &ReservationGuard) -> bool {
+        if !self.release(token) || token.generation <= self.highest_installed_gen {
+            return false;
+        }
+        let installed = token.generation;
+        self.highest_installed_gen = installed;
+        self.revoke_where(|r| r.stage.installs_session() && r.generation < installed);
+        true
+    }
+
+    /// A newer reservation replaces older ones in `stage` (only those for `session_id` when
+    /// given). Returns how many were revoked.
+    fn supersede(&mut self, stage: CustodyStage, session_id: Option<&str>) -> usize {
+        self.prune_dropped();
+        self.revoke_where(|r| r.stage == stage && session_id.is_none_or(|sid| r.session_id == sid))
+    }
+
+    /// Targeted stop: revoke every in-flight reservation for `session_id`, leaving other
+    /// sessions untouched. Returns how many were revoked.
+    fn fence_session(&mut self, session_id: &str) -> usize {
+        self.prune_dropped();
+        self.revoke_where(|r| r.session_id == session_id)
+    }
+
+    /// Seat-wide stop: revoke every in-flight reservation and fence every issued generation.
+    /// Returns how many were revoked.
+    fn fence_all(&mut self) -> usize {
+        self.prune_dropped();
+        self.fenced_through = self.custody_gen;
+        self.revoke_where(|_| true)
+    }
+
+    fn revoke_where(&mut self, mut dead: impl FnMut(&CustodyReservation) -> bool) -> usize {
+        let before = self.in_flight.len();
+        self.in_flight.retain(|r| {
+            if dead(r) {
+                let _ = r.revoke_tx.send(true);
+                false
+            } else {
+                true
+            }
+        });
+        before - self.in_flight.len()
+    }
+}
+
+/// Clean result for custody work that a stop, sleep, or yield fenced while it was in flight.
+fn custody_fenced(doing: &str) -> Reject {
+    (
+        "cancelled",
+        format!("screen session was stopped while {doing}"),
+    )
+}
+
+/// A screen session id that a stop named, or whose session left the active slot.
+fn session_retired(session_id: &str) -> Reject {
+    (
+        "session_retired",
+        format!(
+            "screen session {session_id} was stopped or has ended; a new session needs a new session id"
+        ),
+    )
+}
+
+/// A screen session id that already belongs to a different offer on this seat.
+fn session_id_in_use(session_id: &str) -> Reject {
+    (
+        "session_id_in_use",
+        format!(
+            "screen session id {session_id} already belongs to another offer on this seat; a new session needs a new session id"
+        ),
+    )
+}
+
+/// Which handshake a received offer belongs to (part of its ledger identity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncomingOfferKind {
+    Kvm,
+    Screen,
+}
+
+/// The fields of a received offer that decide its lifetime.
+struct IncomingOffer<'a> {
+    kind: IncomingOfferKind,
+    session_id: &'a str,
+    /// Per-offer nonce: the screen `session_binding_token`, or the KVM sender node id.
+    nonce: &'a str,
+    expires_at_unix_s: u64,
+    ttl_secs: u64,
+}
+
+/// Ledger identity and lifetime fields of a received KVM offer.
+fn kvm_offer_lease(offer: &SeatOffer) -> IncomingOffer<'_> {
+    IncomingOffer {
+        kind: IncomingOfferKind::Kvm,
+        session_id: &offer.session_id,
+        nonce: &offer.sender_node_id,
+        expires_at_unix_s: offer.expires_at_unix_s,
+        ttl_secs: offer.ttl_secs,
+    }
+}
+
+/// Ledger identity and lifetime fields of a received screen offer.
+fn screen_offer_lease(offer: &ScreenShareOffer) -> IncomingOffer<'_> {
+    IncomingOffer {
+        kind: IncomingOfferKind::Screen,
+        session_id: &offer.session_id,
+        nonce: &offer.session_binding_token,
+        expires_at_unix_s: offer.expires_at_unix_s,
+        ttl_secs: offer.ttl_secs,
+    }
+}
+
+/// One received offer's lifetime, bound to the local monotonic clock at first receipt.
+struct IncomingOfferLease {
+    kind: IncomingOfferKind,
+    session_id: String,
+    nonce: String,
+    /// The offer is dead once the monotonic clock reaches this instant.
+    deadline: Instant,
+    /// The entry may be evicted for a new offer only once the monotonic clock reaches this
+    /// instant.
+    retain_until: Instant,
+    /// The offer was live at its first receipt (as opposed to first seen already expired).
+    admitted_live: bool,
+}
+
+/// Why the ledger refused a received offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferRefused {
+    /// The offer is past its wall-clock or its locally bound monotonic lifetime.
+    Expired,
+    /// The ledger is full of offers still inside their retention window, so a new offer
+    /// cannot be tracked. Refusing it keeps every tracked offer's replay protection.
+    LedgerFull,
+}
+
+/// The `SeatResponse::Error` for a ledger refusal.
+fn offer_refusal(kind: IncomingOfferKind, refused: OfferRefused) -> Reject {
+    let what = match kind {
+        IncomingOfferKind::Kvm => "seat offer",
+        IncomingOfferKind::Screen => "screen offer",
+    };
+    match refused {
+        OfferRefused::Expired => ("expired_offer", format!("{what} expired before acceptance")),
+        OfferRefused::LedgerFull => (
+            "busy",
+            format!(
+                "too many recent offers are still inside their replay-protection window; retry the {what} shortly"
+            ),
+        ),
+    }
+}
+
+/// Wall-clock lifetime left in an offer, with [`OFFER_CLOCK_SKEW_SECS`] tolerance for the
+/// sender's clock. `None` once it has expired.
+///
+/// An unset expiry (`0`) never expires on the wall clock: only the local monotonic bound
+/// ends such an offer, and the ledger keeps it for [`MAX_OFFER_RETENTION`].
+fn offer_wall_remaining(expires_at_unix_s: u64, wall_now_unix_s: u64) -> Option<Duration> {
+    if expires_at_unix_s == 0 {
+        return Some(MAX_BOUNDED_OFFER_TTL);
+    }
+    let limit = expires_at_unix_s.saturating_add(OFFER_CLOCK_SKEW_SECS);
+    (wall_now_unix_s <= limit).then(|| Duration::from_secs(limit - wall_now_unix_s))
+}
+
+/// How long the ledger must remember an offer after its first receipt.
+///
+/// - An offer with a wall-clock expiry: for as long as an unstepped wall clock would still
+///   accept it, and never less than [`OFFER_REPLAY_RETENTION`] nor more than
+///   [`MAX_OFFER_RETENTION`]. An offer first seen already expired gets the minimum.
+/// - An offer without a wall-clock expiry: [`MAX_OFFER_RETENTION`], because the wall clock
+///   never ends it.
+fn offer_retention(expires_at_unix_s: u64, wall_remaining: Option<Duration>) -> Duration {
+    if expires_at_unix_s == 0 {
+        return MAX_OFFER_RETENTION;
+    }
+    wall_remaining
+        .unwrap_or(Duration::ZERO)
+        .clamp(OFFER_REPLAY_RETENTION, MAX_OFFER_RETENTION)
+}
+
+/// Monotonic, bounded expiry for received offers.
+///
+/// The wire carries only the sender's wall clock (`expires_at_unix_s`), so the first receipt
+/// is judged against the local wall clock with skew tolerance. From then on the offer lives
+/// only until `first receipt + min(wall remaining, declared TTL, MAX_BOUNDED_OFFER_TTL)` on
+/// the local monotonic clock. A backward wall-clock step can neither extend an offer nor
+/// revive an expired one; a forward step can only end it early. Monotonic timestamps never
+/// leave this process and are never compared across machines.
+///
+/// Retention policy: every offer, live or expired at first sight, stays tracked for at least
+/// [`offer_retention`] of monotonic time after its first receipt. Inside that window it is
+/// never evicted, so a replay is always judged against the recorded lifetime. The ledger holds
+/// at most [`MAX_TRACKED_INCOMING_OFFERS`] entries. When it is full, the oldest entry past its
+/// window makes room; when none is, a new offer is refused ([`OfferRefused::LedgerFull`])
+/// and nothing is evicted. An entry past its window is forgotten only under that pressure.
+///
+/// Limits: replay protection is bounded by the retention window. After it, an offer that an
+/// honest wall clock still accepts (an unset expiry, or an expiry more than
+/// [`MAX_OFFER_RETENTION`] ahead) is admitted as new with a fresh bounded lifetime, and a
+/// backward wall-clock step larger than the offer's age can revive a forgotten one. An offer
+/// first seen already expired while the ledger is saturated is refused but cannot be
+/// recorded.
+#[derive(Default)]
+struct IncomingOfferLedger {
+    leases: VecDeque<IncomingOfferLease>,
+}
+
+impl IncomingOfferLedger {
+    fn position(&self, offer: &IncomingOffer<'_>) -> Option<usize> {
+        self.leases.iter().position(|l| {
+            l.kind == offer.kind && l.session_id == offer.session_id && l.nonce == offer.nonce
+        })
+    }
+
+    /// Judge a lease that was bound at an earlier receipt: its lifetime can only shrink.
+    fn judge_known(
+        lease: &mut IncomingOfferLease,
+        wall_remaining: Option<Duration>,
+        now: Instant,
+    ) -> Result<Instant, OfferRefused> {
+        if wall_remaining.is_none() || now >= lease.deadline {
+            lease.deadline = lease.deadline.min(now);
+            return Err(OfferRefused::Expired);
+        }
+        Ok(lease.deadline)
+    }
+
+    /// Judge `offer` at wall time `wall_now_unix_s` and monotonic time `now`, recording the
+    /// verdict. Returns the monotonic deadline of a live offer.
+    fn admit(
+        &mut self,
+        offer: &IncomingOffer<'_>,
+        wall_now_unix_s: u64,
+        now: Instant,
+    ) -> Result<Instant, OfferRefused> {
+        let wall_remaining = offer_wall_remaining(offer.expires_at_unix_s, wall_now_unix_s);
+        if let Some(i) = self.position(offer) {
+            return Self::judge_known(&mut self.leases[i], wall_remaining, now);
+        }
+        // First receipt. An already expired offer is recorded too, so a later backward
+        // wall-clock step cannot revive it.
+        let declared_ttl = Duration::from_secs(offer.ttl_secs.clamp(5, MAX_BOUNDED_OFFER_TTL_SECS));
+        let live_until = wall_remaining
+            .map(|remaining| now + remaining.min(declared_ttl).min(MAX_BOUNDED_OFFER_TTL));
+        if self.leases.len() >= MAX_TRACKED_INCOMING_OFFERS && !self.evict_past_retention(now) {
+            // Saturated with entries that are all inside their retention window: fail closed
+            // without evicting one of them.
+            return Err(if live_until.is_some() {
+                OfferRefused::LedgerFull
+            } else {
+                OfferRefused::Expired
+            });
+        }
+        self.leases.push_back(IncomingOfferLease {
+            kind: offer.kind,
+            session_id: offer.session_id.to_owned(),
+            nonce: offer.nonce.to_owned(),
+            deadline: live_until.unwrap_or(now),
+            retain_until: now + offer_retention(offer.expires_at_unix_s, wall_remaining),
+            admitted_live: live_until.is_some(),
+        });
+        live_until.ok_or(OfferRefused::Expired)
+    }
+
+    /// Judge an already admitted `offer` again, against its recorded lease and the current
+    /// wall clock. In-flight work calls this under the state lock right before it starts or
+    /// installs anything, instead of trusting a deadline it copied before it paused. An
+    /// offer without a lease fails closed.
+    fn revalidate(
+        &mut self,
+        offer: &IncomingOffer<'_>,
+        wall_now_unix_s: u64,
+        now: Instant,
+    ) -> Result<(), OfferRefused> {
+        let wall_remaining = offer_wall_remaining(offer.expires_at_unix_s, wall_now_unix_s);
+        let Some(i) = self.position(offer) else {
+            return Err(OfferRefused::Expired);
+        };
+        Self::judge_known(&mut self.leases[i], wall_remaining, now).map(|_| ())
+    }
+
+    /// A different offer of the same kind was admitted live under `offer`'s session id and
+    /// is still tracked.
+    fn bound_to_other_offer(&self, offer: &IncomingOffer<'_>) -> bool {
+        self.leases.iter().any(|l| {
+            l.admitted_live
+                && l.kind == offer.kind
+                && l.session_id == offer.session_id
+                && l.nonce != offer.nonce
+        })
+    }
+
+    /// Drop the oldest entry that is past its retention window. Returns whether one was.
+    fn evict_past_retention(&mut self, now: Instant) -> bool {
+        let evictable = self.leases.iter().position(|l| now >= l.retain_until);
+        evictable.is_some_and(|i| self.leases.remove(i).is_some())
+    }
+}
+
+/// Screen session ids that may not be used again on this seat (see the session id contract
+/// on [`SeatService::handle_stop_screen_session`]).
+///
+/// Holds one keyed 64-bit hash per id, so memory stays bounded whatever the id length. A hash
+/// collision can only refuse a fresh id; it can never admit a retired one. The newest
+/// [`MAX_RETIRED_SCREEN_SESSIONS`] ids are remembered for the lifetime of the process.
+struct RetiredSessionIds {
+    keys: RandomState,
+    ids: VecDeque<u64>,
+}
+
+impl RetiredSessionIds {
+    fn new() -> Self {
+        Self {
+            keys: RandomState::new(),
+            ids: VecDeque::new(),
+        }
+    }
+
+    fn key(&self, session_id: &str) -> u64 {
+        self.keys.hash_one(session_id)
+    }
+
+    fn retire(&mut self, session_id: &str) {
+        let key = self.key(session_id);
+        if self.ids.contains(&key) {
+            return;
+        }
+        if self.ids.len() >= MAX_RETIRED_SCREEN_SESSIONS {
+            self.ids.pop_front();
+        }
+        self.ids.push_back(key);
+    }
+
+    fn contains(&self, session_id: &str) -> bool {
+        self.ids.contains(&self.key(session_id))
+    }
+}
+
 struct SeatState {
     pending_sender: Option<PendingSenderOffer>,
     active: Option<ActiveSession>,
     pending_screen_viewer: Option<PendingScreenViewerOffer>,
-    connecting_screen_session: Option<String>,
-    accepting_screen_session: Option<String>,
+    /// Fence over in-flight screen custody: the accepting host session, the connecting viewer
+    /// session, and pending viewer offers being prepared.
+    custody: CustodyFence,
     active_screen: Option<ActiveScreenSessionRuntime>,
+    /// Screen session ids that a stop named or whose session left the active slot.
+    retired_screen_sessions: RetiredSessionIds,
     last_logs: Vec<String>,
     /// Most recent host flight recorder (kept after the session ends for export).
     last_flight: Option<(String, Arc<SessionFlightRecorder>)>,
+    /// Monotonic lifetimes of received KVM and screen offers.
+    incoming_offers: IncomingOfferLedger,
+}
+
+impl SeatState {
+    /// Final custody gate, called under the state lock right before a screen session is
+    /// spawned and installed. Ends `token`'s reservation and reports whether the install may
+    /// go ahead: the reservation must still be live, and no session from a newer generation
+    /// may be active or may ever have been installed (see [`CustodyFence::claim_install`]).
+    fn claim_screen_install(&mut self, token: &ReservationGuard) -> bool {
+        if self
+            .active_screen
+            .as_ref()
+            .is_none_or(|a| a.custody_gen <= token.generation)
+        {
+            self.custody.claim_install(token)
+        } else {
+            self.custody.release(token);
+            false
+        }
+    }
+
+    /// Take the active screen session out of its slot. Its revocation is signalled here,
+    /// under the state lock, so capture and input stop before the caller awaits anything.
+    /// The session's id is retired unless `successor` continues the same session.
+    fn take_active_screen(
+        &mut self,
+        successor: Option<&str>,
+    ) -> Option<ActiveScreenSessionRuntime> {
+        let prev = self.active_screen.take()?;
+        self.displace(&prev, successor);
+        Some(prev)
+    }
+
+    /// Install `session` as the active screen session and return the one it displaced,
+    /// already revoked. A displaced session under another id has that id retired.
+    fn install_screen(
+        &mut self,
+        session: ActiveScreenSessionRuntime,
+    ) -> Option<ActiveScreenSessionRuntime> {
+        let successor = session.session_id.clone();
+        let prev = self.active_screen.replace(session)?;
+        self.displace(&prev, Some(&successor));
+        Some(prev)
+    }
+
+    fn displace(&mut self, prev: &ActiveScreenSessionRuntime, successor: Option<&str>) {
+        prev.revoke();
+        if successor != Some(prev.session_id.as_str()) {
+            self.retired_screen_sessions.retire(&prev.session_id);
+        }
+    }
+}
+
+/// Where a test can pause in-flight custody work.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustodyCheckpoint {
+    /// The pending viewer offer is built; the final locked install is next.
+    PrepareBeforeInstall,
+    /// The screen offer is admitted and its custody reserved; permission and source probing
+    /// is next.
+    HostAfterAdmission,
+    /// The host legs are bound; the final locked spawn and install is next.
+    HostBeforeInstall,
+    /// The agent-owned viewer is about to establish its legs.
+    ViewerBeforeConnect,
+    /// The viewer legs are granted or connected; the final locked install is next.
+    ViewerBeforeInstall,
+    /// `shutdown_active` fenced and revoked everything under the state lock; the KVM and
+    /// screen teardown is next.
+    ShutdownBeforeTeardown,
+    /// KVM accept: the previous engine is torn down; the receiver start is next.
+    KvmBeforeStart,
+    /// KVM accept: the receiver is started; the final locked install is next.
+    KvmBeforeInstall,
+}
+
+/// One-shot test barrier: reports the first arrival at a checkpoint and can hold it there.
+#[cfg(test)]
+struct CustodyBarrier {
+    at: CustodyCheckpoint,
+    /// Hold the arrival until `release_rx` reads `true`; otherwise only report it.
+    hold: bool,
+    armed: AtomicBool,
+    reached_tx: mpsc::UnboundedSender<()>,
+    release_rx: watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+impl CustodyBarrier {
+    async fn pass(&self, at: CustodyCheckpoint) {
+        if at != self.at || !self.armed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.reached_tx.send(());
+        if self.hold {
+            let mut release = self.release_rx.clone();
+            wait_for_shutdown(&mut release).await;
+        }
+    }
 }
 
 struct CachedProbe {
@@ -443,6 +1061,12 @@ pub struct SeatService {
     /// gathering and skips rebind wiring.
     network: Option<Arc<NetworkCoordinator>>,
     display_restore_hook: Option<DisplayRestoreHook>,
+    /// Test seam: pauses in-flight custody work at a [`CustodyCheckpoint`].
+    #[cfg(test)]
+    custody_barrier: Mutex<Option<Arc<CustodyBarrier>>>,
+    /// Test seam: when non-zero, the wall clock that received offers are judged against.
+    #[cfg(test)]
+    test_wall_unix_s: std::sync::atomic::AtomicU64,
 }
 
 impl SeatService {
@@ -464,11 +1088,12 @@ impl SeatService {
                 pending_sender: None,
                 active: None,
                 pending_screen_viewer: None,
-                connecting_screen_session: None,
-                accepting_screen_session: None,
+                custody: CustodyFence::default(),
                 active_screen: None,
+                retired_screen_sessions: RetiredSessionIds::new(),
                 last_logs: Vec::new(),
                 last_flight: None,
+                incoming_offers: IncomingOfferLedger::default(),
             }),
             probe_cache: Mutex::new(None),
             shutdown_tx,
@@ -477,6 +1102,10 @@ impl SeatService {
             power: None,
             network: None,
             display_restore_hook: None,
+            #[cfg(test)]
+            custody_barrier: Mutex::new(None),
+            #[cfg(test)]
+            test_wall_unix_s: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -617,14 +1246,56 @@ impl SeatService {
         advertisable_candidates(gathered, self.options.loopback_only)
     }
 
-    async fn install_active_screen(&self, next: ActiveScreenSessionRuntime) {
-        let prev = {
-            let mut st = self.state.lock().await;
-            st.active_screen.replace(next)
-        };
-        if let Some(prev) = prev {
-            prev.shutdown().await;
+    /// `token`'s reservation is still live. Use between async setup steps to stop early; the
+    /// authoritative check is [`SeatState::claim_screen_install`] under the install lock.
+    async fn custody_live(&self, token: &ReservationGuard) -> bool {
+        self.state.lock().await.custody.is_live(token)
+    }
+
+    /// The wall clock that received offers are judged against.
+    fn wall_now_unix_secs(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let forced = self.test_wall_unix_s.load(Ordering::Acquire);
+            if forced != 0 {
+                return forced;
+            }
         }
+        now_unix_secs()
+    }
+
+    /// Pause at `at` when a test armed a [`CustodyBarrier`] for it.
+    #[cfg(test)]
+    async fn custody_checkpoint(&self, at: CustodyCheckpoint) {
+        let barrier = self
+            .custody_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.pass(at).await;
+        }
+    }
+
+    /// Bind a received offer's lifetime to the local monotonic clock (see
+    /// [`IncomingOfferLedger`]). Succeeds while the offer is live.
+    async fn admit_incoming_offer(&self, offer: &IncomingOffer<'_>) -> Result<(), Reject> {
+        let wall_now = self.wall_now_unix_secs();
+        let mut st = self.state.lock().await;
+        st.incoming_offers
+            .admit(offer, wall_now, Instant::now())
+            .map(|_| ())
+            .map_err(|refused| offer_refusal(offer.kind, refused))
+    }
+
+    /// Judge an already admitted offer again, against its ledger entry and the current wall
+    /// clock (see [`IncomingOfferLedger::revalidate`]).
+    async fn revalidate_incoming_offer(&self, offer: &IncomingOffer<'_>) -> Result<(), Reject> {
+        let wall_now = self.wall_now_unix_secs();
+        let mut st = self.state.lock().await;
+        st.incoming_offers
+            .revalidate(offer, wall_now, Instant::now())
+            .map_err(|refused| offer_refusal(offer.kind, refused))
     }
 
     #[must_use]
@@ -639,21 +1310,42 @@ impl SeatService {
 
     /// Gracefully stop any active KVM or screen-sharing session (releasing held keys &
     /// restoring local focus), then run the display restore hook (if configured).
+    ///
+    /// Also fences every in-flight screen prepare, accept, and commit, so none of them can
+    /// install or start capture and input after this seat-wide stop (sleep, yield, shutdown).
+    ///
+    /// Everything that revokes screen custody happens in one critical section, before
+    /// anything is awaited: the fence watermark is raised and the active screen session's
+    /// shutdown is signalled under the state lock. The KVM engine and the screen task are
+    /// then joined outside the lock, side by side, so a slow KVM teardown cannot keep capture
+    /// or input running.
     pub async fn shutdown_active(&self) {
         let (prev_kvm, prev_screen) = {
             let mut st = self.state.lock().await;
+            st.custody.fence_all();
             st.pending_sender = None;
             st.pending_screen_viewer = None;
-            (st.active.take(), st.active_screen.take())
+            let prev_screen = st.take_active_screen(None);
+            (st.active.take(), prev_screen)
         };
-        if let Some(active) = prev_kvm {
-            let _ = active.engine.shutdown().await;
-            let mut st = self.state.lock().await;
-            st.last_logs = active.host.recent_logs();
-        }
-        if let Some(screen) = prev_screen {
-            screen.shutdown().await;
-        }
+
+        #[cfg(test)]
+        self.custody_checkpoint(CustodyCheckpoint::ShutdownBeforeTeardown)
+            .await;
+
+        let kvm_teardown = async {
+            if let Some(active) = prev_kvm {
+                let _ = active.engine.shutdown().await;
+                let logs = active.host.recent_logs();
+                self.state.lock().await.last_logs = logs;
+            }
+        };
+        let screen_teardown = async {
+            if let Some(screen) = prev_screen {
+                screen.shutdown().await;
+            }
+        };
+        tokio::join!(kvm_teardown, screen_teardown);
         run_display_restore(self.display_restore_hook.as_ref()).await;
     }
 
@@ -818,7 +1510,8 @@ impl SeatService {
             .as_ref()
             .is_some_and(|s| !s.running.load(Ordering::Acquire))
         {
-            st.active_screen = None;
+            // An ended session leaves the slot and retires its id.
+            drop(st.take_active_screen(None));
         }
         let active_screen_session = st
             .active_screen
@@ -1022,16 +1715,11 @@ impl SeatService {
         if let Err(e) = require_active_pin_scheme(offer.pin_scheme) {
             return reject(e);
         }
-        if offer.expires_at_unix_s > 0
-            && now_unix_secs()
-                > offer
-                    .expires_at_unix_s
-                    .saturating_add(OFFER_CLOCK_SKEW_SECS)
-        {
-            return SeatResponse::Error {
-                code: "expired_offer".into(),
-                message: "seat offer expired before acceptance".into(),
-            };
+        // Bind the offer's remaining lifetime to the local monotonic clock at first receipt.
+        // The ledger keeps that deadline; it is enforced again before the receiver starts and
+        // before it is installed.
+        if let Err(r) = self.admit_incoming_offer(&kvm_offer_lease(&offer)).await {
+            return reject(r);
         }
         let expected_client = match NodeId::from_hex(&offer.sender_node_id) {
             Ok(id) => id,
@@ -1094,6 +1782,18 @@ impl SeatService {
             st.last_logs = prev.host.recent_logs();
         }
 
+        #[cfg(test)]
+        self.custody_checkpoint(CustodyCheckpoint::KvmBeforeStart)
+            .await;
+
+        // The teardown took time: start no receiver for an offer that ran out meanwhile.
+        if let Err(r) = self
+            .revalidate_incoming_offer(&kvm_offer_lease(&offer))
+            .await
+        {
+            return reject(r);
+        }
+
         let host = Arc::new(SeatEngineHost::new());
         let engine = match Engine::spawn_receiver(cfg, host.clone()).await {
             Ok(e) => e,
@@ -1108,7 +1808,23 @@ impl SeatService {
         let receiver_node_id = engine.node_id().to_hex();
         let candidates = self.candidates_for_bound_addr(engine.local_addr()).await;
 
+        #[cfg(test)]
+        self.custody_checkpoint(CustodyCheckpoint::KvmBeforeInstall)
+            .await;
+
+        // Install only while the offer is still live on its ledger entry and on the current
+        // wall clock. A receiver that started for an offer that has since expired is shut
+        // down outside the lock and never installed.
         let mut st = self.state.lock().await;
+        let wall_now = self.wall_now_unix_secs();
+        if let Err(refused) =
+            st.incoming_offers
+                .revalidate(&kvm_offer_lease(&offer), wall_now, Instant::now())
+        {
+            drop(st);
+            let _ = engine.shutdown().await;
+            return reject(offer_refusal(IncomingOfferKind::Kvm, refused));
+        }
         st.active = Some(ActiveSession {
             session_id: offer.session_id.clone(),
             peer_daemon_id,
@@ -1361,90 +2077,127 @@ impl SeatService {
     ///
     /// Both paths generate a fresh CSPRNG `session_binding_token`.
     async fn handle_prepare_screen_viewer(&self, args: PrepareScreenViewerArgs) -> SeatResponse {
+        if args.session_id.trim().is_empty() {
+            return error_response("invalid_request", "screen session_id must not be empty");
+        }
+        if let Err(e) = require_active_pin_scheme(args.pin_scheme) {
+            return reject(e);
+        }
+        let permissions = args.permissions.unwrap_or(if args.allow_input {
+            ScreenPermission::Interactive
+        } else {
+            ScreenPermission::ViewOnly
+        });
+        if permissions == ScreenPermission::Interactive && !args.allow_input {
+            return error_response(
+                "invalid_request",
+                "permissions=interactive is inconsistent with allow_input=false",
+            );
+        }
+        let source_mode = normalize_screen_source(&args.source_mode).to_owned();
+
+        // Reserve under the state lock before binding and gathering, so a stop or sleep that
+        // lands during that async setup fences this prepare.
+        let custody = match self.reserve_pending_screen_slot(&args.session_id).await {
+            Ok(token) => token,
+            Err(r) => return reject(r),
+        };
+        let (offer, pending) = match self
+            .build_pending_screen_viewer(args, permissions, source_mode)
+            .await
+        {
+            Ok(built) => built,
+            // Returning drops the guard, which ends the reservation.
+            Err(r) => return reject(r),
+        };
+
+        #[cfg(test)]
+        self.custody_checkpoint(CustodyCheckpoint::PrepareBeforeInstall)
+            .await;
+
+        let mut st = self.state.lock().await;
+        if !st.custody.release(&custody) {
+            drop(st);
+            pending.close();
+            return reject(custody_fenced("preparing"));
+        }
+        if let Some(ref p) = st.pending_screen_viewer
+            && p.session_id != pending.session_id
+            && Instant::now() <= p.expires_at
+        {
+            return error_response(
+                "busy",
+                format!(
+                    "another screen-sharing handshake ({}) is already in progress",
+                    p.session_id
+                ),
+            );
+        }
+        st.pending_screen_viewer = Some(pending);
+        SeatResponse::ScreenOffer { offer }
+    }
+
+    /// Build the offer and the pending record for a reserved viewer prepare: validate a
+    /// delegated viewer's endpoints, or bind and gather for an agent-owned one.
+    async fn build_pending_screen_viewer(
+        &self,
+        args: PrepareScreenViewerArgs,
+        permissions: ScreenPermission,
+        source_mode: String,
+    ) -> Result<(ScreenShareOffer, PendingScreenViewerOffer), Reject> {
         let PrepareScreenViewerArgs {
             session_id,
             peer_daemon_id,
             peer_label,
-            source_mode,
-            allow_input,
-            permissions,
             pin_scheme,
             viewer_node_id,
             viewer_media_node_id,
             direction,
             control_candidates,
             media_candidates,
+            ..
         } = args;
-        if session_id.trim().is_empty() {
-            return error_response("invalid_request", "screen session_id must not be empty");
-        }
-        if let Err(e) = require_active_pin_scheme(pin_scheme) {
-            return reject(e);
-        }
-        let permissions = permissions.unwrap_or(if allow_input {
-            ScreenPermission::Interactive
-        } else {
-            ScreenPermission::ViewOnly
-        });
-        if permissions == ScreenPermission::Interactive && !allow_input {
-            return error_response(
-                "invalid_request",
-                "permissions=interactive is inconsistent with allow_input=false",
-            );
-        }
         let effective_allow_input = permissions == ScreenPermission::Interactive;
-        let source_mode = normalize_screen_source(&source_mode).to_owned();
-
-        if let Err(r) = self.check_pending_screen_slot(&session_id).await {
-            return reject(r);
-        }
-
-        let token = match generate_session_binding_token() {
-            Ok(t) => t,
-            Err(e) => return error_response("token_generation_failed", e),
-        };
+        let token = generate_session_binding_token().map_err(|e| ("token_generation_failed", e))?;
 
         let (viewer_control_hex, viewer_media_hex, ctrl_cands, media_cands, custody) =
             if let Some(hex) = viewer_node_id {
-                match self.validate_delegated_viewer(
+                let (ctrl, media) = self.validate_delegated_viewer(
                     &hex,
                     viewer_media_node_id.as_deref(),
                     direction,
                     &control_candidates,
                     &media_candidates,
-                ) {
-                    Ok((ctrl, media)) => (
-                        ctrl.to_hex(),
-                        media.map(|m| m.to_hex()),
-                        control_candidates,
-                        media_candidates,
-                        ViewerCustody::Delegated,
-                    ),
-                    Err(r) => return reject(r),
-                }
+                )?;
+                (
+                    ctrl.to_hex(),
+                    media.map(|m| m.to_hex()),
+                    control_candidates,
+                    media_candidates,
+                    ViewerCustody::Delegated,
+                )
             } else {
                 if viewer_media_node_id.is_some() {
-                    return error_response(
+                    return Err((
                         "invalid_request",
-                        "viewer_media_node_id requires a delegated viewer_node_id",
-                    );
+                        "viewer_media_node_id requires a delegated viewer_node_id".into(),
+                    ));
                 }
                 if !control_candidates.is_empty() || !media_candidates.is_empty() {
-                    return error_response(
+                    return Err((
                         "invalid_request",
-                        "agent-owned screen viewers gather their own candidates",
-                    );
+                        "agent-owned screen viewers gather their own candidates".into(),
+                    ));
                 }
                 let (transport, advert) =
-                    match PinnedViewerTransport::bind_for_direction(self.bind_ip(), direction) {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            return error_response(
+                    PinnedViewerTransport::bind_for_direction(self.bind_ip(), direction).map_err(
+                        |e| {
+                            (
                                 "bind_failed",
                                 format!("failed to bind viewer VO + VI QUIC endpoints: {e}"),
-                            );
-                        }
-                    };
+                            )
+                        },
+                    )?;
                 let (ctrl_cands, media_cands) = match direction {
                     ScreenDialDirection::HostDialsViewer => {
                         let (c, m) = transport.peers();
@@ -1455,13 +2208,11 @@ impl SeatService {
                 if direction == ScreenDialDirection::HostDialsViewer
                     && (ctrl_cands.is_empty() || media_cands.is_empty())
                 {
-                    let (c, m) = transport.peers();
-                    c.close();
-                    m.close();
-                    return error_response(
+                    close_transport(&transport);
+                    return Err((
                         "no_candidates",
-                        "no reachable local candidates for the viewer VO + VI listeners",
-                    );
+                        "no reachable local candidates for the viewer VO + VI listeners".into(),
+                    ));
                 }
                 (
                     advert.control_node_id.to_hex(),
@@ -1516,27 +2267,32 @@ impl SeatService {
             expires_at_unix_s,
             custody,
         };
-
-        let mut st = self.state.lock().await;
-        if let Some(ref p) = st.pending_screen_viewer
-            && p.session_id != pending.session_id
-            && Instant::now() <= p.expires_at
-        {
-            return error_response(
-                "busy",
-                format!(
-                    "another screen-sharing handshake ({}) is already in progress",
-                    p.session_id
-                ),
-            );
-        }
-        st.pending_screen_viewer = Some(pending);
-        SeatResponse::ScreenOffer { offer }
+        Ok((offer, pending))
     }
 
-    /// Reject a new prepare while a different unexpired viewer handshake is pending.
-    async fn check_pending_screen_slot(&self, session_id: &str) -> Result<(), Reject> {
+    /// Reject a new prepare while a different unexpired viewer handshake is pending; otherwise
+    /// reserve custody for this prepare.
+    ///
+    /// A retired session id is refused, and so is the id of a session that is already
+    /// established: a prepare always mints a new offer, and a new offer needs a new id. Before
+    /// the session is established, a newer prepare of the same session replaces the older
+    /// attempt: it revokes an older prepare that is still in flight and an older commit that
+    /// is still granting or connecting (delegated or agent-owned), so neither can install.
+    async fn reserve_pending_screen_slot(
+        &self,
+        session_id: &str,
+    ) -> Result<ReservationGuard, Reject> {
         let mut st = self.state.lock().await;
+        if st.retired_screen_sessions.contains(session_id) {
+            return Err(session_retired(session_id));
+        }
+        if st
+            .active_screen
+            .as_ref()
+            .is_some_and(|a| a.session_id == session_id)
+        {
+            return Err(session_id_in_use(session_id));
+        }
         if let Some(ref p) = st.pending_screen_viewer {
             if Instant::now() > p.expires_at {
                 st.pending_screen_viewer = None;
@@ -1548,9 +2304,19 @@ impl SeatService {
                         p.session_id
                     ),
                 ));
+            } else {
+                // Atomically invalidate the superseded pending offer so a racing commit cannot
+                // consume it while the replacement prepare is in flight.
+                st.pending_screen_viewer = None;
             }
         }
-        Ok(())
+        st.custody
+            .supersede(CustodyStage::PreparingViewer, Some(session_id));
+        st.custody
+            .supersede(CustodyStage::ConnectingViewer, Some(session_id));
+        Ok(st
+            .custody
+            .reserve(CustodyStage::PreparingViewer, session_id))
     }
 
     fn validate_delegated_viewer(
@@ -1601,6 +2367,19 @@ impl SeatService {
             Ok(v) => v,
             Err(r) => return reject(r),
         };
+        // Admit the offer and reserve the screen-host slot in ONE critical section, before any
+        // probing. From here on a stop, lockdown, or sleep finds this accept and fences it.
+        // The guard ends the reservation on every early return below and when this future is
+        // dropped.
+        let custody = match self.admit_and_reserve_host(&offer).await {
+            Ok(guard) => guard,
+            Err(r) => return reject(r),
+        };
+
+        #[cfg(test)]
+        self.custody_checkpoint(CustodyCheckpoint::HostAfterAdmission)
+            .await;
+
         let viewer_legs = match offer.direction {
             ScreenDialDirection::HostDialsViewer => match validate_role_candidates(
                 &offer.control_candidates,
@@ -1676,15 +2455,15 @@ impl SeatService {
             };
         }
 
-        // Atomically reserve the screen-host slot before binding/gathering so concurrent offers
-        // cannot race past the busy check or clobber another live session.
-        if let Err(r) = self.reserve_accepting_screen(&offer.session_id).await {
-            return reject(r);
+        // A stop that landed during the probing: bind nothing.
+        if !self.custody_live(&custody).await {
+            return reject(custody_fenced("accepting"));
         }
 
         let res = self
             .start_host_custody(
                 &offer,
+                &custody,
                 validated.expected_viewer_control,
                 validated.expected_viewer_media,
                 viewer_legs,
@@ -1695,12 +2474,9 @@ impl SeatService {
                 peer_daemon_id,
             )
             .await;
-        {
-            let mut st = self.state.lock().await;
-            if st.accepting_screen_session.as_deref() == Some(offer.session_id.as_str()) {
-                st.accepting_screen_session = None;
-            }
-        }
+        // Ends the reservation on every failure path (a successful install already ended it).
+        // Keyed by generation, so it never touches a newer accept of the same session.
+        drop(custody);
         match res {
             Ok(started) => SeatResponse::ScreenAnswer {
                 answer: ScreenShareAnswer {
@@ -1780,44 +2556,80 @@ impl SeatService {
         })
     }
 
-    async fn reserve_accepting_screen(&self, session_id: &str) -> Result<(), Reject> {
+    /// Admit a validated screen offer and reserve the screen-host slot for it, atomically
+    /// under the state lock.
+    ///
+    /// In order: the session id must not be retired; it must not belong to another offer;
+    /// the offer must be live on the ledger; and no other session may be in flight or
+    /// active. A newer accept of the same offer replaces an older one that is still in flight
+    /// or active (it is a retry of the same session). See the session id contract on
+    /// [`handle_stop_screen_session`](Self::handle_stop_screen_session).
+    async fn admit_and_reserve_host(
+        &self,
+        offer: &ScreenShareOffer,
+    ) -> Result<ReservationGuard, Reject> {
+        let session_id = offer.session_id.as_str();
+        let lease = screen_offer_lease(offer);
+        let wall_now = self.wall_now_unix_secs();
         let mut st = self.state.lock().await;
+        // A session that already ended leaves the slot and retires its id.
         if st
             .active_screen
             .as_ref()
             .is_some_and(|s| !s.running.load(Ordering::Acquire))
         {
-            st.active_screen = None;
+            drop(st.take_active_screen(None));
         }
-        if let Some(ref in_flight) = st.accepting_screen_session
-            && in_flight != session_id
-        {
-            return Err((
-                "busy",
-                format!("another screen-sharing accept ({in_flight}) is already in progress"),
-            ));
+        if st.retired_screen_sessions.contains(session_id) {
+            return Err(session_retired(session_id));
         }
-        if let Some(ref active) = st.active_screen
-            && active.session_id != session_id
+        // Checked before the offer is recorded, so a refused offer never binds the id.
+        if st.incoming_offers.bound_to_other_offer(&lease) {
+            return Err(session_id_in_use(session_id));
+        }
+        st.incoming_offers
+            .admit(&lease, wall_now, Instant::now())
+            .map_err(|refused| offer_refusal(IncomingOfferKind::Screen, refused))?;
+        if let Some(in_flight) = st.custody.in_flight(CustodyStage::AcceptingHost)
+            && in_flight.session_id != session_id
         {
             return Err((
                 "busy",
                 format!(
-                    "screen sharing session ({}) is already active on this seat",
-                    active.session_id
+                    "another screen-sharing accept ({}) is already in progress",
+                    in_flight.session_id
                 ),
             ));
         }
-        st.accepting_screen_session = Some(session_id.to_owned());
-        Ok(())
+        if let Some(ref active) = st.active_screen {
+            if active.session_id != session_id {
+                return Err((
+                    "busy",
+                    format!(
+                        "screen sharing session ({}) is already active on this seat",
+                        active.session_id
+                    ),
+                ));
+            }
+            // The ledger may have forgotten a long-running session's offer by now.
+            if active.binding_token != offer.session_binding_token {
+                return Err(session_id_in_use(session_id));
+            }
+        }
+        st.custody
+            .supersede(CustodyStage::AcceptingHost, Some(session_id));
+        Ok(st.custody.reserve(CustodyStage::AcceptingHost, session_id))
     }
 
-    /// Bind the host's two legs for `offer.direction`, spawn the custody task, and install it
-    /// as the active screen session.
-    #[allow(clippy::too_many_arguments)]
+    /// Bind the host's two legs for `offer.direction`, then, only while `custody` is still
+    /// live and the offer is still live on its ledger entry under the state lock, spawn the
+    /// custody task and install it as the active screen session. A fenced or expired accept
+    /// closes its legs and starts no capture or input.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn start_host_custody(
         &self,
         offer: &ScreenShareOffer,
+        custody: &ReservationGuard,
         expected_viewer_control: NodeId,
         expected_viewer_media: NodeId,
         viewer_legs: Option<(OrderedCandidates, OrderedCandidates)>,
@@ -1889,6 +2701,12 @@ impl SeatService {
                 }
                 let accept_timeout =
                     Duration::from_secs(offer.ttl_secs.clamp(5, 60).saturating_add(15));
+                // Stop early when already fenced, before binding a Tier 3 rig.
+                if !self.custody_live(custody).await {
+                    control.close();
+                    media.close();
+                    return Err(custody_fenced("accepting"));
+                }
                 let iroh = self.bind_iroh_tier(offer).await;
                 (
                     HostLegs::Listen {
@@ -1945,6 +2763,8 @@ impl SeatService {
                 )
             }
         };
+        // Shared with the custody task, so a fenced accept can still close the legs.
+        let legs = Arc::new(legs);
 
         let (iroh_block, relay_block) = legs.iroh_advertisement();
         let host_iroh_rig = legs.iroh_rig();
@@ -1992,8 +2812,61 @@ impl SeatService {
         let network_task = self.network.clone();
         let (control_handle, media_handle) = legs.peer_handles();
         let restore_task = self.display_restore_hook.clone();
+        let legs_task = Arc::clone(&legs);
+
+        #[cfg(test)]
+        self.custody_checkpoint(CustodyCheckpoint::HostBeforeInstall)
+            .await;
+
+        // Atomic custody gate: verify the reservation, spawn the custody task, and install
+        // the session in one critical section. A stop that lands earlier fences this accept
+        // before anything starts; one that lands later finds the installed session and stops
+        // it through `shutdown_tx`.
+        //
+        // The offer's lifetime is judged here against its authoritative ledger entry and the
+        // current wall clock, not against a deadline copied before the async setup: the entry
+        // may have been ended since (a forward wall-clock step seen by a resubmit), and a
+        // later clock correction must not revive it.
+        let mut st = self.state.lock().await;
+        let wall_now = self.wall_now_unix_secs();
+        let refused = if !st.custody.is_live(custody) {
+            Some(custody_fenced("accepting"))
+        } else if st
+            .incoming_offers
+            .revalidate(&screen_offer_lease(offer), wall_now, Instant::now())
+            .is_err()
+        {
+            Some((
+                "expired_offer",
+                "screen offer expired before the host session could start".to_owned(),
+            ))
+        } else if !st.claim_screen_install(custody) {
+            Some(custody_fenced("accepting"))
+        } else {
+            None
+        };
+        if let Some(r) = refused {
+            drop(st);
+            legs.close_all().await;
+            return Err(r);
+        }
         let task = tokio::spawn(async move {
-            let prestarted_capture = PrestartedMonitorCapture::try_start(host_source, None);
+            let legs = legs_task;
+            // A stop can win the race to this task's first poll: start no capture then.
+            let stopped = *shutdown_rx.borrow();
+            let started_capture = if stopped {
+                None
+            } else {
+                PrestartedMonitorCapture::try_start(host_source, None)
+            };
+            // The revocation is signalled under the state lock and can land while the capture
+            // is starting: a capture that started meanwhile is dropped here, unused.
+            let revoked_meanwhile = *shutdown_rx.borrow();
+            let prestarted_capture = if revoked_meanwhile {
+                None
+            } else {
+                started_capture
+            };
             let established = {
                 let establish = legs.establish(network_task.as_ref());
                 tokio::pin!(establish);
@@ -2008,6 +2881,14 @@ impl SeatService {
                         }
                     },
                 }
+            };
+            // Last revocation check before the injector and the streamer exist. The streamer
+            // watches `shutdown_rx` itself from then on.
+            let revoked_before_start = *shutdown_rx.borrow();
+            let established = if revoked_before_start {
+                None
+            } else {
+                established
             };
             if let Some(pair) = established {
                 let iroh_rig = host_iroh_rig.filter(|_| pair.is_iroh());
@@ -2068,8 +2949,11 @@ impl SeatService {
             legs.close_all().await;
         });
 
-        self.install_active_screen(ActiveScreenSessionRuntime {
+        // A displaced session is revoked here, under the lock, and joined outside it.
+        let prev = st.install_screen(ActiveScreenSessionRuntime {
+            custody_gen: custody.generation,
             session_id: offer.session_id.clone(),
+            binding_token: offer.session_binding_token.clone(),
             peer_daemon_id,
             peer_label: offer.viewer_label.clone(),
             role: "host".into(),
@@ -2083,9 +2967,12 @@ impl SeatService {
             shutdown_tx,
             task,
             flight: Some(Arc::clone(&flight)),
-        })
-        .await;
-        self.state.lock().await.last_flight = Some((offer.session_id.clone(), flight));
+        });
+        st.last_flight = Some((offer.session_id.clone(), flight));
+        drop(st);
+        if let Some(prev) = prev {
+            prev.shutdown().await;
+        }
 
         Ok(HostCustodyStarted {
             host_node_id,
@@ -2111,7 +2998,7 @@ impl SeatService {
             Err(r) => return reject(r),
         };
 
-        let (pending, prev_screen) = {
+        let (pending, prev_screen, reservation) = {
             let mut st = self.state.lock().await;
             let Some(ref p) = st.pending_screen_viewer else {
                 return error_response(
@@ -2124,6 +3011,10 @@ impl SeatService {
                     "session_mismatch",
                     "commit session_id does not match pending screen viewer offer",
                 );
+            }
+            if st.retired_screen_sessions.contains(session_id) {
+                st.pending_screen_viewer = None;
+                return reject(session_retired(session_id));
             }
             if Instant::now() > p.expires_at {
                 st.pending_screen_viewer = None;
@@ -2155,11 +3046,18 @@ impl SeatService {
             let Some(pending) = st.pending_screen_viewer.take() else {
                 return error_response("no_pending_offer", "pending screen viewer offer vanished");
             };
-            if matches!(pending.custody, ViewerCustody::AgentOwned(_)) {
-                st.connecting_screen_session = Some(pending.session_id.clone());
-            }
-            let prev = st.active_screen.take();
-            (pending, prev)
+            // Reserve custody for BOTH viewer custody kinds before the lock drops: a stop or
+            // sleep during the previous session's teardown, the grant, or the connect fences
+            // this commit. The newest commit replaces any older one still in flight. The
+            // guard ends the reservation on every early return and when this future is
+            // dropped.
+            st.custody.supersede(CustodyStage::ConnectingViewer, None);
+            let reservation = st
+                .custody
+                .reserve(CustodyStage::ConnectingViewer, &pending.session_id);
+            // The session this commit replaces is revoked here, under the lock.
+            let prev = st.take_active_screen(Some(&pending.session_id));
+            (pending, prev, reservation)
         };
 
         if let Some(prev) = prev_screen {
@@ -2196,6 +3094,7 @@ impl SeatService {
         let PendingScreenViewerOffer {
             session_id: pending_session_id,
             peer_daemon_id,
+            session_binding_token: binding_token,
             custody,
             ..
         } = pending;
@@ -2214,13 +3113,26 @@ impl SeatService {
                 let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
                 let conn_task = Arc::clone(&connected);
                 let run_task = Arc::clone(&running);
+
+                #[cfg(test)]
+                self.custody_checkpoint(CustodyCheckpoint::ViewerBeforeInstall)
+                    .await;
+
+                // Atomic custody gate: a fenced commit records no viewer lease and hands out
+                // no grant.
+                let mut st = self.state.lock().await;
+                if !st.claim_screen_install(&reservation) {
+                    return reject(custody_fenced("connecting"));
+                }
                 let task = tokio::spawn(async move {
                     wait_for_shutdown(&mut shutdown_rx).await;
                     conn_task.store(false, Ordering::Release);
                     run_task.store(false, Ordering::Release);
                 });
-                self.install_active_screen(ActiveScreenSessionRuntime {
+                let prev = st.install_screen(ActiveScreenSessionRuntime {
+                    custody_gen: reservation.generation,
                     session_id: pending_session_id,
+                    binding_token,
                     peer_daemon_id,
                     peer_label: label.clone(),
                     role: "viewer".into(),
@@ -2234,8 +3146,11 @@ impl SeatService {
                     shutdown_tx,
                     task,
                     flight: Default::default(),
-                })
-                .await;
+                });
+                drop(st);
+                if let Some(prev) = prev {
+                    prev.shutdown().await;
+                }
                 SeatResponse::ScreenCommitted {
                     connected: true,
                     message: format!(
@@ -2251,55 +3166,66 @@ impl SeatService {
                     .0
                     .local_addr()
                     .map_or_else(|_| "unbound".to_owned(), |a| a.to_string());
-                let established = tokio::time::timeout(
-                    COMMIT_DIAL_DEADLINE + Duration::from_secs(1),
-                    establish_viewer_legs(&transport, &grant, &validated, self.network.as_ref()),
-                )
-                .await;
-                let failure = match established {
-                    Ok(Ok(legs)) => Ok(legs),
-                    Ok(Err(e)) => Err((
+                #[cfg(test)]
+                self.custody_checkpoint(CustodyCheckpoint::ViewerBeforeConnect)
+                    .await;
+
+                // A fence aborts the connect at once instead of letting it run to its deadline.
+                let mut revoked = reservation.revoked.clone();
+                let established = tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut revoked) => None,
+                    res = tokio::time::timeout(
+                        COMMIT_DIAL_DEADLINE + Duration::from_secs(1),
+                        establish_viewer_legs(
+                            &transport,
+                            &grant,
+                            &validated,
+                            self.network.as_ref(),
+                        ),
+                    ) => Some(res),
+                };
+                let outcome = match established {
+                    None => Err(custody_fenced("connecting")),
+                    Some(Ok(Ok(legs))) => Ok(legs),
+                    Some(Ok(Err(e))) => Err((
                         "screen_dial_failed",
                         format!("failed to establish pinned VO + VI viewer legs: {e}"),
                     )),
-                    Err(_) => Err((
+                    Some(Err(_)) => Err((
                         "dial_timeout",
                         "timed out establishing pinned VO + VI viewer legs".to_owned(),
                     )),
                 };
-                let (control, media, peer) = match failure {
+                let (control, media, peer) = match outcome {
                     Ok(legs) => legs,
                     Err(r) => {
-                        let mut st = self.state.lock().await;
-                        if st.connecting_screen_session.as_deref() == Some(session_id) {
-                            st.connecting_screen_session = None;
-                        }
-                        drop(st);
+                        // Returning drops the guard, which ends the reservation.
                         close_transport(&transport);
                         return reject(r);
                     }
                 };
-
-                // Check if StopScreenSession cancelled this in-flight commit while connecting.
-                {
-                    let mut st = self.state.lock().await;
-                    if st.connecting_screen_session.as_deref() != Some(session_id) {
-                        control.close();
-                        media.close();
-                        close_transport(&transport);
-                        return error_response(
-                            "cancelled",
-                            "screen session was stopped while connecting",
-                        );
-                    }
-                    st.connecting_screen_session = None;
-                }
 
                 let connected = Arc::new(AtomicBool::new(true));
                 let running = Arc::new(AtomicBool::new(true));
                 let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
                 let conn_task = Arc::clone(&connected);
                 let run_task = Arc::clone(&running);
+
+                #[cfg(test)]
+                self.custody_checkpoint(CustodyCheckpoint::ViewerBeforeInstall)
+                    .await;
+
+                // Atomic custody gate: a stop that landed while connecting closes both legs
+                // and installs nothing. Verify, spawn, and install in one critical section.
+                let mut st = self.state.lock().await;
+                if !st.claim_screen_install(&reservation) {
+                    drop(st);
+                    control.close();
+                    media.close();
+                    close_transport(&transport);
+                    return reject(custody_fenced("connecting"));
+                }
                 let task = tokio::spawn(async move {
                     tokio::select! {
                         () = wait_for_shutdown(&mut shutdown_rx) => {}
@@ -2312,9 +3238,10 @@ impl SeatService {
                     run_task.store(false, Ordering::Release);
                     close_transport(&transport);
                 });
-
-                self.install_active_screen(ActiveScreenSessionRuntime {
+                let prev = st.install_screen(ActiveScreenSessionRuntime {
+                    custody_gen: reservation.generation,
                     session_id: pending_session_id,
+                    binding_token,
                     peer_daemon_id,
                     peer_label: label.clone(),
                     role: "viewer".into(),
@@ -2328,8 +3255,11 @@ impl SeatService {
                     shutdown_tx,
                     task,
                     flight: Default::default(),
-                })
-                .await;
+                });
+                drop(st);
+                if let Some(prev) = prev {
+                    prev.shutdown().await;
+                }
 
                 SeatResponse::ScreenCommitted {
                     connected: true,
@@ -2449,11 +3379,50 @@ impl SeatService {
         })
     }
 
+    /// Stop the screen session `session_id`, or every screen session when `None`.
+    ///
+    /// The custody fence is raised first, under the same lock that takes the active session:
+    /// a targeted stop revokes only the in-flight prepare, accept, and commit of its own
+    /// session (a newer session under another id is untouched), and a seat-wide stop revokes
+    /// all of them. The active session's shutdown is signalled under that lock too.
+    ///
+    /// # Session id contract
+    ///
+    /// The wire stop carries a session id and nothing else, so the seat cannot tell which
+    /// attempt a stop was meant for. A stop that arrives late must therefore never find a
+    /// different session under the id it names. The seat guarantees that by making a screen
+    /// session id single-use:
+    ///
+    /// 1. A targeted stop is final for its id. The id is retired whether the stop found an
+    ///    active session, in-flight work, or nothing at all (a stop that overtakes its own
+    ///    accept). `AcceptScreenOffer`, `PrepareScreenViewer`, and `CommitScreenViewer` under
+    ///    a retired id fail with `session_retired`.
+    /// 2. A session that leaves the active slot retires its id: stopped by a seat-wide stop,
+    ///    sleep or yield, replaced by a session under another id, or ended on its own.
+    /// 3. On the host an id belongs to one offer, identified by its `session_binding_token`.
+    ///    A different offer under an id that was admitted, is in flight, or is active fails
+    ///    with `session_id_in_use`. The same offer sent again is a retry of the same session
+    ///    and replaces the earlier attempt.
+    /// 4. On the viewer a prepare mints a new offer every time. Before the session is
+    ///    established, a newer prepare under the same id replaces the older attempt (pending
+    ///    offer, in-flight prepare, in-flight commit). Once the session is established, a
+    ///    prepare under its id fails with `session_id_in_use`.
+    ///
+    /// So a delayed stop for an id can only end the session that id has always named, or an
+    /// attempt of that same session. A distinct newer session needs a new id, which the stop
+    /// does not match. A seat-wide stop names no id: it ends whatever is there when it
+    /// arrives and retires only the id of an established session.
+    ///
+    /// Limits: retired ids are remembered per process, newest [`MAX_RETIRED_SCREEN_SESSIONS`]
+    /// first, and the host's offer binding lasts as long as the ledger tracks the offer (at
+    /// least [`OFFER_REPLAY_RETENTION`]) or the session is active. A caller that reuses an id
+    /// after those bounds is outside the contract.
     async fn handle_stop_screen_session(&self, session_id: Option<&str>) -> SeatResponse {
         let (to_stop, cancelled_connecting) = {
             let mut st = self.state.lock().await;
             match session_id {
                 Some(expected) => {
+                    let cancelled = st.custody.fence_session(expected) > 0;
                     if st
                         .pending_screen_viewer
                         .as_ref()
@@ -2461,18 +3430,14 @@ impl SeatService {
                     {
                         st.pending_screen_viewer = None;
                     }
-                    let cancelled = if st.connecting_screen_session.as_deref() == Some(expected) {
-                        st.connecting_screen_session = None;
-                        true
-                    } else {
-                        false
-                    };
+                    // Final for this id, whatever the stop found.
+                    st.retired_screen_sessions.retire(expected);
                     if st
                         .active_screen
                         .as_ref()
                         .is_some_and(|a| a.session_id == expected)
                     {
-                        (st.active_screen.take(), cancelled)
+                        (st.take_active_screen(None), cancelled)
                     } else if cancelled {
                         (None, true)
                     } else {
@@ -2482,9 +3447,9 @@ impl SeatService {
                     }
                 }
                 None => {
+                    let cancelled = st.custody.fence_all() > 0;
                     st.pending_screen_viewer = None;
-                    let cancelled = st.connecting_screen_session.take().is_some();
-                    (st.active_screen.take(), cancelled)
+                    (st.take_active_screen(None), cancelled)
                 }
             }
         };
@@ -2837,17 +3802,7 @@ fn validate_screen_offer(offer: &ScreenShareOffer) -> Result<ValidatedScreenOffe
             "session_binding_token must be 32 lowercase hex characters".into(),
         ));
     }
-    if offer.expires_at_unix_s > 0
-        && now_unix_secs()
-            > offer
-                .expires_at_unix_s
-                .saturating_add(OFFER_CLOCK_SKEW_SECS)
-    {
-        return Err((
-            "expired_offer",
-            "screen offer expired before acceptance".into(),
-        ));
-    }
+    // Expiry is stateful: `SeatService::admit_incoming_offer` judges it right after this.
     require_active_pin_scheme(offer.pin_scheme)?;
     if let Some(relay) = &offer.relay {
         relay
@@ -5806,5 +6761,1812 @@ mod tests {
             wait_until(Duration::from_secs(3), || host_net.subscriber_count() == 0).await,
             "host teardown must unregister its network listener"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // A01 (F-05 / C1): atomic custody generation fence. Barriers and channels only: every
+    // wait below is on an event that must happen, bounded so a regression fails instead of
+    // hanging. Nothing is paced with a sleep.
+    // ---------------------------------------------------------------------------------------
+
+    /// Bound on waiting for an event that must happen.
+    const BARRIER_WAIT: Duration = Duration::from_secs(30);
+
+    struct ArmedBarrier {
+        reached_rx: mpsc::UnboundedReceiver<()>,
+        release_tx: watch::Sender<bool>,
+    }
+
+    impl ArmedBarrier {
+        /// Wait until in-flight custody work arrives at the checkpoint.
+        async fn reached(&mut self) {
+            tokio::time::timeout(BARRIER_WAIT, self.reached_rx.recv())
+                .await
+                .expect("custody work must reach the barrier")
+                .expect("barrier dropped before it was reached");
+        }
+
+        /// Let held custody work resume.
+        fn release(&self) {
+            let _ = self.release_tx.send(true);
+        }
+    }
+
+    /// Arm a one-shot barrier on `seat` at `at`. With `hold`, the first arrival pauses there
+    /// until released; without it, the arrival is only reported.
+    fn arm_barrier(seat: &TestSeat, at: CustodyCheckpoint, hold: bool) -> ArmedBarrier {
+        let (reached_tx, reached_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = watch::channel(false);
+        *seat.svc.custody_barrier.lock().expect("barrier slot") = Some(Arc::new(CustodyBarrier {
+            at,
+            hold,
+            armed: AtomicBool::new(true),
+            reached_tx,
+            release_rx,
+        }));
+        ArmedBarrier {
+            reached_rx,
+            release_tx,
+        }
+    }
+
+    /// The ways a stop reaches in-flight custody work.
+    #[derive(Debug, Clone, Copy)]
+    enum FenceBy {
+        /// `StopScreenSession` for one session id.
+        TargetedStop,
+        /// Seat-wide lockdown: `StopScreenSession` without a session id.
+        Lockdown,
+        /// System sleep, yield, or shutdown: [`SeatService::shutdown_active`].
+        Sleep,
+    }
+
+    const FENCES: [FenceBy; 3] = [FenceBy::TargetedStop, FenceBy::Lockdown, FenceBy::Sleep];
+
+    /// Stop `session_id` (or every screen session) and return the response message.
+    async fn stop_message(seat: &TestSeat, session_id: Option<&str>) -> String {
+        let resp = seat
+            .svc
+            .handle_request(SeatRequest::StopScreenSession {
+                session_id: session_id.map(str::to_owned),
+            })
+            .await;
+        let SeatResponse::Ok { message } = resp else {
+            panic!("stop {session_id:?} failed: {resp:?}");
+        };
+        message
+    }
+
+    /// Raise the fence over in-flight work for `sid` the way `by` does.
+    async fn fence(seat: &TestSeat, by: FenceBy, sid: &str) {
+        let target = match by {
+            FenceBy::TargetedStop => Some(sid),
+            FenceBy::Lockdown => None,
+            FenceBy::Sleep => {
+                seat.svc.shutdown_active().await;
+                return;
+            }
+        };
+        assert_eq!(
+            stop_message(seat, target).await,
+            "Cancelled in-flight screen session",
+            "{by:?}"
+        );
+    }
+
+    /// `(in-flight custody reservations, active screen session id)`.
+    async fn custody_view(seat: &TestSeat) -> (usize, Option<String>) {
+        let mut st = seat.svc.state.lock().await;
+        let in_flight = st.custody.live_reservations();
+        (
+            in_flight,
+            st.active_screen.as_ref().map(|a| a.session_id.clone()),
+        )
+    }
+
+    /// Session id of the active KVM session.
+    async fn kvm_session(seat: &TestSeat) -> Option<String> {
+        let st = seat.svc.state.lock().await;
+        st.active.as_ref().map(|a| a.session_id.clone())
+    }
+
+    /// Pin the wall clock that `seat` judges received offers against.
+    fn set_wall(seat: &TestSeat, unix_s: u64) {
+        seat.svc.test_wall_unix_s.store(unix_s, Ordering::Release);
+    }
+
+    fn accept_offer_request(offer: ScreenShareOffer) -> SeatRequest {
+        SeatRequest::AcceptScreenOffer {
+            offer,
+            peer_daemon_id: None,
+        }
+    }
+
+    fn kvm_accept_request(offer: SeatOffer) -> SeatRequest {
+        SeatRequest::AcceptOffer {
+            offer,
+            peer_daemon_id: None,
+            modifier_policy: "physical".into(),
+        }
+    }
+
+    /// `(session id, custody generation, running)` of the active screen session.
+    async fn active_view(seat: &TestSeat) -> Option<(String, u64, bool)> {
+        let st = seat.svc.state.lock().await;
+        st.active_screen.as_ref().map(|a| {
+            (
+                a.session_id.clone(),
+                a.custody_gen,
+                a.running.load(Ordering::Acquire),
+            )
+        })
+    }
+
+    fn spawn_request(seat: &TestSeat, req: SeatRequest) -> tokio::task::JoinHandle<SeatResponse> {
+        let svc = Arc::clone(&seat.svc);
+        tokio::spawn(async move { svc.handle_request(req).await })
+    }
+
+    async fn joined(task: tokio::task::JoinHandle<SeatResponse>) -> SeatResponse {
+        tokio::time::timeout(BARRIER_WAIT, task)
+            .await
+            .expect("request must finish")
+            .expect("request task")
+    }
+
+    /// A valid `ViewerDialsHost` offer for `sid` from a viewer that never dials.
+    fn host_offer(sid: &str) -> ScreenShareOffer {
+        let mut offer = v2_offer(ScreenDialDirection::ViewerDialsHost);
+        offer.session_id = sid.into();
+        offer
+    }
+
+    fn accept_request(sid: &str) -> SeatRequest {
+        SeatRequest::AcceptScreenOffer {
+            offer: host_offer(sid),
+            peer_daemon_id: None,
+        }
+    }
+
+    fn commit_request(sid: &str, answer: ScreenShareAnswer) -> SeatRequest {
+        SeatRequest::CommitScreenViewer {
+            session_id: sid.into(),
+            answer,
+        }
+    }
+
+    fn agent_owned_prepare_request(sid: &str) -> SeatRequest {
+        SeatRequest::PrepareScreenViewer {
+            session_id: sid.into(),
+            peer_daemon_id: None,
+            peer_label: "test-host".into(),
+            source_mode: "synthetic".into(),
+            allow_input: false,
+            permissions: Some(ScreenPermission::ViewOnly),
+            pin_scheme: PinScheme::SpkiDerSha256V2,
+            viewer_node_id: None,
+            viewer_media_node_id: None,
+            direction: ScreenDialDirection::ViewerDialsHost,
+            control_candidates: Vec::new(),
+            media_candidates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a01_custody_fence_generations_are_monotonic_and_fenced_precisely() {
+        let mut fence = CustodyFence::default();
+        let a = fence.reserve(CustodyStage::AcceptingHost, "sess-a");
+        let b = fence.reserve(CustodyStage::ConnectingViewer, "sess-b");
+        assert!(a.generation < b.generation);
+        assert!(fence.is_live(&a) && fence.is_live(&b));
+        assert!(!*a.revoked.borrow() && !*b.revoked.borrow());
+
+        // A targeted stop revokes only its own session.
+        assert_eq!(fence.fence_session("sess-a"), 1);
+        assert!(!fence.is_live(&a) && *a.revoked.borrow());
+        assert!(fence.is_live(&b) && !*b.revoked.borrow());
+        assert_eq!(fence.fence_session("sess-a"), 0, "nothing left to revoke");
+        assert!(
+            !fence.release(&a),
+            "a fenced reservation never reports live"
+        );
+
+        // A newer reservation under the same session id is a new generation: the stale token
+        // cannot pass for it, and releasing the stale token leaves it alone.
+        let a2 = fence.reserve(CustodyStage::AcceptingHost, "sess-a");
+        assert!(a2.generation > b.generation);
+        assert!(fence.is_live(&a2) && !fence.is_live(&a));
+        assert!(!fence.release(&a));
+        assert!(fence.is_live(&a2));
+
+        // A seat-wide stop fences every issued generation, and none after it.
+        assert_eq!(fence.fence_all(), 2);
+        assert!(!fence.is_live(&a2) && !fence.is_live(&b));
+        assert!(*a2.revoked.borrow() && *b.revoked.borrow());
+        let c = fence.reserve(CustodyStage::PreparingViewer, "sess-c");
+        assert!(c.generation > a2.generation);
+        assert!(fence.is_live(&c));
+
+        // The newest reservation in a stage replaces older ones; other stages are untouched.
+        let d = fence.reserve(CustodyStage::ConnectingViewer, "sess-d");
+        assert_eq!(fence.supersede(CustodyStage::ConnectingViewer, None), 1);
+        assert!(!fence.is_live(&d) && fence.is_live(&c));
+        assert_eq!(
+            fence.supersede(CustodyStage::PreparingViewer, Some("sess-x")),
+            0
+        );
+        assert!(fence.release(&c), "a live reservation releases as live");
+        assert!(!fence.release(&c), "releasing twice is harmless");
+        assert!(fence.in_flight.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_stop_while_accept_is_paused_fences_the_install() {
+        for (i, by) in FENCES.into_iter().enumerate() {
+            let host = test_seat(&format!("a01-acc{i}"), None);
+            let sid = "a01-accept";
+            let mut barrier = arm_barrier(&host, CustodyCheckpoint::HostBeforeInstall, true);
+            let accepting = spawn_request(&host, accept_request(sid));
+            barrier.reached().await;
+            // Paused with both host legs bound: reserved, nothing installed.
+            assert_eq!(custody_view(&host).await, (1, None), "{by:?}");
+
+            fence(&host, by, sid).await;
+            // The fence lands at once, before the accept resumes.
+            assert_eq!(custody_view(&host).await, (0, None), "{by:?}");
+
+            barrier.release();
+            let resp = joined(accepting).await;
+            assert_eq!(error_code(&resp), "cancelled", "{by:?}: {resp:?}");
+            assert_eq!(custody_view(&host).await, (0, None), "{by:?}");
+            assert!(
+                status(&host).await.active_screen_session.is_none(),
+                "{by:?}"
+            );
+            assert!(
+                host.svc.state.lock().await.last_flight.is_none(),
+                "{by:?}: a fenced accept must not start a custody task"
+            );
+
+            // The aborted accept left the host slot free, and the fence does not outlive it.
+            let next = "a01-accept-next";
+            let answer = accept(&host, host_offer(next)).await;
+            assert_eq!(answer.readiness, SeatReadiness::Ready, "{by:?}");
+            assert_eq!(
+                custody_view(&host).await,
+                (0, Some(next.to_owned())),
+                "{by:?}"
+            );
+            stop_screen(&host, next).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_stop_while_viewer_prepare_is_paused_fences_the_pending_offer() {
+        for (i, by) in FENCES.into_iter().enumerate() {
+            let viewer = test_seat(&format!("a01-prep{i}"), None);
+            let sid = "a01-prepare";
+            let mut barrier = arm_barrier(&viewer, CustodyCheckpoint::PrepareBeforeInstall, true);
+            let preparing = spawn_request(&viewer, agent_owned_prepare_request(sid));
+            barrier.reached().await;
+            assert_eq!(custody_view(&viewer).await, (1, None), "{by:?}");
+
+            fence(&viewer, by, sid).await;
+            barrier.release();
+            let resp = joined(preparing).await;
+            assert_eq!(error_code(&resp), "cancelled", "{by:?}: {resp:?}");
+            assert_eq!(custody_view(&viewer).await, (0, None), "{by:?}");
+            assert!(
+                viewer
+                    .svc
+                    .state
+                    .lock()
+                    .await
+                    .pending_screen_viewer
+                    .is_none(),
+                "{by:?}: a fenced prepare must not install a pending offer"
+            );
+
+            // A targeted stop is final for its id. A seat-wide stop names no id, and nothing
+            // was established under this one, so a later prepare is a new generation and
+            // installs normally.
+            let resp = viewer
+                .svc
+                .handle_request(agent_owned_prepare_request(sid))
+                .await;
+            if matches!(by, FenceBy::TargetedStop) {
+                assert_eq!(error_code(&resp), "session_retired", "{by:?}: {resp:?}");
+                let resp = viewer
+                    .svc
+                    .handle_request(agent_owned_prepare_request("a01-prepare-next"))
+                    .await;
+                assert!(
+                    matches!(resp, SeatResponse::ScreenOffer { .. }),
+                    "{by:?}: {resp:?}"
+                );
+            } else {
+                assert!(
+                    matches!(resp, SeatResponse::ScreenOffer { .. }),
+                    "{by:?}: {resp:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_stop_while_viewer_connect_is_in_flight_fences_the_install() {
+        let vdh = ScreenDialDirection::ViewerDialsHost;
+
+        // Both viewer custody kinds, paused at their last step before the install.
+        for (i, by) in FENCES.into_iter().enumerate() {
+            for agent_owned in [false, true] {
+                let viewer = test_seat(&format!("a01-vw{i}{}", u8::from(agent_owned)), None);
+                let sid = "a01-viewer";
+                // Keep a delegated viewer's own endpoints alive for the whole case.
+                let _delegated = if agent_owned {
+                    let resp = viewer
+                        .svc
+                        .handle_request(agent_owned_prepare_request(sid))
+                        .await;
+                    assert!(matches!(resp, SeatResponse::ScreenOffer { .. }), "{resp:?}");
+                    None
+                } else {
+                    Some(prepare_delegated(&viewer, sid, vdh, false).await)
+                };
+                let at = if agent_owned {
+                    CustodyCheckpoint::ViewerBeforeConnect
+                } else {
+                    CustodyCheckpoint::ViewerBeforeInstall
+                };
+                let mut barrier = arm_barrier(&viewer, at, true);
+                let committing = spawn_request(&viewer, commit_request(sid, v2_answer(sid, vdh)));
+                barrier.reached().await;
+                assert_eq!(
+                    custody_view(&viewer).await,
+                    (1, None),
+                    "{by:?} agent_owned={agent_owned}"
+                );
+
+                fence(&viewer, by, sid).await;
+                assert_eq!(
+                    custody_view(&viewer).await,
+                    (0, None),
+                    "{by:?} agent_owned={agent_owned}"
+                );
+
+                barrier.release();
+                let resp = joined(committing).await;
+                assert_eq!(
+                    error_code(&resp),
+                    "cancelled",
+                    "{by:?} agent_owned={agent_owned}: {resp:?}"
+                );
+                assert_eq!(
+                    custody_view(&viewer).await,
+                    (0, None),
+                    "{by:?} agent_owned={agent_owned}"
+                );
+                assert!(
+                    status(&viewer).await.active_screen_session.is_none(),
+                    "{by:?} agent_owned={agent_owned}"
+                );
+            }
+        }
+
+        // The dial itself in flight against a peer that never answers: the stop aborts the
+        // connect at once instead of leaving it to run to its dial deadline.
+        let viewer = test_seat("a01-dial", None);
+        let sid = "a01-dial";
+        let resp = viewer
+            .svc
+            .handle_request(agent_owned_prepare_request(sid))
+            .await;
+        assert!(matches!(resp, SeatResponse::ScreenOffer { .. }), "{resp:?}");
+        let silent_control = std::net::UdpSocket::bind((LOOPBACK, 0)).expect("silent VO peer");
+        let silent_media = std::net::UdpSocket::bind((LOOPBACK, 0)).expect("silent VI peer");
+        silent_control
+            .set_read_timeout(Some(BARRIER_WAIT))
+            .expect("silent VO read timeout");
+        let mut answer = v2_answer(sid, vdh);
+        answer.control_candidates = vec![lan(silent_control.local_addr().expect("VO addr"))];
+        answer.media_candidates = vec![lan(silent_media.local_addr().expect("VI addr"))];
+        let committing = spawn_request(&viewer, commit_request(sid, answer));
+
+        // Proof that the dial started: the viewer's VO endpoint sent a datagram to the silent
+        // peer. Only then is the stop sent.
+        let probe = silent_control.try_clone().expect("clone silent VO peer");
+        let (dialed_len, viewer_vo_addr) = tokio::task::spawn_blocking(move || {
+            let mut buf = [0u8; 2048];
+            probe.recv_from(&mut buf)
+        })
+        .await
+        .expect("silent VO peer task")
+        .expect("the viewer must dial the silent VO peer before the stop");
+        assert!(dialed_len > 0, "an empty datagram is not a QUIC dial");
+        assert_eq!(custody_view(&viewer).await, (1, None));
+
+        fence(&viewer, FenceBy::TargetedStop, sid).await;
+        let resp = tokio::time::timeout(COMMIT_DIAL_DEADLINE / 2, committing)
+            .await
+            .expect("a fenced connect must abort before its dial deadline")
+            .expect("commit task");
+        assert_eq!(error_code(&resp), "cancelled", "{resp:?}");
+        assert_eq!(custody_view(&viewer).await, (0, None));
+        assert!(status(&viewer).await.active_screen_session.is_none());
+        // Endpoint release: the viewer's VO socket is closed, so its address binds again.
+        assert!(
+            wait_until(BARRIER_WAIT, || {
+                std::net::UdpSocket::bind(viewer_vo_addr).is_ok()
+            })
+            .await,
+            "the cancelled viewer must release its VO endpoint ({viewer_vo_addr})"
+        );
+
+        // Agent-owned viewer paused AFTER both legs are established with a real host, at its
+        // last step before the install. The fence closes both legs and installs nothing.
+        let _serial = media_lock().lock().await;
+        for (i, by) in FENCES.into_iter().enumerate() {
+            let host = test_seat(&format!("a01-est-h{i}"), None);
+            let viewer = test_seat(&format!("a01-est-v{i}"), None);
+            let sid = "a01-established";
+            let resp = viewer
+                .svc
+                .handle_request(agent_owned_prepare_request(sid))
+                .await;
+            let SeatResponse::ScreenOffer { offer } = resp else {
+                panic!("{by:?}: agent-owned prepare failed: {resp:?}");
+            };
+            let answer = accept(&host, offer).await;
+            assert_eq!(answer.readiness, SeatReadiness::Ready, "{by:?}");
+            let host_connected = {
+                let st = host.svc.state.lock().await;
+                Arc::clone(&st.active_screen.as_ref().expect("host session").connected)
+            };
+
+            let mut barrier = arm_barrier(&viewer, CustodyCheckpoint::ViewerBeforeInstall, true);
+            let committing = spawn_request(&viewer, commit_request(sid, answer));
+            barrier.reached().await;
+            assert!(
+                wait_until(BARRIER_WAIT, || host_connected.load(Ordering::Acquire)).await,
+                "{by:?}: both legs must be established before the fence"
+            );
+            assert_eq!(custody_view(&viewer).await, (1, None), "{by:?}");
+
+            fence(&viewer, by, sid).await;
+            assert_eq!(custody_view(&viewer).await, (0, None), "{by:?}");
+
+            barrier.release();
+            let resp = joined(committing).await;
+            assert_eq!(error_code(&resp), "cancelled", "{by:?}: {resp:?}");
+            assert_eq!(custody_view(&viewer).await, (0, None), "{by:?}");
+            assert!(
+                status(&viewer).await.active_screen_session.is_none(),
+                "{by:?}"
+            );
+            // The fenced viewer closed both established legs: the host loses its viewer.
+            assert!(
+                wait_until(BARRIER_WAIT, || !host_connected.load(Ordering::Acquire)).await,
+                "{by:?}: the fenced viewer must close its established legs"
+            );
+            stop_screen(&host, sid).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_stale_stop_cannot_kill_a_newer_replacement_session() {
+        let vdh = ScreenDialDirection::ViewerDialsHost;
+
+        // A stale stop for session A leaves the active replacement B running.
+        let host = test_seat("a01-stale-act", None);
+        accept(&host, host_offer("sess-b")).await;
+        let active_b = active_view(&host).await.expect("sess-b installed");
+        assert_eq!(
+            (active_b.0.as_str(), active_b.2),
+            ("sess-b", true),
+            "{active_b:?}"
+        );
+        assert_eq!(
+            stop_message(&host, Some("sess-a")).await,
+            "Screen session already inactive"
+        );
+        assert_eq!(active_view(&host).await, Some(active_b));
+        stop_screen(&host, "sess-b").await;
+
+        // A stale stop for A while B's accept is in flight does not fence B: B installs.
+        let host = test_seat("a01-stale-acc", None);
+        let mut barrier = arm_barrier(&host, CustodyCheckpoint::HostBeforeInstall, true);
+        let accepting = spawn_request(&host, accept_request("sess-b"));
+        barrier.reached().await;
+        assert_eq!(
+            stop_message(&host, Some("sess-a")).await,
+            "Screen session already inactive"
+        );
+        assert_eq!(custody_view(&host).await, (1, None));
+        barrier.release();
+        let resp = joined(accepting).await;
+        assert!(
+            matches!(&resp, SeatResponse::ScreenAnswer { answer }
+                if answer.readiness == SeatReadiness::Ready),
+            "{resp:?}"
+        );
+        assert_eq!(custody_view(&host).await, (0, Some("sess-b".to_owned())));
+        stop_screen(&host, "sess-b").await;
+
+        // The same on the viewer side, with a delegated commit in flight.
+        let viewer = test_seat("a01-stale-vw", None);
+        let _delegated = prepare_delegated(&viewer, "sess-b", vdh, false).await;
+        let mut barrier = arm_barrier(&viewer, CustodyCheckpoint::ViewerBeforeInstall, true);
+        let committing = spawn_request(&viewer, commit_request("sess-b", v2_answer("sess-b", vdh)));
+        barrier.reached().await;
+        assert_eq!(
+            stop_message(&viewer, Some("sess-a")).await,
+            "Screen session already inactive"
+        );
+        barrier.release();
+        let resp = joined(committing).await;
+        assert!(
+            matches!(
+                resp,
+                SeatResponse::ScreenCommitted {
+                    connected: true,
+                    ..
+                }
+            ),
+            "{resp:?}"
+        );
+        assert_eq!(custody_view(&viewer).await, (0, Some("sess-b".to_owned())));
+        stop_screen(&viewer, "sess-b").await;
+
+        // An old generation of the SAME session id and the SAME offer (a retry): a seat-wide
+        // stop (or, with `None`, the newer accept alone) fences generation 1 while it is
+        // paused. The retry takes a newer generation and installs. When the stale accept
+        // resumes it reports cancelled, and neither its install attempt nor its cleanup
+        // touches the retry. A targeted stop retires the id instead; see
+        // `a01_a_late_stop_cannot_reach_a_distinct_newer_session`.
+        let fences = [Some(FenceBy::Lockdown), Some(FenceBy::Sleep), None];
+        for (i, by) in fences.into_iter().enumerate() {
+            let host = test_seat(&format!("a01-stale-gen{i}"), None);
+            let sid = "sess-regen";
+            let mut barrier = arm_barrier(&host, CustodyCheckpoint::HostBeforeInstall, true);
+            let stale = spawn_request(&host, accept_request(sid));
+            barrier.reached().await;
+            if let Some(by) = by {
+                fence(&host, by, sid).await;
+            }
+
+            // The barrier is one-shot, so the replacement runs straight through.
+            let answer = accept(&host, host_offer(sid)).await;
+            assert_eq!(answer.readiness, SeatReadiness::Ready, "{by:?}");
+            let replacement = active_view(&host).await.expect("replacement installed");
+            assert_eq!(
+                (replacement.0.as_str(), replacement.2),
+                (sid, true),
+                "{by:?}: {replacement:?}"
+            );
+
+            barrier.release();
+            let resp = joined(stale).await;
+            assert_eq!(error_code(&resp), "cancelled", "{by:?}: {resp:?}");
+            assert_eq!(
+                active_view(&host).await,
+                Some(replacement),
+                "{by:?}: the stale generation must not replace or stop the replacement"
+            );
+            assert_eq!(
+                custody_view(&host).await,
+                (0, Some(sid.to_owned())),
+                "{by:?}"
+            );
+            stop_screen(&host, sid).await;
+        }
+    }
+
+    #[test]
+    fn a01_dropped_reservation_guard_ends_its_reservation() {
+        let mut fence = CustodyFence::default();
+        let a = fence.reserve(CustodyStage::AcceptingHost, "sess-a");
+        assert_eq!(fence.live_reservations(), 1);
+        assert!(fence.in_flight(CustodyStage::AcceptingHost).is_some());
+
+        // The holder goes away without a release, as a dropped request future does.
+        drop(a);
+        assert!(
+            fence.in_flight(CustodyStage::AcceptingHost).is_none(),
+            "a reservation without a holder must not make the seat busy"
+        );
+        assert_eq!(fence.live_reservations(), 0);
+        assert_eq!(fence.fence_session("sess-a"), 0, "nothing left to cancel");
+        assert_eq!(fence.fence_all(), 0);
+
+        // The next reservation is unaffected and still takes a newer generation.
+        let b = fence.reserve(CustodyStage::AcceptingHost, "sess-b");
+        assert!(fence.is_live(&b) && b.generation > 1);
+        let c = fence.reserve(CustodyStage::ConnectingViewer, "sess-c");
+        drop(c);
+        assert_eq!(fence.supersede(CustodyStage::ConnectingViewer, None), 0);
+        assert_eq!(fence.live_reservations(), 1);
+        assert!(fence.release(&b));
+    }
+
+    #[test]
+    fn a01_install_generation_outlives_the_active_session() {
+        let mut fence = CustodyFence::default();
+        let h1 = fence.reserve(CustodyStage::AcceptingHost, "host-1");
+        let prep = fence.reserve(CustodyStage::PreparingViewer, "prep");
+        let v2 = fence.reserve(CustodyStage::ConnectingViewer, "viewer-2");
+
+        // V2 installs first. That revokes the older accept, which would install into the same
+        // slot, and leaves the pending viewer prepare alone.
+        assert!(fence.claim_install(&v2));
+        assert_eq!(fence.highest_installed_gen, v2.generation);
+        assert!(*h1.revoked.borrow() && !fence.is_live(&h1));
+        assert!(!*prep.revoked.borrow() && fence.is_live(&prep));
+        assert!(!fence.claim_install(&h1), "the overtaken accept is refused");
+        assert!(!fence.claim_install(&v2), "a reservation installs once");
+
+        // A newer generation installs and moves the mark up.
+        let v3 = fence.reserve(CustodyStage::ConnectingViewer, "viewer-3");
+        assert!(fence.claim_install(&v3));
+        assert_eq!(fence.highest_installed_gen, v3.generation);
+
+        // The mark alone refuses an older generation, even one that is still live, and it
+        // does not depend on any session being active.
+        let stale = fence.reserve(CustodyStage::AcceptingHost, "host-4");
+        fence.highest_installed_gen = stale.generation + 1;
+        assert!(fence.is_live(&stale));
+        assert!(!fence.claim_install(&stale));
+        assert_eq!(fence.highest_installed_gen, stale.generation + 1);
+
+        // A seat-wide stop never lowers it.
+        fence.fence_all();
+        assert_eq!(fence.highest_installed_gen, stale.generation + 1);
+    }
+
+    #[test]
+    fn a01_retired_session_ids_are_bounded_and_forget_the_oldest_first() {
+        let mut retired = RetiredSessionIds::new();
+        assert!(!retired.contains("s-0"));
+        for i in 0..MAX_RETIRED_SCREEN_SESSIONS {
+            retired.retire(&format!("s-{i}"));
+        }
+        retired.retire("s-0");
+        assert_eq!(retired.ids.len(), MAX_RETIRED_SCREEN_SESSIONS);
+        assert!(retired.contains("s-0"));
+        assert!(retired.contains(&format!("s-{}", MAX_RETIRED_SCREEN_SESSIONS - 1)));
+
+        retired.retire("s-new");
+        assert_eq!(retired.ids.len(), MAX_RETIRED_SCREEN_SESSIONS);
+        assert!(!retired.contains("s-0"), "the oldest id is forgotten first");
+        assert!(retired.contains("s-1") && retired.contains("s-new"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_stop_right_after_admission_fences_the_accept() {
+        for (i, by) in FENCES.into_iter().enumerate() {
+            let host = test_seat(&format!("a01-adm{i}"), None);
+            let sid = "a01-admitted";
+            let mut barrier = arm_barrier(&host, CustodyCheckpoint::HostAfterAdmission, true);
+            let accepting = spawn_request(&host, accept_request(sid));
+            barrier.reached().await;
+            // Paused right after admission, before any permission or source probing. The
+            // reservation was taken in the same critical section as the admission.
+            assert_eq!(custody_view(&host).await, (1, None), "{by:?}");
+
+            // The stop finds the accept: a targeted stop and a lockdown report it cancelled.
+            fence(&host, by, sid).await;
+            assert_eq!(custody_view(&host).await, (0, None), "{by:?}");
+
+            barrier.release();
+            let resp = joined(accepting).await;
+            assert_eq!(error_code(&resp), "cancelled", "{by:?}: {resp:?}");
+            assert_eq!(custody_view(&host).await, (0, None), "{by:?}");
+            assert!(
+                status(&host).await.active_screen_session.is_none(),
+                "{by:?}"
+            );
+            assert!(
+                host.svc.state.lock().await.last_flight.is_none(),
+                "{by:?}: a fenced accept must not start a custody task"
+            );
+
+            // The host slot is free again.
+            let next = "a01-admitted-next";
+            let answer = accept(&host, host_offer(next)).await;
+            assert_eq!(answer.readiness, SeatReadiness::Ready, "{by:?}");
+            assert_eq!(
+                custody_view(&host).await,
+                (0, Some(next.to_owned())),
+                "{by:?}"
+            );
+            stop_screen(&host, next).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_shutdown_revokes_screen_custody_before_a_stalled_kvm_teardown() {
+        let vdh = ScreenDialDirection::ViewerDialsHost;
+        for host_role in [true, false] {
+            let seat = test_seat(&format!("a01-stall{}", u8::from(host_role)), None);
+            let sid = "a01-stall";
+            // An active KVM receiver that the same shutdown has to tear down.
+            let resp = seat
+                .svc
+                .handle_request(kvm_accept_request(kvm_offer(
+                    SEAT_PROTOCOL_VERSION,
+                    "a01-stall-kvm",
+                )))
+                .await;
+            assert!(
+                matches!(&resp, SeatResponse::Answer { answer }
+                    if answer.readiness == SeatReadiness::Ready),
+                "{resp:?}"
+            );
+            assert_eq!(
+                kvm_session(&seat).await.as_deref(),
+                Some("a01-stall-kvm"),
+                "host_role={host_role}"
+            );
+            // An active screen session: a host custody task, or a delegated viewer lease.
+            let _delegated = if host_role {
+                accept(&seat, host_offer(sid)).await;
+                None
+            } else {
+                let delegated = prepare_delegated(&seat, sid, vdh, false).await;
+                commit(&seat, sid, v2_answer(sid, vdh)).await;
+                Some(delegated)
+            };
+            let (revoked, running) = {
+                let st = seat.svc.state.lock().await;
+                let active = st.active_screen.as_ref().expect("active screen session");
+                (active.shutdown_tx.subscribe(), Arc::clone(&active.running))
+            };
+            let revoked_before = *revoked.borrow();
+            assert!(
+                !revoked_before && running.load(Ordering::Acquire),
+                "host_role={host_role}"
+            );
+
+            // Stall the shutdown right after its locked section, before the KVM teardown.
+            let mut barrier = arm_barrier(&seat, CustodyCheckpoint::ShutdownBeforeTeardown, true);
+            let svc = Arc::clone(&seat.svc);
+            let shutting_down = tokio::spawn(async move { svc.shutdown_active().await });
+            barrier.reached().await;
+
+            // The KVM teardown has not started. The screen session is revoked already, the
+            // fence watermark is raised, and the custody task stops without waiting for it.
+            let revoked_now = *revoked.borrow();
+            assert!(
+                revoked_now,
+                "host_role={host_role}: revocation must be signalled under the state lock"
+            );
+            assert!(
+                wait_until(BARRIER_WAIT, || !running.load(Ordering::Acquire)).await,
+                "host_role={host_role}: the screen task must stop while KVM teardown is stalled"
+            );
+            {
+                let st = seat.svc.state.lock().await;
+                assert!(st.active_screen.is_none(), "host_role={host_role}");
+                assert_eq!(
+                    st.custody.fenced_through, st.custody.custody_gen,
+                    "host_role={host_role}: watermark"
+                );
+            }
+            // An accept that starts during the stalled teardown is a new generation above the
+            // watermark, and the session id that was shut down is retired.
+            let resp = seat
+                .svc
+                .handle_request(agent_owned_prepare_request(sid))
+                .await;
+            assert_eq!(
+                error_code(&resp),
+                "session_retired",
+                "host_role={host_role}: {resp:?}"
+            );
+
+            barrier.release();
+            tokio::time::timeout(BARRIER_WAIT, shutting_down)
+                .await
+                .expect("shutdown must finish")
+                .expect("shutdown task");
+            assert!(kvm_session(&seat).await.is_none(), "host_role={host_role}");
+            assert_eq!(
+                custody_view(&seat).await,
+                (0, None),
+                "host_role={host_role}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_a_late_stop_cannot_reach_a_distinct_newer_session() {
+        let other_token = "fedcba9876543210".repeat(2);
+
+        // Generation 1 holds session X. A distinct offer cannot take the id, so there is never
+        // a "generation 2" under X for a late stop to hit.
+        let host = test_seat("a01-late-distinct", None);
+        let sid = "sess-x";
+        accept(&host, host_offer(sid)).await;
+        let gen1 = active_view(&host).await.expect("generation 1 installed");
+        let mut distinct = host_offer(sid);
+        distinct.session_binding_token = other_token.clone();
+        let resp = host
+            .svc
+            .handle_request(accept_offer_request(distinct.clone()))
+            .await;
+        assert_eq!(error_code(&resp), "session_id_in_use", "{resp:?}");
+        assert_eq!(
+            active_view(&host).await,
+            Some(gen1),
+            "generation 1 is untouched"
+        );
+
+        // The stop for X ends generation 1, the only session X ever named, and retires X for
+        // both offers.
+        assert_eq!(
+            stop_message(&host, Some(sid)).await,
+            "Screen session stopped cleanly"
+        );
+        for offer in [host_offer(sid), distinct] {
+            let resp = host.svc.handle_request(accept_offer_request(offer)).await;
+            assert_eq!(error_code(&resp), "session_retired", "{resp:?}");
+        }
+        assert_eq!(custody_view(&host).await, (0, None));
+
+        // The distinct newer session runs under a new id. The stop for X arrives again AFTER
+        // it installed, and does not touch it.
+        let newer = "sess-y";
+        let mut offer = host_offer(newer);
+        offer.session_binding_token = other_token;
+        accept(&host, offer).await;
+        let gen2 = active_view(&host).await.expect("generation 2 installed");
+        assert_eq!((gen2.0.as_str(), gen2.2), (newer, true), "{gen2:?}");
+        assert_eq!(
+            stop_message(&host, Some(sid)).await,
+            "Screen session already inactive"
+        );
+        assert_eq!(active_view(&host).await, Some(gen2));
+        stop_screen(&host, newer).await;
+
+        // A stop that overtakes its own accept still wins: the id is retired before the
+        // accept arrives.
+        let host = test_seat("a01-late-first", None);
+        assert_eq!(
+            stop_message(&host, Some("sess-early")).await,
+            "Screen session already inactive"
+        );
+        let resp = host.svc.handle_request(accept_request("sess-early")).await;
+        assert_eq!(error_code(&resp), "session_retired", "{resp:?}");
+        assert_eq!(custody_view(&host).await, (0, None));
+
+        // A targeted stop while generation 1 is paused: the same offer sent again is refused,
+        // so nothing can install under the stopped id.
+        let host = test_seat("a01-late-stopped", None);
+        let sid = "sess-stopped";
+        let mut barrier = arm_barrier(&host, CustodyCheckpoint::HostBeforeInstall, true);
+        let stale = spawn_request(&host, accept_request(sid));
+        barrier.reached().await;
+        fence(&host, FenceBy::TargetedStop, sid).await;
+        let resp = host.svc.handle_request(accept_request(sid)).await;
+        assert_eq!(error_code(&resp), "session_retired", "{resp:?}");
+        barrier.release();
+        let resp = joined(stale).await;
+        assert_eq!(error_code(&resp), "cancelled", "{resp:?}");
+        assert_eq!(custody_view(&host).await, (0, None));
+
+        // The same offer sent again BEFORE any stop is a retry of the same session. It takes
+        // generation 2 and installs. The late stop names that same session, ends it, and
+        // retires the id.
+        let host = test_seat("a01-late-retry", None);
+        let sid = "sess-retry";
+        let mut barrier = arm_barrier(&host, CustodyCheckpoint::HostBeforeInstall, true);
+        let stale = spawn_request(&host, accept_request(sid));
+        barrier.reached().await;
+        let answer = accept(&host, host_offer(sid)).await;
+        assert_eq!(answer.readiness, SeatReadiness::Ready);
+        let retry = active_view(&host).await.expect("retry installed");
+        barrier.release();
+        let resp = joined(stale).await;
+        assert_eq!(error_code(&resp), "cancelled", "{resp:?}");
+        assert_eq!(active_view(&host).await, Some(retry));
+        assert_eq!(
+            stop_message(&host, Some(sid)).await,
+            "Screen session stopped cleanly"
+        );
+        assert!(active_view(&host).await.is_none());
+        let resp = host.svc.handle_request(accept_request(sid)).await;
+        assert_eq!(error_code(&resp), "session_retired", "{resp:?}");
+
+        // A session that ended on its own retires its id too: replaying its offer cannot
+        // start it again, and the slot is free for a new id.
+        let host = test_seat("a01-late-ended", None);
+        let sid = "sess-ended";
+        accept(&host, host_offer(sid)).await;
+        {
+            let st = host.svc.state.lock().await;
+            let active = st.active_screen.as_ref().expect("active session");
+            active.running.store(false, Ordering::Release);
+        }
+        let resp = host.svc.handle_request(accept_request(sid)).await;
+        assert_eq!(error_code(&resp), "session_retired", "{resp:?}");
+        assert_eq!(custody_view(&host).await, (0, None));
+        let answer = accept(&host, host_offer("sess-ended-next")).await;
+        assert_eq!(answer.readiness, SeatReadiness::Ready);
+        stop_screen(&host, "sess-ended-next").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_viewer_session_ids_are_single_use_once_established_or_stopped() {
+        let vdh = ScreenDialDirection::ViewerDialsHost;
+        let viewer = test_seat("a01-vw-ids", None);
+        let sid = "sess-v";
+
+        // Before the session is established, a newer prepare replaces the older one.
+        let _first = prepare_delegated(&viewer, sid, vdh, false).await;
+        let _second = prepare_delegated(&viewer, sid, vdh, false).await;
+        commit(&viewer, sid, v2_answer(sid, vdh)).await;
+        let established = active_view(&viewer).await.expect("viewer session");
+
+        // Established: a prepare under the same id would be a distinct newer session.
+        let resp = viewer
+            .svc
+            .handle_request(agent_owned_prepare_request(sid))
+            .await;
+        assert_eq!(error_code(&resp), "session_id_in_use", "{resp:?}");
+        assert_eq!(active_view(&viewer).await, Some(established));
+
+        // The stop retires the id.
+        stop_screen(&viewer, sid).await;
+        let resp = viewer
+            .svc
+            .handle_request(agent_owned_prepare_request(sid))
+            .await;
+        assert_eq!(error_code(&resp), "session_retired", "{resp:?}");
+        assert!(
+            viewer
+                .svc
+                .state
+                .lock()
+                .await
+                .pending_screen_viewer
+                .is_none()
+        );
+
+        // The newer session runs under a new id, and a late stop for the old id leaves it
+        // alone.
+        let next = "sess-v-next";
+        let _third = prepare_delegated(&viewer, next, vdh, false).await;
+        commit(&viewer, next, v2_answer(next, vdh)).await;
+        let newer = active_view(&viewer).await.expect("newer viewer session");
+        assert_eq!(
+            stop_message(&viewer, Some(sid)).await,
+            "Screen session already inactive"
+        );
+        assert_eq!(active_view(&viewer).await, Some(newer));
+        stop_screen(&viewer, next).await;
+
+        // A seat-wide stop names no id: it retires only the id of an established session.
+        let viewer = test_seat("a01-vw-wide", None);
+        let sid = "sess-w";
+        let _pending = prepare_delegated(&viewer, sid, vdh, false).await;
+        assert_eq!(
+            stop_message(&viewer, None).await,
+            "No active screen session"
+        );
+        let _again = prepare_delegated(&viewer, sid, vdh, false).await;
+        commit(&viewer, sid, v2_answer(sid, vdh)).await;
+        assert_eq!(
+            stop_message(&viewer, None).await,
+            "Screen session stopped cleanly"
+        );
+        let resp = viewer
+            .svc
+            .handle_request(agent_owned_prepare_request(sid))
+            .await;
+        assert_eq!(error_code(&resp), "session_retired", "{resp:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_an_overtaken_install_stays_refused_after_the_newer_session_is_gone() {
+        let vdh = ScreenDialDirection::ViewerDialsHost;
+
+        // Host first. H1 pauses before its install and viewer V2 installs. V3 then takes V2
+        // for teardown, so nothing is active when H1 resumes. V3 either installs later or
+        // fails. H1 must not install either way.
+        for replacement_fails in [false, true] {
+            let seat = test_seat(&format!("a01-ovt-h{}", u8::from(replacement_fails)), None);
+            let mut h1_barrier = arm_barrier(&seat, CustodyCheckpoint::HostBeforeInstall, true);
+            let h1 = spawn_request(&seat, accept_request("ovt-h1"));
+            h1_barrier.reached().await;
+
+            let _v2 = prepare_delegated(&seat, "ovt-v2", vdh, false).await;
+            commit(&seat, "ovt-v2", v2_answer("ovt-v2", vdh)).await;
+            let v2_gen = active_view(&seat).await.expect("V2 installed").1;
+            // V2's install revoked the older accept at once.
+            assert_eq!(
+                custody_view(&seat).await,
+                (0, Some("ovt-v2".to_owned())),
+                "replacement_fails={replacement_fails}"
+            );
+
+            let _v3 = prepare_delegated(&seat, "ovt-v3", vdh, false).await;
+            let mut v3_barrier = arm_barrier(&seat, CustodyCheckpoint::ViewerBeforeInstall, true);
+            let v3 = spawn_request(&seat, commit_request("ovt-v3", v2_answer("ovt-v3", vdh)));
+            v3_barrier.reached().await;
+            // V3 took V2 out of the slot and has not installed yet.
+            assert_eq!(
+                custody_view(&seat).await,
+                (1, None),
+                "replacement_fails={replacement_fails}"
+            );
+            assert_eq!(
+                seat.svc.state.lock().await.custody.highest_installed_gen,
+                v2_gen,
+                "the install mark outlives the session that set it"
+            );
+            if replacement_fails {
+                assert_eq!(
+                    stop_message(&seat, Some("ovt-v3")).await,
+                    "Cancelled in-flight screen session"
+                );
+            }
+
+            // H1 resumes with the slot empty.
+            h1_barrier.release();
+            let resp = joined(h1).await;
+            assert_eq!(
+                error_code(&resp),
+                "cancelled",
+                "replacement_fails={replacement_fails}: {resp:?}"
+            );
+            assert!(
+                active_view(&seat).await.is_none(),
+                "replacement_fails={replacement_fails}: H1 must not install into the empty slot"
+            );
+
+            v3_barrier.release();
+            let resp = joined(v3).await;
+            if replacement_fails {
+                assert_eq!(error_code(&resp), "cancelled", "{resp:?}");
+                assert_eq!(custody_view(&seat).await, (0, None));
+            } else {
+                assert!(
+                    matches!(
+                        resp,
+                        SeatResponse::ScreenCommitted {
+                            connected: true,
+                            ..
+                        }
+                    ),
+                    "{resp:?}"
+                );
+                assert_eq!(custody_view(&seat).await, (0, Some("ovt-v3".to_owned())));
+                stop_screen(&seat, "ovt-v3").await;
+            }
+
+            // The seat is not stuck: a new accept takes a newer generation and installs.
+            let answer = accept(&seat, host_offer("ovt-next")).await;
+            assert_eq!(
+                answer.readiness,
+                SeatReadiness::Ready,
+                "replacement_fails={replacement_fails}"
+            );
+            stop_screen(&seat, "ovt-next").await;
+        }
+
+        // Viewer first. V1 pauses before its install, host H2 installs and is then stopped.
+        // V1 must not install into the empty slot.
+        let seat = test_seat("a01-ovt-v", None);
+        let _v1 = prepare_delegated(&seat, "ovt-v1", vdh, false).await;
+        let mut v1_barrier = arm_barrier(&seat, CustodyCheckpoint::ViewerBeforeInstall, true);
+        let v1 = spawn_request(&seat, commit_request("ovt-v1", v2_answer("ovt-v1", vdh)));
+        v1_barrier.reached().await;
+
+        accept(&seat, host_offer("ovt-h2")).await;
+        let h2_gen = active_view(&seat).await.expect("H2 installed").1;
+        assert_eq!(custody_view(&seat).await, (0, Some("ovt-h2".to_owned())));
+        stop_screen(&seat, "ovt-h2").await;
+        assert!(active_view(&seat).await.is_none());
+        assert_eq!(
+            seat.svc.state.lock().await.custody.highest_installed_gen,
+            h2_gen
+        );
+
+        v1_barrier.release();
+        let resp = joined(v1).await;
+        assert_eq!(error_code(&resp), "cancelled", "{resp:?}");
+        assert!(
+            active_view(&seat).await.is_none(),
+            "V1 must not install into the empty slot"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_a_newer_prepare_cancels_an_older_commit_of_the_same_session() {
+        let vdh = ScreenDialDirection::ViewerDialsHost;
+        for agent_owned in [false, true] {
+            let viewer = test_seat(&format!("a01-reprep{}", u8::from(agent_owned)), None);
+            let sid = "a01-reprepare";
+            // Keep a delegated viewer's own endpoints alive for the whole case.
+            let _delegated = if agent_owned {
+                let resp = viewer
+                    .svc
+                    .handle_request(agent_owned_prepare_request(sid))
+                    .await;
+                assert!(matches!(resp, SeatResponse::ScreenOffer { .. }), "{resp:?}");
+                None
+            } else {
+                Some(prepare_delegated(&viewer, sid, vdh, false).await)
+            };
+            let at = if agent_owned {
+                CustodyCheckpoint::ViewerBeforeConnect
+            } else {
+                CustodyCheckpoint::ViewerBeforeInstall
+            };
+            let mut barrier = arm_barrier(&viewer, at, true);
+            let committing = spawn_request(&viewer, commit_request(sid, v2_answer(sid, vdh)));
+            barrier.reached().await;
+            assert_eq!(
+                custody_view(&viewer).await,
+                (1, None),
+                "agent_owned={agent_owned}"
+            );
+
+            // The replacement prepare takes effect: the older commit is revoked at once.
+            let replacement = prepare_delegated(&viewer, sid, vdh, false).await;
+            assert_eq!(
+                custody_view(&viewer).await,
+                (0, None),
+                "agent_owned={agent_owned}: the older commit must be revoked"
+            );
+
+            barrier.release();
+            let resp = joined(committing).await;
+            assert_eq!(
+                error_code(&resp),
+                "cancelled",
+                "agent_owned={agent_owned}: {resp:?}"
+            );
+            assert!(
+                status(&viewer).await.active_screen_session.is_none(),
+                "agent_owned={agent_owned}"
+            );
+
+            // The replacement offer is intact and commits.
+            let grant = commit(&viewer, sid, v2_answer(sid, vdh)).await;
+            assert_eq!(
+                grant.session_binding_token, replacement.0.session_binding_token,
+                "agent_owned={agent_owned}"
+            );
+            assert_eq!(
+                custody_view(&viewer).await,
+                (0, Some(sid.to_owned())),
+                "agent_owned={agent_owned}"
+            );
+            stop_screen(&viewer, sid).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a01_an_aborted_request_releases_its_reservation() {
+        let vdh = ScreenDialDirection::ViewerDialsHost;
+
+        // A host accept dropped right after admission, and one dropped right before its
+        // install. No stop and no explicit release follows the abort.
+        let checkpoints = [
+            CustodyCheckpoint::HostAfterAdmission,
+            CustodyCheckpoint::HostBeforeInstall,
+        ];
+        for (i, at) in checkpoints.into_iter().enumerate() {
+            let host = test_seat(&format!("a01-abort-h{i}"), None);
+            let mut barrier = arm_barrier(&host, at, true);
+            let accepting = spawn_request(&host, accept_request("abort-a"));
+            barrier.reached().await;
+            assert_eq!(custody_view(&host).await, (1, None), "{at:?}");
+
+            accepting.abort();
+            let aborted = accepting.await.expect_err("the accept was aborted");
+            assert!(aborted.is_cancelled(), "{at:?}: {aborted:?}");
+            assert_eq!(
+                custody_view(&host).await,
+                (0, None),
+                "{at:?}: the dropped accept must not strand its reservation"
+            );
+
+            // A different session is accepted cleanly instead of being refused as busy.
+            let answer = accept(&host, host_offer("abort-b")).await;
+            assert_eq!(answer.readiness, SeatReadiness::Ready, "{at:?}");
+            assert_eq!(
+                custody_view(&host).await,
+                (0, Some("abort-b".to_owned())),
+                "{at:?}"
+            );
+            stop_screen(&host, "abort-b").await;
+        }
+
+        // A viewer prepare and a viewer commit dropped at their last step.
+        let viewer = test_seat("a01-abort-v", None);
+        let mut barrier = arm_barrier(&viewer, CustodyCheckpoint::PrepareBeforeInstall, true);
+        let preparing = spawn_request(&viewer, agent_owned_prepare_request("abort-p"));
+        barrier.reached().await;
+        assert_eq!(custody_view(&viewer).await, (1, None));
+        preparing.abort();
+        assert!(
+            preparing
+                .await
+                .expect_err("the prepare was aborted")
+                .is_cancelled()
+        );
+        assert_eq!(custody_view(&viewer).await, (0, None));
+
+        let _delegated = prepare_delegated(&viewer, "abort-c", vdh, false).await;
+        let mut barrier = arm_barrier(&viewer, CustodyCheckpoint::ViewerBeforeInstall, true);
+        let committing = spawn_request(
+            &viewer,
+            commit_request("abort-c", v2_answer("abort-c", vdh)),
+        );
+        barrier.reached().await;
+        assert_eq!(custody_view(&viewer).await, (1, None));
+        committing.abort();
+        assert!(
+            committing
+                .await
+                .expect_err("the commit was aborted")
+                .is_cancelled()
+        );
+        assert_eq!(custody_view(&viewer).await, (0, None));
+
+        // A different session prepares and commits cleanly.
+        let _next = prepare_delegated(&viewer, "abort-d", vdh, false).await;
+        commit(&viewer, "abort-d", v2_answer("abort-d", vdh)).await;
+        assert_eq!(custody_view(&viewer).await, (0, Some("abort-d".to_owned())));
+        stop_screen(&viewer, "abort-d").await;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // A10 (F-07 / M2): monotonic, bounded incoming offer expiry. The ledger takes both clocks
+    // as arguments, so the wall clock is stepped by hand while the monotonic clock advances.
+    // ---------------------------------------------------------------------------------------
+
+    const WALL: u64 = 1_800_000_000;
+    const HOUR: u64 = 3_600;
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    fn screen_lease(sid: &str, expires_at_unix_s: u64, ttl_secs: u64) -> IncomingOffer<'_> {
+        IncomingOffer {
+            kind: IncomingOfferKind::Screen,
+            session_id: sid,
+            nonce: "0123456789abcdef0123456789abcdef",
+            expires_at_unix_s,
+            ttl_secs,
+        }
+    }
+
+    #[test]
+    fn a10_backward_wall_clock_step_cannot_extend_a_received_offer() {
+        let t0 = Instant::now();
+        let mut ledger = IncomingOfferLedger::default();
+        let offer = screen_lease("m2-back", WALL + 30, 30);
+        // First receipt: 330 s left on the wall clock with skew, bound to the 30 s TTL.
+        assert_eq!(ledger.admit(&offer, WALL, t0), Ok(t0 + secs(30)));
+
+        // The wall clock steps back one hour while the monotonic clock advances.
+        assert_eq!(
+            ledger.admit(&offer, WALL - HOUR, t0 + secs(29)),
+            Ok(t0 + secs(30)),
+            "the bound deadline does not move"
+        );
+        assert!(
+            offer_wall_remaining(offer.expires_at_unix_s, WALL - HOUR)
+                .is_some_and(|left| left > secs(HOUR)),
+            "the wall clock alone would now grant over an hour"
+        );
+        assert_eq!(
+            ledger.admit(&offer, WALL - HOUR, t0 + secs(30)),
+            Err(OfferRefused::Expired)
+        );
+        assert_eq!(
+            ledger.admit(&offer, WALL - HOUR, t0 + secs(31)),
+            Err(OfferRefused::Expired)
+        );
+
+        // Still dead when re-sent with a later expiry and an even earlier wall clock.
+        let resent = screen_lease("m2-back", WALL + 10 * HOUR, 30);
+        assert_eq!(
+            ledger.admit(&resent, WALL - 2 * HOUR, t0 + secs(32)),
+            Err(OfferRefused::Expired)
+        );
+    }
+
+    #[test]
+    fn a10_forward_wall_clock_step_ends_an_offer_and_stepping_back_cannot_revive_it() {
+        let t0 = Instant::now();
+        let mut ledger = IncomingOfferLedger::default();
+        let offer = screen_lease("m2-fwd", WALL + 30, 30);
+        assert_eq!(ledger.admit(&offer, WALL, t0), Ok(t0 + secs(30)));
+
+        // One hour forward: past the wall-clock expiry, so the offer fails closed early.
+        assert_eq!(
+            ledger.admit(&offer, WALL + HOUR, t0 + secs(1)),
+            Err(OfferRefused::Expired)
+        );
+        // The clock is corrected, then steps back a further hour: the offer stays dead even
+        // though its original monotonic deadline has not passed.
+        assert_eq!(
+            ledger.admit(&offer, WALL, t0 + secs(2)),
+            Err(OfferRefused::Expired)
+        );
+        assert_eq!(
+            ledger.admit(&offer, WALL - HOUR, t0 + secs(3)),
+            Err(OfferRefused::Expired)
+        );
+    }
+
+    #[test]
+    fn a10_offer_first_seen_expired_cannot_be_revived_by_a_backward_step() {
+        let t0 = Instant::now();
+        let mut ledger = IncomingOfferLedger::default();
+        // One second past the 300 s skew tolerance.
+        let offer = screen_lease("m2-dead", WALL - 301, 30);
+        assert_eq!(ledger.admit(&offer, WALL, t0), Err(OfferRefused::Expired));
+
+        assert!(
+            offer_wall_remaining(offer.expires_at_unix_s, WALL - HOUR).is_some(),
+            "an hour earlier the wall clock alone would accept it"
+        );
+        assert_eq!(
+            ledger.admit(&offer, WALL - HOUR, t0),
+            Err(OfferRefused::Expired)
+        );
+        assert_eq!(
+            ledger.admit(&offer, WALL - HOUR, t0 + secs(1)),
+            Err(OfferRefused::Expired)
+        );
+    }
+
+    #[test]
+    fn a10_received_offer_lifetime_is_bounded_and_keeps_the_skew_tolerance() {
+        let t0 = Instant::now();
+        let mut ledger = IncomingOfferLedger::default();
+        let ten_years = 10 * 365 * 24 * HOUR;
+
+        // The 300 s skew tolerance still applies at first receipt.
+        assert_eq!(
+            ledger.admit(&screen_lease("m2-skew", WALL - 299, 30), WALL, t0),
+            Ok(t0 + secs(1))
+        );
+        assert_eq!(
+            ledger.admit(&screen_lease("m2-edge", WALL - 300, 30), WALL, t0),
+            Ok(t0),
+            "the last tolerated second is accepted once"
+        );
+        assert_eq!(
+            ledger.admit(&screen_lease("m2-edge", WALL - 300, 30), WALL, t0),
+            Err(OfferRefused::Expired)
+        );
+
+        // A sender clock far ahead cannot buy lifetime: the declared TTL bounds it.
+        assert_eq!(
+            ledger.admit(&screen_lease("m2-ahead", WALL + ten_years, 30), WALL, t0),
+            Ok(t0 + secs(30))
+        );
+        // Nor can a huge declared TTL, or an unset expiry.
+        assert_eq!(
+            ledger.admit(&screen_lease("m2-ttl", WALL + ten_years, 86_400), WALL, t0),
+            Ok(t0 + MAX_BOUNDED_OFFER_TTL)
+        );
+        let unset = screen_lease("m2-unset", 0, 86_400);
+        assert_eq!(
+            ledger.admit(&unset, WALL, t0),
+            Ok(t0 + MAX_BOUNDED_OFFER_TTL)
+        );
+        // With the wall clock frozen, the monotonic clock alone ends them.
+        assert_eq!(
+            ledger.admit(&unset, WALL, t0 + MAX_BOUNDED_OFFER_TTL),
+            Err(OfferRefused::Expired)
+        );
+        assert_eq!(
+            ledger.admit(
+                &screen_lease("m2-ahead", WALL + ten_years, 30),
+                WALL,
+                t0 + secs(30)
+            ),
+            Err(OfferRefused::Expired)
+        );
+
+        // Offers are independent: another nonce or kind under the same session id is new.
+        let mut other_nonce = screen_lease("m2-ahead", WALL + 30, 30);
+        other_nonce.nonce = "fedcba9876543210fedcba9876543210";
+        assert_eq!(
+            ledger.admit(&other_nonce, WALL, t0 + secs(40)),
+            Ok(t0 + secs(70))
+        );
+        let mut kvm = screen_lease("m2-ahead", WALL + 30, 30);
+        kvm.kind = IncomingOfferKind::Kvm;
+        assert_eq!(ledger.admit(&kvm, WALL, t0 + secs(40)), Ok(t0 + secs(70)));
+    }
+
+    #[test]
+    fn a10_saturated_ledger_fails_closed_and_keeps_replay_protection() {
+        let t0 = Instant::now();
+        let mut ledger = IncomingOfferLedger::default();
+
+        // Two offers to replay later: one that runs out, and one first seen already expired.
+        let victim = screen_lease("m2-victim", WALL + 30, 30);
+        let dead = screen_lease("m2-first-dead", WALL - 301, 30);
+        assert_eq!(ledger.admit(&victim, WALL, t0), Ok(t0 + secs(30)));
+        assert_eq!(ledger.admit(&dead, WALL, t0), Err(OfferRefused::Expired));
+        assert_eq!(
+            ledger.admit(&victim, WALL, t0 + secs(30)),
+            Err(OfferRefused::Expired)
+        );
+
+        // Fill every remaining slot with other live offers.
+        let t1 = t0 + secs(31);
+        for i in 2..MAX_TRACKED_INCOMING_OFFERS {
+            let sid = format!("m2-many-{i}");
+            assert_eq!(
+                ledger.admit(&screen_lease(&sid, WALL + 61, 30), WALL + 31, t1),
+                Ok(t1 + secs(30))
+            );
+        }
+        assert_eq!(ledger.leases.len(), MAX_TRACKED_INCOMING_OFFERS);
+
+        // Saturated, and every entry is inside its retention window: a new offer is refused
+        // and nothing is evicted to make room for it.
+        let t2 = t0 + secs(32);
+        assert_eq!(
+            ledger.admit(&screen_lease("m2-overflow", WALL + 62, 30), WALL + 32, t2),
+            Err(OfferRefused::LedgerFull)
+        );
+        assert_eq!(
+            ledger.admit(
+                &screen_lease("m2-overflow-dead", WALL - 400, 30),
+                WALL + 32,
+                t2
+            ),
+            Err(OfferRefused::Expired),
+            "an offer that is expired anyway is reported as expired"
+        );
+        assert_eq!(ledger.leases.len(), MAX_TRACKED_INCOMING_OFFERS);
+        assert!(ledger.position(&victim).is_some() && ledger.position(&dead).is_some());
+
+        // The wall clock steps back an hour. Each replay would pass the wall check alone,
+        // and each stays dead: the flood did not push them out of the ledger.
+        let last = t0 + OFFER_REPLAY_RETENTION - secs(1);
+        for replay in [&victim, &dead] {
+            assert!(offer_wall_remaining(replay.expires_at_unix_s, WALL - HOUR).is_some());
+            for now in [t2, last] {
+                assert_eq!(
+                    ledger.admit(replay, WALL - HOUR, now),
+                    Err(OfferRefused::Expired),
+                    "{}",
+                    replay.session_id
+                );
+            }
+        }
+        // Still saturated on the last instant of the first retention window.
+        assert_eq!(
+            ledger.admit(
+                &screen_lease("m2-overflow", WALL + 400, 30),
+                WALL + 359,
+                last
+            ),
+            Err(OfferRefused::LedgerFull)
+        );
+
+        // An entry past its window makes room, oldest first, one per new offer.
+        let t3 = t0 + OFFER_REPLAY_RETENTION;
+        assert_eq!(
+            ledger.admit(&screen_lease("m2-late-0", WALL + 400, 30), WALL + 360, t3),
+            Ok(t3 + secs(30))
+        );
+        assert!(ledger.position(&victim).is_none() && ledger.position(&dead).is_some());
+        assert_eq!(
+            ledger.admit(&screen_lease("m2-late-1", WALL + 400, 30), WALL + 360, t3),
+            Ok(t3 + secs(30))
+        );
+        assert!(ledger.position(&dead).is_none());
+        assert_eq!(ledger.leases.len(), MAX_TRACKED_INCOMING_OFFERS);
+        // Every other entry is still inside its window, so the ledger is full again.
+        assert_eq!(
+            ledger.admit(&screen_lease("m2-late-2", WALL + 400, 30), WALL + 360, t3),
+            Err(OfferRefused::LedgerFull)
+        );
+        // On an honest wall clock the forgotten offers are dead by their own expiry.
+        assert_eq!(
+            offer_wall_remaining(victim.expires_at_unix_s, WALL + 360),
+            None
+        );
+    }
+
+    #[test]
+    fn a10_offer_retention_policy_covers_set_and_unset_wall_expiry() {
+        // A wall expiry: at least the skew tolerance plus the longest lifetime.
+        assert!(OFFER_REPLAY_RETENTION >= secs(OFFER_CLOCK_SKEW_SECS + 60));
+        assert_eq!(
+            offer_retention(WALL + 30, offer_wall_remaining(WALL + 30, WALL)),
+            OFFER_REPLAY_RETENTION
+        );
+        assert_eq!(offer_retention(WALL - 301, None), OFFER_REPLAY_RETENTION);
+        // A sender clock ahead: for as long as the wall clock would still accept the offer.
+        assert_eq!(
+            offer_retention(WALL + 600, offer_wall_remaining(WALL + 600, WALL)),
+            secs(900)
+        );
+        assert_eq!(
+            offer_retention(
+                WALL + 10 * HOUR,
+                offer_wall_remaining(WALL + 10 * HOUR, WALL)
+            ),
+            MAX_OFFER_RETENTION
+        );
+        // No wall expiry: the wall clock never ends the offer, so it gets the longest window.
+        assert_eq!(
+            offer_retention(0, offer_wall_remaining(0, WALL)),
+            MAX_OFFER_RETENTION
+        );
+
+        // An unset-expiry offer outlives a full turnover of the ledger around it.
+        let t0 = Instant::now();
+        let mut ledger = IncomingOfferLedger::default();
+        let unset = screen_lease("m2-unset-kept", 0, 30);
+        assert_eq!(ledger.admit(&unset, WALL, t0), Ok(t0 + secs(30)));
+        for i in 1..MAX_TRACKED_INCOMING_OFFERS {
+            let sid = format!("m2-old-{i}");
+            assert_eq!(
+                ledger.admit(&screen_lease(&sid, WALL + 30, 30), WALL, t0),
+                Ok(t0 + secs(30))
+            );
+        }
+        let late = t0 + MAX_OFFER_RETENTION - secs(1);
+        let late_wall = WALL + 3_599;
+        for i in 1..MAX_TRACKED_INCOMING_OFFERS {
+            let sid = format!("m2-new-{i}");
+            assert_eq!(
+                ledger.admit(&screen_lease(&sid, late_wall + 30, 30), late_wall, late),
+                Ok(late + secs(30)),
+                "an entry past its window makes room"
+            );
+        }
+        assert_eq!(
+            ledger.admit(
+                &screen_lease("m2-new-extra", late_wall + 30, 30),
+                late_wall,
+                late
+            ),
+            Err(OfferRefused::LedgerFull),
+            "the unset-expiry offer is still inside its window and is not evicted"
+        );
+        assert!(ledger.position(&unset).is_some());
+        assert_eq!(
+            ledger.admit(&unset, WALL - HOUR, late),
+            Err(OfferRefused::Expired)
+        );
+    }
+
+    #[test]
+    fn a10_revalidation_enforces_the_recorded_deadline_at_the_1s_and_0s_boundaries() {
+        let t0 = Instant::now();
+        let mut ledger = IncomingOfferLedger::default();
+
+        // One second left at first receipt.
+        let one = screen_lease("m2-one", WALL - 299, 30);
+        assert_eq!(ledger.admit(&one, WALL, t0), Ok(t0 + secs(1)));
+        assert_eq!(ledger.revalidate(&one, WALL, t0), Ok(()));
+        assert_eq!(
+            ledger.revalidate(&one, WALL, t0 + Duration::from_millis(999)),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.revalidate(&one, WALL, t0 + secs(1)),
+            Err(OfferRefused::Expired)
+        );
+
+        // Zero seconds left: admitted once, and dead at any later check.
+        let zero = screen_lease("m2-zero", WALL - 300, 30);
+        assert_eq!(ledger.admit(&zero, WALL, t0), Ok(t0));
+        assert_eq!(
+            ledger.revalidate(&zero, WALL, t0),
+            Err(OfferRefused::Expired)
+        );
+
+        // A forward wall-clock step ends a live offer on its ledger entry. Correcting the
+        // clock afterwards does not revive it, although its first deadline has not passed.
+        let live = screen_lease("m2-live", WALL + 30, 30);
+        assert_eq!(ledger.admit(&live, WALL, t0), Ok(t0 + secs(30)));
+        assert_eq!(ledger.revalidate(&live, WALL, t0 + secs(1)), Ok(()));
+        assert_eq!(
+            ledger.revalidate(&live, WALL + HOUR, t0 + secs(2)),
+            Err(OfferRefused::Expired)
+        );
+        assert_eq!(
+            ledger.revalidate(&live, WALL, t0 + secs(3)),
+            Err(OfferRefused::Expired)
+        );
+
+        // An offer the ledger never admitted fails closed and is not recorded.
+        assert_eq!(
+            ledger.revalidate(&screen_lease("m2-unknown", WALL + 30, 30), WALL, t0),
+            Err(OfferRefused::Expired)
+        );
+        assert_eq!(ledger.leases.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a10_expired_offers_stay_expired_when_presented_again_as_unexpired() {
+        let seat = test_seat("a10-m2", None);
+        let accept_code = |offer: ScreenShareOffer| {
+            let svc = Arc::clone(&seat.svc);
+            async move {
+                let resp = svc
+                    .handle_request(SeatRequest::AcceptScreenOffer {
+                        offer,
+                        peer_daemon_id: None,
+                    })
+                    .await;
+                error_code(&resp).to_owned()
+            }
+        };
+
+        let mut dead = host_offer("m2-svc");
+        dead.expires_at_unix_s = 1;
+        assert_eq!(accept_code(dead).await, "expired_offer");
+        // The same offer (session id + binding token) now looks unexpired, as it would after
+        // the wall clock stepped back past its expiry. It stays dead.
+        assert_eq!(accept_code(host_offer("m2-svc")).await, "expired_offer");
+        assert!(status(&seat).await.active_screen_session.is_none());
+
+        // A fresh offer for the same session id carries a new binding token and is accepted.
+        let mut fresh = host_offer("m2-svc");
+        fresh.session_binding_token = "fedcba9876543210".repeat(2);
+        let answer = accept(&seat, fresh).await;
+        assert_eq!(answer.readiness, SeatReadiness::Ready);
+        stop_screen(&seat, "m2-svc").await;
+
+        // KVM offers go through the same ledger.
+        let kvm_code = |offer: SeatOffer| {
+            let svc = Arc::clone(&seat.svc);
+            async move {
+                let resp = svc
+                    .handle_request(SeatRequest::AcceptOffer {
+                        offer,
+                        peer_daemon_id: None,
+                        modifier_policy: "physical".into(),
+                    })
+                    .await;
+                error_code(&resp).to_owned()
+            }
+        };
+        let mut dead = kvm_offer(SEAT_PROTOCOL_VERSION, "m2-kvm");
+        dead.expires_at_unix_s = 1;
+        assert_eq!(kvm_code(dead).await, "expired_offer");
+        assert_eq!(
+            kvm_code(kvm_offer(SEAT_PROTOCOL_VERSION, "m2-kvm")).await,
+            "expired_offer"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a10_install_revalidates_the_ledger_entry_and_the_current_wall_clock() {
+        for resubmit_then_correct in [true, false] {
+            let host = test_seat(
+                &format!("a10-reval{}", u8::from(resubmit_then_correct)),
+                None,
+            );
+            let wall = now_unix_secs();
+            set_wall(&host, wall);
+            let sid = "m2-reval";
+            let mut barrier = arm_barrier(&host, CustodyCheckpoint::HostBeforeInstall, true);
+            let accepting = spawn_request(&host, accept_request(sid));
+            barrier.reached().await;
+            assert_eq!(custody_view(&host).await, (1, None));
+
+            // The wall clock steps forward, past the offer's expiry and skew tolerance.
+            set_wall(&host, wall + HOUR);
+            if resubmit_then_correct {
+                // The same offer is submitted again and the ledger ends it. That refusal does
+                // not fence the paused accept: only the ledger entry can stop it now.
+                let resp = host.svc.handle_request(accept_request(sid)).await;
+                assert_eq!(error_code(&resp), "expired_offer", "{resp:?}");
+                assert_eq!(custody_view(&host).await, (1, None));
+                // The clock is corrected before the paused accept resumes.
+                set_wall(&host, wall);
+            }
+
+            barrier.release();
+            let resp = joined(accepting).await;
+            assert_eq!(
+                error_code(&resp),
+                "expired_offer",
+                "resubmit_then_correct={resubmit_then_correct}: {resp:?}"
+            );
+            assert_eq!(custody_view(&host).await, (0, None));
+            assert!(status(&host).await.active_screen_session.is_none());
+            assert!(
+                host.svc.state.lock().await.last_flight.is_none(),
+                "an expired accept must not start a custody task"
+            );
+
+            // With the clock correct again the offer stays dead.
+            set_wall(&host, wall);
+            let resp = host.svc.handle_request(accept_request(sid)).await;
+            assert_eq!(error_code(&resp), "expired_offer", "{resp:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a10_kvm_accept_enforces_the_offer_deadline_before_start_and_install() {
+        // 0 s left: the ledger admits the last tolerated second once, and the deadline check
+        // before the receiver start refuses it.
+        let seat = test_seat("a10-kvm0", None);
+        let wall = now_unix_secs();
+        set_wall(&seat, wall);
+        let mut offer = kvm_offer(SEAT_PROTOCOL_VERSION, "m2-kvm-0s");
+        offer.expires_at_unix_s = wall - OFFER_CLOCK_SKEW_SECS;
+        let resp = seat.svc.handle_request(kvm_accept_request(offer)).await;
+        assert_eq!(error_code(&resp), "expired_offer", "{resp:?}");
+        assert!(kvm_session(&seat).await.is_none());
+
+        // 1 s left, held across the deadline while the previous engine is torn down: no
+        // receiver starts.
+        let seat = test_seat("a10-kvm1", None);
+        let wall = now_unix_secs();
+        set_wall(&seat, wall);
+        let resp = seat
+            .svc
+            .handle_request(kvm_accept_request(kvm_offer(
+                SEAT_PROTOCOL_VERSION,
+                "m2-kvm-prev",
+            )))
+            .await;
+        assert!(
+            matches!(&resp, SeatResponse::Answer { answer }
+                if answer.readiness == SeatReadiness::Ready),
+            "{resp:?}"
+        );
+        let mut offer = kvm_offer(SEAT_PROTOCOL_VERSION, "m2-kvm-1s");
+        offer.expires_at_unix_s = wall - OFFER_CLOCK_SKEW_SECS + 1;
+        let mut barrier = arm_barrier(&seat, CustodyCheckpoint::KvmBeforeStart, true);
+        let accepting = spawn_request(&seat, kvm_accept_request(offer));
+        barrier.reached().await;
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        barrier.release();
+        let resp = joined(accepting).await;
+        assert_eq!(error_code(&resp), "expired_offer", "{resp:?}");
+        assert!(
+            kvm_session(&seat).await.is_none(),
+            "no receiver may be installed for an offer that ran out during the teardown"
+        );
+
+        // A receiver that started in time, held before its install while the wall clock steps
+        // past the offer's expiry: it is shut down and never installed.
+        let seat = test_seat("a10-kvm2", None);
+        let wall = now_unix_secs();
+        set_wall(&seat, wall);
+        let mut barrier = arm_barrier(&seat, CustodyCheckpoint::KvmBeforeInstall, true);
+        let accepting = spawn_request(
+            &seat,
+            kvm_accept_request(kvm_offer(SEAT_PROTOCOL_VERSION, "m2-kvm-late")),
+        );
+        barrier.reached().await;
+        set_wall(&seat, wall + HOUR);
+        barrier.release();
+        let resp = joined(accepting).await;
+        assert_eq!(error_code(&resp), "expired_offer", "{resp:?}");
+        assert!(kvm_session(&seat).await.is_none());
+        // The clock is corrected: the offer stays dead.
+        set_wall(&seat, wall);
+        let resp = seat
+            .svc
+            .handle_request(kvm_accept_request(kvm_offer(
+                SEAT_PROTOCOL_VERSION,
+                "m2-kvm-late",
+            )))
+            .await;
+        assert_eq!(error_code(&resp), "expired_offer", "{resp:?}");
+        assert!(kvm_session(&seat).await.is_none());
     }
 }

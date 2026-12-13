@@ -2,9 +2,10 @@
 //! private runtime directory (`0o700`), peer-UID verification for Unix control sockets,
 //! systemd socket activation (`LISTEN_FDS`), and stale `plugged-in-bench` cleanup.
 //!
-//! All `unsafe` OS calls (`flock`, `getpeereid`/`SO_PEERCRED`, `geteuid`, `from_raw_fd`)
-//! live strictly here so `plugged-in-seat`, `plugged-in-seat-client`, and `plugged-in-agent`
-//! remain `#![forbid(unsafe_code)]`.
+//! All `unsafe` OS calls (`flock`, `getpeereid`/`SO_PEERCRED`, `geteuid`, `from_raw_fd`, and
+//! the non-blocking `socket`/`fcntl`/`connect` socket probe) live strictly here so
+//! `plugged-in-seat`, `plugged-in-seat-client`, and `plugged-in-agent` remain
+//! `#![forbid(unsafe_code)]`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -19,7 +20,7 @@ use crate::traits::PlatformError;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// Diagnostic metadata stored inside the locked `seat.lock` inode.
 ///
@@ -1374,34 +1375,364 @@ mod darwin_codesign {
     }
 }
 
-/// Bind a user-private (`0o600`) Unix listener at `path`, removing any stale socket only
-/// when called by the active [`SeatLease`] holder and no live activation socket is listening.
+/// Bind a user-private (`0o600`) Unix listener at the lease's socket path.
+///
+/// An existing path is removed only when called by the active [`SeatLease`] holder and only
+/// when it is provably a dead socket: a socket file whose connect probe returns
+/// `ECONNREFUSED`. Anything else at the path is left in place and reported as an error.
+/// The probe never blocks, and the removal never destroys a socket that replaced the probed
+/// one. The private `remove_stale_socket` documents the exact guarantee, the same-uid threat
+/// boundary, and the known limits.
 #[cfg(unix)]
 pub fn bind_private_unix_listener(
     lease: &SeatLease,
 ) -> Result<std::os::unix::net::UnixListener, PlatformError> {
     let sock_path = lease.socket_path();
     ensure_private_dir(lease.runtime_dir())?;
-    if let Ok(meta) = fs::symlink_metadata(sock_path) {
-        if meta.file_type().is_symlink() {
-            return Err(PlatformError::PermissionDenied(format!(
-                "refusing symlink socket path {}",
+    remove_stale_socket(sock_path)?;
+    let listener = std::os::unix::net::UnixListener::bind(sock_path)?;
+    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Why a `connect(2)` probe of an existing socket path failed.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeFailure {
+    /// `ECONNREFUSED`: a socket file with no listener behind it.
+    Stale,
+    /// `ENOENT`: the path vanished between the `lstat` and the probe.
+    Gone,
+    /// Anything else: the probe says nothing about whether a listener is alive. That
+    /// includes `EAGAIN` / `EINPROGRESS` from the non-blocking probe (a listener exists but
+    /// did not take the connection at once, for example because its accept queue is full),
+    /// `EACCES`, `EMFILE`, and `ENFILE`.
+    Inconclusive,
+}
+
+/// Only `ECONNREFUSED` proves that a socket has no listener.
+#[cfg(unix)]
+fn classify_probe_error(err: &std::io::Error) -> ProbeFailure {
+    match err.kind() {
+        std::io::ErrorKind::ConnectionRefused => ProbeFailure::Stale,
+        std::io::ErrorKind::NotFound => ProbeFailure::Gone,
+        _ => ProbeFailure::Inconclusive,
+    }
+}
+
+/// Start a non-blocking `connect(2)` to the Unix stream socket at `sock_path`.
+///
+/// Returns at once in every case: the connected descriptor, or the `connect` error. A
+/// listener whose accept queue is full answers `EAGAIN` on Linux instead of blocking the
+/// caller the way a blocking connect does.
+#[cfg(unix)]
+fn connect_unix_nonblocking(sock_path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = sock_path.as_os_str().as_bytes();
+    // SAFETY: `sockaddr_un` is plain old data, so the all-zero bit pattern is a valid value.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    // One byte stays free for the terminating NUL.
+    if path.is_empty() || path.contains(&0) || path.len() >= addr.sun_path.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket path does not fit sockaddr_un",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(path) {
+        *dst = libc::c_char::from_ne_bytes([*src]);
+    }
+    let addr_len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1;
+
+    // SAFETY: `socket` takes no pointers.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is an open descriptor that this call just created and nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `fd` is a valid open descriptor owned by this function.
+    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a valid open descriptor owned by this function.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a valid open descriptor owned by this function.
+    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `addr` is an initialized `sockaddr_un`, and `addr_len` covers its family field,
+    // the path bytes, and the terminating NUL, all inside the struct.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            std::ptr::from_ref(&addr).cast::<libc::sockaddr>(),
+            addr_len as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(fd)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// A private second name (hard link) for a socket inode.
+///
+/// While it exists the inode cannot be freed, so its inode number cannot be given to a new
+/// socket. Comparing `(device, inode)` against a pinned inode is therefore exact. Dropping
+/// the pin removes the extra name.
+#[cfg(unix)]
+struct InodePin {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl InodePin {
+    /// Link `target` at `path`, first removing a pin left behind by an earlier run.
+    fn link(target: &Path, path: PathBuf) -> std::io::Result<Self> {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::hard_link(target, &path)?;
+        Ok(Self { path })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InodePin {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Where [`remove_stale_socket_with`] reports its progress (a test seam).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapPoint {
+    /// The probed socket is confirmed at the path; the atomic move into quarantine is next.
+    BeforeQuarantine,
+    /// The quarantined inode is not the probed one; the no-clobber restore is next.
+    BeforeRestore,
+}
+
+#[cfg(unix)]
+fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// A fresh private name next to `sock_path` for the socket being removed.
+#[cfg(unix)]
+fn quarantine_path(sock_path: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut name = sock_path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(format!(".stale-{}-{nanos}", std::process::id()));
+    sock_path.with_file_name(name)
+}
+
+#[cfg(unix)]
+fn replaced_while_probed(sock_path: &Path) -> PlatformError {
+    PlatformError::Unavailable(format!(
+        "refusing to unlink socket {}: it was replaced while being probed",
+        sock_path.display()
+    ))
+}
+
+/// Unlink `sock_path` only when it is a socket and a connect probe returns `ECONNREFUSED`.
+///
+/// Never unlinks a symlink, a non-socket file, a socket with a live listener (for example a
+/// systemd socket unit), or a socket whose probe failed for any other reason: permission
+/// denied, a full accept queue, or a transient descriptor shortage do not prove the listener
+/// dead. The probe is a non-blocking connect, so a listener that does not accept cannot
+/// stall the caller.
+///
+/// # How the removal is made safe
+///
+/// 1. The socket inode is pinned under a private second name (`seat.pin`). The probe
+///    connects through that name, so the inode that was probed is exactly the inode whose
+///    identity is held, and its inode number cannot be reused while the pin exists.
+/// 2. A dead socket is taken off the path with one atomic `rename` into a private quarantine
+///    name. Only then is the moved inode compared with the pinned one.
+/// 3. The probed inode is unlinked from quarantine. Any other inode was put at the path by
+///    another writer after the probe: it is linked back without overwriting anything, and
+///    the call fails. If the path is taken again by then, the replacement stays under its
+///    quarantine name and the error names it.
+///
+/// So this function never destroys a socket other than the one whose probe was refused,
+/// however another writer interleaves with it.
+///
+/// # Threat boundary
+///
+/// The runtime directory is `0o700` and owned by the effective uid, so only processes of the
+/// same uid (and root) can touch these names. This is NOT a defence against a hostile
+/// same-uid process: such a process can unlink or replace `seat.sock` itself at any time and
+/// can tamper with the private pin and quarantine names. The guarantee holds against
+/// cooperating same-uid writers that bind or unlink the socket path, such as a second agent
+/// instance, a systemd socket unit, or a manual cleanup.
+///
+/// Known limits:
+///
+/// - A replacement that lands between the last check and the `rename` is unreachable at the
+///   socket path until it is linked back, a window of a few system calls.
+/// - `ECONNREFUSED` is also what a socket answers that is bound but not listening yet. A
+///   writer caught between its `bind` and its `listen` loses its socket file. A
+///   [`SeatLease`] holder cannot be in that state while the caller holds the lease.
+/// - On macOS and the BSDs the kernel also refuses (`ECONNREFUSED`) a connect to a listener
+///   whose accept queue is full, so a saturated listener looks dead there. Linux answers
+///   `EAGAIN`, which is treated as inconclusive.
+/// - Where the filesystem cannot hard-link a socket there is no pin. The identity check
+///   then compares `(device, inode)` only, which a socket that was unlinked and recreated
+///   under a reused inode number can pass.
+#[cfg(unix)]
+fn remove_stale_socket(sock_path: &Path) -> Result<(), PlatformError> {
+    remove_stale_socket_with(sock_path, &mut |_: SwapPoint| {})
+}
+
+/// [`remove_stale_socket`] with a hook called at each [`SwapPoint`].
+#[cfg(unix)]
+fn remove_stale_socket_with(
+    sock_path: &Path,
+    hook: &mut dyn FnMut(SwapPoint),
+) -> Result<(), PlatformError> {
+    use std::io::ErrorKind;
+
+    let meta = match fs::symlink_metadata(sock_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(PlatformError::Unavailable(format!(
+                "cannot inspect socket path {}: {e}",
                 sock_path.display()
             )));
         }
-        // Never unlink a socket that another manager (e.g., systemd socket unit) is actively
-        // listening on. A dead stale socket yields ECONNREFUSED and is safe to unlink.
-        if std::os::unix::net::UnixStream::connect(sock_path).is_ok() {
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        return Err(PlatformError::PermissionDenied(format!(
+            "refusing symlink socket path {}",
+            sock_path.display()
+        )));
+    }
+    // Linux reports `ECONNREFUSED` when connecting to a regular file, so check the type first.
+    if !file_type.is_socket() {
+        return Err(PlatformError::Unavailable(format!(
+            "refusing to unlink {}: it is not a socket",
+            sock_path.display()
+        )));
+    }
+
+    // Pin the inode via hard link before probing so the inode cannot be freed and reused while
+    // we inspect it. Fail closed if identity cannot be pinned (except when the path vanished).
+    let mut pin_os = sock_path.as_os_str().to_os_string();
+    pin_os.push(".pin");
+    let pin_path = PathBuf::from(pin_os);
+    let pin = match InodePin::link(sock_path, pin_path) {
+        Ok(pin) => pin,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(PlatformError::Unavailable(format!(
+                "refusing to unlink socket {}: cannot pin inode ({e})",
+                sock_path.display()
+            )));
+        }
+    };
+    match fs::symlink_metadata(&pin.path) {
+        Ok(pinned) if same_inode(&pinned, &meta) => {}
+        _ => return Err(replaced_while_probed(sock_path)),
+    }
+    let probe_path = pin.path.as_path();
+    let probe_err = match connect_unix_nonblocking(probe_path) {
+        Ok(_connected) => {
             return Err(PlatformError::Unavailable(format!(
                 "refusing to unlink active listener socket {} (use systemctl --user restart under systemd)",
                 sock_path.display()
             )));
         }
-        let _ = fs::remove_file(sock_path);
+        Err(e) => e,
+    };
+    match classify_probe_error(&probe_err) {
+        ProbeFailure::Stale => {}
+        ProbeFailure::Gone => return Ok(()),
+        ProbeFailure::Inconclusive => {
+            return Err(PlatformError::Unavailable(format!(
+                "refusing to unlink socket {}: probe was inconclusive ({probe_err})",
+                sock_path.display()
+            )));
+        }
     }
-    let listener = std::os::unix::net::UnixListener::bind(sock_path)?;
-    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+
+    // Cheap early exit: the path already names something else.
+    match fs::symlink_metadata(sock_path) {
+        Ok(now) if same_inode(&now, &meta) => {}
+        Ok(_) => return Err(replaced_while_probed(sock_path)),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+
+    hook(SwapPoint::BeforeQuarantine);
+
+    // Take whatever is at the path now off it in one atomic step, and decide afterwards.
+    // A check followed by an unlink would leave a window for another writer in between.
+    let quarantine = quarantine_path(sock_path);
+    if fs::symlink_metadata(&quarantine).is_ok() {
+        return Err(PlatformError::Unavailable(format!(
+            "refusing to unlink socket {}: quarantine name {} is taken",
+            sock_path.display(),
+            quarantine.display()
+        )));
+    }
+    match fs::rename(sock_path, &quarantine) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let moved = match fs::symlink_metadata(&quarantine) {
+        Ok(moved) => moved,
+        Err(e) => {
+            return Err(PlatformError::Unavailable(format!(
+                "cannot inspect quarantined socket {}: {e}",
+                quarantine.display()
+            )));
+        }
+    };
+    if same_inode(&moved, &meta) {
+        // The probed, dead socket. Nothing can reach it at the socket path any more.
+        return match fs::remove_file(&quarantine) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        };
+    }
+
+    hook(SwapPoint::BeforeRestore);
+
+    // Another writer put this inode at the path after the probe. Give it its name back.
+    // `hard_link` fails if the path exists again, so nothing is overwritten.
+    match fs::hard_link(&quarantine, sock_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&quarantine);
+            Err(replaced_while_probed(sock_path))
+        }
+        Err(e) => Err(PlatformError::Unavailable(format!(
+            "socket {} was replaced while being probed and could not be restored ({e}); the replacement is kept at {}",
+            sock_path.display(),
+            quarantine.display()
+        ))),
+    }
 }
 
 /// Take a systemd socket-activated Unix listener (`LISTEN_PID` + `LISTEN_FDS >= 1`, fd 3) on Linux.
@@ -1593,6 +1924,349 @@ mod tests {
             .expect("re-acquire after drop must succeed");
         assert_eq!(lease2.generation(), 2);
         drop(lease2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- A10 (F-07 / M1): an existing socket is unlinked only on `ECONNREFUSED` -------------
+
+    /// A fresh lease in a short private dir (macOS `sun_path` is limited to 104 bytes).
+    #[cfg(unix)]
+    fn socket_lease(tag: &str) -> (PathBuf, SeatLease) {
+        let dir = std::env::temp_dir().join(format!("pi-m1-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let lease = SeatLease::acquire_in(&dir, "seat-lease-test").expect("lease");
+        (dir, lease)
+    }
+
+    /// `(device, inode)` of whatever is at `path`, without following symlinks.
+    #[cfg(unix)]
+    fn inode(path: &Path) -> (u64, u64) {
+        let meta = fs::symlink_metadata(path).expect("lstat");
+        (meta.dev(), meta.ino())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a10_bind_never_unlinks_a_live_listener_socket() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let (dir, lease) = socket_lease("live");
+        let live = UnixListener::bind(lease.socket_path()).expect("live listener");
+        let before = inode(lease.socket_path());
+
+        let err = bind_private_unix_listener(&lease).expect_err("a live listener is refused");
+        assert!(
+            matches!(&err, PlatformError::Unavailable(msg) if msg.contains("active listener")),
+            "{err:?}"
+        );
+        assert_eq!(
+            inode(lease.socket_path()),
+            before,
+            "the live socket must not be unlinked or replaced"
+        );
+
+        // The original listener still serves the path. Its queue holds the refused bind's
+        // probe (already closed) and then this client.
+        let mut client = UnixStream::connect(lease.socket_path()).expect("connect");
+        client.write_all(b"m1").expect("write");
+        drop(client);
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (mut conn, _) = live.accept().expect("accept");
+            conn.read_to_end(&mut received).expect("read");
+        }
+        assert_eq!(received, b"m1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a10_bind_cleans_up_a_stale_refused_socket_and_rebinds() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let (dir, lease) = socket_lease("stale");
+        // A listener that went away without unlinking leaves a socket file nobody serves.
+        drop(UnixListener::bind(lease.socket_path()).expect("old listener"));
+        let refused = UnixStream::connect(lease.socket_path()).expect_err("no listener");
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(classify_probe_error(&refused), ProbeFailure::Stale);
+
+        let listener = bind_private_unix_listener(&lease).expect("rebind over a stale socket");
+        let meta = fs::symlink_metadata(lease.socket_path()).expect("rebound socket");
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.mode() & 0o777, 0o600, "socket must be 0o600");
+        let _client = UnixStream::connect(lease.socket_path()).expect("rebound socket is live");
+        listener.accept().expect("accept on the rebound listener");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a10_bind_never_unlinks_on_a_probe_that_is_not_connection_refused() {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        // Only `ECONNREFUSED` proves a dead socket.
+        for stale in [
+            Error::from(ErrorKind::ConnectionRefused),
+            Error::from_raw_os_error(libc::ECONNREFUSED),
+        ] {
+            assert_eq!(classify_probe_error(&stale), ProbeFailure::Stale);
+        }
+        assert_eq!(
+            classify_probe_error(&Error::from_raw_os_error(libc::ENOENT)),
+            ProbeFailure::Gone
+        );
+        for inconclusive in [
+            Error::from(ErrorKind::PermissionDenied),
+            Error::from(ErrorKind::WouldBlock),
+            Error::from(ErrorKind::TimedOut),
+            Error::from(ErrorKind::Interrupted),
+            Error::from_raw_os_error(libc::EACCES),
+            Error::from_raw_os_error(libc::EPERM),
+            Error::from_raw_os_error(libc::EAGAIN),
+            Error::from_raw_os_error(libc::EINPROGRESS),
+            Error::from_raw_os_error(libc::EMFILE),
+            Error::from_raw_os_error(libc::ENFILE),
+            Error::from_raw_os_error(libc::ENOTSOCK),
+        ] {
+            assert_eq!(
+                classify_probe_error(&inconclusive),
+                ProbeFailure::Inconclusive,
+                "{inconclusive:?}"
+            );
+        }
+
+        // A regular file at the socket path is kept, content intact. Linux answers a connect
+        // to it with `ECONNREFUSED`, so the error kind alone would have unlinked it.
+        let (dir, lease) = socket_lease("file");
+        fs::write(lease.socket_path(), b"not a socket").expect("plant a regular file");
+        let err = bind_private_unix_listener(&lease).expect_err("a non-socket file is refused");
+        assert!(
+            matches!(&err, PlatformError::Unavailable(msg) if msg.contains("not a socket")),
+            "{err:?}"
+        );
+        assert_eq!(
+            fs::read(lease.socket_path()).expect("file kept"),
+            b"not a socket"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // A dead socket whose probe fails with `EACCES` is kept. A process that bypasses file
+        // permissions (root, `CAP_DAC_OVERRIDE`) cannot produce that probe, so it skips this
+        // half; the classifier checks above still cover it.
+        let (dir, lease) = socket_lease("perm");
+        drop(UnixListener::bind(lease.socket_path()).expect("old listener"));
+        fs::set_permissions(lease.socket_path(), fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let before = inode(lease.socket_path());
+        let probe = UnixStream::connect(lease.socket_path()).expect_err("no listener");
+        if probe.kind() == ErrorKind::PermissionDenied {
+            let err = bind_private_unix_listener(&lease).expect_err("unprobeable is refused");
+            assert!(
+                matches!(&err, PlatformError::Unavailable(msg) if msg.contains("inconclusive")),
+                "{err:?}"
+            );
+            assert_eq!(
+                inode(lease.socket_path()),
+                before,
+                "a socket that cannot be probed must not be unlinked"
+            );
+        } else {
+            eprintln!("skipping the EACCES half: this process bypasses file permissions ({probe})");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// File names left in a lease's runtime directory, sorted.
+    #[cfg(unix)]
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read runtime dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Connect to `path`, send `tag`, and check that `listener` is the one that receives it.
+    #[cfg(unix)]
+    fn assert_served_by(listener: &std::os::unix::net::UnixListener, path: &Path, tag: &[u8]) {
+        let mut client = std::os::unix::net::UnixStream::connect(path).expect("connect");
+        client.write_all(tag).expect("write");
+        drop(client);
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut received = Vec::new();
+        conn.read_to_end(&mut received).expect("read");
+        assert_eq!(received, tag, "{}", path.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a10_bind_keeps_a_socket_that_replaces_the_stale_one_at_the_final_check() {
+        use std::os::unix::net::UnixListener;
+
+        let (dir, lease) = socket_lease("swap");
+        let sock = lease.socket_path().to_path_buf();
+        drop(UnixListener::bind(&sock).expect("old listener"));
+        let stale = inode(&sock);
+
+        // Another writer replaces the dead socket with a live listener after the last check
+        // and before the removal.
+        let mut replacement: Option<UnixListener> = None;
+        let mut hook = |at: SwapPoint| {
+            if at == SwapPoint::BeforeQuarantine {
+                fs::remove_file(&sock).expect("unlink the stale socket");
+                replacement = Some(UnixListener::bind(&sock).expect("live replacement"));
+            }
+        };
+        let err = remove_stale_socket_with(&sock, &mut hook)
+            .expect_err("a socket swapped in at the final check is refused");
+        assert!(
+            matches!(&err, PlatformError::Unavailable(msg)
+                if msg.contains("replaced while being probed")),
+            "{err:?}"
+        );
+
+        // The live replacement is back at the socket path, intact and reachable, and nothing
+        // else is left behind.
+        let replacement = replacement.expect("the hook ran");
+        assert_ne!(
+            inode(&sock),
+            stale,
+            "the pinned stale inode cannot be reused"
+        );
+        assert_served_by(&replacement, &sock, b"swap");
+        assert_eq!(dir_entries(&dir), ["seat.lock", "seat.sock"]);
+
+        // The public entry point refuses the live replacement as well.
+        let err = bind_private_unix_listener(&lease).expect_err("a live listener is refused");
+        assert!(
+            matches!(&err, PlatformError::Unavailable(msg) if msg.contains("active listener")),
+            "{err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a10_bind_never_overwrites_a_third_socket_when_restoring_a_replacement() {
+        use std::os::unix::net::UnixListener;
+
+        let (dir, lease) = socket_lease("swap2");
+        let sock = lease.socket_path().to_path_buf();
+        drop(UnixListener::bind(&sock).expect("old listener"));
+
+        // One writer replaces the dead socket at the final check. A second one binds the
+        // path while the first replacement sits in quarantine.
+        let mut first: Option<UnixListener> = None;
+        let mut second: Option<UnixListener> = None;
+        let mut hook = |at: SwapPoint| match at {
+            SwapPoint::BeforeQuarantine => {
+                fs::remove_file(&sock).expect("unlink the stale socket");
+                first = Some(UnixListener::bind(&sock).expect("first replacement"));
+            }
+            SwapPoint::BeforeRestore => {
+                second = Some(UnixListener::bind(&sock).expect("second replacement"));
+            }
+        };
+        let err = remove_stale_socket_with(&sock, &mut hook)
+            .expect_err("a replacement that cannot be restored is reported");
+        assert!(
+            matches!(&err, PlatformError::Unavailable(msg)
+                if msg.contains("could not be restored")),
+            "{err:?}"
+        );
+
+        // Neither live socket was unlinked or overwritten: the second serves the socket
+        // path, and the first is kept under its quarantine name.
+        let first = first.expect("first hook ran");
+        let second = second.expect("second hook ran");
+        assert_served_by(&second, &sock, b"second");
+        let entries = dir_entries(&dir);
+        let kept = entries
+            .iter()
+            .find(|name| name.starts_with("seat.sock.stale-"))
+            .unwrap_or_else(|| panic!("quarantined replacement missing: {entries:?}"));
+        assert_served_by(&first, &dir.join(kept), b"first");
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a10_bind_probe_of_a_saturated_listener_completes_in_bounded_time() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let (dir, lease) = socket_lease("full");
+        let sock = lease.socket_path().to_path_buf();
+        let live = UnixListener::bind(&sock).expect("live listener");
+        let before = inode(&sock);
+        // Shrink the accept queue to its minimum, then fill it. Nobody accepts.
+        // On macOS/BSD `listen(fd, 0)` may keep `SOMAXCONN` (128), so try up to 256 connections.
+        // SAFETY: `live` is an open listening socket; `listen` only changes its backlog.
+        let rc = unsafe { libc::listen(live.as_raw_fd(), 1) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        let mut queued = Vec::new();
+        let mut saturated = None;
+        for _ in 0..256 {
+            match connect_unix_nonblocking(&sock) {
+                Ok(fd) => queued.push(fd),
+                Err(e) => {
+                    saturated = Some(e);
+                    break;
+                }
+            }
+        }
+        let saturated = saturated.expect("the accept queue must fill up");
+        assert!(!queued.is_empty(), "{saturated}");
+
+        // The bind must return, whatever it decides. A blocking probe hangs here on Linux.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let outcome = bind_private_unix_listener(&lease);
+            let _ = done_tx.send((outcome, lease));
+        });
+        let (outcome, _lease) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a saturated listener must not hang the bind");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Linux answers a full accept queue with `EAGAIN`: inconclusive, so the live socket
+        // is kept. macOS and the BSDs answer `ECONNREFUSED`, which no probe can tell from a
+        // dead socket, so only the bounded completion is asserted there.
+        if cfg!(target_os = "linux") {
+            assert_eq!(saturated.raw_os_error(), Some(libc::EAGAIN), "{saturated}");
+            assert_eq!(classify_probe_error(&saturated), ProbeFailure::Inconclusive);
+            let err = outcome.expect_err("a saturated live listener is refused");
+            assert!(
+                matches!(&err, PlatformError::Unavailable(msg) if msg.contains("inconclusive")),
+                "{err:?}"
+            );
+            assert_eq!(
+                inode(&sock),
+                before,
+                "the saturated live socket must not be unlinked or replaced"
+            );
+            assert_eq!(dir_entries(&dir), ["seat.lock", "seat.sock"]);
+            // The listener still serves the path once its queue drains.
+            drop(queued);
+            live.set_nonblocking(true).expect("nonblocking");
+            while let Ok((mut conn, _)) = live.accept() {
+                let mut sink = Vec::new();
+                let _ = conn.read_to_end(&mut sink);
+            }
+            live.set_nonblocking(false).expect("blocking");
+            assert_served_by(&live, &sock, b"full");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
