@@ -378,7 +378,9 @@ impl LinuxVaapiHevcEncoder {
             }
             #[cfg(test)]
             LinuxEncoderSource::TestPattern => (
-                live_pipeline("videotestsrc name=pwsrc is-live=true pattern=ball ! video/x-raw,format=NV12,width=640,height=360,framerate=60/1"),
+                live_pipeline(
+                    "videotestsrc name=pwsrc is-live=true pattern=ball ! video/x-raw,format=NV12,width=640,height=360,framerate=60/1",
+                ),
                 false,
                 None,
             ),
@@ -517,7 +519,9 @@ impl LinuxVaapiHevcEncoder {
                         let buf = (api.gst_sample_get_buffer)(sample_raw);
                         if buf.is_null() {
                             (api.gst_sample_unref)(sample_raw);
-                            Err(MediaError::InvalidBitstream("encoder sample had null buffer".into()))
+                            Err(MediaError::InvalidBitstream(
+                                "encoder sample had null buffer".into(),
+                            ))
                         } else {
                             let out_pts = (*buf.cast::<GstBufferHeader>()).pts;
                             let mut map: GstMapInfo = std::mem::zeroed();
@@ -772,16 +776,15 @@ impl LinuxVaapiHevcEncoder {
         // SAFETY: Allocate a `GstBuffer` for this NV12 frame, map it write-only to copy Y and UV
         // directly without an intermediate 3.11 MB staging copy, tag PTS, and push to `appsrc`.
         let flow = unsafe {
-            let gbuf = (self.api.gst_buffer_new_allocate)(
-                ptr::null_mut(),
-                frame_bytes,
-                ptr::null_mut(),
-            );
+            let gbuf =
+                (self.api.gst_buffer_new_allocate)(ptr::null_mut(), frame_bytes, ptr::null_mut());
             if gbuf.is_null() {
                 if let Ok(mut q) = self.pending_fifo.lock() {
                     let _ = q.pop_back();
                 }
-                return Err(MediaError::Unavailable("gst_buffer_new_allocate failed".into()));
+                return Err(MediaError::Unavailable(
+                    "gst_buffer_new_allocate failed".into(),
+                ));
             }
             let mut map: GstMapInfo = std::mem::zeroed();
             if (self.api.gst_buffer_map)(gbuf, &mut map, GST_MAP_WRITE) == 0
@@ -892,7 +895,10 @@ pub fn prewarm_vaapi_encoder_plugins() {
         let Ok(api) = GstApi::get() else {
             return;
         };
-        if let Ok(pipeline) = api.parse_launch("vapostproc ! vah265enc ! fakesink") {
+        // Load the shared parser, output caps and sink without creating a PipeWire source.
+        if let Ok(pipeline) = api.parse_launch(
+            "vapostproc ! vah265enc ! h265parse ! video/x-h265,stream-format=byte-stream,alignment=au ! appsink",
+        ) {
             // SAFETY: `pipeline` is an owned `GstPipeline` in `NULL` state from `parse_launch`.
             unsafe { (api.gst_object_unref)(pipeline) };
         }
@@ -1184,7 +1190,10 @@ mod tests {
         let f1 = enc
             .encode_nv12(card1.planes(), 1, now_monotonic_us())
             .expect("encode frame 1");
-        assert!(f1.is_keyframe, "frame 1 after prewarm must be an IDR keyframe");
+        assert!(
+            f1.is_keyframe,
+            "frame 1 after prewarm must be an IDR keyframe"
+        );
 
         // Dynamic ABR step down to 1_500 kbps and step back up to 16_000 kbps in PLAYING state.
         enc.set_bitrate_kbps(1_500)
@@ -1199,7 +1208,10 @@ mod tests {
         enc.set_bitrate_kbps(16_000)
             .expect("live bitrate step-up in PLAYING state");
         let accepted = enc.force_keyframe().expect("force_keyframe succeeds");
-        assert!(accepted, "pipeline must accept upstream force-key-unit event");
+        assert!(
+            accepted,
+            "pipeline must accept upstream force-key-unit event"
+        );
         let (card3, _) = generate_test_card_with_format(1280, 720, 3, PixelFormat::Nv12);
         let f3 = enc
             .encode_nv12(card3.planes(), 3, now_monotonic_us())

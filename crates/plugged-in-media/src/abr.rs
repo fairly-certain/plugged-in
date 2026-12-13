@@ -387,6 +387,16 @@ impl LiveVideoAbr {
         }
     }
 
+    /// Protect the first frame using the media handshake, without starting the
+    /// media silence timer or replacing an RTT already supplied by feedback.
+    pub fn seed_initial_rtt_ms(&mut self, rtt_ms: f64, now_us: u64) {
+        if self.last_valid_rtt_us.is_none() && rtt_ms.is_finite() && rtt_ms > 0.0 {
+            self.inner.min_rtt_window.push_back((now_us, rtt_ms));
+            self.inner.ema_rtt_ms = rtt_ms;
+            self.last_valid_rtt_us = Some(now_us);
+        }
+    }
+
     pub fn current_kbps(&self) -> u32 {
         (self.inner.current_mbps * 1_000.0).round() as u32
     }
@@ -414,6 +424,17 @@ impl LiveVideoAbr {
     /// state, and open a 250 ms grace window against transient rebind jitter. Keeps the
     /// current bitrate, keyframe latch, and anti-replay state.
     pub fn on_path_switch(&mut self, now_us: u64, new_baseline_rtt_ms: Option<f64>) {
+        // The generation gate also supplies the initial path through this API.
+        // Before media starts there is no old path or rebind grace to apply.
+        if let Some(rtt_ms) = new_baseline_rtt_ms
+            && self.last_tick_us == 0
+            && self.last_media_progress_us == 0
+            && self.last_ack_seq.is_none()
+            && self.last_valid_rtt_us.is_none()
+        {
+            self.seed_initial_rtt_ms(rtt_ms, now_us);
+            return;
+        }
         self.inner.on_path_switch(now_us, new_baseline_rtt_ms);
         self.last_valid_rtt_us = None;
         self.rtt_batch.clear();
@@ -730,6 +751,7 @@ pub struct AdaptiveFps {
     max: u32,
     active: u32,
     clean_since_us: Option<u64>,
+    last_mild_loss_us: Option<u64>,
     previous_kbps: u32,
     loss_counters: (u64, u32, u32),
 }
@@ -743,6 +765,7 @@ impl AdaptiveFps {
             max,
             active: max.min(60),
             clean_since_us: None,
+            last_mild_loss_us: None,
             previous_kbps: 0,
             loss_counters: (0, 0, 0),
         }
@@ -761,18 +784,47 @@ impl AdaptiveFps {
             abr.prev_dropped,
             abr.prev_fec_recovered,
         );
-        let cut = kbps < self.previous_kbps || self.loss_counters != counters;
+        let prev_kbps = self.previous_kbps;
+        let cut = kbps < prev_kbps;
+        let (ce, dropped, recovered) = self.loss_counters;
+        let losses = abr
+            .congestion_events
+            .saturating_sub(ce)
+            .max(u64::from(abr.prev_dropped.saturating_sub(dropped)));
+        let fec = abr.prev_fec_recovered > recovered;
+        // Count a loss at 120 too, so another on the next sample steps down again.
+        let repeated = losses > 1
+            || self
+                .last_mild_loss_us
+                .is_some_and(|prev| now_us.saturating_sub(prev) <= 1_000_000);
+        if losses > 0 {
+            self.last_mild_loss_us = Some(now_us);
+        }
         self.previous_kbps = kbps;
         self.loss_counters = counters;
         let queue = abr.ema_queue_ms();
         let fresh = abr
             .last_valid_rtt_us
             .is_some_and(|ts| now_us.saturating_sub(ts) <= 250_000);
+        // A single isolated UDP packet drop on WAN trims bitrate by 15% in on_video_ack
+        // (e.g. 20 -> 17 Mbps) without queue buildup; hold 60 fps once per second when
+        // headroom stays >= 8 Mbps, while any steeper cut (>20%) or second loss demotes.
+        let mild_isolated_loss = losses == 1
+            && !repeated
+            && self.active == 60
+            && kbps >= 8_000
+            && queue < 8.0
+            && !abr.is_stressed(now_us);
+        let severe_cut = cut && !(mild_isolated_loss && kbps * 5 >= prev_kbps * 4);
         if relayed || kbps < 4_000 || queue >= 16.0 {
             self.active = 30;
-        } else if cut || queue >= 8.0 || abr.is_stressed(now_us) {
+        } else if severe_cut
+            || queue >= 8.0
+            || abr.is_stressed(now_us)
+            || (losses > 0 && !mild_isolated_loss)
+        {
             self.active = if self.active > 60 { 60 } else { 30 };
-        } else if !fresh || (kbps < 12_000 && self.active >= 60) {
+        } else if fec || losses > 0 || !fresh || (kbps < 12_000 && self.active >= 60) {
             self.active = self.active.min(60);
         } else if !idle && self.active < self.max {
             let since = *self.clean_since_us.get_or_insert(now_us);
@@ -794,6 +846,111 @@ impl AdaptiveFps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_fps(fps: &mut AdaptiveFps, abr: &mut LiveVideoAbr, now: u64) -> u32 {
+        abr.last_valid_rtt_us = Some(now);
+        fps.update(abr, now, false, false);
+        fps.ceiling()
+    }
+
+    #[test]
+    fn fec_only_holds_sixty_and_restarts_promotion() {
+        let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        let mut fps = AdaptiveFps::new(120);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 1), 60);
+        abr.on_video_ack(1_500_001, 1, 1, 1, 1, 0, false, 1_495_001, 0);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_001), 60);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_002), 60);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 3_000_002), 120);
+    }
+
+    #[test]
+    fn either_fec_or_loss_immediately_ends_120() {
+        for fec in [true, false] {
+            let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+            let mut fps = AdaptiveFps::new(120);
+            assert_eq!(sample_fps(&mut fps, &mut abr, 1), 60);
+            assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_001), 120);
+            if fec {
+                abr.prev_fec_recovered += 1;
+            } else {
+                abr.prev_dropped += 1;
+            }
+            assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_002), 60);
+        }
+    }
+
+    #[test]
+    fn isolated_loss_restarts_hold_and_second_loss_inclusive_at_one_second_demotes() {
+        for (gap, expected) in [(999_999, 30), (1_000_000, 30), (1_000_001, 60)] {
+            let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+            let mut fps = AdaptiveFps::new(120);
+            assert_eq!(sample_fps(&mut fps, &mut abr, 1), 60);
+            // Isolate pacing from the independent bitrate cut in on_video_ack.
+            abr.prev_dropped += 1;
+            assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_001), 60);
+            assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_002), 60);
+            abr.set_quic_congestion_events(1);
+            assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_001 + gap), expected);
+        }
+    }
+
+    #[test]
+    fn single_dropped_frame_ack_holds_sixty_while_relay_and_steep_cuts_demote() {
+        // Real on_video_ack with 1 dropped frame trims 20 -> 17 Mbps (-15%) and holds 60 fps.
+        let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        let mut fps = AdaptiveFps::new(120);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 1), 60);
+        abr.on_video_ack(1_500_001, 1, 1, 1, 0, 1, false, 1_495_001, 0);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_001), 60);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_002), 60);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 3_000_001), 60);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 3_000_002), 120);
+
+        // Clean 6 Mbps WAN link stays at 60 fps (does not collapse to 30 fps).
+        let mut clean_6m = LiveVideoAbr::new(1, 6_000, 750, 35_000);
+        let mut fps_6m = AdaptiveFps::new(120);
+        assert_eq!(sample_fps(&mut fps_6m, &mut clean_6m, 1), 60);
+        assert_eq!(sample_fps(&mut fps_6m, &mut clean_6m, 2_000_000), 60);
+
+        // Relay or a steeper (>20%) bitrate cut still demotes 60 -> 30 immediately.
+        for relay in [true, false] {
+            let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+            let mut fps = AdaptiveFps::new(120);
+            assert_eq!(sample_fps(&mut fps, &mut abr, 1), 60);
+            abr.set_quic_congestion_events(1);
+            if !relay {
+                abr.inner.current_mbps = 14.0;
+            }
+            fps.update(&abr, 2, relay, false);
+            assert_eq!(fps.ceiling(), 30);
+        }
+    }
+
+    #[test]
+    fn handshake_rtt_seeds_first_frame_fec_only_once() {
+        for (rtt, group) in [(56.0, 16), (0.5, 0)] {
+            let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+            for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+                abr.seed_initial_rtt_ms(invalid, 1);
+            }
+            abr.seed_initial_rtt_ms(rtt, 2);
+            abr.seed_initial_rtt_ms(10.0, 3);
+            assert_eq!(abr.last_valid_rtt_us, Some(2));
+            assert_eq!(abr.min_rtt_ms(), rtt);
+            assert_eq!(abr.poll_action(4, false).fec_group_size, group);
+        }
+    }
+
+    #[test]
+    fn feedback_rtt_wins_even_before_first_tick() {
+        let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        rtt_ack(&mut abr, 100_000, 1, 56_000);
+        abr.seed_initial_rtt_ms(0.5, 100_001);
+        assert_eq!(abr.last_valid_rtt_us, Some(100_000));
+        assert_eq!(abr.poll_action(100_002, false).fec_group_size, 16);
+        assert_eq!(abr.min_rtt_ms(), 56.0);
+    }
 
     #[test]
     fn adaptive_fps_requires_clean_feedback_per_rung_and_respects_relay() {
@@ -859,6 +1016,9 @@ mod tests {
         assert_eq!(fps.ceiling(), 60);
         abr.on_video_ack(1_620_000, 1, 33, 33, 0, 1, false, 1_615_000, 0);
         fps.update(&abr, 1_620_000, false, false);
+        assert_eq!(fps.ceiling(), 60);
+        abr.on_video_ack(1_625_000, 1, 34, 34, 0, 2, false, 1_620_000, 0);
+        fps.update(&abr, 1_625_000, false, false);
         assert_eq!(fps.ceiling(), 30);
         fps.update(&abr, 1_630_000, false, false);
         fps.update(&abr, 3_130_000, false, false);

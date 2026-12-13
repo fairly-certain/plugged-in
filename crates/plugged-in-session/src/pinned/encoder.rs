@@ -31,6 +31,76 @@ use crate::stress::StressController;
 use crate::telemetry;
 use crate::telemetry_hub::TelemetryHub;
 
+#[cfg(target_os = "linux")]
+use plugged_in_media::linux::{LinuxEncoderSource, LinuxVaapiHevcEncoder};
+#[cfg(target_os = "linux")]
+use plugged_in_media::{EncoderConfig, VideoCodec};
+
+#[cfg(target_os = "linux")]
+const LINUX_STARTUP: EncoderConfig = EncoderConfig {
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    target_bitrate_bps: 20_000_000,
+    codec: VideoCodec::Hevc,
+    pixel_format: PixelFormat::Nv12,
+    matrix: ColorMatrix::Bt709Full,
+    data_rate_limit_multiplier: None,
+};
+
+/// Owns an unused AppSrc pipeline. Cancellation and mismatches run the encoder's
+/// normal Drop, which stops the pipeline and joins its reader.
+#[cfg(target_os = "linux")]
+pub(super) struct PrewarmedHostEncoder<E = LinuxVaapiHevcEncoder>(E);
+
+#[cfg(target_os = "linux")]
+impl<E> PrewarmedHostEncoder<E> {
+    fn into_matching(
+        mut self,
+        cfg: EncoderConfig,
+        set_bitrate: impl FnOnce(&mut E, u32) -> Result<(), MediaError>,
+    ) -> Option<E> {
+        // AppSrc caps fix all three values, including the framerate.
+        if cfg.width != LINUX_STARTUP.width
+            || cfg.height != LINUX_STARTUP.height
+            || cfg.fps != LINUX_STARTUP.fps
+        {
+            return None;
+        }
+        if cfg.target_bitrate_bps != LINUX_STARTUP.target_bitrate_bps {
+            set_bitrate(&mut self.0, cfg.target_bitrate_bps / 1_000).ok()?;
+        }
+        Some(self.0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn prewarm_host_encoder(source: HostSourceMode) -> Option<PrewarmedHostEncoder> {
+    plugged_in_media::linux::prewarm_vaapi_encoder_plugins();
+    if source != HostSourceMode::Synthetic {
+        return None;
+    }
+    // Request PLAYING but submit no pixels. The first real frame remains the initial IDR.
+    LinuxVaapiHevcEncoder::new(LINUX_STARTUP, LinuxEncoderSource::AppSrcNv12)
+        .ok()
+        .map(PrewarmedHostEncoder)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) struct PrewarmedHostEncoder;
+// The shared startup owner explicitly drops its slot on cancellation. Other
+// platforms keep their warm encoder in the platform cache, outside this slot.
+#[cfg(not(target_os = "linux"))]
+impl Drop for PrewarmedHostEncoder {
+    fn drop(&mut self) {}
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn prewarm_host_encoder(_source: HostSourceMode) -> Option<PrewarmedHostEncoder> {
+    plugged_in_media::prewarm_platform_encoder_async();
+    None
+}
+
 /// Per-loop `CappedRecovery` + stress-sweep hooks shared by the macOS and Linux encoder loops.
 pub(super) struct EncoderWanHooks {
     clamp: Arc<RelayClampGovernor>,
@@ -693,15 +763,15 @@ pub(super) fn run_pinned_blocking_encoder(
 
     #[cfg(target_os = "linux")]
     {
-        use plugged_in_media::linux::{LinuxEncoderSource, LinuxVaapiHevcEncoder};
         use plugged_in_media::{
-            EncoderConfig, FastTestCardNv12Generator, VideoCodec,
-            generate_high_entropy_test_card_with_format,
+            FastTestCardNv12Generator, generate_high_entropy_test_card_with_format,
         };
         use plugged_in_platform::linux::{LinuxScreenCastSession, ScreenCastMode};
 
         // Linux cursor sampling always targets the default display.
         let _ = &active_display_id;
+        let mut prestarted_capture = prestarted_capture;
+        let mut prewarmed = None;
         let mut capture: Option<LinuxScreenCastSession> = None;
         let (width, height, enc_source) = if source != HostSourceMode::Synthetic {
             let mode = if source == HostSourceMode::Virtual {
@@ -735,7 +805,14 @@ pub(super) fn run_pinned_blocking_encoder(
             capture = Some(sc);
             (sw, sh, LinuxEncoderSource::PipeWire { fd, node_id })
         } else {
-            (1920, 1080, LinuxEncoderSource::AppSrcNv12)
+            prewarmed = prestarted_capture
+                .as_mut()
+                .and_then(|p| p.take_prewarmed_encoder());
+            (
+                LINUX_STARTUP.width,
+                LINUX_STARTUP.height,
+                LinuxEncoderSource::AppSrcNv12,
+            )
         };
 
         let clamped = clamp_negotiated_video_mode(
@@ -761,13 +838,15 @@ pub(super) fn run_pinned_blocking_encoder(
             height,
             fps,
             target_bitrate_bps: startup_kbps.saturating_mul(1_000),
-            codec: VideoCodec::Hevc,
-            pixel_format: PixelFormat::Nv12,
-            matrix: ColorMatrix::Bt709Full,
-            data_rate_limit_multiplier: None,
+            ..LINUX_STARTUP
         };
         let _ = vt_data_rate_limits_mode;
-        let mut encoder = LinuxVaapiHevcEncoder::new(enc_cfg, enc_source)
+        // An idle AppSrc cannot have output. A queued error or a closed reader
+        // means PLAYING failed asynchronously during the handshake.
+        let mut encoder = prewarmed
+            .filter(|warm| warm.0.recv_timeout(Duration::ZERO).is_none())
+            .and_then(|warm| warm.into_matching(enc_cfg, LinuxVaapiHevcEncoder::set_bitrate_kbps))
+            .map_or_else(|| LinuxVaapiHevcEncoder::new(enc_cfg, enc_source), Ok)
             .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
         let mut active_fps = fps.min(60);
         if is_pipewire {
@@ -1081,6 +1160,79 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{should_reconfigure_vaapi_vbr_bitrate, wait_frame_period_or_input_wake};
+
+    #[cfg(target_os = "linux")]
+    mod prewarm {
+        use super::super::{
+            EncoderConfig, HostSourceMode, LINUX_STARTUP, MediaError, PrewarmedHostEncoder,
+            prewarm_host_encoder,
+        };
+        use std::sync::Arc;
+
+        #[test]
+        fn matching_caps_reuse_and_apply_only_changed_bitrate() {
+            let warm = PrewarmedHostEncoder(20_000);
+            let unchanged = warm.into_matching(LINUX_STARTUP, |_, _| panic!("redundant update"));
+            assert_eq!(unchanged, Some(20_000));
+            let relay = EncoderConfig {
+                target_bitrate_bps: 1_500_000,
+                ..LINUX_STARTUP
+            };
+            let updated = PrewarmedHostEncoder(20_000).into_matching(relay, |rate, kbps| {
+                *rate = kbps;
+                Ok(())
+            });
+            assert_eq!(updated, Some(1_500));
+            assert!(
+                PrewarmedHostEncoder(())
+                    .into_matching(relay, |_, _| {
+                        Err(MediaError::Unavailable("update failed".into()))
+                    })
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn fixed_caps_mismatch_releases_pipeline_before_fallback() {
+            for (width, height, fps) in [(1280, 1080, 60), (1920, 720, 60), (1920, 1080, 120)] {
+                let owner = Arc::new(());
+                let warm = PrewarmedHostEncoder(Arc::clone(&owner));
+                let cfg = EncoderConfig {
+                    width,
+                    height,
+                    fps,
+                    ..LINUX_STARTUP
+                };
+                let fresh = warm
+                    .into_matching(cfg, |_, _| panic!("incompatible caps"))
+                    .unwrap_or_else(|| {
+                        assert_eq!(Arc::strong_count(&owner), 1);
+                        Arc::new(())
+                    });
+                assert!(!Arc::ptr_eq(&fresh, &owner));
+            }
+        }
+
+        #[test]
+        fn cancellation_releases_unused_pipeline() {
+            fn assert_send<T: Send + 'static>() {}
+            assert_send::<PrewarmedHostEncoder>();
+            let owner = Arc::new(());
+            drop(PrewarmedHostEncoder(Arc::clone(&owner)));
+            assert_eq!(Arc::strong_count(&owner), 1);
+        }
+
+        #[test]
+        fn startup_is_optional_on_headless_linux() {
+            assert!(prewarm_host_encoder(HostSourceMode::Display).is_none());
+            assert!(prewarm_host_encoder(HostSourceMode::Virtual).is_none());
+            let warm = prewarm_host_encoder(HostSourceMode::Synthetic);
+            if !std::path::Path::new("/dev/dri/renderD128").exists() {
+                assert!(warm.is_none());
+            }
+            drop(warm);
+        }
+    }
 
     #[test]
     fn high_refresh_negotiation_and_pacing() {

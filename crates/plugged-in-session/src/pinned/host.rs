@@ -1124,6 +1124,26 @@ async fn viewer_activity(control: Option<&impl TransportSession>, activity: &tok
     }
 }
 
+fn initial_abr_gate(
+    stream_generation: u64,
+    initial_kbps: u32,
+    max_kbps: u32,
+    media_session: &impl TransportSession,
+) -> GenerationFencedAbrGate {
+    let mut gate = GenerationFencedAbrGate::new(
+        stream_generation,
+        initial_kbps,
+        750,
+        max_kbps,
+        FirstPictureRecoveryConfig::default(),
+    );
+    let rtt = media_session.rtt();
+    if !rtt.is_zero() {
+        gate.on_path_switch(now_monotonic_us(), Some(rtt.as_secs_f64() * 1_000.0));
+    }
+    gate
+}
+
 type EncoderJob = Box<dyn FnOnce() + Send>;
 
 /// Own the worker across leg establishment. Only the release message contains
@@ -1173,6 +1193,7 @@ impl Drop for EncoderStartup {
 /// Never opens a virtual display or requests fresh capture consent.
 pub struct PrestartedMonitorCapture {
     worker: Option<EncoderStartup>,
+    prewarmed_encoder: Arc<std::sync::Mutex<Option<super::encoder::PrewarmedHostEncoder>>>,
     #[cfg(target_os = "linux")]
     owner: CursorOwner,
     #[cfg(target_os = "linux")]
@@ -1216,22 +1237,33 @@ impl PrestartedMonitorCapture {
                 return None;
             }
         }
-        let worker = EncoderStartup::start(|| {
-            // Initialise GStreamer, probe VA and parse the NULL-state encoder
-            // pipeline. Negotiated dimensions and relay limits arrive at release.
-            #[cfg(target_os = "linux")]
-            plugged_in_media::linux::prewarm_vaapi_encoder_plugins();
-            #[cfg(not(target_os = "linux"))]
-            plugged_in_media::prewarm_platform_encoder_async();
+        let prewarmed_encoder = Arc::new(std::sync::Mutex::new(None));
+        let slot = Arc::clone(&prewarmed_encoder);
+        let worker = EncoderStartup::start(move || {
+            if let Some(enc) = super::encoder::prewarm_host_encoder(source) {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(enc);
+            }
         })
         .ok();
         Some(Self {
             worker,
+            prewarmed_encoder,
             #[cfg(target_os = "linux")]
             owner,
             #[cfg(target_os = "linux")]
             pending,
         })
+    }
+
+    pub(super) fn take_prewarmed_encoder(
+        &mut self,
+    ) -> Option<super::encoder::PrewarmedHostEncoder> {
+        self.prewarmed_encoder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     #[cfg(target_os = "linux")]
@@ -1249,6 +1281,8 @@ impl PrestartedMonitorCapture {
 
 impl Drop for PrestartedMonitorCapture {
     fn drop(&mut self) {
+        drop(self.worker.take());
+        drop(self.take_prewarmed_encoder());
         #[cfg(target_os = "linux")]
         if let Some(pending) = self.pending.take() {
             pending.cancel();
@@ -1318,10 +1352,11 @@ async fn run_streamer(
     #[cfg(target_os = "linux")]
     let prestarted_capture = prestarted_capture
         .filter(|p| {
-            source == HostSourceMode::Display
-                && p.pending.is_some()
-                && !cursor.external
-                && p.matches_owner(cursor.requested)
+            (source == HostSourceMode::Synthetic && p.pending.is_none())
+                || (source == HostSourceMode::Display
+                    && p.pending.is_some()
+                    && !cursor.external
+                    && p.matches_owner(cursor.requested))
         })
         .or_else(|| {
             if source == HostSourceMode::Display {
@@ -1331,6 +1366,7 @@ async fn run_streamer(
                 )
                 .map(|pending| PrestartedMonitorCapture {
                     worker: None,
+                    prewarmed_encoder: Arc::new(std::sync::Mutex::new(None)),
                     owner: cursor.requested,
                     pending: Some(pending),
                 })
@@ -1388,13 +1424,8 @@ async fn run_streamer(
                 max_fps: 60,
                 ..ReceiverVideoCapability::default()
             });
-    let abr = Arc::new(std::sync::Mutex::new(GenerationFencedAbrGate::new(
-        stream_generation,
-        initial_kbps,
-        750,
-        max_kbps,
-        FirstPictureRecoveryConfig::default(),
-    )));
+    let gate = initial_abr_gate(stream_generation, initial_kbps, max_kbps, &media_session);
+    let abr = Arc::new(std::sync::Mutex::new(gate));
     stats.bitrate_kbps.store(initial_kbps, Ordering::Release);
 
     let (internal_shutdown_tx, internal_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1746,20 +1777,6 @@ async fn run_streamer(
         return Ok(());
     }
 
-    // Platform-agnostic `PICR` cursor sender over the `VO` control session (single owner).
-    let cursor_task = {
-        let cur_session = control_session.clone();
-        let cur_stop = Arc::clone(&stop_flag);
-        let cur_shutdown_rx = internal_shutdown_rx.clone();
-        spawn_cursor_sender(
-            cursor.clone(),
-            Arc::clone(&active_display_id),
-            wire_gen,
-            move |pkt| cur_session.send_raw_datagram(pkt).is_ok(),
-            move || cur_stop.load(Ordering::Relaxed) || *cur_shutdown_rx.borrow(),
-        )
-    };
-
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(EncodedFrame, usize, u64)>(2);
     let (err_tx, mut err_rx) = tokio::sync::oneshot::channel::<String>();
 
@@ -1813,12 +1830,25 @@ async fn run_streamer(
             media_session.close();
             control_session.close();
             media_rx_task.abort();
-            stop_cursor_task(cursor_task).await;
             power.finish(None);
             return Err(format!(
                 "failed to spawn plugged-in-screen-host thread: {e}"
             ));
         }
+    };
+
+    // Platform-agnostic `PICR` cursor sender over the `VO` control session (single owner).
+    let cursor_task = {
+        let cur_session = control_session.clone();
+        let cur_stop = Arc::clone(&stop_flag);
+        let cur_shutdown_rx = internal_shutdown_rx.clone();
+        spawn_cursor_sender(
+            cursor.clone(),
+            Arc::clone(&active_display_id),
+            wire_gen,
+            move |pkt| cur_session.send_raw_datagram(pkt).is_ok(),
+            move || cur_stop.load(Ordering::Relaxed) || *cur_shutdown_rx.borrow(),
+        )
     };
 
     // Concurrent low-priority bulk workload on `VO`, started only after viewer activity.
@@ -2099,6 +2129,18 @@ mod recovery_tests {
     use plugged_in_transport::{NetProfile, SimSession};
 
     #[test]
+    fn media_handshake_protects_first_wan_idr_only() {
+        let (media, _peer) = SimSession::pair(NetProfile::LAN_CLEAN, 2);
+        for (rtt_us, group) in [(56_000, 16), (500, 0)] {
+            media.set_rtt_override(Some(Duration::from_micros(rtt_us)));
+            let mut gate = initial_abr_gate(1, 20_000, 35_000, &media);
+            let action = gate.poll_action(now_monotonic_us(), false);
+            assert!(action.force_keyframe);
+            assert_eq!(action.fec_group_size, group);
+        }
+    }
+
+    #[test]
     fn feedback_tracks_media_congestion_independently_of_control() {
         let (control, _vo) = SimSession::pair(NetProfile::LAN_CLEAN, 1);
         let (media, _vi) = SimSession::pair(NetProfile::LAN_CLEAN, 2);
@@ -2168,6 +2210,7 @@ mod startup_tests {
         // Observe the actual worker return, independently of its Drop impl.
         let mut handle = PrestartedMonitorCapture {
             worker: Some(worker),
+            prewarmed_encoder: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
             owner: CursorOwner::PicrOverlay,
             #[cfg(target_os = "linux")]
