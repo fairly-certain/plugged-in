@@ -7,6 +7,7 @@
 //! MAGIC_BIND: [b"BIND" (4B) | version (1B = 2) | leg_role (1B: 1=Control, 2=Media)
 //!              | sid_len (u16 LE) | session_id UTF-8 | token (32B lowercase hex)]
 //! MAGIC_BOK : [b"BOK!" (4B) | leg_role (1B)]
+//! Optional VO uni-stream alongside BIND: VideoReady(0, 0, 0, 0, false)
 //! ```
 //!
 //! The listener verifies the exact `session_id`, the `leg_role`, and the 32-byte token in
@@ -15,13 +16,16 @@
 //! datagram that is not a valid `MAGIC_BIND` close the session immediately.
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use plugged_in_protocol::{SESSION_BINDING_TOKEN_HEX_LEN, is_valid_session_binding_token};
+use plugged_in_protocol::{
+    ControlMessage, SESSION_BINDING_TOKEN_HEX_LEN, is_valid_session_binding_token,
+};
 use plugged_in_transport::TransportSession;
 
 /// Binding proof datagram magic (dialer → listener).
@@ -424,6 +428,67 @@ pub(crate) fn absorb_post_bind_datagram<S: TransportSession>(
     is_bok_frame(dgram)
 }
 
+// Every byte of v2 BIND is validated by old listeners. Even a single extra bit
+// closes the connection. Carry the optional flag alongside the unchanged proof
+// on VO's reliable stream, which old pinned hosts leave unread. Generation zero
+// and zero geometry mean the sink is armed before any stream exists.
+pub(crate) const BIND_VIEWER_READY: ControlMessage = ControlMessage::VideoReady {
+    stream_gen: 0,
+    warmed_frame_id: 0,
+    width: 0,
+    height: 0,
+    zero_copy: false,
+};
+
+pub(crate) async fn receive_bind_ready(session: &impl TransportSession) {
+    if !matches!(session.recv_control().await, Ok(msg) if msg == BIND_VIEWER_READY) {
+        // Missing/unknown extensions never release the legacy activity gate.
+        std::future::pending::<()>().await;
+    }
+}
+
+// BOK is unreliable. The host may already have sent the first IDR when
+// both copies are lost. Preserve early data until *both* proofs succeed.
+#[derive(Default)]
+pub(crate) struct EarlyViewerData {
+    pub control: VecDeque<Bytes>,
+    pub media: VecDeque<Bytes>,
+}
+
+impl EarlyViewerData {
+    fn push(&mut self, role: BindLegRole, data: Bytes) {
+        match role {
+            BindLegRole::Control
+                if data.starts_with(&crate::MAGIC_VCFG) && self.control.len() < 4 =>
+            {
+                self.control.push_back(data)
+            }
+            BindLegRole::Media
+                if data.starts_with(&plugged_in_media::VIDEO_SLICE_MAGIC)
+                    && self.media.len() < 1024 =>
+            {
+                self.media.push_back(data)
+            }
+            _ => {}
+        }
+    }
+}
+
+tokio::task_local! {
+    // Scope the opt-in to the pinned viewer's joined dial futures. Generic
+    // dialers, host dialers and unrelated sessions never advertise readiness.
+    static VIEWER_BIND: std::cell::RefCell<EarlyViewerData>;
+}
+
+pub(crate) async fn with_viewer_ready<T>(dial: impl Future<Output = T>) -> (T, EarlyViewerData) {
+    VIEWER_BIND
+        .scope(Default::default(), async {
+            let result = dial.await;
+            (result, VIEWER_BIND.with(std::cell::RefCell::take))
+        })
+        .await
+}
+
 /// Dialer side: send `MAGIC_BIND` immediately and retransmit every 40 ms until the matching
 /// `MAGIC_BOK` for `leg_role` arrives.
 ///
@@ -444,7 +509,15 @@ pub async fn send_bind_proof<S: TransportSession>(
     };
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
-    let mut retransmit = tokio::time::interval(BIND_RETRANSMIT_INTERVAL);
+    // Send before polling receive, even if a busy peer has already queued data.
+    let _ = session.send_raw_datagram(frame.clone());
+    let mut viewer_ready = leg_role == BindLegRole::Control && VIEWER_BIND.try_with(|_| ()).is_ok();
+    let ready = async { session.send_control(&BIND_VIEWER_READY).await };
+    tokio::pin!(ready);
+    let mut retransmit = tokio::time::interval_at(
+        tokio::time::Instant::now() + BIND_RETRANSMIT_INTERVAL,
+        BIND_RETRANSMIT_INTERVAL,
+    );
     retransmit.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -453,20 +526,23 @@ pub async fn send_bind_proof<S: TransportSession>(
                 session.close();
                 return Err(format!("{leg_role} bind proof timed out after {timeout:?}"));
             }
-            res = session.recv_raw_datagram() => match res {
-                Ok(d) if is_bok_for(&d, leg_role) => return Ok(()),
-                Ok(_) => {}
-                Err(e) => {
-                    session.close();
-                    return Err(format!("{leg_role} leg closed during bind proof: {e}"));
-                }
-            },
+            _ = &mut ready, if viewer_ready => viewer_ready = false,
             _ = retransmit.tick() => {
                 if session.is_closed() {
                     return Err(format!("{leg_role} leg closed during bind proof"));
                 }
                 let _ = session.send_raw_datagram(frame.clone());
             }
+            res = session.recv_raw_datagram() => match res {
+                Ok(d) if is_bok_for(&d, leg_role) => return Ok(()),
+                Ok(d) => {
+                    let _ = VIEWER_BIND.try_with(|data| data.borrow_mut().push(leg_role, d));
+                }
+                Err(e) => {
+                    session.close();
+                    return Err(format!("{leg_role} leg closed during bind proof: {e}"));
+                }
+            },
         }
     }
 }
@@ -642,6 +718,55 @@ mod tests {
         let bok = encode_bok_frame(BindLegRole::Control);
         assert!(is_bok_for(&bok, BindLegRole::Control));
         assert!(!is_bok_for(&bok, BindLegRole::Media));
+    }
+
+    #[test]
+    fn ready_extension_keeps_v2_exact_and_rejects_bad_flags() {
+        let proof = encode_bind_frame(SID, BindLegRole::Control, &token()).unwrap();
+        let ready = BIND_VIEWER_READY.to_bytes().unwrap();
+        assert_eq!(
+            ControlMessage::from_bytes(&ready).unwrap(),
+            BIND_VIEWER_READY
+        );
+        for end in 0..ready.len() {
+            assert!(ControlMessage::from_bytes(&ready[..end]).is_err());
+        }
+        let mut corrupt = proof.to_vec();
+        corrupt[5] |= 0x80;
+        assert_eq!(decode_bind_frame(&corrupt), Err(BindError::Malformed));
+        let mut oversized = proof.to_vec();
+        oversized.extend_from_slice(&ready);
+        assert_eq!(decode_bind_frame(&oversized), Err(BindError::Malformed));
+    }
+
+    #[tokio::test]
+    async fn media_before_bok_survives_until_both_proofs_complete() {
+        let (dialer, listener) = SimSession::pair(NetProfile::LAN_CLEAN, 123);
+        let tok = token();
+        let slice = Bytes::from_static(b"PIVD-first-idr");
+        let ((result, early), ()) = tokio::join!(
+            with_viewer_ready(send_bind_proof(
+                &dialer,
+                SID,
+                BindLegRole::Media,
+                &tok,
+                Duration::from_secs(2)
+            )),
+            async {
+                let proof = listener.recv_raw_datagram().await.unwrap();
+                assert_eq!(
+                    proof,
+                    encode_bind_frame(SID, BindLegRole::Media, &tok).unwrap()
+                );
+                listener.send_raw_datagram(slice.clone()).unwrap();
+                listener
+                    .send_raw_datagram(encode_bok_frame(BindLegRole::Media))
+                    .unwrap();
+            }
+        );
+        result.unwrap();
+        assert_eq!(early.media.front(), Some(&slice));
+        assert!(early.control.is_empty());
     }
 
     #[test]

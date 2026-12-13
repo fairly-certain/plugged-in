@@ -1111,13 +1111,68 @@ async fn rebind_host_endpoints(
     }
 }
 
-/// Opaque RAII handle for a persisted Linux Wayland `Monitor` `ScreenCast` setup overlapped with
-/// QUIC handshake / `CLKP` (`W3-03`).
-///
-/// Only starts on Linux when `source == HostSourceMode::Display` AND a persisted restore token
-/// already exists on disk (never prompts on tokenless hosts and never starts for `Virtual`).
-/// On non-Linux platforms this is a zero-sized no-op.
+// A single waiter consumes a per-session permit, including CLKP arriving
+// before this future is polled. Never infer readiness from cumulative stats.
+async fn viewer_activity(control: Option<&impl TransportSession>, activity: &tokio::sync::Notify) {
+    if let Some(session) = control {
+        tokio::select! {
+            () = crate::binding::receive_bind_ready(session) => {}
+            () = activity.notified() => {}
+        }
+    } else {
+        activity.notified().await;
+    }
+}
+
+type EncoderJob = Box<dyn FnOnce() + Send>;
+
+/// Own the worker across leg establishment. Only the release message contains
+/// the session, source and frame sender. Closing the channel cancels startup.
+struct EncoderStartup {
+    release: Option<std::sync::mpsc::Sender<EncoderJob>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EncoderStartup {
+    fn start(prepare: impl FnOnce() + Send + 'static) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<EncoderJob>();
+        let thread = std::thread::Builder::new()
+            .name("plugged-in-screen-host".into())
+            .spawn(move || {
+                prepare();
+                if let Ok(run) = rx.recv() {
+                    run();
+                }
+            })?;
+        Ok(Self {
+            release: Some(tx),
+            thread: Some(thread),
+        })
+    }
+
+    fn release(mut self, job: EncoderJob) -> std::io::Result<std::thread::JoinHandle<()>> {
+        self.release
+            .take()
+            .expect("unreleased worker")
+            .send(job)
+            .map_err(|_| std::io::Error::other("encoder preparation failed"))?;
+        Ok(self.thread.take().expect("unreleased worker"))
+    }
+}
+
+impl Drop for EncoderStartup {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Pre-bind worker for synthetic sources or persisted Linux monitor capture.
+/// Never opens a virtual display or requests fresh capture consent.
 pub struct PrestartedMonitorCapture {
+    worker: Option<EncoderStartup>,
     #[cfg(target_os = "linux")]
     owner: CursorOwner,
     #[cfg(target_os = "linux")]
@@ -1141,27 +1196,42 @@ impl fmt::Debug for PrestartedMonitorCapture {
 }
 
 impl PrestartedMonitorCapture {
-    /// Start persisted `Monitor` `ScreenCast` setup in the background when eligible.
+    /// Prepare a capture-free encoder worker and, when eligible, restore a monitor.
     #[must_use]
     pub fn try_start(source: HostSourceMode, cursor_owner: Option<CursorOwner>) -> Option<Self> {
         #[cfg(target_os = "linux")]
-        {
-            if source != HostSourceMode::Display {
-                return None;
-            }
-            let owner = cursor_owner.unwrap_or(CursorOwner::PicrOverlay);
-            let pending =
-                plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(owner, false)?;
-            Some(Self {
-                owner,
-                pending: Some(pending),
-            })
-        }
+        let owner = cursor_owner.unwrap_or(CursorOwner::PicrOverlay);
+        #[cfg(target_os = "linux")]
+        let pending = match source {
+            HostSourceMode::Synthetic => None,
+            HostSourceMode::Display => Some(
+                plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(owner, false)?,
+            ),
+            _ => return None,
+        };
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (source, cursor_owner);
-            None
+            let _ = cursor_owner;
+            if source != HostSourceMode::Synthetic {
+                return None;
+            }
         }
+        let worker = EncoderStartup::start(|| {
+            // Initialise GStreamer, probe VA and parse the NULL-state encoder
+            // pipeline. Negotiated dimensions and relay limits arrive at release.
+            #[cfg(target_os = "linux")]
+            plugged_in_media::linux::prewarm_vaapi_encoder_plugins();
+            #[cfg(not(target_os = "linux"))]
+            plugged_in_media::prewarm_platform_encoder_async();
+        })
+        .ok();
+        Some(Self {
+            worker,
+            #[cfg(target_os = "linux")]
+            owner,
+            #[cfg(target_os = "linux")]
+            pending,
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -1241,12 +1311,15 @@ async fn run_streamer(
     }
 
     let source = cfg.source;
+    let mut prestarted_capture = prestarted_capture;
+    let worker = prestarted_capture.as_mut().and_then(|p| p.worker.take());
     // Overlap persisted Linux `Monitor` ScreenCast setup with `CLKP` / `first_viewer_activity`
     // (keep `Virtual` and tokenless `Monitor` strictly gated on `first_viewer_activity`).
     #[cfg(target_os = "linux")]
     let prestarted_capture = prestarted_capture
         .filter(|p| {
             source == HostSourceMode::Display
+                && p.pending.is_some()
                 && !cursor.external
                 && p.matches_owner(cursor.requested)
         })
@@ -1257,6 +1330,7 @@ async fn run_streamer(
                     cursor.external,
                 )
                 .map(|pending| PrestartedMonitorCapture {
+                    worker: None,
                     owner: cursor.requested,
                     pending: Some(pending),
                 })
@@ -1308,7 +1382,12 @@ async fn run_streamer(
         .map_or(35_000, |k| k.clamp(750, 120_000));
     let high_entropy_synthetic = cfg.high_entropy_synthetic;
     let vt_data_rate_limits_mode = cfg.vt_data_rate_limits_mode;
-    let receiver_video_capability = cfg.receiver_video_capability.unwrap_or_default();
+    let receiver_video_capability =
+        cfg.receiver_video_capability
+            .unwrap_or_else(|| ReceiverVideoCapability {
+                max_fps: 60,
+                ..ReceiverVideoCapability::default()
+            });
     let abr = Arc::new(std::sync::Mutex::new(GenerationFencedAbrGate::new(
         stream_generation,
         initial_kbps,
@@ -1493,7 +1572,7 @@ async fn run_streamer(
                 ctrl_stats
                     .control_packets_rx
                     .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_waiters();
+                ctrl_first_rx.notify_one();
                 if let Some(ref mut guard) = input_guard {
                     guard.key_state.on_keepalive(rx_us);
                 }
@@ -1506,7 +1585,7 @@ async fn run_streamer(
                 ctrl_stats
                     .control_packets_rx
                     .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_waiters();
+                ctrl_first_rx.notify_one();
                 if let Some(ref mut guard) = input_guard {
                     guard.key_state.on_keepalive(rx_us);
                 }
@@ -1515,7 +1594,7 @@ async fn run_streamer(
                 ctrl_stats
                     .control_packets_rx
                     .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_waiters();
+                ctrl_first_rx.notify_one();
                 if let Some(ref mut guard) = input_guard {
                     guard.key_state.on_keepalive(rx_us);
                 }
@@ -1529,7 +1608,7 @@ async fn run_streamer(
                 ctrl_stats
                     .control_packets_rx
                     .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_waiters();
+                ctrl_first_rx.notify_one();
                 if let Some(ref mut guard) = input_guard {
                     guard.key_state.on_keepalive(rx_us);
                 }
@@ -1574,7 +1653,7 @@ async fn run_streamer(
                 ctrl_stats
                     .control_packets_rx
                     .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_waiters();
+                ctrl_first_rx.notify_one();
                 if let Some(ref mut guard) = input_guard {
                     guard.key_state.on_keepalive(rx_us);
                     if !order.accept(&ev) {
@@ -1639,38 +1718,32 @@ async fn run_streamer(
         drop(input_guard);
     });
 
-    // Gate encoder/virtual-display creation on the first viewer control datagram so idle or
-    // abandoned bound sessions never create/destroy a virtual display or spin capture.
-    if stats.control_packets_rx() == 0 {
-        let notified = first_viewer_activity.notified();
-        tokio::pin!(notified);
-        if stats.control_packets_rx() == 0 {
-            let mut gate_sleep_ack = None;
-            let active = tokio::select! {
-                biased;
-                changed = cfg.shutdown.changed() => {
-                    let _ = changed;
-                    false
-                }
-                ack = power.next_will_sleep() => {
-                    gate_sleep_ack = Some(ack);
-                    false
-                }
-                () = control_session.closed() => false,
-                () = media_session.closed() => false,
-                () = notified => true,
-            };
-            if !active {
-                drop(prestarted_capture);
-                stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
-                stop_flag.store(true, Ordering::SeqCst);
-                media_session.close();
-                control_session.close();
-                media_rx_task.abort();
-                power.finish(gate_sleep_ack);
-                return Ok(());
-            }
+    // Both legs have already authenticated. Only now consume the optional
+    // reliable VO bind extension. Legacy viewers still wake via CLKP et al.
+    let mut gate_sleep_ack = None;
+    let active = tokio::select! {
+        biased;
+        changed = cfg.shutdown.changed() => {
+            let _ = changed;
+            false
         }
+        ack = power.next_will_sleep() => {
+            gate_sleep_ack = Some(ack);
+            false
+        }
+        () = control_session.closed() => false,
+        () = media_session.closed() => false,
+        () = viewer_activity(control_session.as_quinn(), &first_viewer_activity) => true,
+    };
+    if !active {
+        drop(prestarted_capture);
+        stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
+        stop_flag.store(true, Ordering::SeqCst);
+        media_session.close();
+        control_session.close();
+        media_rx_task.abort();
+        power.finish(gate_sleep_ack);
+        return Ok(());
     }
 
     // Platform-agnostic `PICR` cursor sender over the `VO` control session (single owner).
@@ -1702,32 +1775,37 @@ async fn run_streamer(
     let enc_wan_hooks =
         super::encoder::EncoderWanHooks::new(Arc::clone(&relay_clamp), Arc::clone(&stress));
 
-    let enc_thread = match std::thread::Builder::new()
-        .name("plugged-in-screen-host".into())
-        .spawn(move || {
-            if let Err(err) = run_pinned_blocking_encoder(
-                source,
-                frame_tx,
-                enc_abr,
-                enc_input_seq,
-                enc_input_wake,
-                enc_tele,
-                enc_stop,
-                enc_stats,
-                enc_display_id,
-                enc_cursor,
-                enc_bulk_feed,
-                initial_kbps,
-                high_entropy_synthetic,
-                vt_data_rate_limits_mode,
-                receiver_video_capability,
-                prestarted_capture,
-                enc_wan_hooks,
-                renderer,
-            ) {
-                let _ = err_tx.send(err);
-            }
-        }) {
+    let run_encoder = move || {
+        if let Err(err) = run_pinned_blocking_encoder(
+            source,
+            frame_tx,
+            enc_abr,
+            enc_input_seq,
+            enc_input_wake,
+            enc_tele,
+            enc_stop,
+            enc_stats,
+            enc_display_id,
+            enc_cursor,
+            enc_bulk_feed,
+            initial_kbps,
+            high_entropy_synthetic,
+            vt_data_rate_limits_mode,
+            receiver_video_capability,
+            prestarted_capture,
+            enc_wan_hooks,
+            renderer,
+        ) {
+            let _ = err_tx.send(err);
+        }
+    };
+    let spawned = match worker {
+        Some(worker) => worker.release(Box::new(run_encoder)),
+        None => std::thread::Builder::new()
+            .name("plugged-in-screen-host".into())
+            .spawn(run_encoder),
+    };
+    let enc_thread = match spawned {
         Ok(t) => t,
         Err(e) => {
             stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
@@ -2070,5 +2148,95 @@ mod recovery_tests {
         )
         .await
         .expect("mask lift must not wait for the 100 ms fallback");
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use crate::binding::{
+        BindLegRole, SingleUseBindSlot, send_bind_proof, verify_incoming_bind, with_viewer_ready,
+    };
+    use plugged_in_transport::{NetProfile, SimSession};
+
+    #[test]
+    fn cancelled_preparation_joins_without_running_encoder() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = EncoderStartup::start(move || tx.send(()).unwrap()).unwrap();
+        rx.recv().unwrap();
+        // Simulate the pre-bind owner dropping its handle on a failed proof.
+        // Observe the actual worker return, independently of its Drop impl.
+        let mut handle = PrestartedMonitorCapture {
+            worker: Some(worker),
+            #[cfg(target_os = "linux")]
+            owner: CursorOwner::PicrOverlay,
+            #[cfg(target_os = "linux")]
+            pending: None,
+        };
+        let thread = handle.worker.as_mut().unwrap().thread.take().unwrap();
+        drop(handle);
+        thread.join().unwrap();
+        assert!(PrestartedMonitorCapture::try_start(HostSourceMode::Virtual, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn only_bound_ready_viewer_releases_encoder_without_clkp() {
+        let (viewer, host) = SimSession::pair(NetProfile::LAN_CLEAN, 71);
+        let (media_viewer, media_host) = SimSession::pair(NetProfile::LAN_CLEAN, 72);
+        let token = "0123456789abcdef0123456789abcdef";
+        let slot = SingleUseBindSlot::new("screen", token).unwrap();
+        let timeout = Duration::from_secs(2);
+        let worker = EncoderStartup::start(|| {}).unwrap();
+        let (frames, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let activity = tokio::sync::Notify::new();
+        let ((proof, _), verified) = tokio::join!(
+            with_viewer_ready(send_bind_proof(
+                &viewer,
+                "screen",
+                BindLegRole::Control,
+                token,
+                timeout
+            )),
+            verify_incoming_bind(&host, BindLegRole::Control, &slot, timeout),
+        );
+        proof.unwrap();
+        verified.unwrap();
+        assert!(!slot.is_consumed(BindLegRole::Media));
+        assert!(rx.try_recv().is_err());
+        let (proof, verified) = tokio::join!(
+            send_bind_proof(&media_viewer, "screen", BindLegRole::Media, token, timeout),
+            verify_incoming_bind(&media_host, BindLegRole::Media, &slot, timeout),
+        );
+        proof.unwrap();
+        verified.unwrap();
+        tokio::select! {
+            biased;
+            () = viewer_activity(Some(&host), &activity) => {}
+            () = std::future::ready(()) => panic!("ready bind waited for CLKP"),
+        }
+        worker
+            .release(Box::new(move || frames.send(1).unwrap()))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(rx.try_recv(), Ok(1));
+
+        // A separate v2 peer never sends the readiness extension.
+        let (legacy, host) = SimSession::pair(NetProfile::LAN_CLEAN, 73);
+        let slot = SingleUseBindSlot::new("legacy", token).unwrap();
+        let (proof, verified) = tokio::join!(
+            send_bind_proof(&legacy, "legacy", BindLegRole::Control, token, timeout),
+            verify_incoming_bind(&host, BindLegRole::Control, &slot, timeout),
+        );
+        proof.unwrap();
+        verified.unwrap();
+        tokio::select! {
+            biased;
+            () = viewer_activity(Some(&host), &activity) => panic!("legacy gate bypassed"),
+            () = std::future::ready(()) => {}
+        }
+        // CLKP can arrive before the first poll of the activity waiter.
+        activity.notify_one();
+        viewer_activity(Some(&host), &activity).await;
     }
 }

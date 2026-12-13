@@ -9,35 +9,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use plugged_in_media::{
-    CursorDatagram, CursorDatagramFilter, DecoderFactory, EncodedFrame,
-    FrameReassembler, NativeDecoderFactory, PixelFormat, ReassemblerDropReason, VideoDecoder,
-    now_monotonic_us,
+    CursorDatagram, CursorDatagramFilter, DecoderFactory, EncodedFrame, FrameReassembler,
+    NativeDecoderFactory, PixelFormat, ReassemblerDropReason, VideoDecoder, now_monotonic_us,
 };
 use plugged_in_platform::{
     BufferProfile, DisplaySleepAssertionGuard, LatencyCriticalGuard, NetworkCoordinator,
     PowerCoordinator, PowerEvent, PowerListenerGuard, SleepAck, TrafficClass,
 };
 use plugged_in_protocol::{
-    CandidateAddr, CandidateKind, ControlMessage, InputEvent, InputKind, PinScheme, ScreenDialDirection,
-    ScreenPermission, ViewerSessionGrant, is_valid_session_binding_token,
+    CandidateAddr, CandidateKind, ControlMessage, InputEvent, InputKind, PinScheme,
+    ScreenDialDirection, ScreenPermission, ViewerSessionGrant, is_valid_session_binding_token,
 };
 use plugged_in_transport::{
-    LateArmedPinHandle, NodeId, PathKind, QuicPeer, RebindCoordinator, RebindEvent,
-    SessionRole, TransportError, TransportSession, expand_dial_candidates,
-    normalize_wire_candidate_addr,
+    LateArmedPinHandle, NodeId, PathKind, QuicPeer, RebindCoordinator, RebindEvent, SessionRole,
+    TransportError, TransportSession, expand_dial_candidates, normalize_wire_candidate_addr,
 };
 
 use super::legs::local_scope_ids_for;
-use crate::leg_pair::LegSession;
 use super::{
     PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE, accept_pinned_leg,
     dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, hex_lower,
     send_pinned_input_datagram, send_pinned_release_all,
 };
-use crate::binding::{BindLegRole, SingleUseBindSlot, absorb_post_bind_datagram};
+use crate::binding::{
+    BindLegRole, EarlyViewerData, SingleUseBindSlot, absorb_post_bind_datagram, with_viewer_ready,
+};
 use crate::config::{
     CursorUpdate, ScreenShareHost, SessionLinkStatus, SessionStats, SessionTransportKind,
 };
+use crate::leg_pair::LegSession;
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints, rebind_notice};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::viewer::maybe_send_vack;
@@ -235,7 +235,8 @@ async fn receive_bulk_workload(
 static SYNC_VIEWER_QUIC_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> =
     OnceLock::new();
 
-fn ensure_quic_bind_runtime_guard() -> Result<Option<tokio::runtime::EnterGuard<'static>>, TransportError> {
+fn ensure_quic_bind_runtime_guard()
+-> Result<Option<tokio::runtime::EnterGuard<'static>>, TransportError> {
     if tokio::runtime::Handle::try_current().is_ok() {
         return Ok(None);
     }
@@ -815,9 +816,10 @@ impl PinnedViewerHandle {
     /// `Unavailable` before connect), so it reflects the actual video transport.
     #[must_use]
     pub fn carrier_tier(&self) -> plugged_in_protocol::CarrierTier {
-        self.direct_input
-            .live_telemetry_leg()
-            .map_or(plugged_in_protocol::CarrierTier::Unavailable, LegSession::carrier_tier)
+        self.direct_input.live_telemetry_leg().map_or(
+            plugged_in_protocol::CarrierTier::Unavailable,
+            LegSession::carrier_tier,
+        )
     }
 
     /// Canonical 6-state network path of the established `VI` media leg (falling back to `VO`).
@@ -825,7 +827,9 @@ impl PinnedViewerHandle {
     pub fn network_path(&self) -> plugged_in_protocol::NetworkPath {
         self.direct_input
             .live_telemetry_leg()
-            .map_or(plugged_in_protocol::NetworkPath::Unavailable, |c| c.network_path())
+            .map_or(plugged_in_protocol::NetworkPath::Unavailable, |c| {
+                c.network_path()
+            })
     }
 
     /// Mobile network transition (`NWPathMonitor` / `ConnectivityManager`): rebind both
@@ -919,6 +923,7 @@ pub fn spawn_pinned_viewer(
 }
 
 struct EstablishedLegs {
+    early: EarlyViewerData,
     control: LegSession,
     media: LegSession,
     label_addr: SocketAddr,
@@ -967,30 +972,39 @@ async fn establish_three_tier(
         relay_auth_token: IrohRelayAuthToken::from_option(block.admission_token.as_deref()),
         ..IrohDualRigConfig::default()
     });
-    let quinn = (!cfg.control_candidates.is_empty() && !cfg.media_candidates.is_empty()).then(|| {
-        crate::three_tier::QuinnTierDial {
-            control_peer,
-            media_peer,
-            control_candidates: &cfg.control_candidates,
-            media_candidates: &cfg.media_candidates,
-            expected_control: cfg.expected_host_control,
-            expected_media: cfg.expected_host_media,
-            local_scope_ids: scope_ids,
-        }
-    });
-    let (pair, iroh_rig) = crate::three_tier::dial_with_iroh_prep(
+    let quinn =
+        (!cfg.control_candidates.is_empty() && !cfg.media_candidates.is_empty()).then(|| {
+            crate::three_tier::QuinnTierDial {
+                control_peer,
+                media_peer,
+                control_candidates: &cfg.control_candidates,
+                media_candidates: &cfg.media_candidates,
+                expected_control: cfg.expected_host_control,
+                expected_media: cfg.expected_host_media,
+                local_scope_ids: scope_ids,
+            }
+        });
+    let (result, early) = with_viewer_ready(crate::three_tier::dial_with_iroh_prep(
         quinn,
         prepare,
         ticket,
         &cfg.session_id,
         &cfg.session_binding_token,
         PINNED_VIEWER_DIAL_DEADLINE,
-    )
-    .await?;
+    ))
+    .await;
+    let (pair, iroh_rig) = result?;
+    // Never replay bytes from a losing QUIC attempt into an iroh session.
+    let early = if pair.is_iroh() {
+        EarlyViewerData::default()
+    } else {
+        early
+    };
     let carrier = pair.carrier_tier();
     let (control, media) = pair.into_legs(crate::stress::StressController::global());
     let label_addr = control.remote_addr();
     Ok(EstablishedLegs {
+        early,
         control,
         media,
         label_addr,
@@ -1029,32 +1043,40 @@ async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, Str
                 return establish_three_tier(cfg, block, control_peer, media_peer, &scope_ids)
                     .await;
             }
-            let ((control, ctrl_addr, ctrl_path), (media, _, _)) = tokio::try_join!(
-                dial_pinned_leg_with_scope_ids(
-                    control_peer,
-                    &cfg.control_candidates,
-                    SessionRole::Input,
-                    cfg.expected_host_control,
-                    sid,
-                    BindLegRole::Control,
-                    token,
-                    PINNED_VIEWER_DIAL_DEADLINE,
-                    &scope_ids,
-                ),
-                dial_pinned_leg_with_scope_ids(
-                    media_peer,
-                    &cfg.media_candidates,
-                    SessionRole::Media,
-                    cfg.expected_host_media,
-                    sid,
-                    BindLegRole::Media,
-                    token,
-                    PINNED_VIEWER_DIAL_DEADLINE,
-                    &scope_ids,
-                ),
-            )?;
-            let carrier = plugged_in_protocol::CarrierTier::from_network_path(&control.network_path());
+            // Both QUIC connections race independently. Do not serialise media
+            // behind control or let one leg consume the other's early data.
+            let (bound, early) = with_viewer_ready(async {
+                tokio::try_join!(
+                    dial_pinned_leg_with_scope_ids(
+                        control_peer,
+                        &cfg.control_candidates,
+                        SessionRole::Input,
+                        cfg.expected_host_control,
+                        sid,
+                        BindLegRole::Control,
+                        token,
+                        PINNED_VIEWER_DIAL_DEADLINE,
+                        &scope_ids,
+                    ),
+                    dial_pinned_leg_with_scope_ids(
+                        media_peer,
+                        &cfg.media_candidates,
+                        SessionRole::Media,
+                        cfg.expected_host_media,
+                        sid,
+                        BindLegRole::Media,
+                        token,
+                        PINNED_VIEWER_DIAL_DEADLINE,
+                        &scope_ids,
+                    ),
+                )
+            })
+            .await;
+            let ((control, ctrl_addr, ctrl_path), (media, _, _)) = bound?;
+            let carrier =
+                plugged_in_protocol::CarrierTier::from_network_path(&control.network_path());
             Ok(EstablishedLegs {
+                early,
                 control: control.into(),
                 media: media.into(),
                 label_addr: ctrl_addr,
@@ -1094,8 +1116,10 @@ async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, Str
                 ),
             )?;
             let label_addr = control.remote_addr();
-            let carrier = plugged_in_protocol::CarrierTier::from_network_path(&control.network_path());
+            let carrier =
+                plugged_in_protocol::CarrierTier::from_network_path(&control.network_path());
             Ok(EstablishedLegs {
+                early: EarlyViewerData::default(),
                 control: control.into(),
                 media: media.into(),
                 label_addr,
@@ -1445,7 +1469,7 @@ fn spawn_pinned_decoder_thread(
     decoder_factory: Arc<dyn DecoderFactory>,
     host: Arc<dyn ScreenShareHost>,
     telemetry: Arc<TelemetryHub>,
-    control: LegSession,
+    bound_control: std::sync::mpsc::Receiver<LegSession>,
 ) -> std::thread::JoinHandle<HashMap<u32, PendingViewerFrameMeta>> {
     std::thread::Builder::new()
         .name("plugged-in-pinned-decoder".into())
@@ -1455,8 +1479,7 @@ fn spawn_pinned_decoder_thread(
 
             let mut flight_prod = telemetry.create_producer();
             let mut anomaly_detector = telemetry::AnomalyDetector::new();
-            let mut pending_meta: HashMap<u32, PendingViewerFrameMeta> =
-                HashMap::with_capacity(64);
+            let mut pending_meta: HashMap<u32, PendingViewerFrameMeta> = HashMap::with_capacity(64);
             #[cfg(target_os = "linux")]
             let mut decoder: Option<Box<dyn VideoDecoder>> = {
                 let q_cb = Arc::clone(&queue);
@@ -1477,6 +1500,11 @@ fn spawn_pinned_decoder_thread(
             #[cfg(not(target_os = "linux"))]
             let mut decoder_dims: Option<(u32, u32)> = None;
 
+            // Initialise in parallel with TLS. No presentation or feedback
+            // until the viewer commits both legs. Setup cancellation drops tx.
+            let Ok(control) = bound_control.recv() else {
+                return pending_meta;
+            };
             let mut last_decoded_frame: u32 = 0;
             let mut last_presented_frame: u32 = 0;
             let mut frames_rendered: u64 = 0;
@@ -1582,9 +1610,7 @@ fn spawn_pinned_decoder_thread(
                 }
 
                 let mut notify_vack = false;
-                if dec_ready
-                    && let Some(ref mut dec) = decoder
-                {
+                if dec_ready && let Some(ref mut dec) = decoder {
                     let (decoded_any, had_err) = drain_decoder_outputs_core(
                         dec.as_mut(),
                         host.as_ref(),
@@ -1822,6 +1848,31 @@ async fn run_pinned_viewer(
         plugged_in_media::prewarm_platform_decoder_async();
     }
 
+    let decoder_factory: Arc<dyn DecoderFactory> = cfg
+        .decoder_factory
+        .clone()
+        .unwrap_or_else(|| Arc::new(NativeDecoderFactory));
+    let mut flight_prod = telemetry.create_producer();
+    let mut reassembler = FrameReassembler::new(6);
+    let mut cursor_filter = CursorDatagramFilter::default();
+
+    // Dedicated decode + presentation OS thread so `ForwardInput`, `PICR`/`CLKR`, and
+    // `media.recv_raw_datagram()` socket draining never stall behind synchronous hardware decode
+    // or GPU presentation.
+    let decode_queue = Arc::new(DecodeQueue::new());
+    let decode_stats = Arc::new(SharedDecodeStats::default());
+    let vack_notify = Arc::new(tokio::sync::Notify::new());
+    let (control_tx, control_rx) = std::sync::mpsc::channel();
+    let decode_thread = spawn_pinned_decoder_thread(
+        Arc::clone(&decode_queue),
+        Arc::clone(&decode_stats),
+        Arc::clone(&vack_notify),
+        decoder_factory,
+        Arc::clone(&host),
+        Arc::clone(&telemetry),
+        control_rx,
+    );
+
     let setup = {
         let setup_fut = establish_legs(&cfg);
         tokio::pin!(setup_fut);
@@ -1845,18 +1896,23 @@ async fn run_pinned_viewer(
         Some(Err(e)) => {
             host.on_notice(format!("Pinned screen viewer setup failed: {e}"));
             cfg.transport.close();
+            drop(control_tx);
+            let _ = decode_thread.join();
             sleep_listener.finish(None, sleep_ack);
             host.on_peer_disconnected(local_addr);
             return;
         }
         None => {
             cfg.transport.close();
+            drop(control_tx);
+            let _ = decode_thread.join();
             sleep_listener.finish(None, sleep_ack);
             host.on_peer_disconnected(local_addr);
             return;
         }
     };
     let EstablishedLegs {
+        mut early,
         control,
         media,
         label_addr,
@@ -1865,6 +1921,10 @@ async fn run_pinned_viewer(
         #[cfg(feature = "iroh-wan")]
         iroh_rig,
     } = legs;
+
+    let _ = control_tx.send(control.clone());
+    // Still required for legacy hosts and clock sync. Send before callbacks.
+    send_clkp_probe(&control);
 
     let (transport_kind, transport_label) = match (carrier, path) {
         (plugged_in_protocol::CarrierTier::IrohRelay { .. }, _) => (
@@ -1916,34 +1976,8 @@ async fn run_pinned_viewer(
         ))
     });
 
-    // Immediate RTT probe on `VO` so the host sees viewer activity and starts capture.
-    send_clkp_probe(&control);
     // ~75 ms debounced wake / network-change rebind of both viewer endpoints.
     let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
-
-    let decoder_factory: Arc<dyn DecoderFactory> = cfg
-        .decoder_factory
-        .clone()
-        .unwrap_or_else(|| Arc::new(NativeDecoderFactory));
-    let mut flight_prod = telemetry.create_producer();
-    let mut reassembler = FrameReassembler::new(6);
-    let mut cursor_filter = CursorDatagramFilter::default();
-
-    // Dedicated decode + presentation OS thread so `ForwardInput`, `PICR`/`CLKR`, and
-    // `media.recv_raw_datagram()` socket draining never stall behind synchronous hardware decode
-    // or GPU presentation.
-    let decode_queue = Arc::new(DecodeQueue::new());
-    let decode_stats = Arc::new(SharedDecodeStats::default());
-    let vack_notify = Arc::new(tokio::sync::Notify::new());
-    let decode_thread = spawn_pinned_decoder_thread(
-        Arc::clone(&decode_queue),
-        Arc::clone(&decode_stats),
-        Arc::clone(&vack_notify),
-        decoder_factory,
-        Arc::clone(&host),
-        Arc::clone(&telemetry),
-        control.clone(),
-    );
 
     let mut win_bytes: u64 = 0;
     let mut prev_fec_recovered: u64 = 0;
@@ -2168,7 +2202,12 @@ async fn run_pinned_viewer(
                 .await;
             }
             // `VO` control plane: CLKP/CLKR, SYNC, VCFG, PICR (+ late bind retransmits).
-            res = control.recv_raw_datagram() => {
+            res = async {
+                match early.control.pop_front() {
+                    Some(d) => Ok(d),
+                    None => control.recv_raw_datagram().await,
+                }
+            } => {
                 let Ok(dgram) = res else { break };
                 if absorb_post_bind_datagram(&control, &dgram, BindLegRole::Control) {
                     continue;
@@ -2243,7 +2282,12 @@ async fn run_pinned_viewer(
                 }
             }
             // `VI` media plane: PIVD FEC video slices only (+ late bind retransmits).
-            res = media.recv_raw_datagram() => {
+            res = async {
+                match early.media.pop_front() {
+                    Some(d) => Ok(d),
+                    None => media.recv_raw_datagram().await,
+                }
+            } => {
                 let Ok(dgram) = res else { break };
                 if absorb_post_bind_datagram(&media, &dgram, BindLegRole::Media) {
                     continue;
@@ -2413,9 +2457,8 @@ mod tests {
         use plugged_in_protocol::NetworkPath;
         use telemetry::PathKindCode;
 
-        let endpoint = || {
-            QuicPeer::bind(SocketAddr::new(LOOPBACK, 0), PathKind::DirectLan).expect("bind")
-        };
+        let endpoint =
+            || QuicPeer::bind(SocketAddr::new(LOOPBACK, 0), PathKind::DirectLan).expect("bind");
         let server = endpoint();
         let client = endpoint();
         let addr = server.local_addr().expect("server address");
