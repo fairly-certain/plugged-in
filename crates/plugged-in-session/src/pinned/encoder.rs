@@ -179,7 +179,12 @@ pub(super) fn prebuild_linux_pipewire(
         target_bitrate_bps: bitrate_kbps.saturating_mul(1_000),
         ..LINUX_STARTUP
     };
-    let encoder = match LinuxVaapiHevcEncoder::new_pipewire_held(enc_cfg, fd, node_id) {
+    let built = if latest_enabled() {
+        LinuxVaapiHevcEncoder::new_pipewire_latest(enc_cfg, fd, node_id, true)
+    } else {
+        LinuxVaapiHevcEncoder::new_pipewire_held(enc_cfg, fd, node_id)
+    };
+    let encoder = match built {
         Ok(enc) => enc,
         Err(_) => {
             drop(session);
@@ -209,8 +214,77 @@ fn overwrite_delta(current: u64, baseline: u64) -> u64 {
     current.saturating_sub(baseline)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn latest_enabled() -> bool {
+    std::env::var_os("PLUGGED_IN_RAW_ADMISSION").is_some_and(|v| v == "1")
+}
+
+/// Measure actual unsent datagram bytes relative to the empty media leg,
+/// independent of the negotiated path's buffer size. Ignore brief bursts. Lift as soon as only a couple of slices remain.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct RawPressure {
+    capacity: usize,
+    high_since: Option<Instant>,
+    previous: Option<Instant>,
+    active: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl RawPressure {
+    fn sample(&mut self, now: Instant, available: usize) -> bool {
+        // Sparse samples on either side of a blocked encoder handoff do not
+        // establish continuous pressure.
+        if self
+            .previous
+            .replace(now)
+            .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(9))
+        {
+            self.high_since = None;
+        }
+        self.capacity = self.capacity.max(available);
+        let queued = self.capacity - available;
+        if queued <= 2 * 1024 {
+            self.active = false;
+        }
+        if queued >= 12 * 1024 {
+            let since = self.high_since.get_or_insert(now);
+            self.active |= now.saturating_duration_since(*since) >= Duration::from_millis(16);
+        } else {
+            self.high_since = None;
+        }
+        self.active
+    }
+}
+
+/// Keep sampling the media leg even when the bounded handoff is full.
+/// Never discard a coded reference to make room for a later frame.
+#[cfg(target_os = "linux")]
+fn send_with_pressure<T>(
+    tx: &tokio::sync::mpsc::Sender<T>,
+    mut value: T,
+    stop: &AtomicBool,
+    mut observe: impl FnMut(),
+) -> bool {
+    use tokio::sync::mpsc::error::TrySendError;
+    loop {
+        match tx.try_send(value) {
+            Ok(()) => return true,
+            Err(TrySendError::Closed(_)) => return false,
+            Err(TrySendError::Full(pending)) => value = pending,
+        }
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        observe();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Per-loop `CappedRecovery` + stress-sweep hooks shared by the macOS and Linux encoder loops.
 pub(super) struct EncoderWanHooks {
+    #[cfg(target_os = "linux")]
+    pub(super) media_queue: Option<plugged_in_transport::PeerSession>,
     clamp: Arc<RelayClampGovernor>,
     stress: Arc<StressController>,
 }
@@ -218,7 +292,12 @@ pub(super) struct EncoderWanHooks {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 impl EncoderWanHooks {
     pub(super) fn new(clamp: Arc<RelayClampGovernor>, stress: Arc<StressController>) -> Self {
-        Self { clamp, stress }
+        Self {
+            clamp,
+            stress,
+            #[cfg(target_os = "linux")]
+            media_queue: None,
+        }
     }
 
     /// Effective encoder target: ABR `desired` capped by any stress sweep ceiling and the
@@ -803,7 +882,8 @@ pub(super) fn run_pinned_blocking_encoder(
                     effective_kbps,
                     force_keyframe: force_kf,
                     stress_keyframe: stress_kf,
-                    drain_active: action.is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
+                    drain_active: action
+                        .is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
                     input_pending,
                     new_capture_pending: captured_frame.is_some() || refresh_paced,
                 },
@@ -991,6 +1071,7 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut capture: Option<LinuxScreenCastSession> = None;
         let startup_kbps = wan_hooks.effective_kbps(initial_bitrate_kbps);
         let is_pipewire = source != HostSourceMode::Synthetic;
+        let mut pressure = RawPressure::default();
 
         let (width, height, fps, mut encoder) = if is_pipewire {
             let mode = if source == HostSourceMode::Virtual {
@@ -1024,7 +1105,11 @@ pub(super) fn run_pinned_blocking_encoder(
                 // 20 Mbps prebuilt IDR onto a relayed or severely lower-bitrate link.
                 let bitrate_compatible =
                     !wan_hooks.clamp.is_relayed() && startup_kbps >= prebuilt.bitrate_kbps / 2;
-                if bitrate_compatible {
+                // Prebuild can run before the carrier is known. Discard a speculative
+                // raw queue on non-Quinn legs and rebuild via the ordinary path.
+                if bitrate_compatible
+                    && prebuilt.encoder.has_raw_queue() == wan_hooks.media_queue.is_some()
+                {
                     // Mismatch drops BOTH `encoder` and `session` cleanly before fallback.
                     prebuilt.into_matching(expected.width, expected.height, expected.fps)
                 } else {
@@ -1087,10 +1172,14 @@ pub(super) fn run_pinned_blocking_encoder(
                     target_bitrate_bps: startup_kbps.saturating_mul(1_000),
                     ..LINUX_STARTUP
                 };
-                let enc = LinuxVaapiHevcEncoder::new(
-                    enc_cfg,
-                    LinuxEncoderSource::PipeWire { fd, node_id },
-                )
+                let enc = if wan_hooks.media_queue.is_some() {
+                    LinuxVaapiHevcEncoder::new_pipewire_latest(enc_cfg, fd, node_id, false)
+                } else {
+                    LinuxVaapiHevcEncoder::new(
+                        enc_cfg,
+                        LinuxEncoderSource::PipeWire { fd, node_id },
+                    )
+                }
                 .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
                 (clamped.width, clamped.height, clamped.fps, enc)
             }
@@ -1257,7 +1346,29 @@ pub(super) fn run_pinned_blocking_encoder(
                 encoder.set_pre_encode_min_interval_ns(
                     wan_hooks.live_pre_encode_min_interval_ns(fps, active_fps),
                 );
-                encoder.recv_timeout(Duration::from_millis(20))
+                let timeout = Duration::from_millis(20);
+                if let Some(media) = &wan_hooks.media_queue {
+                    // Poll more closely only while a backlog is possible. Keep
+                    // the outer ABR and first-picture timeout unchanged.
+                    let start = Instant::now();
+                    loop {
+                        let active =
+                            pressure.sample(Instant::now(), media.datagram_send_buffer_space());
+                        encoder.set_raw_queue_pressure(active);
+                        let remaining = timeout.saturating_sub(start.elapsed());
+                        let wait = if pressure.high_since.is_some() || active {
+                            remaining.min(Duration::from_millis(4))
+                        } else {
+                            remaining
+                        };
+                        let result = encoder.recv_timeout(wait);
+                        if result.is_some() || wait == remaining {
+                            break result;
+                        }
+                    }
+                } else {
+                    encoder.recv_timeout(timeout)
+                }
             } else if !wan_hooks.admit(now_monotonic_us(), frame_id == 1) {
                 None
             } else {
@@ -1297,10 +1408,12 @@ pub(super) fn run_pinned_blocking_encoder(
                         RefineEligibilityInput {
                             relayed: wan_hooks.clamp.is_relayed(),
                             video_paused: wan_hooks.clamp.video_paused(),
-                            effective_kbps: wan_hooks.effective_kbps(encoder.current_bitrate_kbps()),
+                            effective_kbps: wan_hooks
+                                .effective_kbps(encoder.current_bitrate_kbps()),
                             force_keyframe: force_kf || recovery,
                             stress_keyframe: recovery,
-                            drain_active: action.is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
+                            drain_active: action
+                                .is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
                             input_pending,
                             new_capture_pending: false,
                         },
@@ -1418,10 +1531,17 @@ pub(super) fn run_pinned_blocking_encoder(
                         } else {
                             enc_start_us
                         };
-                        if frame_tx
-                            .blocking_send((ef, fec_group, frame_enc_start))
-                            .is_err()
-                        {
+                        let message = (ef, fec_group, frame_enc_start);
+                        let sent = if let Some(media) = &wan_hooks.media_queue {
+                            send_with_pressure(&frame_tx, message, &stop_flag, || {
+                                let active = pressure
+                                    .sample(Instant::now(), media.datagram_send_buffer_space());
+                                encoder.set_raw_queue_pressure(active);
+                            })
+                        } else {
+                            frame_tx.blocking_send(message).is_ok()
+                        };
+                        if !sent {
                             break;
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
@@ -1566,6 +1686,61 @@ mod tests {
                 assert!(warm.is_none());
             }
             drop(warm);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raw_pressure_observes_a_full_handoff_and_preserves_order() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(1).unwrap();
+        let mut gate = super::RawPressure::default();
+        let start = Instant::now();
+        gate.sample(start, 128 * 1024);
+        let mut tick = 0;
+        let stop = AtomicBool::new(false);
+        assert!(super::send_with_pressure(&tx, 2, &stop, || {
+            assert!(tick < 25);
+            if gate.sample(start + Duration::from_millis(tick), 64 * 1024) {
+                assert_eq!(rx.try_recv().unwrap(), 1);
+            }
+            tick += 1;
+        }));
+        assert!(gate.active);
+        assert_eq!(rx.try_recv().unwrap(), 2);
+        tx.try_send(3).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!super::send_with_pressure(&tx, 4, &stop, || panic!(
+            "stopped"
+        )));
+        assert_eq!(rx.try_recv().unwrap(), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raw_pressure_requires_sustained_backlog_and_lifts_on_drain() {
+        for capacity in [48usize, 128, 512] {
+            let mut gate = super::RawPressure::default();
+            let start = Instant::now();
+            let mut sample = |ms, kib| {
+                gate.sample(
+                    start + Duration::from_millis(ms),
+                    (capacity - kib) * 1024usize,
+                )
+            };
+            assert!(!sample(0, 0));
+            assert!(!sample(5, 30));
+            assert!(!sample(13, 0));
+            assert!(!sample(20, 12));
+            assert!(!sample(35, 20));
+            assert!(!sample(36, 20)); // long observation gap
+            assert!(!sample(40, 20));
+            assert!(!sample(44, 20));
+            assert!(!sample(48, 20));
+            assert!(sample(51, 20));
+            assert!(sample(52, 5));
+            assert!(!sample(55, 2));
+            assert!(!sample(60, 40));
         }
     }
 

@@ -2102,6 +2102,14 @@ async fn run_streamer(
     let enc_bulk_feed = bulk_feed.clone();
     let enc_wan_hooks =
         super::encoder::EncoderWanHooks::new(Arc::clone(&relay_clamp), Arc::clone(&stress));
+    #[cfg(target_os = "linux")]
+    let enc_wan_hooks = {
+        let mut hooks = enc_wan_hooks;
+        if source != HostSourceMode::Synthetic && super::encoder::latest_enabled() {
+            hooks.media_queue = media_session.as_quinn().cloned();
+        }
+        hooks
+    };
 
     let run_encoder = move || {
         if let Err(err) = run_pinned_blocking_encoder(

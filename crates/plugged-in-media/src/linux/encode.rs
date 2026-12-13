@@ -28,6 +28,8 @@ pub enum LinuxEncoderSource {
     PipeWire { fd: OwnedFd, node_id: u32 },
     #[cfg(test)]
     TestPattern,
+    #[cfg(test)]
+    FinitePattern,
 }
 
 struct SubmittedEncMeta {
@@ -140,7 +142,106 @@ impl PreEncodeAdmissionGate {
     }
 }
 
+/// Metadata for the single waiting raw image. GStreamer's leaky queue owns the
+/// actual buffer. Its address is compared only while the queue holds a ref.
+struct WaitingImage {
+    buffer: usize,
+    ingress_us: u64,
+    input_seq: u64,
+}
+
+#[derive(Default)]
+struct RawSlot {
+    latest: Option<WaitingImage>,
+    pressured: bool,
+    recovery: bool,
+    stopping: bool,
+    next_us: u64,
+    replaced: u64,
+}
+
+#[derive(Default)]
+struct RawQueue {
+    slot: Mutex<RawSlot>,
+    changed: std::sync::Condvar,
+}
+
+impl RawQueue {
+    // Allow a little over two 59.94 Hz periods so the newer image can arrive.
+    // Anchor to the selected source timestamp, not each new arrival.
+    const SLOT_US: u64 = 34_500;
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RawSlot> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn offer(&self, image: WaitingImage) {
+        let mut slot = self.lock();
+        if slot.latest.replace(image).is_some() {
+            slot.replaced += 1;
+            // Release a superseded DMA-BUF immediately, even during a pacing wait.
+            self.changed.notify_one();
+        }
+    }
+
+    fn set_pressure(&self, active: bool) {
+        let mut slot = self.lock();
+        if slot.pressured != active {
+            slot.pressured = active;
+            self.changed.notify_one();
+        }
+    }
+
+    fn stop(&self) {
+        self.lock().stopping = true;
+        self.changed.notify_one();
+    }
+
+    // Only the queue worker can wait. No GstBuffer reference leaves its probe.
+    fn admit_latest(&self, state: &PipeWireIngressState, buffer: usize, pts: u64) -> bool {
+        let mut slot = self.lock();
+        loop {
+            if slot.stopping || slot.latest.as_ref().is_none_or(|i| i.buffer != buffer) {
+                return false;
+            }
+            let now = now_monotonic_us();
+            let gate = &state.pre_encode_gate;
+            let interval = gate.min_interval_ns();
+            let mut deadline = if slot.pressured { slot.next_us } else { 0 };
+            // A pre-existing relay/refresh cap must not discard the final update.
+            // A hard pause still wins, even during recovery.
+            if interval != 0 && interval != u64::MAX {
+                let cap = gate.next_admit_ns.load(Ordering::Acquire).div_ceil(1_000);
+                // If this is an early image, allow a fresh 59.94/119.88 Hz
+                // tick to supersede it. On-time images pass immediately.
+                if now < cap {
+                    deadline = deadline.max(cap.saturating_add(PRE_ENCODE_PACING_SLACK_NS / 1_000));
+                }
+            }
+            if !slot.recovery && interval != u64::MAX && now < deadline {
+                (slot, _) = self
+                    .changed
+                    .wait_timeout(slot, Duration::from_micros(deadline - now))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                continue;
+            }
+            let Some(image) = slot.latest.take() else {
+                return false;
+            };
+            if !state.admit(now, image.ingress_us, pts, Some(image.input_seq)) {
+                return false;
+            }
+            slot.recovery = false;
+            slot.next_us = image.ingress_us.saturating_add(Self::SLOT_US);
+            return true;
+        }
+    }
+}
+
 struct PipeWireIngressState {
+    raw: Option<RawQueue>,
     capture_seq: AtomicU64,
     pre_encode_gate: PreEncodeAdmissionGate,
     hold_after_first: AtomicBool,
@@ -158,6 +259,7 @@ impl PipeWireIngressState {
 
     fn new_with_hold(hold_after_first: bool) -> Self {
         Self {
+            raw: None,
             capture_seq: AtomicU64::new(0),
             pre_encode_gate: PreEncodeAdmissionGate::new(),
             hold_after_first: AtomicBool::new(hold_after_first),
@@ -187,7 +289,15 @@ impl PipeWireIngressState {
     }
 
     fn set_pre_encode_min_interval_ns(&self, min_interval_ns: u64) {
-        self.pre_encode_gate.set_min_interval_ns(min_interval_ns);
+        if let Some(raw) = &self.raw {
+            if self.pre_encode_gate.min_interval_ns() != min_interval_ns {
+                let _guard = raw.lock();
+                self.pre_encode_gate.set_min_interval_ns(min_interval_ns);
+                raw.changed.notify_one();
+            }
+        } else {
+            self.pre_encode_gate.set_min_interval_ns(min_interval_ns);
+        }
     }
 
     fn pre_encode_min_interval_ns(&self) -> u64 {
@@ -199,7 +309,14 @@ impl PipeWireIngressState {
     }
 
     fn reset_admission_for_keyframe(&self) {
-        self.pre_encode_gate.reset_for_keyframe();
+        if let Some(raw) = &self.raw {
+            let mut slot = raw.lock();
+            self.pre_encode_gate.reset_for_keyframe();
+            slot.recovery = true;
+            raw.changed.notify_one();
+        } else {
+            self.pre_encode_gate.reset_for_keyframe();
+        }
     }
 
     /// Evaluate pre-encode admission for one raw PipeWire buffer arriving at `ingress_us`
@@ -209,6 +326,10 @@ impl PipeWireIngressState {
     /// relay pacing) are rejected BEFORE incrementing `capture_seq` or recording into the
     /// bounded timestamp history so they never cause sequence gaps or pollute PTS matching.
     fn on_raw_buffer(&self, ingress_us: u64, buf_pts: u64) -> bool {
+        self.admit(ingress_us, ingress_us, buf_pts, None)
+    }
+
+    fn admit(&self, admit_us: u64, ingress_us: u64, buf_pts: u64, input_seq: Option<u64>) -> bool {
         if self.hold_after_first.load(Ordering::Acquire)
             && self.hold_admitted_first.load(Ordering::Acquire)
         {
@@ -217,7 +338,7 @@ impl PipeWireIngressState {
         }
         if !self
             .pre_encode_gate
-            .admit_at_ns(ingress_us.saturating_mul(1_000))
+            .admit_at_ns(admit_us.saturating_mul(1_000))
         {
             return false;
         }
@@ -230,9 +351,9 @@ impl PipeWireIngressState {
         let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let meta = PipeWireCaptureMeta {
             capture_seq: seq,
-            capture_ts_us: ingress_us,
+            capture_ts_us: admit_us,
             source_pts_us: ingress_us,
-            last_injected_input_seq: self.current_input_seq(),
+            last_injected_input_seq: input_seq.unwrap_or_else(|| self.current_input_seq()),
         };
         self.record(buf_pts, meta);
         true
@@ -288,20 +409,55 @@ unsafe extern "C" fn pipewire_ingress_probe(
     // until GStreamer invokes `pipewire_ingress_destroy`.
     let state = unsafe { &*(user_data as *const PipeWireIngressState) };
 
-    let buf_pts = if !info.is_null() {
-        // SAFETY: `info` is a valid `GstPadProbeInfo*` passed by GStreamer for a BUFFER probe.
-        let data_ptr = unsafe { (*info).data };
-        if !data_ptr.is_null() {
-            // SAFETY: For `GST_PAD_PROBE_TYPE_BUFFER`, `info->data` points to a valid `GstBuffer`.
-            unsafe { (*data_ptr.cast::<GstBufferHeader>()).pts }
-        } else {
-            GST_CLOCK_TIME_NONE
-        }
-    } else {
-        GST_CLOCK_TIME_NONE
-    };
-
+    if info.is_null() {
+        return GST_PAD_PROBE_DROP;
+    }
+    // SAFETY: this is a BUFFER probe. The pad owns the buffer until return.
+    let data = unsafe { (*info).data.cast::<GstBufferHeader>() };
+    if data.is_null() {
+        return GST_PAD_PROBE_DROP;
+    }
+    if let Some(raw) = &state.raw {
+        let buffer = data as usize;
+        raw.offer(WaitingImage {
+            buffer,
+            ingress_us,
+            input_seq: state.current_input_seq(),
+        });
+        return GST_PAD_PROBE_OK;
+    }
+    // SAFETY: non-null buffer owned by this pad for this callback.
+    let buf_pts = unsafe { (*data).pts };
     if state.on_raw_buffer(ingress_us, buf_pts) {
+        GST_PAD_PROBE_OK
+    } else {
+        GST_PAD_PROBE_DROP
+    }
+}
+
+// Only the queue worker can wait. PipeWire continues replacing the pending
+// image, and a final update still passes if the producer goes idle.
+unsafe extern "C" fn queued_image_probe(
+    _pad: *mut c_void,
+    info: *mut GstPadProbeInfo,
+    user_data: *mut c_void,
+) -> c_int {
+    if user_data.is_null() || info.is_null() {
+        return GST_PAD_PROBE_DROP;
+    }
+    // SAFETY: installed only as a BUFFER probe with its own Arc reference.
+    let state = unsafe { &*user_data.cast::<PipeWireIngressState>() };
+    let Some(raw) = &state.raw else {
+        return GST_PAD_PROBE_DROP;
+    };
+    // SAFETY: the pad holds a reference to this buffer throughout the callback.
+    let buffer = unsafe { (*info).data.cast::<GstBufferHeader>() };
+    if buffer.is_null() {
+        return GST_PAD_PROBE_DROP;
+    }
+    // SAFETY: non-null buffer owned by this pad for this callback.
+    let pts = unsafe { (*buffer).pts };
+    if raw.admit_latest(state, buffer as usize, pts) {
         GST_PAD_PROBE_OK
     } else {
         GST_PAD_PROBE_DROP
@@ -344,7 +500,7 @@ unsafe impl Send for LinuxVaapiHevcEncoder {}
 
 impl LinuxVaapiHevcEncoder {
     pub fn new(cfg: EncoderConfig, source: LinuxEncoderSource) -> Result<Self, MediaError> {
-        Self::new_inner(cfg, source, false)
+        Self::new_inner(cfg, source, false, false)
     }
 
     /// Start a live PipeWire VA-API HEVC encoder in `PLAYING` state with the post-frame-1 hold
@@ -358,13 +514,55 @@ impl LinuxVaapiHevcEncoder {
         fd: OwnedFd,
         node_id: u32,
     ) -> Result<Self, MediaError> {
-        Self::new_inner(cfg, LinuxEncoderSource::PipeWire { fd, node_id }, true)
+        Self::new_inner(
+            cfg,
+            LinuxEncoderSource::PipeWire { fd, node_id },
+            true,
+            false,
+        )
+    }
+
+    /// Experimental single-image queue before VA-API. Waiting raw images
+    /// may be superseded, already encoded references are always preserved.
+    pub fn new_pipewire_latest(
+        cfg: EncoderConfig,
+        fd: OwnedFd,
+        node_id: u32,
+        hold: bool,
+    ) -> Result<Self, MediaError> {
+        Self::new_inner(
+            cfg,
+            LinuxEncoderSource::PipeWire { fd, node_id },
+            hold,
+            true,
+        )
+    }
+
+    /// A speculative prebuild must match the eventual media carrier.
+    pub fn has_raw_queue(&self) -> bool {
+        self.pw_ingress.raw.is_some()
+    }
+
+    /// Pace the queue worker during sustained media congestion.
+    pub fn set_raw_queue_pressure(&self, pressured: bool) {
+        if let Some(raw) = &self.pw_ingress.raw {
+            raw.set_pressure(pressured);
+        }
+    }
+
+    /// Images replaced before entering the hardware encoder.
+    pub fn raw_replaced_count(&self) -> u64 {
+        self.pw_ingress
+            .raw
+            .as_ref()
+            .map_or(0, |raw| raw.lock().replaced)
     }
 
     fn new_inner(
         cfg: EncoderConfig,
         source: LinuxEncoderSource,
         hold_after_first: bool,
+        use_raw_queue: bool,
     ) -> Result<Self, MediaError> {
         if cfg.width == 0
             || cfg.height == 0
@@ -393,11 +591,16 @@ impl LinuxVaapiHevcEncoder {
             crate::types::ColorMatrix::Bt709Full => "1:3:5:1",
             crate::types::ColorMatrix::Bt709Video => "bt709",
         };
+        let queue = if use_raw_queue {
+            " ! queue name=raw_latest leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0"
+        } else {
+            ""
+        };
         let live_pipeline = |src: &str| {
             // Apply backpressure before encoding. Discarding an encoded P-frame
             // at appsink would invalidate later references until the next IDR.
             format!(
-                "{src} ! vapostproc \
+                "{src}{queue} ! vapostproc \
                  ! video/x-raw,format=NV12,width={},height={},colorimetry=bt709 \
                  ! vah265enc name=vaenc b-frames=0 rate-control=vbr target-percentage=90 bitrate={bitrate_kbps} key-int-max={gop} ref-frames=1 aud=true \
                  ! h265parse config-interval=-1 \
@@ -440,6 +643,14 @@ impl LinuxVaapiHevcEncoder {
                 );
                 (live_pipeline(&src), false, Some(fd))
             }
+            #[cfg(test)]
+            LinuxEncoderSource::FinitePattern => (
+                live_pipeline(
+                    "videotestsrc name=pwsrc is-live=true num-buffers=20 pattern=ball ! video/x-raw,format=NV12,width=640,height=360,framerate=60/1",
+                ),
+                false,
+                None,
+            ),
             #[cfg(test)]
             LinuxEncoderSource::TestPattern => (
                 live_pipeline(
@@ -486,42 +697,51 @@ impl LinuxVaapiHevcEncoder {
             MediaError::Unavailable(e)
         })?;
 
-        let pw_ingress = Arc::new(PipeWireIngressState::new_with_hold(hold_after_first));
+        let mut ingress = PipeWireIngressState::new_with_hold(hold_after_first);
+        ingress.raw = use_raw_queue.then(RawQueue::default);
+        let pw_ingress = Arc::new(ingress);
         if !has_appsrc {
             // Attach a buffer probe on `pipewiresrc`'s `src` pad to stamp true capture ingress
             // time (`capture_ts_us` / `source_pts_us`) and monotonic `capture_seq` BEFORE
             // `vapostproc` + `vah265enc`.
-            let mut probe_installed = false;
-            // SAFETY: `pipeline` is a live `GstPipeline` containing `pipewiresrc name=pwsrc`.
-            if let Ok(pwsrc) = unsafe { api.bin_get_by_name(pipeline, "pwsrc") } {
-                // SAFETY: `pwsrc` is a live `GstElement`; `"src"` is a valid NUL-terminated pad name.
-                let pad = unsafe { (api.gst_element_get_static_pad)(pwsrc, c"src".as_ptr()) };
-                if !pad.is_null() {
-                    let probe_ptr = Arc::into_raw(Arc::clone(&pw_ingress)) as *mut c_void;
-                    // SAFETY: Registers a `GST_PAD_PROBE_TYPE_BUFFER` probe on `pad`; GStreamer
-                    // invokes `pipewire_ingress_destroy` to drop the `Arc` when the pad is destroyed.
-                    let probe_id = unsafe {
-                        (api.gst_pad_add_probe)(
-                            pad,
-                            GST_PAD_PROBE_TYPE_BUFFER,
-                            pipewire_ingress_probe,
-                            probe_ptr,
-                            Some(pipewire_ingress_destroy),
-                        )
-                    };
-                    if probe_id == 0 {
-                        // SAFETY: Probe registration failed, so reclaim `probe_ptr` immediately.
-                        unsafe { drop(Arc::from_raw(probe_ptr as *const PipeWireIngressState)) };
-                    } else {
-                        probe_installed = true;
+            let install = |name: &str, callback: crate::linux::gst_ffi::GstPadProbeCallback| {
+                let mut probe_installed = false;
+                // SAFETY: `pipeline` is a live `GstPipeline` containing `pipewiresrc name=pwsrc`.
+                if let Ok(pwsrc) = unsafe { api.bin_get_by_name(pipeline, name) } {
+                    // SAFETY: `pwsrc` is a live `GstElement`; `"src"` is a valid NUL-terminated pad name.
+                    let pad = unsafe { (api.gst_element_get_static_pad)(pwsrc, c"src".as_ptr()) };
+                    if !pad.is_null() {
+                        let probe_ptr = Arc::into_raw(Arc::clone(&pw_ingress)) as *mut c_void;
+                        // SAFETY: Registers a `GST_PAD_PROBE_TYPE_BUFFER` probe on `pad`; GStreamer
+                        // invokes `pipewire_ingress_destroy` to drop the `Arc` when the pad is destroyed.
+                        let probe_id = unsafe {
+                            (api.gst_pad_add_probe)(
+                                pad,
+                                GST_PAD_PROBE_TYPE_BUFFER,
+                                callback,
+                                probe_ptr,
+                                Some(pipewire_ingress_destroy),
+                            )
+                        };
+                        if probe_id == 0 {
+                            // SAFETY: Probe registration failed, so reclaim `probe_ptr` immediately.
+                            unsafe {
+                                drop(Arc::from_raw(probe_ptr as *const PipeWireIngressState))
+                            };
+                        } else {
+                            probe_installed = true;
+                        }
+                        // SAFETY: Release our temporary ref to `pad`.
+                        unsafe { (api.gst_object_unref)(pad) };
                     }
-                    // SAFETY: Release our temporary ref to `pad`.
-                    unsafe { (api.gst_object_unref)(pad) };
+                    // SAFETY: Release our temporary ref to `pwsrc`.
+                    unsafe { (api.gst_object_unref)(pwsrc) };
                 }
-                // SAFETY: Release our temporary ref to `pwsrc`.
-                unsafe { (api.gst_object_unref)(pwsrc) };
-            }
-            if hold_after_first && !probe_installed {
+                probe_installed
+            };
+            let installed = install("pwsrc", pipewire_ingress_probe)
+                && (!use_raw_queue || install("raw_latest", queued_image_probe));
+            if (hold_after_first || use_raw_queue) && !installed {
                 // SAFETY: Clean up all owned GStreamer handles before failing held construction.
                 unsafe {
                     let _ = (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
@@ -533,7 +753,7 @@ impl LinuxVaapiHevcEncoder {
                     (api.gst_object_unref)(pipeline);
                 }
                 return Err(MediaError::Unavailable(
-                    "failed to attach PipeWire ingress hold-gate pad probe".into(),
+                    "failed to attach PipeWire admission pad probe".into(),
                 ));
             }
         }
@@ -955,6 +1175,9 @@ fn receive_encoded(
 
 impl Drop for LinuxVaapiHevcEncoder {
     fn drop(&mut self) {
+        if let Some(raw) = &self.pw_ingress.raw {
+            raw.stop();
+        }
         self.stop_flag.store(true, Ordering::SeqCst);
         // Unblock a full channel before waiting on either GStreamer or the
         // reader thread. No GStreamer sample is held across the blocking send.
@@ -1049,6 +1272,157 @@ mod tests {
         assert_eq!(q.take_for_pts(10).unwrap().capture_seq, 4);
         assert_eq!(q.take_for_pts(20).unwrap().last_injected_input_seq, 15);
         assert!(q.take_for_pts(30).is_none());
+    }
+
+    fn raw_state() -> PipeWireIngressState {
+        PipeWireIngressState {
+            raw: Some(RawQueue::default()),
+            ..PipeWireIngressState::new()
+        }
+    }
+
+    fn image(buffer: usize) -> WaitingImage {
+        WaitingImage {
+            buffer,
+            ingress_us: now_monotonic_us(),
+            input_seq: buffer as u64,
+        }
+    }
+
+    #[test]
+    fn raw_admission_retains_a_final_update_across_both_pacing_limits() {
+        let state = raw_state();
+        let q = state.raw.as_ref().unwrap();
+        state.set_pre_encode_min_interval_ns(33_333_000);
+        q.set_pressure(true);
+        q.offer(image(1));
+        assert!(q.admit_latest(&state, 1, 1));
+        q.offer(image(2));
+        let final_image = image(3);
+        let source = final_image.ingress_us;
+        q.offer(final_image);
+        assert!(!q.admit_latest(&state, 2, 2));
+        assert!(q.admit_latest(&state, 3, 3));
+        assert!(!q.admit_latest(&state, 3, 3));
+        let first = state.take_for_pts(1).unwrap();
+        let last = state.take_for_pts(3).unwrap();
+        assert_eq!(last.source_pts_us, source);
+        assert!(last.capture_ts_us >= first.capture_ts_us + 33_333);
+        assert_eq!((last.capture_seq, last.last_injected_input_seq), (2, 3));
+        assert_eq!(q.lock().replaced, 1);
+    }
+
+    #[test]
+    fn raw_admission_preserves_recovery_until_admitted() {
+        let state = raw_state();
+        let q = state.raw.as_ref().unwrap();
+        q.set_pressure(true);
+        state.reset_admission_for_keyframe();
+        state.set_pre_encode_min_interval_ns(u64::MAX);
+        q.offer(image(1));
+        assert!(!q.admit_latest(&state, 1, 1));
+        assert!(q.lock().recovery);
+        state.set_pre_encode_min_interval_ns(0);
+        q.offer(image(2));
+        assert!(q.admit_latest(&state, 2, 2));
+        assert!(!q.lock().recovery);
+        q.stop();
+        q.offer(image(3));
+        assert!(!q.admit_latest(&state, 3, 3));
+        assert_eq!(state.capture_seq.load(Ordering::Relaxed), 1);
+    }
+
+    fn raw_test_config() -> EncoderConfig {
+        EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            target_bitrate_bps: 4_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Video,
+            data_rate_limit_multiplier: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Linux VA-API and the GStreamer test source"]
+    fn raw_admission_live_final_image_survives_pressure_and_fps_cap() {
+        for pressured in [false, true] {
+            let enc = LinuxVaapiHevcEncoder::new_inner(
+                raw_test_config(),
+                LinuxEncoderSource::FinitePattern,
+                false,
+                true,
+            )
+            .unwrap();
+            enc.set_raw_queue_pressure(pressured);
+            enc.set_pre_encode_min_interval_ns(33_333_000);
+            let mut frames = Vec::new();
+            while let Some(Ok(frame)) = enc.recv_timeout(Duration::from_secs(2)) {
+                frames.push(frame);
+            }
+            let last = frames.last().expect("final image");
+            assert!(frames[0].is_keyframe);
+            assert!(enc.raw_replaced_count() > 0);
+            assert_eq!(last.capture_seq + enc.raw_replaced_count(), 20);
+            assert_eq!(frames.len() as u64, last.capture_seq);
+            assert!(enc.pw_ingress.raw.as_ref().unwrap().lock().latest.is_none());
+            assert_eq!(enc.pre_encode_dropped_count(), 0);
+            eprintln!(
+                "pressured={pressured} retained={} replaced={} final_dwell_us={}",
+                frames.len(),
+                enc.raw_replaced_count(),
+                last.capture_ts_us.saturating_sub(last.source_pts_us)
+            );
+        }
+    }
+    #[test]
+    #[ignore = "requires Linux VA-API and the GStreamer test source"]
+    fn raw_admission_live_pressure_recovery_and_drain() {
+        let enc = LinuxVaapiHevcEncoder::new_inner(
+            raw_test_config(),
+            LinuxEncoderSource::TestPattern,
+            true,
+            true,
+        )
+        .unwrap();
+        let pull = || {
+            enc.recv_timeout(Duration::from_secs(3))
+                .expect("frame")
+                .expect("encoded")
+        };
+        let first = pull();
+        assert!(first.is_keyframe);
+        assert_eq!(first.capture_seq, 1);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(enc.capture_seq_count(), 1);
+        enc.set_raw_queue_pressure(true);
+        enc.release_hold();
+        let mut last = first;
+        for _ in 0..15 {
+            let frame = pull();
+            assert_eq!(frame.capture_seq, last.capture_seq + 1);
+            assert!(frame.capture_ts_us > last.capture_ts_us);
+            assert_eq!(frame.frame_id, last.frame_id + 1);
+            last = frame;
+        }
+        assert!(enc.raw_replaced_count() > 0);
+        assert!(enc.force_keyframe().unwrap());
+        assert!((0..6).any(|_| pull().is_keyframe));
+        enc.set_raw_queue_pressure(false);
+        let start = pull();
+        let mut end = pull();
+        for _ in 0..11 {
+            end = pull();
+        }
+        assert_eq!(end.capture_seq, start.capture_seq + 12);
+        eprintln!(
+            "replaced={} drained_12_frames_us={}",
+            enc.raw_replaced_count(),
+            end.capture_ts_us - start.capture_ts_us
+        );
+        assert!(end.capture_ts_us - start.capture_ts_us < 330_000);
     }
 
     #[test]
