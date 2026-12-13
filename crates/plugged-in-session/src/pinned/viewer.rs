@@ -28,9 +28,10 @@ use plugged_in_transport::{
 
 use super::legs::local_scope_ids_for;
 use super::{
-    PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE, accept_pinned_leg,
+    AbandonedWorker, BoundedJoin, PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE,
+    VIEWER_DECODER_JOIN_BUDGET, VIEWER_THREAD_JOIN_BUDGET, accept_pinned_leg,
     dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, hex_lower,
-    send_pinned_input_datagram, send_pinned_release_all,
+    join_bounded_async, join_bounded_blocking, send_pinned_input_datagram, send_pinned_release_all,
 };
 use crate::binding::{
     BindLegRole, EarlyViewerData, SingleUseBindSlot, absorb_post_bind_datagram, with_viewer_ready,
@@ -608,20 +609,119 @@ enum PinnedViewerCommand {
 struct PinnedViewerShutdownGuard {
     tx: tokio::sync::mpsc::UnboundedSender<PinnedViewerCommand>,
     allow_input: bool,
+    direct_input: Arc<DirectInputState>,
+    active_presentation: Arc<AtomicBool>,
+    /// Weak so a host that stores its own viewer handle never forms a cycle with the guard.
+    host: std::sync::Weak<dyn ScreenShareHost>,
+    spawned_at: Instant,
     join: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+/// Brief retry budget for acquiring `DirectInputState::key_tracker` inside `Drop` / `shutdown`
+/// so a contended lock can never stall teardown past `VIEWER_THREAD_JOIN_BUDGET` (F-13 Bug 11).
+const VIEWER_GUARD_KEY_LOCK_BUDGET: Duration = Duration::from_millis(50);
+
 impl Drop for PinnedViewerShutdownGuard {
     fn drop(&mut self) {
+        let drop_deadline = Instant::now() + VIEWER_THREAD_JOIN_BUDGET;
         if self.allow_input {
+            // F-13 (Bugs 10 & 11): deactivate `active = false` immediately and try to issue
+            // the final `ReleaseAll` + empty `PIKS` within a bounded lock budget, falling back
+            // to the viewer thread's `ReleaseAllNow` + `Shutdown` if `key_tracker` is contended.
+            let lock_budget = VIEWER_GUARD_KEY_LOCK_BUDGET
+                .min(drop_deadline.saturating_duration_since(Instant::now()));
+            let _ = self
+                .direct_input
+                .try_deactivate_and_release_all_bounded(lock_budget);
             let _ = self.tx.send(PinnedViewerCommand::ReleaseAllNow);
+        } else {
+            self.direct_input.mark_inactive_nonblocking();
         }
         let _ = self.tx.send(PinnedViewerCommand::Shutdown);
-        if let Ok(mut guard) = self.join.lock()
-            && let Some(handle) = guard.take()
-            && handle.thread().id() != std::thread::current().id()
-        {
-            let _ = handle.join();
+        let handle = self
+            .join
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(handle) = handle else {
+            self.active_presentation.store(false, Ordering::Release);
+            return;
+        };
+        let remaining = drop_deadline.saturating_duration_since(Instant::now());
+        match join_bounded_blocking(
+            handle,
+            "plugged-in-pinned-viewer",
+            self.spawned_at,
+            remaining,
+        ) {
+            BoundedJoin::Joined(()) | BoundedJoin::SelfDetached => {
+                self.active_presentation.store(false, Ordering::Release);
+            }
+            BoundedJoin::Abandoned(worker) | BoundedJoin::Panicked { worker, .. } => {
+                // F-13 Bug 12: fence presentation callbacks before abandoning the viewer thread.
+                self.active_presentation.store(false, Ordering::Release);
+                // F-13 Bug 11: never block `Drop` on a potentially re-entrant/slow `on_notice`.
+                report_abandoned_worker_nonblocking(self.host.upgrade(), &worker);
+            }
+        }
+    }
+}
+
+/// Surface a detached or panicked native worker as a fault (operator notice plus stderr), never
+/// as a clean stop.
+fn report_abandoned_worker(host: Option<&dyn ScreenShareHost>, worker: &AbandonedWorker) {
+    let notice = worker.notice();
+    eprintln!("[plugged-in-session] {notice}");
+    if let Some(host) = host {
+        host.on_notice(notice);
+    }
+}
+
+/// Non-blocking twin of [`report_abandoned_worker`] used from `Drop` so a slow or lock-reentrant
+/// `host.on_notice` implementation can never stall `PinnedViewerShutdownGuard::drop` past its
+/// teardown deadline (F-13 Bug 11).
+fn report_abandoned_worker_nonblocking(
+    host: Option<Arc<dyn ScreenShareHost>>,
+    worker: &AbandonedWorker,
+) {
+    let notice = worker.notice();
+    eprintln!("[plugged-in-session] {notice}");
+    if let Some(host) = host {
+        let _ = std::thread::Builder::new()
+            .name("f13-notice".into())
+            .spawn(move || host.on_notice(notice));
+    }
+}
+
+/// Join the decoder thread within [`VIEWER_DECODER_JOIN_BUDGET`]. A wedged or panicked decoder
+/// is fenced via `active_presentation = false`, detached and reported, and teardown continues
+/// without its pending presentation metadata. Returns `(pending_meta, faulted)`.
+async fn join_decoder_bounded(
+    handle: std::thread::JoinHandle<HashMap<u32, PendingViewerFrameMeta>>,
+    spawned_at: Instant,
+    host: &dyn ScreenShareHost,
+    active_presentation: &AtomicBool,
+) -> (HashMap<u32, PendingViewerFrameMeta>, bool) {
+    // Use the async bounded join so the single-threaded viewer Tokio runtime stays unblocked and
+    // Quinn flushes the just-enqueued `ReleaseAll` / `PIKS` datagrams immediately before the 1 s
+    // decoder teardown wait elapses.
+    match join_bounded_async(
+        handle,
+        "plugged-in-pinned-decoder",
+        spawned_at,
+        VIEWER_DECODER_JOIN_BUDGET,
+    )
+    .await
+    {
+        BoundedJoin::Joined(meta) => (meta, false),
+        BoundedJoin::Abandoned(worker) | BoundedJoin::Panicked { worker, .. } => {
+            active_presentation.store(false, Ordering::Release);
+            report_abandoned_worker(Some(host), &worker);
+            (HashMap::new(), true)
+        }
+        BoundedJoin::SelfDetached => {
+            active_presentation.store(false, Ordering::Release);
+            (HashMap::new(), false)
         }
     }
 }
@@ -847,11 +947,24 @@ impl ViewerKeyTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrySendOutcome {
+    /// Event was sent (or rejected as stale sequence) on the direct path.
+    Handled,
+    /// Session is already deactivated / shutting down; caller must drop the event.
+    Deactivated,
+    /// Legs have not been published yet; caller may queue on the viewer command channel.
+    NotPublished,
+}
+
 struct DirectInputState {
     control: OnceLock<LegSession>,
     /// `VI` media leg (carrier tier / network path telemetry source).
     media: OnceLock<LegSession>,
     active: AtomicBool,
+    /// Permanently `true` once shutdown/final-release starts, so `publish_legs` or queued
+    /// fallback sends can never re-open input emission after final release (F-13 Bug 10).
+    deactivated: AtomicBool,
     telemetry: std::sync::Weak<TelemetryHub>,
     key_tracker: Mutex<ViewerKeyTracker>,
 }
@@ -862,6 +975,7 @@ impl DirectInputState {
             control: OnceLock::new(),
             media: OnceLock::new(),
             active: AtomicBool::new(false),
+            deactivated: AtomicBool::new(false),
             telemetry: Arc::downgrade(telemetry),
             key_tracker: Mutex::new(ViewerKeyTracker::default()),
         }
@@ -869,11 +983,15 @@ impl DirectInputState {
 
     /// Transmit one input event on `control`.
     ///
-    /// High-rate pointer motion and scroll stay completely lock-free. Discrete key/button/release
-    /// events hold `key_tracker` across sequence validation, state update, and wire transmission
-    /// so concurrent callers can never interleave `Down(1)` after `Up(2)` or emit stale `PIKS`.
+    /// High-rate pointer motion and scroll stay lock-free. Discrete key/button/release events
+    /// hold `key_tracker` across the `active` recheck, sequence validation, state update, and
+    /// wire transmission so concurrent callers can never interleave `Down(1)` after `Up(2)` or
+    /// emit a racing `KeyDown` after final release (`active = false`) (F-13 Bug 10).
     fn send_input_on<S: TransportSession>(&self, control: &S, ev: &InputEvent) -> bool {
         if !is_discrete_input_kind(ev.kind) {
+            if !self.active.load(Ordering::Acquire) {
+                return false;
+            }
             send_pinned_input_datagram(control, ev);
             return true;
         }
@@ -881,6 +999,11 @@ impl DirectInputState {
             .key_tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // F-13 Bug 10: recheck `active` AFTER acquiring `key_tracker` so a thread that passed
+        // the pre-lock check before final release can NEVER emit after `active = false`.
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
         match tracker.record_event(ev) {
             DiscreteRecordOutcome::RejectedStale => false,
             DiscreteRecordOutcome::Accepted(snapshot) => {
@@ -907,8 +1030,24 @@ impl DirectInputState {
         }
     }
 
+    /// Linearise final deactivation (`active = false`) together with the final `ReleaseAll` +
+    /// empty `PIKS` burst under `key_tracker` (F-13 Bug 10).
+    fn deactivate_and_release_all_on<S: TransportSession>(&self, control: &S) {
+        self.deactivated.store(true, Ordering::Release);
+        let mut tracker = self
+            .key_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.active.store(false, Ordering::Release);
+        let snapshot = tracker.record_release_all();
+        send_pinned_release_all(control);
+        if let Some(snapshot) = snapshot {
+            send_pinned_key_state_snapshot(control, &snapshot, 2);
+        }
+    }
+
     /// Atomically sample and transmit a periodic `PIKS` heartbeat (held state or empty tail) under
-    /// the tracker lock so an older heartbeat can never race after a newer release.
+    /// the tracker lock so an older heartbeat can never race after a newer release or shutdown.
     fn send_periodic_snapshot_on<S: TransportSession>(
         &self,
         control: &S,
@@ -917,15 +1056,24 @@ impl DirectInputState {
             .key_tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
         let snapshot = tracker.periodic_snapshot()?;
         send_pinned_key_state_snapshot(control, &snapshot, 1);
         Some(snapshot)
     }
 
     fn publish_legs(&self, control: LegSession, media: LegSession) {
+        let _tracker = self
+            .key_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = self.control.set(control);
         let _ = self.media.set(media);
-        self.active.store(true, Ordering::Release);
+        if !self.deactivated.load(Ordering::Acquire) {
+            self.active.store(true, Ordering::Release);
+        }
     }
 
     fn live_media(&self) -> Option<&LegSession> {
@@ -941,6 +1089,16 @@ impl DirectInputState {
     }
 
     fn deactivate(&self) {
+        self.deactivated.store(true, Ordering::Release);
+        let _tracker = self
+            .key_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn mark_inactive_nonblocking(&self) {
+        self.deactivated.store(true, Ordering::Release);
         self.active.store(false, Ordering::Release);
     }
 
@@ -951,19 +1109,26 @@ impl DirectInputState {
         self.control.get().filter(|c| !c.is_closed())
     }
 
-    fn try_send_input(&self, ev: &InputEvent) -> bool {
+    fn try_send_input(&self, ev: &InputEvent) -> TrySendOutcome {
+        if self.deactivated.load(Ordering::Acquire) {
+            return TrySendOutcome::Deactivated;
+        }
         if !self.active.load(Ordering::Acquire) {
-            return false;
+            return if self.control.get().is_none() {
+                TrySendOutcome::NotPublished
+            } else {
+                TrySendOutcome::Deactivated
+            };
         }
         let Some(control) = self.control.get() else {
-            return false;
+            return TrySendOutcome::NotPublished;
         };
         if control.is_closed() {
-            return false;
+            return TrySendOutcome::Deactivated;
         }
         let tx_us = now_monotonic_us();
         if !self.send_input_on(control, ev) {
-            return true;
+            return TrySendOutcome::Handled;
         }
         if let Some(tele) = self.telemetry.upgrade() {
             let rec = telemetry::FlightRecord::input_trace(
@@ -981,7 +1146,7 @@ impl DirectInputState {
             tele.record_flight(rec);
             tele.emit_record_if_tracing(rec);
         }
-        true
+        TrySendOutcome::Handled
     }
 
     fn try_release_all(&self) -> bool {
@@ -996,6 +1161,61 @@ impl DirectInputState {
         }
         let tx_us = now_monotonic_us();
         self.send_release_all_on(control);
+        if let Some(tele) = self.telemetry.upgrade() {
+            let ev = InputEvent::new(0, tx_us, InputKind::ReleaseAll, 0, 0, 0);
+            let rec = telemetry::FlightRecord::input_trace(
+                tx_us,
+                telemetry::TraceRole::Viewer,
+                ev.seq,
+                input_kind_code(ev.kind),
+                0,
+                ev.ts_us,
+                tx_us,
+                tx_us,
+                0,
+                0,
+            );
+            tele.record_flight(rec);
+            tele.emit_record_if_tracing(rec);
+        }
+        true
+    }
+
+    /// Bounded shutdown/drop helper (F-13 Bugs 10 & 11): marks `active = false` immediately so no
+    /// racing `KeyDown` can emit, then tries to acquire `key_tracker` for up to `max_wait` to
+    /// transmit the final `ReleaseAll` + empty `PIKS` burst. Returns `false` (without blocking)
+    /// when `key_tracker` remains contended or legs are unpublished/closed, letting the viewer
+    /// thread's `ReleaseAllNow` + `Shutdown` path finish cleanly.
+    fn try_deactivate_and_release_all_bounded(&self, max_wait: Duration) -> bool {
+        self.deactivated.store(true, Ordering::Release);
+        self.active.store(false, Ordering::Release);
+        let Some(control) = self.control.get() else {
+            return false;
+        };
+        if control.is_closed() {
+            return false;
+        }
+        let deadline = Instant::now() + max_wait;
+        let mut tracker = loop {
+            match self.key_tracker.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(2).min(rem));
+                }
+            }
+        };
+        let tx_us = now_monotonic_us();
+        let snapshot = tracker.record_release_all();
+        send_pinned_release_all(control);
+        if let Some(snapshot) = snapshot {
+            send_pinned_key_state_snapshot(control, &snapshot, 2);
+        }
+        drop(tracker);
         if let Some(tele) = self.telemetry.upgrade() {
             let ev = InputEvent::new(0, tx_us, InputKind::ReleaseAll, 0, 0, 0);
             let rec = telemetry::FlightRecord::input_trace(
@@ -1058,7 +1278,7 @@ impl PinnedViewerHandle {
         if !self.allow_input {
             return;
         }
-        if !self.direct_input.try_send_input(&ev) {
+        if self.direct_input.try_send_input(&ev) == TrySendOutcome::NotPublished {
             let _ = self.tx.send(PinnedViewerCommand::ForwardInput(ev));
         }
     }
@@ -1137,7 +1357,14 @@ impl PinnedViewerHandle {
     /// Gracefully release held keys (when interactive) and shut down the viewer.
     pub fn shutdown(&self) {
         if self.allow_input {
+            // F-13 (Bugs 10 & 11): deactivate `active = false` and attempt bounded direct release
+            // first so a wedged viewer loop cannot delay release and no racing KeyDown can follow.
+            let _ = self
+                .direct_input
+                .try_deactivate_and_release_all_bounded(VIEWER_GUARD_KEY_LOCK_BUDGET);
             let _ = self.tx.send(PinnedViewerCommand::ReleaseAllNow);
+        } else {
+            self.direct_input.mark_inactive_nonblocking();
         }
         let _ = self.tx.send(PinnedViewerCommand::Shutdown);
     }
@@ -1159,9 +1386,14 @@ pub fn spawn_pinned_viewer(
         .unwrap_or_else(|| Arc::new(TelemetryHub::in_memory()));
     let direct_input = Arc::new(DirectInputState::new(&shared_telemetry));
     let direct_input_bg = Arc::clone(&direct_input);
+    let active_presentation = Arc::new(AtomicBool::new(true));
+    let guard_active_presentation = Arc::clone(&active_presentation);
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<PinnedViewerCommand>();
     let guard_tx = cmd_tx.clone();
     let host_err = Arc::clone(&host);
+    let guard_host = Arc::downgrade(&host);
+    let guard_direct_input = Arc::clone(&direct_input);
+    let spawned_at = Instant::now();
 
     let join_handle = match std::thread::Builder::new()
         .name("plugged-in-pinned-viewer".into())
@@ -1183,6 +1415,7 @@ pub fn spawn_pinned_viewer(
                 cmd_rx,
                 shared_telemetry,
                 direct_input_bg,
+                active_presentation,
             )));
         }) {
         Ok(handle) => Some(handle),
@@ -1199,6 +1432,10 @@ pub fn spawn_pinned_viewer(
         _shutdown_guard: Arc::new(PinnedViewerShutdownGuard {
             tx: guard_tx,
             allow_input,
+            direct_input: guard_direct_input,
+            active_presentation: guard_active_presentation,
+            host: guard_host,
+            spawned_at,
             join: std::sync::Mutex::new(join_handle),
         }),
     }
@@ -1460,6 +1697,21 @@ fn release_all_traced(
     record_viewer_input_trace(telemetry, prod, &ev, 0, tx_us);
 }
 
+/// Linearise final deactivation (`active = false`) and final `ReleaseAll` + empty `PIKS` burst
+/// under `DirectInputState::key_tracker` so no racing `KeyDown` can emit after final release
+/// (F-13 Bug 10).
+fn deactivate_and_release_all_traced(
+    control: &LegSession,
+    direct_input: &DirectInputState,
+    telemetry: &TelemetryHub,
+    prod: &mut telemetry::FlightRecorderProducer,
+) {
+    let tx_us = now_monotonic_us();
+    direct_input.deactivate_and_release_all_on(control);
+    let ev = InputEvent::new(0, tx_us, InputKind::ReleaseAll, 0, 0, 0);
+    record_viewer_input_trace(telemetry, prod, &ev, 0, tx_us);
+}
+
 /// Viewer-side `SystemWillSleep` subscription (inert without a coordinator).
 struct ViewerSleepListener {
     listener: Option<PowerListenerGuard>,
@@ -1564,7 +1816,12 @@ async fn rebind_viewer_endpoints(
     host.on_notice(rebind_notice(ev, elapsed_us, &failures));
 }
 
-const MAX_DECODE_QUEUE_FRAMES: usize = 4;
+/// Bound on frames queued for the decode thread (D-009).
+///
+/// 8 frames is ~67 ms at 120 fps and ~133 ms at 60 fps: enough to ride out a brief Wi-Fi
+/// burst or one compositor hitch without discarding the chain and forcing an IDR, while an
+/// IDR still flushes every stale queued frame at once.
+const MAX_DECODE_QUEUE_FRAMES: usize = 8;
 
 struct DecodeAdmission {
     dropped: Vec<(u64, u32)>,
@@ -1751,6 +2008,67 @@ fn handle_frame_presented_local(
     host.on_frame_presented(frame_id, present_ts_us);
 }
 
+/// Wrapper around [`ScreenShareHost`] passed into the dedicated decoder thread so that once
+/// `active_presentation` flips `false` (disconnect or abandonment), a detached wedged decoder
+/// that later unblocks emits ZERO stale presentation, drop, or anomaly callbacks (F-13 Bug 12).
+struct FencedScreenShareHost {
+    inner: Arc<dyn ScreenShareHost>,
+    active: Arc<AtomicBool>,
+}
+
+impl ScreenShareHost for FencedScreenShareHost {
+    fn on_video_frame(
+        &self,
+        frame: &crate::VideoFrame,
+        is_warmup: bool,
+    ) -> crate::FramePresentation {
+        if !self.active.load(Ordering::Acquire) {
+            return crate::FramePresentation::default();
+        }
+        self.inner.on_video_frame(frame, is_warmup)
+    }
+
+    fn presented_frame_count(&self) -> Option<u64> {
+        self.inner.presented_frame_count()
+    }
+
+    fn on_frame_presented(&self, frame_id: u32, present_ts_us: u64) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        self.inner.on_frame_presented(frame_id, present_ts_us);
+    }
+
+    fn on_surface_rendered(&self, frame_id: u32, width: u32, height: u32, decode_done_us: u64) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        self.inner
+            .on_surface_rendered(frame_id, width, height, decode_done_us);
+    }
+
+    fn on_drop_event(
+        &self,
+        stage: &'static str,
+        capture_seq: u64,
+        frame_id: Option<u32>,
+        detail: &str,
+    ) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        self.inner
+            .on_drop_event(stage, capture_seq, frame_id, detail);
+    }
+
+    fn on_notice(&self, message: String) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        self.inner.on_notice(message);
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn spawn_pinned_decoder_thread(
     queue: Arc<DecodeQueue>,
@@ -1760,10 +2078,16 @@ fn spawn_pinned_decoder_thread(
     host: Arc<dyn ScreenShareHost>,
     telemetry: Arc<TelemetryHub>,
     bound_control: std::sync::mpsc::Receiver<LegSession>,
+    active_presentation: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<HashMap<u32, PendingViewerFrameMeta>> {
+    let fenced_host: Arc<dyn ScreenShareHost> = Arc::new(FencedScreenShareHost {
+        inner: host,
+        active: Arc::clone(&active_presentation),
+    });
     std::thread::Builder::new()
         .name("plugged-in-pinned-decoder".into())
         .spawn(move || {
+            let host = fenced_host;
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             plugged_in_media::apple::elevate_media_thread_qos();
 
@@ -1850,6 +2174,10 @@ fn spawn_pinned_decoder_thread(
 
             let mut local_ctrl_buf: Vec<DecodeControlMsg> = Vec::with_capacity(16);
             loop {
+                if !active_presentation.load(Ordering::Acquire) {
+                    drop(decoder.take());
+                    break;
+                }
                 let (job, dec_ready, closed) = {
                     let mut guard = queue
                         .state
@@ -1874,24 +2202,31 @@ fn spawn_pinned_decoder_thread(
                     (job, dec_ready, closed)
                 };
 
+                if !active_presentation.load(Ordering::Acquire) {
+                    drop(decoder.take());
+                    break;
+                }
+
                 for msg in local_ctrl_buf.drain(..) {
                     match msg {
                         DecodeControlMsg::FramePresented {
                             frame_id,
                             present_ts_us,
                         } => {
-                            handle_frame_presented_local(
-                                frame_id,
-                                present_ts_us,
-                                &mut pending_meta,
-                                &mut last_presented_frame,
-                                host.as_ref(),
-                                &telemetry,
-                                &mut flight_prod,
-                            );
-                            shared
-                                .last_presented_frame
-                                .store(last_presented_frame, Ordering::Release);
+                            if active_presentation.load(Ordering::Acquire) {
+                                handle_frame_presented_local(
+                                    frame_id,
+                                    present_ts_us,
+                                    &mut pending_meta,
+                                    &mut last_presented_frame,
+                                    host.as_ref(),
+                                    &telemetry,
+                                    &mut flight_prod,
+                                );
+                                shared
+                                    .last_presented_frame
+                                    .store(last_presented_frame, Ordering::Release);
+                            }
                         }
                         DecodeControlMsg::DropPendingMeta(fid) => {
                             pending_meta.remove(&fid);
@@ -1900,7 +2235,10 @@ fn spawn_pinned_decoder_thread(
                 }
 
                 let mut notify_vack = false;
-                if dec_ready && let Some(ref mut dec) = decoder {
+                if dec_ready
+                    && active_presentation.load(Ordering::Acquire)
+                    && let Some(ref mut dec) = decoder
+                {
                     let (decoded_any, had_err) = drain_decoder_outputs_core(
                         dec.as_mut(),
                         host.as_ref(),
@@ -1931,6 +2269,10 @@ fn spawn_pinned_decoder_thread(
                 }
 
                 if let Some(DecodeFrameJob { encoded, reasm_us }) = job {
+                    if !active_presentation.load(Ordering::Acquire) {
+                        drop(decoder.take());
+                        break;
+                    }
                     let dims = (encoded.width.max(16), encoded.height.max(16));
                     let need_recreate = match decoder.as_ref() {
                         None => true,
@@ -1979,6 +2321,10 @@ fn spawn_pinned_decoder_thread(
                     } else {
                         decoder_dims = Some(dims);
                     }
+                    if !active_presentation.load(Ordering::Acquire) {
+                        drop(decoder.take());
+                        break;
+                    }
                     if let Some(ref mut dec) = decoder {
                         if pending_meta.len() >= 128 {
                             let min_keep = encoded.frame_id.saturating_sub(64);
@@ -2001,6 +2347,12 @@ fn spawn_pinned_decoder_thread(
                         );
                         match dec.submit(&encoded, reasm_us) {
                             Ok(()) => {
+                                // F-13 Bug 12: if this decoder was detached while wedged inside
+                                // `submit()`, abort immediately with ZERO presentation callbacks.
+                                if !active_presentation.load(Ordering::Acquire) {
+                                    drop(decoder.take());
+                                    break;
+                                }
                                 let (decoded_any, had_err) = drain_decoder_outputs_core(
                                     dec.as_mut(),
                                     host.as_ref(),
@@ -2030,6 +2382,10 @@ fn spawn_pinned_decoder_thread(
                                 }
                             }
                             Err(e) => {
+                                if !active_presentation.load(Ordering::Acquire) {
+                                    drop(decoder.take());
+                                    break;
+                                }
                                 let msg = e.to_string();
                                 shared.decode_error_flag.store(true, Ordering::Release);
                                 notify_vack = true;
@@ -2053,7 +2409,7 @@ fn spawn_pinned_decoder_thread(
                     }
                 }
 
-                if notify_vack {
+                if notify_vack && active_presentation.load(Ordering::Acquire) {
                     sync_stats(
                         &shared,
                         last_decoded_frame,
@@ -2070,7 +2426,9 @@ fn spawn_pinned_decoder_thread(
                 }
 
                 if closed {
-                    if let Some(ref mut dec) = decoder {
+                    if active_presentation.load(Ordering::Acquire)
+                        && let Some(ref mut dec) = decoder
+                    {
                         let _ = drain_decoder_outputs_core(
                             dec.as_mut(),
                             host.as_ref(),
@@ -2120,6 +2478,7 @@ async fn run_pinned_viewer(
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<PinnedViewerCommand>,
     telemetry: Arc<TelemetryHub>,
     direct_input: Arc<DirectInputState>,
+    active_presentation: Arc<AtomicBool>,
 ) {
     let local_addr = cfg
         .transport
@@ -2153,6 +2512,7 @@ async fn run_pinned_viewer(
     let decode_stats = Arc::new(SharedDecodeStats::default());
     let vack_notify = Arc::new(tokio::sync::Notify::new());
     let (control_tx, control_rx) = std::sync::mpsc::channel();
+    let decode_spawned_at = Instant::now();
     let decode_thread = spawn_pinned_decoder_thread(
         Arc::clone(&decode_queue),
         Arc::clone(&decode_stats),
@@ -2161,6 +2521,7 @@ async fn run_pinned_viewer(
         Arc::clone(&host),
         Arc::clone(&telemetry),
         control_rx,
+        Arc::clone(&active_presentation),
     );
 
     let setup = {
@@ -2183,18 +2544,34 @@ async fn run_pinned_viewer(
     let legs = match setup {
         Some(Ok(legs)) => legs,
         Some(Err(e)) => {
+            active_presentation.store(false, Ordering::Release);
             host.on_notice(format!("Pinned screen viewer setup failed: {e}"));
             cfg.transport.close();
+            decode_queue.close();
             drop(control_tx);
-            let _ = decode_thread.join();
+            let _ = join_decoder_bounded(
+                decode_thread,
+                decode_spawned_at,
+                host.as_ref(),
+                active_presentation.as_ref(),
+            )
+            .await;
             sleep_listener.finish(None, sleep_ack);
             host.on_peer_disconnected(local_addr);
             return;
         }
         None => {
+            active_presentation.store(false, Ordering::Release);
             cfg.transport.close();
+            decode_queue.close();
             drop(control_tx);
-            let _ = decode_thread.join();
+            let _ = join_decoder_bounded(
+                decode_thread,
+                decode_spawned_at,
+                host.as_ref(),
+                active_presentation.as_ref(),
+            )
+            .await;
             sleep_listener.finish(None, sleep_ack);
             host.on_peer_disconnected(local_addr);
             return;
@@ -2360,8 +2737,15 @@ async fn run_pinned_viewer(
                 }
                 Some(PinnedViewerCommand::Shutdown) | None => {
                     if allow_input {
-                        release_all_traced(&control, &direct_input, &telemetry, &mut flight_prod);
+                        deactivate_and_release_all_traced(
+                            &control,
+                            &direct_input,
+                            &telemetry,
+                            &mut flight_prod,
+                        );
                         sent_release_on_exit = true;
+                    } else {
+                        direct_input.deactivate();
                     }
                     break;
                 }
@@ -2369,8 +2753,15 @@ async fn run_pinned_viewer(
             // System sleep, step 1: ungated `ReleaseAll` before anything else is torn down.
             ack = sleep_listener.next_will_sleep() => {
                 if allow_input {
-                    release_all_traced(&control, &direct_input, &telemetry, &mut flight_prod);
+                    deactivate_and_release_all_traced(
+                        &control,
+                        &direct_input,
+                        &telemetry,
+                        &mut flight_prod,
+                    );
                     sent_release_on_exit = true;
+                } else {
+                    direct_input.deactivate();
                 }
                 sleep_ack = Some(ack);
                 break;
@@ -2636,9 +3027,17 @@ async fn run_pinned_viewer(
                         encoded.last_injected_input_seq,
                     );
                     let admission = decode_queue.push_frame(DecodeFrameJob { encoded, reasm_us });
+                    // D-009: a queue overflow is bounded recovery (chain discarded, IDR
+                    // requested), not a decoder failure. Use the existing recovery stage:
+                    // `viewer_decode_err` makes desktop hosts raise a "Video decode error"
+                    // banner, and a new stage name would be mis-mapped by
+                    // `TelemetryHub::record_drop` and the bench `DropStage` schema.
                     let (stage, detail) = if admission.overflow {
                         reassembler.mark_decode_error();
-                        ("viewer_decode_err", "decode queue full, discarded dependent chain")
+                        (
+                            "viewer_keyframe_wait_suppressed",
+                            "decode queue overflow, dependent chain discarded pending recovery IDR",
+                        )
                     } else {
                         ("viewer_keyframe_wait_suppressed", "queued frame superseded by IDR")
                     };
@@ -2677,11 +3076,21 @@ async fn run_pinned_viewer(
         }
     }
 
-    // Disarm the direct-input fast-path before teardown closes `control`.
-    direct_input.deactivate();
+    // No rebind may race teardown; also unregisters its power/network listeners.
+    drop(rebind);
+    // Step 1 (either leg closing, Shutdown, or system sleep): linearised `active = false` +
+    // redundant ReleaseAll on `VO` (interactive only). F-13 (Bug 10): runs under `key_tracker`
+    // before the decoder drain and join below, so neither a wedged decoder nor a racing KeyDown
+    // can ever hold remote keys down.
+    if allow_input && !sent_release_on_exit && !control.is_closed() {
+        deactivate_and_release_all_traced(&control, &direct_input, &telemetry, &mut flight_prod);
+    } else {
+        // Disarm the direct-input fast-path before teardown closes `control`.
+        direct_input.deactivate();
+    }
 
     // Forward any queued `FramePresented` timestamps, close the decoder queue, and join the
-    // dedicated decode thread so every in-flight frame is drained and `decoder` drops cleanly.
+    // dedicated decode thread (bounded) so in-flight frames drain and `decoder` drops cleanly.
     while let Ok(cmd) = cmd_rx.try_recv() {
         if let PinnedViewerCommand::FramePresented(frame_id, present_ts_us) = cmd {
             decode_queue.push_control(DecodeControlMsg::FramePresented {
@@ -2691,29 +3100,33 @@ async fn run_pinned_viewer(
         }
     }
     decode_queue.close();
-    let mut pending_meta = decode_thread.join().unwrap_or_default();
-    let mut final_presented = decode_stats.last_presented_frame.load(Ordering::Acquire);
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        if let PinnedViewerCommand::FramePresented(frame_id, present_ts_us) = cmd {
-            handle_frame_presented_local(
-                frame_id,
-                present_ts_us,
-                &mut pending_meta,
-                &mut final_presented,
-                host.as_ref(),
-                &telemetry,
-                &mut flight_prod,
-            );
+    let (mut pending_meta, decoder_faulted) = join_decoder_bounded(
+        decode_thread,
+        decode_spawned_at,
+        host.as_ref(),
+        active_presentation.as_ref(),
+    )
+    .await;
+    if !decoder_faulted {
+        let mut final_presented = decode_stats.last_presented_frame.load(Ordering::Acquire);
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let PinnedViewerCommand::FramePresented(frame_id, present_ts_us) = cmd {
+                handle_frame_presented_local(
+                    frame_id,
+                    present_ts_us,
+                    &mut pending_meta,
+                    &mut final_presented,
+                    host.as_ref(),
+                    &telemetry,
+                    &mut flight_prod,
+                );
+            }
         }
     }
+    // F-13 Bug 12: unconditionally disarm presentation callbacks before disconnect so no
+    // detached or late decoder activity can invoke `host.on_video_frame` / `on_frame_presented`.
+    active_presentation.store(false, Ordering::Release);
 
-    // No rebind may race teardown; also unregisters its power/network listeners.
-    drop(rebind);
-    // Step 1 (either leg closing, Shutdown, or system sleep): redundant ReleaseAll on `VO`
-    // (interactive only).
-    if allow_input && !sent_release_on_exit && !control.is_closed() {
-        release_all_traced(&control, &direct_input, &telemetry, &mut flight_prod);
-    }
     telemetry.drain_producers();
     // Step 2: cancel the bulk receiver, flush briefly, and close BOTH legs so
     // the host learns of the disconnect immediately.
@@ -2724,7 +3137,8 @@ async fn run_pinned_viewer(
             .is_err()
     {
         handle.abort();
-        let _ = handle.await;
+        // F-13 Bug 11: bound post-abort bulk wait (`100 ms`).
+        let _ = tokio::time::timeout(Duration::from_millis(100), &mut handle).await;
     }
     if allow_input {
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -2800,9 +3214,14 @@ mod tests {
         }
     }
 
+    /// Frame ids `1..=MAX_DECODE_QUEUE_FRAMES` (the queue at exactly its cap).
+    fn full_queue_ids() -> Vec<u32> {
+        (1..=u32::try_from(MAX_DECODE_QUEUE_FRAMES).unwrap()).collect()
+    }
+
     fn full_decode_queue() -> DecodeQueue {
         let queue = DecodeQueue::new();
-        for fid in 1..=4 {
+        for fid in full_queue_ids() {
             let admission = queue.push_frame(decode_job(fid, false));
             assert!(!admission.overflow && admission.dropped.is_empty());
         }
@@ -2820,31 +3239,51 @@ mod tests {
             .collect()
     }
 
+    fn attributed(ids: &[u32]) -> Vec<(u64, u32)> {
+        ids.iter().map(|&fid| (100 + u64::from(fid), fid)).collect()
+    }
+
     #[test]
     fn idr_replaces_full_queue_and_attributes_every_displaced_frame() {
         let queue = full_decode_queue();
-        let admission = queue.push_frame(decode_job(5, true));
+        let ids = full_queue_ids();
+        let next = u32::try_from(ids.len()).unwrap() + 1;
+        let admission = queue.push_frame(decode_job(next, true));
         assert!(!admission.overflow);
-        assert_eq!(admission.dropped, [(101, 1), (102, 2), (103, 3), (104, 4)]);
+        assert_eq!(admission.dropped, attributed(&ids));
         let state = queue.state.lock().unwrap();
-        assert_eq!(pending_removals(&state), [1, 2, 3, 4]);
+        assert_eq!(pending_removals(&state), ids);
         assert_eq!(state.frames.len(), 1);
-        assert_eq!(state.frames[0].encoded.frame_id, 5);
+        assert_eq!(state.frames[0].encoded.frame_id, next);
         assert!(state.frames[0].encoded.is_keyframe);
     }
 
     #[test]
     fn overflow_discards_entire_chain_including_trigger_and_requests_recovery() {
         let queue = full_decode_queue();
-        let admission = queue.push_frame(decode_job(5, false));
+        let mut ids = full_queue_ids();
+        let next = u32::try_from(ids.len()).unwrap() + 1;
+        let admission = queue.push_frame(decode_job(next, false));
         assert!(admission.overflow);
-        assert_eq!(
-            admission.dropped,
-            [(101, 1), (102, 2), (103, 3), (104, 4), (105, 5)]
-        );
+        ids.push(next);
+        assert_eq!(admission.dropped, attributed(&ids));
         let state = queue.state.lock().unwrap();
-        assert_eq!(pending_removals(&state), [1, 2, 3, 4, 5]);
+        assert_eq!(pending_removals(&state), ids);
         assert!(state.frames.is_empty());
+    }
+
+    /// D-009: a burst shorter than the cap (the old 4-frame cap, ~33 ms at 120 fps) must not
+    /// overflow, discard the chain, or force a recovery IDR.
+    #[test]
+    fn d009_short_burst_below_cap_is_absorbed_without_overflow() {
+        assert_eq!(MAX_DECODE_QUEUE_FRAMES, 8);
+        let queue = DecodeQueue::new();
+        for fid in 1..=5 {
+            let admission = queue.push_frame(decode_job(fid, false));
+            assert!(!admission.overflow, "frame {fid} must queue");
+            assert!(admission.dropped.is_empty());
+        }
+        assert_eq!(queue.state.lock().unwrap().frames.len(), 5);
     }
 
     #[test]
@@ -3036,6 +3475,7 @@ mod tests {
 
         let tele = Arc::new(TelemetryHub::in_memory());
         let direct = Arc::new(DirectInputState::new(&tele));
+        direct.active.store(true, Ordering::Release);
         let (viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_B004);
 
         let down_1 = InputEvent::new(1, 10, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
@@ -3095,5 +3535,158 @@ mod tests {
                 assert!(!snap.has_held_inputs());
             }
         }
+    }
+
+    /// F-13 Bug 10: a racing `KeyDown` (even one that passed the pre-lock `active == true` check
+    /// before final release) can NEVER emit after `deactivate_and_release_all_on`.
+    #[tokio::test]
+    async fn f13_racing_key_down_never_emits_after_final_release() {
+        use plugged_in_protocol::hid::{KEY_A, KEY_B};
+        use plugged_in_transport::{NetProfile, SimSession};
+
+        let tele = Arc::new(TelemetryHub::in_memory());
+        let direct = Arc::new(DirectInputState::new(&tele));
+        direct.active.store(true, Ordering::Release);
+        let (viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF13_B010);
+
+        let initial_down = InputEvent::new(1, 10, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
+        assert!(direct.send_input_on(&viewer_sim, &initial_down));
+
+        // Deterministic interleaving: hold `key_tracker` on a helper thread that performs final
+        // deactivation + ReleaseAll, while a racing sender is already inside `send_input_on`
+        // waiting on `key_tracker` after observing `active == true`.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (release_done_tx, release_done_rx) = std::sync::mpsc::channel::<()>();
+
+        let d_rel = Arc::clone(&direct);
+        let sim_rel = viewer_sim.clone();
+        let b_rel = Arc::clone(&barrier);
+        let releaser = std::thread::spawn(move || {
+            let guard = d_rel
+                .key_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            b_rel.wait();
+            // Give the racing sender time to block on `key_tracker.lock()`.
+            std::thread::sleep(Duration::from_millis(20));
+            drop(guard);
+            d_rel.deactivate_and_release_all_on(&sim_rel);
+            let _ = release_done_tx.send(());
+        });
+
+        let d_race = Arc::clone(&direct);
+        let sim_race = viewer_sim.clone();
+        let b_race = Arc::clone(&barrier);
+        let racer = std::thread::spawn(move || {
+            b_race.wait();
+            let mut sent_after_inactive = 0usize;
+            for seq in 2..=20u64 {
+                let ev = InputEvent::new(seq, 20 + seq, InputKind::KeyDown, u16::from(KEY_B), 1, 0);
+                if d_race.send_input_on(&sim_race, &ev) && !d_race.active.load(Ordering::Acquire) {
+                    sent_after_inactive += 1;
+                }
+            }
+            sent_after_inactive
+        });
+
+        releaser.join().expect("releaser join");
+        release_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("release done");
+        let _ = racer.join().expect("racer join");
+
+        // Any direct send after deactivation must be rejected cleanly.
+        let late_down = InputEvent::new(99, 999, InputKind::KeyDown, u16::from(KEY_B), 1, 0);
+        assert!(!direct.send_input_on(&viewer_sim, &late_down));
+        assert!(direct.send_periodic_snapshot_on(&viewer_sim).is_none());
+
+        // Inspect exact wire order: once the final `ReleaseAll` burst appears, ZERO `KeyDown`
+        // datagrams may follow it.
+        let mut received = Vec::new();
+        while let Ok(Ok(d)) =
+            tokio::time::timeout(Duration::from_millis(30), host_sim.recv_raw_datagram()).await
+        {
+            received.push(d);
+        }
+        let mut saw_release_all = false;
+        let mut key_downs_after_release = 0usize;
+        for d in &received {
+            if d.len() == super::super::PINNED_INPUT_WIRE_LEN && d[0..4] == super::super::MAGIC_PIIN
+            {
+                let ev = InputEvent::decode(&d[4..]).expect("decode PIIN");
+                match ev.kind {
+                    InputKind::ReleaseAll => saw_release_all = true,
+                    InputKind::KeyDown if saw_release_all => key_downs_after_release += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_release_all, "final ReleaseAll must appear on the wire");
+        assert_eq!(
+            key_downs_after_release, 0,
+            "ZERO KeyDown datagrams may appear after final ReleaseAll"
+        );
+    }
+
+    /// F-13 Bug 11: `try_deactivate_and_release_all_bounded` must return promptly when
+    /// `key_tracker` is contended (even with live legs published) and must still mark
+    /// `active = false` immediately.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f13_try_deactivate_and_release_bounded_does_not_hang_on_contended_key_tracker() {
+        let endpoint =
+            || QuicPeer::bind(SocketAddr::new(LOOPBACK, 0), PathKind::DirectLan).expect("bind");
+        let server = endpoint();
+        let client = endpoint();
+        let addr = server.local_addr().expect("server addr");
+        let (accepted, connected) = tokio::join!(
+            server.accept(),
+            client.connect_with_role(addr, PathKind::DirectLan, SessionRole::Input)
+        );
+        let _other = accepted.expect("accept").expect("peer");
+        let session = connected.expect("connect");
+
+        let tele = Arc::new(TelemetryHub::in_memory());
+        let direct = Arc::new(DirectInputState::new(&tele));
+        direct.publish_legs(LegSession::from(session.clone()), LegSession::from(session));
+
+        // Hold `key_tracker` on a background thread while calling bounded deactivation.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+        let d_hold = Arc::clone(&direct);
+        let holder = std::thread::spawn(move || {
+            let _guard = d_hold.key_tracker.lock().expect("lock key_tracker");
+            let _ = locked_tx.send(());
+            let _ = unlock_rx.recv_timeout(Duration::from_secs(5));
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("holder acquired lock");
+
+        let d_call = Arc::clone(&direct);
+        let (released, elapsed) = tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let released = d_call.try_deactivate_and_release_all_bounded(Duration::from_millis(40));
+            (released, start.elapsed())
+        })
+        .await
+        .expect("spawn_blocking");
+        assert!(
+            !released,
+            "contended key_tracker must time out cleanly rather than hanging"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(30) && elapsed < Duration::from_millis(250),
+            "bounded deactivate duration out of range: {elapsed:?}"
+        );
+        assert!(
+            !direct.active.load(Ordering::Acquire),
+            "active must flip false immediately even when key_tracker is contended"
+        );
+        assert!(direct.deactivated.load(Ordering::Acquire));
+
+        let _ = unlock_tx.send(());
+        holder.join().expect("holder join");
+        server.close();
+        client.close();
     }
 }

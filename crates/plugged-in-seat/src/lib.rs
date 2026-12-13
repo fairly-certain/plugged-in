@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,13 +27,13 @@ use plugged_in_core::{
 };
 use plugged_in_platform::{
     BufferProfile, InputInjector, ModifierPolicy, NetworkCoordinator, PhysicalWakePolicy,
-    PowerCoordinator, PowerEvent, SeatAuthPolicy, SeatLease, SleepAck, TrafficClass,
+    PlatformError, PowerCoordinator, PowerEvent, SeatAuthPolicy, SeatLease, SleepAck, TrafficClass,
     native_display_topology, probe_permissions, request_and_open_settings,
     resolve_auth_policy_for_allowlist, reveal_current_app_in_finder, verify_unix_peer_with_policy,
 };
 use plugged_in_protocol::{
     ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, Edge, FormFactor,
-    PermissionKind, PermissionStatus, PinScheme, SEAT_KVM_MIN_PROTOCOL_VERSION,
+    PermissionKind, PermissionStatus, PinScheme, ReceiverKeyState, SEAT_KVM_MIN_PROTOCOL_VERSION,
     SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission, ScreenShareAnswer,
     ScreenShareOffer, SeatAnswer, SeatDescriptor, SeatOffer, SeatReadiness, SeatRequest,
     SeatResponse, SeatRole, ViewerSessionGrant, is_valid_session_binding_token,
@@ -104,6 +104,657 @@ pub type InjectorFactory = Arc<dyn Fn() -> Box<dyn InputInjector> + Send + Sync>
 /// Runs on a blocking thread after a pinned host streamer exits and on every
 /// [`SeatService::shutdown_active`]. It must be idempotent (a second call finds no record).
 pub type DisplayRestoreHook = Arc<dyn Fn() + Send + Sync>;
+
+/// F-13 Seat stop budget (`<= 3 s` in total; display restore `<= 2 s`): wait this long for a
+/// screen task to stop after revocation before aborting it.
+const SCREEN_TASK_STOP_BUDGET: Duration = Duration::from_millis(1_200);
+/// Grace after `abort()`. A task stuck inside a synchronous native call never sees the
+/// abort, so it is detached and reported after this.
+const SCREEN_TASK_ABORT_GRACE: Duration = Duration::from_millis(100);
+/// Bound on waiting for the display restore hook (runs concurrently with fallback input release).
+/// The hook keeps running on its blocking thread past this, but Seat returns and reports it.
+const DISPLAY_RESTORE_BUDGET: Duration = Duration::from_millis(500);
+/// Bound on waiting for Seat's fallback `InputInjector::release_all()` (runs concurrently with
+/// display restore).
+const INPUT_FALLBACK_BUDGET: Duration = Duration::from_millis(500);
+/// Seat-wide `shutdown_active()` absolute deadline across KVM + screen + display restore (`<= 3 s`).
+const SEAT_SHUTDOWN_DEADLINE: Duration = Duration::from_millis(2_750);
+/// Screen/Seat teardown faults kept for `Status` (`recent_logs`).
+const MAX_SCREEN_FAULTS: usize = 16;
+
+fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Kind of blocking OS resource operation tracked by [`SeatResourceFence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbandonedOpKind {
+    Input,
+    Display,
+}
+
+/// Seat-wide fence tracking the active host display session generation and any actively wedged
+/// (abandoned) OS input or display-restore operations (F-13 Blocker 3).
+#[derive(Default)]
+struct SeatResourceFence {
+    /// Monotonically increasing generation of the newest admitted host screen session.
+    active_display_gen: AtomicU64,
+    /// Wedged/abandoned OS input injector calls still in flight inside the OS/injector.
+    abandoned_input_ops: AtomicUsize,
+    /// Wedged/abandoned OS display-restore calls still in flight inside the OS/hook.
+    abandoned_display_ops: AtomicUsize,
+    /// Active host protective cleanups in flight (prevents a successor from racing predecessor
+    /// display restore or fallback input release before protective cleanup closes).
+    active_cleanups: AtomicUsize,
+}
+
+impl SeatResourceFence {
+    fn activate_host_session(&self) -> u64 {
+        self.active_display_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn current_display_gen(&self) -> u64 {
+        self.active_display_gen.load(Ordering::Acquire)
+    }
+
+    fn inc_cleanup(&self) {
+        self.active_cleanups.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn dec_cleanup(&self) {
+        self.active_cleanups.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn active_cleanups(&self) -> usize {
+        self.active_cleanups.load(Ordering::Acquire)
+    }
+
+    fn inc(&self, kind: AbandonedOpKind) {
+        match kind {
+            AbandonedOpKind::Input => {
+                self.abandoned_input_ops.fetch_add(1, Ordering::AcqRel);
+            }
+            AbandonedOpKind::Display => {
+                self.abandoned_display_ops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn dec(&self, kind: AbandonedOpKind) {
+        match kind {
+            AbandonedOpKind::Input => {
+                self.abandoned_input_ops.fetch_sub(1, Ordering::AcqRel);
+            }
+            AbandonedOpKind::Display => {
+                self.abandoned_display_ops.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn abandoned_input_ops(&self) -> usize {
+        self.abandoned_input_ops.load(Ordering::Acquire)
+    }
+
+    fn abandoned_display_ops(&self) -> usize {
+        self.abandoned_display_ops.load(Ordering::Acquire)
+    }
+}
+
+/// Race-free token for one in-flight blocking OS operation:
+/// - `0`: ACTIVE
+/// - `1`: ABANDONED (already incremented the matching [`SeatResourceFence`] counter)
+/// - `2`: FINISHED (guard dropped; decrements counter iff transitioned from `1`)
+struct AbandonedOpToken {
+    fence: Arc<SeatResourceFence>,
+    kind: AbandonedOpKind,
+    state: AtomicU8,
+}
+
+impl AbandonedOpToken {
+    fn new(fence: Arc<SeatResourceFence>, kind: AbandonedOpKind) -> Arc<Self> {
+        Arc::new(Self {
+            fence,
+            kind,
+            state: AtomicU8::new(0),
+        })
+    }
+
+    fn mark_abandoned(&self) {
+        if self
+            .state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.fence.inc(self.kind);
+        }
+    }
+}
+
+/// RAII guard paired with [`AbandonedOpToken`]: clears the active-op slot and decrements the
+/// Seat abandoned-op counter if teardown abandoned this call while it was still blocked.
+struct OpGuard {
+    token: Arc<AbandonedOpToken>,
+    slot: Option<Arc<Mutex<Option<Arc<AbandonedOpToken>>>>>,
+}
+
+impl OpGuard {
+    fn new(
+        token: Arc<AbandonedOpToken>,
+        slot: Option<Arc<Mutex<Option<Arc<AbandonedOpToken>>>>>,
+    ) -> Self {
+        if let Some(ref s) = slot {
+            *s.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&token));
+        }
+        Self { token, slot }
+    }
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        if let Some(ref s) = self.slot {
+            let mut guard = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.token))
+            {
+                *guard = None;
+            }
+        }
+        if self.token.state.swap(2, Ordering::AcqRel) == 1 {
+            self.token.fence.dec(self.token.kind);
+        }
+    }
+}
+
+/// RAII guard reserving conflicting host resources while protective cleanup is in progress.
+struct CleanupFenceGuard {
+    fence: Arc<SeatResourceFence>,
+}
+
+impl CleanupFenceGuard {
+    fn acquire(fence: Arc<SeatResourceFence>) -> Self {
+        fence.inc_cleanup();
+        Self { fence }
+    }
+}
+
+impl Drop for CleanupFenceGuard {
+    fn drop(&mut self) {
+        self.fence.dec_cleanup();
+    }
+}
+
+/// Shared bounded teardown fault sink (short-held sync mutex, never held across `.await`) so
+/// cancellation-independent cleanup supervisors and natural exits persist faults immediately.
+#[derive(Default)]
+struct SeatFaultSink {
+    faults: Mutex<VecDeque<AbandonedScreenWorker>>,
+}
+
+impl SeatFaultSink {
+    fn push(&self, fault: AbandonedScreenWorker) {
+        let mut guard = self
+            .faults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_SCREEN_FAULTS {
+            guard.pop_front();
+        }
+        guard.push_back(fault);
+    }
+
+    fn push_all(&self, faults: &[AbandonedScreenWorker]) {
+        if faults.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .faults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for fault in faults {
+            if guard.len() >= MAX_SCREEN_FAULTS {
+                guard.pop_front();
+            }
+            guard.push_back(fault.clone());
+        }
+    }
+
+    fn snapshot(&self) -> Vec<AbandonedScreenWorker> {
+        self.faults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+/// A screen worker that missed its stop deadline (F-13). Seat never reports such a stop as
+/// clean: the fault appears in the stop response, in `Status` `recent_logs`, and on stderr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbandonedScreenWorker {
+    /// Screen session the worker belonged to.
+    pub session_id: String,
+    /// Worker name (e.g. `plugged-in-seat-screen-task`, `plugged-in-screen-host`).
+    pub name: String,
+    /// Worker age when Seat gave up on it.
+    pub age: Duration,
+    /// `true` when the worker is still running detached; `false` when it was aborted.
+    pub detached: bool,
+    /// What happened.
+    pub detail: String,
+}
+
+impl AbandonedScreenWorker {
+    /// One-line fault record (`fault:` prefix).
+    #[must_use]
+    pub fn log_line(&self) -> String {
+        format!(
+            "fault: screen session {} worker {} {} (age {} ms, detached={})",
+            self.session_id,
+            self.name,
+            self.detail,
+            self.age.as_millis(),
+            self.detached
+        )
+    }
+}
+
+/// Outcome of [`SessionDisplayRestore::run_once`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestoreOutcome {
+    /// Hook executed and completed cleanly within budget.
+    Completed,
+    /// Skipped because a newer host session generation superseded this session (Blocker 3).
+    SkippedSuperseded,
+    /// Hook panicked during execution.
+    Panicked(String),
+    /// Hook did not finish within budget and continues detached (tracked in `abandoned_display_ops`).
+    TimedOut(Duration),
+}
+
+/// Per-session display restore that runs at most once, fenced by active session generation and
+/// revocation flag so a late/wedged session A can never clobber successor session B's display
+/// mode (F-13 Blockers 3 & 4).
+struct SessionDisplayRestore {
+    hook: DisplayRestoreHook,
+    fence: Arc<SeatResourceFence>,
+    session_gen: u64,
+    revoked: Arc<AtomicBool>,
+    started: AtomicBool,
+    done: Arc<watch::Sender<Option<RestoreOutcome>>>,
+    active_op: Arc<Mutex<Option<Arc<AbandonedOpToken>>>>,
+}
+
+impl SessionDisplayRestore {
+    fn new(hook: DisplayRestoreHook, fence: Arc<SeatResourceFence>, session_gen: u64) -> Arc<Self> {
+        Arc::new(Self {
+            hook,
+            fence,
+            session_gen,
+            revoked: Arc::new(AtomicBool::new(false)),
+            started: AtomicBool::new(false),
+            done: Arc::new(watch::channel(None).0),
+            active_op: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Fence this session's restore because a successor host session has been admitted.
+    fn mark_revoked(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    /// Start the hook if nobody has, then wait up to `budget`.
+    async fn run_once(&self, budget: Duration) -> RestoreOutcome {
+        let mut done_rx = self.done.subscribe();
+        if !self.started.swap(true, Ordering::AcqRel) {
+            let hook = Arc::clone(&self.hook);
+            let fence = Arc::clone(&self.fence);
+            let revoked = Arc::clone(&self.revoked);
+            let session_gen = self.session_gen;
+            let superseded =
+                revoked.load(Ordering::Acquire) || fence.current_display_gen() > session_gen;
+            let done = Arc::clone(&self.done);
+            let active_op = Arc::clone(&self.active_op);
+            if superseded {
+                done.send_replace(Some(RestoreOutcome::SkippedSuperseded));
+            } else {
+                let token = AbandonedOpToken::new(Arc::clone(&fence), AbandonedOpKind::Display);
+                *active_op
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&token));
+                // Detached on purpose: aborting the awaiting task never cancels the restore.
+                drop(tokio::task::spawn_blocking(move || {
+                    let _op_guard = OpGuard::new(token, Some(active_op));
+                    if revoked.load(Ordering::Acquire) || fence.current_display_gen() > session_gen
+                    {
+                        done.send_replace(Some(RestoreOutcome::SkippedSuperseded));
+                        return;
+                    }
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook()));
+                    match res {
+                        Ok(()) => {
+                            done.send_replace(Some(RestoreOutcome::Completed));
+                        }
+                        Err(payload) => {
+                            let msg = panic_payload_to_string(payload.as_ref());
+                            eprintln!("[plugged-in-seat] display restore hook panicked: {msg}");
+                            done.send_replace(Some(RestoreOutcome::Panicked(msg)));
+                        }
+                    }
+                }));
+            }
+        }
+        let started = Instant::now();
+        match tokio::time::timeout(budget, done_rx.wait_for(|o| o.is_some())).await {
+            Ok(Ok(outcome)) => outcome.clone().unwrap_or(RestoreOutcome::Completed),
+            Ok(Err(_)) => RestoreOutcome::Panicked("display restore channel closed".into()),
+            Err(_) => {
+                if let Some(tok) = self
+                    .active_op
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    tok.mark_abandoned();
+                }
+                RestoreOutcome::TimedOut(started.elapsed())
+            }
+        }
+    }
+}
+
+/// Injector state shared between the host session and Seat's fallback release.
+struct TrackedInjectorState {
+    inner: Box<dyn InputInjector>,
+    /// Keys and buttons the OS has accepted as held, mirrored from successful injections.
+    mirror: ReceiverKeyState,
+}
+
+/// Outcome of [`InputReleaseFallback::release_if_held_bounded`] (F-13 Blocker 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FallbackReleaseOutcome {
+    /// No held keys or buttons remained (session already released cleanly).
+    NothingHeld,
+    /// Fallback issued `release_all()` and cleared every held key, button, and dirty release.
+    Released,
+    /// `release_all()` returned `Err(err)`.
+    Failed(String),
+    /// `release_all()` returned `Ok(())`, but held inputs or dirty releases still remained.
+    Incomplete {
+        held_keys: u32,
+        held_buttons: u32,
+        dirty_keys: u32,
+        dirty_buttons: u32,
+    },
+    /// The injector mutex is currently held by a wedged call; fallback could not acquire it.
+    Busy,
+    /// Fallback `release_all()` missed its teardown budget and was detached.
+    TimedOut(Duration),
+    /// Fallback `release_all()` panicked or its blocking helper exited unexpectedly.
+    Panicked(String),
+}
+
+/// Seat-side fallback input release (F-13 Blockers 2 & 3) for embedder-provided injectors:
+/// fences late injections on revocation, bounds fallback `release_all()` off the Tokio worker
+/// thread, tracks actively wedged OS input ops, and disables late `release_all()` once teardown
+/// closes so a detached session A can never disturb successor session B.
+struct InputReleaseFallback {
+    state: Mutex<Option<TrackedInjectorState>>,
+    fence: Arc<SeatResourceFence>,
+    /// Set immediately on session revocation: blocks all further `inject` / `warp` / `reset`.
+    revoked: AtomicBool,
+    /// Set once session teardown closes: blocks late `release_all()` from detached guards.
+    teardown_closed: AtomicBool,
+    /// Active in-flight OS call token (for marking abandoned on `Busy` / `TimedOut`).
+    active_op: Arc<Mutex<Option<Arc<AbandonedOpToken>>>>,
+}
+
+impl InputReleaseFallback {
+    fn new(fence: Arc<SeatResourceFence>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(None),
+            fence,
+            revoked: AtomicBool::new(false),
+            teardown_closed: AtomicBool::new(false),
+            active_op: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Fence all new `inject()` / `warp_normalized()` / `reset_mouse_accumulator()` calls.
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    /// Close teardown so a late detached `InputInjectorGuard::drop` can never call `release_all()`.
+    fn close_teardown(&self) {
+        self.revoked.store(true, Ordering::Release);
+        self.teardown_closed.store(true, Ordering::Release);
+    }
+
+    /// Wrap `inner` so this fallback sees every injection and enforces session revocation.
+    fn install(self: &Arc<Self>, inner: Box<dyn InputInjector>) -> Box<dyn InputInjector> {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TrackedInjectorState {
+            inner,
+            mirror: ReceiverKeyState::default(),
+        });
+        Box::new(TrackedInjector(Arc::clone(self)))
+    }
+
+    /// Release held inputs on a blocking worker bounded by `budget` (NEVER synchronously on the
+    /// Tokio worker thread). Distinguishes clean release from `Failed`, `Incomplete`, `Busy`,
+    /// `TimedOut`, and `Panicked` (F-13 Blocker 2).
+    async fn release_if_held_bounded(self: &Arc<Self>, budget: Duration) -> FallbackReleaseOutcome {
+        self.revoke();
+        let started = Instant::now();
+        let fb = Arc::clone(self);
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timed_out_bg = Arc::clone(&timed_out);
+        let (tx, rx) = tokio::sync::oneshot::channel::<FallbackReleaseOutcome>();
+        drop(tokio::task::spawn_blocking(move || {
+            let outcome = fb.release_if_held_blocking(&timed_out_bg);
+            let _ = tx.send(outcome);
+        }));
+        match tokio::time::timeout(budget, rx).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => FallbackReleaseOutcome::Panicked(
+                "fallback input release worker closed unexpectedly".into(),
+            ),
+            Err(_) => {
+                timed_out.store(true, Ordering::Release);
+                if let Some(tok) = self
+                    .active_op
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    tok.mark_abandoned();
+                }
+                FallbackReleaseOutcome::TimedOut(started.elapsed())
+            }
+        }
+    }
+
+    fn release_if_held_blocking(&self, timed_out: &AtomicBool) -> FallbackReleaseOutcome {
+        let mut guard = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if let Some(tok) = self
+                    .active_op
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    tok.mark_abandoned();
+                }
+                eprintln!(
+                    "[plugged-in-seat] fault: input injector busy at stop; fallback release skipped"
+                );
+                return FallbackReleaseOutcome::Busy;
+            }
+        };
+        if timed_out.load(Ordering::Acquire) {
+            return FallbackReleaseOutcome::TimedOut(Duration::ZERO);
+        }
+        let Some(st) = guard.as_mut() else {
+            return FallbackReleaseOutcome::NothingHeld;
+        };
+        if !st.mirror.has_held_inputs() && !st.mirror.has_dirty_releases() {
+            return FallbackReleaseOutcome::NothingHeld;
+        }
+        let token = AbandonedOpToken::new(Arc::clone(&self.fence), AbandonedOpKind::Input);
+        let _op_guard = OpGuard::new(Arc::clone(&token), Some(Arc::clone(&self.active_op)));
+        if timed_out.load(Ordering::Acquire) {
+            return FallbackReleaseOutcome::TimedOut(Duration::ZERO);
+        }
+        let call_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            st.inner.release_all(&mut st.mirror)
+        }));
+        match call_res {
+            Err(payload) => {
+                FallbackReleaseOutcome::Panicked(panic_payload_to_string(payload.as_ref()))
+            }
+            Ok(Err(e)) => {
+                eprintln!("[plugged-in-seat] fallback input release failed: {e}");
+                FallbackReleaseOutcome::Failed(e.to_string())
+            }
+            Ok(Ok(())) => {
+                if st.mirror.has_held_inputs() || st.mirror.has_dirty_releases() {
+                    FallbackReleaseOutcome::Incomplete {
+                        held_keys: st.mirror.pressed_keys().count(),
+                        held_buttons: st.mirror.pressed_buttons().count_ones(),
+                        dirty_keys: st.mirror.dirty_release_keys().count(),
+                        dirty_buttons: st.mirror.dirty_release_buttons().count_ones(),
+                    }
+                } else {
+                    FallbackReleaseOutcome::Released
+                }
+            }
+        }
+    }
+}
+
+struct TrackedInjector(Arc<InputReleaseFallback>);
+
+impl InputInjector for TrackedInjector {
+    fn inject(&mut self, event: &plugged_in_protocol::InputEvent) -> Result<(), PlatformError> {
+        use plugged_in_protocol::InputKind;
+        if self.0.revoked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.revoked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(st) = guard.as_mut() else {
+            return Ok(());
+        };
+        let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
+        let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
+        st.inner.inject(event)?;
+        // The mirror only tracks held state for release; its deadman timing is unused.
+        let now_us = 0;
+        match event.kind {
+            InputKind::KeyDown => {
+                if let Ok(k) = u8::try_from(event.code) {
+                    let _ = st.mirror.on_key_down(k, now_us);
+                }
+            }
+            InputKind::KeyUp => {
+                if let Ok(k) = u8::try_from(event.code) {
+                    let _ = st.mirror.on_key_up(k, now_us);
+                }
+            }
+            InputKind::MouseButton => {
+                if let Ok(b) = u8::try_from(event.code) {
+                    let _ = st.mirror.on_button(b, event.val_a != 0, now_us);
+                }
+            }
+            InputKind::ReleaseAll => st.mirror.release_all(|_| {}),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn warp_normalized(&mut self, norm_x: f64, norm_y: f64) -> Result<(), PlatformError> {
+        if self.0.revoked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.revoked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(st) = guard.as_mut() else {
+            return Ok(());
+        };
+        let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
+        let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
+        st.inner.warp_normalized(norm_x, norm_y)
+    }
+
+    fn reset_mouse_accumulator(&mut self) {
+        if self.0.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(st) = guard.as_mut() {
+            let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
+            let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
+            st.inner.reset_mouse_accumulator();
+        }
+    }
+
+    fn release_all(&mut self, key_state: &mut ReceiverKeyState) -> Result<(), PlatformError> {
+        // F-13 Blocker 3: once teardown has closed, a detached session A's late
+        // `InputInjectorGuard::drop` must NEVER release successor session B's keys.
+        if self.0.teardown_closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.teardown_closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(st) = guard.as_mut() else {
+            return Ok(());
+        };
+        let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
+        let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
+        let res = st.inner.release_all(key_state);
+        if res.is_ok() && !key_state.has_held_inputs() && !key_state.has_dirty_releases() {
+            st.mirror.release_all(|_| {});
+        }
+        res
+    }
+}
 
 /// Runtime options for [`SeatService`] (production defaults enable real OS capture/injection).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,6 +923,10 @@ struct ActiveSession {
     edge: Edge,
     engine: Engine,
     host: Arc<SeatEngineHost>,
+    started_at: Instant,
+    /// Test-only hook simulating a hung/pending KVM shutdown future (F-13 Blocker 5).
+    #[cfg(test)]
+    test_shutdown: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
 
 /// Who owns the viewer's `VO` + `VI` QUIC endpoints for a pending screen viewer offer.
@@ -310,6 +965,356 @@ impl PendingScreenViewerOffer {
     }
 }
 
+/// Cancellation-independent cleanup supervisor for one screen session (F-13 Blockers 2, 3, 4
+/// and Bugs 6, 7, 8, 9).
+///
+/// Spawned on the Tokio runtime at revocation (so dropping/cancelling the caller's stop future
+/// can NEVER skip child abort, fallback input release, or display restore), and also driven by
+/// natural host task completion before `running` flips `false` so peer-disconnect exits never
+/// drop fallback releases or restore/worker faults.
+struct ScreenCleanupSupervisor {
+    session_id: String,
+    started_at: Instant,
+    stats: Arc<PinnedHostStats>,
+    shutdown_tx: watch::Sender<bool>,
+    display_restore: Option<Arc<SessionDisplayRestore>>,
+    input_fallback: Option<Arc<InputReleaseFallback>>,
+    fault_sink: Arc<SeatFaultSink>,
+    resource_fence: Arc<SeatResourceFence>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    cleanup_started: AtomicBool,
+    cleanup_done: Arc<watch::Sender<Option<Vec<AbandonedScreenWorker>>>>,
+}
+
+impl ScreenCleanupSupervisor {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        session_id: String,
+        started_at: Instant,
+        stats: Arc<PinnedHostStats>,
+        shutdown_tx: watch::Sender<bool>,
+        display_restore: Option<Arc<SessionDisplayRestore>>,
+        input_fallback: Option<Arc<InputReleaseFallback>>,
+        fault_sink: Arc<SeatFaultSink>,
+        resource_fence: Arc<SeatResourceFence>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            session_id,
+            started_at,
+            stats,
+            shutdown_tx,
+            display_restore,
+            input_fallback,
+            fault_sink,
+            resource_fence,
+            task: Mutex::new(None),
+            cleanup_started: AtomicBool::new(false),
+            cleanup_done: Arc::new(watch::channel(None).0),
+        })
+    }
+
+    fn set_task(&self, task: tokio::task::JoinHandle<()>) {
+        *self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+    }
+
+    fn fault(&self, name: &str, detached: bool, detail: &str) -> AbandonedScreenWorker {
+        self.fault_since(name, self.started_at, detached, detail)
+    }
+
+    fn fault_since(
+        &self,
+        name: &str,
+        op_started: Instant,
+        detached: bool,
+        detail: &str,
+    ) -> AbandonedScreenWorker {
+        AbandonedScreenWorker {
+            session_id: self.session_id.clone(),
+            name: name.to_owned(),
+            age: op_started.elapsed(),
+            detached,
+            detail: detail.to_owned(),
+        }
+    }
+
+    fn acquire_cleanup_guard(&self) -> Option<CleanupFenceGuard> {
+        (self.display_restore.is_some() || self.input_fallback.is_some())
+            .then(|| CleanupFenceGuard::acquire(Arc::clone(&self.resource_fence)))
+    }
+
+    /// Signal revocation under the state lock AND spawn the cancellation-independent cleanup
+    /// supervisor (idempotent: at most one cleanup run per session).
+    fn revoke_and_supervise(self: &Arc<Self>) {
+        self.shutdown_tx.send_replace(true);
+        if let Some(ref fb) = self.input_fallback {
+            fb.revoke();
+        }
+        if !self.cleanup_started.swap(true, Ordering::AcqRel) {
+            let cleanup_guard = self.acquire_cleanup_guard();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let sup = Arc::clone(self);
+                drop(rt.spawn(async move {
+                    sup.run_explicit_cleanup(cleanup_guard).await;
+                }));
+            } else {
+                if let Some(task) = self
+                    .task
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    task.abort();
+                }
+                drop(cleanup_guard);
+            }
+        }
+    }
+
+    /// Explicit stop / revocation supervisor body (runs on its own spawned task).
+    async fn run_explicit_cleanup(self: Arc<Self>, cleanup_guard: Option<CleanupFenceGuard>) {
+        let mut faults = Vec::new();
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut task) = task {
+            match tokio::time::timeout(SCREEN_TASK_STOP_BUDGET, &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(join_err)) => {
+                    if join_err.is_panic() {
+                        let msg = panic_payload_to_string(join_err.into_panic().as_ref());
+                        faults.push(self.fault(
+                            "plugged-in-seat-screen-task",
+                            false,
+                            &format!("panicked during teardown: {msg}"),
+                        ));
+                    } else {
+                        faults.push(self.fault(
+                            "plugged-in-seat-screen-task",
+                            false,
+                            "cancelled before clean teardown",
+                        ));
+                    }
+                }
+                Err(_) => {
+                    task.abort();
+                    match tokio::time::timeout(SCREEN_TASK_ABORT_GRACE, &mut task).await {
+                        Ok(Err(join_err)) if join_err.is_panic() => {
+                            let msg = panic_payload_to_string(join_err.into_panic().as_ref());
+                            faults.push(self.fault(
+                                "plugged-in-seat-screen-task",
+                                false,
+                                &format!("panicked after abort: {msg}"),
+                            ));
+                        }
+                        Ok(_) => {
+                            faults.push(self.fault(
+                                "plugged-in-seat-screen-task",
+                                false,
+                                "missed its stop budget and was aborted",
+                            ));
+                        }
+                        Err(_) => {
+                            faults.push(self.fault(
+                                "plugged-in-seat-screen-task",
+                                true,
+                                "ignored revocation and abort; detached",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        self.run_protective_cleanup(&mut faults, true).await;
+        drop(cleanup_guard);
+        self.finalize_faults(faults);
+    }
+
+    /// Natural host-task completion path (F-13 Bug 9): runs BEFORE `running = false` so peer
+    /// disconnect exits follow the EXACT SAME protective cleanup and fault-recording path as
+    /// explicit stop. If explicit stop already claimed cleanup, yields to that supervisor.
+    async fn run_natural_exit_cleanup(self: &Arc<Self>, run_restore_and_fallback: bool) {
+        if self.cleanup_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _cleanup_guard = self.acquire_cleanup_guard();
+        let mut faults = Vec::new();
+        self.run_protective_cleanup(&mut faults, run_restore_and_fallback)
+            .await;
+        drop(_cleanup_guard);
+        self.finalize_faults(faults);
+    }
+
+    /// Shared protective cleanup: runs fallback input release (`<= 500 ms`) AND display restore
+    /// (`<= 500 ms`) **concurrently**, closes late teardown release, and harvests EVERY host
+    /// worker fault with exact worker name and age.
+    async fn run_protective_cleanup(
+        &self,
+        faults: &mut Vec<AbandonedScreenWorker>,
+        run_restore_and_fallback: bool,
+    ) {
+        if run_restore_and_fallback {
+            let cleanup_started = Instant::now();
+            let fallback_fut = async {
+                match &self.input_fallback {
+                    Some(fb) => fb.release_if_held_bounded(INPUT_FALLBACK_BUDGET).await,
+                    None => FallbackReleaseOutcome::NothingHeld,
+                }
+            };
+            let restore_fut = async {
+                match &self.display_restore {
+                    Some(restore) => Some(restore.run_once(DISPLAY_RESTORE_BUDGET).await),
+                    None => None,
+                }
+            };
+            let (fb_outcome, restore_outcome) = tokio::join!(fallback_fut, restore_fut);
+            if let Some(ref fb) = self.input_fallback {
+                fb.close_teardown();
+            }
+            match fb_outcome {
+                FallbackReleaseOutcome::NothingHeld => {}
+                FallbackReleaseOutcome::Released => {
+                    eprintln!(
+                        "[plugged-in-seat] screen session {}: fallback input release issued at stop",
+                        self.session_id
+                    );
+                }
+                FallbackReleaseOutcome::Failed(err) => {
+                    faults.push(self.fault_since(
+                        "plugged-in-seat-input-injector",
+                        cleanup_started,
+                        false,
+                        &format!("fallback input release failed: {err}"),
+                    ));
+                }
+                FallbackReleaseOutcome::Incomplete {
+                    held_keys,
+                    held_buttons,
+                    dirty_keys,
+                    dirty_buttons,
+                } => {
+                    faults.push(self.fault_since(
+                        "plugged-in-seat-input-injector",
+                        cleanup_started,
+                        false,
+                        &format!(
+                            "fallback input release incomplete (held_keys={held_keys}, held_buttons={held_buttons}, dirty_keys={dirty_keys}, dirty_buttons={dirty_buttons})"
+                        ),
+                    ));
+                }
+                FallbackReleaseOutcome::Busy => {
+                    faults.push(self.fault_since(
+                        "plugged-in-seat-input-injector",
+                        cleanup_started,
+                        true,
+                        "input injector busy at stop; fallback release skipped",
+                    ));
+                }
+                FallbackReleaseOutcome::TimedOut(waited) => {
+                    faults.push(self.fault_since(
+                        "plugged-in-seat-input-injector",
+                        cleanup_started,
+                        true,
+                        &format!(
+                            "fallback input release still running after {} ms; detached",
+                            waited.as_millis()
+                        ),
+                    ));
+                }
+                FallbackReleaseOutcome::Panicked(msg) => {
+                    faults.push(self.fault_since(
+                        "plugged-in-seat-input-injector",
+                        cleanup_started,
+                        false,
+                        &format!("fallback input release panicked: {msg}"),
+                    ));
+                }
+            }
+            match restore_outcome {
+                None | Some(RestoreOutcome::Completed | RestoreOutcome::SkippedSuperseded) => {}
+                Some(RestoreOutcome::Panicked(msg)) => {
+                    faults.push(self.fault_since(
+                        "plugged-in-seat-display-restore",
+                        cleanup_started,
+                        false,
+                        &format!("display restore hook panicked: {msg}"),
+                    ));
+                }
+                Some(RestoreOutcome::TimedOut(waited)) => {
+                    faults.push(self.fault_since(
+                        "plugged-in-seat-display-restore",
+                        cleanup_started,
+                        true,
+                        &format!(
+                            "display restore still running after {} ms; detached",
+                            waited.as_millis()
+                        ),
+                    ));
+                }
+            }
+        } else if let Some(ref fb) = self.input_fallback {
+            fb.close_teardown();
+        }
+        self.collect_host_faults(faults);
+    }
+
+    fn collect_host_faults(&self, faults: &mut Vec<AbandonedScreenWorker>) {
+        let records = self.stats.abandoned_worker_records();
+        if !records.is_empty() {
+            for (name, age, _waited, disposition, detail) in records {
+                let detached = matches!(disposition, "timed_out" | "spawn_failed");
+                faults.push(AbandonedScreenWorker {
+                    session_id: self.session_id.clone(),
+                    name,
+                    age,
+                    detached,
+                    detail,
+                });
+            }
+            return;
+        }
+        // Fallback for callers that only populated the legacy atomic counters directly.
+        if self.stats.abandoned_workers() > 0 {
+            let detail = self
+                .stats
+                .last_abandoned_worker()
+                .unwrap_or_else(|| "capture/encode worker abandoned at teardown".into());
+            let age = Duration::from_millis(
+                self.stats
+                    .last_abandoned_worker_age_ms
+                    .load(Ordering::Acquire),
+            );
+            faults.push(AbandonedScreenWorker {
+                session_id: self.session_id.clone(),
+                name: "plugged-in-screen-host".into(),
+                age,
+                detached: true,
+                detail,
+            });
+        }
+    }
+
+    fn finalize_faults(&self, faults: Vec<AbandonedScreenWorker>) {
+        for fault in &faults {
+            eprintln!("[plugged-in-seat] {}", fault.log_line());
+        }
+        self.fault_sink.push_all(&faults);
+        self.cleanup_done.send_replace(Some(faults));
+    }
+
+    async fn wait_for_cleanup(&self) -> Vec<AbandonedScreenWorker> {
+        let mut rx = self.cleanup_done.subscribe();
+        match rx.wait_for(|done| done.is_some()).await {
+            Ok(val) => val.clone().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
 struct ActiveScreenSessionRuntime {
     /// Custody generation of the reservation that installed this session.
     custody_gen: u64,
@@ -327,37 +1332,32 @@ struct ActiveScreenSessionRuntime {
     connected: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     stats: Arc<PinnedHostStats>,
-    shutdown_tx: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<()>,
     /// Host-side bounded flight recorder (capture/encode telemetry + 10 Hz waterfall).
     flight: Option<Arc<SessionFlightRecorder>>,
+    /// Cancellation-independent cleanup supervisor owning shutdown, abort, fallback release,
+    /// display restore, and fault persistence (F-13 Blockers 2–4 & Bug 9).
+    supervisor: Arc<ScreenCleanupSupervisor>,
 }
 
 impl Drop for ActiveScreenSessionRuntime {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        self.task.abort();
+        self.supervisor.revoke_and_supervise();
     }
 }
 
 impl ActiveScreenSessionRuntime {
-    /// Signal the custody task to stop capture, input, and both legs. Never blocks, so it is
-    /// called under the state lock by whoever takes the session out of the active slot.
-    /// `send_replace` stores the value even when the task already dropped its receiver.
+    /// Signal the custody task to stop capture, input, and both legs and spawn the
+    /// cancellation-independent cleanup supervisor immediately under the state lock.
     fn revoke(&self) {
-        self.shutdown_tx.send_replace(true);
+        self.supervisor.revoke_and_supervise();
     }
 
-    async fn shutdown(mut self) {
+    /// Bounded stop (F-13, `<= 3 s`, display restore `<= 2 s`): awaits the cancellation-
+    /// independent cleanup supervisor spawned at revocation. Returns every fault; empty means
+    /// clean.
+    async fn shutdown(self) -> Vec<AbandonedScreenWorker> {
         self.revoke();
-        let handle = &mut self.task;
-        if tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .is_err()
-        {
-            self.task.abort();
-            let _ = (&mut self.task).await;
-        }
+        self.supervisor.wait_for_cleanup().await
     }
 
     fn snapshot(&self) -> ActiveScreenSession {
@@ -916,7 +1916,11 @@ impl SeatState {
         session: ActiveScreenSessionRuntime,
     ) -> Option<ActiveScreenSessionRuntime> {
         let successor = session.session_id.clone();
+        let successor_is_host = session.role == "host";
         let prev = self.active_screen.replace(session)?;
+        if successor_is_host && let Some(ref restore) = prev.supervisor.display_restore {
+            restore.mark_revoked();
+        }
         self.displace(&prev, Some(&successor));
         Some(prev)
     }
@@ -925,6 +1929,19 @@ impl SeatState {
         prev.revoke();
         if successor != Some(prev.session_id.as_str()) {
             self.retired_screen_sessions.retire(&prev.session_id);
+        }
+    }
+
+    /// Reap an active screen session whose task has already finished. Natural completion
+    /// already persisted faults via its [`ScreenCleanupSupervisor`]; calling `take_active_screen`
+    /// also revokes/supervises any synthetic task that exited without running natural cleanup.
+    fn reap_finished_screen(&mut self) {
+        if self
+            .active_screen
+            .as_ref()
+            .is_some_and(|s| !s.running.load(Ordering::Acquire))
+        {
+            let _ = self.take_active_screen(None);
         }
     }
 }
@@ -1061,6 +2078,11 @@ pub struct SeatService {
     /// gathering and skips rebind wiring.
     network: Option<Arc<NetworkCoordinator>>,
     display_restore_hook: Option<DisplayRestoreHook>,
+    /// Shared bounded sink of screen/seat teardown faults surfaced in `Status` (F-13).
+    fault_sink: Arc<SeatFaultSink>,
+    /// Shared generation + abandoned-op fence protecting successor sessions from wedged OS calls
+    /// (F-13 Blocker 3).
+    resource_fence: Arc<SeatResourceFence>,
     /// Test seam: pauses in-flight custody work at a [`CustodyCheckpoint`].
     #[cfg(test)]
     custody_barrier: Mutex<Option<Arc<CustodyBarrier>>>,
@@ -1102,6 +2124,8 @@ impl SeatService {
             power: None,
             network: None,
             display_restore_hook: None,
+            fault_sink: Arc::new(SeatFaultSink::default()),
+            resource_fence: Arc::new(SeatResourceFence::default()),
             #[cfg(test)]
             custody_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1320,6 +2344,8 @@ impl SeatService {
     /// then joined outside the lock, side by side, so a slow KVM teardown cannot keep capture
     /// or input running.
     pub async fn shutdown_active(&self) {
+        let shutdown_started = Instant::now();
+        let deadline = tokio::time::Instant::now() + SEAT_SHUTDOWN_DEADLINE;
         let (prev_kvm, prev_screen) = {
             let mut st = self.state.lock().await;
             st.custody.fence_all();
@@ -1333,20 +2359,147 @@ impl SeatService {
         self.custody_checkpoint(CustodyCheckpoint::ShutdownBeforeTeardown)
             .await;
 
+        let has_session_restore = prev_screen
+            .as_ref()
+            .is_some_and(|s| s.supervisor.display_restore.is_some());
+        let standalone_restore = if !has_session_restore {
+            self.display_restore_hook.clone().map(|hook| {
+                SessionDisplayRestore::new(
+                    hook,
+                    Arc::clone(&self.resource_fence),
+                    self.resource_fence.current_display_gen(),
+                )
+            })
+        } else {
+            None
+        };
+
+        // F-13 Blocker 5: enforce ONE shared absolute deadline (`2_750 ms <= 3 s`) across KVM
+        // shutdown, screen shutdown, and standalone display restore so a hung KVM shutdown can
+        // NEVER stall `shutdown_active()` or prevent display restore from running.
         let kvm_teardown = async {
-            if let Some(active) = prev_kvm {
-                let _ = active.engine.shutdown().await;
-                let logs = active.host.recent_logs();
-                self.state.lock().await.last_logs = logs;
+            let active = prev_kvm?;
+            let kvm_session_id = active.session_id.clone();
+            let kvm_started = active.started_at;
+            let host = Arc::clone(&active.host);
+            let engine = active.engine;
+            #[cfg(test)]
+            let custom_shutdown = active.test_shutdown;
+
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+            let kvm_task = tokio::spawn(async move {
+                #[cfg(test)]
+                if let Some(fut) = custom_shutdown {
+                    let _keep_engine = engine;
+                    fut.await;
+                    let _ = done_tx.send(());
+                    return;
+                }
+                let _ = engine.shutdown().await;
+                let _ = done_tx.send(());
+            });
+
+            let res = tokio::time::timeout_at(deadline, done_rx).await;
+            let logs = host.recent_logs();
+            self.state.lock().await.last_logs = logs;
+            match res {
+                Ok(Ok(())) => None,
+                Ok(Err(_)) => Some(AbandonedScreenWorker {
+                    session_id: kvm_session_id,
+                    name: "plugged-in-seat-kvm-engine".into(),
+                    age: kvm_started.elapsed(),
+                    detached: false,
+                    detail: "KVM shutdown task panicked or terminated unexpectedly".into(),
+                }),
+                Err(_) => {
+                    kvm_task.abort();
+                    Some(AbandonedScreenWorker {
+                        session_id: kvm_session_id,
+                        name: "plugged-in-seat-kvm-engine".into(),
+                        age: kvm_started.elapsed(),
+                        detached: true,
+                        detail: format!(
+                            "KVM shutdown timed out after {} ms; detached",
+                            shutdown_started.elapsed().as_millis()
+                        ),
+                    })
+                }
             }
         };
+
         let screen_teardown = async {
-            if let Some(screen) = prev_screen {
-                screen.shutdown().await;
+            let Some(screen) = prev_screen else {
+                return;
+            };
+            let sid = screen.session_id.clone();
+            let started_at = screen.supervisor.started_at;
+            if tokio::time::timeout_at(deadline, screen.shutdown())
+                .await
+                .is_err()
+            {
+                let fault = AbandonedScreenWorker {
+                    session_id: sid,
+                    name: "plugged-in-seat-screen-shutdown".into(),
+                    age: started_at.elapsed(),
+                    detached: true,
+                    detail: format!(
+                        "screen shutdown exceeded seat deadline ({} ms); cleanup supervisor detached",
+                        shutdown_started.elapsed().as_millis()
+                    ),
+                };
+                eprintln!("[plugged-in-seat] {}", fault.log_line());
+                self.fault_sink.push(fault);
             }
         };
-        tokio::join!(kvm_teardown, screen_teardown);
-        run_display_restore(self.display_restore_hook.as_ref()).await;
+
+        let standalone_restore_fut = async {
+            let Some(restore) = standalone_restore else {
+                return;
+            };
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(DISPLAY_RESTORE_BUDGET);
+            match restore.run_once(remaining).await {
+                RestoreOutcome::Completed | RestoreOutcome::SkippedSuperseded => {}
+                RestoreOutcome::Panicked(msg) => {
+                    let fault = AbandonedScreenWorker {
+                        session_id: "seat-shutdown".into(),
+                        name: "plugged-in-seat-display-restore".into(),
+                        age: shutdown_started.elapsed(),
+                        detached: false,
+                        detail: format!("display restore hook panicked: {msg}"),
+                    };
+                    eprintln!("[plugged-in-seat] {}", fault.log_line());
+                    self.fault_sink.push(fault);
+                }
+                RestoreOutcome::TimedOut(waited) => {
+                    let fault = AbandonedScreenWorker {
+                        session_id: "seat-shutdown".into(),
+                        name: "plugged-in-seat-display-restore".into(),
+                        age: shutdown_started.elapsed(),
+                        detached: true,
+                        detail: format!(
+                            "display restore still running after {} ms; detached",
+                            waited.as_millis()
+                        ),
+                    };
+                    eprintln!("[plugged-in-seat] {}", fault.log_line());
+                    self.fault_sink.push(fault);
+                }
+            }
+        };
+
+        let (kvm_fault, (), ()) =
+            tokio::join!(kvm_teardown, screen_teardown, standalone_restore_fut);
+        if let Some(fault) = kvm_fault {
+            eprintln!("[plugged-in-seat] {}", fault.log_line());
+            self.fault_sink.push(fault);
+        }
+    }
+
+    /// Screen workers abandoned or aborted at teardown (most recent last, bounded).
+    pub async fn screen_teardown_faults(&self) -> Vec<AbandonedScreenWorker> {
+        self.fault_sink.snapshot()
     }
 
     /// Handle one decoded [`SeatRequest`] from an authenticated same-UID client.
@@ -1505,19 +2658,12 @@ impl SeatService {
         {
             st.last_logs = dead.host.recent_logs();
         }
-        if st
-            .active_screen
-            .as_ref()
-            .is_some_and(|s| !s.running.load(Ordering::Acquire))
-        {
-            // An ended session leaves the slot and retires its id.
-            drop(st.take_active_screen(None));
-        }
+        st.reap_finished_screen();
         let active_screen_session = st
             .active_screen
             .as_ref()
             .map(ActiveScreenSessionRuntime::snapshot);
-        let (active_session, recent_logs) = if let Some(ref active) = st.active {
+        let (active_session, mut recent_logs) = if let Some(ref active) = st.active {
             let snap = active.engine.snapshot();
             let sess = ActiveSeatSession {
                 session_id: active.session_id.clone(),
@@ -1542,6 +2688,12 @@ impl SeatService {
         } else {
             (None, st.last_logs.clone())
         };
+        recent_logs.extend(
+            self.fault_sink
+                .snapshot()
+                .iter()
+                .map(AbandonedScreenWorker::log_line),
+        );
 
         SeatDescriptor {
             protocol_version: SEAT_PROTOCOL_VERSION,
@@ -1833,6 +2985,9 @@ impl SeatService {
             edge: return_edge,
             engine,
             host,
+            started_at: Instant::now(),
+            #[cfg(test)]
+            test_shutdown: None,
         });
 
         SeatResponse::Answer {
@@ -1980,6 +3135,9 @@ impl SeatService {
             edge,
             engine,
             host,
+            started_at: Instant::now(),
+            #[cfg(test)]
+            test_shutdown: None,
         });
 
         let message = if connected {
@@ -2573,12 +3731,29 @@ impl SeatService {
         let wall_now = self.wall_now_unix_secs();
         let mut st = self.state.lock().await;
         // A session that already ended leaves the slot and retires its id.
-        if st
-            .active_screen
-            .as_ref()
-            .is_some_and(|s| !s.running.load(Ordering::Acquire))
-        {
-            drop(st.take_active_screen(None));
+        st.reap_finished_screen();
+        // F-13 Blocker 3: refuse conflicting host screen / interactive admission while an
+        // abandoned OS display-restore or input-injector call from a prior wedged session is
+        // still blocked inside the OS/driver.
+        if self.resource_fence.active_cleanups() > 0 {
+            return Err((
+                "resource_wedged",
+                "previous host session protective cleanup is still in progress; refusing new host screen session until it completes".into(),
+            ));
+        }
+        if self.resource_fence.abandoned_display_ops() > 0 {
+            return Err((
+                "resource_wedged",
+                "previous session display restore is still wedged in the OS; refusing new host screen session until it completes".into(),
+            ));
+        }
+        let wants_interactive =
+            offer.permissions == ScreenPermission::Interactive || offer.allow_input;
+        if wants_interactive && self.resource_fence.abandoned_input_ops() > 0 {
+            return Err((
+                "resource_wedged",
+                "previous session input injector is still wedged in the OS; refusing new interactive session until it completes".into(),
+            ));
         }
         if st.retired_screen_sessions.contains(session_id) {
             return Err(session_retired(session_id));
@@ -2811,7 +3986,6 @@ impl SeatService {
         let power_task = self.power.clone();
         let network_task = self.network.clone();
         let (control_handle, media_handle) = legs.peer_handles();
-        let restore_task = self.display_restore_hook.clone();
         let legs_task = Arc::clone(&legs);
 
         #[cfg(test)]
@@ -2829,7 +4003,22 @@ impl SeatService {
         // later clock correction must not revive it.
         let mut st = self.state.lock().await;
         let wall_now = self.wall_now_unix_secs();
-        let refused = if !st.custody.is_live(custody) {
+        let refused = if self.resource_fence.active_cleanups() > 0 {
+            Some((
+                "resource_wedged",
+                "previous host session protective cleanup is still in progress; refusing new host screen session until it completes".to_owned(),
+            ))
+        } else if self.resource_fence.abandoned_display_ops() > 0 {
+            Some((
+                "resource_wedged",
+                "previous session display restore is still wedged in the OS; refusing new host screen session until it completes".to_owned(),
+            ))
+        } else if granted_allow_input && self.resource_fence.abandoned_input_ops() > 0 {
+            Some((
+                "resource_wedged",
+                "previous session input injector is still wedged in the OS; refusing new interactive session until it completes".to_owned(),
+            ))
+        } else if !st.custody.is_live(custody) {
             Some(custody_fenced("accepting"))
         } else if st
             .incoming_offers
@@ -2850,19 +4039,47 @@ impl SeatService {
             legs.close_all().await;
             return Err(r);
         }
+        // Advance the active host display generation under the install lock so any older
+        // session's late unstarted display restore is fenced out (F-13 Blocker 3).
+        let session_gen = self.resource_fence.activate_host_session();
+        let display_restore = self.display_restore_hook.clone().map(|hook| {
+            SessionDisplayRestore::new(hook, Arc::clone(&self.resource_fence), session_gen)
+        });
+        let input_fallback = (granted_permissions == ScreenPermission::Interactive
+            && !use_noop_injector)
+            .then(|| InputReleaseFallback::new(Arc::clone(&self.resource_fence)));
+        let fallback_task = input_fallback.clone();
+        let started_at = Instant::now();
+        let supervisor = ScreenCleanupSupervisor::new(
+            offer.session_id.clone(),
+            started_at,
+            Arc::clone(&stats),
+            shutdown_tx.clone(),
+            display_restore,
+            input_fallback,
+            Arc::clone(&self.fault_sink),
+            Arc::clone(&self.resource_fence),
+        );
+        let sup_task = Arc::clone(&supervisor);
         let task = tokio::spawn(async move {
             let legs = legs_task;
             // A stop can win the race to this task's first poll: start no capture then.
             let stopped = *shutdown_rx.borrow();
-            let started_capture = if stopped {
+            let mut started_capture = if stopped {
                 None
             } else {
                 PrestartedMonitorCapture::try_start(host_source, None)
             };
+            if let Some(ref mut cap) = started_capture {
+                cap.attach_stats(Arc::clone(&stats_task));
+            }
             // The revocation is signalled under the state lock and can land while the capture
-            // is starting: a capture that started meanwhile is dropped here, unused.
+            // is starting: cancel any started capture boundedly so faults reach `stats_task`.
             let revoked_meanwhile = *shutdown_rx.borrow();
             let prestarted_capture = if revoked_meanwhile {
+                if let Some(cap) = started_capture {
+                    cap.cancel_bounded().await;
+                }
                 None
             } else {
                 started_capture
@@ -2890,6 +4107,7 @@ impl SeatService {
             } else {
                 established
             };
+            let ran_streamer = established.is_some();
             if let Some(pair) = established {
                 let iroh_rig = host_iroh_rig.filter(|_| pair.is_iroh());
                 let (control_session, media_session) = pair.into_legs(&stress);
@@ -2903,7 +4121,32 @@ impl SeatService {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(control_session.remote_addr());
                 conn_task.store(true, Ordering::Release);
-                let custom_injector = injector_factory.as_ref().map(|make| make());
+                let custom_injector = if let Some(make) = injector_factory.as_ref() {
+                    let inner = make();
+                    Some(match fallback_task.as_ref() {
+                        Some(fallback) => fallback.install(inner),
+                        None => inner,
+                    })
+                } else if granted_permissions == ScreenPermission::Interactive && !use_noop_injector
+                {
+                    match plugged_in_platform::native_injector_with_lease(
+                        host_lease.as_ref(),
+                        plugged_in_platform::ModifierPolicy::Physical,
+                    ) {
+                        Ok(inner) => Some(match fallback_task.as_ref() {
+                            Some(fallback) => fallback.install(inner),
+                            None => inner,
+                        }),
+                        Err(e) => {
+                            eprintln!(
+                                "[plugged-in-seat] native host input injection unavailable ({e}); continuing video-only"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 let res = run_pinned_host_streamer_prestarted(
                     PinnedHostConfig {
                         control_session: control_session.clone(),
@@ -2942,12 +4185,17 @@ impl SeatService {
                 control_session.close();
                 media_session.close();
                 sampler.abort();
-                run_display_restore(restore_task.as_ref()).await;
+            } else if let Some(cap) = prestarted_capture {
+                cap.cancel_bounded().await;
             }
+            // F-13 Bug 9: route natural completion through the EXACT SAME protective cleanup +
+            // fault-recording path as explicit stop BEFORE flipping `running = false`.
+            sup_task.run_natural_exit_cleanup(ran_streamer).await;
             conn_task.store(false, Ordering::Release);
             run_task.store(false, Ordering::Release);
             legs.close_all().await;
         });
+        supervisor.set_task(task);
 
         // A displaced session is revoked here, under the lock, and joined outside it.
         let prev = st.install_screen(ActiveScreenSessionRuntime {
@@ -2964,14 +4212,13 @@ impl SeatService {
             connected,
             running,
             stats,
-            shutdown_tx,
-            task,
             flight: Some(Arc::clone(&flight)),
+            supervisor,
         });
         st.last_flight = Some((offer.session_id.clone(), flight));
         drop(st);
         if let Some(prev) = prev {
-            prev.shutdown().await;
+            let _ = prev.shutdown().await;
         }
 
         Ok(HostCustodyStarted {
@@ -3061,7 +4308,7 @@ impl SeatService {
         };
 
         if let Some(prev) = prev_screen {
-            prev.shutdown().await;
+            let _ = prev.shutdown().await;
         }
 
         let (grant_control, grant_media) = match &validated.host_candidates {
@@ -3124,11 +4371,23 @@ impl SeatService {
                 if !st.claim_screen_install(&reservation) {
                     return reject(custody_fenced("connecting"));
                 }
+                let stats = Arc::new(PinnedHostStats::new());
+                let supervisor = ScreenCleanupSupervisor::new(
+                    pending_session_id.clone(),
+                    Instant::now(),
+                    Arc::clone(&stats),
+                    shutdown_tx,
+                    None,
+                    None,
+                    Arc::clone(&self.fault_sink),
+                    Arc::clone(&self.resource_fence),
+                );
                 let task = tokio::spawn(async move {
                     wait_for_shutdown(&mut shutdown_rx).await;
                     conn_task.store(false, Ordering::Release);
                     run_task.store(false, Ordering::Release);
                 });
+                supervisor.set_task(task);
                 let prev = st.install_screen(ActiveScreenSessionRuntime {
                     custody_gen: reservation.generation,
                     session_id: pending_session_id,
@@ -3142,14 +4401,13 @@ impl SeatService {
                     peer_addr: Arc::new(Mutex::new(peer_addr)),
                     connected,
                     running,
-                    stats: Arc::new(PinnedHostStats::new()),
-                    shutdown_tx,
-                    task,
+                    stats,
                     flight: Default::default(),
+                    supervisor,
                 });
                 drop(st);
                 if let Some(prev) = prev {
-                    prev.shutdown().await;
+                    let _ = prev.shutdown().await;
                 }
                 SeatResponse::ScreenCommitted {
                     connected: true,
@@ -3226,6 +4484,17 @@ impl SeatService {
                     close_transport(&transport);
                     return reject(custody_fenced("connecting"));
                 }
+                let stats = Arc::new(PinnedHostStats::new());
+                let supervisor = ScreenCleanupSupervisor::new(
+                    pending_session_id.clone(),
+                    Instant::now(),
+                    Arc::clone(&stats),
+                    shutdown_tx,
+                    None,
+                    None,
+                    Arc::clone(&self.fault_sink),
+                    Arc::clone(&self.resource_fence),
+                );
                 let task = tokio::spawn(async move {
                     tokio::select! {
                         () = wait_for_shutdown(&mut shutdown_rx) => {}
@@ -3238,6 +4507,7 @@ impl SeatService {
                     run_task.store(false, Ordering::Release);
                     close_transport(&transport);
                 });
+                supervisor.set_task(task);
                 let prev = st.install_screen(ActiveScreenSessionRuntime {
                     custody_gen: reservation.generation,
                     session_id: pending_session_id,
@@ -3251,14 +4521,13 @@ impl SeatService {
                     peer_addr: Arc::new(Mutex::new(Some(peer))),
                     connected,
                     running,
-                    stats: Arc::new(PinnedHostStats::new()),
-                    shutdown_tx,
-                    task,
+                    stats,
                     flight: Default::default(),
+                    supervisor,
                 });
                 drop(st);
                 if let Some(prev) = prev {
-                    prev.shutdown().await;
+                    let _ = prev.shutdown().await;
                 }
 
                 SeatResponse::ScreenCommitted {
@@ -3454,9 +4723,18 @@ impl SeatService {
             }
         };
         if let Some(screen) = to_stop {
-            screen.shutdown().await;
-            SeatResponse::Ok {
-                message: "Screen session stopped cleanly".into(),
+            let faults = screen.shutdown().await;
+            let lines: Vec<String> = faults.iter().map(AbandonedScreenWorker::log_line).collect();
+            if lines.is_empty() {
+                SeatResponse::Ok {
+                    message: "Screen session stopped cleanly".into(),
+                }
+            } else {
+                // Stopped (custody revoked, input released, display restored), but never
+                // claim a clean exit when a worker was aborted or abandoned.
+                SeatResponse::Ok {
+                    message: format!("Screen session stopped with faults: {}", lines.join("; ")),
+                }
             }
         } else if cancelled_connecting {
             SeatResponse::Ok {
@@ -4011,17 +5289,6 @@ fn is_direct_lan_ipv6(ip: Ipv6Addr) -> bool {
     let six_to_four = s[0] == 0x2002;
     let gua = (s[0] & 0xe000) == 0x2000 && !documentation && !teredo && !six_to_four;
     ula || link_local || gua
-}
-
-/// Run the display restore hook (if any) on a blocking thread, waiting for it to finish.
-async fn run_display_restore(hook: Option<&DisplayRestoreHook>) {
-    let Some(hook) = hook else {
-        return;
-    };
-    let hook = Arc::clone(hook);
-    if let Err(e) = tokio::task::spawn_blocking(move || hook()).await {
-        eprintln!("[plugged-in-seat] display restore hook failed: {e}");
-    }
 }
 
 /// Next forwarded `SystemWillSleep` ack, or pending forever when no coordinator is attached.
@@ -7518,7 +8785,10 @@ mod tests {
             let (revoked, running) = {
                 let st = seat.svc.state.lock().await;
                 let active = st.active_screen.as_ref().expect("active screen session");
-                (active.shutdown_tx.subscribe(), Arc::clone(&active.running))
+                (
+                    active.supervisor.shutdown_tx.subscribe(),
+                    Arc::clone(&active.running),
+                )
             };
             let revoked_before = *revoked.borrow();
             assert!(
@@ -8568,5 +9838,1138 @@ mod tests {
             .await;
         assert_eq!(error_code(&resp), "expired_offer", "{resp:?}");
         assert!(kvm_session(&seat).await.is_none());
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // F-13 / A05: Bounded Seat teardown (<= 3 s), guaranteed display restore, fallback input
+    // release, and honest abandoned-worker fault surfacing.
+    // ---------------------------------------------------------------------------------------
+
+    /// Install a synthetic active host screen runtime directly into `svc` for deterministic
+    /// Tier A bounded-teardown tests (no physical GPU or display server required).
+    async fn install_test_host_screen(
+        svc: &SeatService,
+        session_id: &str,
+        stats: Arc<PinnedHostStats>,
+        shutdown_tx: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+        display_restore: Option<Arc<SessionDisplayRestore>>,
+        input_fallback: Option<Arc<InputReleaseFallback>>,
+    ) {
+        let supervisor = ScreenCleanupSupervisor::new(
+            session_id.to_owned(),
+            Instant::now(),
+            Arc::clone(&stats),
+            shutdown_tx,
+            display_restore,
+            input_fallback,
+            Arc::clone(&svc.fault_sink),
+            Arc::clone(&svc.resource_fence),
+        );
+        supervisor.set_task(task);
+        let mut st = svc.state.lock().await;
+        let custody_gen = st.custody.custody_gen + 1;
+        st.custody.custody_gen = custody_gen;
+        let _ = st.install_screen(ActiveScreenSessionRuntime {
+            custody_gen,
+            session_id: session_id.to_owned(),
+            binding_token: "0123456789abcdef0123456789abcdef".into(),
+            peer_daemon_id: None,
+            peer_label: "a05-viewer".into(),
+            role: "host".into(),
+            source_mode: "synthetic".into(),
+            allow_input: true,
+            local_addr: "127.0.0.1:0".into(),
+            peer_addr: Arc::new(Mutex::new(None)),
+            connected: Arc::new(AtomicBool::new(true)),
+            running: Arc::new(AtomicBool::new(true)),
+            stats,
+            flight: None,
+            supervisor,
+        });
+    }
+
+    /// Tier A `A05`: a wedged Seat host task (both abortable-on-timeout and truly unabortable /
+    /// detached inside a blocking call) must complete `StopScreenSession` within `<= 3 s`,
+    /// ALWAYS run the `display_mode::restore_if_unchanged` hook outside the child task within
+    /// `< 2.0 s` (Blocker 4), release held input via fallback, and report the abandoned worker
+    /// with age in both the stop response and `Status.recent_logs`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a05_wedged_seat_host_task_stops_within_3s_restores_display_and_releases_input() {
+        for detached_mode in [false, true] {
+            let tag = if detached_mode {
+                "a05-detached"
+            } else {
+                "a05-aborted"
+            };
+            let dir = std::env::temp_dir().join(format!("pi-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lease = SeatLease::acquire_in(&dir, &format!("test-{tag}")).expect("seat lease");
+            let restore_calls = Arc::new(AtomicUsize::new(0));
+            let restore_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+            let hook_calls = Arc::clone(&restore_calls);
+            let hook_at = Arc::clone(&restore_at);
+            let restore_hook: DisplayRestoreHook = Arc::new(move || {
+                hook_calls.fetch_add(1, Ordering::AcqRel);
+                *hook_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+            });
+            let svc = Arc::new(
+                SeatService::new(lease, loopback_opts())
+                    .with_display_restore_hook(Arc::clone(&restore_hook)),
+            );
+
+            // Simulate a key held on the embedder injector that the wedged host task never drops.
+            let injector_state = Arc::new(Mutex::new(InjectorState::default()));
+            let fallback = InputReleaseFallback::new(Arc::clone(&svc.resource_fence));
+            let mut tracked =
+                fallback.install(Box::new(RecordingInjector(Arc::clone(&injector_state))));
+            let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 0, 0);
+            tracked.inject(&key_down).expect("inject key down");
+            assert!(
+                injector_state
+                    .lock()
+                    .expect("injector")
+                    .held
+                    .contains(&0x04)
+            );
+
+            let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+            let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+            let task = if detached_mode {
+                // Blocks a Tokio worker thread synchronously so neither shutdown_tx nor abort()
+                // can cancel it before SCREEN_TASK_STOP_BUDGET + SCREEN_TASK_ABORT_GRACE.
+                tokio::spawn(async move {
+                    let _ = started_tx.send(());
+                    let _ = unblock_rx.recv_timeout(Duration::from_secs(10));
+                    drop(tracked);
+                })
+            } else {
+                // Ignores shutdown_tx, so Seat must abort it at SCREEN_TASK_STOP_BUDGET.
+                tokio::spawn(async move {
+                    let _ = started_tx.send(());
+                    let _keep = tracked;
+                    std::future::pending::<()>().await;
+                })
+            };
+            started_rx.await.expect("wedged task started");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            let sid = if detached_mode {
+                "a05-host-detached"
+            } else {
+                "a05-host-aborted"
+            };
+            let session_gen = svc.resource_fence.activate_host_session();
+            install_test_host_screen(
+                &svc,
+                sid,
+                Arc::new(PinnedHostStats::new()),
+                shutdown_tx,
+                task,
+                Some(SessionDisplayRestore::new(
+                    restore_hook,
+                    Arc::clone(&svc.resource_fence),
+                    session_gen,
+                )),
+                Some(fallback),
+            )
+            .await;
+
+            let start = Instant::now();
+            let resp = svc
+                .handle_request(SeatRequest::StopScreenSession {
+                    session_id: Some(sid.into()),
+                })
+                .await;
+            let elapsed = start.elapsed();
+
+            // 1. Bounded stop <= 3 s (waited at least the 1.2 s task stop budget).
+            assert!(
+                elapsed >= SCREEN_TASK_STOP_BUDGET,
+                "detached_mode={detached_mode}: stopped too early ({elapsed:?})"
+            );
+            assert!(
+                elapsed <= Duration::from_secs(3),
+                "detached_mode={detached_mode}: Seat stop exceeded 3 s bound ({elapsed:?})"
+            );
+
+            // 2. Display restore hook ALWAYS ran outside the wedged child task in < 2.0 s.
+            assert_eq!(
+                restore_calls.load(Ordering::Acquire),
+                1,
+                "detached_mode={detached_mode}: restore_if_unchanged hook must execute once"
+            );
+            let restore_elapsed = restore_at
+                .lock()
+                .expect("restore_at")
+                .expect("restore timestamp")
+                .saturating_duration_since(start);
+            assert!(
+                restore_elapsed < Duration::from_secs(2),
+                "detached_mode={detached_mode}: display restore took {restore_elapsed:?} (>= 2.0 s)"
+            );
+
+            // 3. Fallback input release cleared the held key before Seat returned.
+            {
+                let inj = injector_state.lock().expect("injector");
+                assert!(
+                    inj.held.is_empty(),
+                    "detached_mode={detached_mode}: held keys must be released on stop"
+                );
+                assert!(
+                    inj.release_all_calls >= 1,
+                    "detached_mode={detached_mode}: fallback release_all must run"
+                );
+            }
+
+            // 4. Stop response and Status honestly report the faulted/abandoned worker with age.
+            let SeatResponse::Ok { message } = resp else {
+                panic!("detached_mode={detached_mode}: unexpected stop response: {resp:?}");
+            };
+            assert!(
+                message.contains("fault") && !message.contains("cleanly"),
+                "detached_mode={detached_mode}: stop message must report fault: {message}"
+            );
+            assert!(
+                message.contains("plugged-in-seat-screen-task") && message.contains("(age "),
+                "detached_mode={detached_mode}: stop message missing worker name/age: {message}"
+            );
+
+            let faults = svc.screen_teardown_faults().await;
+            let fault = faults
+                .iter()
+                .find(|f| f.session_id == sid && f.name == "plugged-in-seat-screen-task")
+                .expect("fault recorded for wedged screen task");
+            assert_eq!(fault.detached, detached_mode);
+            assert!(
+                fault.age >= SCREEN_TASK_STOP_BUDGET,
+                "fault age {:?} must reflect worker lifetime",
+                fault.age
+            );
+
+            let SeatResponse::Status { descriptor } = svc.handle_request(SeatRequest::Status).await
+            else {
+                panic!("status request failed");
+            };
+            assert!(descriptor.active_screen_session.is_none());
+            assert!(
+                descriptor.recent_logs.iter().any(|line| line.contains(sid)
+                    && line.contains("plugged-in-seat-screen-task")
+                    && line.contains("(age ")),
+                "Status recent_logs must surface abandoned worker fault: {:?}",
+                descriptor.recent_logs
+            );
+
+            drop(unblock_tx);
+            drop(svc);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Tier A `A05`: `shutdown_active()` completes within `<= 3 s` even when a screen host task
+    /// is wedged, runs display restore exactly once, and propagates an abandoned
+    /// `plugged-in-screen-host` encoder worker fault with its age into `Status`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a05_seat_shutdown_active_and_abandoned_host_worker_surface_faults_within_3s() {
+        let dir = std::env::temp_dir().join(format!("pi-a05-shutdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lease = SeatLease::acquire_in(&dir, "test-a05-shutdown").expect("seat lease");
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&restore_calls);
+        let restore_hook: DisplayRestoreHook = Arc::new(move || {
+            hook_calls.fetch_add(1, Ordering::AcqRel);
+        });
+        let svc = Arc::new(
+            SeatService::new(lease, loopback_opts())
+                .with_display_restore_hook(Arc::clone(&restore_hook)),
+        );
+
+        let stats = Arc::new(PinnedHostStats::new());
+        let task_stats = Arc::clone(&stats);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = shutdown_rx.changed().await;
+            // Simulate run_pinned_host_streamer detaching a wedged encoder thread at teardown.
+            task_stats
+                .last_abandoned_worker_age_ms
+                .store(1_750, Ordering::Release);
+            task_stats.abandoned_workers.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let session_gen = svc.resource_fence.activate_host_session();
+        install_test_host_screen(
+            &svc,
+            "a05-host-encoder-abandoned",
+            stats,
+            shutdown_tx,
+            task,
+            Some(SessionDisplayRestore::new(
+                restore_hook,
+                Arc::clone(&svc.resource_fence),
+                session_gen,
+            )),
+            None,
+        )
+        .await;
+
+        let start = Instant::now();
+        svc.shutdown_active().await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed <= Duration::from_secs(3),
+            "shutdown_active exceeded 3 s bound: {elapsed:?}"
+        );
+        assert_eq!(
+            restore_calls.load(Ordering::Acquire),
+            1,
+            "shutdown_active must run display restore once without double-waiting"
+        );
+
+        let faults = svc.screen_teardown_faults().await;
+        let enc_fault = faults
+            .iter()
+            .find(|f| {
+                f.session_id == "a05-host-encoder-abandoned" && f.name == "plugged-in-screen-host"
+            })
+            .expect("abandoned encoder worker fault must be recorded");
+        assert!(enc_fault.detached);
+        assert_eq!(enc_fault.age, Duration::from_millis(1_750));
+
+        let SeatResponse::Status { descriptor } = svc.handle_request(SeatRequest::Status).await
+        else {
+            panic!("status request failed");
+        };
+        assert!(
+            descriptor.recent_logs.iter().any(|line| {
+                line.contains("a05-host-encoder-abandoned")
+                    && line.contains("plugged-in-screen-host")
+                    && line.contains("age 1750 ms")
+            }),
+            "Status recent_logs must surface abandoned encoder worker: {:?}",
+            descriptor.recent_logs
+        );
+
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Test injector covering all 3 Blocker 2 failure modes: blocking `release_all()`,
+    /// returning `Err`, and returning `Ok(())` while leaving dirty releases pending.
+    enum FallbackFaultInjectorMode {
+        BlockRelease(Mutex<Option<std::sync::mpsc::Receiver<()>>>),
+        ReturnErr,
+        LeaveDirtyAfterOk,
+    }
+
+    struct FallbackFaultInjector(FallbackFaultInjectorMode);
+
+    impl InputInjector for FallbackFaultInjector {
+        fn inject(&mut self, _event: &InputEvent) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn warp_normalized(&mut self, _norm_x: f64, _norm_y: f64) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn release_all(&mut self, key_state: &mut ReceiverKeyState) -> Result<(), PlatformError> {
+            match &self.0 {
+                FallbackFaultInjectorMode::BlockRelease(rx_slot) => {
+                    if let Some(rx) = rx_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                    key_state.release_all(|_| {});
+                    Ok(())
+                }
+                FallbackFaultInjectorMode::ReturnErr => Err(PlatformError::Unavailable(
+                    "synthetic fallback release error".into(),
+                )),
+                FallbackFaultInjectorMode::LeaveDirtyAfterOk => {
+                    // Fail OS key-up inside `try_release_all` so dirty releases stay pending,
+                    // yet return `Ok(())` from `release_all`.
+                    let _ = key_state.try_release_all(|_| Err(()));
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// F-13 Blocker 2: fallback input release runs bounded off-thread concurrently with display
+    /// restore and records explicit faults for blocking (`TimedOut`), `Err` (`Failed`), and
+    /// dirty-remaining (`Incomplete`) outcomes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a05_seat_fallback_release_bounded_and_distinguishes_block_err_and_incomplete() {
+        for case in ["block", "err", "incomplete"] {
+            let dir = std::env::temp_dir().join(format!("pi-b2-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lease = SeatLease::acquire_in(&dir, &format!("test-b2-{case}")).expect("lease");
+            let restore_calls = Arc::new(AtomicUsize::new(0));
+            let hook_calls = Arc::clone(&restore_calls);
+            let restore_hook: DisplayRestoreHook = Arc::new(move || {
+                hook_calls.fetch_add(1, Ordering::AcqRel);
+            });
+            let svc = Arc::new(
+                SeatService::new(lease, loopback_opts())
+                    .with_display_restore_hook(Arc::clone(&restore_hook)),
+            );
+
+            let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+            let injector = match case {
+                "block" => FallbackFaultInjector(FallbackFaultInjectorMode::BlockRelease(
+                    Mutex::new(Some(unblock_rx)),
+                )),
+                "err" => FallbackFaultInjector(FallbackFaultInjectorMode::ReturnErr),
+                _ => FallbackFaultInjector(FallbackFaultInjectorMode::LeaveDirtyAfterOk),
+            };
+            let fallback = InputReleaseFallback::new(Arc::clone(&svc.resource_fence));
+            let mut tracked = fallback.install(Box::new(injector));
+            let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 1, 0);
+            tracked.inject(&key_down).expect("inject key down");
+
+            // Task exits cleanly on shutdown WITHOUT calling release_all so fallback must run.
+            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                let _keep = tracked;
+                let _ = shutdown_rx.changed().await;
+            });
+
+            let sid = format!("b2-{case}");
+            let session_gen = svc.resource_fence.activate_host_session();
+            install_test_host_screen(
+                &svc,
+                &sid,
+                Arc::new(PinnedHostStats::new()),
+                shutdown_tx,
+                task,
+                Some(SessionDisplayRestore::new(
+                    restore_hook,
+                    Arc::clone(&svc.resource_fence),
+                    session_gen,
+                )),
+                Some(fallback),
+            )
+            .await;
+
+            let start = Instant::now();
+            let resp = svc
+                .handle_request(SeatRequest::StopScreenSession {
+                    session_id: Some(sid.clone()),
+                })
+                .await;
+            let elapsed = start.elapsed();
+
+            assert!(
+                elapsed <= Duration::from_secs(3),
+                "{case}: stop exceeded 3 s bound ({elapsed:?})"
+            );
+            assert_eq!(
+                restore_calls.load(Ordering::Acquire),
+                1,
+                "{case}: display restore must run concurrently even when fallback fails/blocks"
+            );
+            let SeatResponse::Ok { message } = resp else {
+                panic!("{case}: unexpected response: {resp:?}");
+            };
+            assert!(
+                message.contains("fault") && !message.contains("cleanly"),
+                "{case}: stop response must report fault, not clean: {message}"
+            );
+
+            let faults = svc.screen_teardown_faults().await;
+            let inj_fault = faults
+                .iter()
+                .find(|f| f.session_id == sid && f.name == "plugged-in-seat-input-injector")
+                .unwrap_or_else(|| panic!("{case}: missing injector fault in {faults:?}"));
+            match case {
+                "block" => {
+                    assert!(inj_fault.detached, "blocking release must be detached");
+                    assert!(
+                        inj_fault.detail.contains("still running")
+                            || inj_fault.detail.contains("detached"),
+                        "{}",
+                        inj_fault.detail
+                    );
+                    assert_eq!(svc.resource_fence.abandoned_input_ops(), 1);
+                    drop(unblock_tx);
+                    // Wait for RAII OpGuard to decrement abandoned_input_ops once unblocked.
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while svc.resource_fence.abandoned_input_ops() > 0 && Instant::now() < deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    assert_eq!(svc.resource_fence.abandoned_input_ops(), 0);
+                }
+                "err" => {
+                    assert!(!inj_fault.detached);
+                    assert!(
+                        inj_fault.detail.contains("failed")
+                            && inj_fault
+                                .detail
+                                .contains("synthetic fallback release error"),
+                        "{}",
+                        inj_fault.detail
+                    );
+                    drop(unblock_tx);
+                }
+                _ => {
+                    assert!(!inj_fault.detached);
+                    assert!(
+                        inj_fault.detail.contains("incomplete")
+                            && inj_fault.detail.contains("dirty_keys=1"),
+                        "{}",
+                        inj_fault.detail
+                    );
+                    drop(unblock_tx);
+                }
+            }
+
+            drop(svc);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Injector whose `inject()` blocks on a channel on the first call, then records any later
+    /// calls so Blocker 3 tests can prove late unblocked calls are fenced out.
+    struct WedgedInjectTestInjector {
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        unblock_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        post_wedge_injects: Arc<AtomicUsize>,
+        post_wedge_releases: Arc<AtomicUsize>,
+        wedged_done: Arc<AtomicBool>,
+    }
+
+    impl InputInjector for WedgedInjectTestInjector {
+        fn inject(&mut self, _event: &InputEvent) -> Result<(), PlatformError> {
+            if let Some(tx) = self
+                .entered_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(());
+                if let Some(rx) = self
+                    .unblock_rx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+                self.wedged_done.store(true, Ordering::Release);
+                return Ok(());
+            }
+            self.post_wedge_injects.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn warp_normalized(&mut self, _norm_x: f64, _norm_y: f64) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn release_all(&mut self, _key_state: &mut ReceiverKeyState) -> Result<(), PlatformError> {
+            self.post_wedge_releases.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    /// F-13 Blocker 3: wedged session A (separately inside injection and display restore)
+    /// blocks conflicting admission while actively wedged, decrements its abandoned-op counter
+    /// on unblock, and fences any late injection/release/restore so successor session B's input
+    /// and display remain untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a05_late_wedged_session_a_never_clobbers_successor_session_b() {
+        // --- Part 1: Wedged inside `inject()` ---
+        {
+            let dir = std::env::temp_dir().join(format!("pi-b3-inj-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lease = SeatLease::acquire_in(&dir, "test-b3-inj").expect("lease");
+            let b_state = Arc::new(Mutex::new(InjectorState::default()));
+            let b_factory_state = Arc::clone(&b_state);
+            let svc = Arc::new(
+                SeatService::new(lease, loopback_opts()).with_custom_injector_factory(Arc::new(
+                    move || Box::new(RecordingInjector(Arc::clone(&b_factory_state))),
+                )),
+            );
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+            let post_wedge_injects = Arc::new(AtomicUsize::new(0));
+            let post_wedge_releases = Arc::new(AtomicUsize::new(0));
+            let wedged_done = Arc::new(AtomicBool::new(false));
+
+            let fallback_a = InputReleaseFallback::new(Arc::clone(&svc.resource_fence));
+            let mut tracked_a = fallback_a.install(Box::new(WedgedInjectTestInjector {
+                entered_tx: Mutex::new(Some(entered_tx)),
+                unblock_rx: Mutex::new(Some(unblock_rx)),
+                post_wedge_injects: Arc::clone(&post_wedge_injects),
+                post_wedge_releases: Arc::clone(&post_wedge_releases),
+                wedged_done: Arc::clone(&wedged_done),
+            }));
+
+            let (late_done_tx, late_done_rx) = std::sync::mpsc::channel::<()>();
+            let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+            let task_a = tokio::task::spawn_blocking(move || {
+                let ev1 = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 1, 0);
+                let _ = tracked_a.inject(&ev1);
+                // Once unblocked after session A stopped, attempt stale inject + release_all.
+                let ev2 = InputEvent::new(2, 200, InputKind::KeyDown, 0x05, 1, 0);
+                let _ = tracked_a.inject(&ev2);
+                let mut ks = ReceiverKeyState::default();
+                let _ = tracked_a.release_all(&mut ks);
+                let _ = late_done_tx.send(());
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("session A entered inject()");
+
+            let gen_a = svc.resource_fence.activate_host_session();
+            let _ = gen_a;
+            install_test_host_screen(
+                &svc,
+                "b3-session-a",
+                Arc::new(PinnedHostStats::new()),
+                shutdown_tx,
+                task_a,
+                None,
+                Some(fallback_a),
+            )
+            .await;
+
+            // Stop A while wedged in inject() -> Busy fault + abandoned_input_ops == 1.
+            let _ = svc
+                .handle_request(SeatRequest::StopScreenSession {
+                    session_id: Some("b3-session-a".into()),
+                })
+                .await;
+            assert_eq!(svc.resource_fence.abandoned_input_ops(), 1);
+
+            // Attempt to admit interactive Session B while A is still wedged -> rejected.
+            let mut offer_b = host_offer("b3-session-b");
+            offer_b.permissions = ScreenPermission::Interactive;
+            offer_b.allow_input = true;
+            let resp_refused = svc
+                .handle_request(SeatRequest::AcceptScreenOffer {
+                    offer: offer_b.clone(),
+                    peer_daemon_id: None,
+                })
+                .await;
+            assert_eq!(
+                error_code(&resp_refused),
+                "resource_wedged",
+                "{resp_refused:?}"
+            );
+
+            // Unblock A -> RAII guard clears abandoned_input_ops, and A's late inject/release are
+            // fenced out so zero post-wedge OS calls occur.
+            let _ = unblock_tx.send(());
+            late_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("late A calls completed");
+            assert!(wedged_done.load(Ordering::Acquire));
+            assert_eq!(svc.resource_fence.abandoned_input_ops(), 0);
+            assert_eq!(
+                post_wedge_injects.load(Ordering::Acquire),
+                0,
+                "revoked session A must not inject after unblocking"
+            );
+            assert_eq!(
+                post_wedge_releases.load(Ordering::Acquire),
+                0,
+                "closed session A must not call release_all after unblocking"
+            );
+
+            // Now Session B is admitted cleanly and its input state is untouched.
+            let resp_b = svc
+                .handle_request(SeatRequest::AcceptScreenOffer {
+                    offer: offer_b,
+                    peer_daemon_id: None,
+                })
+                .await;
+            assert!(
+                matches!(resp_b, SeatResponse::ScreenAnswer { .. }),
+                "Session B must be admitted after A unblocks: {resp_b:?}"
+            );
+            assert!(b_state.lock().expect("b_state").held.is_empty());
+
+            svc.shutdown_active().await;
+            drop(svc);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // --- Part 2: Wedged inside display restore + late unstarted restore fencing ---
+        {
+            let dir = std::env::temp_dir().join(format!("pi-b3-disp-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lease = SeatLease::acquire_in(&dir, "test-b3-disp").expect("lease");
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+            let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+            let unblock_slot = Arc::new(Mutex::new(Some(unblock_rx)));
+            let restore_calls = Arc::new(AtomicUsize::new(0));
+            let hook_calls = Arc::clone(&restore_calls);
+            let restore_hook: DisplayRestoreHook = Arc::new(move || {
+                hook_calls.fetch_add(1, Ordering::AcqRel);
+                if let Some(tx) = entered_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = unblock_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            });
+
+            let svc = Arc::new(
+                SeatService::new(lease, loopback_opts())
+                    .with_display_restore_hook(Arc::clone(&restore_hook)),
+            );
+
+            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            let task_a = tokio::spawn(async move {
+                let _ = shutdown_rx.changed().await;
+            });
+            let gen_a = svc.resource_fence.activate_host_session();
+            install_test_host_screen(
+                &svc,
+                "b3-disp-a",
+                Arc::new(PinnedHostStats::new()),
+                shutdown_tx,
+                task_a,
+                Some(SessionDisplayRestore::new(
+                    Arc::clone(&restore_hook),
+                    Arc::clone(&svc.resource_fence),
+                    gen_a,
+                )),
+                None,
+            )
+            .await;
+
+            // Stop A -> restore blocks past 500 ms -> abandoned_display_ops == 1.
+            let start = Instant::now();
+            let _ = svc
+                .handle_request(SeatRequest::StopScreenSession {
+                    session_id: Some("b3-disp-a".into()),
+                })
+                .await;
+            assert!(start.elapsed() <= Duration::from_secs(3));
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("restore hook entered");
+            assert_eq!(svc.resource_fence.abandoned_display_ops(), 1);
+
+            // While A's display restore is wedged, Session B admission must be rejected.
+            let offer_b = host_offer("b3-disp-b");
+            let resp_refused = svc
+                .handle_request(SeatRequest::AcceptScreenOffer {
+                    offer: offer_b.clone(),
+                    peer_daemon_id: None,
+                })
+                .await;
+            assert_eq!(
+                error_code(&resp_refused),
+                "resource_wedged",
+                "{resp_refused:?}"
+            );
+
+            // Unblock A's display restore -> abandoned_display_ops drops back to 0.
+            let _ = unblock_tx.send(());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while svc.resource_fence.abandoned_display_ops() > 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(svc.resource_fence.abandoned_display_ops(), 0);
+
+            // Session B is now admitted and advances `active_display_gen` past `gen_a`.
+            let resp_b = svc
+                .handle_request(SeatRequest::AcceptScreenOffer {
+                    offer: offer_b,
+                    peer_daemon_id: None,
+                })
+                .await;
+            assert!(
+                matches!(resp_b, SeatResponse::ScreenAnswer { .. }),
+                "Session B must be admitted once A's restore unblocks: {resp_b:?}"
+            );
+
+            // A late unstarted SessionDisplayRestore carrying older `gen_a` must skip running
+            // the hook so it never clobbers Session B's display mode!
+            let calls_before = restore_calls.load(Ordering::Acquire);
+            let stale_restore_a =
+                SessionDisplayRestore::new(restore_hook, Arc::clone(&svc.resource_fence), gen_a);
+            let outcome = stale_restore_a.run_once(DISPLAY_RESTORE_BUDGET).await;
+            assert_eq!(outcome, RestoreOutcome::SkippedSuperseded);
+            assert_eq!(
+                restore_calls.load(Ordering::Acquire),
+                calls_before,
+                "stale session A restore must NOT run after session B started"
+            );
+
+            svc.shutdown_active().await;
+            drop(svc);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// F-13 Blocker 4(a): cancelling/dropping the caller's `StopScreenSession` future right after
+    /// Seat removes the active screen state must STILL run display restore (once, `< 2.0 s`) and
+    /// fallback input release via the cancellation-independent cleanup supervisor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a05_cancelled_stop_future_still_completes_display_restore_and_fallback_once() {
+        let dir = std::env::temp_dir().join(format!("pi-b4-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lease = SeatLease::acquire_in(&dir, "test-b4-cancel").expect("lease");
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let restore_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let hook_calls = Arc::clone(&restore_calls);
+        let hook_at = Arc::clone(&restore_at);
+        let restore_hook: DisplayRestoreHook = Arc::new(move || {
+            hook_calls.fetch_add(1, Ordering::AcqRel);
+            *hook_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        });
+        let svc = Arc::new(
+            SeatService::new(lease, loopback_opts())
+                .with_display_restore_hook(Arc::clone(&restore_hook)),
+        );
+
+        let injector_state = Arc::new(Mutex::new(InjectorState::default()));
+        let fallback = InputReleaseFallback::new(Arc::clone(&svc.resource_fence));
+        let mut tracked =
+            fallback.install(Box::new(RecordingInjector(Arc::clone(&injector_state))));
+        let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 1, 0);
+        tracked.inject(&key_down).expect("inject key down");
+
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _keep = tracked;
+            std::future::pending::<()>().await;
+        });
+
+        let session_gen = svc.resource_fence.activate_host_session();
+        install_test_host_screen(
+            &svc,
+            "b4-cancelled-stop",
+            Arc::new(PinnedHostStats::new()),
+            shutdown_tx,
+            task,
+            Some(SessionDisplayRestore::new(
+                restore_hook,
+                Arc::clone(&svc.resource_fence),
+                session_gen,
+            )),
+            Some(fallback),
+        )
+        .await;
+
+        let start = Instant::now();
+        let svc_stop = Arc::clone(&svc);
+        let stop_handle = tokio::spawn(async move {
+            svc_stop
+                .handle_request(SeatRequest::StopScreenSession {
+                    session_id: Some("b4-cancelled-stop".into()),
+                })
+                .await
+        });
+
+        // Wait until Seat removes the session from active_screen, then immediately cancel the
+        // caller's stop future.
+        let remove_deadline = Instant::now() + Duration::from_secs(1);
+        while svc.state.lock().await.active_screen.is_some() && Instant::now() < remove_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(svc.state.lock().await.active_screen.is_none());
+        stop_handle.abort();
+        let _ = stop_handle.await;
+
+        // The cancellation-independent cleanup supervisor must still complete restore (< 2 s)
+        // and fallback input release cleanly once.
+        let wait_deadline = Instant::now() + Duration::from_millis(2_500);
+        while restore_calls.load(Ordering::Acquire) == 0 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            restore_calls.load(Ordering::Acquire),
+            1,
+            "display restore must still execute exactly once after stop future cancellation"
+        );
+        let restore_elapsed = restore_at
+            .lock()
+            .expect("restore_at")
+            .expect("restore timestamp")
+            .saturating_duration_since(start);
+        assert!(
+            restore_elapsed < Duration::from_secs(2),
+            "display restore exceeded 2.0 s after stop cancellation ({restore_elapsed:?})"
+        );
+        {
+            let inj = injector_state.lock().expect("injector");
+            assert!(
+                inj.held.is_empty(),
+                "fallback release must still clear held keys"
+            );
+            assert!(inj.release_all_calls >= 1);
+        }
+        let fault_deadline = Instant::now() + Duration::from_secs(1);
+        while svc.screen_teardown_faults().await.is_empty() && Instant::now() < fault_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let faults = svc.screen_teardown_faults().await;
+        assert!(
+            faults
+                .iter()
+                .any(|f| f.session_id == "b4-cancelled-stop"
+                    && f.name == "plugged-in-seat-screen-task"),
+            "cancelled stop supervisor must still persist task fault: {faults:?}"
+        );
+
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-13 Blocker 5: `shutdown_active()` bounds a pending KVM shutdown future under the shared
+    /// `<= 3 s` deadline BOTH alongside a wedged screen task AND with no active screen, always
+    /// running display restore and recording the KVM shutdown timeout fault.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a05_seat_shutdown_active_bounds_pending_kvm_with_and_without_screen() {
+        for with_screen in [true, false] {
+            let tag = if with_screen {
+                "b5-kvm-and-screen"
+            } else {
+                "b5-kvm-only"
+            };
+            let dir = std::env::temp_dir().join(format!("pi-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lease = SeatLease::acquire_in(&dir, &format!("test-{tag}")).expect("lease");
+            let restore_calls = Arc::new(AtomicUsize::new(0));
+            let restore_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+            let hook_calls = Arc::clone(&restore_calls);
+            let hook_at = Arc::clone(&restore_at);
+            let restore_hook: DisplayRestoreHook = Arc::new(move || {
+                hook_calls.fetch_add(1, Ordering::AcqRel);
+                *hook_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+            });
+            let svc = Arc::new(
+                SeatService::new(lease, loopback_opts())
+                    .with_display_restore_hook(Arc::clone(&restore_hook)),
+            );
+
+            // Install a real loopback KVM receiver, then inject a pending test shutdown future.
+            let kvm_sid = format!("{tag}-kvm");
+            let resp = svc
+                .handle_request(kvm_accept_request(kvm_offer(
+                    SEAT_PROTOCOL_VERSION,
+                    &kvm_sid,
+                )))
+                .await;
+            assert!(
+                matches!(resp, SeatResponse::Answer { .. }),
+                "{tag}: kvm accept failed: {resp:?}"
+            );
+            {
+                let mut st = svc.state.lock().await;
+                st.active.as_mut().expect("active kvm").test_shutdown =
+                    Some(Box::pin(std::future::pending::<()>()));
+            }
+
+            if with_screen {
+                let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+                let task = tokio::spawn(async move {
+                    std::future::pending::<()>().await;
+                });
+                let session_gen = svc.resource_fence.activate_host_session();
+                install_test_host_screen(
+                    &svc,
+                    "b5-wedged-screen",
+                    Arc::new(PinnedHostStats::new()),
+                    shutdown_tx,
+                    task,
+                    Some(SessionDisplayRestore::new(
+                        restore_hook,
+                        Arc::clone(&svc.resource_fence),
+                        session_gen,
+                    )),
+                    None,
+                )
+                .await;
+            }
+
+            let start = Instant::now();
+            svc.shutdown_active().await;
+            let elapsed = start.elapsed();
+
+            assert!(
+                elapsed <= Duration::from_secs(3),
+                "{tag}: shutdown_active exceeded 3 s bound ({elapsed:?})"
+            );
+            assert_eq!(
+                restore_calls.load(Ordering::Acquire),
+                1,
+                "{tag}: display restore must run once even with pending KVM shutdown"
+            );
+            let restore_elapsed = restore_at
+                .lock()
+                .expect("restore_at")
+                .expect("restore timestamp")
+                .saturating_duration_since(start);
+            assert!(
+                restore_elapsed < Duration::from_secs(2),
+                "{tag}: display restore delayed past 2.0 s ({restore_elapsed:?})"
+            );
+
+            let faults = svc.screen_teardown_faults().await;
+            assert!(
+                faults.iter().any(|f| f.session_id == kvm_sid
+                    && f.name == "plugged-in-seat-kvm-engine"
+                    && f.detached),
+                "{tag}: expected KVM timeout fault, got {faults:?}"
+            );
+            if with_screen {
+                assert!(
+                    faults.iter().any(|f| f.session_id == "b5-wedged-screen"
+                        && f.name == "plugged-in-seat-screen-task"),
+                    "{tag}: expected wedged screen task fault, got {faults:?}"
+                );
+            }
+
+            drop(svc);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// F-13 Bug 9: natural host completion (peer disconnect without explicit `StopScreenSession`)
+    /// runs the SAME protective cleanup (fallback release + display restore + fault persistence)
+    /// BEFORE marking `running = false`, so restore panics and fallback releases are never dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a05_natural_host_completion_runs_fallback_and_persists_restore_faults() {
+        let dir = std::env::temp_dir().join(format!("pi-b9-natural-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lease = SeatLease::acquire_in(&dir, "test-b9-natural").expect("lease");
+        let restore_hook: DisplayRestoreHook = Arc::new(|| {
+            panic!("natural-exit-restore-panic");
+        });
+        let svc = Arc::new(
+            SeatService::new(lease, loopback_opts())
+                .with_display_restore_hook(Arc::clone(&restore_hook)),
+        );
+
+        let injector_state = Arc::new(Mutex::new(InjectorState::default()));
+        let fallback = InputReleaseFallback::new(Arc::clone(&svc.resource_fence));
+        let mut tracked =
+            fallback.install(Box::new(RecordingInjector(Arc::clone(&injector_state))));
+        let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 1, 0);
+        tracked.inject(&key_down).expect("inject key down");
+
+        let stats = Arc::new(PinnedHostStats::new());
+        let running = Arc::new(AtomicBool::new(true));
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let session_gen = svc.resource_fence.activate_host_session();
+        let supervisor = ScreenCleanupSupervisor::new(
+            "b9-natural-exit".into(),
+            Instant::now(),
+            Arc::clone(&stats),
+            shutdown_tx,
+            Some(SessionDisplayRestore::new(
+                restore_hook,
+                Arc::clone(&svc.resource_fence),
+                session_gen,
+            )),
+            Some(fallback),
+            Arc::clone(&svc.fault_sink),
+            Arc::clone(&svc.resource_fence),
+        );
+
+        let sup_task = Arc::clone(&supervisor);
+        let run_task = Arc::clone(&running);
+        let task = tokio::spawn(async move {
+            // Simulate peer disconnect exiting `run_pinned_host_streamer` while key is still held.
+            let _keep = tracked;
+            sup_task.run_natural_exit_cleanup(true).await;
+            run_task.store(false, Ordering::Release);
+        });
+        supervisor.set_task(task);
+        {
+            let mut st = svc.state.lock().await;
+            let custody_gen = st.custody.custody_gen + 1;
+            st.custody.custody_gen = custody_gen;
+            let _ = st.install_screen(ActiveScreenSessionRuntime {
+                custody_gen,
+                session_id: "b9-natural-exit".into(),
+                binding_token: "0123456789abcdef0123456789abcdef".into(),
+                peer_daemon_id: None,
+                peer_label: "b9-viewer".into(),
+                role: "host".into(),
+                source_mode: "synthetic".into(),
+                allow_input: true,
+                local_addr: "127.0.0.1:0".into(),
+                peer_addr: Arc::new(Mutex::new(None)),
+                connected: Arc::new(AtomicBool::new(false)),
+                running: Arc::clone(&running),
+                stats,
+                flight: None,
+                supervisor,
+            });
+        }
+
+        // Wait for natural exit (`running == false`) with NO explicit StopScreenSession call.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while running.load(Ordering::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !running.load(Ordering::Acquire),
+            "natural host task must finish"
+        );
+
+        // Fallback release ran and display-restore panic fault was persisted BEFORE running=false.
+        {
+            let inj = injector_state.lock().expect("injector");
+            assert!(
+                inj.held.is_empty(),
+                "natural exit must run fallback release"
+            );
+            assert!(inj.release_all_calls >= 1);
+        }
+        let faults = svc.screen_teardown_faults().await;
+        assert!(
+            faults.iter().any(|f| f.session_id == "b9-natural-exit"
+                && f.name == "plugged-in-seat-display-restore"
+                && f.detail.contains("natural-exit-restore-panic")),
+            "natural exit must persist display restore panic fault: {faults:?}"
+        );
+
+        let SeatResponse::Status { descriptor } = svc.handle_request(SeatRequest::Status).await
+        else {
+            panic!("status failed");
+        };
+        assert!(descriptor.active_screen_session.is_none());
+        assert!(
+            descriptor.recent_logs.iter().any(|l| {
+                l.contains("b9-natural-exit")
+                    && l.contains("plugged-in-seat-display-restore")
+                    && l.contains("natural-exit-restore-panic")
+            }),
+            "Status must surface natural-exit restore fault: {:?}",
+            descriptor.recent_logs
+        );
+
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

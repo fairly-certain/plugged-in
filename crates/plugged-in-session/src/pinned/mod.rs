@@ -149,6 +149,619 @@ pub(crate) fn send_pinned_release_all<S: TransportSession>(session: &S) {
     send_pinned_input_datagram(session, &ev);
 }
 
+/// Teardown join budget for the viewer's `plugged-in-pinned-decoder` thread (F-13).
+pub(crate) const VIEWER_DECODER_JOIN_BUDGET: Duration = Duration::from_millis(1_000);
+/// Teardown join budget for the `plugged-in-pinned-viewer` thread from the last handle drop.
+pub(crate) const VIEWER_THREAD_JOIN_BUDGET: Duration = Duration::from_millis(2_000);
+/// Teardown join budget for the host's `plugged-in-screen-host` capture/encode thread.
+pub(crate) const HOST_ENCODER_JOIN_BUDGET: Duration = Duration::from_millis(1_500);
+
+/// Maximum per-session teardown faults retained in a [`FaultCollector`].
+pub(crate) const MAX_COLLECTED_FAULTS: usize = 32;
+
+/// Why a native worker or async task did not finish cleanly at teardown (F-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerFaultDisposition {
+    TimedOut,
+    Panicked,
+    SpawnFailed,
+    #[allow(dead_code)]
+    RestoreFailed,
+    #[allow(dead_code)]
+    IncompleteRelease,
+    Cancelled,
+}
+
+impl WorkerFaultDisposition {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::TimedOut => "timed_out",
+            Self::Panicked => "panicked",
+            Self::SpawnFailed => "spawn_failed",
+            Self::RestoreFailed => "restore_failed",
+            Self::IncompleteRelease => "incomplete_release",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Extract a readable string from a thread or task panic payload.
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// A native worker thread or async task that did not exit cleanly within teardown bounds (F-13).
+///
+/// A detached worker keeps running until its wedged call returns. Nothing joins it later, so it
+/// must own every resource it still touches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AbandonedWorker {
+    /// OS thread or task name (e.g. `plugged-in-pinned-decoder`).
+    pub(crate) name: &'static str,
+    /// Actual instant when the worker was spawned.
+    #[allow(dead_code)]
+    pub(crate) started_at: std::time::Instant,
+    /// Time since the worker was spawned when the fault was recorded.
+    pub(crate) age: Duration,
+    /// Time teardown waited before giving up or observing failure.
+    pub(crate) waited: Duration,
+    /// Failure/abandonment disposition.
+    pub(crate) disposition: WorkerFaultDisposition,
+    /// Optional detail (e.g. panic message or spawn error).
+    pub(crate) detail: Option<String>,
+}
+
+impl AbandonedWorker {
+    pub(crate) fn new(
+        name: &'static str,
+        started_at: std::time::Instant,
+        waited: Duration,
+        disposition: WorkerFaultDisposition,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            started_at,
+            age: started_at.elapsed(),
+            waited,
+            disposition,
+            detail,
+        }
+    }
+
+    /// Operator-facing fault line (`fault:` prefix so hosts never show it as a clean stop).
+    pub(crate) fn notice(&self) -> String {
+        let extra = self
+            .detail
+            .as_deref()
+            .map(|d| format!(": {d}"))
+            .unwrap_or_default();
+        match self.disposition {
+            WorkerFaultDisposition::TimedOut => format!(
+                "fault: abandoned wedged worker {} after {} ms teardown wait (age {} ms){}; teardown continued",
+                self.name,
+                self.waited.as_millis(),
+                self.age.as_millis(),
+                extra,
+            ),
+            WorkerFaultDisposition::SpawnFailed => format!(
+                "fault: abandoned wedged worker {} (reaper spawn failed after {} ms, age {} ms){}; teardown continued",
+                self.name,
+                self.waited.as_millis(),
+                self.age.as_millis(),
+                extra,
+            ),
+            WorkerFaultDisposition::Panicked => format!(
+                "fault: worker {} panicked at teardown after {} ms (age {} ms){}",
+                self.name,
+                self.waited.as_millis(),
+                self.age.as_millis(),
+                extra,
+            ),
+            WorkerFaultDisposition::Cancelled => format!(
+                "fault: worker {} cancelled/aborted after {} ms teardown wait (age {} ms){}",
+                self.name,
+                self.waited.as_millis(),
+                self.age.as_millis(),
+                extra,
+            ),
+            WorkerFaultDisposition::RestoreFailed => format!(
+                "fault: worker {} restore failed after {} ms (age {} ms){}",
+                self.name,
+                self.waited.as_millis(),
+                self.age.as_millis(),
+                extra,
+            ),
+            WorkerFaultDisposition::IncompleteRelease => format!(
+                "fault: worker {} incomplete release after {} ms (age {} ms){}",
+                self.name,
+                self.waited.as_millis(),
+                self.age.as_millis(),
+                extra,
+            ),
+        }
+    }
+}
+
+/// Shared, bounded teardown fault collector carrying exact worker identities, spawn times,
+/// waits, and dispositions across host workers and Seat teardown (F-13).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FaultCollector {
+    inner: std::sync::Arc<std::sync::Mutex<Vec<AbandonedWorker>>>,
+}
+
+impl FaultCollector {
+    pub(crate) fn record(&self, worker: AbandonedWorker) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_COLLECTED_FAULTS {
+            guard.remove(0);
+        }
+        guard.push(worker);
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<AbandonedWorker> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Outcome of a bounded thread join.
+pub(crate) enum BoundedJoin<T> {
+    /// Worker returned cleanly with `T`.
+    Joined(T),
+    /// Worker finished by panicking within the teardown budget.
+    Panicked {
+        worker: AbandonedWorker,
+        #[allow(dead_code)]
+        payload: Box<dyn std::any::Any + Send + 'static>,
+    },
+    /// Worker missed the deadline (or its reaper thread could not spawn) and was detached.
+    Abandoned(AbandonedWorker),
+    /// The caller is the worker itself (last handle dropped on its own thread): detached.
+    SelfDetached,
+}
+
+/// Join `handle` within `budget` via a dedicated reaper thread (`mpsc::sync_channel(1)`),
+/// blocking the calling thread at most `budget`.
+///
+/// Performing `handle.join()` on a reaper thread prevents blocking the caller inside `handle`'s
+/// thread-local (`TLS`) destructors after `is_finished()` flips `true`. If spawning the reaper
+/// fails, returns [`BoundedJoin::Abandoned`] with [`WorkerFaultDisposition::SpawnFailed`] and
+/// NEVER falls back to an inline `handle.join()`. Never joins the current thread.
+pub(crate) fn join_bounded_blocking<T: Send + 'static>(
+    handle: std::thread::JoinHandle<T>,
+    name: &'static str,
+    spawned_at: std::time::Instant,
+    budget: Duration,
+) -> BoundedJoin<T> {
+    if handle.thread().id() == std::thread::current().id() {
+        // Joining ourselves would deadlock: detach, but this is not a wedge.
+        drop(handle);
+        return BoundedJoin::SelfDetached;
+    }
+    let started = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::thread::Result<T>>(1);
+    let reaper_spawn = std::thread::Builder::new()
+        .name("f13-join-reaper".into())
+        .spawn(move || {
+            let res = handle.join();
+            let _ = tx.send(res);
+        });
+    if let Err(err) = reaper_spawn {
+        return BoundedJoin::Abandoned(AbandonedWorker::new(
+            name,
+            spawned_at,
+            started.elapsed(),
+            WorkerFaultDisposition::SpawnFailed,
+            Some(format!("reaper thread spawn failed: {err}")),
+        ));
+    }
+    match rx.recv_timeout(budget) {
+        Ok(Ok(val)) => BoundedJoin::Joined(val),
+        Ok(Err(payload)) => {
+            let msg = panic_payload_message(payload.as_ref());
+            BoundedJoin::Panicked {
+                worker: AbandonedWorker::new(
+                    name,
+                    spawned_at,
+                    started.elapsed(),
+                    WorkerFaultDisposition::Panicked,
+                    Some(msg),
+                ),
+                payload,
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            BoundedJoin::Abandoned(AbandonedWorker::new(
+                name,
+                spawned_at,
+                started.elapsed(),
+                WorkerFaultDisposition::TimedOut,
+                None,
+            ))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            BoundedJoin::Abandoned(AbandonedWorker::new(
+                name,
+                spawned_at,
+                started.elapsed(),
+                WorkerFaultDisposition::Panicked,
+                Some("join reaper thread exited unexpectedly".to_owned()),
+            ))
+        }
+    }
+}
+
+/// Async twin of [`join_bounded_blocking`]: runs `handle.join()` on a dedicated reaper thread
+/// delivering the result via `tokio::sync::oneshot` + `tokio::time::timeout`, so neither a
+/// wedged worker nor a blocking TLS destructor can block a Tokio worker thread.
+pub(crate) async fn join_bounded_async<T: Send + 'static>(
+    handle: std::thread::JoinHandle<T>,
+    name: &'static str,
+    spawned_at: std::time::Instant,
+    budget: Duration,
+) -> BoundedJoin<T> {
+    if handle.thread().id() == std::thread::current().id() {
+        drop(handle);
+        return BoundedJoin::SelfDetached;
+    }
+    let started = std::time::Instant::now();
+    let (tx, rx) = tokio::sync::oneshot::channel::<std::thread::Result<T>>();
+    let reaper_spawn = std::thread::Builder::new()
+        .name("f13-join-reaper".into())
+        .spawn(move || {
+            let res = handle.join();
+            let _ = tx.send(res);
+        });
+    if let Err(err) = reaper_spawn {
+        return BoundedJoin::Abandoned(AbandonedWorker::new(
+            name,
+            spawned_at,
+            started.elapsed(),
+            WorkerFaultDisposition::SpawnFailed,
+            Some(format!("reaper thread spawn failed: {err}")),
+        ));
+    }
+    match tokio::time::timeout(budget, rx).await {
+        Ok(Ok(Ok(val))) => BoundedJoin::Joined(val),
+        Ok(Ok(Err(payload))) => {
+            let msg = panic_payload_message(payload.as_ref());
+            BoundedJoin::Panicked {
+                worker: AbandonedWorker::new(
+                    name,
+                    spawned_at,
+                    started.elapsed(),
+                    WorkerFaultDisposition::Panicked,
+                    Some(msg),
+                ),
+                payload,
+            }
+        }
+        Ok(Err(_closed)) => BoundedJoin::Abandoned(AbandonedWorker::new(
+            name,
+            spawned_at,
+            started.elapsed(),
+            WorkerFaultDisposition::Panicked,
+            Some("join reaper thread exited unexpectedly".to_owned()),
+        )),
+        Err(_elapsed) => BoundedJoin::Abandoned(AbandonedWorker::new(
+            name,
+            spawned_at,
+            started.elapsed(),
+            WorkerFaultDisposition::TimedOut,
+            None,
+        )),
+    }
+}
+
+#[cfg(test)]
+mod bounded_join_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::time::Instant;
+
+    /// A worker parked on `rx` until the test releases it (or 10 s pass).
+    fn wedged_worker(name: &str) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<u32>) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+                7
+            })
+            .expect("spawn wedged worker");
+        (tx, handle)
+    }
+
+    struct BlockingTlsGuard {
+        entered_tx: std::sync::mpsc::Sender<()>,
+        release_rx: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Drop for BlockingTlsGuard {
+        fn drop(&mut self) {
+            let _ = self.entered_tx.send(());
+            let _ = self.release_rx.recv_timeout(Duration::from_secs(10));
+        }
+    }
+
+    thread_local! {
+        static BLOCKING_TLS: RefCell<Option<BlockingTlsGuard>> = const { RefCell::new(None) };
+    }
+
+    /// Spawn a worker whose closure returns immediately (so `is_finished()` becomes `true`)
+    /// while its TLS destructor blocks on the returned sender.
+    fn tls_wedged_worker(
+        name: &str,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+        std::thread::JoinHandle<u32>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                BLOCKING_TLS.with(|slot| {
+                    *slot.borrow_mut() = Some(BlockingTlsGuard {
+                        entered_tx,
+                        release_rx,
+                    });
+                });
+                99_u32
+            })
+            .expect("spawn tls-wedged worker");
+        (release_tx, entered_rx, handle)
+    }
+
+    #[test]
+    fn f13_bounded_join_returns_a_healthy_worker_result() {
+        let spawned_at = Instant::now();
+        let handle = std::thread::spawn(|| 42_u32);
+        match join_bounded_blocking(handle, "healthy", spawned_at, Duration::from_millis(500)) {
+            BoundedJoin::Joined(v) => assert_eq!(v, 42),
+            BoundedJoin::Panicked { worker, .. } => {
+                panic!("healthy worker panicked: {}", worker.notice())
+            }
+            BoundedJoin::Abandoned(w) => panic!("healthy worker abandoned: {}", w.notice()),
+            BoundedJoin::SelfDetached => panic!("not the current thread"),
+        }
+    }
+
+    #[test]
+    fn f13_bounded_join_abandons_a_wedged_worker_with_name_and_age() {
+        let (release, handle) = wedged_worker("f13-wedged");
+        let spawned_at = Instant::now();
+        std::thread::sleep(Duration::from_millis(30));
+        let budget = Duration::from_millis(120);
+        let start = Instant::now();
+        let BoundedJoin::Abandoned(worker) =
+            join_bounded_blocking(handle, "f13-wedged", spawned_at, budget)
+        else {
+            panic!("a wedged worker must be abandoned at the deadline");
+        };
+        let took = start.elapsed();
+        assert!(took >= budget, "gave up early: {took:?}");
+        assert!(
+            took < budget + Duration::from_millis(400),
+            "overran: {took:?}"
+        );
+        assert_eq!(worker.name, "f13-wedged");
+        assert_eq!(worker.started_at, spawned_at);
+        assert_eq!(worker.disposition, WorkerFaultDisposition::TimedOut);
+        assert!(worker.waited >= budget);
+        assert!(worker.age >= worker.waited + Duration::from_millis(30));
+        let notice = worker.notice();
+        assert!(notice.starts_with("fault: abandoned wedged worker f13-wedged"));
+        assert!(notice.contains("(age "), "{notice}");
+        drop(release);
+    }
+
+    /// Blocker 1 (sync): `is_finished()` turns `true` before TLS destructors complete;
+    /// `join_bounded_blocking` must still return within budget without hanging in `Drop`.
+    #[test]
+    fn f13_bounded_join_blocking_returns_within_budget_when_tls_destructor_blocks() {
+        let spawned_at = Instant::now();
+        let (release_tx, entered_rx, handle) = tls_wedged_worker("f13-tls-sync");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TLS destructor must enter");
+        let budget = Duration::from_millis(120);
+        let start = Instant::now();
+        let BoundedJoin::Abandoned(worker) =
+            join_bounded_blocking(handle, "f13-tls-sync", spawned_at, budget)
+        else {
+            panic!("worker blocked in TLS destructor must be abandoned at budget");
+        };
+        let took = start.elapsed();
+        assert!(took >= budget, "returned early: {took:?}");
+        assert!(
+            took < budget + Duration::from_millis(400),
+            "TLS destructor overran sync join budget: {took:?}"
+        );
+        assert_eq!(worker.name, "f13-tls-sync");
+        assert_eq!(worker.disposition, WorkerFaultDisposition::TimedOut);
+        // Release destructor strictly AFTER bounded join has already returned.
+        let _ = release_tx.send(());
+    }
+
+    /// Blocker 1 (async): a worker blocked in a TLS destructor must not block Tokio or overrun.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f13_bounded_join_async_returns_within_budget_when_tls_destructor_blocks() {
+        let spawned_at = Instant::now();
+        let (release_tx, entered_rx, handle) = tls_wedged_worker("f13-tls-async");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TLS destructor must enter");
+        let budget = Duration::from_millis(120);
+        let start = Instant::now();
+        let BoundedJoin::Abandoned(worker) =
+            join_bounded_async(handle, "f13-tls-async", spawned_at, budget).await
+        else {
+            panic!("worker blocked in TLS destructor must be abandoned at budget");
+        };
+        let took = start.elapsed();
+        assert!(took >= budget, "returned early: {took:?}");
+        assert!(
+            took < budget + Duration::from_millis(400),
+            "TLS destructor overran async join budget: {took:?}"
+        );
+        assert_eq!(worker.name, "f13-tls-async");
+        assert_eq!(worker.disposition, WorkerFaultDisposition::TimedOut);
+        let _ = release_tx.send(());
+    }
+
+    /// The shutdown-guard case: the last viewer handle drops on the viewer thread itself.
+    #[test]
+    fn f13_bounded_join_never_joins_the_current_thread() {
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel::<std::thread::JoinHandle<()>>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let me = handle_rx.recv().expect("own handle");
+            let start = Instant::now();
+            let detached = matches!(
+                join_bounded_blocking(me, "self", start, Duration::from_secs(5)),
+                BoundedJoin::SelfDetached
+            );
+            let _ = result_tx.send((detached, start.elapsed()));
+        });
+        handle_tx
+            .send(worker)
+            .expect("send the worker its own handle");
+        let (detached, took) = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a self-join must not deadlock");
+        assert!(detached, "a self-join must detach, not wait");
+        assert!(
+            took < Duration::from_millis(100),
+            "self-join waited {took:?}"
+        );
+    }
+
+    #[test]
+    fn f13_async_bounded_join_never_joins_the_current_thread() {
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel::<std::thread::JoinHandle<()>>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let me = handle_rx.recv().expect("own handle");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("rt");
+            let start = Instant::now();
+            let detached = rt.block_on(async move {
+                matches!(
+                    join_bounded_async(me, "self-async", start, Duration::from_secs(5)).await,
+                    BoundedJoin::SelfDetached
+                )
+            });
+            let _ = result_tx.send((detached, start.elapsed()));
+        });
+        handle_tx
+            .send(worker)
+            .expect("send the worker its own handle");
+        let (detached, took) = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("async self-join must not deadlock");
+        assert!(detached, "async self-join must detach, not wait");
+        assert!(
+            took < Duration::from_millis(100),
+            "async self-join waited {took:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f13_bounded_joins_preserve_panic_disposition() {
+        let spawned_sync = Instant::now();
+        let h_sync = std::thread::spawn(|| -> u32 { panic!("sync-boom") });
+        let BoundedJoin::Panicked {
+            worker: sync_worker,
+            ..
+        } = join_bounded_blocking(
+            h_sync,
+            "panic-sync",
+            spawned_sync,
+            Duration::from_millis(500),
+        )
+        else {
+            panic!("panicking thread must report BoundedJoin::Panicked");
+        };
+        assert_eq!(sync_worker.name, "panic-sync");
+        assert_eq!(sync_worker.disposition, WorkerFaultDisposition::Panicked);
+        assert!(
+            sync_worker.notice().contains("sync-boom")
+                && sync_worker.notice().starts_with("fault:"),
+            "{}",
+            sync_worker.notice()
+        );
+
+        let spawned_async = Instant::now();
+        let h_async = std::thread::spawn(|| -> u32 { panic!("async-boom") });
+        let BoundedJoin::Panicked {
+            worker: async_worker,
+            ..
+        } = join_bounded_async(
+            h_async,
+            "panic-async",
+            spawned_async,
+            Duration::from_millis(500),
+        )
+        .await
+        else {
+            panic!("panicking thread must report BoundedJoin::Panicked");
+        };
+        assert_eq!(async_worker.name, "panic-async");
+        assert_eq!(async_worker.disposition, WorkerFaultDisposition::Panicked);
+        assert!(
+            async_worker.notice().contains("async-boom")
+                && async_worker.notice().starts_with("fault:"),
+            "{}",
+            async_worker.notice()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f13_async_bounded_join_abandons_a_wedged_worker_without_blocking_tokio() {
+        let (release, handle) = wedged_worker("f13-async-wedged");
+        let spawned_at = Instant::now();
+        let budget = Duration::from_millis(120);
+        // A concurrent Tokio timer keeps ticking while the reaper waits.
+        let ticker = tokio::spawn(async {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Instant::now()
+        });
+        let start = Instant::now();
+        let BoundedJoin::Abandoned(worker) =
+            join_bounded_async(handle, "f13-async-wedged", spawned_at, budget).await
+        else {
+            panic!("a wedged worker must be abandoned at the deadline");
+        };
+        let joined_at = Instant::now();
+        assert!(joined_at - start < budget + Duration::from_millis(400));
+        assert_eq!(worker.name, "f13-async-wedged");
+        let ticked_at = ticker.await.expect("ticker");
+        assert!(
+            ticked_at < joined_at,
+            "the bounded join starved the runtime"
+        );
+        drop(release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
