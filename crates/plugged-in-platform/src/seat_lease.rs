@@ -921,6 +921,9 @@ fn is_trusted_seat_client_exe(exe: &Path) -> bool {
     }
     if let Ok(home) = std::env::var("HOME") {
         let h = PathBuf::from(home);
+        if is_installed_daemon(&h, exe) {
+            return true;
+        }
         let sw_releases = h.join(".local/share/somewhere/releases");
         let sw_releases = fs::canonicalize(&sw_releases).unwrap_or(sw_releases);
         if exe.starts_with(&sw_releases) && exe.file_name().and_then(|n| n.to_str()) == Some("swd")
@@ -939,6 +942,20 @@ fn is_trusted_seat_client_exe(exe: &Path) -> bool {
         }
     }
     false
+}
+
+/// Standalone daemon installs point ~/.local/bin/swd at daemons/<build>/swd.
+/// Match only the selected build, never an arbitrary executable under daemons.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_installed_daemon(home: &Path, exe: &Path) -> bool {
+    if exe.file_name().and_then(|n| n.to_str()) != Some("swd") {
+        return false;
+    }
+    let Ok(root) = fs::canonicalize(home.join(".local/share/somewhere/daemons")) else {
+        return false;
+    };
+    exe.parent().and_then(Path::parent) == Some(root.as_path())
+        && fs::canonicalize(home.join(".local/bin/swd")).is_ok_and(|active| active == exe)
 }
 
 /// Clean-room CoreFoundation + Security.framework bindings (from Apple's public SDK headers
@@ -1524,6 +1541,36 @@ pub fn cleanup_stale_bench_processes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn standalone_daemon_requires_the_active_install_and_exact_layout() {
+        use std::os::unix::fs::symlink;
+        let home = std::env::temp_dir().join(format!("pi-swd-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let link = home.join(".local/bin/swd");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let root = home.join(".local/share/somewhere/daemons");
+        for (path, allowed) in [
+            ("build/swd", true),
+            ("build/nested/swd", false),
+            ("build/sw", false),
+            ("swd", false),
+            ("../other/build/swd", false),
+        ] {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, []).unwrap();
+            let exe = file.canonicalize().unwrap();
+            assert!(!is_installed_daemon(&home, &exe));
+            symlink(&exe, &link).unwrap();
+            assert_eq!(is_installed_daemon(&home, &exe), allowed);
+            assert!(!is_installed_daemon(&home, &root.join("inactive/swd")));
+            fs::remove_file(&link).unwrap();
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn allowlist_policy_resolution_precedence() {
