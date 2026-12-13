@@ -58,6 +58,16 @@ pub(crate) fn negotiated_key_exchange_group(
         .and_then(|data| data.negotiated_key_exchange_group)
 }
 
+// Give the first keyframe room before ACKs arrive. Relay admission remains independent.
+fn bbr3_config(path: PathKind) -> Bbr3Config {
+    let mut config = Bbr3Config::default();
+    config.initial_window(match path {
+        PathKind::DirectLan => 128 * 1024,
+        PathKind::Tailscale => 64 * 1024,
+    });
+    config
+}
+
 /// Build the role-specific `iroh` [`QuicTransportConfig`] preserving Invariant #1:
 /// - `Bbr3Config` congestion control (never bare Cubic)
 /// - `SessionRole::Input` (`VO`): `1 MiB` datagram send buffer, 2 ms immediate ACK, 1s/4s liveness
@@ -74,7 +84,7 @@ pub(crate) fn build_iroh_transport_config(
     };
 
     let mut builder = QuicTransportConfig::builder()
-        .congestion_controller_factory(Arc::new(Bbr3Config::default()))
+        .congestion_controller_factory(Arc::new(bbr3_config(path)))
         .initial_rtt(init_rtt)
         .datagram_receive_buffer_size(Some(2 * 1024 * 1024));
 
@@ -155,6 +165,21 @@ pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bbr3_starts_with_path_specific_keyframe_window() {
+        use noq_proto::congestion::ControllerFactory;
+
+        for (path, expected) in [
+            (PathKind::DirectLan, 128 * 1024),
+            (PathKind::Tailscale, 64 * 1024),
+        ] {
+            let _transport = build_iroh_transport_config(path, SessionRole::Media);
+            let controller = Arc::new(bbr3_config(path)).build(std::time::Instant::now(), 1200);
+            assert_eq!(controller.initial_window(), expected);
+            assert_eq!(controller.window(), expected);
+        }
+    }
 
     #[test]
     fn pq_provider_places_x25519mlkem768_first_and_only_tls13_suites() {

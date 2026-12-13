@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use iroh::TransportAddr;
-use iroh::endpoint::{Connection, ConnectionError, PathId, PathList, RecvStream, SendDatagramError};
+use iroh::endpoint::{
+    Connection, ConnectionError, PathId, PathList, RecvStream, SendDatagramError,
+};
 use noq_proto::StreamAffinity;
 use plugged_in_protocol::{
     CarrierTier, ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, NetworkPath,
@@ -39,10 +41,7 @@ pub enum MediaDatagramOutcome {
     /// Emitted immediately over an active direct UDP path.
     SentDirect,
     /// Emitted over a user-approved low-rate custom relay fallback (`1–2 Mbps`, `<= 30 fps`).
-    SentRelayLowRate {
-        max_bitrate_bps: u32,
-        max_fps: u8,
-    },
+    SentRelayLowRate { max_bitrate_bps: u32, max_fps: u8 },
     /// Gated/dropped cleanly because no direct UDP path is active (session stays alive).
     PausedNoDirectPath,
 }
@@ -89,42 +88,64 @@ impl GateCounters {
     }
 }
 
+// Track spent tokens in billionths so frequent polls never discard fractional refills.
+// Zero debt means a full bucket, including on the first IDR after an idle period.
 #[derive(Debug)]
 struct LowRateLimiter {
-    window_start: Instant,
-    bytes_in_window: u64,
-    datagrams_in_window: u32,
+    last_refill: Instant,
+    byte_debt: u128,
+    datagram_debt: u128,
 }
 
 impl Default for LowRateLimiter {
     fn default() -> Self {
         Self {
-            window_start: Instant::now(),
-            bytes_in_window: 0,
-            datagrams_in_window: 0,
+            last_refill: Instant::now(),
+            byte_debt: 0,
+            datagram_debt: 0,
         }
     }
 }
 
 impl LowRateLimiter {
-    fn admit(&mut self, payload_bytes: usize, max_bitrate_bps: u32, max_fps: u8) -> bool {
-        let now = Instant::now();
-        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
-            self.window_start = now;
-            self.bytes_in_window = 0;
-            self.datagrams_in_window = 0;
+    const TOKEN: u128 = 1_000_000_000;
+
+    fn available(&mut self, now: Instant, max_bitrate_bps: u32, max_fps: u8) -> usize {
+        let elapsed = now.duration_since(self.last_refill).as_nanos();
+        self.last_refill = now;
+        let bytes_per_sec = u128::from(max_bitrate_bps) / 8;
+        let datagrams_per_sec = u128::from(max_fps) * 8;
+        self.byte_debt = self.byte_debt.saturating_sub(elapsed * bytes_per_sec);
+        self.datagram_debt = self
+            .datagram_debt
+            .saturating_sub(elapsed * datagrams_per_sec);
+
+        // A quarter second of credit, with room for one sliced keyframe at low rates.
+        let byte_cap = (bytes_per_sec / 4).clamp(48 * 1024, 100 * 1024);
+        let datagram_cap = (datagrams_per_sec / 4).max(48);
+        if bytes_per_sec == 0
+            || datagrams_per_sec == 0
+            || self.datagram_debt + Self::TOKEN > datagram_cap * Self::TOKEN
+        {
+            return 0;
         }
-        let max_bytes_per_sec = u64::from(max_bitrate_bps) / 8;
-        // Budget at most ~8 MTU slices per frame at max_fps as a hard datagram rate ceiling.
-        let max_dgrams_per_sec = u32::from(max_fps).saturating_mul(8).max(1);
-        let next_bytes = self.bytes_in_window.saturating_add(payload_bytes as u64);
-        let next_dgrams = self.datagrams_in_window.saturating_add(1);
-        if next_bytes > max_bytes_per_sec || next_dgrams > max_dgrams_per_sec {
-            return false;
+        ((byte_cap * Self::TOKEN).saturating_sub(self.byte_debt) / Self::TOKEN) as usize
+    }
+
+    fn admit(
+        &mut self,
+        now: Instant,
+        payload_bytes: usize,
+        max_bitrate_bps: u32,
+        max_fps: u8,
+    ) -> Result<(), TransportError> {
+        let available = self.available(now, max_bitrate_bps, max_fps);
+        if available == 0 || payload_bytes > available {
+            return Err(TransportError::Io(std::io::ErrorKind::WouldBlock.into()));
         }
-        self.bytes_in_window = next_bytes;
-        self.datagrams_in_window = next_dgrams;
-        true
+        self.byte_debt += payload_bytes as u128 * Self::TOKEN;
+        self.datagram_debt += Self::TOKEN;
+        Ok(())
     }
 }
 
@@ -497,7 +518,11 @@ impl IrohSession {
             };
         }
         let paths = self.inner.conn.paths();
-        match paths.iter().find(|p| p.is_selected()).map(|p| p.remote_addr().clone()) {
+        match paths
+            .iter()
+            .find(|p| p.is_selected())
+            .map(|p| p.remote_addr().clone())
+        {
             Some(TransportAddr::Ip(_)) => CarrierTier::IrohDirect,
             Some(TransportAddr::Relay(_)) => CarrierTier::IrohRelay {
                 capped_recovery: capped,
@@ -559,7 +584,11 @@ impl IrohSession {
     /// Under the default [`MediaRelayPolicy::DirectOnlyPause`], returns
     /// `Ok(MediaDatagramOutcome::PausedNoDirectPath)` whenever no direct UDP path is active,
     /// without terminating the session or disrupting `VO` input/control.
-    pub fn send_media_datagram(&self, payload: Bytes) -> Result<MediaDatagramOutcome, TransportError> {
+    /// Exhausted relay credit returns `TransportError::Io` with `ErrorKind::WouldBlock`.
+    pub fn send_media_datagram(
+        &self,
+        payload: Bytes,
+    ) -> Result<MediaDatagramOutcome, TransportError> {
         self.require_grant_verified()?;
         if self.has_active_direct_path() {
             send_datagram_checked(&self.inner.conn, payload)?;
@@ -597,19 +626,11 @@ impl IrohSession {
                         .fetch_add(1, Ordering::Relaxed);
                     return Ok(MediaDatagramOutcome::PausedNoDirectPath);
                 }
-                let admitted = self
-                    .inner
+                self.inner
                     .low_rate_limiter
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .admit(payload.len(), max_bitrate_bps, max_fps);
-                if !admitted {
-                    self.inner
-                        .counters
-                        .media_paused_no_direct_path
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Ok(MediaDatagramOutcome::PausedNoDirectPath);
-                }
+                    .admit(Instant::now(), payload.len(), max_bitrate_bps, max_fps)?;
                 send_datagram_checked(&self.inner.conn, payload)?;
                 self.inner
                     .counters
@@ -705,10 +726,9 @@ impl IrohSession {
                 let mut current_direct = initial_direct_path;
                 let mut paths_watcher = watch_conn.paths_stream();
                 while let Some(paths) = paths_watcher.wait_closed(current_direct).await {
-                    if let Some(next_ip) = paths
-                        .iter()
-                        .find(|p| p.is_ip() && !watch_gate.direct_path_lost_override.load(Ordering::Acquire))
-                    {
+                    if let Some(next_ip) = paths.iter().find(|p| {
+                        p.is_ip() && !watch_gate.direct_path_lost_override.load(Ordering::Acquire)
+                    }) {
                         current_direct = next_ip.id();
                         if watch_stream
                             .set_affinity(StreamAffinity::Sticky(current_direct))
@@ -859,7 +879,25 @@ impl TransportSession for IrohSession {
     }
 
     fn datagram_send_buffer_space(&self) -> usize {
-        self.inner.conn.datagram_send_buffer_space()
+        let space = self.inner.conn.datagram_send_buffer_space();
+        // Let the frame sender wait for relay credit before it hands us a slice.
+        if let MediaRelayPolicy::ExplicitLowRateFallback {
+            max_bitrate_bps,
+            max_fps,
+        } = self.inner.media_relay_policy
+            && self.inner.role == SessionRole::Media
+            && self.inner.relay_configured
+            && !self.inner.path_gate.mobile_offline.load(Ordering::Acquire)
+            && !self.has_active_direct_path()
+        {
+            let mut limiter = self
+                .inner
+                .low_rate_limiter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return space.min(limiter.available(Instant::now(), max_bitrate_bps, max_fps));
+        }
+        space
     }
 
     fn stats(&self) -> TransportStats {
@@ -1179,4 +1217,81 @@ async fn read_bulk_header(stream: &mut RecvStream) -> Result<(u64, String, usize
         ));
     }
     Ok((offer_id, mime, data_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BITRATE: u32 = 1_500_000;
+    const FPS: u8 = 30;
+
+    fn assert_would_block(result: Result<(), TransportError>) {
+        assert!(
+            matches!(result, Err(TransportError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn relay_idr_recovers_in_milliseconds_without_a_second_boundary_reset() {
+        let mut limiter = LowRateLimiter::default();
+        let start = limiter.last_refill;
+        let idr = start + Duration::from_millis(990);
+        for _ in 0..48 {
+            limiter.admit(idr, 1024, BITRATE, FPS).unwrap();
+        }
+        assert_would_block(limiter.admit(idr, 1024, BITRATE, FPS));
+        assert_would_block(limiter.admit(idr + Duration::from_millis(5), 1024, BITRATE, FPS));
+        limiter
+            .admit(idr + Duration::from_millis(6), 1024, BITRATE, FPS)
+            .unwrap();
+        // Just 1875 bytes have refilled across the old window boundary.
+        let boundary = start + Duration::from_secs(1);
+        assert_eq!(limiter.available(boundary, BITRATE, FPS), 851);
+        assert_would_block(limiter.admit(boundary, 852, BITRATE, FPS));
+        limiter.admit(boundary, 851, BITRATE, FPS).unwrap();
+        assert_eq!(
+            limiter.available(start + Duration::from_secs(60), BITRATE, FPS),
+            48 * 1024
+        );
+    }
+
+    #[test]
+    fn saturated_relay_stays_within_burst_plus_sustained_rate() {
+        // Large slices exhaust bytes first. Tiny slices exhaust datagrams first.
+        for (size, burst, rate) in [(1024usize, 48 * 1024, 187_500), (1, 60, 240)] {
+            let mut limiter = LowRateLimiter::default();
+            let start = limiter.last_refill;
+            let mut sent = 0;
+            for ms in 0..=4000 {
+                let now = start + Duration::from_millis(ms);
+                loop {
+                    match limiter.admit(now, size, BITRATE, FPS) {
+                        Ok(()) => sent += size,
+                        denial => {
+                            assert_would_block(denial);
+                            break;
+                        }
+                    }
+                }
+                let budget = burst + rate * ms as usize / 1000;
+                assert!(sent <= budget && budget - sent < size);
+            }
+        }
+    }
+
+    #[test]
+    fn denied_slices_do_not_consume_datagram_credit() {
+        let mut limiter = LowRateLimiter::default();
+        let now = limiter.last_refill;
+        for _ in 0..60 {
+            assert_would_block(limiter.admit(now, 49 * 1024, BITRATE, FPS));
+            limiter.admit(now, 1, BITRATE, FPS).unwrap();
+        }
+        assert_eq!(limiter.available(now, BITRATE, FPS), 0);
+        assert_would_block(limiter.admit(now + Duration::from_millis(4), 1, BITRATE, FPS));
+        limiter
+            .admit(now + Duration::from_millis(5), 1, BITRATE, FPS)
+            .unwrap();
+    }
 }
