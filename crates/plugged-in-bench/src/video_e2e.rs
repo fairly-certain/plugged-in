@@ -298,6 +298,7 @@ pub async fn run_video_e2e(cfg: VideoE2eConfig) {
 
     let slice_cfg = SliceConfig {
         fec_group_size: cfg.fec_group_size,
+        ..SliceConfig::default()
     };
 
     let mut metrics = Vec::with_capacity(total_active as usize);
@@ -1249,6 +1250,7 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
     assert!(encoder.is_hardware_accelerated(), "must use Apple Silicon HW HEVC");
     let slice_cfg = SliceConfig {
         fec_group_size: cfg.fec_group_size,
+        ..SliceConfig::default()
     };
     // Pre-warm both local Apple Silicon VideoToolbox HW encoder AND remote receiver decoder/GPU
     // by sending real unmeasured frame #0 IDR AU and waiting for RDY0 confirmation.
@@ -1484,6 +1486,7 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
 
     let slice_cfg = SliceConfig {
         fec_group_size: cfg.fec_group_size,
+        ..SliceConfig::default()
     };
     let mut enc_vals = Vec::with_capacity(cfg.active_frames as usize);
     let mut total_bytes: u64 = 0;

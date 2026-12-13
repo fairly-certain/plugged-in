@@ -6,10 +6,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 
+pub use crate::apple::codec::{AppleHevcDecoder, ApplePixelBuffer, MacHevcDecoder, MacPixelBuffer};
 use crate::apple::codec::{
     CfGuard, cf_number_f64, cf_number_i32, cf_number_i64, cv_pixel_format_for, new_cf_dict,
 };
-pub use crate::apple::codec::{AppleHevcDecoder, ApplePixelBuffer, MacHevcDecoder, MacPixelBuffer};
 use crate::macos::ffi;
 use crate::now_monotonic_us;
 use crate::types::{
@@ -324,7 +324,8 @@ impl MacHevcEncoder {
         let _src_attrs_guard = CfGuard(src_attrs.cast());
         let src_ios_props = new_cf_dict(0);
         let _src_ios_guard = CfGuard(src_ios_props.cast());
-        let src_pix_fmt = cf_number_i32(cv_pixel_format_for(config.pixel_format, config.matrix) as i32);
+        let src_pix_fmt =
+            cf_number_i32(cv_pixel_format_for(config.pixel_format, config.matrix) as i32);
         let _src_pix_guard = CfGuard(src_pix_fmt.cast());
         // SAFETY: Setting standard CoreVideo dictionary keys with valid CF values.
         unsafe {
@@ -431,17 +432,16 @@ impl MacHevcEncoder {
         // `WX-02b`: Configurable `kVTCompressionPropertyKey_DataRateLimits` ALONE.
         // Never touch `MaxFrameDelayCount` or `EnableLowLatencyRateControl`.
         // Explicitly falls back to unconstrained if `VTSessionSetProperty` returns `OSStatus != 0`.
-        let (data_rate_limits_initial_status, data_rate_limits_active) =
-            if let Some(mult) = config
-                .data_rate_limit_multiplier
-                .filter(|m| m.is_finite() && *m > 0.0)
-            {
-                // SAFETY: `session` is a live `VTCompressionSessionRef`.
-                let st = unsafe { apply_vt_data_rate_limits(session, clamped_bps, mult) };
-                (Some(st), st == 0)
-            } else {
-                (None, false)
-            };
+        let (data_rate_limits_initial_status, data_rate_limits_active) = if let Some(mult) = config
+            .data_rate_limit_multiplier
+            .filter(|m| m.is_finite() && *m > 0.0)
+        {
+            // SAFETY: `session` is a live `VTCompressionSessionRef`.
+            let st = unsafe { apply_vt_data_rate_limits(session, clamped_bps, mult) };
+            (Some(st), st == 0)
+        } else {
+            (None, false)
+        };
 
         // SAFETY: `session` is a live `VTCompressionSessionRef`.
         unsafe {
@@ -731,52 +731,180 @@ impl Drop for MacHevcEncoder {
     }
 }
 
-enum PrewarmEncState {
+enum PrewarmEncState<E = MacHevcEncoder> {
     NotStarted,
     InProgress,
-    Ready(Option<MacHevcEncoder>),
+    Ready(Option<E>),
 }
 
-fn prewarm_enc_slot() -> &'static (Mutex<PrewarmEncState>, Condvar) {
-    static SLOT: OnceLock<(Mutex<PrewarmEncState>, Condvar)> = OnceLock::new();
-    SLOT.get_or_init(|| (Mutex::new(PrewarmEncState::NotStarted), Condvar::new()))
+struct PrewarmSlot<E = MacHevcEncoder> {
+    state: Mutex<PrewarmEncState<E>>,
+    cv: Condvar,
+}
+
+impl<E> PrewarmSlot<E> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PrewarmEncState::NotStarted),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Claim the slot for initial one-shot warmup (transitions `NotStarted -> InProgress`).
+    fn begin_initial(&self) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(*guard, PrewarmEncState::NotStarted) {
+            return false;
+        }
+        *guard = PrewarmEncState::InProgress;
+        true
+    }
+
+    /// Transition `Ready(None) -> NotStarted` and claim `NotStarted -> InProgress` atomically
+    /// so at most one warm encoder is ever in flight or cached at a time.
+    fn begin_rearm(&self) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, PrewarmEncState::Ready(None)) {
+            *guard = PrewarmEncState::NotStarted;
+        }
+        if !matches!(*guard, PrewarmEncState::NotStarted) {
+            return false;
+        }
+        *guard = PrewarmEncState::InProgress;
+        true
+    }
+
+    /// Roll back an `InProgress` claim if spawning the background prewarm thread fails.
+    fn abort_in_progress(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, PrewarmEncState::InProgress) {
+            *guard = PrewarmEncState::NotStarted;
+            self.cv.notify_all();
+        }
+    }
+
+    fn finish(&self, warmed: Option<E>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = PrewarmEncState::Ready(warmed);
+        self.cv.notify_all();
+    }
+
+    fn take_matching(
+        &self,
+        wait_timeout: std::time::Duration,
+        matches: impl FnOnce(&E) -> bool,
+    ) -> Option<E> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, PrewarmEncState::InProgress) {
+            let (g, _) = self
+                .cv
+                .wait_timeout_while(guard, wait_timeout, |s| {
+                    matches!(*s, PrewarmEncState::InProgress)
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = g;
+        }
+        match &mut *guard {
+            PrewarmEncState::Ready(slot) => {
+                if slot.as_ref().is_some_and(matches) {
+                    slot.take()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+struct PrewarmFinishGuard<'a, E> {
+    slot: &'a PrewarmSlot<E>,
+    finished: bool,
+}
+
+impl<'a, E> PrewarmFinishGuard<'a, E> {
+    fn new(slot: &'a PrewarmSlot<E>) -> Self {
+        Self {
+            slot,
+            finished: false,
+        }
+    }
+
+    fn complete(mut self, warmed: Option<E>) {
+        self.finished = true;
+        self.slot.finish(warmed);
+    }
+}
+
+impl<E> Drop for PrewarmFinishGuard<'_, E> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.slot.finish(None);
+        }
+    }
+}
+
+fn prewarm_enc_slot() -> &'static PrewarmSlot<MacHevcEncoder> {
+    static SLOT: OnceLock<PrewarmSlot<MacHevcEncoder>> = OnceLock::new();
+    SLOT.get_or_init(PrewarmSlot::new)
+}
+
+fn build_prewarmed_hevc_encoder() -> Option<MacHevcEncoder> {
+    let cfg = EncoderConfig {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        target_bitrate_bps: 20_000_000,
+        codec: VideoCodec::Hevc,
+        pixel_format: PixelFormat::Nv12,
+        matrix: crate::types::ColorMatrix::Bt709Full,
+        data_rate_limit_multiplier: EncoderConfig::default_vt_data_rate_limit_multiplier(),
+    };
+    match (
+        MacHevcEncoder::new(cfg),
+        MacPixelBuffer::new_nv12(1920, 1080, crate::types::ColorMatrix::Bt709Full),
+    ) {
+        (Ok(mut enc), Ok(pb)) => {
+            if enc.encode_pixel_buffer(&pb, 0, 0, true).is_ok() {
+                Some(enc)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 impl MacHevcEncoder {
-    /// Take the ready-to-encode 1080p session warmed by [`prewarm_hevc_encoder_service`] if its
-    /// stream geometry/format/rate-limit config matches `config`, avoiding a duplicate
-    /// `VTCompressionSessionCreate` and cold Frame #1 IDR on TTFF; otherwise create a fresh one.
+    /// Take the ready-to-encode 1080p session warmed by [`prewarm_hevc_encoder_service`] or
+    /// [`rearm_hevc_encoder_prewarm`] if its stream geometry/format/rate-limit config matches
+    /// `config`, avoiding a duplicate `VTCompressionSessionCreate` and cold Frame #1 IDR on TTFF;
+    /// otherwise create a fresh one.
     pub fn take_prewarmed_or_new(config: EncoderConfig) -> Result<Self, MediaError> {
-        let (lock, cv) = prewarm_enc_slot();
-        let taken = {
-            let mut guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(*guard, PrewarmEncState::InProgress) {
-                let (g, _) = cv
-                    .wait_timeout_while(guard, std::time::Duration::from_secs(2), |s| {
-                        matches!(*s, PrewarmEncState::InProgress)
-                    })
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard = g;
-            }
-            match &mut *guard {
-                PrewarmEncState::Ready(slot) => {
-                    let matches = slot.as_ref().is_some_and(|enc| {
-                        enc.config.width == config.width
-                            && enc.config.height == config.height
-                            && enc.config.fps == config.fps
-                            && enc.config.codec == config.codec
-                            && enc.config.pixel_format == config.pixel_format
-                            && enc.config.matrix == config.matrix
-                            && enc.config.data_rate_limit_multiplier
-                                == config.data_rate_limit_multiplier
-                    });
-                    if matches { slot.take() } else { None }
-                }
-                _ => None,
-            }
-        };
+        let taken = prewarm_enc_slot().take_matching(std::time::Duration::from_secs(2), |enc| {
+            enc.config.width == config.width
+                && enc.config.height == config.height
+                && enc.config.fps == config.fps
+                && enc.config.codec == config.codec
+                && enc.config.pixel_format == config.pixel_format
+                && enc.config.matrix == config.matrix
+                && enc.config.data_rate_limit_multiplier == config.data_rate_limit_multiplier
+        });
         if let Some(mut enc) = taken {
             let target_kbps = (config.target_bitrate_bps / 1_000).clamp(750, 120_000);
             if enc.config.target_bitrate_bps != target_kbps.saturating_mul(1_000) {
@@ -796,46 +924,36 @@ impl MacHevcEncoder {
 /// [`MacHevcEncoder::take_prewarmed_or_new`] eliminates both the duplicate session creation and
 /// the cold 1080p Frame #1 IDR penalty off the TTFF critical path.
 pub fn prewarm_hevc_encoder_service() {
-    let (lock, cv) = prewarm_enc_slot();
-    {
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !matches!(*guard, PrewarmEncState::NotStarted) {
-            return;
-        }
-        *guard = PrewarmEncState::InProgress;
+    let slot = prewarm_enc_slot();
+    if !slot.begin_initial() {
+        return;
     }
+    let guard = PrewarmFinishGuard::new(slot);
+    guard.complete(build_prewarmed_hevc_encoder());
+}
 
-    let cfg = EncoderConfig {
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        target_bitrate_bps: 20_000_000,
-        codec: VideoCodec::Hevc,
-        pixel_format: PixelFormat::Nv12,
-        matrix: crate::types::ColorMatrix::Bt709Full,
-        data_rate_limit_multiplier: EncoderConfig::default_vt_data_rate_limit_multiplier(),
-    };
-    let warmed = match (
-        MacHevcEncoder::new(cfg),
-        MacPixelBuffer::new_nv12(1920, 1080, crate::types::ColorMatrix::Bt709Full),
-    ) {
-        (Ok(mut enc), Ok(pb)) => {
-            if enc.encode_pixel_buffer(&pb, 0, 0, true).is_ok() {
-                Some(enc)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    let mut guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = PrewarmEncState::Ready(warmed);
-    cv.notify_all();
+/// Re-arm the cached 1080p60 `VideoToolbox` HEVC prewarm slot for subsequent sessions in a
+/// long-lived host process.
+///
+/// Transitions an already-consumed `Ready(None)` slot back through `NotStarted -> InProgress`
+/// (or starts an unstarted slot) while keeping at most one warm session in flight or cached,
+/// then warms a fresh `VTCompressionSession` on a background QoS-elevated thread.
+pub fn rearm_hevc_encoder_prewarm() {
+    let slot = prewarm_enc_slot();
+    if !slot.begin_rearm() {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("pi-vt-enc-prewarm".into())
+        .spawn(|| {
+            crate::apple::elevate_media_thread_qos();
+            let guard = PrewarmFinishGuard::new(prewarm_enc_slot());
+            guard.complete(build_prewarmed_hevc_encoder());
+        })
+        .is_err()
+    {
+        slot.abort_in_progress();
+    }
 }
 
 #[cfg(test)]
@@ -865,7 +983,10 @@ mod tests {
         let mut dec = MacHevcDecoder::new(ColorMatrix::Bt709Full);
         let mut src_pb = MacPixelBuffer::new_nv12(width, height, ColorMatrix::Bt709Full)
             .expect("create IOSurface CVPixelBuffer");
-        assert!(src_pb.has_iosurface(), "source buffer must be IOSurface-backed");
+        assert!(
+            src_pb.has_iosurface(),
+            "source buffer must be IOSurface-backed"
+        );
 
         for frame_id in 1..=5u32 {
             let (nv12, ref_rgba) = generate_test_card(width, height, frame_id);
@@ -880,7 +1001,10 @@ mod tests {
             }
 
             let decoded = dec.decode(&encoded).expect("decode HEVC frame");
-            assert!(decoded.is_gpu_backed(), "decoded frame must be IOSurface-backed");
+            assert!(
+                decoded.is_gpu_backed(),
+                "decoded frame must be IOSurface-backed"
+            );
 
             let decoded_rgba = decoded
                 .with_nv12_planes(nv12_to_rgba_bt709_full)
@@ -903,7 +1027,11 @@ mod tests {
         }
         // Exercise live ABR bitrate step-down & step-up + verify VTDecompressionSession is
         // created exactly once across frame #0 warm-up and active frames #1..=3.
-        assert_eq!(dec.session_creates(), 1, "VT session must not recreate on unchanged stream");
+        assert_eq!(
+            dec.session_creates(),
+            1,
+            "VT session must not recreate on unchanged stream"
+        );
         enc.set_bitrate_kbps(6_000).expect("live step-down bitrate");
         let f4 = enc
             .encode_pixel_buffer(&src_pb, 4, 4 * 16_666, false)
@@ -990,13 +1118,69 @@ mod tests {
 
         // (label, codec, rt, max_power_false, speed, pass_src_attrs, sleep_ms)
         let variants: [(&str, ffi::CMVideoCodecType, bool, bool, bool, bool, u64); 7] = [
-            ("HEVC RT=true  (paced 10ms)", ffi::kCMVideoCodecType_HEVC, true, false, true, false, 10),
-            ("HEVC RT=false (paced 10ms)", ffi::kCMVideoCodecType_HEVC, false, true, true, false, 10),
-            ("HEVC RT=true  MaxPwr=false", ffi::kCMVideoCodecType_HEVC, true, true, true, false, 10),
-            ("HEVC RT=true  srcAttrs",     ffi::kCMVideoCodecType_HEVC, true, false, true, true, 10),
-            ("HEVC RT=false burst 0ms",    ffi::kCMVideoCodecType_HEVC, false, true, true, true, 0),
-            ("H264 RT=true  (paced 10ms)", ffi::kCMVideoCodecType_H264, true, false, true, true, 10),
-            ("H264 RT=false (paced 10ms)", ffi::kCMVideoCodecType_H264, false, true, true, true, 10),
+            (
+                "HEVC RT=true  (paced 10ms)",
+                ffi::kCMVideoCodecType_HEVC,
+                true,
+                false,
+                true,
+                false,
+                10,
+            ),
+            (
+                "HEVC RT=false (paced 10ms)",
+                ffi::kCMVideoCodecType_HEVC,
+                false,
+                true,
+                true,
+                false,
+                10,
+            ),
+            (
+                "HEVC RT=true  MaxPwr=false",
+                ffi::kCMVideoCodecType_HEVC,
+                true,
+                true,
+                true,
+                false,
+                10,
+            ),
+            (
+                "HEVC RT=true  srcAttrs",
+                ffi::kCMVideoCodecType_HEVC,
+                true,
+                false,
+                true,
+                true,
+                10,
+            ),
+            (
+                "HEVC RT=false burst 0ms",
+                ffi::kCMVideoCodecType_HEVC,
+                false,
+                true,
+                true,
+                true,
+                0,
+            ),
+            (
+                "H264 RT=true  (paced 10ms)",
+                ffi::kCMVideoCodecType_H264,
+                true,
+                false,
+                true,
+                true,
+                10,
+            ),
+            (
+                "H264 RT=false (paced 10ms)",
+                ffi::kCMVideoCodecType_H264,
+                false,
+                true,
+                true,
+                true,
+                10,
+            ),
         ];
 
         for (label, codec, rt, max_pwr_false, speed, pass_src_attrs, sleep_ms) in variants {
@@ -1027,9 +1211,21 @@ mod tests {
                 let pf = cf_number_i32(ffi::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
                 // SAFETY: Valid dictionary + SDK constants.
                 unsafe {
-                    ffi::CFDictionarySetValue(d, ffi::kCVPixelBufferPixelFormatTypeKey.cast(), pf.cast());
-                    ffi::CFDictionarySetValue(d, ffi::kCVPixelBufferIOSurfacePropertiesKey.cast(), ios.cast());
-                    ffi::CFDictionarySetValue(d, ffi::kCVPixelBufferMetalCompatibilityKey.cast(), ffi::kCFBooleanTrue.cast());
+                    ffi::CFDictionarySetValue(
+                        d,
+                        ffi::kCVPixelBufferPixelFormatTypeKey.cast(),
+                        pf.cast(),
+                    );
+                    ffi::CFDictionarySetValue(
+                        d,
+                        ffi::kCVPixelBufferIOSurfacePropertiesKey.cast(),
+                        ios.cast(),
+                    );
+                    ffi::CFDictionarySetValue(
+                        d,
+                        ffi::kCVPixelBufferMetalCompatibilityKey.cast(),
+                        ffi::kCFBooleanTrue.cast(),
+                    );
                     ffi::CFRelease(ios.cast());
                     ffi::CFRelease(pf.cast());
                 }
@@ -1070,7 +1266,11 @@ mod tests {
                 let _ = ffi::VTSessionSetProperty(
                     session.cast(),
                     ffi::kVTCompressionPropertyKey_RealTime,
-                    if rt { ffi::kCFBooleanTrue } else { ffi::kCFBooleanFalse },
+                    if rt {
+                        ffi::kCFBooleanTrue
+                    } else {
+                        ffi::kCFBooleanFalse
+                    },
                 );
                 if max_pwr_false {
                     let _ = ffi::VTSessionSetProperty(
@@ -1241,7 +1441,9 @@ mod tests {
             .expect("create 1080p IOSurface pixel buffer");
         let total_frames = 120u32;
         let frames: Vec<(crate::Nv12Buffer, Vec<u8>)> = (1..=total_frames)
-            .map(|f| generate_high_entropy_test_card_with_format(width, height, f, PixelFormat::Nv12))
+            .map(|f| {
+                generate_high_entropy_test_card_with_format(width, height, f, PixelFormat::Nv12)
+            })
             .collect();
 
         let avg_mbps = |sizes: &[usize]| -> f64 {
@@ -1333,8 +1535,69 @@ mod tests {
                 peak_window_mbps(&sizes, 6),
                 enc.dropped_frames(),
             );
-            assert_eq!(enc.dropped_frames(), 0, "DataRateLimits {label} must not drop frames");
+            assert_eq!(
+                enc.dropped_frames(),
+                0,
+                "DataRateLimits {label} must not drop frames"
+            );
             assert!(enc.is_hardware_accelerated());
         }
+    }
+
+    #[test]
+    fn vt_prewarm_rearms_after_take() {
+        let slot = std::sync::Arc::new(PrewarmSlot::<u32>::new());
+
+        // Initial one-shot prewarm claims NotStarted -> InProgress; duplicates are rejected.
+        assert!(slot.begin_initial());
+        assert!(!slot.begin_initial());
+        assert!(!slot.begin_rearm());
+
+        // Completing prewarm stores Ready(Some(1)); re-arm must NOT overwrite or leak it.
+        slot.finish(Some(1));
+        assert!(!slot.begin_rearm());
+
+        // A config mismatch leaves Ready(Some(1)) intact and still prevents duplicate prewarm.
+        assert_eq!(
+            slot.take_matching(std::time::Duration::from_millis(50), |v| *v == 999),
+            None
+        );
+        assert!(!slot.begin_rearm());
+
+        // Taking the matching warm session transitions the slot to Ready(None).
+        assert_eq!(
+            slot.take_matching(std::time::Duration::from_millis(50), |v| *v == 1),
+            Some(1)
+        );
+        assert!(!slot.begin_initial());
+
+        // Re-arm transitions Ready(None) -> NotStarted -> InProgress (at most one in flight).
+        assert!(slot.begin_rearm());
+        assert!(!slot.begin_rearm());
+
+        // A concurrent waiter blocks on the condvar and receives the freshly re-armed session.
+        let slot_bg = std::sync::Arc::clone(&slot);
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let guard = PrewarmFinishGuard::new(slot_bg.as_ref());
+            guard.complete(Some(2));
+        });
+        assert_eq!(
+            slot.take_matching(std::time::Duration::from_secs(1), |v| *v == 2),
+            Some(2)
+        );
+        producer.join().unwrap();
+
+        // Spawn-failure rollback restores NotStarted so a subsequent re-arm succeeds.
+        assert!(slot.begin_rearm());
+        slot.abort_in_progress();
+        assert!(slot.begin_rearm());
+        slot.finish(None);
+        assert!(slot.begin_rearm());
+        slot.finish(Some(3));
+        assert_eq!(
+            slot.take_matching(std::time::Duration::from_millis(50), |v| *v == 3),
+            Some(3)
+        );
     }
 }

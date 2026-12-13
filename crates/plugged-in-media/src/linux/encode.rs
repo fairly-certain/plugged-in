@@ -143,18 +143,47 @@ impl PreEncodeAdmissionGate {
 struct PipeWireIngressState {
     capture_seq: AtomicU64,
     pre_encode_gate: PreEncodeAdmissionGate,
+    hold_after_first: AtomicBool,
+    hold_admitted_first: AtomicBool,
+    hold_dropped_count: AtomicU64,
     input_seq_source: Mutex<Option<Arc<AtomicU64>>>,
     pending: Mutex<VecDeque<(u64, PipeWireCaptureMeta)>>,
 }
 
 impl PipeWireIngressState {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with_hold(false)
+    }
+
+    fn new_with_hold(hold_after_first: bool) -> Self {
         Self {
             capture_seq: AtomicU64::new(0),
             pre_encode_gate: PreEncodeAdmissionGate::new(),
+            hold_after_first: AtomicBool::new(hold_after_first),
+            hold_admitted_first: AtomicBool::new(false),
+            hold_dropped_count: AtomicU64::new(0),
             input_seq_source: Mutex::new(None),
             pending: Mutex::new(VecDeque::with_capacity(CAPTURE_HISTORY)),
         }
+    }
+
+    fn set_hold_after_first(&self, hold: bool) {
+        if hold {
+            self.hold_admitted_first.store(false, Ordering::Release);
+            self.hold_after_first.store(true, Ordering::Release);
+        } else {
+            self.hold_after_first.store(false, Ordering::Release);
+            self.hold_admitted_first.store(false, Ordering::Release);
+        }
+    }
+
+    fn release_hold(&self) {
+        self.set_hold_after_first(false);
+    }
+
+    fn hold_dropped_count(&self) -> u64 {
+        self.hold_dropped_count.load(Ordering::Relaxed)
     }
 
     fn set_pre_encode_min_interval_ns(&self, min_interval_ns: u64) {
@@ -176,13 +205,26 @@ impl PipeWireIngressState {
     /// Evaluate pre-encode admission for one raw PipeWire buffer arriving at `ingress_us`
     /// with GStreamer buffer PTS `buf_pts`.
     ///
-    /// Dropped buffers are rejected BEFORE incrementing `capture_seq` or recording into the
-    /// bounded timestamp history so they never pollute encoded PTS matching.
+    /// Dropped buffers (either from the post-frame-1 prestart hold gate or from pre-encode
+    /// relay pacing) are rejected BEFORE incrementing `capture_seq` or recording into the
+    /// bounded timestamp history so they never cause sequence gaps or pollute PTS matching.
     fn on_raw_buffer(&self, ingress_us: u64, buf_pts: u64) -> bool {
+        if self.hold_after_first.load(Ordering::Acquire)
+            && self.hold_admitted_first.load(Ordering::Acquire)
+        {
+            self.hold_dropped_count.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         if !self
             .pre_encode_gate
             .admit_at_ns(ingress_us.saturating_mul(1_000))
         {
+            return false;
+        }
+        if self.hold_after_first.load(Ordering::Acquire)
+            && self.hold_admitted_first.swap(true, Ordering::AcqRel)
+        {
+            self.hold_dropped_count.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -302,6 +344,28 @@ unsafe impl Send for LinuxVaapiHevcEncoder {}
 
 impl LinuxVaapiHevcEncoder {
     pub fn new(cfg: EncoderConfig, source: LinuxEncoderSource) -> Result<Self, MediaError> {
+        Self::new_inner(cfg, source, false)
+    }
+
+    /// Start a live PipeWire VA-API HEVC encoder in `PLAYING` state with the post-frame-1 hold
+    /// gate armed atomically BEFORE the first raw buffer arrives.
+    ///
+    /// Raw buffer #1 passes into `vapostproc ! vah265enc` so the initial IDR is pre-encoded and
+    /// queued in `appsink`; subsequent buffers drop at the pad probe without incrementing
+    /// `capture_seq` until [`Self::release_hold`] is called.
+    pub fn new_pipewire_held(
+        cfg: EncoderConfig,
+        fd: OwnedFd,
+        node_id: u32,
+    ) -> Result<Self, MediaError> {
+        Self::new_inner(cfg, LinuxEncoderSource::PipeWire { fd, node_id }, true)
+    }
+
+    fn new_inner(
+        cfg: EncoderConfig,
+        source: LinuxEncoderSource,
+        hold_after_first: bool,
+    ) -> Result<Self, MediaError> {
         if cfg.width == 0
             || cfg.height == 0
             || !cfg.width.is_multiple_of(2)
@@ -422,11 +486,12 @@ impl LinuxVaapiHevcEncoder {
             MediaError::Unavailable(e)
         })?;
 
-        let pw_ingress = Arc::new(PipeWireIngressState::new());
+        let pw_ingress = Arc::new(PipeWireIngressState::new_with_hold(hold_after_first));
         if !has_appsrc {
             // Attach a buffer probe on `pipewiresrc`'s `src` pad to stamp true capture ingress
             // time (`capture_ts_us` / `source_pts_us`) and monotonic `capture_seq` BEFORE
             // `vapostproc` + `vah265enc`.
+            let mut probe_installed = false;
             // SAFETY: `pipeline` is a live `GstPipeline` containing `pipewiresrc name=pwsrc`.
             if let Ok(pwsrc) = unsafe { api.bin_get_by_name(pipeline, "pwsrc") } {
                 // SAFETY: `pwsrc` is a live `GstElement`; `"src"` is a valid NUL-terminated pad name.
@@ -447,12 +512,29 @@ impl LinuxVaapiHevcEncoder {
                     if probe_id == 0 {
                         // SAFETY: Probe registration failed, so reclaim `probe_ptr` immediately.
                         unsafe { drop(Arc::from_raw(probe_ptr as *const PipeWireIngressState)) };
+                    } else {
+                        probe_installed = true;
                     }
                     // SAFETY: Release our temporary ref to `pad`.
                     unsafe { (api.gst_object_unref)(pad) };
                 }
                 // SAFETY: Release our temporary ref to `pwsrc`.
                 unsafe { (api.gst_object_unref)(pwsrc) };
+            }
+            if hold_after_first && !probe_installed {
+                // SAFETY: Clean up all owned GStreamer handles before failing held construction.
+                unsafe {
+                    let _ = (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
+                    if let Some(s) = appsrc {
+                        (api.gst_object_unref)(s);
+                    }
+                    (api.gst_object_unref)(vaenc);
+                    (api.gst_object_unref)(appsink);
+                    (api.gst_object_unref)(pipeline);
+                }
+                return Err(MediaError::Unavailable(
+                    "failed to attach PipeWire ingress hold-gate pad probe".into(),
+                ));
             }
         }
 
@@ -650,6 +732,26 @@ impl LinuxVaapiHevcEncoder {
     /// `vapostproc` + `vah265enc`.
     pub fn pre_encode_dropped_count(&self) -> u64 {
         self.pw_ingress.pre_encode_dropped_count()
+    }
+
+    /// Arm or disarm the post-frame-1 hold gate on `pipewiresrc`'s `src` pad.
+    ///
+    /// While armed, the first raw buffer passes through (encoding the initial IDR into `appsink`)
+    /// and subsequent buffers drop before `capture_seq` increments so no sequence gaps or
+    /// timestamp-history entries are created during handshake prebuild.
+    pub fn set_hold_after_first(&self, hold: bool) {
+        self.pw_ingress.set_hold_after_first(hold);
+    }
+
+    /// Disarm the post-frame-1 hold gate so live PipeWire frames flow continuously after frame #1.
+    pub fn release_hold(&self) {
+        self.pw_ingress.release_hold();
+    }
+
+    /// Cumulative count of raw PipeWire buffers dropped while the post-frame-1 hold gate was
+    /// active (tracked separately from [`Self::pre_encode_dropped_count`]).
+    pub fn hold_dropped_count(&self) -> u64 {
+        self.pw_ingress.hold_dropped_count()
     }
 
     pub fn is_hardware_accelerated(&self) -> bool {
@@ -1064,6 +1166,45 @@ mod tests {
         assert_eq!(m2.last_injected_input_seq, 12);
 
         // Dropped frames must NOT linger in the queue.
+        assert!(ingress.take_for_pts(GST_CLOCK_TIME_NONE).is_none());
+    }
+
+    #[test]
+    fn hold_gate_admits_one_then_drops_without_seq_gap() {
+        let ingress = PipeWireIngressState::new_with_hold(true);
+
+        // Buffer #1 passes (encodes initial IDR) and claims capture_seq == 1.
+        assert!(ingress.on_raw_buffer(100_000, 1_000));
+        assert_eq!(ingress.capture_seq.load(Ordering::Relaxed), 1);
+        assert_eq!(ingress.hold_dropped_count(), 0);
+        assert_eq!(ingress.pre_encode_dropped_count(), 0);
+
+        // Buffers #2 and #3 drop while held without incrementing capture_seq or polluting history.
+        assert!(!ingress.on_raw_buffer(116_667, 2_000));
+        assert!(!ingress.on_raw_buffer(133_334, 3_000));
+        assert_eq!(ingress.capture_seq.load(Ordering::Relaxed), 1);
+        assert_eq!(ingress.hold_dropped_count(), 2);
+        assert_eq!(ingress.pre_encode_dropped_count(), 0);
+
+        // Releasing the hold gate admits the next buffer with contiguous capture_seq == 2.
+        ingress.release_hold();
+        assert!(ingress.on_raw_buffer(150_000, 4_000));
+        assert_eq!(ingress.capture_seq.load(Ordering::Relaxed), 2);
+        assert_eq!(ingress.hold_dropped_count(), 2);
+        assert_eq!(ingress.pre_encode_dropped_count(), 0);
+
+        let m1 = ingress
+            .take_for_pts(1_000)
+            .expect("held initial buffer #1 in history");
+        assert_eq!(m1.capture_seq, 1);
+        assert_eq!(m1.capture_ts_us, 100_000);
+
+        let m2 = ingress
+            .take_for_pts(4_000)
+            .expect("post-release buffer #2 in history");
+        assert_eq!(m2.capture_seq, 2);
+        assert_eq!(m2.capture_ts_us, 150_000);
+
         assert!(ingress.take_for_pts(GST_CLOCK_TIME_NONE).is_none());
     }
 

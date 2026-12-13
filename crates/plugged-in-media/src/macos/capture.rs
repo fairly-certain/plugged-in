@@ -126,7 +126,11 @@ unsafe impl Send for MacVirtualDisplay {}
 impl MacVirtualDisplay {
     /// Create and attach a headless macOS virtual display matching `cfg`.
     pub fn new(cfg: VirtualDisplayConfig) -> Result<Self, MediaError> {
-        if cfg.width == 0 || cfg.height == 0 || !cfg.width.is_multiple_of(2) || !cfg.height.is_multiple_of(2) {
+        if cfg.width == 0
+            || cfg.height == 0
+            || !cfg.width.is_multiple_of(2)
+            || !cfg.height.is_multiple_of(2)
+        {
             return Err(MediaError::InvalidDimensions {
                 width: cfg.width,
                 height: cfg.height,
@@ -179,8 +183,11 @@ impl MacVirtualDisplay {
                 std::mem::transmute(objc_msgSend as *const c_void);
             let msg_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
                 std::mem::transmute(objc_msgSend as *const c_void);
-            let msg_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_ptr: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
             let msg_set_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
                 std::mem::transmute(objc_msgSend as *const c_void);
             let msg_set_u32: unsafe extern "C" fn(*mut c_void, *mut c_void, u32) =
@@ -189,23 +196,43 @@ impl MacVirtualDisplay {
                 std::mem::transmute(objc_msgSend as *const c_void);
             let msg_set_pt: unsafe extern "C" fn(*mut c_void, *mut c_void, CGPoint) =
                 std::mem::transmute(objc_msgSend as *const c_void);
-            let msg_mode: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, f64) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_mode: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                u32,
+                f64,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
             let msg_bool_arg: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool =
                 std::mem::transmute(objc_msgSend as *const c_void);
             let msg_u32: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32 =
                 std::mem::transmute(objc_msgSend as *const c_void);
-            let msg_str: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_str: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_char,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
 
             let desc = msg_0(msg_0(cls_desc, sel_alloc), sel_init);
             let ns_name = msg_str(cls_str, sel_utf8, c_name.as_ptr());
             msg_set_ptr(desc, sel_registerName(c"setName:".as_ptr()), ns_name);
-            msg_set_u32(desc, sel_registerName(c"setMaxPixelsWide:".as_ptr()), cfg.width);
-            msg_set_u32(desc, sel_registerName(c"setMaxPixelsHigh:".as_ptr()), cfg.height);
+            msg_set_u32(
+                desc,
+                sel_registerName(c"setMaxPixelsWide:".as_ptr()),
+                cfg.width,
+            );
+            msg_set_u32(
+                desc,
+                sel_registerName(c"setMaxPixelsHigh:".as_ptr()),
+                cfg.height,
+            );
             msg_set_u32(desc, sel_registerName(c"setVendorID:".as_ptr()), 0x1E6D);
             msg_set_u32(desc, sel_registerName(c"setProductID:".as_ptr()), 0x5049);
-            msg_set_u32(desc, sel_registerName(c"setSerialNum:".as_ptr()), cfg.serial_num);
+            msg_set_u32(
+                desc,
+                sel_registerName(c"setSerialNum:".as_ptr()),
+                cfg.serial_num,
+            );
             // Physical size ~24-inch 16:9 monitor for crisp HiDPI scaling.
             msg_set_size(
                 desc,
@@ -253,7 +280,11 @@ impl MacVirtualDisplay {
             }
 
             let logical_w = if cfg.hi_dpi { cfg.width / 2 } else { cfg.width };
-            let logical_h = if cfg.hi_dpi { cfg.height / 2 } else { cfg.height };
+            let logical_h = if cfg.hi_dpi {
+                cfg.height / 2
+            } else {
+                cfg.height
+            };
             let mode = msg_mode(
                 msg_0(cls_mode, sel_alloc),
                 sel_registerName(c"initWithWidth:height:refreshRate:".as_ptr()),
@@ -329,7 +360,7 @@ impl Drop for MacVirtualDisplay {
 }
 
 /// Configuration for macOS `ScreenCaptureKit` zero-copy `IOSurface` capture.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacCaptureConfig {
     pub width: u32,
     pub height: u32,
@@ -348,7 +379,7 @@ impl Default for MacCaptureConfig {
             height: 1080,
             fps: 60,
             shows_cursor: false, // Hardware cursor separation (Parsec model)
-            queue_depth: 5,      // 5 surfaces prevents SCK pool starvation while retaining last-complete frame
+            queue_depth: 5, // 5 surfaces prevents SCK pool starvation while retaining last-complete frame
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
             display_id: None,
@@ -485,7 +516,9 @@ pub unsafe fn inspect_sc_display_time_us(
 ///
 /// # Safety
 /// `sample_buffer` must be a valid `CMSampleBufferRef` delivered by `SCStreamOutput`.
-pub unsafe fn inspect_sc_frame_status(sample_buffer: ffi::CMSampleBufferRef) -> Option<ScFrameStatus> {
+pub unsafe fn inspect_sc_frame_status(
+    sample_buffer: ffi::CMSampleBufferRef,
+) -> Option<ScFrameStatus> {
     if sample_buffer.is_null() {
         return None;
     }
@@ -495,7 +528,11 @@ pub unsafe fn inspect_sc_frame_status(sample_buffer: ffi::CMSampleBufferRef) -> 
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFNumberGetValue(number: ffi::CFNumberRef, the_type: ffi::CFIndex, value_ptr: *mut c_void) -> u8;
+        fn CFNumberGetValue(
+            number: ffi::CFNumberRef,
+            the_type: ffi::CFIndex,
+            value_ptr: *mut c_void,
+        ) -> u8;
     }
 
     // SAFETY: Caller guarantees `sample_buffer` is a valid `CMSampleBufferRef`.
@@ -541,7 +578,9 @@ pub unsafe fn extract_sc_pixel_buffer(
             return Ok(None);
         }
         Some(ScFrameStatus::Stopped) => {
-            return Err(MediaError::Unavailable("ScreenCaptureKit stream stopped".into()));
+            return Err(MediaError::Unavailable(
+                "ScreenCaptureKit stream stopped".into(),
+            ));
         }
         _ => {}
     }
@@ -567,7 +606,11 @@ pub fn preflight_screen_capture(cfg: MacCaptureConfig) -> Result<MacCaptureConfi
             "macOS Screen Recording TCC permission not granted (System Settings -> Privacy & Security -> Screen Recording)".into(),
         ));
     }
-    if cfg.width == 0 || cfg.height == 0 || !cfg.width.is_multiple_of(2) || !cfg.height.is_multiple_of(2) {
+    if cfg.width == 0
+        || cfg.height == 0
+        || !cfg.width.is_multiple_of(2)
+        || !cfg.height.is_multiple_of(2)
+    {
         return Err(MediaError::InvalidDimensions {
             width: cfg.width,
             height: cfg.height,
@@ -954,7 +997,8 @@ impl MacScreenCapturer {
                     };
                     let mut chosen: *mut c_void = ptr::null_mut();
                     for idx in 0..count {
-                        let d = msg_idx(displays, sel_registerName(c"objectAtIndex:".as_ptr()), idx);
+                        let d =
+                            msg_idx(displays, sel_registerName(c"objectAtIndex:".as_ptr()), idx);
                         if d.is_null() {
                             continue;
                         }
@@ -988,7 +1032,9 @@ impl MacScreenCapturer {
                         c"getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"
                             .as_ptr(),
                     ),
-                    false,
+                    // We only enumerate `displays` (`initWithDisplay:excludingWindows:[]` is
+                    // unaffected), so excluding desktop windows avoids extra WindowServer work.
+                    true,
                     true,
                     (&*block as *const block2::Block<_>).cast::<c_void>(),
                 );
@@ -1039,9 +1085,21 @@ impl MacScreenCapturer {
                 ColorMatrix::Bt709Full => ffi::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                 ColorMatrix::Bt709Video => ffi::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             };
-            msg_set_usize(sc_cfg, sel_registerName(c"setWidth:".as_ptr()), cfg.width as usize);
-            msg_set_usize(sc_cfg, sel_registerName(c"setHeight:".as_ptr()), cfg.height as usize);
-            msg_set_u32(sc_cfg, sel_registerName(c"setPixelFormat:".as_ptr()), pix_fmt);
+            msg_set_usize(
+                sc_cfg,
+                sel_registerName(c"setWidth:".as_ptr()),
+                cfg.width as usize,
+            );
+            msg_set_usize(
+                sc_cfg,
+                sel_registerName(c"setHeight:".as_ptr()),
+                cfg.height as usize,
+            );
+            msg_set_u32(
+                sc_cfg,
+                sel_registerName(c"setPixelFormat:".as_ptr()),
+                pix_fmt,
+            );
             msg_set_bool(
                 sc_cfg,
                 sel_registerName(c"setShowsCursor:".as_ptr()),
@@ -1103,10 +1161,8 @@ impl MacScreenCapturer {
                 return Err(MediaError::Unavailable("SCStream init failed".into()));
             }
 
-            let queue = dispatch_queue_create(
-                c"com.fairlycertain.pluggedin.sck".as_ptr(),
-                ptr::null(),
-            );
+            let queue =
+                dispatch_queue_create(c"com.fairlycertain.pluggedin.sck".as_ptr(), ptr::null());
             let mut ns_err: *mut c_void = ptr::null_mut();
             let msg_add_out: unsafe extern "C" fn(
                 *mut c_void,
@@ -1329,7 +1385,10 @@ mod tests {
         .expect("create headless CGVirtualDisplay on macOS");
 
         let id = vdisp.display_id();
-        assert_ne!(id, 0, "virtual display must get a non-zero CGDirectDisplayID");
+        assert_ne!(
+            id, 0,
+            "virtual display must get a non-zero CGDirectDisplayID"
+        );
 
         // Give WindowServer a brief moment to register the newly attached virtual display.
         let mut found = false;
@@ -1385,6 +1444,9 @@ mod tests {
         assert_eq!(converted_x86, now_us - 3_000);
 
         // Zero timestamp falls back safely to now_us.
-        assert_eq!(mach_ticks_to_monotonic_us(0, now_mach, now_us, 125, 3), now_us);
+        assert_eq!(
+            mach_ticks_to_monotonic_us(0, now_mach, now_us, 125, 3),
+            now_us
+        );
     }
 }

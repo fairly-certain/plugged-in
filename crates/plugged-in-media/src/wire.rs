@@ -586,16 +586,29 @@ impl VideoSliceHeader {
 }
 
 /// Configuration for video slicing and proactive XOR-striped FEC.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SliceConfig {
     /// Number of data slices per parity slice (`0` disables FEC).
     /// Default `8` gives 12.5% parity overhead and instant 1-drop-per-8-slice recovery.
     pub fec_group_size: usize,
+    /// Minimum number of parity groups when FEC is enabled (`fec_group_size > 0`).
+    /// Default `1` preserves legacy single-group layout for small frames.
+    /// Setting `2` splits frames with `>= 2` data slices into at least 2 balanced contiguous
+    /// groups so round-robin interleaved emission survives any 2-packet Wi-Fi burst loss.
+    pub min_parity_groups: u8,
+    /// Emit slices round-robin across parity groups instead of emitting each group contiguously.
+    /// Group membership stays contiguous `[g*eff_group .. min((g+1)*eff_group, data_slices))`
+    /// with `eff_group` packed into `flags[15:8]`, so unmodified legacy receivers decode natively.
+    pub interleave: bool,
 }
 
 impl Default for SliceConfig {
     fn default() -> Self {
-        Self { fec_group_size: 8 }
+        Self {
+            fec_group_size: 8,
+            min_parity_groups: 1,
+            interleave: false,
+        }
     }
 }
 
@@ -637,37 +650,112 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
 
     let group = cfg.fec_group_size.min(255);
     let data_slices = wire.len().div_ceil(max_payload).max(1);
-    let fec_slices = if group > 0 && data_slices > 0 {
-        data_slices.div_ceil(group)
-    } else {
-        0
-    };
 
-    let mut flags = 0u16;
+    let mut base_flags = 0u16;
     if frame.is_keyframe {
-        flags |= FLAG_KEYFRAME;
+        base_flags |= FLAG_KEYFRAME;
     }
     if frame.param_sets.as_ref().is_some_and(|ps| !ps.is_empty()) {
-        flags |= FLAG_HAS_PARAM_SETS;
+        base_flags |= FLAG_HAS_PARAM_SETS;
     }
     if has_ext_meta {
-        flags |= FLAG_HAS_EXT_META;
+        base_flags |= FLAG_HAS_EXT_META;
     }
-    flags = pack_fec_group_flag(flags, group);
 
     let mut hdr_bytes = [0u8; VIDEO_SLICE_HDR_LEN];
-    let mut parity = if fec_slices > 0 {
-        vec![0u8; max_payload]
-    } else {
-        Vec::new()
-    };
-    let mut group_max_len = 0usize;
 
-    for idx in 0..data_slices {
+    // Legacy contiguous emission (also used whenever FEC is disabled): byte-identical to
+    // original slicing output and zero extra state.
+    if group == 0 || (!cfg.interleave && cfg.min_parity_groups <= 1) {
+        let fec_slices = if group > 0 {
+            data_slices.div_ceil(group)
+        } else {
+            0
+        };
+        let flags = pack_fec_group_flag(base_flags, group);
+        let mut parity = if fec_slices > 0 {
+            vec![0u8; max_payload]
+        } else {
+            Vec::new()
+        };
+        let mut group_max_len = 0usize;
+
+        for idx in 0..data_slices {
+            let start = idx * max_payload;
+            let end = (start + max_payload).min(wire.len());
+            let chunk = &wire[start..end];
+
+            let hdr = VideoSliceHeader {
+                frame_id: frame.frame_id,
+                capture_ts_us: frame.capture_ts_us,
+                slice_idx: idx as u16,
+                data_slices: data_slices as u16,
+                fec_slices: fec_slices as u16,
+                flags,
+                frame_byte_len: wire.len() as u32,
+                width: frame.width as u16,
+                height: frame.height as u16,
+            };
+            hdr.encode(&mut hdr_bytes);
+
+            let mut buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + chunk.len());
+            buf.extend_from_slice(&hdr_bytes);
+            buf.extend_from_slice(chunk);
+            emit(buf.freeze());
+
+            // Accumulate XOR parity inline and emit immediately at each group boundary so parity
+            // arrives interleaved right behind its own group instead of trailing the entire frame.
+            if fec_slices > 0 {
+                group_max_len = group_max_len.max(chunk.len());
+                for (dst, &src) in parity.iter_mut().zip(chunk.iter()) {
+                    *dst ^= src;
+                }
+                let is_group_end = (idx + 1) % group == 0 || idx + 1 == data_slices;
+                if is_group_end {
+                    let g = idx / group;
+                    let p_hdr = VideoSliceHeader {
+                        frame_id: frame.frame_id,
+                        capture_ts_us: frame.capture_ts_us,
+                        slice_idx: (data_slices + g) as u16,
+                        data_slices: data_slices as u16,
+                        fec_slices: fec_slices as u16,
+                        flags,
+                        frame_byte_len: wire.len() as u32,
+                        width: frame.width as u16,
+                        height: frame.height as u16,
+                    };
+                    p_hdr.encode(&mut hdr_bytes);
+                    let mut p_buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + group_max_len);
+                    p_buf.extend_from_slice(&hdr_bytes);
+                    p_buf.extend_from_slice(&parity[..group_max_len]);
+                    emit(p_buf.freeze());
+                    parity[..group_max_len].fill(0);
+                    group_max_len = 0;
+                }
+            }
+        }
+        return;
+    }
+
+    // Balanced parity groups + round-robin interleaved emission:
+    // Group membership remains contiguous `[g * eff_group .. min((g + 1) * eff_group, data_slices))`
+    // with `eff_group` packed identically into `flags[15:8]` on every slice so unmodified legacy
+    // receivers recover natively regardless of arrival order.
+    let min_groups = usize::from(cfg.min_parity_groups.max(1));
+    let k_target = data_slices.div_ceil(group).max(data_slices.min(min_groups));
+    let mut eff_group = data_slices.div_ceil(k_target).clamp(1, 255);
+    if data_slices.div_ceil(eff_group) < k_target {
+        eff_group = (data_slices / k_target).clamp(1, 255);
+    }
+    let fec_slices = data_slices.div_ceil(eff_group);
+    let flags = pack_fec_group_flag(base_flags, eff_group);
+
+    let mut parity = vec![0u8; max_payload];
+
+    let emit_data = |idx: usize, hdr_bytes: &mut [u8; VIDEO_SLICE_HDR_LEN], emit: &mut F| {
         let start = idx * max_payload;
         let end = (start + max_payload).min(wire.len());
         let chunk = &wire[start..end];
-
         let hdr = VideoSliceHeader {
             frame_id: frame.frame_id,
             capture_ts_us: frame.capture_ts_us,
@@ -679,42 +767,67 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
             width: frame.width as u16,
             height: frame.height as u16,
         };
-        hdr.encode(&mut hdr_bytes);
-
+        hdr.encode(hdr_bytes);
         let mut buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + chunk.len());
-        buf.extend_from_slice(&hdr_bytes);
+        buf.extend_from_slice(hdr_bytes);
         buf.extend_from_slice(chunk);
         emit(buf.freeze());
+    };
 
-        // Accumulate XOR parity inline and emit immediately at each group boundary so parity
-        // arrives interleaved right behind its own group instead of trailing the entire frame.
-        if fec_slices > 0 {
-            group_max_len = group_max_len.max(chunk.len());
-            for (dst, &src) in parity.iter_mut().zip(chunk.iter()) {
-                *dst ^= src;
+    let emit_parity =
+        |g: usize, parity: &mut [u8], hdr_bytes: &mut [u8; VIDEO_SLICE_HDR_LEN], emit: &mut F| {
+            let g_start = g * eff_group;
+            let g_end = ((g + 1) * eff_group).min(data_slices);
+            let mut group_max_len = 0usize;
+            for idx in g_start..g_end {
+                let start = idx * max_payload;
+                let end = (start + max_payload).min(wire.len());
+                let chunk = &wire[start..end];
+                group_max_len = group_max_len.max(chunk.len());
+                for (dst, &src) in parity.iter_mut().zip(chunk.iter()) {
+                    *dst ^= src;
+                }
             }
-            let is_group_end = (idx + 1) % group == 0 || idx + 1 == data_slices;
-            if is_group_end {
-                let g = idx / group;
-                let p_hdr = VideoSliceHeader {
-                    frame_id: frame.frame_id,
-                    capture_ts_us: frame.capture_ts_us,
-                    slice_idx: (data_slices + g) as u16,
-                    data_slices: data_slices as u16,
-                    fec_slices: fec_slices as u16,
-                    flags,
-                    frame_byte_len: wire.len() as u32,
-                    width: frame.width as u16,
-                    height: frame.height as u16,
-                };
-                p_hdr.encode(&mut hdr_bytes);
-                let mut p_buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + group_max_len);
-                p_buf.extend_from_slice(&hdr_bytes);
-                p_buf.extend_from_slice(&parity[..group_max_len]);
-                emit(p_buf.freeze());
-                parity[..group_max_len].fill(0);
-                group_max_len = 0;
+            let p_hdr = VideoSliceHeader {
+                frame_id: frame.frame_id,
+                capture_ts_us: frame.capture_ts_us,
+                slice_idx: (data_slices + g) as u16,
+                data_slices: data_slices as u16,
+                fec_slices: fec_slices as u16,
+                flags,
+                frame_byte_len: wire.len() as u32,
+                width: frame.width as u16,
+                height: frame.height as u16,
+            };
+            p_hdr.encode(hdr_bytes);
+            let mut p_buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + group_max_len);
+            p_buf.extend_from_slice(hdr_bytes);
+            p_buf.extend_from_slice(&parity[..group_max_len]);
+            emit(p_buf.freeze());
+            parity[..group_max_len].fill(0);
+        };
+
+    if cfg.interleave {
+        for r in 0..=eff_group {
+            for g in 0..fec_slices {
+                let g_start = g * eff_group;
+                let g_end = ((g + 1) * eff_group).min(data_slices);
+                let g_data_len = g_end - g_start;
+                if r < g_data_len {
+                    emit_data(g_start + r, &mut hdr_bytes, &mut emit);
+                } else if r == g_data_len {
+                    emit_parity(g, &mut parity, &mut hdr_bytes, &mut emit);
+                }
             }
+        }
+    } else {
+        for g in 0..fec_slices {
+            let g_start = g * eff_group;
+            let g_end = ((g + 1) * eff_group).min(data_slices);
+            for idx in g_start..g_end {
+                emit_data(idx, &mut hdr_bytes, &mut emit);
+            }
+            emit_parity(g, &mut parity, &mut hdr_bytes, &mut emit);
         }
     }
 }
@@ -861,7 +974,9 @@ impl InFlightFrame {
         let mut wire = Vec::with_capacity(expected_len);
         for slot in &self.data {
             let Some(bytes) = slot else {
-                return Err(MediaError::InvalidBitstream("incomplete frame assembly".into()));
+                return Err(MediaError::InvalidBitstream(
+                    "incomplete frame assembly".into(),
+                ));
             };
             wire.extend_from_slice(bytes);
         }
@@ -946,7 +1061,10 @@ impl FrameReassembler {
     }
 
     /// Zero-copy [`Bytes`] datagram ingress (avoids per-slice `to_vec()` heap copies).
-    pub fn push_datagram_bytes(&mut self, datagram: Bytes) -> Result<Option<EncodedFrame>, MediaError> {
+    pub fn push_datagram_bytes(
+        &mut self,
+        datagram: Bytes,
+    ) -> Result<Option<EncodedFrame>, MediaError> {
         let Some(hdr) = VideoSliceHeader::decode(&datagram) else {
             return Ok(None);
         };
@@ -1162,7 +1280,14 @@ mod tests {
     #[test]
     fn roundtrip_and_fec_recovery_on_dropped_slice() {
         let frame = sample_frame(7, 14_321, true);
-        let slices = slice_encoded_frame(&frame, 1200, SliceConfig { fec_group_size: 4 });
+        let slices = slice_encoded_frame(
+            &frame,
+            1200,
+            SliceConfig {
+                fec_group_size: 4,
+                ..SliceConfig::default()
+            },
+        );
         // Verify MTU clamp holds for every slice.
         assert!(slices.iter().all(|s| s.len() <= 1200 - 16));
 
@@ -1194,6 +1319,7 @@ mod tests {
             for group in [8, 16] {
                 let config = SliceConfig {
                     fec_group_size: group,
+                    ..SliceConfig::default()
                 };
                 let frame = sample_frame(2, size, false);
                 let packets = slice_encoded_frame(&frame, 1200, config);
@@ -1227,7 +1353,14 @@ mod tests {
     #[test]
     fn fec_recovers_short_tail_slice() {
         let frame = sample_frame(9, 5_100, false);
-        let slices = slice_encoded_frame(&frame, 1200, SliceConfig { fec_group_size: 8 });
+        let slices = slice_encoded_frame(
+            &frame,
+            1200,
+            SliceConfig {
+                fec_group_size: 8,
+                ..SliceConfig::default()
+            },
+        );
         let data_slices = VideoSliceHeader::decode(&slices[0]).unwrap().data_slices;
 
         // Drop the very last (short) data slice!
@@ -1251,7 +1384,14 @@ mod tests {
         // 11 data slices with fec_group_size=8 => group 0 is 0..8, group 1 is 8..11.
         // Without exact group size in the wire header, `11.div_ceil(2) == 6` corrupts recovery!
         let frame = sample_frame(5, 11_490, false);
-        let slices = slice_encoded_frame(&frame, 1162, SliceConfig { fec_group_size: 8 });
+        let slices = slice_encoded_frame(
+            &frame,
+            1162,
+            SliceConfig {
+                fec_group_size: 8,
+                ..SliceConfig::default()
+            },
+        );
         let hdr0 = VideoSliceHeader::decode(&slices[0]).unwrap();
         assert_eq!(hdr0.data_slices, 11);
         assert_eq!(hdr0.fec_slices, 2);
@@ -1279,7 +1419,14 @@ mod tests {
         // Frame 1 (keyframe) completes cleanly.
         let f1 = sample_frame(1, 2000, true);
         let mut out1 = None;
-        for s in slice_encoded_frame(&f1, 1200, SliceConfig { fec_group_size: 0 }) {
+        for s in slice_encoded_frame(
+            &f1,
+            1200,
+            SliceConfig {
+                fec_group_size: 0,
+                ..SliceConfig::default()
+            },
+        ) {
             if let Some(f) = reasm.push_datagram_bytes(s).unwrap() {
                 out1 = Some(f);
             }
@@ -1291,7 +1438,14 @@ mod tests {
         // and suppresses dependent P-frame 3.
         let f3 = sample_frame(3, 2000, false);
         let mut out3 = None;
-        for s in slice_encoded_frame(&f3, 1200, SliceConfig { fec_group_size: 0 }) {
+        for s in slice_encoded_frame(
+            &f3,
+            1200,
+            SliceConfig {
+                fec_group_size: 0,
+                ..SliceConfig::default()
+            },
+        ) {
             if let Some(f) = reasm.push_datagram_bytes(s).unwrap() {
                 out3 = Some(f);
             }
@@ -1302,7 +1456,14 @@ mod tests {
         // Frame 4 (recovery IDR) clears latch and emits frame.
         let f4 = sample_frame(4, 2000, true);
         let mut out4 = None;
-        for s in slice_encoded_frame(&f4, 1200, SliceConfig { fec_group_size: 0 }) {
+        for s in slice_encoded_frame(
+            &f4,
+            1200,
+            SliceConfig {
+                fec_group_size: 0,
+                ..SliceConfig::default()
+            },
+        ) {
             if let Some(f) = reasm.push_datagram_bytes(s).unwrap() {
                 out4 = Some(f);
             }
@@ -1810,7 +1971,14 @@ mod tests {
         // 2. Tail-parity-first 17-slice / group-8 recovery (1-byte final slice) must NOT corrupt
         //    recovered slice 0!
         let frame = sample_frame(10, 18_425, true);
-        let slices = slice_encoded_frame(&frame, 1200, SliceConfig { fec_group_size: 8 });
+        let slices = slice_encoded_frame(
+            &frame,
+            1200,
+            SliceConfig {
+                fec_group_size: 8,
+                ..SliceConfig::default()
+            },
+        );
         let last_parity = slices.last().unwrap().clone();
         // Deliver tail parity first, drop data slice 0, deliver remaining slices.
         assert!(reasm.push_datagram_bytes(last_parity).unwrap().is_none());
@@ -1835,7 +2003,14 @@ mod tests {
         frame.source_pts_us = 42_000_123;
         frame.last_injected_input_seq = 55_443;
 
-        let slices = slice_encoded_frame(&frame, 1200, SliceConfig { fec_group_size: 4 });
+        let slices = slice_encoded_frame(
+            &frame,
+            1200,
+            SliceConfig {
+                fec_group_size: 4,
+                ..SliceConfig::default()
+            },
+        );
         let hdr0 = VideoSliceHeader::decode(&slices[0]).unwrap();
         assert_ne!(hdr0.flags & FLAG_HAS_EXT_META, 0);
 
@@ -1858,5 +2033,432 @@ mod tests {
         assert_eq!(rec.param_sets, frame.param_sets);
         assert_eq!(rec.hvcc_payload, frame.hvcc_payload);
         assert_eq!(reasm.stats().frames_fec_recovered, 1);
+    }
+
+    fn frame_with_exact_slices(frame_id: u32, data_slices: usize, keyframe: bool) -> EncodedFrame {
+        const MAX_DGRAM: usize = 1200;
+        const MAX_PAYLOAD: usize = MAX_DGRAM - 16 - VIDEO_SLICE_HDR_LEN; // 1152
+        // `sample_frame(..., true)` carries 19 bytes of VPS/SPS/PPS framing before `hvcc_payload`.
+        let param_overhead = if keyframe { 19 } else { 0 };
+        let tail_len = 373usize;
+        let payload_len = (data_slices - 1) * MAX_PAYLOAD + tail_len - param_overhead;
+        sample_frame(frame_id, payload_len, keyframe)
+    }
+
+    #[test]
+    fn interleaved_parity_survives_every_two_packet_burst() {
+        let cfg = SliceConfig {
+            fec_group_size: 16,
+            min_parity_groups: 2,
+            interleave: true,
+        };
+        let anchor_cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+        for n in [2, 3, 4, 5, 8, 15, 16, 17, 28, 33, 207] {
+            let frame = frame_with_exact_slices(2, n, false);
+            let slices = slice_encoded_frame(&frame, 1200, cfg);
+            let hdr0 = VideoSliceHeader::decode(&slices[0]).unwrap();
+            assert_eq!(hdr0.data_slices as usize, n, "n={n}");
+
+            let anchor = slice_encoded_frame(&sample_frame(1, 200, true), 1200, anchor_cfg);
+            let next = slice_encoded_frame(&sample_frame(3, 200, false), 1200, anchor_cfg);
+            let mut fec_recovery_hits = 0usize;
+
+            for drop_pos in 0..slices.len().saturating_sub(1) {
+                let h_a = VideoSliceHeader::decode(&slices[drop_pos]).unwrap();
+                let h_b = VideoSliceHeader::decode(&slices[drop_pos + 1]).unwrap();
+                let dropped_data = !h_a.is_parity() || !h_b.is_parity();
+
+                for reverse in [false, true] {
+                    let mut rx = FrameReassembler::default();
+                    assert_eq!(rx.push_datagram(&anchor[0]).unwrap().unwrap().frame_id, 1);
+
+                    let mut out = None;
+                    for step in 0..slices.len() {
+                        let idx = if reverse {
+                            slices.len() - 1 - step
+                        } else {
+                            step
+                        };
+                        if idx == drop_pos || idx == drop_pos + 1 {
+                            continue;
+                        }
+                        if let Some(decoded) = rx.push_datagram(&slices[idx]).unwrap() {
+                            assert!(out.replace(decoded).is_none());
+                        }
+                    }
+
+                    let recovered = out.unwrap_or_else(|| {
+                        panic!(
+                            "n={n}, drop_pair=({drop_pos}, {}), reverse={reverse}",
+                            drop_pos + 1
+                        )
+                    });
+                    assert_eq!(recovered.frame_id, 2);
+                    assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
+                    if dropped_data {
+                        assert_eq!(
+                            rx.stats().frames_fec_recovered,
+                            1,
+                            "n={n}, drop_pair=({drop_pos}, {}), reverse={reverse}",
+                            drop_pos + 1
+                        );
+                    } else if !reverse {
+                        assert_eq!(
+                            rx.stats().frames_fec_recovered,
+                            0,
+                            "n={n}, drop_pair=({drop_pos}, {}), reverse={reverse}",
+                            drop_pos + 1
+                        );
+                    }
+                    if dropped_data {
+                        fec_recovery_hits += 1;
+                    }
+
+                    let next_out = rx.push_datagram(&next[0]).unwrap().unwrap();
+                    assert_eq!(next_out.frame_id, 3);
+                    assert!(!rx.needs_keyframe());
+                }
+            }
+            assert!(fec_recovery_hits > 0, "n={n} must exercise FEC recovery");
+        }
+    }
+
+    #[test]
+    fn interleaved_idr_survives_bursts_up_to_k_minus_1() {
+        let cfg = SliceConfig {
+            fec_group_size: 16,
+            min_parity_groups: 2,
+            interleave: true,
+        };
+        let frame = frame_with_exact_slices(1, 207, true);
+        let slices = slice_encoded_frame(&frame, 1200, cfg);
+        let hdr0 = VideoSliceHeader::decode(&slices[0]).unwrap();
+        assert_eq!(hdr0.data_slices, 207);
+        assert_eq!(hdr0.fec_slices, 13);
+
+        let burst = usize::from(hdr0.fec_slices) - 1; // 12 consecutive dropped packets
+        assert_eq!(burst, 12);
+
+        for start in 0..=(slices.len() - burst) {
+            let mut rx = FrameReassembler::default();
+            let mut out = None;
+            for (idx, s) in slices.iter().enumerate() {
+                if (start..start + burst).contains(&idx) {
+                    continue;
+                }
+                if let Some(decoded) = rx.push_datagram(s).unwrap() {
+                    assert!(out.replace(decoded).is_none());
+                }
+            }
+            let recovered = out.unwrap_or_else(|| {
+                panic!("IDR burst start={start}, len={burst} failed to recover")
+            });
+            assert_eq!(recovered.frame_id, 1);
+            assert!(recovered.is_keyframe);
+            assert_eq!(recovered.param_sets, frame.param_sets);
+            assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
+            assert!(!rx.needs_keyframe());
+        }
+    }
+
+    #[test]
+    fn interleaved_output_is_legacy_decodable() {
+        let cfg = SliceConfig {
+            fec_group_size: 16,
+            min_parity_groups: 2,
+            interleave: true,
+        };
+        for n in [2, 3, 11, 16, 17, 33, 207] {
+            let frame = frame_with_exact_slices(7, n, n == 207);
+            let slices = slice_encoded_frame(&frame, 1200, cfg);
+            let hdr0 = VideoSliceHeader::decode(&slices[0]).unwrap();
+            let eff_group = unpack_fec_group_flag(hdr0.flags);
+            let fec = usize::from(hdr0.fec_slices);
+
+            assert_eq!(usize::from(hdr0.data_slices), n);
+            assert!(eff_group >= 1 && eff_group <= cfg.fec_group_size);
+            assert_eq!(fec, n.div_ceil(eff_group));
+            assert_eq!(slices.len(), n + fec);
+
+            let mut data_payloads: Vec<Option<&[u8]>> = vec![None; n];
+            let mut parity_payloads: Vec<Option<&[u8]>> = vec![None; fec];
+            let mut seen = vec![false; n + fec];
+
+            for s in &slices {
+                let h = VideoSliceHeader::decode(s).unwrap();
+                assert_eq!(h.data_slices, hdr0.data_slices);
+                assert_eq!(h.fec_slices, hdr0.fec_slices);
+                assert_eq!(h.flags, hdr0.flags);
+                assert_eq!(unpack_fec_group_flag(h.flags), eff_group);
+                assert_eq!(h.frame_byte_len, hdr0.frame_byte_len);
+                assert_eq!(h.width, hdr0.width);
+                assert_eq!(h.height, hdr0.height);
+
+                let idx = usize::from(h.slice_idx);
+                assert!(!seen[idx], "duplicate slice_idx {idx}");
+                seen[idx] = true;
+                let payload = &s[VIDEO_SLICE_HDR_LEN..];
+                if h.is_parity() {
+                    parity_payloads[idx - n] = Some(payload);
+                } else {
+                    data_payloads[idx] = Some(payload);
+                }
+            }
+            assert!(seen.iter().all(|&s| s), "must cover exact 0..n+fec");
+
+            // Verify every parity slice is the exact XOR of its contiguous block
+            // `[g * eff_group .. min((g + 1) * eff_group, n))`.
+            for (g, parity_opt) in parity_payloads.iter().enumerate() {
+                let actual_parity = parity_opt.unwrap();
+                let g_start = g * eff_group;
+                let g_end = ((g + 1) * eff_group).min(n);
+                let max_len = (g_start..g_end)
+                    .map(|i| data_payloads[i].unwrap().len())
+                    .max()
+                    .unwrap();
+                let mut expected = vec![0u8; max_len];
+                for slot in &data_payloads[g_start..g_end] {
+                    for (dst, &src) in expected.iter_mut().zip(slot.unwrap().iter()) {
+                        *dst ^= src;
+                    }
+                }
+                assert_eq!(actual_parity, expected.as_slice(), "n={n}, group={g}");
+            }
+
+            // Verify unmodified reassembler decodes identically in forward and reverse order.
+            for reverse in [false, true] {
+                let mut rx = FrameReassembler::default();
+                let mut out = None;
+                let iter: Box<dyn Iterator<Item = &Bytes>> = if reverse {
+                    Box::new(slices.iter().rev())
+                } else {
+                    Box::new(slices.iter())
+                };
+                for s in iter {
+                    if let Some(decoded) = rx.push_datagram_bytes(s.clone()).unwrap() {
+                        assert!(out.replace(decoded).is_none());
+                    }
+                }
+                let decoded = out.unwrap();
+                assert_eq!(decoded.hvcc_payload, frame.hvcc_payload);
+                assert_eq!(decoded.param_sets, frame.param_sets);
+            }
+        }
+    }
+
+    #[test]
+    fn default_slice_config_is_byte_identical() {
+        let def = SliceConfig::default();
+        assert_eq!(def.fec_group_size, 8);
+        assert_eq!(def.min_parity_groups, 1);
+        assert!(!def.interleave);
+
+        // 11 data slices over group 8 => contiguous [0..8, p0(11), 8..11, p1(12)] with group=8.
+        let frame = sample_frame(5, 11_490, false);
+        let slices = slice_encoded_frame(&frame, 1162, def);
+        let idxs: Vec<u16> = slices
+            .iter()
+            .map(|s| VideoSliceHeader::decode(s).unwrap().slice_idx)
+            .collect();
+        assert_eq!(idxs, vec![0, 1, 2, 3, 4, 5, 6, 7, 11, 8, 9, 10, 12]);
+        for s in &slices {
+            let h = VideoSliceHeader::decode(s).unwrap();
+            assert_eq!(unpack_fec_group_flag(h.flags), 8);
+            assert_eq!(h.data_slices, 11);
+            assert_eq!(h.fec_slices, 2);
+        }
+
+        // Disabled FEC produces zero parity regardless of `min_parity_groups` / `interleave`.
+        let no_fec = slice_encoded_frame(
+            &frame,
+            1162,
+            SliceConfig {
+                fec_group_size: 0,
+                min_parity_groups: 2,
+                interleave: true,
+            },
+        );
+        let no_fec_idxs: Vec<u16> = no_fec
+            .iter()
+            .map(|s| VideoSliceHeader::decode(s).unwrap().slice_idx)
+            .collect();
+        assert_eq!(no_fec_idxs, (0..11u16).collect::<Vec<_>>());
+        assert_eq!(
+            unpack_fec_group_flag(VideoSliceHeader::decode(&no_fec[0]).unwrap().flags),
+            0
+        );
+    }
+
+    #[test]
+    fn min_two_groups_costs_one_slice_only_when_small() {
+        let interleaved = SliceConfig {
+            fec_group_size: 16,
+            min_parity_groups: 2,
+            interleave: true,
+        };
+        let disabled = SliceConfig {
+            fec_group_size: 0,
+            min_parity_groups: 2,
+            interleave: true,
+        };
+
+        // 1-slice frame still has 1 parity slice.
+        let s1 = slice_encoded_frame(&frame_with_exact_slices(1, 1, false), 1200, interleaved);
+        assert_eq!(VideoSliceHeader::decode(&s1[0]).unwrap().fec_slices, 1);
+
+        // 2..=16 data slices: exactly 2 parity slices (1 extra over legacy 1).
+        for n in 2..=16 {
+            let slices =
+                slice_encoded_frame(&frame_with_exact_slices(1, n, false), 1200, interleaved);
+            let h = VideoSliceHeader::decode(&slices[0]).unwrap();
+            assert_eq!(usize::from(h.data_slices), n);
+            assert_eq!(h.fec_slices, 2, "n={n} should have exactly 2 parity groups");
+        }
+
+        // >= 17 data slices: exact `ceil(n / 16)` parity slices (zero extra overhead).
+        for n in [17, 18, 31, 32, 33, 48, 49, 64, 100, 207] {
+            let slices =
+                slice_encoded_frame(&frame_with_exact_slices(1, n, false), 1200, interleaved);
+            let h = VideoSliceHeader::decode(&slices[0]).unwrap();
+            assert_eq!(usize::from(h.data_slices), n);
+            assert_eq!(
+                usize::from(h.fec_slices),
+                n.div_ceil(16),
+                "n={n} must match ceil(n/16)"
+            );
+        }
+
+        // fec_group_size == 0 => 0 parity slices everywhere.
+        for n in [1, 2, 16, 17, 207] {
+            let slices = slice_encoded_frame(&frame_with_exact_slices(1, n, false), 1200, disabled);
+            let h = VideoSliceHeader::decode(&slices[0]).unwrap();
+            assert_eq!(h.fec_slices, 0, "n={n} with group=0 must have 0 parity");
+        }
+    }
+
+    #[test]
+    fn ge_burst_loss_frame_loss_regression() {
+        fn xorshift64(state: &mut u64) -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        }
+
+        fn rand_f64(state: &mut u64) -> f64 {
+            ((xorshift64(state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        }
+
+        fn slice_groups(slices: &[Bytes]) -> (usize, Vec<usize>) {
+            let h0 = VideoSliceHeader::decode(&slices[0]).unwrap();
+            let eff_group = unpack_fec_group_flag(h0.flags).max(1);
+            let data_slices = usize::from(h0.data_slices);
+            let fec_slices = usize::from(h0.fec_slices);
+            let groups = slices
+                .iter()
+                .map(|s| {
+                    let h = VideoSliceHeader::decode(s).unwrap();
+                    let idx = usize::from(h.slice_idx);
+                    if idx >= data_slices {
+                        idx - data_slices
+                    } else {
+                        idx / eff_group
+                    }
+                })
+                .collect();
+            (fec_slices, groups)
+        }
+
+        fn sim_ge_losses(slices: &[Bytes], trials: usize, seed: u64) -> usize {
+            let (num_groups, groups) = slice_groups(slices);
+            let mut rng = seed;
+            let mut bad = false;
+            let mut lost_frames = 0usize;
+            let mut group_drops = vec![0usize; num_groups];
+
+            for _ in 0..trials {
+                group_drops.fill(0);
+                for &g in &groups {
+                    if bad {
+                        if rand_f64(&mut rng) < 0.5 {
+                            bad = false;
+                        }
+                    } else if rand_f64(&mut rng) < 0.00505 {
+                        bad = true;
+                    }
+                    if bad {
+                        group_drops[g] += 1;
+                    }
+                }
+                if group_drops.iter().any(|&d| d >= 2) {
+                    lost_frames += 1;
+                }
+            }
+            lost_frames
+        }
+
+        let legacy = SliceConfig {
+            fec_group_size: 16,
+            min_parity_groups: 1,
+            interleave: false,
+        };
+        let interleaved = SliceConfig {
+            fec_group_size: 16,
+            min_parity_groups: 2,
+            interleave: true,
+        };
+
+        for n in [8, 16] {
+            let frame = frame_with_exact_slices(1, n, false);
+            let leg_slices = slice_encoded_frame(&frame, 1200, legacy);
+            let int_slices = slice_encoded_frame(&frame, 1200, interleaved);
+            let leg_losses = sim_ge_losses(&leg_slices, 10_000, 0xA11C_E5E5_0000_0001 + n as u64);
+            let int_losses = sim_ge_losses(&int_slices, 10_000, 0xA11C_E5E5_0000_0001 + n as u64);
+            assert!(leg_losses > 0, "n={n}: legacy must see GE burst losses");
+            assert!(
+                int_losses * 10 <= leg_losses * 6,
+                "n={n}: interleaved losses ({int_losses}) must be <= 0.6x legacy ({leg_losses})"
+            );
+        }
+
+        let idr = frame_with_exact_slices(1, 207, true);
+        let leg_idr = slice_encoded_frame(&idr, 1200, legacy);
+        let int_idr = slice_encoded_frame(&idr, 1200, interleaved);
+        let leg_idr_losses = sim_ge_losses(&leg_idr, 2_000, 0xB00B_CAFE_2070_0001);
+        let int_idr_losses = sim_ge_losses(&int_idr, 2_000, 0xB00B_CAFE_2070_0001);
+        assert!(leg_idr_losses > 0);
+        assert!(
+            int_idr_losses * 100 <= leg_idr_losses * 35,
+            "n=207: interleaved losses ({int_idr_losses}) must be <= 0.35x legacy ({leg_idr_losses})"
+        );
+
+        // Exact-2-burst dropper verified end-to-end through FrameReassembler: 0 losses for n >= 2.
+        for n in [2, 3, 8, 16, 17, 207] {
+            let frame = frame_with_exact_slices(1, n, n == 207);
+            let int_slices = slice_encoded_frame(&frame, 1200, interleaved);
+            let mut rng = 0x5EED_2222_0000_0000 + n as u64;
+            for _ in 0..32 {
+                let start = (xorshift64(&mut rng) as usize) % (int_slices.len() - 1);
+                let mut rx = FrameReassembler::default();
+                let mut completed = None;
+                for (i, s) in int_slices.iter().enumerate() {
+                    if i == start || i == start + 1 {
+                        continue;
+                    }
+                    if let Some(f) = rx.push_datagram_bytes(s.clone()).unwrap() {
+                        completed = Some(f);
+                    }
+                }
+                let recovered = completed.unwrap_or_else(|| {
+                    panic!("exact-2-burst drop at {start} lost frame for n={n}")
+                });
+                assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
+            }
+        }
     }
 }

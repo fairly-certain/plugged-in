@@ -111,8 +111,8 @@ mod linux {
     const TICK_120HZ: Duration = Duration::from_micros(8_333);
     /// Focus epoch stamped on every input event.
     const INPUT_EPOCH: u32 = 1;
-    /// Both peers use DirectLan (128 KiB). The Tailscale media budget is 48 KiB.
-    const LAN_VI_DATAGRAM_QUEUE: usize = 128 * 1024;
+    /// Both peers use DirectLan (512 KiB). The Tailscale media budget is 128 KiB.
+    const LAN_VI_DATAGRAM_QUEUE: usize = 512 * 1024;
     /// `SessionRole::Input` QUIC datagram send queue (invariant 1).
     const VO_DATAGRAM_QUEUE: usize = 1024 * 1024;
     /// QUIC base UDP payload (`initial_mtu`) that black-hole detection falls back to.

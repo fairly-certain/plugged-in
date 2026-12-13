@@ -486,7 +486,14 @@ pub async fn scenario_mtu_drop_path_switch() -> MtuPathSwitchReport {
         let keyframe = fid == 1 || fid == K + 1;
         let payload_len = 10 * 1024 + (fid as usize % 5) * 97;
         let frame = make_frame(fid, payload_len, keyframe, now_us);
-        let slices = slice_encoded_frame(&frame, max_dgram, SliceConfig { fec_group_size: 8 });
+        let slices = slice_encoded_frame(
+            &frame,
+            max_dgram,
+            SliceConfig {
+                fec_group_size: 8,
+                ..SliceConfig::default()
+            },
+        );
         assert!(slices.len() > 2, "~10 KiB frames must span multiple slices");
         frames_sent += 1;
 
@@ -792,6 +799,7 @@ pub async fn scenario_idle_motion_cliff() -> BandwidthCliffReport {
             let max_dgram = media_tx.max_datagram_size().unwrap_or(FALLBACK_MAX_DGRAM);
             let cfg = SliceConfig {
                 fec_group_size: act.fec_group_size,
+                ..SliceConfig::default()
             };
             let fid = next_fid;
             let frame = make_fill_frame(
@@ -1018,7 +1026,14 @@ pub async fn scenario_dropped_first_idr() -> IdrRecoveryReport {
     media_tx.set_blackhole(true);
     let idr1 = make_frame(1, 24 * 1024, true, T0);
     let max_dgram = media_tx.max_datagram_size().unwrap_or(FALLBACK_MAX_DGRAM);
-    let slices = slice_encoded_frame(&idr1, max_dgram, SliceConfig { fec_group_size: 8 });
+    let slices = slice_encoded_frame(
+        &idr1,
+        max_dgram,
+        SliceConfig {
+            fec_group_size: 8,
+            ..SliceConfig::default()
+        },
+    );
     for s in &slices {
         media_tx
             .send_raw_datagram(s.clone())
@@ -1106,7 +1121,14 @@ pub async fn scenario_dropped_first_idr() -> IdrRecoveryReport {
             next_fid += 1;
             let frame = make_frame(fid, 24 * 1024, true, t);
             let max_dgram = media_tx.max_datagram_size().unwrap_or(FALLBACK_MAX_DGRAM);
-            let slices = slice_encoded_frame(&frame, max_dgram, SliceConfig { fec_group_size: 8 });
+            let slices = slice_encoded_frame(
+                &frame,
+                max_dgram,
+                SliceConfig {
+                    fec_group_size: 8,
+                    ..SliceConfig::default()
+                },
+            );
             for s in &slices {
                 assert!(s.len() <= max_dgram);
                 media_tx

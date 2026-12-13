@@ -91,6 +91,254 @@ fn hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+/// Policy tuning for bounded "top-off" static-frame refinement.
+///
+/// After motion stops and captured pixels remain unchanged for `settle_us`, the encoder may
+/// re-encode the identical last frame up to `passes` times as plain P-frames (zero IDR, zero
+/// encoder reconfiguration, bounded by `max_bytes`), then enter true `0.000 Mbps` idle skip
+/// until real content changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticRefinePolicy {
+    /// Quiet period after the last real content frame before pass 1 emits (default `150_000` us).
+    pub settle_us: u64,
+    /// Minimum spacing between successive refinement passes when `passes > 1` (default `50_000` us).
+    pub pass_interval_us: u64,
+    /// Number of plain P-frame top-off passes per static episode (`0` disables refinement; default `2`).
+    pub passes: u8,
+    /// Minimum effective bitrate required for refinement (default `4_000` kbps, above 1.5 Mbps relay cap).
+    pub min_kbps: u32,
+    /// Per-refinement encoded payload ceiling in bytes (default `65_536` = 64 KiB).
+    pub max_bytes: usize,
+    /// Backoff duration after a refinement frame exceeds `max_bytes` (default `30_000_000` us = 30 s).
+    pub overshoot_backoff_us: u64,
+}
+
+impl Default for StaticRefinePolicy {
+    fn default() -> Self {
+        Self {
+            settle_us: 150_000,
+            pass_interval_us: 50_000,
+            passes: 2,
+            min_kbps: 4_000,
+            max_bytes: 65_536,
+            overshoot_backoff_us: 30_000_000,
+        }
+    }
+}
+
+/// Action returned by [`StaticRefiner::poll`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefineAction {
+    /// Stay asleep (`0.000 Mbps` idle) or keep waiting for the settle/pass deadline.
+    None,
+    /// Re-encode the identical last frame as a plain P-frame (never an IDR).
+    EmitRefine,
+}
+
+/// Snapshot of encoder/link conditions evaluated by [`is_refine_eligible`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RefineEligibilityInput {
+    pub relayed: bool,
+    pub video_paused: bool,
+    pub effective_kbps: u32,
+    pub force_keyframe: bool,
+    pub stress_keyframe: bool,
+    pub drain_active: bool,
+    pub input_pending: bool,
+    pub new_capture_pending: bool,
+}
+
+/// Pure eligibility gate for static-frame top-off refinement.
+///
+/// Strictly refuses refinement while relayed, paused, below `policy.min_kbps`, servicing a
+/// keyframe/stress IDR, draining congestion, or when fresh input/capture work is waiting.
+#[must_use]
+pub const fn is_refine_eligible(
+    input: RefineEligibilityInput,
+    policy: &StaticRefinePolicy,
+) -> bool {
+    !input.relayed
+        && !input.video_paused
+        && input.effective_kbps >= policy.min_kbps
+        && !input.force_keyframe
+        && !input.stress_keyframe
+        && !input.drain_active
+        && !input.input_pending
+        && !input.new_capture_pending
+}
+
+/// Cumulative counters recorded by [`StaticRefiner`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StaticRefineStats {
+    pub refine_frames: u64,
+    pub refine_bytes: u64,
+    pub suppressed_ineligible: u64,
+    pub suppressed_overshoot: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticRefineState {
+    Idle,
+    Active { last_content_us: u64 },
+    Refining { next_emit_us: u64, passes_done: u8 },
+}
+
+/// Deterministic, bounded static-frame top-off refinement state machine.
+///
+/// Lifecycle per static episode:
+/// `Active { last_content_us }` -> `Refining { next_emit_us, passes_done }` -> `Idle`.
+///
+/// If refinement is ineligible when the settle window elapses, the episode transitions directly
+/// to `Idle` so it never emits a stale refinement frame late (for example after a relay lift).
+#[derive(Debug, Clone)]
+pub struct StaticRefiner {
+    policy: StaticRefinePolicy,
+    state: StaticRefineState,
+    backoff_until_us: Option<u64>,
+    stats: StaticRefineStats,
+}
+
+impl Default for StaticRefiner {
+    fn default() -> Self {
+        Self::new(StaticRefinePolicy::default())
+    }
+}
+
+impl StaticRefiner {
+    /// Create a refiner starting in `Idle` with `policy`.
+    #[must_use]
+    pub const fn new(policy: StaticRefinePolicy) -> Self {
+        Self {
+            policy,
+            state: StaticRefineState::Idle,
+            backoff_until_us: None,
+            stats: StaticRefineStats {
+                refine_frames: 0,
+                refine_bytes: 0,
+                suppressed_ineligible: 0,
+                suppressed_overshoot: 0,
+            },
+        }
+    }
+
+    /// Borrow the active refinement policy.
+    #[must_use]
+    pub const fn policy(&self) -> &StaticRefinePolicy {
+        &self.policy
+    }
+
+    /// Returns `true` when the current static episode is finished and asleep (`0.000 Mbps`).
+    #[must_use]
+    pub const fn is_idle(&self) -> bool {
+        matches!(self.state, StaticRefineState::Idle)
+    }
+
+    /// Notify the refiner that a real frame with changed pixels was captured/encoded at `now_us`.
+    ///
+    /// **Important:** Recovery IDRs, stress keyframes, idle keepalives, and refinement passes
+    /// themselves MUST NOT call `on_content`, so every static episode stays strictly bounded.
+    pub fn on_content(&mut self, now_us: u64) {
+        self.state = StaticRefineState::Active {
+            last_content_us: now_us,
+        };
+    }
+
+    /// Advance the state machine at monotonic timestamp `now_us` with live `eligible` status.
+    #[must_use]
+    pub fn poll(&mut self, now_us: u64, eligible: bool) -> RefineAction {
+        let in_backoff = match self.backoff_until_us {
+            Some(until) if now_us < until => true,
+            Some(_) => {
+                self.backoff_until_us = None;
+                false
+            }
+            None => false,
+        };
+
+        match self.state {
+            StaticRefineState::Idle => RefineAction::None,
+            StaticRefineState::Active { last_content_us } => {
+                if now_us.saturating_sub(last_content_us) < self.policy.settle_us {
+                    return RefineAction::None;
+                }
+                if self.policy.passes == 0 || in_backoff {
+                    self.state = StaticRefineState::Idle;
+                    return RefineAction::None;
+                }
+                if !eligible {
+                    self.stats.suppressed_ineligible =
+                        self.stats.suppressed_ineligible.saturating_add(1);
+                    self.state = StaticRefineState::Idle;
+                    return RefineAction::None;
+                }
+                if self.policy.passes == 1 {
+                    self.state = StaticRefineState::Idle;
+                } else {
+                    self.state = StaticRefineState::Refining {
+                        next_emit_us: now_us.saturating_add(self.policy.pass_interval_us),
+                        passes_done: 1,
+                    };
+                }
+                RefineAction::EmitRefine
+            }
+            StaticRefineState::Refining {
+                next_emit_us,
+                passes_done,
+            } => {
+                if self.policy.passes == 0 || in_backoff {
+                    self.state = StaticRefineState::Idle;
+                    return RefineAction::None;
+                }
+                if now_us < next_emit_us {
+                    return RefineAction::None;
+                }
+                if !eligible {
+                    self.stats.suppressed_ineligible =
+                        self.stats.suppressed_ineligible.saturating_add(1);
+                    self.state = StaticRefineState::Idle;
+                    return RefineAction::None;
+                }
+                let next_done = passes_done.saturating_add(1);
+                if next_done >= self.policy.passes {
+                    self.state = StaticRefineState::Idle;
+                } else {
+                    self.state = StaticRefineState::Refining {
+                        next_emit_us: now_us.saturating_add(self.policy.pass_interval_us),
+                        passes_done: next_done,
+                    };
+                }
+                RefineAction::EmitRefine
+            }
+        }
+    }
+
+    /// Record a completed refinement frame's encoded size (`encoded_bytes`) at `now_us`.
+    ///
+    /// If `encoded_bytes > self.policy.max_bytes`, arms overshoot backoff for
+    /// `self.policy.overshoot_backoff_us`, increments `suppressed_overshoot`, and cancels any
+    /// remaining passes in this episode.
+    pub fn on_refine_encoded(&mut self, encoded_bytes: usize, now_us: u64) {
+        self.stats.refine_frames = self.stats.refine_frames.saturating_add(1);
+        self.stats.refine_bytes = self.stats.refine_bytes.saturating_add(encoded_bytes as u64);
+        if encoded_bytes > self.policy.max_bytes {
+            self.backoff_until_us = Some(now_us.saturating_add(self.policy.overshoot_backoff_us));
+            self.stats.suppressed_overshoot = self.stats.suppressed_overshoot.saturating_add(1);
+            self.state = StaticRefineState::Idle;
+        }
+    }
+
+    /// Cancel any pending settle/refinement pass and transition immediately to `Idle`.
+    pub fn cancel(&mut self) {
+        self.state = StaticRefineState::Idle;
+    }
+
+    /// Return a copy of cumulative refinement statistics.
+    #[must_use]
+    pub const fn stats(&self) -> StaticRefineStats {
+        self.stats
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,12 +350,304 @@ mod tests {
         let mut det = IdleDetector::new();
 
         assert_eq!(det.inspect_nv12(buf.planes(), false), IdleDecision::Encode);
-        assert_eq!(det.inspect_nv12(buf.planes(), false), IdleDecision::SkipIdle);
-        assert_eq!(det.inspect_nv12(buf.planes(), false), IdleDecision::SkipIdle);
+        assert_eq!(
+            det.inspect_nv12(buf.planes(), false),
+            IdleDecision::SkipIdle
+        );
+        assert_eq!(
+            det.inspect_nv12(buf.planes(), false),
+            IdleDecision::SkipIdle
+        );
 
         buf.y_plane[4096] = 200;
         assert_eq!(det.inspect_nv12(buf.planes(), false), IdleDecision::Encode);
         assert_eq!(det.skipped_frames(), 2);
         assert_eq!(det.encoded_frames(), 2);
+    }
+
+    #[test]
+    fn static_refiner_emits_bounded_passes_then_stays_idle() {
+        let policy = StaticRefinePolicy::default();
+        let mut refiner = StaticRefiner::new(policy);
+
+        // Before any content, stays strictly Idle.
+        assert_eq!(refiner.poll(0, true), RefineAction::None);
+        assert!(refiner.is_idle());
+
+        refiner.on_content(0);
+        let mut emit_times = Vec::new();
+        for t in (0u64..=10_000_000).step_by(1_000) {
+            if refiner.poll(t, true) == RefineAction::EmitRefine {
+                emit_times.push(t);
+                refiner.on_refine_encoded(12_000, t);
+            }
+        }
+        assert_eq!(
+            emit_times,
+            vec![policy.settle_us, policy.settle_us + policy.pass_interval_us]
+        );
+        assert!(refiner.is_idle());
+        assert_eq!(refiner.stats().refine_frames, u64::from(policy.passes));
+        assert_eq!(refiner.stats().refine_bytes, 24_000);
+        assert_eq!(refiner.stats().suppressed_ineligible, 0);
+        assert_eq!(refiner.stats().suppressed_overshoot, 0);
+
+        // Disabled policy (`passes == 0`) emits zero frames and settles to Idle.
+        let mut disabled = StaticRefiner::new(StaticRefinePolicy {
+            passes: 0,
+            ..policy
+        });
+        disabled.on_content(0);
+        for t in (0u64..=1_000_000).step_by(1_000) {
+            assert_eq!(disabled.poll(t, true), RefineAction::None);
+        }
+        assert!(disabled.is_idle());
+    }
+
+    #[test]
+    fn static_refiner_waits_full_settle_window_and_rearms_on_motion() {
+        let policy = StaticRefinePolicy::default();
+        let mut refiner = StaticRefiner::new(policy);
+
+        refiner.on_content(0);
+        assert_eq!(refiner.poll(policy.settle_us - 1, true), RefineAction::None);
+
+        // Fresh motion at 100 ms re-arms the settle window to 100_000 + settle_us.
+        refiner.on_content(100_000);
+        assert_eq!(refiner.poll(policy.settle_us, true), RefineAction::None);
+        assert_eq!(refiner.poll(200_000, true), RefineAction::None);
+        assert_eq!(
+            refiner.poll(100_000 + policy.settle_us - 1, true),
+            RefineAction::None
+        );
+        assert_eq!(
+            refiner.poll(100_000 + policy.settle_us, true),
+            RefineAction::EmitRefine
+        );
+        assert_eq!(
+            refiner.poll(
+                100_000 + policy.settle_us + policy.pass_interval_us - 1,
+                true
+            ),
+            RefineAction::None
+        );
+
+        // Motion arriving before pass 2 re-arms to Active and requires a fresh settle window.
+        let motion_t = 100_000 + policy.settle_us + 10_000;
+        refiner.on_content(motion_t);
+        assert_eq!(
+            refiner.poll(motion_t + policy.settle_us - 1, true),
+            RefineAction::None
+        );
+        assert_eq!(
+            refiner.poll(motion_t + policy.settle_us, true),
+            RefineAction::EmitRefine
+        );
+        assert_eq!(
+            refiner.poll(motion_t + policy.settle_us + policy.pass_interval_us, true),
+            RefineAction::EmitRefine
+        );
+        assert_eq!(
+            refiner.poll(
+                motion_t + policy.settle_us + policy.pass_interval_us * 2,
+                true
+            ),
+            RefineAction::None
+        );
+        assert!(refiner.is_idle());
+    }
+
+    #[test]
+    fn static_refiner_ineligible_at_settle_never_emits_late_after_relay_lift() {
+        let policy = StaticRefinePolicy::default();
+        let mut refiner = StaticRefiner::new(policy);
+
+        refiner.on_content(0);
+        // Relayed / ineligible right when settle elapses -> straight to Idle.
+        assert_eq!(refiner.poll(policy.settle_us, false), RefineAction::None);
+        assert!(refiner.is_idle());
+        assert_eq!(refiner.stats().suppressed_ineligible, 1);
+
+        // Even after relay lifts (`eligible == true`), this static episode never emits late.
+        for t in [
+            policy.settle_us + 1_000,
+            policy.settle_us + 50_000,
+            1_000_000,
+            5_000_000,
+        ] {
+            assert_eq!(refiner.poll(t, true), RefineAction::None);
+        }
+        assert_eq!(refiner.stats().refine_frames, 0);
+
+        // Ineligible on pass 2 also drops straight to Idle without emitting late.
+        refiner.on_content(6_000_000);
+        assert_eq!(
+            refiner.poll(6_000_000 + policy.settle_us, true),
+            RefineAction::EmitRefine
+        );
+        assert_eq!(
+            refiner.poll(
+                6_000_000 + policy.settle_us + policy.pass_interval_us,
+                false
+            ),
+            RefineAction::None
+        );
+        assert!(refiner.is_idle());
+        assert_eq!(refiner.stats().suppressed_ineligible, 2);
+        assert_eq!(
+            refiner.poll(6_000_000 + policy.settle_us + 500_000, true),
+            RefineAction::None
+        );
+    }
+
+    #[test]
+    fn static_refiner_overshoot_triggers_backoff() {
+        let policy = StaticRefinePolicy::default();
+        let mut refiner = StaticRefiner::new(policy);
+
+        refiner.on_content(0);
+        let t1 = policy.settle_us;
+        assert_eq!(refiner.poll(t1, true), RefineAction::EmitRefine);
+        // Payload exceeds max_bytes -> triggers 30 s backoff and cancels pass 2.
+        refiner.on_refine_encoded(policy.max_bytes + 1, t1);
+        assert!(refiner.is_idle());
+        assert_eq!(refiner.stats().refine_frames, 1);
+        assert_eq!(refiner.stats().refine_bytes, (policy.max_bytes + 1) as u64);
+        assert_eq!(refiner.stats().suppressed_overshoot, 1);
+
+        // Pass 2 is suppressed.
+        assert_eq!(
+            refiner.poll(t1 + policy.pass_interval_us, true),
+            RefineAction::None
+        );
+
+        // New static episodes settling before backoff expires are suppressed.
+        refiner.on_content(1_000_000);
+        assert_eq!(
+            refiner.poll(1_000_000 + policy.settle_us, true),
+            RefineAction::None
+        );
+        assert!(refiner.is_idle());
+
+        let just_before_end = t1 + policy.overshoot_backoff_us - 1;
+        refiner.on_content(just_before_end - policy.settle_us);
+        assert_eq!(refiner.poll(just_before_end, true), RefineAction::None);
+        assert!(refiner.is_idle());
+
+        // Once backoff elapses, a fresh static episode refines normally again.
+        let after_backoff = t1 + policy.overshoot_backoff_us;
+        refiner.on_content(after_backoff);
+        assert_eq!(
+            refiner.poll(after_backoff + policy.settle_us, true),
+            RefineAction::EmitRefine
+        );
+        refiner.on_refine_encoded(policy.max_bytes, after_backoff + policy.settle_us);
+        assert_eq!(refiner.stats().suppressed_overshoot, 1);
+        assert_eq!(
+            refiner.poll(
+                after_backoff + policy.settle_us + policy.pass_interval_us,
+                true
+            ),
+            RefineAction::EmitRefine
+        );
+    }
+
+    #[test]
+    fn static_refiner_eligibility_matrix() {
+        let policy = StaticRefinePolicy::default();
+        let baseline = RefineEligibilityInput {
+            relayed: false,
+            video_paused: false,
+            effective_kbps: policy.min_kbps,
+            force_keyframe: false,
+            stress_keyframe: false,
+            drain_active: false,
+            input_pending: false,
+            new_capture_pending: false,
+        };
+        assert!(is_refine_eligible(baseline, &policy));
+
+        let cases: [(&str, RefineEligibilityInput, bool); 9] = [
+            (
+                "above min_kbps",
+                RefineEligibilityInput {
+                    effective_kbps: 20_000,
+                    ..baseline
+                },
+                true,
+            ),
+            (
+                "relayed",
+                RefineEligibilityInput {
+                    relayed: true,
+                    ..baseline
+                },
+                false,
+            ),
+            (
+                "video_paused",
+                RefineEligibilityInput {
+                    video_paused: true,
+                    ..baseline
+                },
+                false,
+            ),
+            (
+                "low_bw below 4000 kbps",
+                RefineEligibilityInput {
+                    effective_kbps: policy.min_kbps - 1,
+                    ..baseline
+                },
+                false,
+            ),
+            (
+                "force_keyframe",
+                RefineEligibilityInput {
+                    force_keyframe: true,
+                    ..baseline
+                },
+                false,
+            ),
+            (
+                "stress_keyframe",
+                RefineEligibilityInput {
+                    stress_keyframe: true,
+                    ..baseline
+                },
+                false,
+            ),
+            (
+                "drain_active",
+                RefineEligibilityInput {
+                    drain_active: true,
+                    ..baseline
+                },
+                false,
+            ),
+            (
+                "input_pending",
+                RefineEligibilityInput {
+                    input_pending: true,
+                    ..baseline
+                },
+                false,
+            ),
+            (
+                "new_capture_pending",
+                RefineEligibilityInput {
+                    new_capture_pending: true,
+                    ..baseline
+                },
+                false,
+            ),
+        ];
+
+        for (label, input, expected) in cases {
+            assert_eq!(
+                is_refine_eligible(input, &policy),
+                expected,
+                "eligibility mismatch for case '{label}'"
+            );
+        }
     }
 }

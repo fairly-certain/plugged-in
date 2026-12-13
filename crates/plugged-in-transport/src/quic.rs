@@ -458,12 +458,13 @@ fn build_transport_config(path: PathKind, role: SessionRole) -> Arc<TransportCon
             cfg.ack_frequency_config(Some(ack));
         }
         SessionRole::Media => {
-            // Path-aware send buffer: 128 KB on Direct LAN absorbs 1080p desktop IDR bursts
-            // without send-buffer sleep stalls, while 48 KB on Tailscale/WAN bounds stale video
-            // queuing during cellular/shared-channel congestion cliffs.
+            // Path-aware send buffer: 512 KB on Direct LAN absorbs 4K / high-entropy VideoToolbox
+            // IDRs (255–380 KB) without overflowing localhost/LAN send buffers, while 128 KB on
+            // Tailscale/WAN absorbs 66–128 KB high-entropy IDRs without deadlocking `media_send`
+            // (stale P-frames stay bounded by `media_send`'s 50 ms deadline and ABR queue control).
             let media_send_buf = match path {
-                PathKind::DirectLan => 128 * 1024,
-                PathKind::Tailscale => 48 * 1024,
+                PathKind::DirectLan => 512 * 1024,
+                PathKind::Tailscale => 128 * 1024,
             };
             cfg.datagram_send_buffer_size(media_send_buf);
             // Unreliable video datagrams are never retransmitted: relax reorder thresholds so
