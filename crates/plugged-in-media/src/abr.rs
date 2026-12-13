@@ -29,6 +29,7 @@ pub struct VirtualAbrV4 {
     min_rtt_window: VecDeque<(u64, f64)>,
     ema_queue_ms: f64,
     ema_jitter_ms: f64,
+    ema_rtt_ms: f64,
     hold_until_us: u64,
     clean_ticks: u32,
     prev_ce: u64,
@@ -49,6 +50,7 @@ impl VirtualAbrV4 {
             min_rtt_window: VecDeque::with_capacity(64),
             ema_queue_ms: 0.0,
             ema_jitter_ms: 0.0,
+            ema_rtt_ms: 0.0,
             hold_until_us: 0,
             clean_ticks: 0,
             prev_ce: 0,
@@ -86,11 +88,13 @@ impl VirtualAbrV4 {
     /// the new path. Callers that never invoke this keep the implicit re-anchor unchanged.
     pub fn on_path_switch(&mut self, now_us: u64, new_baseline_rtt_ms: Option<f64>) {
         self.min_rtt_window.clear();
+        self.ema_rtt_ms = 0.0;
         if let Some(rtt) = new_baseline_rtt_ms
             && rtt.is_finite()
             && rtt > 0.0
         {
             self.min_rtt_window.push_back((now_us, rtt));
+            self.ema_rtt_ms = rtt;
         }
         self.ema_queue_ms = 0.0;
         self.elevated_since_us = None;
@@ -159,6 +163,12 @@ impl VirtualAbrV4 {
         if !batch.is_empty() {
             let batch_min = batch.iter().copied().fold(f64::INFINITY, f64::min);
             let batch_max = batch.iter().copied().fold(0.0f64, f64::max);
+            // Smooth the batch floor so an isolated jitter spike does not turn on WAN FEC.
+            self.ema_rtt_ms = if self.ema_rtt_ms == 0.0 {
+                batch_min
+            } else {
+                0.85 * self.ema_rtt_ms + 0.15 * batch_min
+            };
             let spread = (batch_max - batch_min).max(0.0);
             self.ema_jitter_ms = if self.ema_jitter_ms == 0.0 {
                 spread
@@ -248,12 +258,14 @@ impl VirtualAbrV4 {
         abr_fps.min(target_fps).min(thermal_cap)
     }
 
-    /// Adaptive video FEC parity percentage in `{0, 5, 10, 20}` driven by causal jitter/stress.
+    /// Nominal parity percentage. Clean WAN paths keep one parity slice per 16 data slices.
     pub fn select_fec_pct(&self, now_us: u64) -> u8 {
         if self.is_stressed(now_us) && self.ema_jitter_ms > 12.0 {
             10
         } else if self.is_stressed(now_us) || self.ema_jitter_ms > 6.0 {
             5
+        } else if self.ema_rtt_ms >= 20.0 {
+            6
         } else {
             0
         }
@@ -490,8 +502,7 @@ impl LiveVideoAbr {
         if needs_keyframe || delta_drop > 0 {
             self.keyframe_latched = true;
             if delta_drop > 0 {
-                self.inner.current_mbps =
-                    (self.inner.current_mbps * 0.85).max(self.inner.min_mbps);
+                self.inner.current_mbps = (self.inner.current_mbps * 0.85).max(self.inner.min_mbps);
             }
         }
 
@@ -656,8 +667,7 @@ impl LiveVideoAbr {
         if self.last_tick_us == 0 || now_us.saturating_sub(self.last_tick_us) >= 50_000 {
             self.last_tick_us = now_us;
             let batch = std::mem::take(&mut self.rtt_batch);
-            let had_loss =
-                self.saw_loss_since_tick || self.congestion_events > self.prev_live_ce;
+            let had_loss = self.saw_loss_since_tick || self.congestion_events > self.prev_live_ce;
             self.saw_loss_since_tick = false;
             self.prev_live_ce = self.congestion_events;
             if (!is_desktop_idle && !(in_resume_grace && !had_loss && batch.is_empty()))
@@ -699,7 +709,11 @@ impl LiveVideoAbr {
         LiveAbrAction {
             set_bitrate_kbps,
             force_keyframe,
-            fec_group_size: self.inner.select_fec_group_size(now_us),
+            fec_group_size: if is_desktop_idle {
+                0
+            } else {
+                self.inner.select_fec_group_size(now_us)
+            },
             drain_pause_ms,
         }
     }
@@ -708,6 +722,21 @@ impl LiveVideoAbr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_wan_fec_tracks_rtt_and_resets_on_path_switch() {
+        let mut abr = LiveVideoAbr::new(1, 6000, 750, 35000);
+        for (rtt, group) in [(19.99, 0), (20.0, 16), (62.0, 16), (5.0, 0)] {
+            abr.on_path_switch(1, None);
+            abr.inner.on_tick(2, &[rtt], 0.0, 0);
+            assert_eq!(abr.poll_action(3, false).fec_group_size, group);
+            assert_eq!(abr.poll_action(4, true).fec_group_size, 0);
+        }
+        abr.inner.on_path_switch(5, Some(62.0));
+        abr.inner.stress_until_us = 100;
+        abr.inner.ema_jitter_ms = 13.0;
+        assert_eq!(abr.inner.select_fec_group_size(6), 8);
+    }
 
     #[test]
     fn live_abr_cuts_on_cliff_and_respects_idle_to_active_resume() {

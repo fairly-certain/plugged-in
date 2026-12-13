@@ -1,19 +1,19 @@
 //! Blocking capture + hardware encode loop for the pinned host streamer.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::{Duration, Instant};
 
+use crate::host_streamer::HostCursor;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::{
     ColorMatrix, IdleDecision, IdleDetector, MediaError, PixelFormat, VideoModeRequest,
     clamp_negotiated_video_mode, now_monotonic_us,
 };
 use plugged_in_media::{EncodedFrame, ReceiverVideoCapability};
-use crate::host_streamer::HostCursor;
 use plugged_in_transport::BulkPressureFeed;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -25,9 +25,9 @@ use crate::recovery::GatePollAction;
 use crate::recovery::GenerationFencedAbrGate;
 use crate::relay_clamp::RelayClampGovernor;
 use crate::stress::StressController;
-use crate::telemetry_hub::TelemetryHub;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::telemetry;
+use crate::telemetry_hub::TelemetryHub;
 
 /// Per-loop `CappedRecovery` + stress-sweep hooks shared by the macOS and Linux encoder loops.
 pub(super) struct EncoderWanHooks {
@@ -168,6 +168,13 @@ fn should_reconfigure_vaapi_vbr_bitrate(
         return true;
     }
     actual_1s_kbps.saturating_mul(2) >= cur_kbps
+}
+
+/// A successful AppSrc reconfiguration already starts a new GOP on the next
+/// submission. Live PipeWire buffers may have crossed the boundary meanwhile.
+#[cfg(any(target_os = "linux", test))]
+fn needs_explicit_vaapi_idr(is_pipewire: bool, reconfigured: bool) -> bool {
+    is_pipewire || !reconfigured
 }
 
 /// Minimum inter-frame interval honored when waking early on fresh host input injection
@@ -381,16 +388,17 @@ pub(super) fn run_pinned_blocking_encoder(
 
         let capturer = if source != HostSourceMode::Synthetic {
             let cap_cfg = MacCaptureConfig {
-                display_id: _virtual_display
-                    .as_ref()
-                    .map(MacVirtualDisplay::display_id),
+                display_id: _virtual_display.as_ref().map(MacVirtualDisplay::display_id),
                 width,
                 height,
                 fps,
                 pixel_format: PixelFormat::Nv12,
                 matrix: ColorMatrix::Bt709Full,
                 // Single cursor owner: capture draws the cursor only when embedded in video.
-                shows_cursor: cursor.decision().expect("macOS cursor resolved").capture_shows_cursor,
+                shows_cursor: cursor
+                    .decision()
+                    .expect("macOS cursor resolved")
+                    .capture_shows_cursor,
                 queue_depth: 4,
             };
             let cap = MacScreenCapturer::start(cap_cfg, None)
@@ -541,9 +549,8 @@ pub(super) fn run_pinned_blocking_encoder(
                         enc_start_us = cap_ts;
                         let pb = &mut synth_pb_ring
                             .as_mut()
-                            .expect("synthetic pixel buffer ring initialized")[
-                            (synth_capture_seq as usize) & 1
-                        ];
+                            .expect("synthetic pixel buffer ring initialized")
+                            [(synth_capture_seq as usize) & 1];
                         let encoded = pb.copy_from_nv12(planes).and_then(|()| {
                             encoder.encode_pixel_buffer_with_meta(
                                 pb,
@@ -564,7 +571,10 @@ pub(super) fn run_pinned_blocking_encoder(
                     Ok(ef) => {
                         let sent_id = ef.frame_id;
                         let sent_kf = ef.is_keyframe;
-                        if frame_tx.blocking_send((ef, fec_group, enc_start_us)).is_err() {
+                        if frame_tx
+                            .blocking_send((ef, fec_group, enc_start_us))
+                            .is_err()
+                        {
                             break;
                         }
                         if let Ok(mut g) = abr.lock() {
@@ -658,16 +668,15 @@ pub(super) fn run_pinned_blocking_encoder(
         let fps = clamped.fps;
         stats.width.store(width, Ordering::Release);
         stats.height.store(height, Ordering::Release);
-        stats
-            .bitrate_kbps
-            .store(initial_bitrate_kbps, Ordering::Release);
+        let startup_kbps = wan_hooks.effective_kbps(initial_bitrate_kbps);
+        stats.bitrate_kbps.store(startup_kbps, Ordering::Release);
 
         let is_pipewire = matches!(enc_source, LinuxEncoderSource::PipeWire { .. });
         let enc_cfg = EncoderConfig {
             width,
             height,
             fps,
-            target_bitrate_bps: initial_bitrate_kbps.saturating_mul(1_000),
+            target_bitrate_bps: startup_kbps.saturating_mul(1_000),
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
@@ -697,8 +706,46 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut recent_encoded_sum: usize = 0;
         let mut desired_abr_kbps: u32 = initial_bitrate_kbps;
 
+        // AppSrc can configure the next submission synchronously. PipeWire already owns
+        // its buffers, so keep polling after receive and never discard an encoded frame.
+        let mut apply_action = |action: Option<GatePollAction>,
+                                encoder: &mut LinuxVaapiHevcEncoder,
+                                idle: &mut IdleDetector,
+                                recent_bytes: usize| {
+            if let Some(kbps) = action.and_then(|act| act.set_bitrate_kbps) {
+                desired_abr_kbps = kbps;
+            }
+            let target = wan_hooks.effective_kbps(desired_abr_kbps);
+            let actual =
+                ((recent_bytes as u64).saturating_mul(8) / 1_000).min(u64::from(u32::MAX)) as u32;
+            let reconfigured = should_reconfigure_vaapi_vbr_bitrate(
+                encoder.current_bitrate_kbps(),
+                target,
+                initial_bitrate_kbps,
+                actual,
+            ) && encoder.set_bitrate_kbps(target).is_ok();
+            if reconfigured {
+                stats
+                    .bitrate_kbps
+                    .store(encoder.current_bitrate_kbps(), Ordering::Release);
+            }
+            let stress_idr = wan_hooks.stress_keyframe();
+            let recovery = stress_idr || action.is_some_and(|act| act.force_keyframe);
+            if recovery {
+                // A reconfiguration IDR still needs pixels on an unchanged desktop.
+                idle.invalidate();
+                if needs_explicit_vaapi_idr(is_pipewire, reconfigured) {
+                    let _ = encoder.force_keyframe();
+                }
+            }
+            recovery
+        };
+
         while !stop_flag.load(Ordering::Relaxed) {
-            if capture.as_ref().is_some_and(LinuxScreenCastSession::cursor_failed) {
+            if capture
+                .as_ref()
+                .is_some_and(LinuxScreenCastSession::cursor_failed)
+            {
                 return Err("PipeWire cursor stream stopped".into());
             }
             let loop_start = Instant::now();
@@ -709,12 +756,11 @@ pub(super) fn run_pinned_blocking_encoder(
             // Keep normal admission pacing even if the request arrived early.
             let poll_after = is_pipewire || frame_id == 1;
             let mut action = None;
+            let mut recovery = false;
             if !poll_after {
                 action = poll_abr_and_publish(&abr, enc_start_us, false, bulk_pressure.as_ref());
-                if action.is_some_and(|act| act.force_keyframe) {
-                    idle_detector.invalidate();
-                    let _ = encoder.force_keyframe();
-                }
+                recovery =
+                    apply_action(action, &mut encoder, &mut idle_detector, recent_encoded_sum);
             }
             let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
                 // PipeWire frames arrive already encoded inside GStreamer; dropping one would
@@ -786,34 +832,17 @@ pub(super) fn run_pinned_blocking_encoder(
                     break;
                 }
             }
-            let actual_1s_kbps = ((recent_encoded_sum as u64).saturating_mul(8) / 1_000)
-                .min(u64::from(u32::MAX)) as u32;
             if poll_after {
                 let is_idle = is_pipewire && encode_attempt.is_none();
                 action = poll_abr_and_publish(&abr, now_us, is_idle, bulk_pressure.as_ref());
-                if action.is_some_and(|act| act.force_keyframe) {
-                    idle_detector.invalidate();
-                    let _ = encoder.force_keyframe();
-                }
-            }
-            if let Some(kbps) = action.and_then(|act| act.set_bitrate_kbps) {
-                desired_abr_kbps = kbps;
-            }
-            let effective_kbps = wan_hooks.effective_kbps(desired_abr_kbps);
-            if should_reconfigure_vaapi_vbr_bitrate(
-                encoder.current_bitrate_kbps(),
-                effective_kbps,
-                initial_bitrate_kbps,
-                actual_1s_kbps,
-            ) {
-                let _ = encoder.set_bitrate_kbps(effective_kbps);
-                stats
-                    .bitrate_kbps
-                    .store(encoder.current_bitrate_kbps(), Ordering::Release);
-            }
-            if wan_hooks.stress_keyframe() {
-                idle_detector.invalidate();
-                let _ = encoder.force_keyframe();
+                apply_action(action, &mut encoder, &mut idle_detector, recent_encoded_sum);
+            } else if recovery
+                && !matches!(&encode_attempt, Some(Ok(ef)) if ef.is_keyframe)
+                && let Ok(mut gate) = abr.lock()
+            {
+                // Admission can defer a frame, and a driver may ignore a reconfiguration
+                // request. Retry on the next poll without dropping an encoded reference.
+                gate.request_manual_keyframe();
             }
             let fec_group = action.map_or(8, |a| a.fec_group_size);
 
@@ -912,8 +941,8 @@ pub(super) fn run_pinned_blocking_encoder(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Condvar, Mutex};
     use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use super::{should_reconfigure_vaapi_vbr_bitrate, wait_frame_period_or_input_wake};
@@ -921,17 +950,40 @@ mod tests {
     #[test]
     fn vaapi_vbr_bitrate_reconfig_guard_allows_cuts_and_recovery_skips_idle_upscale() {
         // Unchanged bitrate never reconfigures.
-        assert!(!should_reconfigure_vaapi_vbr_bitrate(20_000, 20_000, 20_000, 15_000));
+        assert!(!should_reconfigure_vaapi_vbr_bitrate(
+            20_000, 20_000, 20_000, 15_000
+        ));
         // Congestion cuts ALWAYS apply immediately, even at low actual rate.
-        assert!(should_reconfigure_vaapi_vbr_bitrate(20_000, 12_000, 20_000, 500));
+        assert!(should_reconfigure_vaapi_vbr_bitrate(
+            20_000, 12_000, 20_000, 500
+        ));
         // Recovery back up toward initial ceiling ALWAYS applies immediately.
-        assert!(should_reconfigure_vaapi_vbr_bitrate(12_000, 18_000, 20_000, 500));
+        assert!(should_reconfigure_vaapi_vbr_bitrate(
+            12_000, 18_000, 20_000, 500
+        ));
         // Probing above initial ceiling is skipped when actual VBR rate is far below ceiling (<50%).
-        assert!(!should_reconfigure_vaapi_vbr_bitrate(20_000, 25_000, 20_000, 900));
-        assert!(!should_reconfigure_vaapi_vbr_bitrate(20_000, 35_000, 20_000, 9_999));
+        assert!(!should_reconfigure_vaapi_vbr_bitrate(
+            20_000, 25_000, 20_000, 900
+        ));
+        assert!(!should_reconfigure_vaapi_vbr_bitrate(
+            20_000, 35_000, 20_000, 9_999
+        ));
         // Probing above initial ceiling applies as soon as actual rate reaches >= 50% of ceiling.
-        assert!(should_reconfigure_vaapi_vbr_bitrate(20_000, 35_000, 20_000, 10_000));
-        assert!(should_reconfigure_vaapi_vbr_bitrate(20_000, 35_000, 20_000, 18_000));
+        assert!(should_reconfigure_vaapi_vbr_bitrate(
+            20_000, 35_000, 20_000, 10_000
+        ));
+        assert!(should_reconfigure_vaapi_vbr_bitrate(
+            20_000, 35_000, 20_000, 18_000
+        ));
+    }
+
+    #[test]
+    fn relay_recovery_uses_the_reconfiguration_idr_only_for_appsrc() {
+        let changed = should_reconfigure_vaapi_vbr_bitrate(1500, 20000, 20000, 0);
+        assert!(changed);
+        assert!(!super::needs_explicit_vaapi_idr(false, changed));
+        assert!(super::needs_explicit_vaapi_idr(true, changed));
+        assert!(super::needs_explicit_vaapi_idr(false, false));
     }
 
     #[test]

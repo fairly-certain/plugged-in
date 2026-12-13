@@ -46,14 +46,14 @@ use plugged_in_session::iroh_wan::{
     MediaRelayPolicy,
 };
 use plugged_in_session::{
-    LegPair, RelayClampGovernor, SessionFlightRecorder, StressController, WaterfallSnapshot,
-    accept_three_tier,
-};
-use plugged_in_session::{
     BindLegRole, HostSourceMode, PinnedHostConfig, PinnedHostStats, PinnedViewerTransport,
     PrestartedMonitorCapture, SingleUseBindSlot, VtDataRateLimitsMode, accept_pinned_leg,
     dial_pinned_leg_with_scope_ids, generate_session_binding_token,
     run_pinned_host_streamer_prestarted,
+};
+use plugged_in_session::{
+    LegPair, RelayClampGovernor, SessionFlightRecorder, StressController, WaterfallSnapshot,
+    accept_three_tier,
 };
 use plugged_in_transport::{
     NodeId, PathKind, PeerSession, QuicPeer, SessionRole, SocketAddressFamily, TransportSession,
@@ -574,6 +574,34 @@ impl SeatService {
         advertisable_candidates(gathered, self.options.loopback_only)
     }
 
+    /// Reuse one fresh, policy-filtered snapshot only for equivalent bindings.
+    /// VO and VI still own independent sockets and advertise their own ports.
+    async fn paired_candidates(
+        &self,
+        control: &QuicPeer,
+        media: &QuicPeer,
+    ) -> (Vec<CandidateAddr>, Vec<CandidateAddr>) {
+        let ctrl = self.candidates_for_peer(control).await;
+        let vi = match (control.local_addr(), media.local_addr()) {
+            (Ok(c), Ok(m))
+                if c.ip() == m.ip()
+                    && c.ip().is_unspecified()
+                    && c.port() != 0
+                    && m.port() != 0
+                    && control.socket_family() == media.socket_family() =>
+            {
+                let mut candidates = ctrl.clone();
+                for candidate in &mut candidates {
+                    candidate.addr.set_port(m.port());
+                }
+                candidates
+            }
+            // Specific binds skip discovery and must advertise only their own IP.
+            _ => self.candidates_for_peer(media).await,
+        };
+        (ctrl, vi)
+    }
+
     /// Candidates a remote peer may learn for a socket bound at `bound` (gathered, then gated).
     async fn candidates_for_bound_addr(&self, bound: Option<SocketAddr>) -> Vec<CandidateAddr> {
         let Some(bound) = bound.filter(|a| a.port() != 0) else {
@@ -864,7 +892,10 @@ impl SeatService {
         if session_id.as_deref().is_some_and(|want| want != sid) {
             return error_response(
                 "unknown_session",
-                format!("no flight recorder for session {}", session_id.unwrap_or_default()),
+                format!(
+                    "no flight recorder for session {}",
+                    session_id.unwrap_or_default()
+                ),
             );
         }
         let path = match tier {
@@ -1417,10 +1448,7 @@ impl SeatService {
                 let (ctrl_cands, media_cands) = match direction {
                     ScreenDialDirection::HostDialsViewer => {
                         let (c, m) = transport.peers();
-                        (
-                            self.candidates_for_peer(c).await,
-                            self.candidates_for_peer(m).await,
-                        )
+                        self.paired_candidates(c, m).await
                     }
                     ScreenDialDirection::ViewerDialsHost => (Vec::new(), Vec::new()),
                 };
@@ -1464,8 +1492,14 @@ impl SeatService {
             ttl_secs: OFFER_TTL_SECS,
             iroh: None,
             // Advertise Tier 3 WAN capability (and the operator relay) when enabled.
-            relay: (self.options.iroh_tier.enabled && direction == ScreenDialDirection::ViewerDialsHost)
-                .then(|| self.options.iroh_tier.relay_descriptor().unwrap_or_default()),
+            relay: (self.options.iroh_tier.enabled
+                && direction == ScreenDialDirection::ViewerDialsHost)
+                .then(|| {
+                    self.options
+                        .iroh_tier
+                        .relay_descriptor()
+                        .unwrap_or_default()
+                }),
         };
         let pending = PendingScreenViewerOffer {
             session_id,
@@ -1835,8 +1869,7 @@ impl SeatService {
                         ));
                     }
                 };
-                let ctrl_c = self.candidates_for_peer(&control).await;
-                let media_c = self.candidates_for_peer(&media).await;
+                let (ctrl_c, media_c) = self.paired_candidates(&control, &media).await;
                 let slot = SingleUseBindSlot::new(&offer.session_id, &offer.session_binding_token);
                 let (slot, ok_cands) = match slot {
                     Ok(s) => (s, !ctrl_c.is_empty() && !media_c.is_empty()),
@@ -3389,7 +3422,9 @@ mod tests {
             Self {
                 #[cfg(target_os = "linux")]
                 renderer: Some(Mutex::new(
-                    plugged_in_wgpu::HeadlessVideoRenderer::new().await.expect("Vulkan renderer"),
+                    plugged_in_wgpu::HeadlessVideoRenderer::new()
+                        .await
+                        .expect("Vulkan renderer"),
                 )),
                 ..Self::default()
             }
@@ -3407,14 +3442,20 @@ mod tests {
                 return Ok(inspect_samples(frame.width, frame.height, |x, y| {
                     let i = (y as usize * frame.width as usize + x as usize) * 4;
                     let rgb = rgba.get(i..i + 3)?;
-                    Some(((54 * u32::from(rgb[0]) + 183 * u32::from(rgb[1])
-                        + 19 * u32::from(rgb[2])) >> 8) as u8)
+                    Some(
+                        ((54 * u32::from(rgb[0])
+                            + 183 * u32::from(rgb[1])
+                            + 19 * u32::from(rgb[2]))
+                            >> 8) as u8,
+                    )
                 }));
             }
-            frame.with_nv12_planes(|p| {
-                let wide = format!("{:?}", p.pixel_format) == "P422_10";
-                inspect_luma(p.y_plane, p.y_stride, p.width, p.height, wide)
-            }).map_err(|e| e.to_string())
+            frame
+                .with_nv12_planes(|p| {
+                    let wide = format!("{:?}", p.pixel_format) == "P422_10";
+                    inspect_luma(p.y_plane, p.y_stride, p.width, p.height, wide)
+                })
+                .map_err(|e| e.to_string())
         }
 
         fn frames(&self) -> u64 {
@@ -3495,11 +3536,7 @@ mod tests {
                         self.max_luma_levels
                             .fetch_max(levels as u64, Ordering::SeqCst);
                     }
-                    Err(e) => self
-                        .pixel_errors
-                        .lock()
-                        .expect("errors")
-                        .push(e),
+                    Err(e) => self.pixel_errors.lock().expect("errors").push(e),
                 }
             }
             FramePresentation {
@@ -5268,11 +5305,18 @@ mod tests {
                 #[cfg(target_os = "linux")]
                 {
                     let output = std::process::Command::new(peer)
-                        .args(["--exact", "tests::serve_seat_unix_release_policy_rejects_unsigned_test_peer"])
+                        .args([
+                            "--exact",
+                            "tests::serve_seat_unix_release_policy_rejects_unsigned_test_peer",
+                        ])
                         .env("PI_TEST_UNTRUSTED_SEAT_SOCKET", sock)
                         .output()
                         .expect("run untrusted peer");
-                    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+                    assert!(
+                        output.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stdout)
+                    );
                     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -5576,7 +5620,22 @@ mod tests {
         .expect("bind ipv4-only peer");
         assert_eq!(v4_peer.socket_family(), SocketAddressFamily::Ipv4Only);
         let port = v4_peer.local_addr().expect("v4 addr").port();
-        let cands = svc.candidates_for_peer(&v4_peer).await;
+        let vi_peer = QuicPeer::bind_client_only(
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+            TrafficClass::InteractiveVideo,
+            BufferProfile::Media,
+        )
+        .expect("bind VI");
+        let vi_port = vi_peer.local_addr().unwrap().port();
+        assert_ne!(port, vi_port);
+        let (cands, vi) = svc.paired_candidates(&v4_peer, &vi_peer).await;
+        assert_eq!(checked_direct_lan(&vi, vi_port), expected_v4);
+        let mut projected = cands.clone();
+        for candidate in &mut projected {
+            candidate.addr.set_port(vi_port);
+        }
+        assert_eq!(vi, projected);
+        vi_peer.close();
         assert!(
             cands.iter().all(|c| c.addr.is_ipv4()),
             "no IPv6 candidate may be advertised for an IPv4-only socket: {cands:?}"

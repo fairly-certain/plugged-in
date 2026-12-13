@@ -3,7 +3,9 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -31,15 +33,15 @@ use super::{
 use crate::binding::{BindLegRole, absorb_post_bind_datagram};
 use crate::config::HostSourceMode;
 use crate::host_streamer::{HostCursor, spawn_cursor_sender};
+use crate::leg_pair::LegSession;
 use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_sliced};
 use crate::recovery::{
     FirstPictureRecoveryConfig, GateAckOutcome, GenerationFencedAbrGate, next_stream_generation,
     wire_stream_gen,
 };
+use crate::relay_clamp::RelayClampGovernor;
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
-use crate::leg_pair::LegSession;
-use crate::relay_clamp::{RelayClampGovernor, RelayTransition};
 use crate::{
     MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_STRS, MAGIC_SYNC, MAGIC_VACK,
     decode_stress_directive, encode_vcfg_datagram, telemetry,
@@ -312,7 +314,9 @@ impl VtDataRateLimitsMode {
     #[must_use]
     pub fn resolve(self) -> Option<f64> {
         match self {
-            Self::Default => plugged_in_media::EncoderConfig::default_vt_data_rate_limit_multiplier(),
+            Self::Default => {
+                plugged_in_media::EncoderConfig::default_vt_data_rate_limit_multiplier()
+            }
             Self::Off => None,
             Self::Multiplier(m) if m.is_finite() && m > 0.0 => Some(m),
             Self::Multiplier(_) => None,
@@ -421,7 +425,11 @@ impl PinnedHostConfig {
 
     /// Endpoints owning the `VO` / `VI` sessions, rebound on wake / network change.
     #[must_use]
-    pub fn with_endpoints(mut self, control_peer: Arc<QuicPeer>, media_peer: Arc<QuicPeer>) -> Self {
+    pub fn with_endpoints(
+        mut self,
+        control_peer: Arc<QuicPeer>,
+        media_peer: Arc<QuicPeer>,
+    ) -> Self {
         self.control_peer = Some(control_peer);
         self.media_peer = Some(media_peer);
         self
@@ -523,6 +531,7 @@ impl Drop for InputInjectorGuard {
 pub(crate) enum PinnedSendOutcome {
     Sent,
     DroppedCongested,
+    Rejected,
     /// Live path MTU shrank mid-frame; remaining slices aborted, session still healthy.
     OversizedDatagram {
         attempted: usize,
@@ -576,13 +585,13 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
             attempted,
             max_allowed,
         },
-        Err(FrameSendError::Backpressure | FrameSendError::Rejected) => {
-            if media_session.is_closed() {
-                PinnedSendOutcome::Closed
-            } else {
-                PinnedSendOutcome::DroppedCongested
-            }
+        Err(FrameSendError::Backpressure | FrameSendError::Rejected)
+            if media_session.is_closed() =>
+        {
+            PinnedSendOutcome::Closed
         }
+        Err(FrameSendError::Backpressure) => PinnedSendOutcome::DroppedCongested,
+        Err(FrameSendError::Rejected) => PinnedSendOutcome::Rejected,
         Err(FrameSendError::Disconnected) => PinnedSendOutcome::Closed,
     };
     (outcome, 0, 0)
@@ -1003,6 +1012,50 @@ async fn stop_bulk_task(bulk_task: Option<tokio::task::JoinHandle<()>>) {
     }
 }
 
+// A VACK travels over VO but describes the VI sender.
+fn media_congestion_events(media: &impl TransportSession) -> u64 {
+    media.stats().path.congestion_events
+}
+
+fn wake_encoder(wake: &(std::sync::Mutex<u64>, std::sync::Condvar)) {
+    // Pair with the encoder's deadline recheck without fabricating a PIIN sequence.
+    let _guard = wake
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    wake.1.notify_one();
+}
+
+fn recover_congested_frame(
+    abr: &std::sync::Mutex<GenerationFencedAbrGate>,
+    wake: &(std::sync::Mutex<u64>, std::sync::Condvar),
+) {
+    if let Ok(mut gate) = abr.lock() {
+        gate.request_manual_keyframe();
+    }
+    wake_encoder(wake);
+}
+
+/// Control directives signal directly. Transport tiers and independently armed
+/// diagnostic masks expose snapshots only. Watch them even when the encoder
+/// is idle, without a detached task or running the full send loop on each probe.
+async fn carrier_changed(
+    signal: &tokio::sync::Notify,
+    previous: CarrierTier,
+    current: impl Fn() -> CarrierTier,
+) {
+    loop {
+        tokio::select! {
+            () = signal.notified() => return,
+            () = tokio::time::sleep(Duration::from_millis(2)) => {
+                if current() != previous {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Re-anchor ABR `min_rtt` for a new path (`on_path_switch`) so the new base RTT is not read as
 /// a standing-queue cliff; with `request_idr`, also force a recovery keyframe.
 fn reanchor_abr_on_path_switch(
@@ -1097,9 +1150,8 @@ impl PrestartedMonitorCapture {
                 return None;
             }
             let owner = cursor_owner.unwrap_or(CursorOwner::PicrOverlay);
-            let pending = plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(
-                owner, false,
-            )?;
+            let pending =
+                plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(owner, false)?;
             Some(Self {
                 owner,
                 pending: Some(pending),
@@ -1194,7 +1246,9 @@ async fn run_streamer(
     #[cfg(target_os = "linux")]
     let prestarted_capture = prestarted_capture
         .filter(|p| {
-            source == HostSourceMode::Display && !cursor.external && p.matches_owner(cursor.requested)
+            source == HostSourceMode::Display
+                && !cursor.external
+                && p.matches_owner(cursor.requested)
         })
         .or_else(|| {
             if source == HostSourceMode::Display {
@@ -1223,7 +1277,8 @@ async fn run_streamer(
         .unwrap_or_else(|| Arc::new(RelayClampGovernor::default()));
     let stress = Arc::clone(media_session.stress());
     let diagnostics_stress = cfg.diagnostics_stress;
-    relay_clamp.observe(media_session.carrier_tier(), &media_session.network_path());
+    let mut last_tier = media_session.carrier_tier();
+    relay_clamp.observe(last_tier, &media_session.network_path());
     stats
         .carrier_tier
         .store(relay_clamp.carrier_tier().to_code(), Ordering::Release);
@@ -1233,11 +1288,10 @@ async fn run_streamer(
     let remote_ip: IpAddr = media_session.remote_addr().ip();
     // Strictly per-session bulk pressure feed (caller-supplied, or private when a workload runs).
     let bulk_workload = cfg.bulk_workload.filter(|w| w.payload_bytes > 0);
-    let bulk_feed: Option<BulkPressureFeed> = cfg.bulk_pressure_feed.take().or_else(|| {
-        cfg.bulk_workload
-            .is_some()
-            .then(BulkPressureFeed::new)
-    });
+    let bulk_feed: Option<BulkPressureFeed> = cfg
+        .bulk_pressure_feed
+        .take()
+        .or_else(|| cfg.bulk_workload.is_some().then(BulkPressureFeed::new));
     if let Some(workload) = bulk_workload {
         stats.store_bulk_start(workload);
     }
@@ -1245,8 +1299,13 @@ async fn run_streamer(
     let stream_generation = next_stream_generation();
     let wire_gen = wire_stream_gen(stream_generation);
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let initial_kbps = cfg.target_bitrate_kbps.unwrap_or(20_000).clamp(750, 120_000);
-    let max_kbps = cfg.target_bitrate_kbps.map_or(35_000, |k| k.clamp(750, 120_000));
+    let initial_kbps = cfg
+        .target_bitrate_kbps
+        .unwrap_or(20_000)
+        .clamp(750, 120_000);
+    let max_kbps = cfg
+        .target_bitrate_kbps
+        .map_or(35_000, |k| k.clamp(750, 120_000));
     let high_entropy_synthetic = cfg.high_entropy_synthetic;
     let vt_data_rate_limits_mode = cfg.vt_data_rate_limits_mode;
     let receiver_video_capability = cfg.receiver_video_capability.unwrap_or_default();
@@ -1293,6 +1352,9 @@ async fn run_streamer(
 
     // `VO` control/feedback + optional input-injection reader.
     let ctrl_session = control_session.clone();
+    let feedback_media = media_session.clone();
+    let carrier_signal = Arc::new(tokio::sync::Notify::new());
+    let ctrl_carrier_signal = Arc::clone(&carrier_signal);
     let ctrl_abr = Arc::clone(&abr);
     let ctrl_stats = Arc::clone(&stats);
     let mut ctrl_shutdown_rx = internal_shutdown_rx.clone();
@@ -1471,7 +1533,7 @@ async fn run_streamer(
                 if let Some(ref mut guard) = input_guard {
                     guard.key_state.on_keepalive(rx_us);
                 }
-                let ce = ctrl_session.stats().path.congestion_events;
+                let ce = media_congestion_events(&feedback_media);
                 if let Ok(mut g) = ctrl_abr.lock() {
                     g.set_quic_congestion_events(ce);
                     let outcome = g.on_wire_video_ack(rx_us, &ack);
@@ -1489,9 +1551,12 @@ async fn run_streamer(
                         diagnostics_stress,
                         now_monotonic_us(),
                     ) {
-                        Ok(()) => ctrl_stats
-                            .stress_directives_applied
-                            .fetch_add(1, Ordering::AcqRel),
+                        Ok(()) => {
+                            ctrl_carrier_signal.notify_one();
+                            ctrl_stats
+                                .stress_directives_applied
+                                .fetch_add(1, Ordering::AcqRel)
+                        }
                         Err(_) => ctrl_stats
                             .stress_directives_refused
                             .fetch_add(1, Ordering::AcqRel),
@@ -1634,10 +1699,8 @@ async fn run_streamer(
     let enc_cursor = cursor.clone();
     let enc_display_id = Arc::clone(&active_display_id);
     let enc_bulk_feed = bulk_feed.clone();
-    let enc_wan_hooks = super::encoder::EncoderWanHooks::new(
-        Arc::clone(&relay_clamp),
-        Arc::clone(&stress),
-    );
+    let enc_wan_hooks =
+        super::encoder::EncoderWanHooks::new(Arc::clone(&relay_clamp), Arc::clone(&stress));
 
     let enc_thread = match std::thread::Builder::new()
         .name("plugged-in-screen-host".into())
@@ -1681,16 +1744,18 @@ async fn run_streamer(
     };
 
     // Concurrent low-priority bulk workload on `VO`, started only after viewer activity.
-    let bulk_task = bulk_workload.zip(bulk_feed.clone()).map(|(workload, feed)| {
-        spawn_bulk_sender(
-            control_session.clone(),
-            Arc::clone(&relay_clamp),
-            workload,
-            feed,
-            Arc::clone(&stats),
-            internal_shutdown_rx.clone(),
-        )
-    });
+    let bulk_task = bulk_workload
+        .zip(bulk_feed.clone())
+        .map(|(workload, feed)| {
+            spawn_bulk_sender(
+                control_session.clone(),
+                Arc::clone(&relay_clamp),
+                workload,
+                feed,
+                Arc::clone(&stats),
+                internal_shutdown_rx.clone(),
+            )
+        });
     let mut last_media_stats_publish: Option<Instant> = None;
 
     let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
@@ -1704,27 +1769,18 @@ async fn run_streamer(
     loop {
         // A route change (e.g. `DirectLan` 5 ms -> `TailscaleDirect` 30 ms) re-anchors ABR
         // `min_rtt` at once instead of reading the higher base RTT as a standing queue.
+        if stress.is_armed() {
+            stress.tick(now_monotonic_us());
+        }
         let current_path = media_session.network_path();
-        if let Some(transition) =
-            relay_clamp.observe_transition(media_session.carrier_tier(), &current_path)
-        {
-            // Entering / leaving `CappedRecovery`: re-anchor ABR on the new path and refresh
-            // the picture with an IDR at the new (clamped or lifted) rate.
+        let tier = media_session.carrier_tier();
+        if relay_clamp.observe(tier, &current_path) || tier != last_tier {
             reanchor_abr_on_path_switch(&abr, &stats, true);
-            // Publish the recovery request before waking a capped wait. Pair
-            // with the encoder's predicate check without advancing PIIN.
-            if transition == RelayTransition::Lifted
-                && relay_clamp.policy() == plugged_in_protocol::RelayFallbackPolicy::CappedRecovery
-            {
-                let _guard = input_wake
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                input_wake.1.notify_one();
-            }
+            wake_encoder(&input_wake);
         } else if current_path != last_media_network_path {
             reanchor_abr_on_path_switch(&abr, &stats, false);
         }
+        last_tier = tier;
         last_media_network_path = current_path;
         stats
             .carrier_tier
@@ -1732,9 +1788,6 @@ async fn run_streamer(
         stats
             .relayed_low_bandwidth
             .store(relay_clamp.is_relayed_low_bandwidth(), Ordering::Release);
-        if stress.is_armed() {
-            stress.tick(now_monotonic_us());
-        }
         // The paired `VI` leg shares the physical link with `VO` bulk: feed its RTT/CE/loss.
         if let Some(ref feed) = bulk_feed
             && last_media_stats_publish.is_none_or(|t| t.elapsed() >= PAIRED_MEDIA_STATS_INTERVAL)
@@ -1776,6 +1829,7 @@ async fn run_streamer(
                 // The rebind already re-anchored ABR for whatever path is current now.
                 last_media_network_path = media_session.network_path();
             }
+            () = carrier_changed(&carrier_signal, last_tier, || media_session.carrier_tier()) => continue,
             _ = path_tick.tick() => {
                 // Drain the lock-free `rtrb` producer rings into the flight recorder every
                 // 100 ms so they never fill (256 KiB) on long sessions.
@@ -1860,7 +1914,10 @@ async fn run_streamer(
                                     max_allowed,
                                 );
                             }
-                            PinnedSendOutcome::DroppedCongested => {
+                            PinnedSendOutcome::DroppedCongested | PinnedSendOutcome::Rejected => {
+                                if outcome == PinnedSendOutcome::DroppedCongested {
+                                    recover_congested_frame(&abr, &input_wake);
+                                }
                                 if ef.frame_id > 0
                                     && let Some(ref tele) = telemetry
                                 {
@@ -1955,4 +2012,63 @@ async fn run_streamer(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::stress::{NetemFaultConfig, StressController};
+    use plugged_in_transport::{NetProfile, SimSession};
+
+    #[test]
+    fn feedback_tracks_media_congestion_independently_of_control() {
+        let (control, _vo) = SimSession::pair(NetProfile::LAN_CLEAN, 1);
+        let (media, _vi) = SimSession::pair(NetProfile::LAN_CLEAN, 2);
+        control.inject_congestion_events(42);
+        media.inject_congestion_events(3);
+        assert_eq!(media_congestion_events(&media), 3);
+    }
+
+    #[test]
+    fn backpressure_requests_the_next_idr_without_input() {
+        let gate = std::sync::Mutex::new(GenerationFencedAbrGate::new(
+            1,
+            20000,
+            750,
+            35000,
+            FirstPictureRecoveryConfig::default(),
+        ));
+        let wake = (std::sync::Mutex::new(7), std::sync::Condvar::new());
+        gate.lock().unwrap().note_frame_sent(1, 1, true);
+        assert!(!gate.lock().unwrap().poll_action(2, false).force_keyframe);
+        recover_congested_frame(&gate, &wake);
+        assert!(gate.lock().unwrap().poll_action(3, false).force_keyframe);
+        assert_eq!(*wake.0.lock().unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn carrier_wait_handles_direct_signals_and_external_mask_lifts() {
+        let signal = tokio::sync::Notify::new();
+        let relay = CarrierTier::IrohRelay {
+            capped_recovery: false,
+        };
+        signal.notify_one();
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            carrier_changed(&signal, relay, || relay),
+        )
+        .await
+        .expect("stored directive signal");
+        let stress = StressController::default();
+        stress.arm(NetemFaultConfig {
+            mask_tier: Some(CarrierTier::IrohDirect),
+            ..Default::default()
+        });
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            carrier_changed(&signal, relay, || stress.masked_tier().unwrap()),
+        )
+        .await
+        .expect("mask lift must not wait for the 100 ms fallback");
+    }
 }

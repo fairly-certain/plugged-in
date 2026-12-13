@@ -17,7 +17,7 @@ use crate::TAILSCALE_SAFE_MAX_DGRAM;
 /// Floor for the per-frame datagram ceiling: header + minimum payload + slicer QUIC margin.
 pub(crate) const MIN_EFFECTIVE_MAX_DGRAM: usize = VIDEO_SLICE_HDR_LEN + 64 + 16;
 
-/// Maximum time a single queued slice may wait for send-buffer space before the frame is shed.
+/// Shared budget for packetizing and draining all slices of one frame.
 const SLICE_BACKPRESSURE_WAIT: Duration = Duration::from_millis(50);
 /// Headroom kept free in the QUIC datagram send buffer before handing over another slice.
 const SEND_BUFFER_HEADROOM: usize = 4096;
@@ -25,7 +25,7 @@ const SEND_BUFFER_HEADROOM: usize = 4096;
 /// Why a frame could not be fully sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrameSendError {
-    /// Transient send-buffer backpressure stall (> 50 ms): frame shed, IDR should be requested.
+    /// Transient rate limit or exhausted frame budget: frame shed, IDR should be requested.
     Backpressure,
     /// The live path datagram ceiling shrank below an in-flight slice (mid-session MTU drop).
     /// The remaining slices of this frame were aborted; the session is still healthy.
@@ -57,6 +57,21 @@ pub(crate) fn effective_max_dgram<S: TransportSession>(session: &S, remote_ip: I
 }
 
 fn classify_send_error<S: TransportSession>(session: &S, err: &TransportError) -> FrameSendError {
+    // Some transports expose the relay limiter only as an opaque send failure.
+    let limited = |message: &str| {
+        let message = message.to_ascii_lowercase();
+        [
+            "rate limit",
+            "rate_limit",
+            "rate-limit",
+            "ratelimit",
+            "backpressure",
+            "would block",
+            "wouldblock",
+        ]
+        .iter()
+        .any(|marker| message.contains(*marker))
+    };
     match *err {
         TransportError::OversizedDatagram {
             attempted,
@@ -65,8 +80,16 @@ fn classify_send_error<S: TransportSession>(session: &S, err: &TransportError) -
             attempted,
             max_allowed,
         },
-        TransportError::Connection(_) => FrameSendError::Disconnected,
         _ if session.is_closed() => FrameSendError::Disconnected,
+        TransportError::Io(ref e)
+            if e.kind() == std::io::ErrorKind::WouldBlock || limited(&e.to_string()) =>
+        {
+            FrameSendError::Backpressure
+        }
+        TransportError::Datagram(ref e) if limited(e.message()) => FrameSendError::Backpressure,
+        TransportError::Connection(ref e) if limited(e.message()) => FrameSendError::Backpressure,
+        TransportError::Config(ref e) if limited(e) => FrameSendError::Backpressure,
+        TransportError::Connection(_) => FrameSendError::Disconnected,
         _ => FrameSendError::Rejected,
     }
 }
@@ -93,6 +116,7 @@ pub(crate) async fn send_encoded_frame_sliced<S: TransportSession>(
     fec_group_size: usize,
     include_ext_meta: bool,
 ) -> Result<SlicedSendReport, FrameSendError> {
+    let frame_deadline = Instant::now() + SLICE_BACKPRESSURE_WAIT;
     let mut pending = Vec::new();
     let mut aborted: Option<FrameSendError> = None;
     let mut slice_count: u16 = 0;
@@ -104,6 +128,10 @@ pub(crate) async fn send_encoded_frame_sliced<S: TransportSession>(
         include_ext_meta,
         |slice| {
             if aborted.is_some() {
+                return;
+            }
+            if Instant::now() >= frame_deadline {
+                aborted = Some(FrameSendError::Backpressure);
                 return;
             }
             slice_count = slice_count.saturating_add(1);
@@ -124,22 +152,7 @@ pub(crate) async fn send_encoded_frame_sliced<S: TransportSession>(
         return Err(err);
     }
     for slice in pending {
-        let wait_deadline = Instant::now() + SLICE_BACKPRESSURE_WAIT;
-        let mut yielded = false;
-        while session.datagram_send_buffer_space() < slice.len() + SEND_BUFFER_HEADROOM {
-            if session.is_closed() {
-                return Err(FrameSendError::Disconnected);
-            }
-            if Instant::now() >= wait_deadline {
-                return Err(FrameSendError::Backpressure);
-            }
-            if !yielded {
-                yielded = true;
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(Duration::from_micros(250)).await;
-            }
-        }
+        wait_for_slice_space(session, slice.len(), frame_deadline).await?;
         if let Err(e) = session.send_raw_datagram(slice) {
             return Err(classify_send_error(session, &e));
         }
@@ -148,4 +161,73 @@ pub(crate) async fn send_encoded_frame_sliced<S: TransportSession>(
         slice_count,
         wire_with_fec_bytes,
     })
+}
+
+async fn wait_for_slice_space<S: TransportSession>(
+    session: &S,
+    len: usize,
+    frame_deadline: Instant,
+) -> Result<(), FrameSendError> {
+    let mut yielded = false;
+    loop {
+        if session.is_closed() {
+            return Err(FrameSendError::Disconnected);
+        }
+        if Instant::now() >= frame_deadline {
+            return Err(FrameSendError::Backpressure);
+        }
+        if session.datagram_send_buffer_space() >= len + SEND_BUFFER_HEADROOM {
+            return Ok(());
+        }
+        if !yielded {
+            yielded = true;
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_micros(250)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugged_in_transport::{ConnectionFailure, DatagramSendFailure, NetProfile, SimSession};
+
+    #[tokio::test]
+    async fn queued_slice_cannot_restart_an_expired_frame_budget() {
+        let (tx, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 42);
+        tx.set_datagram_send_buffer_space(8192);
+        let deadline = Instant::now() + SLICE_BACKPRESSURE_WAIT;
+        assert_eq!(wait_for_slice_space(&tx, 1200, deadline).await, Ok(()));
+        // Even a ready buffer cannot rescue the next slice once the budget is spent.
+        assert_eq!(
+            wait_for_slice_space(&tx, 1200, deadline - SLICE_BACKPRESSURE_WAIT).await,
+            Err(FrameSendError::Backpressure)
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_limits_do_not_close_a_live_leg() {
+        let (tx, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 43);
+        let limit = TransportError::Connection(ConnectionFailure::new("relay rate-limited", false));
+        for err in [
+            &limit,
+            &TransportError::Datagram(DatagramSendFailure::new("RateLimited")),
+            &TransportError::Io(std::io::ErrorKind::WouldBlock.into()),
+        ] {
+            assert_eq!(classify_send_error(&tx, err), FrameSendError::Backpressure);
+        }
+        assert_eq!(
+            classify_send_error(
+                &tx,
+                &TransportError::Connection(ConnectionFailure::new("lost", true))
+            ),
+            FrameSendError::Disconnected
+        );
+        tx.close();
+        assert_eq!(
+            classify_send_error(&tx, &limit),
+            FrameSendError::Disconnected
+        );
+    }
 }
