@@ -38,7 +38,7 @@ use crate::binding::{BindLegRole, SingleUseBindSlot, absorb_post_bind_datagram};
 use crate::config::{
     CursorUpdate, ScreenShareHost, SessionLinkStatus, SessionStats, SessionTransportKind,
 };
-use crate::runtime::{emit_rebind_trace, rebind_endpoints, rebind_notice};
+use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints, rebind_notice};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::viewer::maybe_send_vack;
 use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs_core};
@@ -1220,6 +1220,24 @@ fn send_clkp_probe(control: &LegSession) {
     let _ = control.send_raw_datagram(Bytes::copy_from_slice(&ping));
 }
 
+/// Sample the media leg at each window and rebind. Its route can change while the
+/// socket address stays fixed. Iroh uses a shared DERP representation in NetworkPath.
+fn media_path_code(media: &LegSession) -> telemetry::PathKindCode {
+    use plugged_in_protocol::CarrierTier;
+    use telemetry::PathKindCode;
+
+    if media.is_iroh() {
+        match media.carrier_tier() {
+            CarrierTier::IrohDirect => return PathKindCode::IrohDirect,
+            CarrierTier::IrohRelay { .. } => return PathKindCode::IrohRelay,
+            CarrierTier::Idle => return PathKindCode::Idle,
+            CarrierTier::Unavailable => return PathKindCode::Unavailable,
+            _ => {}
+        }
+    }
+    network_path_code(&media.network_path())
+}
+
 /// Debounced wake / network change: port-preserving `rebind_and_flush()` of both viewer
 /// endpoints, then an immediate `CLKP` so the host sees the (possibly migrated) path at once.
 async fn rebind_viewer_endpoints(
@@ -1228,7 +1246,7 @@ async fn rebind_viewer_endpoints(
     ev: &RebindEvent,
     host: &dyn ScreenShareHost,
     telemetry: &TelemetryHub,
-    path_code: telemetry::PathKindCode,
+    media: &LegSession,
 ) {
     let started = Instant::now();
     let (control_peer, media_peer) = transport.peers();
@@ -1238,7 +1256,7 @@ async fn rebind_viewer_endpoints(
     emit_rebind_trace(
         telemetry,
         telemetry::TraceRole::Viewer,
-        path_code,
+        media_path_code(media),
         ev,
         elapsed_us,
         failures.len(),
@@ -1923,10 +1941,6 @@ async fn run_pinned_viewer(
     let mut manual_keyframe_req = false;
     let mut sent_release_on_exit = false;
     let mut hud_ticks: u64 = 0;
-    let media_path_code = match PathKind::classify_ip(media.remote_addr().ip()) {
-        PathKind::Tailscale => telemetry::PathKindCode::TailscaleDirect,
-        PathKind::DirectLan => telemetry::PathKindCode::DirectLan,
-    };
 
     loop {
         tokio::select! {
@@ -1966,7 +1980,7 @@ async fn run_pinned_viewer(
                             &ev,
                             host.as_ref(),
                             &telemetry,
-                            media_path_code,
+                            &media,
                         )
                         .await;
                     }
@@ -2112,7 +2126,7 @@ async fn run_pinned_viewer(
                     let net_rec = telemetry::FlightRecord::net_window(
                         now_monotonic_us(),
                         telemetry::TraceRole::Viewer,
-                        media_path_code,
+                        media_path_code(&media),
                         false,
                         media.max_datagram_size().unwrap_or(1162) as u16,
                         0.0,
@@ -2166,7 +2180,7 @@ async fn run_pinned_viewer(
                     &ev,
                     host.as_ref(),
                     &telemetry,
-                    media_path_code,
+                    &media,
                 )
                 .await;
             }
@@ -2393,6 +2407,31 @@ mod tests {
     use std::net::Ipv4Addr;
 
     const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    #[tokio::test]
+    async fn network_path_trace_follows_media_route_changes_on_one_socket() {
+        use plugged_in_protocol::NetworkPath;
+        use telemetry::PathKindCode;
+
+        let endpoint = || {
+            QuicPeer::bind(SocketAddr::new(LOOPBACK, 0), PathKind::DirectLan).expect("bind")
+        };
+        let server = endpoint();
+        let client = endpoint();
+        let addr = server.local_addr().expect("server address");
+        let (accepted, connected) = tokio::join!(
+            server.accept(),
+            client.connect_with_role(addr, PathKind::DirectLan, SessionRole::Media)
+        );
+        let _other = accepted.expect("accept").expect("peer");
+        let session = connected.expect("connect");
+        let media = LegSession::from(session.clone());
+        assert_eq!(media_path_code(&media), PathKindCode::DirectLan);
+        session.set_network_path(NetworkPath::TailscalePeerRelay);
+        assert_eq!(media_path_code(&media), PathKindCode::TailscalePeerRelay);
+        session.set_network_path(NetworkPath::TailscaleDirect);
+        assert_eq!(media_path_code(&media), PathKindCode::TailscaleDirect);
+    }
 
     fn lan(addr: &str) -> CandidateAddr {
         CandidateAddr {

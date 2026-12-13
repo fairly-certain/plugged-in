@@ -79,8 +79,11 @@ pub(crate) fn rebind_notice(ev: &RebindEvent, elapsed_us: u64, failures: &[Strin
 pub(crate) fn network_path_code(path: &NetworkPath) -> telemetry::PathKindCode {
     match path {
         NetworkPath::DirectLan => telemetry::PathKindCode::DirectLan,
+        NetworkPath::TailscaleDirect => telemetry::PathKindCode::TailscaleDirect,
+        NetworkPath::TailscalePeerRelay => telemetry::PathKindCode::TailscalePeerRelay,
         NetworkPath::TailscaleDerp { .. } => telemetry::PathKindCode::DerpRelay,
-        _ => telemetry::PathKindCode::TailscaleDirect,
+        NetworkPath::Idle => telemetry::PathKindCode::Idle,
+        NetworkPath::Unavailable => telemetry::PathKindCode::Unavailable,
     }
 }
 
@@ -485,6 +488,40 @@ mod tests {
     use super::*;
     use crate::config::{FramePresentation, ScreenShareHandle};
     use crate::directory::StaticPeerDirectory;
+
+    #[test]
+    fn network_path_trace_preserves_route_and_legacy_codes() {
+        use telemetry::{FlightRecord, PathKindCode, TraceEventKind, TraceRole};
+
+        for (path, code, label) in [
+            (NetworkPath::DirectLan, 0, "DirectLan"),
+            (NetworkPath::TailscaleDirect, 1, "TailscaleDirect"),
+            (
+                NetworkPath::TailscaleDerp { region: "fra".into() },
+                2,
+                "DerpRelay",
+            ),
+            (NetworkPath::TailscalePeerRelay, 4, "tailscale_peer_relay"),
+            (NetworkPath::Idle, 5, "idle"),
+            (NetworkPath::Unavailable, 6, "unavailable"),
+        ] {
+            let kind = network_path_code(&path);
+            assert_eq!(kind as u16, code);
+            let record = FlightRecord::net_window(
+                1, TraceRole::Viewer, kind, false, 1200, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0,
+            );
+            let event = record.to_trace_event().expect("network window");
+            let TraceEventKind::NetWindow { path_kind, .. } = event.event else {
+                panic!("expected a network window");
+            };
+            assert_eq!(path_kind, label);
+        }
+        assert_eq!(PathKindCode::from_u16(3), PathKindCode::Cellular);
+        for code in [PathKindCode::IrohDirect, PathKindCode::IrohRelay] {
+            assert_eq!(PathKindCode::from_u16(code as u16), code);
+        }
+        assert_eq!(PathKindCode::from_u16(u16::MAX), PathKindCode::Unavailable);
+    }
 
     /// Recovery budget after a wake + interface-flap burst.
     const RECOVERY_BUDGET: Duration = Duration::from_millis(250);

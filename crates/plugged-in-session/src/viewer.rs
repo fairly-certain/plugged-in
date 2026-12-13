@@ -559,10 +559,7 @@ pub(crate) async fn run_receiver_loop(
                     telemetry.drain_producers();
                     hud_ticks = hud_ticks.wrapping_add(1);
                     if hud_ticks.is_multiple_of(4) {
-                        let path_code = match PathKind::classify_ip(remote_addr.ip()) {
-                            PathKind::Tailscale => telemetry::PathKindCode::TailscaleDirect,
-                            PathKind::DirectLan => telemetry::PathKindCode::DirectLan,
-                        };
+                        let path_code = network_path_code(&media_session.network_path());
                         let net_rec = telemetry::FlightRecord::net_window(
                             now_monotonic_us(),
                             telemetry::TraceRole::Viewer,

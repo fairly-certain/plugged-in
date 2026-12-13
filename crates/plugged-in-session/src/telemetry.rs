@@ -468,6 +468,11 @@ pub enum PathKindCode {
     TailscaleDirect = 1,
     DerpRelay = 2,
     Cellular = 3,
+    TailscalePeerRelay = 4,
+    Idle = 5,
+    Unavailable = 6,
+    IrohDirect = 7,
+    IrohRelay = 8,
 }
 
 impl PathKindCode {
@@ -479,6 +484,12 @@ impl PathKindCode {
             Self::TailscaleDirect => "TailscaleDirect",
             Self::DerpRelay => "DerpRelay",
             Self::Cellular => "Cellular",
+            // Preserve existing labels and use the canonical route slugs for new paths.
+            Self::TailscalePeerRelay => "tailscale_peer_relay",
+            Self::Idle => "idle",
+            Self::Unavailable => "unavailable",
+            Self::IrohDirect => "iroh_direct",
+            Self::IrohRelay => "iroh_relay",
         }
     }
 
@@ -486,10 +497,15 @@ impl PathKindCode {
     #[must_use]
     pub const fn from_u16(v: u16) -> Self {
         match v {
+            0 => Self::DirectLan,
             1 => Self::TailscaleDirect,
             2 => Self::DerpRelay,
             3 => Self::Cellular,
-            _ => Self::DirectLan,
+            4 => Self::TailscalePeerRelay,
+            5 => Self::Idle,
+            7 => Self::IrohDirect,
+            8 => Self::IrohRelay,
+            _ => Self::Unavailable,
         }
     }
 }
