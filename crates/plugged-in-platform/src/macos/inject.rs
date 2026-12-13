@@ -2,7 +2,8 @@
 
 use std::ptr;
 
-use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator, hid};
+use plugged_in_protocol::key_state::MacModifierFlagsState;
+use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator};
 
 use crate::keymap::{ModifierPolicy, hid_to_macos};
 use crate::macos::ffi::*;
@@ -74,7 +75,7 @@ pub struct MacInputInjector {
     policy: ModifierPolicy,
     cursor: CGPoint,
     bounds: DisplayBounds,
-    active_flags: CGEventFlags,
+    modifier_state: MacModifierFlagsState,
     buttons_down: u16,
     mouse_acc: MouseAccumulator,
 }
@@ -134,7 +135,7 @@ impl MacInputInjector {
             policy,
             cursor,
             bounds,
-            active_flags: 0,
+            modifier_state: MacModifierFlagsState::new(),
             buttons_down: 0,
             mouse_acc: MouseAccumulator::new(),
         })
@@ -151,29 +152,6 @@ impl MacInputInjector {
             CFRelease(ev.cast());
         }
     }
-
-    fn update_modifier_flags(&mut self, mapped_hid: u8, down: bool) {
-        let mask = match mapped_hid {
-            hid::KEY_LEFT_SHIFT => kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK,
-            hid::KEY_RIGHT_SHIFT => kCGEventFlagMaskShift | NX_DEVICERSHIFTKEYMASK,
-            hid::KEY_LEFT_CTRL => kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK,
-            hid::KEY_RIGHT_CTRL => kCGEventFlagMaskControl | NX_DEVICERCTLKEYMASK,
-            hid::KEY_LEFT_ALT => kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK,
-            hid::KEY_RIGHT_ALT => kCGEventFlagMaskAlternate | NX_DEVICERALTKEYMASK,
-            hid::KEY_LEFT_GUI => kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK,
-            hid::KEY_RIGHT_GUI => kCGEventFlagMaskCommand | NX_DEVICERCMDKEYMASK,
-            hid::KEY_CAPS_LOCK => kCGEventFlagMaskAlphaShift,
-            _ => 0,
-        };
-        if mask == 0 {
-            return;
-        }
-        if down {
-            self.active_flags |= mask;
-        } else {
-            self.active_flags &= !mask;
-        }
-    }
 }
 
 impl InputInjector for MacInputInjector {
@@ -182,12 +160,12 @@ impl InputInjector for MacInputInjector {
             InputKind::MouseAbs => {
                 let nx = (event.val_a as f64 / 65_535.0).clamp(0.0, 1.0);
                 let ny = (event.val_b as f64 / 65_535.0).clamp(0.0, 1.0);
-                let next_x = self.bounds.x + nx * (self.bounds.width - 1.0);
-                let next_y = self.bounds.y + ny * (self.bounds.height - 1.0);
-                let dx = (next_x - self.cursor.x).round() as i64;
-                let dy = (next_y - self.cursor.y).round() as i64;
-                self.cursor.x = next_x;
-                self.cursor.y = next_y;
+                let next_cursor = CGPoint {
+                    x: self.bounds.x + nx * (self.bounds.width - 1.0),
+                    y: self.bounds.y + ny * (self.bounds.height - 1.0),
+                };
+                let dx = (next_cursor.x - self.cursor.x).round() as i64;
+                let dy = (next_cursor.y - self.cursor.y).round() as i64;
 
                 let ev_type = if (self.buttons_down & 1) != 0 {
                     kCGEventLeftMouseDragged
@@ -203,24 +181,33 @@ impl InputInjector for MacInputInjector {
                     let ev = CGEventCreateMouseEvent(
                         self.source,
                         ev_type,
-                        self.cursor,
+                        next_cursor,
                         kCGMouseButtonLeft,
                     );
-                    if !ev.is_null() {
-                        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, dx);
-                        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, dy);
-                        self.post_tagged(ev);
+                    if ev.is_null() {
+                        return Err(PlatformError::Unavailable(
+                            "CGEventCreateMouseEvent returned null for MouseAbs".into(),
+                        ));
                     }
+                    CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, dx);
+                    CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, dy);
+                    self.post_tagged(ev);
                 }
+                self.cursor = next_cursor;
             }
             InputKind::MouseAccum => {
-                let Some((dx, dy)) = self.mouse_acc.apply_remote(event.seq, event.val_a, event.val_b) else {
+                let Some((dx, dy)) =
+                    self.mouse_acc
+                        .apply_remote(event.seq, event.val_a, event.val_b)
+                else {
                     return Ok(());
                 };
-                self.cursor.x = (self.cursor.x + dx as f64)
-                    .clamp(self.bounds.x, self.bounds.x + self.bounds.width - 1.0);
-                self.cursor.y = (self.cursor.y + dy as f64)
-                    .clamp(self.bounds.y, self.bounds.y + self.bounds.height - 1.0);
+                let next_cursor = CGPoint {
+                    x: (self.cursor.x + dx as f64)
+                        .clamp(self.bounds.x, self.bounds.x + self.bounds.width - 1.0),
+                    y: (self.cursor.y + dy as f64)
+                        .clamp(self.bounds.y, self.bounds.y + self.bounds.height - 1.0),
+                };
 
                 let ev_type = if (self.buttons_down & 1) != 0 {
                     kCGEventLeftMouseDragged
@@ -237,24 +224,23 @@ impl InputInjector for MacInputInjector {
                     let ev = CGEventCreateMouseEvent(
                         self.source,
                         ev_type,
-                        self.cursor,
+                        next_cursor,
                         kCGMouseButtonLeft,
                     );
-                    if !ev.is_null() {
-                        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, dx as i64);
-                        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, dy as i64);
-                        self.post_tagged(ev);
+                    if ev.is_null() {
+                        return Err(PlatformError::Unavailable(
+                            "CGEventCreateMouseEvent returned null for MouseAccum".into(),
+                        ));
                     }
+                    CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, dx as i64);
+                    CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, dy as i64);
+                    self.post_tagged(ev);
                 }
+                self.cursor = next_cursor;
             }
             InputKind::MouseButton => {
                 let down = event.val_a != 0;
                 let btn_bit = 1u16.checked_shl(event.code as u32).unwrap_or(0);
-                if down {
-                    self.buttons_down |= btn_bit;
-                } else {
-                    self.buttons_down &= !btn_bit;
-                }
                 let (ev_type, btn) = match (event.code, down) {
                     (0, true) => (kCGEventLeftMouseDown, kCGMouseButtonLeft),
                     (0, false) => (kCGEventLeftMouseUp, kCGMouseButtonLeft),
@@ -263,29 +249,44 @@ impl InputInjector for MacInputInjector {
                     (_, true) => (kCGEventOtherMouseDown, kCGMouseButtonCenter),
                     (_, false) => (kCGEventOtherMouseUp, kCGMouseButtonCenter),
                 };
-                // SAFETY: `self.source` is valid; creates and posts a tagged button event.
+                // SAFETY: `self.source` is valid; creates and posts a tagged button event
+                // before committing local `buttons_down` state (OS-before-logical).
                 unsafe {
                     let ev = CGEventCreateMouseEvent(self.source, ev_type, self.cursor, btn);
-                    if !ev.is_null() {
-                        CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, event.code as i64);
-                        CGEventSetFlags(ev, self.active_flags);
-                        self.post_tagged(ev);
+                    if ev.is_null() {
+                        return Err(PlatformError::Unavailable(
+                            "CGEventCreateMouseEvent returned null".into(),
+                        ));
                     }
+                    CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, event.code as i64);
+                    CGEventSetFlags(ev, self.modifier_state.cg_event_flags());
+                    self.post_tagged(ev);
+                }
+                if down {
+                    self.buttons_down |= btn_bit;
+                } else {
+                    self.buttons_down &= !btn_bit;
                 }
             }
             InputKind::KeyDown | InputKind::KeyUp => {
                 let down = event.kind == InputKind::KeyDown;
                 let mapped = self.policy.map_hid(event.code as u8);
-                self.update_modifier_flags(mapped, down);
+                let next_modifiers = self.modifier_state.preview(mapped, down);
+                let next_flags = next_modifiers.cg_event_flags();
                 if let Some(vk) = hid_to_macos(mapped) {
-                    // SAFETY: `self.source` is valid; creates and posts a tagged keyboard event.
+                    // SAFETY: `self.source` is valid; creates and posts a tagged keyboard event
+                    // before committing `modifier_state` (OS-before-logical).
                     unsafe {
                         let ev = CGEventCreateKeyboardEvent(self.source, vk, down);
-                        if !ev.is_null() {
-                            CGEventSetFlags(ev, self.active_flags);
-                            self.post_tagged(ev);
+                        if ev.is_null() {
+                            return Err(PlatformError::Unavailable(
+                                "CGEventCreateKeyboardEvent returned null".into(),
+                            ));
                         }
+                        CGEventSetFlags(ev, next_flags);
+                        self.post_tagged(ev);
                     }
+                    self.modifier_state = next_modifiers;
                 }
             }
             InputKind::ScrollContinuous => {
@@ -301,6 +302,12 @@ impl InputInjector for MacInputInjector {
                         dy_px,
                         dx_px,
                     );
+                    if ev.is_null() {
+                        return Err(PlatformError::Unavailable(
+                            "CGEventCreateScrollWheelEvent returned null for ScrollContinuous"
+                                .into(),
+                        ));
+                    }
                     self.post_tagged(ev);
                 }
             }
@@ -317,8 +324,17 @@ impl InputInjector for MacInputInjector {
                         dy_lines,
                         dx_lines,
                     );
+                    if ev.is_null() {
+                        return Err(PlatformError::Unavailable(
+                            "CGEventCreateScrollWheelEvent returned null for ScrollDiscrete".into(),
+                        ));
+                    }
                     self.post_tagged(ev);
                 }
+            }
+            InputKind::ReleaseAll => {
+                self.modifier_state.clear();
+                self.buttons_down = 0;
             }
             _ => {}
         }
@@ -339,5 +355,57 @@ impl InputInjector for MacInputInjector {
 
     fn reset_mouse_accumulator(&mut self) {
         self.mouse_acc.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugged_in_protocol::hid;
+
+    #[test]
+    fn mac_modifier_flags_constants_match_quartz_ffi_and_preserve_opposite_side() {
+        assert_eq!(
+            MacModifierFlagsState::CG_FLAG_ALPHA_SHIFT,
+            kCGEventFlagMaskAlphaShift
+        );
+        assert_eq!(MacModifierFlagsState::CG_FLAG_SHIFT, kCGEventFlagMaskShift);
+        assert_eq!(
+            MacModifierFlagsState::CG_FLAG_CONTROL,
+            kCGEventFlagMaskControl
+        );
+        assert_eq!(
+            MacModifierFlagsState::CG_FLAG_ALTERNATE,
+            kCGEventFlagMaskAlternate
+        );
+        assert_eq!(
+            MacModifierFlagsState::CG_FLAG_COMMAND,
+            kCGEventFlagMaskCommand
+        );
+        assert_eq!(MacModifierFlagsState::NX_DEVICE_LCTL, NX_DEVICELCTLKEYMASK);
+        assert_eq!(MacModifierFlagsState::NX_DEVICE_RCTL, NX_DEVICERCTLKEYMASK);
+        assert_eq!(
+            MacModifierFlagsState::NX_DEVICE_LSHIFT,
+            NX_DEVICELSHIFTKEYMASK
+        );
+        assert_eq!(
+            MacModifierFlagsState::NX_DEVICE_RSHIFT,
+            NX_DEVICERSHIFTKEYMASK
+        );
+        assert_eq!(MacModifierFlagsState::NX_DEVICE_LALT, NX_DEVICELALTKEYMASK);
+        assert_eq!(MacModifierFlagsState::NX_DEVICE_RALT, NX_DEVICERALTKEYMASK);
+        assert_eq!(MacModifierFlagsState::NX_DEVICE_LCMD, NX_DEVICELCMDKEYMASK);
+        assert_eq!(MacModifierFlagsState::NX_DEVICE_RCMD, NX_DEVICERCMDKEYMASK);
+
+        let mut st = MacModifierFlagsState::new();
+        st = st.preview(hid::KEY_LEFT_SHIFT, true);
+        st = st.preview(hid::KEY_RIGHT_SHIFT, true);
+        st = st.preview(hid::KEY_LEFT_SHIFT, false);
+        assert_eq!(
+            st.cg_event_flags(),
+            kCGEventFlagMaskShift | NX_DEVICERSHIFTKEYMASK
+        );
+        st.clear();
+        assert_eq!(st.cg_event_flags(), 0);
     }
 }

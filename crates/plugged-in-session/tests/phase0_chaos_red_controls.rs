@@ -1,6 +1,6 @@
-//! Phase 0 chaos harness primitives and calibrated red control for F-06 (C2: stuck held key
-//! when `PIIN KeyUp` datagrams are dropped while live `VACK`/`CLKP` traffic continues refreshing
-//! `ReceiverKeyState::on_keepalive`).
+//! Phase 0 / Phase 1 chaos harness primitives and F-06 (C2) zero-stuck-keys regressions:
+//! verifies stuck keys release within <= 1.0 s when `PIIN KeyUp` datagrams are dropped while live
+//! `VACK`/`CLKP` traffic continues, plus OS-before-logical key state and `PIKS` snapshot healing.
 //!
 //! # Components
 //! 1. [`WitnessInjector`] / [`WitnessOsState`]: independent OS key-state ground-truth oracle
@@ -9,14 +9,18 @@
 //!    [`TransportSession`] (defaulting to [`SimSession`]) with a `Fn(&[u8]) -> bool` drop
 //!    predicate, arm/disarm switch, and `dropped_count: Arc<AtomicU64>` fault-injection witness.
 //! 3. [`drop_piin_key_up_only`]: drops only `PIIN` `InputKind::KeyUp` datagrams while passing
-//!    `KeyDown`, `VACK`, `CLKP`, `SYNC`, and `RDY0` untouched.
+//!    `KeyDown`, `PIKS`, `VACK`, `CLKP`, `SYNC`, and `RDY0` untouched.
 //!
 //! # Hardware-encoder note (headless Boat vs AMD 780M Linux / macOS)
 //! - **GPU-free (pure `SimSession`, runs headless on Boat, Linux, and macOS):**
 //!   - [`phase0_unfired_drop_filter_is_detectable_as_unknown`]
+//!   - [`phase1_a04_failed_os_key_up_stays_dirty_and_retries_until_os_succeeds`]
+//!   - [`phase1_a04_dropped_key_up_with_piks_snapshot_releases_immediately_with_zero_phantom_presses`]
+//!   - [`phase1_a04_reordered_stale_piks_cannot_resurrect_or_clear_newer_key`]
+//!   - [`phase1_a04_valid_hold_survives_past_750ms_with_piks_and_releases_when_only_vack_clkp_continue`]
 //! - **Requires a hardware encoder (`/dev/dri/renderD128` VA-API on Linux, VideoToolbox on macOS):**
 //!   - [`phase0_healthy_control_key_up_delivered_releases_cleanly`]
-//!   - [`phase0_red_f06_selective_key_up_drop_with_live_vack_must_release_within_1s`]
+//!   - [`phase0_red_f06_selective_key_up_drop_with_live_vack_must_release_within_1s`] (green Phase 1 regression)
 //!
 //! Why: `PinnedHostConfig` takes concrete `LegSession` (`Quinn(PeerSession)` / `Iroh`), and
 //! `run_pinned_host_streamer` spawns `ctrl_task` alongside `run_pinned_blocking_encoder`, which
@@ -38,15 +42,16 @@ use plugged_in_media::now_monotonic_us;
 use plugged_in_platform::{
     BufferProfile, InputInjector, PhysicalWakePolicy, PlatformError, TrafficClass,
 };
-use plugged_in_protocol::hid::KEY_A;
+use plugged_in_protocol::hid::{KEY_A, KEY_B};
 use plugged_in_protocol::{
-    ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, KeyTransition, NetworkPath,
-    ReceiverKeyState, ScreenPermission, VideoAckData,
+    ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, KEY_STATE_SNAPSHOT_DATAGRAM_LEN,
+    KeyStateSnapshot, KeyTransition, NetworkPath, PressedKeys, ReceiverKeyState, ScreenPermission,
+    VideoAckData,
 };
 use plugged_in_session::{
-    BindLegRole, HostSourceMode, LegSession, PinnedHostConfig, PinnedHostStats, SingleUseBindSlot,
-    VtDataRateLimitsMode, accept_pinned_leg, dial_pinned_leg, generate_session_binding_token,
-    run_pinned_host_streamer,
+    BindLegRole, HostSourceMode, LegSession, PinnedControlDatagramOutcome, PinnedHostConfig,
+    PinnedHostInputProcessor, PinnedHostStats, SingleUseBindSlot, VtDataRateLimitsMode,
+    accept_pinned_leg, dial_pinned_leg, generate_session_binding_token, run_pinned_host_streamer,
 };
 use plugged_in_transport::{
     BulkTransferStats, NetProfile, PathKind, PeerSession, PerPathBulkYielder, QuicPeer,
@@ -899,7 +904,7 @@ async fn phase0_unfired_drop_filter_is_detectable_as_unknown() {
     }
 }
 
-/// Calibrated Phase 0 red control for F-06 (C2).
+/// Phase 1 green hardware regression for F-06 (C2) (originally calibrated as a Phase 0 red control).
 ///
 /// 1. Waits for host startup and captures the live `stream_gen` from host `VCFG`.
 /// 2. Delivers `PIIN KeyDown(KEY_A)` (seq 1) and confirms `WitnessOsState` holds `KEY_A`.
@@ -909,12 +914,11 @@ async fn phase0_unfired_drop_filter_is_detectable_as_unknown() {
 /// 5. Classifies via [`classify_fault_trial`] (preserving `Unknown` if fewer than 2 drops fired)
 ///    and asserts `WitnessOsState.held_keys.is_empty()` within 1.0 s while the host stays alive.
 ///
-/// On current `5838610`, this MUST FAIL (`red`) with the exact pinned panic reason because
-/// `VACK` keeps calling `key_state.on_keepalive(rx_us)` in `pinned/host.rs`, leaving `KEY_A`
-/// stuck held indefinitely. Remove `#[should_panic]` (and promote to hardware CI) in Phase 1.
+/// Now passes GREEN on hardware encoders because `VACK`/`CLKP`/`SYNC`/`RDY0` no longer refresh
+/// the host's input deadman in `pinned/host.rs`, so legacy viewers without `PIKS` still release
+/// stuck keys within the 750 ms deadman window while live video continues uninterrupted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Phase 0 red control for F-06 (C2): requires hardware encoder; flips green in Phase 1"]
-#[should_panic(expected = "F-06 (C2) red control: KEY_A remained stuck held")]
+#[ignore = "Phase 1 green regression for F-06 (C2): requires hardware encoder (/dev/dri/renderD128 on Linux or VideoToolbox on macOS); run with --ignored on GPU host or macOS"]
 async fn phase0_red_f06_selective_key_up_drop_with_live_vack_must_release_within_1s() {
     assert!(
         has_hardware_encoder(),
@@ -1060,4 +1064,1047 @@ async fn phase0_red_f06_selective_key_up_drop_with_live_vack_must_release_within
         FaultTrialVerdict::Pass,
         "F-06 (C2) red control: KEY_A remained stuck held ({held_keys:?}) for >1.0 s while live VACK (gen={live_stream_gen}) refreshed key_state.on_keepalive (released_at={released_at:?}, dropped={dropped})"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Phase 1 GPU-Free Tier A Regressions (A04: F-06 OS-before-logical & PIKS)
+// ---------------------------------------------------------------------------
+
+fn encode_piks(snapshot: &KeyStateSnapshot) -> Bytes {
+    let mut wire = [0u8; KEY_STATE_SNAPSHOT_DATAGRAM_LEN];
+    snapshot.encode_datagram(&mut wire);
+    Bytes::copy_from_slice(&wire)
+}
+
+/// Fault-injecting OS witness that can fail `KeyUp` and/or pointer motion/scroll injections and
+/// uses the default `InputInjector::release_all` implementation (proving OS-before-logical state).
+struct FlakyWitnessInjector {
+    witness: Arc<Mutex<WitnessOsState>>,
+    fail_key_ups_remaining: u32,
+    fail_motion: bool,
+}
+
+impl InputInjector for FlakyWitnessInjector {
+    fn inject(&mut self, event: &InputEvent) -> Result<(), PlatformError> {
+        if event.kind == InputKind::KeyUp && self.fail_key_ups_remaining > 0 {
+            self.fail_key_ups_remaining -= 1;
+            return Err(PlatformError::Unavailable(
+                "simulated transient OS KeyUp injection failure".into(),
+            ));
+        }
+        if self.fail_motion
+            && matches!(
+                event.kind,
+                InputKind::MouseAbs
+                    | InputKind::MouseAccum
+                    | InputKind::ScrollContinuous
+                    | InputKind::ScrollDiscrete
+            )
+        {
+            return Err(PlatformError::Unavailable(
+                "simulated OS pointer motion/scroll injection failure".into(),
+            ));
+        }
+        WitnessInjector(Arc::clone(&self.witness)).inject(event)
+    }
+
+    fn warp_normalized(&mut self, _norm_x: f64, _norm_y: f64) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+fn new_prod_host_processor(
+    allow_input: bool,
+    injector: Box<dyn InputInjector>,
+) -> PinnedHostInputProcessor {
+    PinnedHostInputProcessor::new(
+        allow_input,
+        Some(injector),
+        Arc::new(PinnedHostStats::new()),
+    )
+}
+
+fn drop_button_up_and_empty_piks(dgram: &[u8]) -> bool {
+    if dgram.len() == PINNED_INPUT_WIRE_LEN
+        && dgram[0..4] == MAGIC_PIIN
+        && let Some(ev) = InputEvent::decode(&dgram[4..])
+    {
+        return ev.kind == InputKind::MouseButton && ev.val_a == 0;
+    }
+    if let Some(snap) = KeyStateSnapshot::decode_datagram(dgram) {
+        return !snap.has_held_inputs();
+    }
+    false
+}
+
+fn drop_release_all_and_empty_piks(dgram: &[u8]) -> bool {
+    if dgram.len() == PINNED_INPUT_WIRE_LEN
+        && dgram[0..4] == MAGIC_PIIN
+        && let Some(ev) = InputEvent::decode(&dgram[4..])
+    {
+        return ev.kind == InputKind::ReleaseAll;
+    }
+    if let Some(snap) = KeyStateSnapshot::decode_datagram(dgram) {
+        return !snap.has_held_inputs();
+    }
+    false
+}
+
+/// Tier A (A04 #1, GPU-free): failing OS `KeyUp` (both direct and via `InputInjector::release_all`)
+/// keeps `KEY_A` held and marked dirty in `ReceiverKeyState` and retries until OS inject succeeds.
+#[test]
+fn phase1_a04_failed_os_key_up_stays_dirty_and_retries_until_os_succeeds() {
+    let key_a = u16::from(KEY_A);
+    let witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut injector = FlakyWitnessInjector {
+        witness: Arc::clone(&witness),
+        fail_key_ups_remaining: 2,
+        fail_motion: false,
+    };
+    let mut key_state = ReceiverKeyState::default();
+
+    // Press KEY_A: succeeds in OS and commits logically.
+    let down = InputEvent::new(1, 1_000, InputKind::KeyDown, key_a, 1, 0);
+    assert!(
+        key_state
+            .try_key_down(KEY_A, 1_000, |_| injector.inject(&down))
+            .expect("OS KeyDown succeeds")
+            .is_some()
+    );
+    assert!(key_state.pressed_keys().contains(KEY_A));
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_a)
+    );
+
+    // Attempt 1: OS KeyUp fails -> KEY_A MUST remain held AND dirty in ReceiverKeyState!
+    let up = InputEvent::new(2, 2_000, InputKind::KeyUp, key_a, 0, 0);
+    assert!(
+        key_state
+            .try_key_up(KEY_A, 2_000, |_| injector.inject(&up))
+            .is_err()
+    );
+    assert!(key_state.pressed_keys().contains(KEY_A));
+    assert!(key_state.dirty_release_keys().contains(KEY_A));
+    assert!(key_state.has_dirty_releases());
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_a),
+        "OS witness must still hold KEY_A after failed OS KeyUp"
+    );
+
+    // Attempt 2: `InputInjector::release_all` fails transiently -> still held & dirty!
+    assert!(injector.release_all(&mut key_state).is_err());
+    assert!(key_state.pressed_keys().contains(KEY_A));
+    assert!(key_state.dirty_release_keys().contains(KEY_A));
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_a)
+    );
+
+    // Attempt 3: OS recovers -> dirty retry succeeds and clears both OS witness and ReceiverKeyState.
+    let retry = key_state.retry_dirty_releases(|tr| match tr {
+        KeyTransition::KeyUp(k) => injector.inject(&InputEvent::new(
+            0,
+            3_000,
+            InputKind::KeyUp,
+            u16::from(k),
+            0,
+            0,
+        )),
+        other => panic!("unexpected dirty retry transition: {other:?}"),
+    });
+    assert_eq!(retry.released, 1);
+    assert!(retry.first_error.is_none());
+    assert!(!key_state.has_held_inputs());
+    assert!(!key_state.has_dirty_releases());
+    assert!(witness.lock().expect("witness lock").held_keys.is_empty());
+}
+
+/// Tier A (A04 #2, GPU-free): dropping both `PIIN KeyUp` copies through `SelectiveDropSession`
+/// and receiving an authoritative `PIKS` snapshot with 0 held keys releases `KEY_A` immediately
+/// (before the 750 ms deadman) with zero phantom re-presses through the real production host
+/// input processor.
+#[tokio::test]
+async fn phase1_a04_dropped_key_up_with_piks_snapshot_releases_immediately_with_zero_phantom_presses()
+ {
+    let key_a = u16::from(KEY_A);
+    let key_b = u16::from(KEY_B);
+    let (viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_A042);
+    let filtered_viewer = SelectiveDropSession::outbound(viewer_sim, drop_piin_key_up_only);
+    let witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut host = new_prod_host_processor(true, Box::new(WitnessInjector(Arc::clone(&witness))));
+
+    // Step 1: deliver PIIN KeyDown(KEY_A, seq=1) (2 copies).
+    filtered_viewer.set_armed(false);
+    send_piin_redundant(
+        &filtered_viewer,
+        &InputEvent::new(1, 10_000, InputKind::KeyDown, key_a, 1, 0),
+    );
+    for _ in 0..2 {
+        let d = host_sim.recv_raw_datagram().await.expect("recv KeyDown");
+        host.handle_control_datagram(&host_sim, &d, 10_000);
+    }
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_a)
+    );
+
+    // Step 2: arm selective KeyUp drop, send 2x PIIN KeyUp(KEY_A, seq=2) (both dropped!),
+    // followed immediately by 2x authoritative PIKS(seq=2, EMPTY, 0).
+    filtered_viewer.set_armed(true);
+    send_piin_redundant(
+        &filtered_viewer,
+        &InputEvent::new(2, 50_000, InputKind::KeyUp, key_a, 0, 0),
+    );
+    let empty_snap = encode_piks(&KeyStateSnapshot::new(2, PressedKeys::EMPTY, 0));
+    filtered_viewer
+        .send_raw_datagram(empty_snap.clone())
+        .expect("send PIKS copy 1");
+    filtered_viewer
+        .send_raw_datagram(empty_snap)
+        .expect("send PIKS copy 2");
+
+    assert_eq!(filtered_viewer.dropped_count(), 2);
+    for _ in 0..2 {
+        let d = host_sim.recv_raw_datagram().await.expect("recv PIKS");
+        host.handle_control_datagram(&host_sim, &d, 50_000);
+    }
+
+    // Released immediately at t = 50 ms (long before 750 ms deadman) with 0 held keys.
+    assert_eq!(
+        classify_fault_trial(
+            filtered_viewer.dropped_count(),
+            2,
+            witness.lock().expect("witness lock").held_keys.is_empty()
+        ),
+        FaultTrialVerdict::Pass
+    );
+    assert!(!host.key_state().expect("key_state").has_held_inputs());
+
+    // Step 3: a PIKS snapshot claiming KEY_B + button 1 are held MUST NEVER phantom-press them!
+    let mut phantom_keys = PressedKeys::EMPTY;
+    phantom_keys.insert(KEY_B);
+    let phantom_snap = encode_piks(&KeyStateSnapshot::new(3, phantom_keys, 0b10));
+    filtered_viewer
+        .send_raw_datagram(phantom_snap)
+        .expect("send phantom-test PIKS");
+    let d = host_sim
+        .recv_raw_datagram()
+        .await
+        .expect("recv phantom-test PIKS");
+    host.handle_control_datagram(&host_sim, &d, 100_000);
+
+    let g = witness.lock().expect("witness lock");
+    assert!(g.held_keys.is_empty(), "PIKS must never phantom-press keys");
+    assert!(
+        g.held_buttons.is_empty(),
+        "PIKS must never phantom-press buttons"
+    );
+    assert!(
+        !g.events_seen
+            .iter()
+            .any(|e| matches!(e, WitnessEvent::KeyDown { code, .. } if *code == key_b)),
+        "KEY_B must never be phantom-pressed by PIKS"
+    );
+}
+
+/// Tier A (A04 #3, GPU-free): reordered stale `PIKS` snapshots (and `seq == 0` snapshots)
+/// cannot resurrect a released key or falsely clear a newly pressed key.
+#[tokio::test]
+async fn phase1_a04_reordered_stale_piks_cannot_resurrect_or_clear_newer_key() {
+    let key_a = u16::from(KEY_A);
+    let key_b = u16::from(KEY_B);
+    let (_viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_A043);
+    let witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut host = new_prod_host_processor(true, Box::new(WitnessInjector(Arc::clone(&witness))));
+
+    // Press KEY_A (seq 1).
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(1, 10_000, InputKind::KeyDown, key_a, 1, 0)),
+        10_000,
+    );
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_a)
+    );
+
+    // Release KEY_A via authoritative PIKS(seq 2, EMPTY).
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piks(&KeyStateSnapshot::new(2, PressedKeys::EMPTY, 0)),
+        20_000,
+    );
+    assert!(witness.lock().expect("witness lock").held_keys.is_empty());
+
+    // Reordered stale PIKS(seq 1, {KEY_A}) cannot resurrect KEY_A.
+    let mut keys_a = PressedKeys::EMPTY;
+    keys_a.insert(KEY_A);
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piks(&KeyStateSnapshot::new(1, keys_a, 0)),
+        30_000,
+    );
+    // Delayed PIIN KeyDown(KEY_A, seq 1) after PIKS(seq 2, EMPTY) also cannot resurrect KEY_A.
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(1, 35_000, InputKind::KeyDown, key_a, 1, 0)),
+        35_000,
+    );
+    assert!(witness.lock().expect("witness lock").held_keys.is_empty());
+
+    // Newly press KEY_B (seq 3).
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(3, 40_000, InputKind::KeyDown, key_b, 1, 0)),
+        40_000,
+    );
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_b)
+    );
+
+    // Delayed older PIKS(seq 2, EMPTY) and invalid PIKS(seq 0, EMPTY) MUST NOT clear KEY_B.
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piks(&KeyStateSnapshot::new(2, PressedKeys::EMPTY, 0)),
+        50_000,
+    );
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piks(&KeyStateSnapshot::new(0, PressedKeys::EMPTY, 0)),
+        60_000,
+    );
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_b),
+        "stale or zero-seq PIKS must never falsely clear a newly pressed key"
+    );
+    assert!(
+        host.key_state()
+            .expect("key_state")
+            .pressed_keys()
+            .contains(KEY_B)
+    );
+}
+
+/// Tier A (A04 #4, GPU-free): exercises the REAL production `PinnedHostInputProcessor` — a
+/// legitimately held key stays held past 750 ms while live `PIKS` snapshots confirm it is still
+/// held, and releases within 750 ms once `PIKS`/input stops even while `VACK`, `CLKP`, `SYNC`,
+/// and `RDY0` continue arriving. Reintroducing a `VACK` keepalive in production immediately fails
+/// this test.
+#[tokio::test]
+async fn phase1_a04_valid_hold_survives_past_750ms_with_piks_and_releases_when_only_vack_clkp_continue()
+ {
+    let key_a = u16::from(KEY_A);
+    let (_viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_A044);
+    let witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut host = new_prod_host_processor(true, Box::new(WitnessInjector(Arc::clone(&witness))));
+
+    let mut held_a = PressedKeys::EMPTY;
+    held_a.insert(KEY_A);
+
+    // Press KEY_A (seq 1) at t = 0 ms.
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(1, 0, InputKind::KeyDown, key_a, 1, 0)),
+        0,
+    );
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_a)
+    );
+
+    // Hold KEY_A for 1,200 ms (> 750 ms deadman) with periodic 200 ms PIKS snapshots.
+    for t_ms in (100u64..=1_200).step_by(100) {
+        let now_us = t_ms * 1_000;
+        if t_ms.is_multiple_of(200) {
+            host.handle_control_datagram(
+                &host_sim,
+                &encode_piks(&KeyStateSnapshot::new(1, held_a, 0)),
+                now_us,
+            );
+        }
+        assert_eq!(
+            host.tick(now_us),
+            0,
+            "deadman must not fire at {t_ms} ms while live PIKS confirms hold"
+        );
+        assert!(
+            witness
+                .lock()
+                .expect("witness lock")
+                .held_keys
+                .contains(&key_a)
+        );
+    }
+
+    // Now stop PIKS/PIIN completely at t = 1,200 ms, while streaming VACK + CLKP + SYNC + RDY0
+    // every 100 ms. KEY_A MUST release by t = 1,200 + 750 = 1,950 ms (<= 1,000 ms)!
+    let rx_before = host.stats().control_packets_rx();
+    let mut released_after_stop_ms: Option<u64> = None;
+    for step in 1u64..=10 {
+        let t_ms = 1_200 + step * 100;
+        let now_us = t_ms * 1_000;
+        let vack = encode_vack(&VideoAckData {
+            stream_gen: 1,
+            ack_seq: step as u32,
+            last_decoded_frame: step as u32,
+            last_presented_frame: step as u32,
+            echo_probe_us: now_us,
+            ..VideoAckData::default()
+        });
+        assert!(matches!(
+            host.handle_control_datagram(&host_sim, &vack, now_us),
+            PinnedControlDatagramOutcome::VideoAck(_)
+        ));
+        assert_eq!(
+            host.handle_control_datagram(&host_sim, &encode_clkp(now_us), now_us),
+            PinnedControlDatagramOutcome::ClockProbe
+        );
+        assert_eq!(
+            host.handle_control_datagram(&host_sim, &MAGIC_SYNC, now_us),
+            PinnedControlDatagramOutcome::Sync
+        );
+        assert_eq!(
+            host.handle_control_datagram(&host_sim, &MAGIC_RDY0, now_us),
+            PinnedControlDatagramOutcome::Ready0
+        );
+
+        let released = host.tick(now_us);
+        if released > 0 && released_after_stop_ms.is_none() {
+            released_after_stop_ms = Some(t_ms - 1_200);
+        }
+    }
+
+    assert!(
+        host.stats().control_packets_rx() >= rx_before + 40,
+        "non-input control traffic must remain live"
+    );
+    assert_eq!(
+        released_after_stop_ms,
+        Some(800),
+        "KEY_A must release on the first 100 ms tick >= 750 ms (800 ms) despite live VACK/CLKP/SYNC/RDY0"
+    );
+    assert!(witness.lock().expect("witness lock").held_keys.is_empty());
+    assert!(!host.key_state().expect("key_state").has_held_inputs());
+}
+
+/// Tier A (Blocker 2, GPU-free): dropping the production host input processor while `KEY_A` is
+/// held retries a transiently failing teardown `KeyUp` and guarantees 0 held keys after disconnect.
+#[tokio::test]
+async fn phase1_a04_teardown_drop_retries_failed_release_all_until_zero_held_keys() {
+    let key_a = u16::from(KEY_A);
+    let (_viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_B002);
+    let witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let flaky = FlakyWitnessInjector {
+        witness: Arc::clone(&witness),
+        fail_key_ups_remaining: 1,
+        fail_motion: false,
+    };
+    let mut host = new_prod_host_processor(true, Box::new(flaky));
+
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(1, 10_000, InputKind::KeyDown, key_a, 1, 0)),
+        10_000,
+    );
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_a)
+    );
+
+    // Disconnect teardown: first `KeyUp` fails in `FlakyWitnessInjector`, bounded drop retry
+    // succeeds on attempt 2, leaving 0 held keys in the OS witness.
+    drop(host);
+    assert!(
+        witness.lock().expect("witness lock").held_keys.is_empty(),
+        "bounded teardown retry in InputInjectorGuard::drop must clear KEY_A after first failure"
+    );
+}
+
+/// Tier A (Blocker 3a, GPU-free): losing BOTH `ButtonUp` copies AND BOTH empty `PIKS` copies
+/// while pointer motion continues every 100 ms MUST still release the mouse button within the
+/// 750 ms deadman once `saw_piks` is active.
+#[tokio::test]
+async fn phase1_a04_lost_button_up_and_empty_piks_with_sustained_motion_releases_button() {
+    let (viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_B03A);
+    let filtered_viewer = SelectiveDropSession::outbound(viewer_sim, drop_button_up_and_empty_piks);
+    let witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut host = new_prod_host_processor(true, Box::new(WitnessInjector(Arc::clone(&witness))));
+
+    // Press mouse button 0 (seq 1) and deliver one held PIKS(1, {}, 0b1) so `saw_piks == true`.
+    filtered_viewer.set_armed(false);
+    send_piin_redundant(
+        &filtered_viewer,
+        &InputEvent::new(1, 0, InputKind::MouseButton, 0, 1, 0),
+    );
+    for _ in 0..2 {
+        let d = host_sim.recv_raw_datagram().await.expect("recv ButtonDown");
+        host.handle_control_datagram(&host_sim, &d, 0);
+    }
+    filtered_viewer
+        .send_raw_datagram(encode_piks(&KeyStateSnapshot::new(
+            1,
+            PressedKeys::EMPTY,
+            1,
+        )))
+        .expect("send held PIKS");
+    let d = host_sim.recv_raw_datagram().await.expect("recv held PIKS");
+    host.handle_control_datagram(&host_sim, &d, 200_000);
+    assert!(host.saw_piks());
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_buttons
+            .contains(&0)
+    );
+
+    // Arm filter: drop BOTH ButtonUp(2) copies AND BOTH empty PIKS(2) copies.
+    filtered_viewer.set_armed(true);
+    send_piin_redundant(
+        &filtered_viewer,
+        &InputEvent::new(2, 250_000, InputKind::MouseButton, 0, 0, 0),
+    );
+    let empty_piks = encode_piks(&KeyStateSnapshot::new(2, PressedKeys::EMPTY, 0));
+    filtered_viewer
+        .send_raw_datagram(empty_piks.clone())
+        .expect("send empty PIKS 1");
+    filtered_viewer
+        .send_raw_datagram(empty_piks)
+        .expect("send empty PIKS 2");
+    assert_eq!(filtered_viewer.dropped_count(), 4);
+
+    // Sustain 100 ms pointer motion for 1,000 ms (past the 750 ms deadman from t = 200 ms).
+    let mut released_at_ms: Option<u64> = None;
+    for step in 1u64..=10 {
+        let t_ms = 200 + step * 100;
+        let now_us = t_ms * 1_000;
+        let motion = InputEvent::new(
+            10 + step,
+            now_us,
+            InputKind::MouseAbs,
+            0,
+            (step as i32) * 1_000,
+            (step as i32) * 1_000,
+        );
+        filtered_viewer
+            .send_raw_datagram(encode_piin(&motion))
+            .expect("send MouseAbs");
+        let d = host_sim.recv_raw_datagram().await.expect("recv MouseAbs");
+        host.handle_control_datagram(&host_sim, &d, now_us);
+
+        let released = host.tick(now_us);
+        if released > 0 && released_at_ms.is_none() {
+            released_at_ms = Some(t_ms - 200);
+        }
+    }
+
+    assert_eq!(
+        classify_fault_trial(
+            filtered_viewer.dropped_count(),
+            4,
+            witness
+                .lock()
+                .expect("witness lock")
+                .held_buttons
+                .is_empty()
+        ),
+        FaultTrialVerdict::Pass
+    );
+    assert_eq!(
+        released_at_ms,
+        Some(800),
+        "button 0 must release at first tick >= 750 ms despite 100 ms pointer motion"
+    );
+}
+
+/// Tier A (Blocker 3b, GPU-free): losing ALL 3 `ReleaseAll` copies AND BOTH empty `PIKS` copies
+/// while relative pointer motion continues every 100 ms MUST still release held keys and buttons.
+#[tokio::test]
+async fn phase1_a04_lost_release_all_and_empty_piks_with_sustained_motion_releases_inputs() {
+    let key_a = u16::from(KEY_A);
+    let (viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_B03B);
+    let filtered_viewer =
+        SelectiveDropSession::outbound(viewer_sim, drop_release_all_and_empty_piks);
+    let witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut host = new_prod_host_processor(true, Box::new(WitnessInjector(Arc::clone(&witness))));
+
+    filtered_viewer.set_armed(false);
+    send_piin_redundant(
+        &filtered_viewer,
+        &InputEvent::new(1, 0, InputKind::KeyDown, key_a, 1, 0),
+    );
+    send_piin_redundant(
+        &filtered_viewer,
+        &InputEvent::new(2, 0, InputKind::MouseButton, 0, 1, 0),
+    );
+    for _ in 0..4 {
+        let d = host_sim.recv_raw_datagram().await.expect("recv press");
+        host.handle_control_datagram(&host_sim, &d, 0);
+    }
+    let mut held_a = PressedKeys::EMPTY;
+    held_a.insert(KEY_A);
+    filtered_viewer
+        .send_raw_datagram(encode_piks(&KeyStateSnapshot::new(2, held_a, 1)))
+        .expect("send held PIKS");
+    let d = host_sim.recv_raw_datagram().await.expect("recv held PIKS");
+    host.handle_control_datagram(&host_sim, &d, 200_000);
+    assert!(host.saw_piks());
+
+    // Arm filter: drop ALL 3 ReleaseAll copies AND BOTH empty PIKS(3) copies.
+    filtered_viewer.set_armed(true);
+    send_piin_redundant(
+        &filtered_viewer,
+        &InputEvent::new(0, 250_000, InputKind::ReleaseAll, 0, 0, 0),
+    );
+    let empty_piks = encode_piks(&KeyStateSnapshot::new(3, PressedKeys::EMPTY, 0));
+    filtered_viewer
+        .send_raw_datagram(empty_piks.clone())
+        .expect("send empty PIKS 1");
+    filtered_viewer
+        .send_raw_datagram(empty_piks)
+        .expect("send empty PIKS 2");
+    assert_eq!(filtered_viewer.dropped_count(), 5);
+
+    // Sustain 100 ms MouseAccum motion for 1,000 ms.
+    let mut released_at_ms: Option<u64> = None;
+    for step in 1u64..=10 {
+        let t_ms = 200 + step * 100;
+        let now_us = t_ms * 1_000;
+        let motion = InputEvent::new(
+            10 + step,
+            now_us,
+            InputKind::MouseAccum,
+            0,
+            (step as i32) * 5,
+            (step as i32) * 3,
+        );
+        filtered_viewer
+            .send_raw_datagram(encode_piin(&motion))
+            .expect("send MouseAccum");
+        let d = host_sim.recv_raw_datagram().await.expect("recv MouseAccum");
+        host.handle_control_datagram(&host_sim, &d, now_us);
+
+        let released = host.tick(now_us);
+        if released > 0 && released_at_ms.is_none() {
+            released_at_ms = Some(t_ms - 200);
+        }
+    }
+
+    let g = witness.lock().expect("witness lock");
+    assert_eq!(
+        classify_fault_trial(
+            filtered_viewer.dropped_count(),
+            5,
+            g.held_keys.is_empty() && g.held_buttons.is_empty()
+        ),
+        FaultTrialVerdict::Pass
+    );
+    assert_eq!(released_at_ms, Some(800));
+}
+
+/// Tier A (Bug 5, GPU-free): holding `B(1)`, delaying `A-down(2)`, losing `A-up(3)`, delivering
+/// non-empty `PIKS(3, {B})`, then delivering delayed `A-down(2)` MUST fence and drop `A-down(2)`
+/// without injecting `A`, while allowing a genuinely newer `A-down(4)`.
+#[tokio::test]
+async fn phase1_a04_non_empty_piks_snapshot_fences_delayed_older_press() {
+    let key_a = u16::from(KEY_A);
+    let key_b = u16::from(KEY_B);
+    let (_viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_B005);
+    let witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut host = new_prod_host_processor(true, Box::new(WitnessInjector(Arc::clone(&witness))));
+
+    // Step 1: B(1) pressed and held.
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(1, 10_000, InputKind::KeyDown, key_b, 1, 0)),
+        10_000,
+    );
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_b)
+    );
+
+    // Step 2: A-down(2) is delayed, A-up(3) is lost, non-empty PIKS(3, {B}) arrives.
+    let mut held_b = PressedKeys::EMPTY;
+    held_b.insert(KEY_B);
+    let snap_outcome = host.handle_control_datagram(
+        &host_sim,
+        &encode_piks(&KeyStateSnapshot::new(3, held_b, 0)),
+        30_000,
+    );
+    assert_eq!(
+        snap_outcome,
+        PinnedControlDatagramOutcome::KeyStateSnapshot {
+            accepted: true,
+            released: 0,
+        }
+    );
+
+    // Step 3: delayed A-down(2) and delayed Button0-down(2) arrive -> BOTH must be fenced!
+    let delayed_a = host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(2, 40_000, InputKind::KeyDown, key_a, 1, 0)),
+        40_000,
+    );
+    assert_eq!(
+        delayed_a,
+        PinnedControlDatagramOutcome::InputEvent {
+            accepted: false,
+            injected: false,
+        }
+    );
+    let delayed_btn = host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(2, 45_000, InputKind::MouseButton, 0, 1, 0)),
+        45_000,
+    );
+    assert_eq!(
+        delayed_btn,
+        PinnedControlDatagramOutcome::InputEvent {
+            accepted: false,
+            injected: false,
+        }
+    );
+    {
+        let g = witness.lock().expect("witness lock");
+        assert!(g.held_keys.contains(&key_b));
+        assert!(
+            !g.held_keys.contains(&key_a),
+            "delayed A-down(2) must be fenced"
+        );
+        assert!(g.held_buttons.is_empty());
+    }
+
+    // Step 4: genuine newer A-down(4) IS accepted and injected.
+    let fresh_a = host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(4, 50_000, InputKind::KeyDown, key_a, 1, 0)),
+        50_000,
+    );
+    assert_eq!(
+        fresh_a,
+        PinnedControlDatagramOutcome::InputEvent {
+            accepted: true,
+            injected: true,
+        }
+    );
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_a)
+    );
+}
+
+/// Tier A (Bug 6, GPU-free): exercises the REAL production `PinnedHostInputProcessor`:
+/// (a) delayed pre-release `PIKS(5, {A})` after failed unsequenced `ReleaseAll` preserves the
+///     dirty bit and retries OS release on the next tick;
+/// (b) genuine newer re-press `KeyDown(6, A)` cancels the pending dirty release.
+#[tokio::test]
+async fn phase1_a04_delayed_pre_release_piks_preserves_dirty_release_while_newer_repress_cancels() {
+    let key_a = u16::from(KEY_A);
+    let mut held_a = PressedKeys::EMPTY;
+    held_a.insert(KEY_A);
+
+    // (a) Delayed pre-release PIKS(5, {A}) cannot cancel dirty release retry.
+    let (_viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_B06A);
+    let witness_a = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut host_a = new_prod_host_processor(
+        true,
+        Box::new(FlakyWitnessInjector {
+            witness: Arc::clone(&witness_a),
+            fail_key_ups_remaining: 1,
+            fail_motion: false,
+        }),
+    );
+    host_a.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(5, 10_000, InputKind::KeyDown, key_a, 1, 0)),
+        10_000,
+    );
+    // Unsequenced ReleaseAll fails OS KeyUp -> KEY_A remains held + dirty.
+    let rel_outcome = host_a.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(0, 20_000, InputKind::ReleaseAll, 0, 0, 0)),
+        20_000,
+    );
+    assert_eq!(
+        rel_outcome,
+        PinnedControlDatagramOutcome::InputEvent {
+            accepted: true,
+            injected: false,
+        }
+    );
+    assert!(
+        host_a
+            .key_state()
+            .expect("ks")
+            .dirty_release_keys()
+            .contains(KEY_A)
+    );
+
+    // Delayed pre-release PIKS(5, {A}) is rejected and preserves the dirty bit.
+    let stale_piks = host_a.handle_control_datagram(
+        &host_sim,
+        &encode_piks(&KeyStateSnapshot::new(5, held_a, 0)),
+        30_000,
+    );
+    assert_eq!(
+        stale_piks,
+        PinnedControlDatagramOutcome::KeyStateSnapshot {
+            accepted: false,
+            released: 0,
+        }
+    );
+    assert!(
+        host_a
+            .key_state()
+            .expect("ks")
+            .dirty_release_keys()
+            .contains(KEY_A)
+    );
+
+    // Next tick retries OS KeyUp -> succeeds -> 0 held keys!
+    assert_eq!(host_a.tick(100_000), 1);
+    assert!(witness_a.lock().expect("witness lock").held_keys.is_empty());
+    assert!(!host_a.key_state().expect("ks").has_dirty_releases());
+
+    // (b) Genuine newer re-press KeyDown(6, A) cancels pending dirty release.
+    let witness_b = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut host_b = new_prod_host_processor(
+        true,
+        Box::new(FlakyWitnessInjector {
+            witness: Arc::clone(&witness_b),
+            fail_key_ups_remaining: 1,
+            fail_motion: false,
+        }),
+    );
+    host_b.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(5, 10_000, InputKind::KeyDown, key_a, 1, 0)),
+        10_000,
+    );
+    host_b.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(0, 20_000, InputKind::ReleaseAll, 0, 0, 0)),
+        20_000,
+    );
+    assert!(
+        host_b
+            .key_state()
+            .expect("ks")
+            .dirty_release_keys()
+            .contains(KEY_A)
+    );
+
+    host_b.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(6, 30_000, InputKind::KeyDown, key_a, 1, 0)),
+        30_000,
+    );
+    assert!(!host_b.key_state().expect("ks").has_dirty_releases());
+    assert_eq!(host_b.tick(100_000), 0);
+    assert!(
+        witness_b
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_a)
+    );
+
+    // Strictly newer PIKS(6, {A}) is accepted.
+    assert_eq!(
+        host_b.handle_control_datagram(
+            &host_sim,
+            &encode_piks(&KeyStateSnapshot::new(6, held_a, 0)),
+            200_000,
+        ),
+        PinnedControlDatagramOutcome::KeyStateSnapshot {
+            accepted: true,
+            released: 0,
+        }
+    );
+}
+
+/// Tier A (Bug 8, GPU-free): failed OS pointer motion injection MUST NOT refresh the held-input
+/// watchdog even on a legacy session (`saw_piks == false`).
+#[tokio::test]
+async fn phase1_a04_failed_motion_injection_does_not_refresh_watchdog() {
+    let key_a = u16::from(KEY_A);
+    let (_viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_B008);
+    let witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut host = new_prod_host_processor(
+        true,
+        Box::new(FlakyWitnessInjector {
+            witness: Arc::clone(&witness),
+            fail_key_ups_remaining: 0,
+            fail_motion: true,
+        }),
+    );
+
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(1, 0, InputKind::KeyDown, key_a, 1, 0)),
+        0,
+    );
+    assert!(!host.saw_piks());
+    assert!(
+        witness
+            .lock()
+            .expect("witness lock")
+            .held_keys
+            .contains(&key_a)
+    );
+
+    let mut released_at_ms: Option<u64> = None;
+    for step in 1u64..=10 {
+        let t_ms = step * 100;
+        let now_us = t_ms * 1_000;
+        let outcome = host.handle_control_datagram(
+            &host_sim,
+            &encode_piin(&InputEvent::new(
+                1 + step,
+                now_us,
+                InputKind::MouseAbs,
+                0,
+                (step as i32) * 1_000,
+                (step as i32) * 1_000,
+            )),
+            now_us,
+        );
+        assert_eq!(
+            outcome,
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected: false,
+            }
+        );
+        let released = host.tick(now_us);
+        if released > 0 && released_at_ms.is_none() {
+            released_at_ms = Some(t_ms);
+        }
+    }
+
+    assert_eq!(
+        released_at_ms,
+        Some(800),
+        "failed motion injection must never refresh the deadman watchdog"
+    );
+    assert!(witness.lock().expect("witness lock").held_keys.is_empty());
+}
+
+/// Tier A (Bug 9, GPU-free): `ViewOnly` hard-refuses both `PIIN` and `PIKS`, and rejected inputs
+/// (invalid codes / duplicate sequences) never refresh the held-input watchdog.
+#[tokio::test]
+async fn phase1_a04_view_only_refuses_piks_and_rejected_inputs_never_refresh_watchdog() {
+    let key_a = u16::from(KEY_A);
+    let (_viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_B009);
+
+    // Part 1: ViewOnly hard-refuses PIIN and PIKS without decoding or counting activity.
+    let vo_witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut vo_host =
+        new_prod_host_processor(false, Box::new(WitnessInjector(Arc::clone(&vo_witness))));
+    let mut held_a = PressedKeys::EMPTY;
+    held_a.insert(KEY_A);
+    assert_eq!(
+        vo_host.handle_control_datagram(
+            &host_sim,
+            &encode_piin(&InputEvent::new(1, 10_000, InputKind::KeyDown, key_a, 1, 0)),
+            10_000,
+        ),
+        PinnedControlDatagramOutcome::Ignored
+    );
+    assert_eq!(
+        vo_host.handle_control_datagram(
+            &host_sim,
+            &encode_piks(&KeyStateSnapshot::new(1, held_a, 0)),
+            20_000,
+        ),
+        PinnedControlDatagramOutcome::Ignored
+    );
+    assert_eq!(vo_host.stats().control_packets_rx(), 0);
+    assert_eq!(vo_host.stats().injected_events(), 0);
+    assert!(!vo_host.saw_piks());
+    assert!(
+        vo_witness
+            .lock()
+            .expect("witness lock")
+            .events_seen
+            .is_empty()
+    );
+
+    // Part 2: Rejected inputs (invalid key/button codes and duplicate seq) never refresh watchdog.
+    let witness = Arc::new(Mutex::new(WitnessOsState::default()));
+    let mut host = new_prod_host_processor(true, Box::new(WitnessInjector(Arc::clone(&witness))));
+    host.handle_control_datagram(
+        &host_sim,
+        &encode_piin(&InputEvent::new(1, 0, InputKind::KeyDown, key_a, 1, 0)),
+        0,
+    );
+
+    let mut released_at_ms: Option<u64> = None;
+    for step in 1u64..=10 {
+        let t_ms = step * 100;
+        let now_us = t_ms * 1_000;
+        // Out-of-range key code (300), out-of-range button (20), and duplicate KeyDown(seq=1).
+        for bad in [
+            InputEvent::new(10 + step * 3, now_us, InputKind::KeyDown, 300, 1, 0),
+            InputEvent::new(11 + step * 3, now_us, InputKind::MouseButton, 20, 1, 0),
+            InputEvent::new(1, now_us, InputKind::KeyDown, key_a, 1, 0),
+        ] {
+            assert_eq!(
+                host.handle_control_datagram(&host_sim, &encode_piin(&bad), now_us),
+                PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                }
+            );
+        }
+        let released = host.tick(now_us);
+        if released > 0 && released_at_ms.is_none() {
+            released_at_ms = Some(t_ms);
+        }
+    }
+
+    assert_eq!(
+        released_at_ms,
+        Some(800),
+        "rejected inputs must never refresh the deadman watchdog"
+    );
+    assert!(witness.lock().expect("witness lock").held_keys.is_empty());
 }

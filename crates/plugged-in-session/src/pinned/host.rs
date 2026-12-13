@@ -16,8 +16,7 @@ use plugged_in_platform::{
     PowerListenerGuard, SeatLease, SleepAck,
 };
 use plugged_in_protocol::{
-    CarrierTier, ControlMessage, CursorOwner, CursorOwnershipDecision, InputEvent, InputKind,
-    KeyTransition, ReceiverKeyState, ScreenPermission, SeqWindow,
+    CarrierTier, CursorOwner, CursorOwnershipDecision, ReceiverKeyState, ScreenPermission,
 };
 use plugged_in_transport::{
     BulkPressureFeed, BulkTransferStats, BulkYieldMode, BulkYieldPolicy, NetworkPath,
@@ -26,8 +25,7 @@ use plugged_in_transport::{
 
 use super::encoder::run_pinned_blocking_encoder;
 use super::{
-    MAGIC_PIIN, PINNED_BULK_WORKLOAD_MIME, PINNED_BULK_WORKLOAD_OFFER_ID,
-    PINNED_DEADMAN_TIMEOUT_US, PINNED_INJECTOR_INIT_TIMEOUT, PINNED_INPUT_WIRE_LEN,
+    PINNED_BULK_WORKLOAD_MIME, PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_INJECTOR_INIT_TIMEOUT,
     fill_bulk_workload_chunk,
 };
 use crate::binding::{BindLegRole, absorb_post_bind_datagram};
@@ -44,10 +42,10 @@ use crate::recovery::{
 };
 use crate::relay_clamp::RelayClampGovernor;
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints};
-use crate::telemetry_hub::{TelemetryHub, input_kind_code};
+use crate::telemetry_hub::TelemetryHub;
 use crate::{
-    MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_STRS, MAGIC_SYNC, MAGIC_VACK,
-    decode_stress_directive, encode_vcfg_datagram, telemetry,
+    InputInjectorGuard, PinnedControlDatagramOutcome, PinnedHostInputProcessor,
+    encode_vcfg_datagram, telemetry,
 };
 
 /// Lock-free live telemetry updated by [`run_pinned_host_streamer`].
@@ -58,7 +56,7 @@ pub struct PinnedHostStats {
     pub width: AtomicU32,
     pub height: AtomicU32,
     pub injected_events: AtomicU64,
-    /// Count of viewer control/feedback datagrams (`VACK`, `CLKP`, `SYNC`, `RDY0`, `PIIN`)
+    /// Count of viewer control/feedback datagrams (`VACK`, `CLKP`, `SYNC`, `RDY0`, `PIIN`, `PIKS`)
     /// received on the `VO` control session.
     pub control_packets_rx: AtomicU64,
     /// Frames whose remaining slices were aborted because the live media path
@@ -516,20 +514,6 @@ impl Drop for HostStopGuard {
     }
 }
 
-/// RAII guard guaranteeing `release_all` is unconditionally called on disconnect, error,
-/// shutdown, or task cancellation whenever `allow_input == true`.
-struct InputInjectorGuard {
-    _owned_lease: Option<SeatLease>,
-    injector: Box<dyn InputInjector>,
-    key_state: ReceiverKeyState,
-}
-
-impl Drop for InputInjectorGuard {
-    fn drop(&mut self) {
-        let _ = self.injector.release_all(&mut self.key_state);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PinnedSendOutcome {
     Sent,
@@ -629,33 +613,6 @@ pub(crate) fn handle_pinned_oversized_datagram(
         );
     }
     let _ = abr.lock().map(|mut g| g.request_manual_keyframe());
-}
-
-/// Record a host-side `InputTrace` (`rx -> inject`) for one received `PIIN` event.
-fn record_host_input_trace(
-    tele: &TelemetryHub,
-    prod: Option<&mut telemetry::FlightRecorderProducer>,
-    ev: &InputEvent,
-    key_code: u16,
-    rx_us: u64,
-    inject_us: u64,
-) {
-    let rec = telemetry::FlightRecord::input_trace(
-        inject_us,
-        telemetry::TraceRole::Host,
-        ev.seq,
-        input_kind_code(ev.kind),
-        key_code,
-        ev.ts_us,
-        0,
-        0,
-        rx_us,
-        inject_us,
-    );
-    if !prod.is_some_and(|p| p.record(rec)) {
-        tele.record_flight(rec);
-    }
-    tele.emit_record_if_tracing(rec);
 }
 
 /// Send-loop timestamps for one successfully transmitted frame.
@@ -1782,12 +1739,12 @@ async fn run_streamer(
     let ctrl_idr_throttle = Arc::clone(&forced_idr_throttle);
 
     let ctrl_task = tokio::spawn(async move {
-        let mut ctrl_flight_prod = ctrl_tele.as_deref().map(TelemetryHub::create_producer);
+        let ctrl_flight_prod = ctrl_tele.as_deref().map(TelemetryHub::create_producer);
         // NEVER instantiate an injector when permissions != Interactive.
         // Build injector off-thread concurrently so the `VO` reader immediately answers initial
         // `CLKP` probes and wakes `first_viewer_activity` instead of blocking TTFF on injector
         // setup (SeatLease / uinput / portal prompts).
-        let (mut input_guard, mut injector_init_rx) = if !allow_input {
+        let (initial_guard, mut injector_init_rx) = if !allow_input {
             (None, None)
         } else if let Some(injector) = ctrl_custom {
             (
@@ -1822,8 +1779,16 @@ async fn run_streamer(
             (None, Some(rx))
         };
 
-        let mut seq_window = SeqWindow::new();
-        let mut order = plugged_in_protocol::TransitionOrder::default();
+        let mut input_processor = PinnedHostInputProcessor::new_for_host(
+            allow_input,
+            initial_guard,
+            Arc::clone(&ctrl_stats),
+            ctrl_first_rx,
+            ctrl_input_seq,
+            ctrl_input_wake,
+            ctrl_tele,
+            ctrl_flight_prod,
+        );
         let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
         deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1844,43 +1809,12 @@ async fn run_streamer(
                 }, if injector_init_rx.is_some() => {
                     injector_init_rx = None;
                     if let Ok(guard) = init_res {
-                        input_guard = guard;
+                        input_processor.install_injector_guard(guard);
                     }
                     continue;
                 }
                 _ = deadman_tick.tick() => {
-                    if let Some(ref mut guard) = input_guard {
-                        let now_us = now_monotonic_us();
-                        let injector = &mut guard.injector;
-                        let mut released = 0u64;
-                        guard.key_state.check_deadman(now_us, PINNED_DEADMAN_TIMEOUT_US, |tr| {
-                            let ev = match tr {
-                                KeyTransition::KeyUp(k) => InputEvent::new(
-                                    0,
-                                    now_us,
-                                    InputKind::KeyUp,
-                                    u16::from(k),
-                                    0,
-                                    0,
-                                ),
-                                KeyTransition::ButtonUp(b) => InputEvent::new(
-                                    0,
-                                    now_us,
-                                    InputKind::MouseButton,
-                                    u16::from(b),
-                                    0,
-                                    0,
-                                ),
-                                KeyTransition::KeyDown(_) | KeyTransition::ButtonDown(_) => return,
-                            };
-                            if injector.inject(&ev).is_ok() {
-                                released += 1;
-                            }
-                        });
-                        if released > 0 {
-                            ctrl_stats.injected_events.fetch_add(released, Ordering::Release);
-                        }
-                    }
+                    let _ = input_processor.tick(now_monotonic_us());
                     continue;
                 }
                 res = ctrl_session.recv_raw_datagram() => match res {
@@ -1895,72 +1829,34 @@ async fn run_streamer(
             }
 
             let rx_us = now_monotonic_us();
-            if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
-                ctrl_stats
-                    .control_packets_rx
-                    .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_one();
-                if let Some(ref mut guard) = input_guard {
-                    guard.key_state.on_keepalive(rx_us);
-                }
-                let mut reply = [0u8; 20];
-                reply[0..4].copy_from_slice(&MAGIC_CLKR);
-                reply[4..12].copy_from_slice(&dgram[4..12]);
-                reply[12..20].copy_from_slice(&rx_us.to_le_bytes());
-                let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&reply));
-            } else if dgram.len() >= 4 && dgram[0..4] == MAGIC_SYNC {
-                ctrl_stats
-                    .control_packets_rx
-                    .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_one();
-                if let Some(ref mut guard) = input_guard {
-                    guard.key_state.on_keepalive(rx_us);
-                }
-                let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&MAGIC_SYNC));
-            } else if dgram.len() >= 4 && dgram[0..4] == MAGIC_RDY0 {
-                ctrl_stats
-                    .control_packets_rx
-                    .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_one();
-                if let Some(ref mut guard) = input_guard {
-                    guard.key_state.on_keepalive(rx_us);
-                }
-                if let Ok(mut g) = ctrl_abr.lock() {
-                    g.request_manual_keyframe();
-                }
-            } else if dgram.len() > 4
-                && dgram[0..4] == MAGIC_VACK
-                && let Ok(ControlMessage::VideoAck(ack)) = ControlMessage::from_bytes(&dgram[4..])
-            {
-                ctrl_stats
-                    .control_packets_rx
-                    .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_one();
-                if let Some(ref mut guard) = input_guard {
-                    guard.key_state.on_keepalive(rx_us);
-                }
-                let ce = media_congestion_events(&feedback_media);
-                let mut ack_accepted = false;
-                if let Ok(mut g) = ctrl_abr.lock() {
-                    g.set_quic_congestion_events(ce);
-                    let outcome = g.on_wire_video_ack(rx_us, &ack);
-                    if let GateAckOutcome::Accepted { drain_pause_ms, .. } = outcome {
-                        ack_accepted = true;
-                        if let Some(ref feed) = ctrl_bulk_feed {
-                            publish_abr_pressure(feed, &g, rx_us, drain_pause_ms);
-                        }
+            match input_processor.handle_control_datagram(&ctrl_session, &dgram, rx_us) {
+                PinnedControlDatagramOutcome::Ready0 => {
+                    if let Ok(mut g) = ctrl_abr.lock() {
+                        g.request_manual_keyframe();
                     }
                 }
-                if ack_accepted
-                    && !ack.needs_keyframe
-                    && ack.last_decoded_frame > 0
-                    && let Ok(mut throttle) = ctrl_idr_throttle.lock()
-                {
-                    throttle.on_idr_acked(ack.last_decoded_frame);
+                PinnedControlDatagramOutcome::VideoAck(ack) => {
+                    let ce = media_congestion_events(&feedback_media);
+                    let mut ack_accepted = false;
+                    if let Ok(mut g) = ctrl_abr.lock() {
+                        g.set_quic_congestion_events(ce);
+                        let outcome = g.on_wire_video_ack(rx_us, &ack);
+                        if let GateAckOutcome::Accepted { drain_pause_ms, .. } = outcome {
+                            ack_accepted = true;
+                            if let Some(ref feed) = ctrl_bulk_feed {
+                                publish_abr_pressure(feed, &g, rx_us, drain_pause_ms);
+                            }
+                        }
+                    }
+                    if ack_accepted
+                        && !ack.needs_keyframe
+                        && ack.last_decoded_frame > 0
+                        && let Ok(mut throttle) = ctrl_idr_throttle.lock()
+                    {
+                        throttle.on_idr_acked(ack.last_decoded_frame);
+                    }
                 }
-            } else if dgram.len() > 4 && dgram[0..4] == MAGIC_STRS {
-                // Authorized stress directive (`diagnostics_stress` / owner gate).
-                if let Some(directive) = decode_stress_directive(&dgram) {
+                PinnedControlDatagramOutcome::StressDirective(directive) => {
                     match ctrl_stress.apply_directive(
                         directive,
                         diagnostics_stress,
@@ -1977,81 +1873,16 @@ async fn run_streamer(
                             .fetch_add(1, Ordering::AcqRel),
                     };
                 }
-            } else if dgram.len() == PINNED_INPUT_WIRE_LEN && dgram[0..4] == MAGIC_PIIN {
-                // Hard refusal: `PIIN` frames on a `ViewOnly` session are never decoded,
-                // counted as viewer activity, or injected.
-                if !allow_input {
-                    continue;
-                }
-                let Some(ev) = InputEvent::decode(&dgram[4..]) else {
-                    continue;
-                };
-                ctrl_stats
-                    .control_packets_rx
-                    .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_one();
-                if let Some(ref mut guard) = input_guard {
-                    guard.key_state.on_keepalive(rx_us);
-                    if !order.accept(&ev) {
-                        continue;
-                    }
-                    if ev.kind == InputKind::ReleaseAll {
-                        let _ = guard.injector.release_all(&mut guard.key_state);
-                        if let Some(ref tele) = ctrl_tele {
-                            let inject_us = now_monotonic_us();
-                            // Never clobber `last_injected_input_seq` with `ReleaseAll`.
-                            record_host_input_trace(
-                                tele,
-                                ctrl_flight_prod.as_mut(),
-                                &ev,
-                                0,
-                                rx_us,
-                                inject_us,
-                            );
-                        }
-                    } else if ev.seq == 0 || seq_window.mark_seen(ev.seq) {
-                        let should_inject = match ev.kind {
-                            InputKind::KeyDown => {
-                                guard.key_state.on_key_down(ev.code as u8, rx_us).is_some()
-                            }
-                            InputKind::KeyUp => {
-                                guard.key_state.on_key_up(ev.code as u8, rx_us).is_some()
-                            }
-                            InputKind::MouseButton => guard
-                                .key_state
-                                .on_button(ev.code as u8, ev.val_a != 0, rx_us)
-                                .is_some(),
-                            _ => true,
-                        };
-                        if should_inject && guard.injector.inject(&ev).is_ok() {
-                            let inject_us = now_monotonic_us();
-                            ctrl_stats.injected_events.fetch_add(1, Ordering::Release);
-                            if ev.seq > 0 {
-                                ctrl_input_seq.fetch_max(ev.seq, Ordering::Release);
-                                if let Ok(mut woken_seq) = ctrl_input_wake.0.lock()
-                                    && ev.seq > *woken_seq
-                                {
-                                    *woken_seq = ev.seq;
-                                    ctrl_input_wake.1.notify_one();
-                                }
-                            }
-                            if let Some(ref tele) = ctrl_tele {
-                                record_host_input_trace(
-                                    tele,
-                                    ctrl_flight_prod.as_mut(),
-                                    &ev,
-                                    ev.code,
-                                    rx_us,
-                                    inject_us,
-                                );
-                            }
-                        }
-                    }
-                }
+                PinnedControlDatagramOutcome::ClockProbe
+                | PinnedControlDatagramOutcome::Sync
+                | PinnedControlDatagramOutcome::KeyStateSnapshot { .. }
+                | PinnedControlDatagramOutcome::InputEvent { .. }
+                | PinnedControlDatagramOutcome::Ignored => {}
             }
         }
-        // Explicitly drop `input_guard` (its Drop impl unconditionally calls `release_all`).
-        drop(input_guard);
+        // Explicitly drop `input_processor` (drops its `InputInjectorGuard`, which runs bounded
+        // teardown `release_all` retries).
+        drop(input_processor);
     });
 
     // Both legs have already authenticated. Only now consume the optional

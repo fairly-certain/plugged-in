@@ -33,7 +33,10 @@ pub use identity::{
     TrustAuthority, is_valid_sha256_hex,
 };
 pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow, TransitionOrder};
-pub use key_state::{KeyTransition, PressedKeys, ReceiverKeyState};
+pub use key_state::{
+    KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KEY_STATE_SNAPSHOT_WIRE_LEN, KeyStateSnapshot, KeyTransition,
+    MAGIC_PIKS, PressedKeys, ReceiverKeyState, ReleaseResult,
+};
 pub use mobile::{
     DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, MobileNetworkAction, MobileNetworkKind,
     MobileNetworkStateMachine, MobileNetworkTransition,

@@ -17,8 +17,9 @@ use plugged_in_platform::{
     PowerCoordinator, PowerEvent, PowerListenerGuard, SleepAck, TrafficClass,
 };
 use plugged_in_protocol::{
-    CandidateAddr, CandidateKind, ControlMessage, InputEvent, InputKind, PinScheme,
-    ScreenDialDirection, ScreenPermission, ViewerSessionGrant, is_valid_session_binding_token,
+    CandidateAddr, CandidateKind, ControlMessage, InputEvent, InputKind,
+    KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KeyStateSnapshot, PinScheme, PressedKeys, ScreenDialDirection,
+    ScreenPermission, ViewerSessionGrant, is_valid_session_binding_token,
 };
 use plugged_in_transport::{
     LateArmedPinHandle, NodeId, PathKind, QuicPeer, RebindCoordinator, RebindEvent, SessionRole,
@@ -625,12 +626,234 @@ impl Drop for PinnedViewerShutdownGuard {
     }
 }
 
+/// Cadence for periodic viewer -> host `PIKS` key-state snapshots while any key/button is held
+/// (keeps legitimate long holds alive past the host's 750 ms input-only deadman timeout).
+const PINNED_KEY_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
+/// Number of 200 ms heartbeat ticks (1.2 s total) to keep emitting empty `PIKS` snapshots after
+/// transitioning to zero held keys/buttons so losing the initial 2x release burst + 2x empty
+/// `PIKS` burst heals on the next heartbeat.
+const PINNED_EMPTY_SNAPSHOT_TAIL_TICKS: u8 = 6;
+
+#[inline]
+const fn viewer_seq_is_strictly_newer(candidate: u64, baseline: u64) -> bool {
+    candidate != 0 && (baseline == 0 || (candidate.wrapping_sub(baseline) as i64) > 0)
+}
+
+#[inline]
+const fn is_discrete_input_kind(kind: InputKind) -> bool {
+    matches!(
+        kind,
+        InputKind::KeyDown | InputKind::KeyUp | InputKind::MouseButton | InputKind::ReleaseAll
+    )
+}
+
+fn encode_pinned_key_state_snapshot(snapshot: &KeyStateSnapshot) -> Bytes {
+    let mut wire = [0u8; KEY_STATE_SNAPSHOT_DATAGRAM_LEN];
+    snapshot.encode_datagram(&mut wire);
+    Bytes::copy_from_slice(&wire)
+}
+
+fn send_pinned_key_state_snapshot<S: TransportSession>(
+    session: &S,
+    snapshot: &KeyStateSnapshot,
+    copies: usize,
+) {
+    let pkt = encode_pinned_key_state_snapshot(snapshot);
+    for _ in 0..copies {
+        let _ = session.send_raw_datagram(pkt.clone());
+    }
+}
+
+/// Outcome of folding one viewer-originated discrete input event into [`ViewerKeyTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscreteRecordOutcome {
+    /// Event sequence is stale (`seq <= last_seq` in wrapping serial order) and must be dropped
+    /// without mutating tracker state or transmitting on the wire.
+    RejectedStale,
+    /// Event was accepted; carries an immediate `PIKS` snapshot to transmit on releases.
+    Accepted(Option<KeyStateSnapshot>),
+}
+
+/// Viewer-side authoritative pressed-key/button tracker driving `PIKS` snapshots across both the
+/// direct fast-path and the viewer event loop.
+///
+/// Tracks per-key and per-button sequence numbers independently so concurrent events for different
+/// keys (e.g. `A-down(1)`, `B-down(3)`, `A-up(2)`) never drop `A-up(2)`, while still rejecting
+/// out-of-order events for the same key or button (`A-down(1)` after `A-up(2)`).
+#[derive(Debug)]
+struct ViewerKeyTracker {
+    held_keys: PressedKeys,
+    held_buttons: u16,
+    last_seq: u64,
+    last_key_seq: Box<[u64]>,
+    last_button_seq: [u64; 16],
+    last_release_all_seq: u64,
+    /// Bounded empty-state heartbeat tail (6 x 200 ms = 1.2 s) emitted after releasing to 0 held
+    /// inputs so losing the initial release + 2x empty `PIKS` burst heals on the next heartbeat.
+    empty_tail_ticks_remaining: u8,
+}
+
+impl Default for ViewerKeyTracker {
+    fn default() -> Self {
+        Self {
+            held_keys: PressedKeys::default(),
+            held_buttons: 0,
+            last_seq: 0,
+            last_key_seq: vec![0; 256].into_boxed_slice(),
+            last_button_seq: [0; 16],
+            last_release_all_seq: 0,
+            empty_tail_ticks_remaining: 0,
+        }
+    }
+}
+
+impl ViewerKeyTracker {
+    fn current_snapshot(&self) -> Option<KeyStateSnapshot> {
+        (self.last_seq != 0).then_some(KeyStateSnapshot::new(
+            self.last_seq,
+            self.held_keys,
+            self.held_buttons,
+        ))
+    }
+
+    fn note_global_seq(&mut self, seq: u64) {
+        if seq != 0 && (self.last_seq == 0 || viewer_seq_is_strictly_newer(seq, self.last_seq)) {
+            self.last_seq = seq;
+        }
+    }
+
+    /// Fold one viewer-originated `InputEvent`, rejecting stale per-key/per-button sequences
+    /// and returning an immediate authoritative snapshot whenever a release occurs.
+    fn record_event(&mut self, ev: &InputEvent) -> DiscreteRecordOutcome {
+        match ev.kind {
+            InputKind::KeyDown => {
+                if let Ok(hid) = u8::try_from(ev.code) {
+                    let idx = usize::from(hid);
+                    if ev.seq != 0 {
+                        let prev = self.last_key_seq[idx];
+                        if prev != 0 && !viewer_seq_is_strictly_newer(ev.seq, prev) {
+                            return DiscreteRecordOutcome::RejectedStale;
+                        }
+                        if self.last_release_all_seq != 0
+                            && !viewer_seq_is_strictly_newer(ev.seq, self.last_release_all_seq)
+                        {
+                            return DiscreteRecordOutcome::RejectedStale;
+                        }
+                        self.last_key_seq[idx] = ev.seq;
+                        self.note_global_seq(ev.seq);
+                    }
+                    self.held_keys.insert(hid);
+                } else {
+                    self.note_global_seq(ev.seq);
+                }
+                self.empty_tail_ticks_remaining = 0;
+                DiscreteRecordOutcome::Accepted(None)
+            }
+            InputKind::KeyUp => {
+                if let Ok(hid) = u8::try_from(ev.code) {
+                    let idx = usize::from(hid);
+                    if ev.seq != 0 {
+                        let prev = self.last_key_seq[idx];
+                        if prev != 0 && !viewer_seq_is_strictly_newer(ev.seq, prev) {
+                            return DiscreteRecordOutcome::RejectedStale;
+                        }
+                        if self.last_release_all_seq != 0
+                            && !viewer_seq_is_strictly_newer(ev.seq, self.last_release_all_seq)
+                        {
+                            return DiscreteRecordOutcome::RejectedStale;
+                        }
+                        self.last_key_seq[idx] = ev.seq;
+                        self.note_global_seq(ev.seq);
+                    }
+                    self.held_keys.remove(hid);
+                } else {
+                    self.note_global_seq(ev.seq);
+                }
+                if self.held_keys.is_empty() && self.held_buttons == 0 {
+                    self.empty_tail_ticks_remaining = PINNED_EMPTY_SNAPSHOT_TAIL_TICKS;
+                }
+                DiscreteRecordOutcome::Accepted(self.current_snapshot())
+            }
+            InputKind::MouseButton => {
+                if ev.code < 16 {
+                    let idx = usize::from(ev.code);
+                    if ev.seq != 0 {
+                        let prev = self.last_button_seq[idx];
+                        if prev != 0 && !viewer_seq_is_strictly_newer(ev.seq, prev) {
+                            return DiscreteRecordOutcome::RejectedStale;
+                        }
+                        if self.last_release_all_seq != 0
+                            && !viewer_seq_is_strictly_newer(ev.seq, self.last_release_all_seq)
+                        {
+                            return DiscreteRecordOutcome::RejectedStale;
+                        }
+                        self.last_button_seq[idx] = ev.seq;
+                        self.note_global_seq(ev.seq);
+                    }
+                    let mask = 1u16 << ev.code;
+                    if ev.val_a != 0 {
+                        self.held_buttons |= mask;
+                        self.empty_tail_ticks_remaining = 0;
+                        return DiscreteRecordOutcome::Accepted(None);
+                    }
+                    self.held_buttons &= !mask;
+                    if self.held_keys.is_empty() && self.held_buttons == 0 {
+                        self.empty_tail_ticks_remaining = PINNED_EMPTY_SNAPSHOT_TAIL_TICKS;
+                    }
+                    return DiscreteRecordOutcome::Accepted(self.current_snapshot());
+                }
+                self.note_global_seq(ev.seq);
+                DiscreteRecordOutcome::Accepted(None)
+            }
+            InputKind::ReleaseAll => {
+                if ev.seq != 0 {
+                    if self.last_release_all_seq != 0
+                        && !viewer_seq_is_strictly_newer(ev.seq, self.last_release_all_seq)
+                    {
+                        return DiscreteRecordOutcome::RejectedStale;
+                    }
+                    self.last_release_all_seq = ev.seq;
+                    self.note_global_seq(ev.seq);
+                }
+                self.held_keys.clear();
+                self.held_buttons = 0;
+                self.empty_tail_ticks_remaining = PINNED_EMPTY_SNAPSHOT_TAIL_TICKS;
+                DiscreteRecordOutcome::Accepted(self.current_snapshot())
+            }
+            _ => DiscreteRecordOutcome::Accepted(None),
+        }
+    }
+
+    /// Record an unsequenced `ReleaseAll` without consuming the caller's next sequence number,
+    /// emitting an immediate empty `PIKS` snapshot at `last_seq` and arming the bounded empty tail.
+    fn record_release_all(&mut self) -> Option<KeyStateSnapshot> {
+        self.held_keys.clear();
+        self.held_buttons = 0;
+        self.empty_tail_ticks_remaining = PINNED_EMPTY_SNAPSHOT_TAIL_TICKS;
+        self.current_snapshot()
+    }
+
+    /// Return a periodic heartbeat snapshot while at least one key/button is held, OR for the
+    /// bounded empty-state tail window immediately after transitioning to zero held inputs.
+    fn periodic_snapshot(&mut self) -> Option<KeyStateSnapshot> {
+        if !self.held_keys.is_empty() || self.held_buttons != 0 {
+            return self.current_snapshot();
+        }
+        if self.empty_tail_ticks_remaining > 0 {
+            self.empty_tail_ticks_remaining -= 1;
+            return self.current_snapshot();
+        }
+        None
+    }
+}
+
 struct DirectInputState {
     control: OnceLock<LegSession>,
     /// `VI` media leg (carrier tier / network path telemetry source).
     media: OnceLock<LegSession>,
     active: AtomicBool,
     telemetry: std::sync::Weak<TelemetryHub>,
+    key_tracker: Mutex<ViewerKeyTracker>,
 }
 
 impl DirectInputState {
@@ -640,7 +863,63 @@ impl DirectInputState {
             media: OnceLock::new(),
             active: AtomicBool::new(false),
             telemetry: Arc::downgrade(telemetry),
+            key_tracker: Mutex::new(ViewerKeyTracker::default()),
         }
+    }
+
+    /// Transmit one input event on `control`.
+    ///
+    /// High-rate pointer motion and scroll stay completely lock-free. Discrete key/button/release
+    /// events hold `key_tracker` across sequence validation, state update, and wire transmission
+    /// so concurrent callers can never interleave `Down(1)` after `Up(2)` or emit stale `PIKS`.
+    fn send_input_on<S: TransportSession>(&self, control: &S, ev: &InputEvent) -> bool {
+        if !is_discrete_input_kind(ev.kind) {
+            send_pinned_input_datagram(control, ev);
+            return true;
+        }
+        let mut tracker = self
+            .key_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match tracker.record_event(ev) {
+            DiscreteRecordOutcome::RejectedStale => false,
+            DiscreteRecordOutcome::Accepted(snapshot) => {
+                send_pinned_input_datagram(control, ev);
+                if let Some(snapshot) = snapshot {
+                    send_pinned_key_state_snapshot(control, &snapshot, 2);
+                }
+                true
+            }
+        }
+    }
+
+    /// Atomically advance tracker state and transmit 3x `ReleaseAll` + 2x empty `PIKS` under the
+    /// tracker lock so no concurrent discrete event or heartbeat can overtake it.
+    fn send_release_all_on<S: TransportSession>(&self, control: &S) {
+        let mut tracker = self
+            .key_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = tracker.record_release_all();
+        send_pinned_release_all(control);
+        if let Some(snapshot) = snapshot {
+            send_pinned_key_state_snapshot(control, &snapshot, 2);
+        }
+    }
+
+    /// Atomically sample and transmit a periodic `PIKS` heartbeat (held state or empty tail) under
+    /// the tracker lock so an older heartbeat can never race after a newer release.
+    fn send_periodic_snapshot_on<S: TransportSession>(
+        &self,
+        control: &S,
+    ) -> Option<KeyStateSnapshot> {
+        let mut tracker = self
+            .key_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = tracker.periodic_snapshot()?;
+        send_pinned_key_state_snapshot(control, &snapshot, 1);
+        Some(snapshot)
     }
 
     fn publish_legs(&self, control: LegSession, media: LegSession) {
@@ -683,7 +962,9 @@ impl DirectInputState {
             return false;
         }
         let tx_us = now_monotonic_us();
-        send_pinned_input_datagram(control, ev);
+        if !self.send_input_on(control, ev) {
+            return true;
+        }
         if let Some(tele) = self.telemetry.upgrade() {
             let rec = telemetry::FlightRecord::input_trace(
                 tx_us,
@@ -714,7 +995,7 @@ impl DirectInputState {
             return false;
         }
         let tx_us = now_monotonic_us();
-        send_pinned_release_all(control);
+        self.send_release_all_on(control);
         if let Some(tele) = self.telemetry.upgrade() {
             let ev = InputEvent::new(0, tx_us, InputKind::ReleaseAll, 0, 0, 0);
             let rec = telemetry::FlightRecord::input_trace(
@@ -884,6 +1165,7 @@ pub fn spawn_pinned_viewer(
 
     let join_handle = match std::thread::Builder::new()
         .name("plugged-in-pinned-viewer".into())
+        .stack_size(4 * 1024 * 1024)
         .spawn(move || {
             let _latency_guard = LatencyCriticalGuard::acquire();
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -895,13 +1177,13 @@ pub fn spawn_pinned_viewer(
                 host.on_notice("error: failed to start Tokio runtime for pinned viewer".into());
                 return;
             };
-            rt.block_on(run_pinned_viewer(
+            rt.block_on(Box::pin(run_pinned_viewer(
                 cfg,
                 host,
                 cmd_rx,
                 shared_telemetry,
                 direct_input_bg,
-            ));
+            )));
         }) {
         Ok(handle) => Some(handle),
         Err(e) => {
@@ -1040,8 +1322,14 @@ async fn establish_legs(cfg: &PinnedViewerConfig) -> Result<EstablishedLegs, Str
             };
             #[cfg(feature = "iroh-wan")]
             if let Some(block) = cfg.iroh.as_ref() {
-                return establish_three_tier(cfg, block, control_peer, media_peer, &scope_ids)
-                    .await;
+                return Box::pin(establish_three_tier(
+                    cfg,
+                    block,
+                    control_peer,
+                    media_peer,
+                    &scope_ids,
+                ))
+                .await;
             }
             // Both QUIC connections race independently. Do not serialise media
             // behind control or let one leg consume the other's early data.
@@ -1158,14 +1446,16 @@ fn record_viewer_input_trace(
     telemetry.emit_record_if_tracing(rec);
 }
 
-/// Send the redundant `ReleaseAll` burst on `VO` and record its `InputTrace`.
+/// Send the redundant `ReleaseAll` burst (plus 2x authoritative `PIKS` snapshot) on `VO` and
+/// record its `InputTrace`.
 fn release_all_traced(
     control: &LegSession,
+    direct_input: &DirectInputState,
     telemetry: &TelemetryHub,
     prod: &mut telemetry::FlightRecorderProducer,
 ) {
     let tx_us = now_monotonic_us();
-    send_pinned_release_all(control);
+    direct_input.send_release_all_on(control);
     let ev = InputEvent::new(0, tx_us, InputKind::ReleaseAll, 0, 0, 0);
     record_viewer_input_trace(telemetry, prod, &ev, 0, tx_us);
 }
@@ -1874,8 +2164,7 @@ async fn run_pinned_viewer(
     );
 
     let setup = {
-        let setup_fut = establish_legs(&cfg);
-        tokio::pin!(setup_fut);
+        let mut setup_fut = Box::pin(establish_legs(&cfg));
         loop {
             tokio::select! {
                 biased;
@@ -1985,6 +2274,8 @@ async fn run_pinned_viewer(
     let mut last_hud = Instant::now();
     let mut hud_tick = tokio::time::interval(Duration::from_millis(250));
     let mut ack_tick = tokio::time::interval(Duration::from_millis(50));
+    let mut key_snapshot_tick = tokio::time::interval(PINNED_KEY_SNAPSHOT_INTERVAL);
+    key_snapshot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Fast bounded startup `CLKP` retry (15 ms, max 20 attempts) so a lost or bind-raced initial
     // probe never stalls TTFF for a full 250 ms `hud_tick` interval; disarms on first `CLKR`.
     let mut startup_clkp_tick = tokio::time::interval_at(
@@ -2012,13 +2303,20 @@ async fn run_pinned_viewer(
                 Some(PinnedViewerCommand::ForwardInput(ev)) => {
                     if allow_input {
                         let tx_us = now_monotonic_us();
-                        send_pinned_input_datagram(&control, &ev);
-                        record_viewer_input_trace(&telemetry, &mut flight_prod, &ev, ev.code, tx_us);
+                        if direct_input.send_input_on(&control, &ev) {
+                            record_viewer_input_trace(
+                                &telemetry,
+                                &mut flight_prod,
+                                &ev,
+                                ev.code,
+                                tx_us,
+                            );
+                        }
                     }
                 }
                 Some(PinnedViewerCommand::ReleaseAllNow) => {
                     if allow_input {
-                        release_all_traced(&control, &telemetry, &mut flight_prod);
+                        release_all_traced(&control, &direct_input, &telemetry, &mut flight_prod);
                     }
                 }
                 Some(PinnedViewerCommand::NetworkChange(kind, network_id)) => {
@@ -2062,7 +2360,7 @@ async fn run_pinned_viewer(
                 }
                 Some(PinnedViewerCommand::Shutdown) | None => {
                     if allow_input {
-                        release_all_traced(&control, &telemetry, &mut flight_prod);
+                        release_all_traced(&control, &direct_input, &telemetry, &mut flight_prod);
                         sent_release_on_exit = true;
                     }
                     break;
@@ -2071,11 +2369,14 @@ async fn run_pinned_viewer(
             // System sleep, step 1: ungated `ReleaseAll` before anything else is torn down.
             ack = sleep_listener.next_will_sleep() => {
                 if allow_input {
-                    release_all_traced(&control, &telemetry, &mut flight_prod);
+                    release_all_traced(&control, &direct_input, &telemetry, &mut flight_prod);
                     sent_release_on_exit = true;
                 }
                 sleep_ack = Some(ack);
                 break;
+            }
+            _ = key_snapshot_tick.tick(), if allow_input => {
+                let _ = direct_input.send_periodic_snapshot_on(&control);
             }
             _ = startup_clkp_tick.tick(), if !startup_clkr_seen && decode_stats.frames_rendered.load(Ordering::Acquire) == 0 && startup_clkp_retries < 20 => {
                 startup_clkp_retries = startup_clkp_retries.saturating_add(1);
@@ -2411,7 +2712,7 @@ async fn run_pinned_viewer(
     // Step 1 (either leg closing, Shutdown, or system sleep): redundant ReleaseAll on `VO`
     // (interactive only).
     if allow_input && !sent_release_on_exit && !control.is_closed() {
-        release_all_traced(&control, &telemetry, &mut flight_prod);
+        release_all_traced(&control, &direct_input, &telemetry, &mut flight_prod);
     }
     telemetry.drain_producers();
     // Step 2: cancel the bulk receiver, flush briefly, and close BOTH legs so
@@ -2611,6 +2912,188 @@ mod tests {
                 "{direction:?}: {err}"
             );
             cfg.transport.close();
+        }
+    }
+
+    #[test]
+    fn viewer_key_tracker_emits_periodic_while_held_and_immediate_on_release() {
+        use plugged_in_protocol::hid::{KEY_A, KEY_B};
+
+        let mut tracker = ViewerKeyTracker::default();
+        assert_eq!(tracker.periodic_snapshot(), None);
+
+        // Press KEY_A (seq 1): no immediate snapshot, periodic snapshot now active with KEY_A.
+        let down = InputEvent::new(1, 10, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
+        assert_eq!(
+            tracker.record_event(&down),
+            DiscreteRecordOutcome::Accepted(None)
+        );
+        let periodic = tracker
+            .periodic_snapshot()
+            .expect("periodic snapshot active while KEY_A held");
+        assert_eq!(periodic.seq, 1);
+        assert!(periodic.held_keys.contains(KEY_A));
+        assert_eq!(periodic.held_buttons, 0);
+
+        // Press mouse button 1 (seq 2): periodic snapshot includes both KEY_A and button 1.
+        let btn_down = InputEvent::new(2, 20, InputKind::MouseButton, 1, 1, 0);
+        assert_eq!(
+            tracker.record_event(&btn_down),
+            DiscreteRecordOutcome::Accepted(None)
+        );
+        let periodic2 = tracker.periodic_snapshot().expect("periodic snapshot");
+        assert_eq!(periodic2.seq, 2);
+        assert!(periodic2.held_keys.contains(KEY_A));
+        assert_eq!(periodic2.held_buttons, 0b10);
+
+        // Release KEY_A (seq 3): immediate snapshot emitted with KEY_A cleared and button 1 held.
+        let up = InputEvent::new(3, 30, InputKind::KeyUp, u16::from(KEY_A), 0, 0);
+        let DiscreteRecordOutcome::Accepted(Some(after_key_up)) = tracker.record_event(&up) else {
+            panic!("KeyUp must emit immediate PIKS snapshot");
+        };
+        assert_eq!(after_key_up.seq, 3);
+        assert!(!after_key_up.held_keys.contains(KEY_A));
+        assert_eq!(after_key_up.held_buttons, 0b10);
+
+        // Release mouse button 1 (seq 4): immediate empty snapshot + 6 bounded empty tail ticks.
+        let btn_up = InputEvent::new(4, 40, InputKind::MouseButton, 1, 0, 0);
+        let DiscreteRecordOutcome::Accepted(Some(after_btn_up)) = tracker.record_event(&btn_up)
+        else {
+            panic!("ButtonUp must emit immediate PIKS snapshot");
+        };
+        assert_eq!(after_btn_up.seq, 4);
+        assert!(!after_btn_up.has_held_inputs());
+        for tick in 0..PINNED_EMPTY_SNAPSHOT_TAIL_TICKS {
+            let tail = tracker
+                .periodic_snapshot()
+                .unwrap_or_else(|| panic!("expected empty PIKS tail tick {tick}"));
+            assert_eq!(tail.seq, 4);
+            assert!(!tail.has_held_inputs());
+        }
+        assert_eq!(
+            tracker.periodic_snapshot(),
+            None,
+            "empty PIKS tail must stop after bounded window"
+        );
+
+        // Press KEY_A (seq 5) then unsequenced ReleaseAll (seq 0): keeps last_seq at 5 so
+        // genuine caller KeyDown(6) is NOT rejected, emits empty PIKS(5) + 6 empty tail ticks.
+        let down2 = InputEvent::new(5, 50, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
+        assert_eq!(
+            tracker.record_event(&down2),
+            DiscreteRecordOutcome::Accepted(None)
+        );
+        let after_release_all = tracker
+            .record_release_all()
+            .expect("ReleaseAll after sequenced press must emit immediate PIKS snapshot");
+        assert_eq!(after_release_all.seq, 5);
+        assert!(!after_release_all.has_held_inputs());
+        for tick in 0..PINNED_EMPTY_SNAPSHOT_TAIL_TICKS {
+            let tail = tracker
+                .periodic_snapshot()
+                .unwrap_or_else(|| panic!("expected ReleaseAll empty tail tick {tick}"));
+            assert_eq!(tail.seq, 5);
+            assert!(!tail.has_held_inputs());
+        }
+        assert_eq!(tracker.periodic_snapshot(), None);
+
+        // Next genuine caller event KeyDown(6, KEY_A) MUST be accepted cleanly.
+        let next_down = InputEvent::new(6, 60, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
+        assert_eq!(
+            tracker.record_event(&next_down),
+            DiscreteRecordOutcome::Accepted(None),
+            "unsequenced ReleaseAll must not consume caller sequence 6"
+        );
+        assert!(tracker.held_keys.contains(KEY_A));
+
+        // Cross-key concurrency: A-down(1), B-down(3), then A-up(2) MUST accept A-up(2)!
+        let mut cross = ViewerKeyTracker::default();
+        let a_down_1 = InputEvent::new(1, 10, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
+        let b_down_3 = InputEvent::new(3, 30, InputKind::KeyDown, u16::from(KEY_B), 1, 0);
+        let a_up_2 = InputEvent::new(2, 20, InputKind::KeyUp, u16::from(KEY_A), 0, 0);
+        assert_eq!(
+            cross.record_event(&a_down_1),
+            DiscreteRecordOutcome::Accepted(None)
+        );
+        assert_eq!(
+            cross.record_event(&b_down_3),
+            DiscreteRecordOutcome::Accepted(None)
+        );
+        let DiscreteRecordOutcome::Accepted(Some(after_a_up)) = cross.record_event(&a_up_2) else {
+            panic!("concurrent A-up(2) after B-down(3) must be accepted");
+        };
+        assert!(!cross.held_keys.contains(KEY_A));
+        assert!(cross.held_keys.contains(KEY_B));
+        assert_eq!(after_a_up.seq, 3);
+        assert!(!after_a_up.held_keys.contains(KEY_A));
+        assert!(after_a_up.held_keys.contains(KEY_B));
+    }
+
+    #[tokio::test]
+    async fn viewer_serialized_discrete_sender_rejects_stale_down1_after_up2() {
+        use plugged_in_protocol::hid::KEY_A;
+        use plugged_in_transport::{NetProfile, SimSession};
+
+        let tele = Arc::new(TelemetryHub::in_memory());
+        let direct = Arc::new(DirectInputState::new(&tele));
+        let (viewer_sim, host_sim) = SimSession::pair(NetProfile::LAN_CLEAN, 0xF06_B004);
+
+        let down_1 = InputEvent::new(1, 10, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
+        let up_2 = InputEvent::new(2, 20, InputKind::KeyUp, u16::from(KEY_A), 0, 0);
+
+        // Reproduce concurrent Sender A (`Down(1)`) paused before entering the tracker while
+        // Sender B (`Up(2)`) completes first, then Sender A resumes with `Down(1)`.
+        let d_b = Arc::clone(&direct);
+        let sim_b = viewer_sim.clone();
+        let b_accepted = std::thread::spawn(move || d_b.send_input_on(&sim_b, &up_2))
+            .join()
+            .expect("sender B join");
+        assert!(b_accepted, "newer Up(2) must be accepted and transmitted");
+
+        let d_a = Arc::clone(&direct);
+        let sim_a = viewer_sim.clone();
+        let a_accepted = std::thread::spawn(move || d_a.send_input_on(&sim_a, &down_1))
+            .join()
+            .expect("sender A join");
+        assert!(
+            !a_accepted,
+            "stale Down(1) arriving after Up(2) must be rejected without mutating tracker"
+        );
+
+        // Verify the tracker has 0 held keys and the periodic heartbeat emits empty PIKS(2),
+        // never a resurrected {KEY_A} hold.
+        {
+            let guard = direct.key_tracker.lock().expect("tracker lock");
+            assert!(guard.held_keys.is_empty());
+            assert_eq!(guard.held_buttons, 0);
+            assert_eq!(guard.last_seq, 2);
+        }
+        let heartbeat = direct
+            .send_periodic_snapshot_on(&viewer_sim)
+            .expect("empty tail heartbeat active after Up(2)");
+        assert_eq!(heartbeat.seq, 2);
+        assert!(!heartbeat.has_held_inputs());
+
+        // Drain all datagrams sent on `viewer_sim`: ONLY Up(2) (2 copies) + empty PIKS(2)
+        // (2 immediate + 1 periodic) = 5 datagrams, NEVER Down(1)!
+        let mut received = Vec::new();
+        while let Ok(Ok(d)) =
+            tokio::time::timeout(Duration::from_millis(20), host_sim.recv_raw_datagram()).await
+        {
+            received.push(d);
+        }
+        assert_eq!(received.len(), 5);
+        for d in &received {
+            if d.len() == super::super::PINNED_INPUT_WIRE_LEN && d[0..4] == super::super::MAGIC_PIIN
+            {
+                let ev = InputEvent::decode(&d[4..]).expect("decode PIIN");
+                assert_eq!(ev.kind, InputKind::KeyUp);
+                assert_eq!(ev.seq, 2);
+            } else {
+                let snap = KeyStateSnapshot::decode_datagram(d).expect("decode PIKS");
+                assert_eq!(snap.seq, 2);
+                assert!(!snap.has_held_inputs());
+            }
         }
     }
 }
