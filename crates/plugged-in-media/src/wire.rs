@@ -974,14 +974,15 @@ impl FrameReassembler {
         // Infer uniform slot length ONLY from a guaranteed full-size slice:
         // - single-slice frame -> exact `frame_byte_len`
         // - any non-final data slice (`slice_idx < data_slices - 1`)
-        // - any non-final parity group (`parity_idx + 1 < fec_slices`) — NEVER the tail parity
-        //   slice, which may cover only a short 1-byte final data slice!
+        // - any non-final parity group, or the only parity group of a multi-slice
+        //   frame. That group includes slice zero, so its XOR is full width even
+        //   when the first of two data slices is lost. A separate tail group
+        //   may cover just one short slice and cannot establish the width.
         let inferred_slot_len = if hdr.data_slices == 1 {
             hdr.frame_byte_len as usize
         } else if (!hdr.is_parity() && hdr.slice_idx < hdr.data_slices - 1)
             || (hdr.is_parity()
-                && hdr.fec_slices > 1
-                && (hdr.slice_idx - hdr.data_slices) + 1 < hdr.fec_slices)
+                && (hdr.fec_slices == 1 || (hdr.slice_idx - hdr.data_slices) + 1 < hdr.fec_slices))
         {
             payload.len()
         } else {
@@ -1183,6 +1184,44 @@ mod tests {
         assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
         assert_eq!(recovered.param_sets, frame.param_sets);
         assert_eq!(reasm.stats().frames_fec_recovered, 1);
+    }
+
+    #[test]
+    fn wan_parity_preserves_reference_chain_after_one_lost_datagram() {
+        // Include the single-packet P frames seen on a remote desktop, two-packet
+        // frames with a short tail, and a final parity group with just one slice.
+        for size in [758, 1500, 18_600] {
+            for group in [8, 16] {
+                let config = SliceConfig {
+                    fec_group_size: group,
+                };
+                let frame = sample_frame(2, size, false);
+                let packets = slice_encoded_frame(&frame, 1200, config);
+                for lost in 0..packets.len() {
+                    for reverse in [false, true] {
+                        let mut rx = FrameReassembler::default();
+                        let anchor = slice_encoded_frame(&sample_frame(1, 200, true), 1200, config);
+                        assert!(rx.push_datagram(&anchor[0]).unwrap().is_some());
+                        let mut output = None;
+                        for i in 0..packets.len() {
+                            let index = if reverse { packets.len() - 1 - i } else { i };
+                            if index != lost
+                                && let Some(decoded) = rx.push_datagram(&packets[index]).unwrap()
+                            {
+                                assert!(output.replace(decoded).is_none());
+                            }
+                        }
+                        let recovered = output.unwrap_or_else(|| {
+                            panic!("size={size}, group={group}, lost={lost}, reverse={reverse}")
+                        });
+                        assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
+                        let next = slice_encoded_frame(&sample_frame(3, 200, false), 1200, config);
+                        assert_eq!(rx.push_datagram(&next[0]).unwrap().unwrap().frame_id, 3);
+                        assert!(!rx.needs_keyframe());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
