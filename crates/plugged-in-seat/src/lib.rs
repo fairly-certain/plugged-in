@@ -13,6 +13,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod sound;
+
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
@@ -49,7 +52,6 @@ use plugged_in_session::{
     BindLegRole, HostSourceMode, PinnedHostConfig, PinnedHostStats, PinnedViewerTransport,
     PrestartedMonitorCapture, SingleUseBindSlot, VtDataRateLimitsMode, accept_pinned_leg,
     dial_pinned_leg_with_scope_ids, generate_session_binding_token,
-    run_pinned_host_streamer_prestarted,
 };
 use plugged_in_session::{
     LegPair, RelayClampGovernor, SessionFlightRecorder, StressController, WaterfallSnapshot,
@@ -1955,6 +1957,8 @@ impl SeatService {
             .local_addr()
             .map_or_else(|_| bind_addr.to_string(), |a| a.to_string());
 
+        #[cfg(target_os = "linux")]
+        let sound_binding = offer.session_binding_token.clone();
         let host_source = if self.options.capture_os {
             HostSourceMode::from_wire_str(source_mode)
         } else {
@@ -2023,35 +2027,39 @@ impl SeatService {
                     Some(control_session.remote_addr());
                 conn_task.store(true, Ordering::Release);
                 let custom_injector = injector_factory.as_ref().map(|make| make());
-                let res = run_pinned_host_streamer_prestarted(
-                    PinnedHostConfig {
-                        control_session: control_session.clone(),
-                        media_session: media_session.clone(),
-                        source: host_source,
-                        permissions: granted_permissions,
-                        seat_lease: Some(Arc::clone(&host_lease)),
-                        use_noop_injector,
-                        custom_injector,
-                        telemetry: Some(flight_task.hub()),
-                        shutdown: shutdown_rx.clone(),
-                        stats: Arc::clone(&stats_task),
-                        power: power_task,
-                        physical_wake_policy,
-                        network: network_task,
-                        control_peer: Some(control_handle),
-                        media_peer: Some(media_handle),
-                        cursor_owner: None,
-                        cursor_sampler: None,
-                        bulk_pressure_feed: None,
-                        bulk_workload: None,
-                        target_bitrate_kbps: None,
-                        high_entropy_synthetic: false,
-                        vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
-                        receiver_video_capability: None,
-                        diagnostics_stress,
-                        relay_clamp: Some(relay_clamp),
-                        iroh_rig,
-                    },
+                let config = PinnedHostConfig {
+                    control_session: control_session.clone(),
+                    media_session: media_session.clone(),
+                    source: host_source,
+                    permissions: granted_permissions,
+                    seat_lease: Some(Arc::clone(&host_lease)),
+                    use_noop_injector,
+                    custom_injector,
+                    telemetry: Some(flight_task.hub()),
+                    shutdown: shutdown_rx.clone(),
+                    stats: Arc::clone(&stats_task),
+                    power: power_task,
+                    physical_wake_policy,
+                    network: network_task,
+                    control_peer: Some(control_handle),
+                    media_peer: Some(media_handle),
+                    cursor_owner: None,
+                    cursor_sampler: None,
+                    bulk_pressure_feed: None,
+                    bulk_workload: None,
+                    target_bitrate_kbps: None,
+                    high_entropy_synthetic: false,
+                    vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
+                    receiver_video_capability: None,
+                    diagnostics_stress,
+                    relay_clamp: Some(relay_clamp),
+                    iroh_rig,
+                };
+                #[cfg(target_os = "linux")]
+                let res = sound::run(config, prestarted_capture, &sound_binding).await;
+                #[cfg(not(target_os = "linux"))]
+                let res = plugged_in_session::run_pinned_host_streamer_prestarted(
+                    config,
                     prestarted_capture,
                 )
                 .await;
