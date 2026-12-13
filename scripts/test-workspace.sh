@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The hosted Linux VM has no VA-API render node. Run the real encoder
-# loopbacks on Apple silicon and all other tests (including patchbay) on Linux.
+# loopbacks on Apple silicon and the frozen-source VA-API test on a Linux GPU.
 set -euo pipefail
 
 # Debug builds of the seat negotiation future exceed libtest's 2 MiB stack.
@@ -56,6 +56,12 @@ run_video() {
 case "${PI_TEST_GROUP:-all}" in
   linux)
     filters=()
+    # This test renders custom NV12 frames via the Linux-only benchmark hook.
+    # Keep it in the Linux suite wherever a render device is present.
+    if [[ ! -e /dev/dri/renderD128 ]]; then
+      echo "Skipping relay_lift_refreshes_an_unchanged_source: no /dev/dri/renderD128 (requires Linux VA-API)." >&2
+      filters+=(--skip relay_lift_refreshes_an_unchanged_source)
+    fi
     for test_name in "${loopbacks[@]}" "${seat_video[@]}" "${session_video[@]}" "${recovery_video[@]}" "${tier_video[@]}"; do filters+=(--skip "$test_name"); done
     cargo test --workspace "$@" -- "${filters[@]}"
     ;;
