@@ -3,13 +3,13 @@
 //!
 //! Viewer dial schedule:
 //! - Tier 1 at `t = 0 ms` (when `DirectLan` candidates exist);
-//! - Tier 2 at `t = +120 ms` (or `0 ms` when Tier 1 is empty);
+//! - Tier 2 at `t = +30 ms` (`+15 ms` on an IPv4 `/24` mismatch, or `0 ms` when Tier 1 is empty);
 //! - Tier 3 at `t = +250 ms` (or `0 ms` when Tiers 1 & 2 are empty).
 //!
 //! Tiers 1 and 2 run inside the existing per-leg `quinn` Happy-Eyeballs waves
 //! ([`crate::dial_pinned_leg_with_scope_ids`]); Tier 3 races them as one atomic `VO` + `VI`
 //! pair. Both sides share ONE [`SingleUseBindSlot`] per `session_binding_token`: `quinn` legs
-//! consume their own leg bit, `iroh` consumes both bits atomically
+//! verify separately then commit both bits atomically, as does `iroh`
 //! ([`SingleUseBindSlot::verify_and_consume_pair`]), so a token consumed on one tier can never
 //! be replayed on another and a session can never be split across tiers.
 
@@ -18,7 +18,7 @@ use std::time::Duration;
 use plugged_in_transport::PathKind;
 
 /// Tier 2 (`Tailscale`) headstart behind Tier 1.
-pub const TIER2_HEADSTART: Duration = Duration::from_millis(120);
+pub const TIER2_HEADSTART: Duration = Duration::from_millis(30);
 /// Tier 3 (`iroh`) headstart behind Tier 1.
 pub const TIER3_HEADSTART: Duration = Duration::from_millis(250);
 /// Tier 3 commit request (`VO`), written by the dialer on a dedicated bidirectional QUIC
@@ -38,7 +38,8 @@ pub struct ThreeTierSchedule {
     pub tier3_at: Option<Duration>,
 }
 
-/// Compute the 3-tier dial schedule from which candidate classes are present.
+/// Base schedule by candidate class. The per-leg race can halve the Tier 2
+/// delay on a /24 mismatch or advance a wave once earlier attempts fail.
 #[must_use]
 pub fn three_tier_schedule(
     has_lan: bool,
@@ -160,10 +161,12 @@ mod iroh_tier {
 
     async fn dial_iroh_pair(
         i: &IrohTierDial<'_>,
-        start_at: Duration,
+        start_at: Instant,
         deadline: Duration,
     ) -> Result<LegPair, String> {
-        tokio::time::sleep(start_at).await;
+        if start_at > Instant::now() {
+            tokio::time::sleep_until(start_at).await;
+        }
         let started = Instant::now();
         let dual = i
             .rig
@@ -195,27 +198,116 @@ mod iroh_tier {
     /// Race Tier 1/2 `quinn` against Tier 3 `iroh` on the 3-tier schedule; the first tier
     /// to establish BOTH legs wins and every losing attempt is cancelled.
     pub async fn dial_three_tier(d: ThreeTierDial<'_>) -> Result<LegPair, String> {
-        let quinn_cands: Vec<(SocketAddr, PathKind)> = d
-            .quinn
-            .as_ref()
-            .map(|q| q.control_candidates.to_vec())
-            .unwrap_or_default();
-        let schedule = schedule_for_candidates(&quinn_cands, d.iroh.is_some());
-        let tier3_at = schedule.tier3_at.unwrap_or(Duration::ZERO);
-
-        let quinn_fut = async {
-            match d.quinn.as_ref() {
-                Some(q) => dial_quinn_pair(q, d.session_id, d.token, d.deadline).await,
-                None => Err("no tier1/2 quinn candidates".to_owned()),
-            }
-        };
+        let start_at = iroh_start_at(d.quinn.as_ref());
         let iroh_fut = async {
             match d.iroh.as_ref() {
-                Some(i) => dial_iroh_pair(i, tier3_at, d.deadline).await,
+                Some(i) => dial_iroh_pair(i, start_at, d.deadline).await,
                 None => Err("no tier3 iroh grant".to_owned()),
             }
         };
-        race_first_ok(quinn_fut, iroh_fut, d.deadline).await
+        race_dials(
+            d.quinn.as_ref(),
+            iroh_fut,
+            d.session_id,
+            d.token,
+            d.deadline,
+        )
+        .await
+    }
+
+    fn iroh_start_at(quinn: Option<&QuinnTierDial<'_>>) -> Instant {
+        let candidates = quinn
+            .filter(|q| !q.media_candidates.is_empty())
+            .map_or(&[][..], |q| q.control_candidates);
+        Instant::now()
+            + schedule_for_candidates(candidates, true)
+                .tier3_at
+                .unwrap_or_default()
+    }
+
+    async fn race_dials(
+        quinn: Option<&QuinnTierDial<'_>>,
+        iroh: impl Future<Output = Result<LegPair, String>>,
+        session_id: &str,
+        token: &str,
+        deadline: Duration,
+    ) -> Result<LegPair, String> {
+        let quinn_fut = async {
+            match quinn {
+                Some(q) => dial_quinn_pair(q, session_id, token, deadline).await,
+                None => Err("no tier1/2 quinn candidates".to_owned()),
+            }
+        };
+        race_first_ok(quinn_fut, iroh, deadline).await
+    }
+
+    /// The caller validates the grant first. Only binding is speculative. Start
+    /// the headstart clock before binding, so a slow bind never adds another 250 ms.
+    pub(crate) async fn dial_with_iroh_prep(
+        quinn: Option<QuinnTierDial<'_>>,
+        prepare: impl Future<Output = Result<IrohDualRig, plugged_in_transport::TransportError>>,
+        ticket: IrohPeerTicket,
+        session_id: &str,
+        token: &str,
+        deadline: Duration,
+    ) -> Result<(LegPair, Option<IrohDualRig>), String> {
+        let start_at = iroh_start_at(quinn.as_ref());
+        // Keep ownership outside the race so that dropping the losing dial
+        // cancels a pending bind or lets us close an already bound rig.
+        let mut prepared = None;
+        let iroh = async {
+            let rig = prepared.insert(
+                prepare
+                    .await
+                    .map_err(|e| format!("tier3 iroh rig bind: {e}"))?,
+            );
+            dial_iroh_pair(&IrohTierDial { rig, ticket }, start_at, deadline).await
+        };
+        let result = race_dials(quinn.as_ref(), iroh, session_id, token, deadline).await;
+        if result.as_ref().is_ok_and(LegPair::is_iroh) {
+            return result.map(|pair| (pair, prepared));
+        }
+        if let Some(rig) = prepared {
+            rig.close().await;
+        }
+        result.map(|pair| (pair, None))
+    }
+
+    #[cfg(test)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn iroh_only_prepares_immediately_and_returns_the_live_rig() {
+        use plugged_in_transport_iroh::IrohDualRigConfig;
+
+        let sid = "scr-iroh-only-prep";
+        let token = crate::generate_session_binding_token().unwrap();
+        let slot = Arc::new(SingleUseBindSlot::new(sid, &token).unwrap());
+        let host = IrohDualRig::bind(IrohDualRigConfig::loopback_direct())
+            .await
+            .unwrap();
+        let ticket = host
+            .issue_ticket(token.clone(), now_unix_secs(), 60)
+            .unwrap();
+        let deadline = Duration::from_secs(10);
+        assert!(iroh_start_at(None) <= Instant::now());
+        let (accepted, dialed) = tokio::join!(
+            accept_iroh_tier(&host, Arc::clone(&slot), &token, None, None, deadline),
+            dial_with_iroh_prep(
+                None,
+                IrohDualRig::bind(IrohDualRigConfig::loopback_direct()),
+                ticket,
+                sid,
+                &token,
+                deadline,
+            ),
+        );
+        let host_pair = accepted.unwrap();
+        let (viewer_pair, rig) = dialed.unwrap();
+        assert!(host_pair.is_iroh() && viewer_pair.is_iroh());
+        assert!(slot.is_consumed(BindLegRole::Control) && slot.is_consumed(BindLegRole::Media));
+        let viewer = rig.expect("winning rig retained for rebind and shutdown");
+        host_pair.close();
+        viewer_pair.close();
+        tokio::join!(host.close(), viewer.close());
     }
 
     /// Acceptor side of Tier 3: accept a dual `VO` + `VI` iroh session, verify the EKM-bound
@@ -427,7 +519,7 @@ mod tests {
     fn schedule_matches_spec() {
         let s = three_tier_schedule(true, true, true);
         assert_eq!(s.tier1_at, Some(Duration::ZERO));
-        assert_eq!(s.tier2_at, Some(Duration::from_millis(120)));
+        assert_eq!(s.tier2_at, Some(Duration::from_millis(30)));
         assert_eq!(s.tier3_at, Some(Duration::from_millis(250)));
 
         let s = three_tier_schedule(false, true, true);

@@ -957,7 +957,7 @@ async fn establish_three_tier(
     } else {
         IrohRelayConfig::Custom(block.relay_urls.clone())
     };
-    let rig = IrohDualRig::bind(IrohDualRigConfig {
+    let prepare = IrohDualRig::bind(IrohDualRigConfig {
         vo_relay_config: relay.clone(),
         vi_relay_config: relay,
         media_relay_policy: MediaRelayPolicy::from_relay_fallback(
@@ -966,9 +966,7 @@ async fn establish_three_tier(
         // Sovereign relay admission (`Authorization: Bearer`), redacted in `Debug`.
         relay_auth_token: IrohRelayAuthToken::from_option(block.admission_token.as_deref()),
         ..IrohDualRigConfig::default()
-    })
-    .await
-    .map_err(|e| format!("tier3 iroh rig bind: {e}"))?;
+    });
     let quinn = (!cfg.control_candidates.is_empty() && !cfg.media_candidates.is_empty()).then(|| {
         crate::three_tier::QuinnTierDial {
             control_peer,
@@ -980,23 +978,16 @@ async fn establish_three_tier(
             local_scope_ids: scope_ids,
         }
     });
-    let pair = crate::three_tier::dial_three_tier(crate::three_tier::ThreeTierDial {
+    let (pair, iroh_rig) = crate::three_tier::dial_with_iroh_prep(
         quinn,
-        iroh: Some(crate::three_tier::IrohTierDial { rig: &rig, ticket }),
-        session_id: &cfg.session_id,
-        token: &cfg.session_binding_token,
-        deadline: PINNED_VIEWER_DIAL_DEADLINE,
-    })
-    .await;
-    let pair = match pair {
-        Ok(pair) => pair,
-        Err(e) => {
-            rig.close().await;
-            return Err(e);
-        }
-    };
+        prepare,
+        ticket,
+        &cfg.session_id,
+        &cfg.session_binding_token,
+        PINNED_VIEWER_DIAL_DEADLINE,
+    )
+    .await?;
     let carrier = pair.carrier_tier();
-    let is_iroh = pair.is_iroh();
     let (control, media) = pair.into_legs(crate::stress::StressController::global());
     let label_addr = control.remote_addr();
     Ok(EstablishedLegs {
@@ -1005,12 +996,7 @@ async fn establish_three_tier(
         label_addr,
         path: PathKind::classify_ip(label_addr.ip()),
         carrier,
-        iroh_rig: if is_iroh {
-            Some(rig)
-        } else {
-            rig.close().await;
-            None
-        },
+        iroh_rig,
     })
 }
 
@@ -1264,7 +1250,22 @@ async fn rebind_viewer_endpoints(
     host.on_notice(rebind_notice(ev, elapsed_us, &failures));
 }
 
-const MAX_DECODE_QUEUE_FRAMES: usize = 8;
+const MAX_DECODE_QUEUE_FRAMES: usize = 4;
+
+struct DecodeAdmission {
+    dropped: Vec<(u64, u32)>,
+    overflow: bool,
+}
+
+// A media loss may suppress the entire frame, leaving no decoder notification.
+// Only the rising edge bypasses pacing. Subsequent packets alone never retry.
+fn vack_interval_us(was_waiting: bool, waiting: bool, scheduled: Option<u64>) -> Option<u64> {
+    if waiting && !was_waiting {
+        Some(0)
+    } else {
+        scheduled
+    }
+}
 
 struct DecodeFrameJob {
     encoded: EncodedFrame,
@@ -1301,17 +1302,44 @@ impl DecodeQueue {
         }
     }
 
-    fn push_frame(&self, job: DecodeFrameJob) -> Result<(), (u64, u32)> {
+    fn push_frame(&self, job: DecodeFrameJob) -> DecodeAdmission {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.closed || guard.frames.len() >= MAX_DECODE_QUEUE_FRAMES {
-            return Err((job.encoded.capture_seq, job.encoded.frame_id));
+        let idr = job.encoded.is_keyframe;
+        let mut result = DecodeAdmission {
+            overflow: !guard.closed && !idr && guard.frames.len() >= MAX_DECODE_QUEUE_FRAMES,
+            dropped: Vec::new(),
+        };
+        if !guard.closed && (idr || result.overflow) {
+            // Frame zero drives RDY0. On overflow an independent IDR is still
+            // decodable, but no part of its dependent chain may survive.
+            guard.frames.retain(|queued| {
+                let frame = &queued.encoded;
+                if frame.frame_id == 0 || (!idr && frame.is_keyframe) {
+                    return true;
+                }
+                result.dropped.push((frame.capture_seq, frame.frame_id));
+                false
+            });
         }
-        guard.frames.push_back(job);
+        if guard.closed || result.overflow {
+            result
+                .dropped
+                .push((job.encoded.capture_seq, job.encoded.frame_id));
+        } else {
+            guard.frames.push_back(job);
+        }
+        // Metadata is inserted only after pop. Order defensive cleanup before
+        // the next submission under the same lock as the queue replacement.
+        for &(_, fid) in &result.dropped {
+            guard
+                .control
+                .push_back(DecodeControlMsg::DropPendingMeta(fid));
+        }
         self.cv.notify_one();
-        Ok(())
+        result
     }
 
     fn push_control(&self, msg: DecodeControlMsg) {
@@ -1943,6 +1971,8 @@ async fn run_pinned_viewer(
     let mut hud_ticks: u64 = 0;
 
     loop {
+        let was_waiting = reassembler.needs_keyframe();
+        let mut scheduled_vack = None;
         tokio::select! {
             cmd = cmd_rx.recv() => match cmd {
                 Some(PinnedViewerCommand::ForwardInput(ev)) => {
@@ -1994,21 +2024,7 @@ async fn run_pinned_viewer(
                 Some(PinnedViewerCommand::ForceKeyframe) => {
                     manual_keyframe_req = true;
                     reassembler.mark_decode_error();
-                    let _ = maybe_send_vack(
-                        &control,
-                        &reassembler,
-                        active_stream_gen,
-                        &mut manual_keyframe_req,
-                        &mut ack_seq,
-                        &mut last_vack_sent_us,
-                        decode_stats.last_decoded_frame.load(Ordering::Acquire),
-                        decode_stats.last_presented_frame.load(Ordering::Acquire),
-                        last_probe_ts_us,
-                        last_probe_rx_us,
-                        win_bytes,
-                        last_hud,
-                        0,
-                    );
+                    scheduled_vack = Some(0);
                 }
                 Some(PinnedViewerCommand::Shutdown) | None => {
                     if allow_input {
@@ -2035,26 +2051,7 @@ async fn run_pinned_viewer(
                 if decode_stats.decode_error_flag.swap(false, Ordering::AcqRel) {
                     reassembler.mark_decode_error();
                 }
-                let min_interval = if reassembler.needs_keyframe() || manual_keyframe_req {
-                    0
-                } else {
-                    45_000
-                };
-                let _ = maybe_send_vack(
-                    &control,
-                    &reassembler,
-                    active_stream_gen,
-                    &mut manual_keyframe_req,
-                    &mut ack_seq,
-                    &mut last_vack_sent_us,
-                    decode_stats.last_decoded_frame.load(Ordering::Acquire),
-                    decode_stats.last_presented_frame.load(Ordering::Acquire),
-                    last_probe_ts_us,
-                    last_probe_rx_us,
-                    win_bytes,
-                    last_hud,
-                    min_interval,
-                );
+                scheduled_vack = Some(45_000);
             }
             _ = hud_tick.tick() => {
                 let mut ping = [0u8; 12];
@@ -2151,21 +2148,7 @@ async fn run_pinned_viewer(
                 if decode_stats.decode_error_flag.swap(false, Ordering::AcqRel) {
                     reassembler.mark_decode_error();
                 }
-                let _ = maybe_send_vack(
-                    &control,
-                    &reassembler,
-                    active_stream_gen,
-                    &mut manual_keyframe_req,
-                    &mut ack_seq,
-                    &mut last_vack_sent_us,
-                    decode_stats.last_decoded_frame.load(Ordering::Acquire),
-                    decode_stats.last_presented_frame.load(Ordering::Acquire),
-                    last_probe_ts_us,
-                    last_probe_rx_us,
-                    win_bytes,
-                    last_hud,
-                    PROMPT_VACK_MIN_INTERVAL_US,
-                );
+                scheduled_vack = Some(PROMPT_VACK_MIN_INTERVAL_US);
             }
             ev = rebind.next_rebind() => {
                 // Tier 3: rebind the active `iroh` rig at once (wake / network change).
@@ -2293,42 +2276,59 @@ async fn run_pinned_viewer(
                     );
                     decode_queue.push_control(DecodeControlMsg::DropPendingMeta(drop_rec.frame_id));
                 }
-                let Ok(Some(encoded)) = reasm_res else {
-                    continue;
-                };
-                let reasm_us = now_monotonic_us();
-                last_probe_ts_us = if encoded.send_ts_us > 0 {
-                    encoded.send_ts_us
-                } else {
-                    encoded.capture_ts_us
-                };
-                last_probe_rx_us = reasm_us;
-                host.on_frame_meta(
-                    encoded.frame_id,
-                    encoded.capture_seq,
-                    encoded.source_pts_us,
-                    encoded.last_injected_input_seq,
-                );
-                if let Err((capture_seq, frame_id)) =
-                    decode_queue.push_frame(DecodeFrameJob { encoded, reasm_us })
-                {
-                    reassembler.mark_decode_error();
-                    host.on_drop_event(
-                        "viewer_decode_queue_full",
-                        capture_seq,
-                        Some(frame_id),
-                        "viewer decode worker queue full; frame shed",
+                if let Ok(Some(encoded)) = reasm_res {
+                    let reasm_us = now_monotonic_us();
+                    last_probe_ts_us = if encoded.send_ts_us > 0 {
+                        encoded.send_ts_us
+                    } else {
+                        encoded.capture_ts_us
+                    };
+                    last_probe_rx_us = reasm_us;
+                    host.on_frame_meta(
+                        encoded.frame_id,
+                        encoded.capture_seq,
+                        encoded.source_pts_us,
+                        encoded.last_injected_input_seq,
                     );
-                    telemetry.record_drop(
-                        Some(&mut flight_prod),
-                        telemetry::TraceRole::Viewer,
-                        "viewer_decode_queue_full",
-                        capture_seq,
-                        Some(frame_id),
-                        "viewer decode worker queue full; frame shed",
-                    );
+                    let admission = decode_queue.push_frame(DecodeFrameJob { encoded, reasm_us });
+                    let (stage, detail) = if admission.overflow {
+                        reassembler.mark_decode_error();
+                        ("viewer_decode_err", "decode queue full, discarded dependent chain")
+                    } else {
+                        ("viewer_keyframe_wait_suppressed", "queued frame superseded by IDR")
+                    };
+                    for (capture_seq, frame_id) in admission.dropped {
+                        host.on_drop_event(stage, capture_seq, Some(frame_id), detail);
+                        telemetry.record_drop(
+                            Some(&mut flight_prod),
+                            telemetry::TraceRole::Viewer,
+                            stage,
+                            capture_seq,
+                            Some(frame_id),
+                            detail,
+                        );
+                    }
                 }
             }
+        }
+        if let Some(interval) =
+            vack_interval_us(was_waiting, reassembler.needs_keyframe(), scheduled_vack)
+        {
+            let _ = maybe_send_vack(
+                &control,
+                &reassembler,
+                active_stream_gen,
+                &mut manual_keyframe_req,
+                &mut ack_seq,
+                &mut last_vack_sent_us,
+                decode_stats.last_decoded_frame.load(Ordering::Acquire),
+                decode_stats.last_presented_frame.load(Ordering::Acquire),
+                last_probe_ts_us,
+                last_probe_rx_us,
+                win_bytes,
+                last_hud,
+                interval,
+            );
         }
     }
 
@@ -2431,6 +2431,101 @@ mod tests {
         assert_eq!(media_path_code(&media), PathKindCode::TailscalePeerRelay);
         session.set_network_path(NetworkPath::TailscaleDirect);
         assert_eq!(media_path_code(&media), PathKindCode::TailscaleDirect);
+    }
+
+    fn decode_job(frame_id: u32, is_keyframe: bool) -> DecodeFrameJob {
+        DecodeFrameJob {
+            encoded: EncodedFrame {
+                frame_id,
+                capture_seq: 100 + u64::from(frame_id),
+                capture_ts_us: 0,
+                source_pts_us: 0,
+                encode_done_us: 0,
+                last_injected_input_seq: 0,
+                send_ts_us: 0,
+                first_slice_rx_us: 0,
+                fec_recovered: false,
+                width: 16,
+                height: 16,
+                codec: plugged_in_media::VideoCodec::Hevc,
+                is_keyframe,
+                param_sets: None,
+                hvcc_payload: vec![],
+            },
+            reasm_us: 0,
+        }
+    }
+
+    fn full_decode_queue() -> DecodeQueue {
+        let queue = DecodeQueue::new();
+        for fid in 1..=4 {
+            let admission = queue.push_frame(decode_job(fid, false));
+            assert!(!admission.overflow && admission.dropped.is_empty());
+        }
+        queue
+    }
+
+    fn pending_removals(state: &DecodeQueueState) -> Vec<u32> {
+        state
+            .control
+            .iter()
+            .filter_map(|msg| match msg {
+                DecodeControlMsg::DropPendingMeta(fid) => Some(*fid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn idr_replaces_full_queue_and_attributes_every_displaced_frame() {
+        let queue = full_decode_queue();
+        let admission = queue.push_frame(decode_job(5, true));
+        assert!(!admission.overflow);
+        assert_eq!(admission.dropped, [(101, 1), (102, 2), (103, 3), (104, 4)]);
+        let state = queue.state.lock().unwrap();
+        assert_eq!(pending_removals(&state), [1, 2, 3, 4]);
+        assert_eq!(state.frames.len(), 1);
+        assert_eq!(state.frames[0].encoded.frame_id, 5);
+        assert!(state.frames[0].encoded.is_keyframe);
+    }
+
+    #[test]
+    fn overflow_discards_entire_chain_including_trigger_and_requests_recovery() {
+        let queue = full_decode_queue();
+        let admission = queue.push_frame(decode_job(5, false));
+        assert!(admission.overflow);
+        assert_eq!(
+            admission.dropped,
+            [(101, 1), (102, 2), (103, 3), (104, 4), (105, 5)]
+        );
+        let state = queue.state.lock().unwrap();
+        assert_eq!(pending_removals(&state), [1, 2, 3, 4, 5]);
+        assert!(state.frames.is_empty());
+    }
+
+    #[test]
+    fn idr_preserves_warmup_for_ready_handshake() {
+        let queue = DecodeQueue::new();
+        queue.push_frame(decode_job(0, true));
+        queue.push_frame(decode_job(1, true));
+        queue.push_frame(decode_job(2, false));
+        let admission = queue.push_frame(decode_job(3, true));
+        assert_eq!(admission.dropped, [(101, 1), (102, 2)]);
+        let state = queue.state.lock().unwrap();
+        assert_eq!(state.frames.len(), 2);
+        assert_eq!(state.frames[0].encoded.frame_id, 0);
+        assert_eq!(state.frames[1].encoded.frame_id, 3);
+    }
+
+    #[test]
+    fn recovery_edge_sends_without_tick_then_respects_retry_spacing() {
+        let prompt = Some(PROMPT_VACK_MIN_INTERVAL_US);
+        for scheduled in [None, prompt, Some(45_000)] {
+            assert_eq!(vack_interval_us(false, true, scheduled), Some(0));
+            assert_eq!(vack_interval_us(true, true, scheduled), scheduled);
+            assert_eq!(vack_interval_us(false, false, scheduled), scheduled);
+        }
+        assert_eq!(vack_interval_us(true, false, None), None);
     }
 
     fn lan(addr: &str) -> CandidateAddr {

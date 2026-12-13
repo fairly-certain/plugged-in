@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use plugged_in_platform::NetworkCoordinator;
+use plugged_in_platform::{InterfaceAddr, NetworkCoordinator};
 use plugged_in_transport::{
     NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError, expand_dial_candidates,
     is_link_local_socket_addr,
@@ -29,7 +29,10 @@ pub(crate) fn local_scope_ids_for(
     candidates: &[(SocketAddr, PathKind)],
     network: Option<&Arc<NetworkCoordinator>>,
 ) -> Vec<u32> {
-    if !candidates.iter().any(|(addr, _)| is_link_local_socket_addr(*addr)) {
+    if !candidates
+        .iter()
+        .any(|(addr, _)| is_link_local_socket_addr(*addr))
+    {
         return Vec::new();
     }
     network.map_or_else(
@@ -46,6 +49,26 @@ type PinnedDialFuture<'a> = Pin<
     >,
 >;
 
+/// A /24 mismatch is a scheduling hint only. Keep the normal delay without
+/// IPv4 evidence on both sides, or if any local LAN could reach a peer directly.
+fn off_subnet(routable: &[(SocketAddr, PathKind)], interfaces: &[InterfaceAddr]) -> bool {
+    let mut compared = false;
+    for interface in interfaces.iter().filter(|i| i.is_active_lan()) {
+        let std::net::IpAddr::V4(local) = interface.ip else {
+            continue;
+        };
+        for &(addr, _) in routable {
+            if let SocketAddr::V4(remote) = addr {
+                if remote.ip().is_loopback() || local.octets()[..3] == remote.ip().octets()[..3] {
+                    return false;
+                }
+                compared = true;
+            }
+        }
+    }
+    compared
+}
+
 /// Split an already expanded, ranked dial list into staggered Happy-Eyeballs waves.
 ///
 /// 1. routable [`PathKind::DirectLan`] (IPv4, IPv6 ULA/GUA, loopback) starts at once;
@@ -53,10 +76,12 @@ type PinnedDialFuture<'a> = Pin<
 ///    at once when there is no routable LAN candidate;
 /// 3. [`PathKind::Tailscale`] starts [`PINNED_HAPPY_EYEBALLS_HEADSTART`] after the first wave.
 ///
+/// Halve both delays on an IPv4 /24 mismatch, keeping link-local ahead of Tailscale.
 /// A later wave also starts as soon as every attempt already in flight has failed. Returns
 /// `(start offset, candidates)` for every non-empty wave, in start order.
 pub(crate) fn pinned_dial_waves(
     candidates: &[(SocketAddr, PathKind)],
+    interfaces: &[InterfaceAddr],
 ) -> Vec<(Duration, Vec<(SocketAddr, PathKind)>)> {
     let mut routable = Vec::new();
     let mut link_local = Vec::new();
@@ -68,15 +93,20 @@ pub(crate) fn pinned_dial_waves(
             PathKind::DirectLan => routable.push((addr, path)),
         }
     }
+    let divisor = if !tailscale.is_empty() && off_subnet(&routable, interfaces) {
+        2u32
+    } else {
+        1
+    };
     let link_local_at = if routable.is_empty() {
         Duration::ZERO
     } else {
-        PINNED_LINK_LOCAL_HEADSTART
+        PINNED_LINK_LOCAL_HEADSTART / divisor
     };
     let tailscale_at = if routable.is_empty() && link_local.is_empty() {
         Duration::ZERO
     } else {
-        PINNED_HAPPY_EYEBALLS_HEADSTART
+        PINNED_HAPPY_EYEBALLS_HEADSTART / divisor
     };
     [
         (Duration::ZERO, routable),
@@ -93,6 +123,7 @@ async fn dial_pinned_happy_eyeballs(
     candidates: &[(SocketAddr, PathKind)],
     role: SessionRole,
     expected_peer: NodeId,
+    interfaces: &[InterfaceAddr],
 ) -> Result<(PeerSession, SocketAddr, PathKind), TransportError> {
     if candidates.is_empty() {
         return Err(TransportError::Config(
@@ -118,7 +149,7 @@ async fn dial_pinned_happy_eyeballs(
 
     let started = Instant::now();
     let mut pending: VecDeque<(Duration, Vec<(SocketAddr, PathKind)>)> =
-        pinned_dial_waves(candidates).into();
+        pinned_dial_waves(candidates, interfaces).into();
     let mut active: Vec<PinnedDialFuture<'_>> = Vec::new();
     let mut last_err: Option<TransportError> = None;
 
@@ -137,7 +168,8 @@ async fn dial_pinned_happy_eyeballs(
         let poll_next = std::future::poll_fn(|cx| {
             for idx in 0..active.len() {
                 if let std::task::Poll::Ready((addr, path, res)) = active[idx].as_mut().poll(cx) {
-                    let _completed = active.swap_remove(idx);
+                    // Preserve LAN priority if multiple attempts are ready on the next poll.
+                    let _completed = active.remove(idx);
                     return std::task::Poll::Ready(res.map(|s| (s, addr, path)));
                 }
             }
@@ -227,6 +259,18 @@ pub async fn dial_pinned_leg_with_scope_ids(
         return Err(format!("{leg} leg: no dialable candidates"));
     }
     let deadline_at = Instant::now() + deadline;
+    // Snapshot once per mixed leg, never for a single transport or on retries.
+    let interfaces = if dialable.iter().any(|(_, p)| *p == PathKind::Tailscale)
+        && dialable
+            .iter()
+            .any(|(a, p)| a.is_ipv4() && *p == PathKind::DirectLan)
+    {
+        NetworkCoordinator::system()
+            .snapshot_interfaces()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut attempt = 0usize;
     let (session, addr, path) = loop {
         let backoff = DIAL_RETRY_BACKOFF_MS.get(attempt).copied().unwrap_or(1000);
@@ -241,7 +285,7 @@ pub async fn dial_pinned_leg_with_scope_ids(
         let remaining = deadline_at.saturating_duration_since(Instant::now());
         match tokio::time::timeout(
             remaining,
-            dial_pinned_happy_eyeballs(peer, &dialable, role, expected_peer),
+            dial_pinned_happy_eyeballs(peer, &dialable, role, expected_peer, &interfaces),
         )
         .await
         {
