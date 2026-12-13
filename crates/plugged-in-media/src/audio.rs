@@ -58,7 +58,7 @@ impl Track {
 
     /// Validate framing before copying. The decoder must separately check
     /// that an Opus payload actually yields exactly FRAMES stereo frames.
-    fn parse(self, bytes: &[u8]) -> Option<(u64, &[u8])> {
+    pub fn parse(self, bytes: &[u8]) -> Option<(u64, &[u8])> {
         let data = bytes.get(HEADER..)?;
         let codec = match bytes[4] {
             0 => Codec::PcmS16Le,
@@ -191,6 +191,15 @@ impl Playout {
         // number of *future* packets based only on our elapsed wall time.
         let limit = self.queue.back().map_or(self.next, |(seq, _)| seq + 1);
         self.skip_to(self.next.saturating_add(elapsed).min(limit));
+        // A late burst after an underrun can permanently anchor the new
+        // clock to the oldest packet of the burst. Shed excess whole blocks
+        // once, at a tick boundary. Allow one packet of arrival jitter and
+        // count actual buffered blocks, not sequence holes from reordering.
+        let target = (self.delay / PERIOD_US) as usize + 1;
+        if self.queue.len() > target + 1 {
+            let resume = self.queue[self.queue.len() - target].0;
+            self.skip_to(resume);
+        }
         self.due = Some(now.saturating_add(PERIOD_US - (now - due) % PERIOD_US));
         let id = self.next;
         self.next = self.next.saturating_add(1);
@@ -272,6 +281,38 @@ mod tests {
         assert_eq!(q.tick(209_999), Tick::Wait);
         assert_eq!(q.tick(210_000), Tick::Data(11, vec![11]));
         assert_eq!(q.counts.rebuffered, 1);
+    }
+
+    #[test]
+    fn rebuffered_burst_does_not_leave_audio_permanently_behind() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        q.push(0, &packet(0));
+        assert_eq!(q.tick(15_000), Tick::Data(0, vec![0]));
+        assert_eq!(q.tick(20_000), Tick::Gap(1));
+        for id in 2..=10 {
+            q.push(55_000, &packet(id));
+        }
+        for id in 11..=13 {
+            q.push(55_000 + (id - 10) * PERIOD_US, &packet(id));
+        }
+        assert_eq!(q.tick(70_000), Tick::Data(10, vec![10]));
+        assert_eq!(q.counts().skipped, 8);
+        for id in 14..=80 {
+            let now = 70_000 + (id - 13) * PERIOD_US;
+            q.push(now, &packet(id));
+            assert_eq!(q.tick(now), Tick::Data(id - 3, vec![(id - 3) as u8]));
+        }
+        assert_eq!(q.counts().skipped, 8);
+    }
+
+    #[test]
+    fn isolated_future_packet_does_not_advance_the_playout_clock() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        for id in [0, 1, 2, 3, 12] {
+            q.push(0, &packet(id));
+        }
+        assert_eq!(q.tick(15_000), Tick::Data(0, vec![0]));
+        assert_eq!(q.counts().skipped, 0);
     }
 
     #[test]
