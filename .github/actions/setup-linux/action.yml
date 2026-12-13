@@ -1,0 +1,34 @@
+name: Prepare Linux tests
+description: Install native dependencies and the Ubuntu network lab kernel
+runs:
+  using: composite
+  steps:
+    - name: Install Linux build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          mold pkg-config cmake clang libclang-dev \
+          libwayland-dev libxkbcommon-dev \
+          libpipewire-0.3-dev \
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+          libva-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers \
+          nftables iproute2 conntrack
+
+    # Blacksmith's kernel lacks sch_netem and sch_tbf. Boot the distro kernel
+    # under KVM for patchbay only. The guest uses a read-only host filesystem.
+    - name: Prepare Ubuntu kernel for the network lab
+      shell: bash
+      run: |
+        sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static cpio acl
+        pipx install virtme-ng==1.42
+        sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+        mkdir -p "$RUNNER_TEMP/lab"
+        cd "$RUNNER_TEMP/lab"
+        kernel=$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9].*-generic$/ {print $2; exit}')
+        version=${kernel#linux-image-}
+        apt-get download "$kernel" "linux-modules-$version" "linux-modules-extra-$version"
+        for deb in *.deb; do dpkg-deb -x "$deb" .; done
+        depmod -b "$PWD" "$version"
+        echo "LAB_KERNEL=$PWD/boot/vmlinuz-$version" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$GITHUB_WORKSPACE/scripts/ci-linux-runner.sh" >> "$GITHUB_ENV"

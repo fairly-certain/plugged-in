@@ -1405,7 +1405,7 @@ fn main() {
             let (lte, wifi, chan, elev) = rt.block_on(diagnose::run_diagnose_suite());
             println!("\n=== OPTv4 TIGHTENED GATE CHECK ===");
             println!("  lte_4g:         vid={:.1}M (>= 5.4M), loss={:.2}% (<= 0.40%), bw_drops={}, P99={:.1}ms", lte.vid_mbps, lte.unrecovered_loss_pct, lte.bw_drops, lte.p99_ms);
-            println!("  wifi+15M_bg:    vid={:.1}M (>= 5.2M), loss={:.2}% (<= 0.10%), bw_drops={}, P99={:.1}ms", wifi.vid_mbps, wifi.unrecovered_loss_pct, wifi.bw_drops, wifi.p99_ms);
+            println!("  wifi+15M_bg:    vid={:.4}M (>= 5.2M), loss={:.2}% (<= 0.10%), bw_drops={}, P99={:.1}ms", wifi.vid_mbps, wifi.unrecovered_loss_pct, wifi.bw_drops, wifi.p99_ms);
             println!("  shared_ch_awdl: vid={:.1}M (>= 17.5M), loss={:.2}% (<= 0.10%), bw_drops={}, P99={:.1}ms", chan.vid_mbps, chan.unrecovered_loss_pct, chan.bw_drops, chan.p99_ms);
             println!("  elevator:       vid={:.1}M, loss={:.2}% (<= 0.25%), bw_drops={}, P99={:.1}ms", elev.vid_mbps, elev.unrecovered_loss_pct, elev.bw_drops, elev.p99_ms);
             assert!(lte.vid_mbps >= 5.4 && lte.unrecovered_loss_pct <= 0.40);

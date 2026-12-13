@@ -62,7 +62,7 @@ echo "==> [3/7] Clippy (all targets, all features, -D warnings)"
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 echo "==> [4/7] Unit & integration tests (all features)"
-cargo test --workspace --all-features
+bash scripts/test-workspace.sh --all-features
 
 if [[ "${1:-}" == "--fast" ]]; then
   echo "Fast check complete."

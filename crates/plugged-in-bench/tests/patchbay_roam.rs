@@ -758,8 +758,22 @@ mod linux {
             }
         }
 
+        fn apply_bundle(&mut self, pkt: &[u8], at: Instant, rx_us: u64) {
+            self.datagrams += 1;
+            // TwoLanePacker puts the primary first. Replay older backups first,
+            // just like the engine, so a recovered press precedes its release.
+            for slot in pkt.as_chunks::<INPUT_EVENT_WIRE_LEN>().0.iter().rev() {
+                if let Some(ev) = InputEvent::decode(slot) {
+                    self.apply(ev, at, rx_us);
+                }
+            }
+        }
+
         fn apply(&mut self, ev: InputEvent, at: Instant, rx_us: u64) {
-            if ev.epoch != INPUT_EPOCH || !self.seen.mark_seen(ev.seq) {
+            if ev.epoch != INPUT_EPOCH {
+                return;
+            }
+            if !self.seen.mark_seen(ev.seq) {
                 return;
             }
             self.unique += 1;
@@ -854,12 +868,7 @@ mod linux {
                 while let Ok(pkt) = dgram_session.recv_raw_datagram().await {
                     let (at, rx_us) = (Instant::now(), now_us());
                     let mut rx = lock(&dgram_state);
-                    rx.datagrams += 1;
-                    for slot in pkt.as_chunks::<INPUT_EVENT_WIRE_LEN>().0 {
-                        if let Some(ev) = InputEvent::decode(slot) {
-                            rx.apply(ev, at, rx_us);
-                        }
-                    }
+                    rx.apply_bundle(&pkt, at, rx_us);
                 }
             })?;
             let (ctrl_session, ctrl_state) = (Arc::clone(session), Arc::clone(&state));
@@ -1933,25 +1942,39 @@ mod linux {
         media.send_slices(frame_k.frame_id, &frame_k.slices[..half])?;
         // Drop the downstream L3 hop MTU mid-frame K (a genuine mid-path bottleneck invisible
         // to the host's local `eth0`, which stays at 1500 MTU).
-        collect(
-            access.spawn_command(command(
-                "sh",
-                &[
-                    "-c",
-                    "for d in $(ip -o link show | awk -F\": \" '{print $2}' | cut -d@ -f1 | grep -v '^lo$'); do ip link set dev \"$d\" mtu 1248; done",
-                ],
-            ))?,
-            "access router ip link set mtu",
-        )
-        .await?;
-        collect(
-            viewer.spawn_command(command(
-                "ip",
-                &["link", "set", "dev", "eth0", "mtu", LINK_MTU_AFTER],
-            ))?,
-            "viewer ip link set dev eth0 mtu",
-        )
-        .await?;
+        // The lab commands can take hundreds of milliseconds in KVM. Keep
+        // sending VO while they run, even though frame K is paused mid-slice.
+        let change_mtu = async {
+            collect(
+                access.spawn_command(command(
+                    "sh",
+                    &[
+                        "-c",
+                        "for d in $(ip -o link show | awk -F\": \" '{print $2}' | cut -d@ -f1 | grep -v '^lo$'); do ip link set dev \"$d\" mtu 1248; done",
+                    ],
+                ))?,
+                "access router ip link set mtu",
+            )
+            .await?;
+            collect(
+                viewer.spawn_command(command(
+                    "ip",
+                    &["link", "set", "dev", "eth0", "mtu", LINK_MTU_AFTER],
+                ))?,
+                "viewer ip link set dev eth0 mtu",
+            )
+            .await
+        };
+        tokio::pin!(change_mtu);
+        loop {
+            tokio::select! {
+                result = &mut change_mtu => {
+                    result?;
+                    break;
+                }
+                _ = tick.tick() => { input.mouse()?; }
+            }
+        }
         let dropped_at = Instant::now();
         // QUIC still believes ~1452 B: the downstream hop drops >1248 B DF packets, tearing K.
         media.send_slices(frame_k.frame_id, &frame_k.slices[half..])?;
@@ -2148,6 +2171,30 @@ mod linux {
     }
 
     async fn scenario_degraded_links() -> Res<String> {
+        // Lose the original press. Both edges first arrive in the release bundle.
+        let mut rx = InputRx::new();
+        let mut pkt = [0; 2 * INPUT_EVENT_WIRE_LEN];
+        for (slot, (seq, down)) in pkt
+            .as_chunks_mut::<INPUT_EVENT_WIRE_LEN>()
+            .0
+            .iter_mut()
+            .zip([(2, 0), (1, 1)])
+        {
+            InputEvent::new_in_epoch(seq, seq, INPUT_EPOCH, InputKind::MouseButton, 0, down, 0)
+                .encode(slot);
+        }
+        rx.apply_bundle(&pkt, Instant::now(), 2);
+        ensure!(rx.unique == 2 && rx.stuck() == 0, "recovered click stuck");
+
+        let mut reordered = InputRx::new();
+        let release = InputEvent::new_in_epoch(3, 3, INPUT_EPOCH, InputKind::ReleaseAll, 0, 0, 0);
+        reordered.apply(release, Instant::now(), 3);
+        reordered.apply_bundle(&pkt[INPUT_EVENT_WIRE_LEN..], Instant::now(), 4);
+        ensure!(
+            reordered.unique == 2 && reordered.stuck() == 0,
+            "late press after ReleaseAll"
+        );
+
         let mut notes = Vec::new();
         for rung in rungs() {
             let note = degraded_rung(&rung)
@@ -2159,8 +2206,10 @@ mod linux {
     }
 
     async fn degraded_rung(rung: &Rung) -> Res<String> {
-        /// 2.5 s of 120 Hz input and 60 Hz media per rung.
-        const TICKS: u32 = 300;
+        // A single burst can suppress dependent frames for several hundred
+        // milliseconds. Sample 600 frames per profile while retaining the
+        // independent one-second stall bound and all delivery thresholds.
+        const TICKS: u32 = 120 * 10;
 
         let cond = rung.cond;
         let lab = Lab::new().await?;
@@ -2298,7 +2347,9 @@ mod linux {
     }
 
     async fn scenario_dual_socket_fixed_port() -> Res<String> {
-        const LOAD: Duration = Duration::from_secs(2);
+        // Sample about 1,200 probes so a single scheduling burst in the
+        // nested lab cannot dominate the loss and p99 measurements.
+        const LOAD: Duration = Duration::from_secs(10);
         const BOTTLENECK_MBIT: u32 = 20;
         /// VI offers ~1.8x the bottleneck: 9 KiB frames every 2 ms (~37 Mbit/s).
         const FLOOD_FRAME_BYTES: usize = 9 * 1024;

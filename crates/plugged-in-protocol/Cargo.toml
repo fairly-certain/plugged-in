@@ -17,5 +17,6 @@ workspace = true
 [package.metadata.cargo_check_external_types]
 allowed_external_types = [
     "postcard::*",
-    "serde::*",
+    "serde_core::de::Deserialize",
+    "serde_core::ser::Serialize",
 ]

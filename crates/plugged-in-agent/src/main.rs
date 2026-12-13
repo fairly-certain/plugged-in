@@ -139,11 +139,24 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("plugged-in-agent [--takeover] [--arm-unattended]");
+        #[cfg(target_os = "linux")]
+        println!(
+            "  --arm-display  set up and verify display sharing twice without requesting input or a virtual monitor"
+        );
         println!("Single-owner graphical seat agent for Plugged-In & Somewhere.");
         println!(
             "  --arm-unattended  run the one-time interactive capture consent flow while seated \
              (Linux portal restore tokens for display + virtual) and print JSON status"
         );
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if args.iter().any(|a| a == "--arm-display") {
+        let report = plugged_in_platform::arm_display();
+        println!("{}", report.to_json());
+        if !report.ok {
+            std::process::exit(2);
+        }
         return;
     }
     if args.iter().any(|a| a == "--arm-unattended") {
