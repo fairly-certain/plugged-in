@@ -31,8 +31,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use plugged_in_media::{
-    FrameBacking, NullDecoderFactory, PixelFormat, VideoFrame,
+    FrameBacking, NullDecoderFactory, PixelFormat, VideoFrame, decode_barcode_rgba,
     generate_high_entropy_test_card_with_format, generate_test_card_with_format, now_monotonic_us,
+    render_code_scroll_rgba,
 };
 use plugged_in_platform::{BufferProfile, TrafficClass};
 use plugged_in_protocol::{
@@ -60,7 +61,7 @@ use crate::oracles::{self, ReadbackMode, StaticVisualScore, WorkloadStep};
 const USAGE: &str = "\
 Usage: plugged-in-bench session-e2e --role <host|viewer|loopback>
   [--listen <ip:port>] [--dial <ip:port>] [--viewer-dials-host]
-  [--source <display|virtual|synthetic>] [--workload <id|hover_to_highlight>] [--duration-s <N>]
+  [--source <display|virtual|synthetic>] [--workload <id|hover_to_highlight|code_scroll_hold>] [--duration-s <N>]
   [--trace-out <path>] [--flight-out <path>] [--scorecard-out <path>] [--null-decoder]
   Seat v2 dual-channel pinned custody (ADR-004):
   [--pinned] [--direction <viewer-dials-host|host-dials-viewer>] [--transport <lan|tailscale>]
@@ -84,6 +85,9 @@ const DEFAULT_DURATION_S: u64 = 5;
 
 /// Discrete unique-ID hover-to-highlight workload (not part of `WORKLOAD_REGISTRY`).
 pub const HOVER_WORKLOAD: &str = "hover_to_highlight";
+/// High-contrast developer code scroll-and-hold workload (1 s vertical scroll @ 3 px/frame,
+/// 2 s static hold for settle -> static refinement -> `0.000 Mbps` idle verification).
+pub const CODE_SCROLL_HOLD_WORKLOAD: &str = "code_scroll_hold";
 const DEFAULT_HOVER_INTERVAL_MS: u32 = 150;
 /// Prefix of the single stdout rendezvous line printed by pinned `host` / `viewer` roles.
 pub const PINNED_READY_PREFIX: &str = "PINNED_READY ";
@@ -354,10 +358,14 @@ impl SessionE2eConfig {
                 }
                 "--workload" => {
                     let val = take_value(args, &mut i, "--workload", "a workload ID")?;
-                    if val != HOVER_WORKLOAD && oracles::lookup_workload(val).is_none() {
+                    if val != HOVER_WORKLOAD
+                        && val != CODE_SCROLL_HOLD_WORKLOAD
+                        && oracles::lookup_workload(val).is_none()
+                    {
                         let mut available: Vec<&str> =
                             oracles::list_workloads().iter().map(|w| w.id).collect();
                         available.push(HOVER_WORKLOAD);
+                        available.push(CODE_SCROLL_HOLD_WORKLOAD);
                         return Err(format!(
                             "unknown --workload '{val}' (available: {})",
                             available.join(", ")
@@ -582,6 +590,23 @@ impl SessionE2eConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self.workload == CODE_SCROLL_HOLD_WORKLOAD {
+            if self.high_entropy_synthetic {
+                return Err(
+                    "--workload code_scroll_hold cannot be combined with --high-entropy-synthetic"
+                        .into(),
+                );
+            }
+            if !self.pinned {
+                return Err("--workload code_scroll_hold requires --pinned".into());
+            }
+            if self.role != SessionRoleMode::Viewer && self.source != HostSourceMode::Synthetic {
+                return Err(
+                    "--workload code_scroll_hold requires --source synthetic on host/loopback"
+                        .into(),
+                );
+            }
+        }
         if self.pixel_hover
             && (!cfg!(target_os = "linux")
                 || self.role != SessionRoleMode::Loopback
@@ -728,6 +753,7 @@ struct HeadlessSessionSink {
     last_host_status: Mutex<Option<String>>,
     readback_mode: ReadbackMode,
     high_entropy_synthetic: bool,
+    code_scroll_hold: bool,
     pixel_hover: Option<pixel_hover::Evidence>,
     capture_golden_now: AtomicBool,
     golden_captured: AtomicBool,
@@ -748,6 +774,9 @@ struct GoldenStash {
     /// Periodic sampling stride in units of `GOLDEN_PERIOD_FRAMES` (0 means 1).
     periodic_stride: u64,
     final_frame: Option<VideoFrame>,
+    /// Most recently decoded frame (used only for `code_scroll_hold` so a static hold at
+    /// `0.000 Mbps` idle still has the settled/refined frame available for final scoring).
+    latest_frame: Option<VideoFrame>,
 }
 
 impl GoldenStash {
@@ -776,7 +805,12 @@ impl GoldenStash {
     /// Drain every stashed frame (periodic first, final last).
     fn take_all(&mut self) -> Vec<VideoFrame> {
         let mut frames = std::mem::take(&mut self.periodic);
-        frames.extend(self.final_frame.take());
+        if let Some(final_frame) = self.final_frame.take() {
+            frames.push(final_frame);
+        } else if let Some(latest) = self.latest_frame.take() {
+            frames.push(latest);
+        }
+        self.latest_frame = None;
         frames
     }
 }
@@ -834,6 +868,7 @@ impl HeadlessSessionSink {
             last_host_status: Mutex::new(None),
             readback_mode: ReadbackMode::Off,
             high_entropy_synthetic: false,
+            code_scroll_hold: false,
             pixel_hover: None,
             capture_golden_now: AtomicBool::new(false),
             golden_captured: AtomicBool::new(false),
@@ -855,6 +890,11 @@ impl HeadlessSessionSink {
 
     fn with_high_entropy_synthetic(mut self, enabled: bool) -> Self {
         self.high_entropy_synthetic = enabled;
+        self
+    }
+
+    fn with_code_scroll_hold(mut self, enabled: bool) -> Self {
+        self.code_scroll_hold = enabled;
         self
     }
 
@@ -976,13 +1016,14 @@ impl HeadlessSessionSink {
             Ok(mut stash) => stash.take_all(),
             Err(_) => return,
         };
-        for frame in &frames {
-            self.score_golden(frame);
+        let total = frames.len();
+        for (idx, frame) in frames.iter().enumerate() {
+            self.score_golden(frame, idx + 1 == total);
         }
     }
 
     /// Golden-pair readback + static visual score for one stashed frame.
-    fn score_golden(&self, frame: &VideoFrame) {
+    fn score_golden(&self, frame: &VideoFrame, is_final: bool) {
         let (w, h) = (frame.width, frame.height);
         if w < 320 || h < 240 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
             self.set_readback_error(format!("frame {w}x{h} too small for golden-pair scoring"));
@@ -997,9 +1038,18 @@ impl HeadlessSessionSink {
             Ok(test_rgba) => {
                 let result = if self.pixel_hover.is_some() {
                     pixel_hover::score(&test_rgba, w, h, frame.frame_id)
+                } else if self.code_scroll_hold {
+                    let require_scrolled =
+                        is_final && self.frames_received.load(Ordering::Relaxed) > 1;
+                    score_code_scroll_golden(&test_rgba, w, h, require_scrolled)
                 } else {
                     let (_, ref_rgba) = if self.high_entropy_synthetic {
-                        generate_high_entropy_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12)
+                        generate_high_entropy_test_card_with_format(
+                            w,
+                            h,
+                            frame.frame_id,
+                            PixelFormat::Nv12,
+                        )
                     } else {
                         generate_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12)
                     };
@@ -1047,6 +1097,12 @@ impl ScreenShareHost for HeadlessSessionSink {
                 }
             }
             self.report_presented(frame.frame_id, now_monotonic_us());
+            if self.code_scroll_hold
+                && self.readback_mode != ReadbackMode::Off
+                && let Ok(mut stash) = self.golden_stash.lock()
+            {
+                stash.latest_frame = Some(clone_golden_frame(frame));
+            }
             if self.golden_due(n) {
                 // Stash only; readback + SSIM/PSNR run after the decode loop exits.
                 self.stash_golden(n, frame);
@@ -1157,6 +1213,70 @@ impl ScreenShareHost for HeadlessSessionSink {
             *g = Some(message);
         }
     }
+}
+
+/// Score a decoded `code_scroll_hold` frame by extracting `content_id` from its barcode
+/// (independent of wire `frame_id`, so static-hold refinement P-frames match their exact source).
+/// When `require_scrolled` is true (final settled frame of a multi-frame run), a frozen frame
+/// stuck at `content_id <= 1` fails `barcode_ok`.
+fn score_code_scroll_golden(
+    test_rgba: &[u8],
+    w: u32,
+    h: u32,
+    require_scrolled: bool,
+) -> Result<StaticVisualScore, String> {
+    let Some(content_id) = decode_barcode_rgba(test_rgba, w, h) else {
+        return Err("code_scroll_hold barcode decode failed".to_owned());
+    };
+    let expected_id = if content_id == 0 || (require_scrolled && content_id <= 1) {
+        2
+    } else {
+        content_id
+    };
+    let ref_rgba = render_code_scroll_rgba(w, h, content_id);
+    let mut score = oracles::score_static_visual_quality(&ref_rgba, test_rgba, w, h, expected_id)?;
+    // `CodeScrollHoldCard` places its 32 px BT.709 color bar reference along the bottom
+    // (outside `text_region_rows`), matching `HoverHighlightCard`.
+    let bar_h = 32u32.min(h / 6);
+    let bar_cy = h.saturating_sub(bar_h / 2).min(h.saturating_sub(1));
+    let bar_w = w / plugged_in_media::COLOR_BARS.len() as u32;
+    score.color_bar_max_err = plugged_in_media::COLOR_BARS
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, r, g, b))| {
+            let cx = i as u32 * bar_w + bar_w / 2;
+            let off = ((bar_cy * w + cx) * 4) as usize;
+            test_rgba[off]
+                .abs_diff(r)
+                .max(test_rgba[off + 1].abs_diff(g))
+                .max(test_rgba[off + 2].abs_diff(b))
+        })
+        .max()
+        .unwrap_or_default();
+    Ok(score)
+}
+
+#[cfg(target_os = "linux")]
+async fn run_code_scroll_host(config: PinnedHostConfig) -> Result<(), String> {
+    let mut card: Option<plugged_in_media::CodeScrollHoldCard> = None;
+    let mut tick: u32 = 0;
+    config
+        .run_synthetic_benchmark(move |w, h, _frame_id| {
+            let generator = match &mut card {
+                Some(existing) if existing.width() == w && existing.height() == h => existing,
+                slot => slot.insert(plugged_in_media::CodeScrollHoldCard::new(w, h)),
+            };
+            let (_, buf) = generator.render_tick_nv12_owned(tick);
+            tick = tick.wrapping_add(1);
+            buf
+        })
+        .await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn run_code_scroll_host(config: PinnedHostConfig) -> Result<(), String> {
+    let _ = config;
+    Err("--workload code_scroll_hold host synthesis currently requires Linux (`PinnedHostConfig::run_synthetic_benchmark` is Linux-only until wired on macOS)".to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1602,7 +1722,15 @@ fn drive_viewer_inputs(
     duration_s: u64,
 ) -> Result<DriveOutcome, String> {
     if cfg.workload == HOVER_WORKLOAD {
-        Ok(drive_hover_stimuli(handle, tele, duration_s, cfg.hover_interval_ms))
+        Ok(drive_hover_stimuli(
+            handle,
+            tele,
+            duration_s,
+            cfg.hover_interval_ms,
+        ))
+    } else if cfg.workload == CODE_SCROLL_HOLD_WORKLOAD {
+        std::thread::sleep(Duration::from_secs(duration_s));
+        Ok(DriveOutcome::default())
     } else {
         drive_workload_inputs(handle, &cfg.workload, duration_s)
     }
@@ -2258,7 +2386,12 @@ fn drive_pinned_viewer_phase(
     });
 
     // Final-frame golden readback, isolated from steady-state latency.
-    if cfg.readback_mode != ReadbackMode::Off && !cfg.use_null_decoder() {
+    // `code_scroll_hold` already retains `latest_frame` during the static hold window; waiting
+    // 600 ms after an idle hold would cross into the next scroll window and score a moving frame.
+    if cfg.readback_mode != ReadbackMode::Off
+        && !cfg.use_null_decoder()
+        && cfg.workload != CODE_SCROLL_HOLD_WORKLOAD
+    {
         sink.capture_golden_now.store(true, Ordering::Release);
         wait_until(GOLDEN_WAIT, || sink.golden_captured.load(Ordering::Acquire));
     }
@@ -2519,7 +2652,8 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
     let bind_ip = cfg.pinned_bind_ip();
 
     let mut sink = HeadlessSessionSink::new_viewer(cfg.readback_mode)
-        .with_high_entropy_synthetic(cfg.high_entropy_synthetic);
+        .with_high_entropy_synthetic(cfg.high_entropy_synthetic)
+        .with_code_scroll_hold(cfg.workload == CODE_SCROLL_HOLD_WORKLOAD);
     sink.pixel_hover = cfg.pixel_hover.then(pixel_hover::Evidence::default);
     #[cfg(feature = "gpu-bench")]
     let sink = if cfg.wants_gpu_readback() { sink.with_gpu(&rt) } else { sink };
@@ -2582,6 +2716,8 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         let bitrate_kbps = cfg.bitrate_kbps;
         let video_capability = cfg.pinned_video_capability();
         let pixel_hover = cfg.pixel_hover;
+        let use_code_scroll_host =
+            cfg.workload == CODE_SCROLL_HOLD_WORKLOAD && cfg.source == HostSourceMode::Synthetic;
         let high_entropy_synthetic = cfg.high_entropy_synthetic;
         let vt_data_rate_limits_mode = cfg.vt_data_rate_limits_mode;
         let peer_ctrl = (advert.control_node_id, Some(advert.control_addr));
@@ -2617,6 +2753,8 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
                 );
                 if pixel_hover {
                     pixel_hover::run_host(config).await
+                } else if use_code_scroll_host {
+                    run_code_scroll_host(config).await
                 } else {
                     run_pinned_host_streamer(config).await
                 }
@@ -2961,15 +3099,23 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         media_addr,
     )?;
     eprintln!(
-        "session-e2e [host --pinned]: direction={}, transport={:?}, VO={ctrl_addr}, VI={media_addr}, source={}, duration={}s",
+        "session-e2e [host --pinned]: direction={}, transport={:?}, VO={ctrl_addr}, VI={media_addr}, source={}, workload={}, high_entropy_synthetic={}, duration={}s",
         direction_slug(direction),
         cfg.transport,
         cfg.source.label(),
+        cfg.workload,
+        cfg.high_entropy_synthetic,
         cfg.duration_s
     );
 
+    let use_code_scroll_host =
+        cfg.workload == CODE_SCROLL_HOLD_WORKLOAD && cfg.source == HostSourceMode::Synthetic;
     let handshake_start_us = now_monotonic_us();
-    let prestarted_capture = PrestartedMonitorCapture::try_start(cfg.source, None);
+    let prestarted_capture = if use_code_scroll_host {
+        None
+    } else {
+        PrestartedMonitorCapture::try_start(cfg.source, None)
+    };
     let host_prestart_capture_ms =
         Some(elapsed_ms_since_us(handshake_start_us, now_monotonic_us()));
     let legs = rt.block_on(host.establish(
@@ -3013,10 +3159,14 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         cfg.high_entropy_synthetic,
         cfg.vt_data_rate_limits_mode,
     );
-    let task = rt.spawn(run_pinned_host_streamer_prestarted(
-        host_cfg,
-        prestarted_capture,
-    ));
+    let task = if use_code_scroll_host {
+        rt.spawn(run_code_scroll_host(host_cfg))
+    } else {
+        rt.spawn(run_pinned_host_streamer_prestarted(
+            host_cfg,
+            prestarted_capture,
+        ))
+    };
 
     let started = wait_until(Duration::from_secs(30), || {
         stats.frames_sent() >= 1 || task.is_finished()
@@ -3098,7 +3248,8 @@ fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     let direction = cfg.direction();
 
     let sink = HeadlessSessionSink::new_viewer(cfg.readback_mode)
-        .with_high_entropy_synthetic(cfg.high_entropy_synthetic);
+        .with_high_entropy_synthetic(cfg.high_entropy_synthetic)
+        .with_code_scroll_hold(cfg.workload == CODE_SCROLL_HOLD_WORKLOAD);
     #[cfg(feature = "gpu-bench")]
     let sink = if cfg.wants_gpu_readback() { sink.with_gpu(&rt) } else { sink };
     let sink = Arc::new(sink);
@@ -4188,5 +4339,139 @@ mod tests {
             sink.first_decode_done_ts_us.load(Ordering::Acquire),
             123_456
         );
+    }
+
+    #[test]
+    fn code_scroll_hold_cli_parsing_and_high_entropy_passthrough() {
+        let ctrl = "a".repeat(64);
+        let media = "b".repeat(64);
+        let tok = "0123456789abcdef0123456789abcdef";
+
+        // `--workload code_scroll_hold` parses cleanly across loopback, host, and viewer.
+        let lb = SessionE2eConfig::parse(&to_args(&[
+            "--role",
+            "loopback",
+            "--pinned",
+            "--workload",
+            CODE_SCROLL_HOLD_WORKLOAD,
+        ]))
+        .expect("parse loopback code_scroll_hold");
+        assert_eq!(lb.workload, CODE_SCROLL_HOLD_WORKLOAD);
+        assert!(!lb.high_entropy_synthetic);
+
+        let host_cs = SessionE2eConfig::parse(&to_args(&[
+            "--role",
+            "host",
+            "--pinned",
+            "--direction",
+            "viewer-dials-host",
+            "--workload",
+            CODE_SCROLL_HOLD_WORKLOAD,
+            "--session-id",
+            "scr-cs-1",
+            "--binding-token",
+            tok,
+            "--peer-control-node-id",
+            &ctrl,
+            "--peer-media-node-id",
+            &media,
+        ]))
+        .expect("parse host code_scroll_hold");
+        assert_eq!(host_cs.workload, CODE_SCROLL_HOLD_WORKLOAD);
+
+        let viewer_cs = SessionE2eConfig::parse(&to_args(&[
+            "--role",
+            "viewer",
+            "--pinned",
+            "--workload",
+            CODE_SCROLL_HOLD_WORKLOAD,
+        ]))
+        .expect("parse viewer code_scroll_hold");
+        assert_eq!(viewer_cs.workload, CODE_SCROLL_HOLD_WORKLOAD);
+
+        // Mutually exclusive with `--high-entropy-synthetic`.
+        assert!(
+            SessionE2eConfig::parse(&to_args(&[
+                "--role",
+                "loopback",
+                "--pinned",
+                "--workload",
+                CODE_SCROLL_HOLD_WORKLOAD,
+                "--high-entropy-synthetic",
+            ]))
+            .is_err()
+        );
+
+        // `--high-entropy-synthetic` parses cleanly in both `--role host` and `--role loopback`.
+        let lb_he = SessionE2eConfig::parse(&to_args(&[
+            "--role",
+            "loopback",
+            "--pinned",
+            "--high-entropy-synthetic",
+        ]))
+        .expect("parse loopback high-entropy");
+        assert!(lb_he.high_entropy_synthetic);
+
+        let host_he = SessionE2eConfig::parse(&to_args(&[
+            "--role",
+            "host",
+            "--pinned",
+            "--direction",
+            "viewer-dials-host",
+            "--high-entropy-synthetic",
+            "--session-id",
+            "scr-he-1",
+            "--binding-token",
+            tok,
+            "--peer-control-node-id",
+            &ctrl,
+            "--peer-media-node-id",
+            &media,
+        ]))
+        .expect("parse host high-entropy");
+        assert!(host_he.high_entropy_synthetic);
+    }
+
+    #[test]
+    fn code_scroll_hold_sink_scores_by_barcode_content_id_and_falls_back_to_latest_on_idle() {
+        let sink = HeadlessSessionSink::new_viewer(ReadbackMode::FinalFrameOnly)
+            .with_code_scroll_hold(true);
+        let mut card = plugged_in_media::CodeScrollHoldCard::new(640, 360);
+        let (content_id, buf) = card.render_tick_nv12_owned(65);
+        assert_eq!(content_id, 60);
+
+        // Wire `frame_id` (999) deliberately differs from `content_id` (60), simulating
+        // post-refinement P-frames whose wire sequence advanced while content held static.
+        let frame = VideoFrame {
+            frame_id: 999,
+            width: 640,
+            height: 360,
+            pixel_format: buf.pixel_format,
+            matrix: buf.matrix,
+            is_keyframe: false,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(buf),
+        };
+        sink.on_video_frame(&frame, false);
+
+        // Simulate static 0.000 Mbps idle when final golden capture is requested (no further
+        // frames arrive before `finalize_goldens`).
+        sink.capture_golden_now.store(true, Ordering::Release);
+        assert!(!sink.golden_captured.load(Ordering::Acquire));
+
+        sink.finalize_goldens();
+        let score = sink
+            .visual_score()
+            .expect("visual score from latest settled frame");
+        assert!(score.barcode_ok, "{score:?}");
+        assert!(score.luma_psnr_db > 50.0, "{score:?}");
+        assert!(score.ssim > 0.99, "{score:?}");
+        assert!(score.text_region_ssim > 0.99, "{score:?}");
+        // Dense 1-px coloured syntax text has a ~30.8 dB RGB PSNR ceiling under 4:2:0 NV12 chroma
+        // subsampling even with zero compression loss (while luma PSNR exceeds 56 dB).
+        assert!(score.psnr_db > 29.0, "{score:?}");
+        assert!(score.color_bar_max_err <= 4, "{score:?}");
+        assert!(sink.readback_error.lock().expect("err").is_none());
     }
 }
