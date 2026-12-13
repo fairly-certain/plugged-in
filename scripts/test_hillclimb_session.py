@@ -13,6 +13,24 @@ from unittest.mock import Mock, patch
 driver = runpy.run_path(str(Path(__file__).with_name("hillclimb-session.py")))
 
 
+class SessionWorkspaceTests(unittest.TestCase):
+    def test_record_uses_private_workspace_even_with_a_linked_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).absolute()
+            linked = workspace / "plugged-in"
+            linked.symlink_to(Path(__file__).resolve().parents[1], target_is_directory=True)
+            script = runpy.run_path(str(linked / "scripts/hillclimb-session.py"))
+            bench = workspace / "fairly-certain-internal/products/plugged-in/benchmarks"
+            self.assertEqual(script["RESULTS_JSONL"], bench / "results.jsonl")
+            self.assertEqual(script["RUNS_DIR"], bench / "runs")
+            self.assertEqual(script["RATCHETS_JSON"], bench / "ratchets.json")
+            errors = StringIO()
+            with redirect_stderr(errors), self.assertRaises(SystemExit):
+                script["main"](["--record"])
+            self.assertIn("requires the private benchmark checkout", errors.getvalue())
+            self.assertFalse(bench.exists())
+
+
 class SessionVerdictTests(unittest.TestCase):
     def test_one_failed_frame_survives_aggregation(self):
         good = {"psnr_db": 39, "barcode_ok": True, "passes_lan_gate": True}

@@ -6,7 +6,7 @@ Orchestrates synchronized live screen-sharing & remote-control benchmark session
 heterogeneous desktop and mobile nodes (`local`, `ssh:<host>`, `adb:<serial>`), captures
 pre/post device telemetry snapshots, pulls paired host + viewer `schema_version: 1` JSONL
 traces, runs `plugged-in-bench analyze-trace`, aggregates multi-run medians, diffs against
-a baseline scorecard, optionally records artifacts into `plugged-in-internal/benchmarks/`,
+a baseline scorecard, optionally records artifacts into `fairly-certain-internal/products/plugged-in/benchmarks/`,
 and exits 0 on PASS or 1 on REGRESSION / TELEMETRY_GAP / stuck_keys > 0 / hover wrong matches
 / hover P95 censored by misses / failed synthetic image quality.
 
@@ -14,7 +14,7 @@ and exits 0 on PASS or 1 on REGRESSION / TELEMETRY_GAP / stuck_keys > 0 / hover 
 (ADR-004, `--pinned`): the viewer and host each print one `PINNED_READY {json}` line with
 their per-leg node IDs + ephemeral addresses, this script mints the single-use
 `session_binding_token`, and hands the viewer a canonical `ViewerSessionGrant` on stdin.
-Recorded rows follow `plugged-in-internal/benchmarks/SCHEMA.md` (`schema_version: 1`).
+Recorded rows follow `fairly-certain-internal/products/plugged-in/benchmarks/SCHEMA.md` (`schema_version: 1`).
 """
 
 from __future__ import annotations
@@ -43,9 +43,13 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PLUGGED_IN_REPO = SCRIPT_DIR.parent
-MONOREPO_ROOT = PLUGGED_IN_REPO.parent
+# A workspace may link to a checkout elsewhere on disk. Keep sibling paths
+# relative to the workspace used to invoke the driver.
+MONOREPO_ROOT = Path(__file__).absolute().parents[2]
 DESKTOP_REPO = MONOREPO_ROOT / "plugged-in-desktop"
-INTERNAL_BENCH_DIR = MONOREPO_ROOT / "plugged-in-internal" / "benchmarks"
+INTERNAL_BENCH_DIR = (
+    MONOREPO_ROOT / "fairly-certain-internal" / "products" / "plugged-in" / "benchmarks"
+)
 RUNS_DIR = INTERNAL_BENCH_DIR / "runs"
 RESULTS_JSONL = INTERNAL_BENCH_DIR / "results.jsonl"
 RATCHETS_JSON = INTERNAL_BENCH_DIR / "ratchets.json"
@@ -2645,7 +2649,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Persist paired traces, scorecards, and device snapshots under "
-            "plugged-in-internal/benchmarks/runs/<ts>-<tag>/ and append median row to results.jsonl"
+            "fairly-certain-internal/products/plugged-in/benchmarks/runs/<ts>-<tag>/ and append median row to results.jsonl"
         ),
     )
     p.add_argument(
@@ -2791,7 +2795,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--ratchets",
         default=str(RATCHETS_JSON),
-        help="Path to monotonic ratchets.json (default: plugged-in-internal/benchmarks/ratchets.json)",
+        help="Path to monotonic ratchets.json (default: fairly-certain-internal/products/plugged-in/benchmarks/ratchets.json)",
     )
     p.add_argument(
         "--no-ratchets",
@@ -2810,6 +2814,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.record and not (INTERNAL_BENCH_DIR / "SCHEMA.md").is_file():
+        parser.error(f"--record requires the private benchmark checkout at {INTERNAL_BENCH_DIR}")
     if args.duration <= 0:
         print("Error: --duration must be > 0", file=sys.stderr)
         return 2
