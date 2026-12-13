@@ -1379,6 +1379,9 @@ pub(super) fn run_pinned_blocking_encoder(
                     idle_detector.invalidate();
                 }
                 let generated = if let Some(render) = &mut renderer {
+                    // Input arriving during painting may be absent from these
+                    // pixels. Leave it pending so it can wake the next render.
+                    input_seq = last_injected_input_seq.load(Ordering::Acquire);
                     Some(render(width, height, frame_id))
                 } else {
                     high_entropy_synthetic.then(|| {
@@ -1433,7 +1436,9 @@ pub(super) fn run_pinned_blocking_encoder(
                 } else {
                     synth_capture_seq = synth_capture_seq.wrapping_add(1);
                     let cap_ts = now_monotonic_us();
-                    input_seq = last_injected_input_seq.load(Ordering::Acquire);
+                    if renderer.is_none() {
+                        input_seq = last_injected_input_seq.load(Ordering::Acquire);
+                    }
                     enc_start_us = cap_ts;
                     Some(encoder.encode_nv12_with_meta(
                         planes,
