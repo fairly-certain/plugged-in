@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 pub mod abr;
+pub mod audio;
 pub mod codec_limits;
 pub mod decoder;
 pub mod idle;

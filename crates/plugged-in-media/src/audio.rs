@@ -1,0 +1,300 @@
+//! Deadline queue for one authorised 48 kHz stereo track. Does not grant
+//! capture or playback. The session owns the track generation and must
+//! close it on revocation. No clock synchronisation between peers is assumed.
+
+use std::collections::VecDeque;
+use std::num::NonZeroU64;
+
+/// Each packet covers exactly 5 ms, indexed from the start of this track.
+pub const FRAMES: usize = 240;
+pub const PERIOD_US: u64 = 5_000;
+pub const SAMPLES: usize = 2 * FRAMES;
+const HEADER: usize = 21;
+pub const MAX_DATAGRAM: usize = HEADER + SAMPLES * 2;
+const MAGIC: &[u8; 4] = b"PIA1";
+const LIMIT: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Codec {
+    PcmS16Le,
+    Opus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Track {
+    pub generation: NonZeroU64,
+    pub codec: Codec,
+}
+
+impl Track {
+    fn valid(self, index: u64, len: usize) -> bool {
+        index <= u64::MAX / FRAMES as u64
+            && match self.codec {
+                Codec::PcmS16Le => len == SAMPLES * 2,
+                Codec::Opus => (1..=SAMPLES * 2).contains(&len),
+            }
+    }
+
+    /// The caller must also respect the media leg's current datagram limit.
+    pub fn packet(self, index: u64, data: &[u8]) -> Option<Vec<u8>> {
+        if !self.valid(index, data.len()) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(HEADER + data.len());
+        bytes.extend_from_slice(MAGIC);
+        bytes.push(match self.codec {
+            Codec::PcmS16Le => 0,
+            Codec::Opus => 1,
+        });
+        bytes.extend_from_slice(&self.generation.get().to_le_bytes());
+        bytes.extend_from_slice(&index.to_le_bytes());
+        bytes.extend_from_slice(data);
+        Some(bytes)
+    }
+
+    pub fn is_audio(bytes: &[u8]) -> bool {
+        bytes.starts_with(MAGIC)
+    }
+
+    /// Validate framing before copying. The decoder must separately check
+    /// that an Opus payload actually yields exactly FRAMES stereo frames.
+    fn parse(self, bytes: &[u8]) -> Option<(u64, &[u8])> {
+        let data = bytes.get(HEADER..)?;
+        let codec = match bytes[4] {
+            0 => Codec::PcmS16Le,
+            1 => Codec::Opus,
+            _ => return None,
+        };
+        let generation = u64::from_le_bytes(bytes[5..13].try_into().ok()?);
+        let index = u64::from_le_bytes(bytes[13..HEADER].try_into().ok()?);
+        (Self::is_audio(bytes)
+            && generation == self.generation.get()
+            && codec == self.codec
+            && self.valid(index, data.len()))
+        .then_some((index, data))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Counts {
+    pub invalid: u64,
+    pub duplicate: u64,
+    pub late: u64,
+    pub skipped: u64,
+    pub missing: u64,
+    pub rebuffered: u64,
+    pub delivered: u64,
+    pub peak: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Tick {
+    Wait,
+    /// Render exactly one period of concealment or silence.
+    Gap(u64),
+    Data(u64, Vec<u8>),
+}
+
+/// Use on a decoder worker, never on a hardware callback. All times are
+/// microseconds from the same receiver-local monotonic clock.
+pub struct Playout {
+    track: Track,
+    delay: u64,
+    due: Option<u64>,
+    next: u64,
+    queue: VecDeque<(u64, Vec<u8>)>,
+    closed: bool,
+    counts: Counts,
+}
+
+impl Playout {
+    pub fn new(track: Track, delay_blocks: u8) -> Option<Self> {
+        if usize::from(delay_blocks) >= LIMIT {
+            return None;
+        }
+        Some(Self {
+            track,
+            delay: u64::from(delay_blocks) * PERIOD_US,
+            due: None,
+            next: 0,
+            queue: VecDeque::with_capacity(LIMIT),
+            closed: false,
+            counts: Counts::default(),
+        })
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+    pub fn deadline_us(&self) -> Option<u64> {
+        self.due
+    }
+
+    /// Irreversible. Create a new instance and generation for a new grant.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.due = None;
+        self.queue.clear();
+    }
+
+    pub fn push(&mut self, now: u64, bytes: &[u8]) -> bool {
+        if self.closed {
+            return false;
+        }
+        let Some((index, data)) = self.track.parse(bytes) else {
+            self.counts.invalid += 1;
+            return false;
+        };
+        if index < self.next {
+            self.counts.late += 1;
+            return false;
+        }
+        if self.due.is_none() {
+            self.next = index;
+            self.due = Some(now.saturating_add(self.delay));
+        }
+        if index - self.next >= LIMIT as u64 {
+            // Recover from a stopped consumer without replaying the backlog.
+            let resume = index - self.delay / PERIOD_US;
+            self.skip_to(resume);
+            self.due = Some(now);
+        }
+        let pos = self.queue.partition_point(|(seq, _)| *seq < index);
+        if self.queue.get(pos).is_some_and(|(seq, _)| *seq == index) {
+            self.counts.duplicate += 1;
+            return false;
+        }
+        self.queue.insert(pos, (index, data.to_vec()));
+        self.counts.peak = self.counts.peak.max(self.queue.len());
+        true
+    }
+
+    fn skip_to(&mut self, resume: u64) {
+        self.counts.skipped = self.counts.skipped.saturating_add(resume - self.next);
+        self.next = resume;
+        while self.queue.front().is_some_and(|(i, _)| *i < resume) {
+            self.queue.pop_front();
+        }
+    }
+
+    /// A delayed worker emits at most one current block. Never fill a
+    /// device queue with all the periods that elapsed while it was asleep.
+    pub fn tick(&mut self, now: u64) -> Tick {
+        let Some(due) = self.due else {
+            return Tick::Wait;
+        };
+        if now < due {
+            return Tick::Wait;
+        }
+        let elapsed = (now - due) / PERIOD_US;
+        // The source may have paused too. Never discard an arbitrary
+        // number of *future* packets based only on our elapsed wall time.
+        let limit = self.queue.back().map_or(self.next, |(seq, _)| seq + 1);
+        self.skip_to(self.next.saturating_add(elapsed).min(limit));
+        self.due = Some(now.saturating_add(PERIOD_US - (now - due) % PERIOD_US));
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        if let Some((_, data)) = self.queue.pop_front_if(|(i, _)| *i == id) {
+            self.counts.delivered += 1;
+            Tick::Data(id, data)
+        } else {
+            self.counts.missing += 1;
+            if self.queue.is_empty() {
+                // A sender clock that falls behind would otherwise stay
+                // late forever. Preserve the sequence fence on restart.
+                self.due = None;
+                self.counts.rebuffered += 1;
+            }
+            Tick::Gap(id)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const TRACK: Track = Track {
+        generation: NonZeroU64::MIN,
+        codec: Codec::Opus,
+    };
+    fn packet(id: u64) -> Vec<u8> {
+        TRACK.packet(id, &[id as u8]).unwrap()
+    }
+
+    #[test]
+    fn reorder_loss_late_and_stop() {
+        let mut q = Playout::new(TRACK, 2).unwrap();
+        for id in [0, 2, 1, 4] {
+            assert!(q.push(50, &packet(id)));
+        }
+        assert!(!q.push(50, &packet(2)));
+        assert_eq!(q.tick(10049), Tick::Wait);
+        for id in 0..3 {
+            assert_eq!(
+                q.tick(10050 + id * PERIOD_US),
+                Tick::Data(id, vec![id as u8])
+            );
+        }
+        assert_eq!(q.tick(25050), Tick::Gap(3));
+        assert!(!q.push(25051, &packet(3)));
+        q.close();
+        assert_eq!(q.tick(30050), Tick::Wait);
+        assert!(!q.push(30051, &packet(5)));
+        assert_eq!(
+            (q.counts.duplicate, q.counts.missing, q.counts.late),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn blocked_worker_stays_bounded_and_resumes_once() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        for id in 0..=40 {
+            assert!(q.push(id * PERIOD_US, &packet(id)));
+        }
+        assert_eq!(q.tick(200000), Tick::Data(37, vec![37]));
+        assert_eq!(q.tick(200000), Tick::Wait);
+        assert_eq!(q.counts.skipped, 37);
+        assert!(q.counts.peak <= LIMIT);
+        assert_eq!(q.tick(210001), Tick::Data(39, vec![39]));
+        assert_eq!(q.deadline_us(), Some(215000));
+    }
+
+    #[test]
+    fn source_pause_rebases_time_without_replaying_old_audio() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        assert!(q.push(0, &packet(9)));
+        assert_eq!(q.tick(15_000), Tick::Data(9, vec![9]));
+        assert_eq!(q.tick(180_000), Tick::Gap(10));
+        assert_eq!(q.tick(185_000), Tick::Wait);
+        assert!(!q.push(190_000, &packet(10)));
+        assert!(q.push(195_000, &packet(11)));
+        assert_eq!(q.tick(209_999), Tick::Wait);
+        assert_eq!(q.tick(210_000), Tick::Data(11, vec![11]));
+        assert_eq!(q.counts.rebuffered, 1);
+    }
+
+    #[test]
+    fn reject_malformed_or_wrong_track_before_start() {
+        let mut q = Playout::new(TRACK, 2).unwrap();
+        let data = packet(0);
+        for n in 0..data.len() {
+            assert!(!q.push(0, &data[..n]));
+        }
+        for offset in [0, 4, 5] {
+            let mut bad = data.clone();
+            bad[offset] ^= 1;
+            assert!(!q.push(0, &bad));
+        }
+        assert!(!q.push(0, &[0; MAX_DATAGRAM + 1]));
+        assert_eq!(q.deadline_us(), None);
+        assert!(Playout::new(TRACK, 16).is_none());
+        let pcm = Track {
+            codec: Codec::PcmS16Le,
+            ..TRACK
+        };
+        assert!(pcm.packet(0, &[0; 959]).is_none());
+        assert_eq!(pcm.packet(0, &[0; 960]).unwrap().len(), MAX_DATAGRAM);
+        assert!(TRACK.packet(u64::MAX, &[1]).is_none());
+    }
+}
