@@ -7,9 +7,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::capture_loop::check_encoded;
 use crate::host_streamer::HostCursor;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::abr::AdaptiveFps;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use plugged_in_media::decoder::CodecHealBudget;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::{
     ColorMatrix, IdleDecision, IdleDetector, MediaError, PixelFormat, RefineAction,
@@ -202,6 +206,21 @@ pub(super) fn prebuild_linux_pipewire(
     Some(prebuilt)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn reuse_prestarted_capture(
+    stopped: bool,
+    matches_config: bool,
+    stop_cause: impl FnOnce() -> Option<plugged_in_media::MediaError>,
+) -> Result<bool, String> {
+    if !stopped {
+        return Ok(matches_config);
+    }
+    if let Some(e @ plugged_in_media::MediaError::PermissionDenied(_)) = stop_cause() {
+        return Err(e.to_string());
+    }
+    Ok(false)
+}
+
 /// Compute newly overwritten capture frames relative to a baseline established once the
 /// encoder loop begins consuming frames (ignoring pre-release overwrites during handshake).
 #[cfg(any(target_os = "macos", test))]
@@ -253,6 +272,11 @@ impl EncoderWanHooks {
     /// Pre-encode frame admission (only paces while relayed; direct paths always pass).
     pub(super) fn admit(&self, now_us: u64, force_keyframe: bool) -> bool {
         !self.clamp.is_relayed() || self.clamp.admit_frame(now_us, true, force_keyframe)
+    }
+
+    /// Consume any forced keyframe deferred by the `<= 30 fps` relay clamp.
+    pub(super) fn take_deferred_keyframe(&self) -> bool {
+        self.clamp.take_deferred_keyframe()
     }
 
     /// Pre-encode minimum frame interval (nanoseconds) for live Linux PipeWire capture.
@@ -453,6 +477,24 @@ fn wait_frame_period_or_input_wake(
     }
 }
 
+/// Publish the new VACK fence only after the replacement has produced a
+/// complete random-access frame. The sender must read wire_stream_gen from
+/// this same gate when reannouncing VCFG.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn note_encoded(
+    abr: &std::sync::Mutex<GenerationFencedAbrGate>,
+    now_us: u64,
+    frame: &EncodedFrame,
+    replacement: bool,
+) {
+    if let Ok(mut gate) = abr.lock() {
+        if replacement {
+            gate.advance_generation(crate::recovery::next_stream_generation());
+        }
+        gate.note_frame_sent(now_us, frame.frame_id, frame.is_keyframe);
+    }
+}
+
 /// Dedicated-thread capture + encode loop. Sends `(frame, fec_group, enc_start_us)` so the
 /// async sender can attribute every host stage.
 ///
@@ -592,25 +634,24 @@ pub(super) fn run_pinned_blocking_encoder(
             queue_depth: 4,
         });
 
-        let prestarted_cap = cap_cfg.and_then(|expected| {
-            let cap = prestarted_capture
+        let prestarted_cap = if let Some(expected) = cap_cfg
+            && let Some(cap) = prestarted_capture
                 .as_mut()
-                .and_then(super::host::PrestartedMonitorCapture::take_mac_capturer)?;
-            if cap.config() == expected && !cap.stats().stopped {
-                Some(cap)
-            } else {
-                drop(cap);
-                None
-            }
-        });
-        // Snapshot pre-release overwrites right at hand-off (before VT setup/diagnostics) so
-        // real post-release overwrites are never masked; fresh capturers always start at 0.
+                .and_then(super::host::PrestartedMonitorCapture::take_mac_capturer)
+        {
+            reuse_prestarted_capture(cap.stats().stopped, cap.config() == expected, || {
+                cap.stop_cause()
+            })?
+            .then_some(cap)
+        } else {
+            None
+        };
         let mut prev_overwritten: u64 = prestarted_cap
             .as_ref()
             .map_or(0, MacScreenCapturer::frames_overwritten);
         drop(prestarted_capture);
 
-        let (mut encoder, capturer) = match (prestarted_cap, cap_cfg) {
+        let (mut encoder, mut capturer) = match (prestarted_cap, cap_cfg) {
             (Some(cap), _) => {
                 let enc = MacHevcEncoder::take_prewarmed_or_new(enc_cfg)
                     .map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
@@ -678,6 +719,7 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut idle_detector = IdleDetector::new();
         let mut static_refiner = StaticRefiner::new(StaticRefinePolicy::default());
         let mut last_observed_input_seq = last_injected_input_seq.load(Ordering::Acquire);
+        let mut heal = CodecHealBudget::default();
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut desired_kbps: u32 = initial_bitrate_kbps;
@@ -685,10 +727,43 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut paced_pending = false;
         let mut next_capture_us = 0u64;
 
+        let mut failed_encoder = None;
         while !stop_flag.load(Ordering::Relaxed) {
+            if let Some(e) = failed_encoder.take() {
+                if stop_flag.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let Some(fresh) = crate::capture_loop::rebuild_mac(
+                    &mut heal,
+                    e,
+                    encoder,
+                    &mut capturer,
+                    EncoderConfig {
+                        target_bitrate_bps: applied_kbps.saturating_mul(1000),
+                        ..enc_cfg
+                    },
+                    &stop_flag,
+                    None,
+                )?
+                else {
+                    return Ok(());
+                };
+                encoder = fresh;
+                idle_detector.invalidate();
+                static_refiner.cancel();
+                paced_pending = false;
+                next_capture_us = 0;
+                prev_overwritten = capturer
+                    .as_ref()
+                    .map_or(0, MacScreenCapturer::frames_overwritten);
+            }
             let loop_start = Instant::now();
             let captured_frame = if let Some(ref cap) = capturer {
                 let frame = cap.recv_timeout(Duration::from_millis(20));
+                if let Some(e) = cap.stop_cause() {
+                    failed_encoder = Some(e);
+                    continue;
+                }
                 let now_overwritten = cap.frames_overwritten();
                 let delta = overwrite_delta(now_overwritten, prev_overwritten);
                 if delta > 0 {
@@ -705,9 +780,7 @@ pub(super) fn run_pinned_blocking_encoder(
                         );
                     }
                 }
-                if frame.is_none() && cap.stats().stopped {
-                    break;
-                }
+
                 frame
             } else {
                 None
@@ -742,7 +815,7 @@ pub(super) fn run_pinned_blocking_encoder(
             }
             let stress_kf = wan_hooks.stress_keyframe();
             let action_kf = action.is_some_and(|a| a.force_keyframe);
-            let force_kf = frame_id == 1 || action_kf || stress_kf;
+            let mut force_kf = heal.needs_keyframe() || frame_id == 1 || action_kf || stress_kf;
             let is_recovery_idr = frame_id > 1 && (action_kf || stress_kf);
             let fec_group = action.map_or(8, |a| a.fec_group_size);
             let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
@@ -784,6 +857,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 && wan_hooks.admit(now_us, false);
 
             if captured_frame.is_some() || refresh_paced {
+                force_kf |= wan_hooks.take_deferred_keyframe();
                 paced_pending = false;
                 next_capture_us = if !paced {
                     0
@@ -803,7 +877,8 @@ pub(super) fn run_pinned_blocking_encoder(
                     effective_kbps,
                     force_keyframe: force_kf,
                     stress_keyframe: stress_kf,
-                    drain_active: action.is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
+                    drain_active: action
+                        .is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
                     input_pending,
                     new_capture_pending: captured_frame.is_some() || refresh_paced,
                 },
@@ -827,11 +902,14 @@ pub(super) fn run_pinned_blocking_encoder(
                         ),
                     ))
                 } else if capturer.is_some() {
-                    if (force_kf || refresh_paced)
+                    let fallback_admit = refresh_paced
+                        || (force_kf && !paced_pending && wan_hooks.admit(now_us, true));
+                    if fallback_admit
                         && !wan_hooks.clamp.video_paused()
                         && let Some(ref cap) = capturer
                         && let Some(last_pb) = cap.last_complete_frame()
                     {
+                        force_kf |= wan_hooks.take_deferred_keyframe();
                         paced_pending = false;
                         Some((
                             0,
@@ -839,6 +917,12 @@ pub(super) fn run_pinned_blocking_encoder(
                                 &last_pb, frame_id, 0, now_us, now_us, input_seq, force_kf,
                             ),
                         ))
+                    } else if force_kf && !paced_pending && !wan_hooks.clamp.video_paused() {
+                        // A forced keyframe on a static screen was paced out by the <= 30 fps
+                        // relay clamp; mark `paced_pending` so `refresh_paced` emits the owed
+                        // keyframe on the next admitted slot.
+                        paced_pending = true;
+                        None
                     } else if static_refiner.poll(now_us, refine_eligible)
                         == RefineAction::EmitRefine
                         && let Some(ref cap) = capturer
@@ -857,6 +941,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 } else if !wan_hooks.admit(now_us, force_kf) {
                     None
                 } else {
+                    force_kf |= wan_hooks.take_deferred_keyframe();
                     if force_kf {
                         idle_detector.invalidate();
                     }
@@ -918,10 +1003,9 @@ pub(super) fn run_pinned_blocking_encoder(
                 };
 
             if let Some((cap_seq, res)) = encode_attempt {
-                match res {
+                let replacement = heal.needs_keyframe();
+                match check_encoded(&mut heal, res) {
                     Ok(ef) => {
-                        let sent_id = ef.frame_id;
-                        let sent_kf = ef.is_keyframe;
                         let encoded_len = ef.hvcc_payload.len();
                         let encoded_at = now_monotonic_us();
                         if emitted_refine {
@@ -929,14 +1013,12 @@ pub(super) fn run_pinned_blocking_encoder(
                         } else if !is_recovery_idr {
                             static_refiner.on_content(encoded_at);
                         }
+                        note_encoded(&abr, encoded_at, &ef, replacement);
                         if frame_tx
                             .blocking_send((ef, fec_group, enc_start_us))
                             .is_err()
                         {
                             break;
-                        }
-                        if let Ok(mut g) = abr.lock() {
-                            g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                     }
@@ -948,6 +1030,9 @@ pub(super) fn run_pinned_blocking_encoder(
                             cap_seq,
                             frame_id,
                         );
+                        if heal.should_recreate_encoder(&e) {
+                            failed_encoder = Some(e);
+                        }
                     }
                 }
             }
@@ -1155,6 +1240,7 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut renderer = renderer;
         let mut fast_test_card = (!is_pipewire && !high_entropy_synthetic && renderer.is_none())
             .then(|| FastTestCardNv12Generator::new(width, height));
+        let mut heal = CodecHealBudget::default();
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_pw_capture_seq: u64 = 0;
@@ -1258,10 +1344,11 @@ pub(super) fn run_pinned_blocking_encoder(
                     wan_hooks.live_pre_encode_min_interval_ns(fps, active_fps),
                 );
                 encoder.recv_timeout(Duration::from_millis(20))
-            } else if !wan_hooks.admit(now_monotonic_us(), frame_id == 1) {
+            } else if !wan_hooks.admit(now_monotonic_us(), heal.needs_keyframe() || frame_id == 1) {
                 None
             } else {
-                let force_kf = frame_id == 1;
+                let deferred_kf = wan_hooks.take_deferred_keyframe();
+                let force_kf = deferred_kf || heal.needs_keyframe() || frame_id == 1;
                 if force_kf {
                     // Frame #1 is the first frame entering a fresh `vah265enc` pipeline and is
                     // already an IDR with VPS/SPS/PPS; skip redundant `force_keyframe()`.
@@ -1297,10 +1384,12 @@ pub(super) fn run_pinned_blocking_encoder(
                         RefineEligibilityInput {
                             relayed: wan_hooks.clamp.is_relayed(),
                             video_paused: wan_hooks.clamp.video_paused(),
-                            effective_kbps: wan_hooks.effective_kbps(encoder.current_bitrate_kbps()),
+                            effective_kbps: wan_hooks
+                                .effective_kbps(encoder.current_bitrate_kbps()),
                             force_keyframe: force_kf || recovery,
                             stress_keyframe: recovery,
-                            drain_active: action.is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
+                            drain_active: action
+                                .is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
                             input_pending,
                             new_capture_pending: false,
                         },
@@ -1332,6 +1421,15 @@ pub(super) fn run_pinned_blocking_encoder(
                     ))
                 }
             };
+            let replacement = heal.needs_keyframe();
+            let encode_attempt = encode_attempt.map(|result| -> Result<_, MediaError> {
+                let mut frame = check_encoded(&mut heal, result)?;
+                // PipeWire restarts its internal counter at one. Wire IDs must not rewind.
+                if is_pipewire {
+                    frame.frame_id = frame_id;
+                }
+                Ok(frame)
+            });
             let now_us = now_monotonic_us();
             last_tick_idle = !is_pipewire && encode_attempt.is_none();
             // Account for the pipeline's automatic first IDR before the first
@@ -1349,9 +1447,7 @@ pub(super) fn run_pinned_blocking_encoder(
                         static_refiner.on_content(now_us);
                     }
                 }
-                if let Ok(mut g) = abr.lock() {
-                    g.note_frame_sent(now_us, ef.frame_id, ef.is_keyframe);
-                }
+                note_encoded(&abr, now_us, ef, replacement);
             }
             while let Some(&(ts, bytes)) = recent_encoded_bytes.front() {
                 if now_us.saturating_sub(ts) > 1_000_000 {
@@ -1439,8 +1535,37 @@ pub(super) fn run_pinned_blocking_encoder(
                             cap_seq,
                             frame_id,
                         );
-                        if is_pipewire && matches!(e, MediaError::Unavailable(_)) {
-                            return Err(format!("Linux VA-API encoder pipeline failed: {e}"));
+                        if heal.should_recreate_encoder(&e) {
+                            if stop_flag.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let Some(fresh) = crate::capture_loop::rebuild_linux(
+                                &mut heal,
+                                e,
+                                encoder,
+                                &mut capture,
+                                EncoderConfig {
+                                    width,
+                                    height,
+                                    fps,
+                                    ..LINUX_STARTUP
+                                },
+                                &last_injected_input_seq,
+                                &cursor,
+                                &stop_flag,
+                                None,
+                                wan_hooks.live_pre_encode_min_interval_ns(fps, active_fps),
+                            )?
+                            else {
+                                return Ok(());
+                            };
+                            encoder = fresh;
+                            idle_detector.invalidate();
+                            static_refiner.cancel();
+                            recent_encoded_bytes.clear();
+                            recent_encoded_sum = 0;
+                            last_tick_idle = false;
+                            prev_pw_capture_seq = 0;
                         }
                     }
                 }
@@ -1569,6 +1694,48 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn only_a_complete_replacement_idr_advances_the_feedback_fence() {
+        use crate::capture_loop::check_encoded;
+        use crate::recovery::{GenerationFencedAbrGate, next_stream_generation};
+        use plugged_in_media::decoder::CodecHealBudget;
+        use plugged_in_media::{EncodedFrame, MediaError};
+
+        let epoch = next_stream_generation();
+        let abr = Mutex::new(GenerationFencedAbrGate::new(
+            epoch,
+            6000,
+            750,
+            20000,
+            Default::default(),
+        ));
+        let mut budget = CodecHealBudget::default();
+        budget
+            .reserve(
+                Instant::now(),
+                &MediaError::Unavailable("encoder stopped".into()),
+            )
+            .expect("budget");
+        let encode = |data: &[u8]| EncodedFrame::from_annex_b(data, 7, 42, 43, 1280, 720);
+        assert!(check_encoded(&mut budget, encode(&[0, 0, 1, 0x02, 1])).is_err());
+        assert_eq!(abr.lock().expect("gate").stream_generation(), epoch);
+        let replacement = budget.needs_keyframe();
+        let frame = check_encoded(
+            &mut budget,
+            encode(&[
+                0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1,
+            ]),
+        )
+        .expect("fresh IDR");
+        super::note_encoded(&abr, 44, &frame, replacement);
+        let fresh = abr.lock().expect("gate").stream_generation();
+        assert_ne!(fresh, epoch);
+        assert!(!budget.needs_keyframe());
+        super::note_encoded(&abr, 45, &frame, false);
+        assert_eq!(abr.lock().expect("gate").stream_generation(), fresh);
+    }
+
     #[test]
     fn high_refresh_negotiation_and_pacing() {
         use plugged_in_media::{
@@ -1640,9 +1807,13 @@ mod tests {
         let remaining = |base, elapsed, input| {
             super::frame_wait_remaining(&clamp, ms(base), ms(4), input, ms(elapsed))
         };
-        assert!(clamp.observe(relay, &NetworkPath::Idle));
+        let t0 = Instant::now();
+        assert!(clamp.observe_at(relay, &NetworkPath::Idle, t0));
         assert_eq!(remaining(16, 20, false), Duration::from_micros(13_333));
-        assert!(clamp.observe(CarrierTier::IrohDirect, &NetworkPath::DirectLan));
+        let direct = t0 + ms(1);
+        assert!(!clamp.observe_at(CarrierTier::IrohDirect, &NetworkPath::DirectLan, direct));
+        let lifted = direct + super::RelayClampGovernor::lift_stability();
+        assert!(clamp.observe_at(CarrierTier::IrohDirect, &NetworkPath::DirectLan, lifted));
         // Lift before parking or during the wait uses the same loop start.
         assert_eq!(remaining(16, 20, false), Duration::ZERO);
         assert_eq!(remaining(16, 6, false), ms(10));
@@ -1650,7 +1821,7 @@ mod tests {
         assert_eq!(remaining(16, 2, true), ms(2));
         assert_eq!(remaining(16, 6, true), Duration::ZERO);
         // A re-clamp before the waiter runs supersedes the earlier signal.
-        assert!(clamp.observe(relay, &NetworkPath::Idle));
+        assert!(clamp.observe_at(relay, &NetworkPath::Idle, lifted + ms(1)));
         assert_eq!(remaining(16, 20, false), Duration::from_micros(13_333));
     }
 
@@ -1705,29 +1876,45 @@ mod tests {
         let relay = CarrierTier::IrohRelay {
             capped_recovery: false,
         };
-        assert!(clamp.observe(relay, &NetworkPath::Idle));
+        let t0 = Instant::now();
+        assert!(clamp.observe_at(relay, &NetworkPath::Idle, t0));
         assert_eq!(
             hooks.live_pre_encode_min_interval_ns(60, 60),
             crate::relay_clamp::RELAYED_MIN_FRAME_INTERVAL_US * 1_000
         );
 
         assert_eq!(hooks.live_pre_encode_min_interval_ns(120, 120), 33_333_000);
-        // Immediate lift back to DirectLan restores unclamped pass-through.
-        assert!(clamp.observe(CarrierTier::IrohDirect, &NetworkPath::DirectLan));
+        // Stable 5 s lift back to DirectLan restores unclamped pass-through.
+        let direct = t0 + Duration::from_millis(1);
+        assert!(!clamp.observe_at(CarrierTier::IrohDirect, &NetworkPath::DirectLan, direct));
+        let lifted1 = direct + super::RelayClampGovernor::lift_stability();
+        assert!(clamp.observe_at(CarrierTier::IrohDirect, &NetworkPath::DirectLan, lifted1));
         assert_eq!(hooks.live_pre_encode_min_interval_ns(60, 60), 0);
 
-        // Tailscale DERP also engages pre-encode 30 fps clamp; direct lifts immediately.
-        assert!(clamp.observe(
+        // Tailscale DERP also engages pre-encode 30 fps clamp; 5 s direct lifts it.
+        let derp_at = lifted1 + Duration::from_millis(1);
+        assert!(clamp.observe_at(
             CarrierTier::TailscaleRelay,
             &NetworkPath::TailscaleDerp {
                 region: "dub".into(),
-            }
+            },
+            derp_at,
         ));
         assert_eq!(
             hooks.live_pre_encode_min_interval_ns(60, 60),
             crate::relay_clamp::RELAYED_MIN_FRAME_INTERVAL_US * 1_000
         );
-        assert!(clamp.observe(CarrierTier::TailscaleDirect, &NetworkPath::TailscaleDirect));
+        let direct2 = derp_at + Duration::from_millis(1);
+        assert!(!clamp.observe_at(
+            CarrierTier::TailscaleDirect,
+            &NetworkPath::TailscaleDirect,
+            direct2,
+        ));
+        assert!(clamp.observe_at(
+            CarrierTier::TailscaleDirect,
+            &NetworkPath::TailscaleDirect,
+            direct2 + super::RelayClampGovernor::lift_stability(),
+        ));
         assert_eq!(hooks.live_pre_encode_min_interval_ns(60, 60), 0);
 
         // Stress sweep requesting 30 fps caps below native 60 fps; 60/120 fps stays unclamped.
@@ -1767,7 +1954,13 @@ mod tests {
             pause_hooks.live_pre_encode_min_interval_ns(120, 120),
             u64::MAX
         );
-        assert!(pause_clamp.observe(CarrierTier::DirectLan, &NetworkPath::DirectLan));
+        let direct = Instant::now();
+        assert!(!pause_clamp.observe_at(CarrierTier::DirectLan, &NetworkPath::DirectLan, direct));
+        assert!(pause_clamp.observe_at(
+            CarrierTier::DirectLan,
+            &NetworkPath::DirectLan,
+            direct + super::RelayClampGovernor::lift_stability()
+        ));
         assert_eq!(pause_hooks.live_pre_encode_min_interval_ns(60, 60), 0);
     }
 
@@ -1835,6 +2028,29 @@ mod tests {
         drop(enc);
         drop(sess);
         assert_eq!(*log.lock().unwrap(), vec!["encoder", "session"]);
+    }
+
+    #[test]
+    fn stopped_prestart_is_discarded_and_denial_stays_terminal() {
+        use plugged_in_media::decoder::screen_capture_stop;
+        assert_eq!(
+            super::reuse_prestarted_capture(true, true, || Some(screen_capture_stop(
+                Some(-3805),
+                true
+            ))),
+            Ok(false)
+        );
+        assert!(
+            super::reuse_prestarted_capture(true, true, || Some(screen_capture_stop(
+                Some(-3817),
+                true
+            )))
+            .is_err()
+        );
+        assert_eq!(
+            super::reuse_prestarted_capture(false, true, || panic!("live")),
+            Ok(true)
+        );
     }
 
     #[test]

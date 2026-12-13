@@ -44,7 +44,8 @@ pub use codec_limits::{
 };
 pub use decoder::{
     DecodedOutput, DecoderFactory, NativeDecoderFactory, NullDecoderFactory, NullVideoDecoder,
-    VideoDecoder, prewarm_platform_decoder_async, prewarm_platform_encoder_async,
+    RecoveringDecoderFactory, VideoDecoder, prewarm_platform_decoder_async,
+    prewarm_platform_encoder_async,
 };
 pub use idle::{
     IdleDecision, IdleDetector, RefineAction, RefineEligibilityInput, StaticRefinePolicy,

@@ -7,9 +7,123 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::now_monotonic_us;
 use crate::types::{ColorMatrix, EncodedFrame, MediaError, PixelFormat, VideoFrame};
+
+/// ScreenCaptureKit SCStreamErrorCode. Only known interruptions permit
+/// restarting capture. A missing reason must never override a picker stop.
+pub fn screen_capture_stop(code: Option<isize>, authorised: bool) -> MediaError {
+    if !authorised {
+        return MediaError::PermissionDenied(format!(
+            "Screen Recording TCC access withdrawn (SCK {code:?})"
+        ));
+    }
+    let reason = match code {
+        Some(-3801) => "user declined Screen Recording",
+        Some(-3803) => "missing screen capture entitlement",
+        Some(-3817) => "user stopped sharing",
+        Some(-3821) => "system stopped sharing",
+        Some(-3802 | -3804 | -3805 | -3811 | -3813 | -3814 | -3815) => {
+            return MediaError::Unavailable(format!("ScreenCaptureKit interrupted (SCK {code:?})"));
+        }
+        _ => "sharing stopped without a recoverable reason",
+    };
+    MediaError::PermissionDenied(format!("ScreenCaptureKit: {reason} (SCK {code:?})"))
+}
+
+/// Session-local sliding window. A failed constructor also spends its slot.
+#[derive(Default, Debug)]
+pub struct CodecHealBudget {
+    attempts: [Option<Instant>; 2],
+    generation: u64,
+    awaiting_idr: bool,
+    consecutive_invalid: u8,
+}
+
+impl CodecHealBudget {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn needs_keyframe(&self) -> bool {
+        self.awaiting_idr
+    }
+
+    /// Rate control can drop any number of frames without breaking a session.
+    pub fn should_recreate_encoder(&self, cause: &MediaError) -> bool {
+        matches!(
+            cause,
+            MediaError::Unavailable(_) | MediaError::OsStatus { .. }
+        )
+    }
+
+    /// Require repeated corrupt input before retiring a live decoder.
+    pub fn should_recreate(&mut self, cause: &MediaError) -> bool {
+        if matches!(cause, MediaError::InvalidBitstream(_)) {
+            self.consecutive_invalid = self.consecutive_invalid.saturating_add(1);
+            return self.consecutive_invalid >= 2;
+        }
+        !matches!(
+            cause,
+            MediaError::AwaitingKeyframe | MediaError::FrameDropped(_)
+        )
+    }
+
+    pub fn reserve(&mut self, now: Instant, cause: &MediaError) -> Result<(), String> {
+        if matches!(
+            cause,
+            MediaError::PermissionDenied(_) | MediaError::InvalidDimensions { .. }
+        ) {
+            return Err(cause.to_string());
+        }
+        if self.attempts[0]
+            .is_some_and(|oldest| now.saturating_duration_since(oldest) < Duration::from_secs(10))
+        {
+            return Err(format!(
+                "codec recreation budget exhausted (2 in 10s): {cause}"
+            ));
+        }
+        self.attempts = [self.attempts[1], Some(now)];
+        self.generation = self.generation.saturating_add(1);
+        self.awaiting_idr = true;
+        self.consecutive_invalid = 0;
+        Ok(())
+    }
+
+    /// Spend before construction, including failed attempts. A single outage
+    /// stays bounded even if slow constructors outlast the sliding window.
+    pub fn recreate<T>(
+        &mut self,
+        cause: &MediaError,
+        mut build: impl FnMut() -> Result<T, MediaError>,
+    ) -> Result<T, String> {
+        self.reserve(Instant::now(), cause)?;
+        match build() {
+            Ok(fresh) => Ok(fresh),
+            Err(error) => {
+                self.reserve(Instant::now(), &error)?;
+                build()
+                    .map_err(|last| format!("codec recreation failed twice after {cause}: {last}"))
+            }
+        }
+    }
+
+    /// Do not let a dependent frame or an incomplete header open a new generation.
+    pub fn accepts(&self, frame: &EncodedFrame) -> bool {
+        !self.awaiting_idr
+            || (frame.is_keyframe
+                && frame
+                    .param_sets
+                    .as_ref()
+                    .is_some_and(|sets| !sets.is_empty()))
+    }
+
+    pub fn accepted(&mut self) {
+        self.awaiting_idr = false;
+        self.consecutive_invalid = 0;
+    }
+}
 
 /// Decoded output emitted by a [`VideoDecoder`].
 #[derive(Debug)]
@@ -51,6 +165,11 @@ pub trait VideoDecoder: Send {
     /// Non-blocking poll for the next decoded output or asynchronous decode error.
     fn poll(&mut self) -> Option<Result<DecodedOutput, MediaError>>;
 
+    /// Latched failure after bounded recovery. No further submissions can succeed.
+    fn terminal_error(&self) -> Option<&str> {
+        None
+    }
+
     /// Return a consumed [`VideoFrame`] back into the decoder's buffer pool if applicable.
     fn recycle(&mut self, _frame: VideoFrame) {}
 
@@ -71,6 +190,116 @@ pub trait DecoderFactory: Send + Sync + 'static {
         matrix: ColorMatrix,
         notify: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Box<dyn VideoDecoder>, MediaError>;
+}
+
+type RebuildDecoder = dyn FnMut() -> Result<Box<dyn VideoDecoder>, MediaError> + Send;
+
+/// Retains the factory recipe, never a previous generation's frames or parameter sets.
+pub struct RecoveringDecoder {
+    inner: Option<Box<dyn VideoDecoder>>,
+    rebuild: Box<RebuildDecoder>,
+    budget: CodecHealBudget,
+    terminal: Option<String>,
+    notify: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl RecoveringDecoder {
+    pub fn new(
+        inner: Box<dyn VideoDecoder>,
+        rebuild: impl FnMut() -> Result<Box<dyn VideoDecoder>, MediaError> + Send + 'static,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            rebuild: Box::new(rebuild),
+            budget: CodecHealBudget::default(),
+            terminal: None,
+            notify: None,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.budget.generation()
+    }
+
+    fn fail(&mut self, cause: MediaError) -> MediaError {
+        if !self.budget.should_recreate(&cause) {
+            if !matches!(cause, MediaError::FrameDropped(_)) {
+                self.budget.awaiting_idr = true;
+            }
+            return cause;
+        }
+        drop(self.inner.take());
+        match self.budget.recreate(&cause, &mut self.rebuild) {
+            Ok(mut fresh) => {
+                if let Some(cb) = &self.notify {
+                    fresh.on_frame_ready_notify(Arc::clone(cb));
+                }
+                self.inner = Some(fresh);
+                cause
+            }
+            Err(message) => {
+                self.terminal = Some(message.clone());
+                MediaError::Unavailable(message)
+            }
+        }
+    }
+}
+
+impl VideoDecoder for RecoveringDecoder {
+    fn backend_name(&self) -> &'static str {
+        self.inner.as_ref().map_or("failed", |d| d.backend_name())
+    }
+
+    fn terminal_error(&self) -> Option<&str> {
+        self.terminal.as_deref()
+    }
+
+    fn submit(&mut self, frame: &EncodedFrame, reasm_done_us: u64) -> Result<(), MediaError> {
+        let Some(inner) = &mut self.inner else {
+            return Err(MediaError::Unavailable(
+                self.terminal.clone().unwrap_or_default(),
+            ));
+        };
+        if !self.budget.accepts(frame) {
+            return Err(MediaError::AwaitingKeyframe);
+        }
+        match inner.submit(frame, reasm_done_us) {
+            Ok(()) => {
+                self.budget.awaiting_idr = false;
+                Ok(())
+            }
+            Err(e) => Err(self.fail(e)),
+        }
+    }
+
+    fn poll(&mut self) -> Option<Result<DecodedOutput, MediaError>> {
+        match self.inner.as_mut()?.poll()? {
+            Ok(output) => {
+                self.budget.consecutive_invalid = 0;
+                Some(Ok(output))
+            }
+            Err(e) => Some(Err(self.fail(e))),
+        }
+    }
+
+    fn recycle(&mut self, frame: VideoFrame) {
+        if let Some(inner) = &mut self.inner {
+            inner.recycle(frame);
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.inner.is_some() {
+            let _ = self.fail(MediaError::Unavailable("decoder reset requested".into()));
+        }
+    }
+
+    fn on_frame_ready_notify(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(inner) = &mut self.inner {
+            inner.on_frame_ready_notify(Arc::clone(&cb));
+        }
+        self.notify = Some(cb);
+    }
 }
 
 /// Headless discard decoder that immediately emits [`DecodedOutput::RenderedToSurface`].
@@ -208,10 +437,6 @@ impl VideoDecoder for AppleVideoDecoderAdapter {
 #[cfg(target_os = "linux")]
 struct LinuxVaapiDecoderAdapter {
     inner: crate::linux::LinuxVaapiHevcDecoder,
-    width: u32,
-    height: u32,
-    matrix: ColorMatrix,
-    notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -223,17 +448,11 @@ impl LinuxVaapiDecoderAdapter {
         notify: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, MediaError> {
         let mut dec = crate::linux::LinuxVaapiHevcDecoder::new(width, height, matrix)?;
-        if let Some(ref cb) = notify {
-            dec = dec.with_on_frame(Arc::clone(cb));
+        if let Some(cb) = notify {
+            dec = dec.with_on_frame(cb);
         }
-        let _ = dec.prewarm();
-        Ok(Self {
-            inner: dec,
-            width,
-            height,
-            matrix,
-            notify,
-        })
+        dec.prewarm()?;
+        Ok(Self { inner: dec })
     }
 }
 
@@ -266,20 +485,27 @@ impl VideoDecoder for LinuxVaapiDecoderAdapter {
         self.inner.recycle_frame(frame);
     }
 
-    fn reset(&mut self) {
-        if let Ok(mut dec) =
-            crate::linux::LinuxVaapiHevcDecoder::new(self.width, self.height, self.matrix)
-        {
-            if let Some(ref cb) = self.notify {
-                dec = dec.with_on_frame(Arc::clone(cb));
-            }
-            self.inner = dec;
-        }
-    }
-
     fn on_frame_ready_notify(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
-        self.inner.set_on_frame(Arc::clone(&cb));
-        self.notify = Some(cb);
+        self.inner.set_on_frame(cb);
+    }
+}
+
+/// Wrap an injected decoder factory once, at session setup. The native
+/// factory already provides the same recovery boundary.
+pub struct RecoveringDecoderFactory(pub Arc<dyn DecoderFactory>);
+
+impl DecoderFactory for RecoveringDecoderFactory {
+    fn create(
+        &self,
+        width: u32,
+        height: u32,
+        pixel_format: PixelFormat,
+        matrix: ColorMatrix,
+        notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Box<dyn VideoDecoder>, MediaError> {
+        let factory = Arc::clone(&self.0);
+        let create = move || factory.create(width, height, pixel_format, matrix, notify.clone());
+        Ok(Box::new(RecoveringDecoder::new(create()?, create)))
     }
 }
 
@@ -291,6 +517,24 @@ impl VideoDecoder for LinuxVaapiDecoderAdapter {
 pub struct NativeDecoderFactory;
 
 impl DecoderFactory for NativeDecoderFactory {
+    fn create(
+        &self,
+        width: u32,
+        height: u32,
+        pixel_format: PixelFormat,
+        matrix: ColorMatrix,
+        notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Box<dyn VideoDecoder>, MediaError> {
+        let create = move || {
+            PlatformDecoderFactory.create(width, height, pixel_format, matrix, notify.clone())
+        };
+        Ok(Box::new(RecoveringDecoder::new(create()?, create)))
+    }
+}
+
+struct PlatformDecoderFactory;
+
+impl DecoderFactory for PlatformDecoderFactory {
     fn create(
         &self,
         width: u32,

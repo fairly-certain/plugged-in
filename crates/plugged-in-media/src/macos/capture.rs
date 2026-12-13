@@ -668,11 +668,25 @@ struct ScStreamSharedState {
     latest: Mutex<Option<CapturedMacFrame>>,
     last_complete: Mutex<Option<MacPixelBuffer>>,
     notify_cv: Condvar,
-    stop_error: Mutex<Option<String>>,
+    stop_error: Mutex<Option<MediaError>>,
+    stop_reason_ready: Condvar,
     on_frame: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl ScStreamSharedState {
+    fn stop(&self, cause: MediaError) {
+        let mut slot = self
+            .stop_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(*slot, Some(MediaError::PermissionDenied(_))) {
+            *slot = Some(cause);
+        }
+        self.stopped.store(true, Ordering::Release);
+        self.stop_reason_ready.notify_all();
+        self.notify_cv.notify_all();
+    }
+
     fn new(on_frame: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         Self {
             stopping: AtomicBool::new(false),
@@ -685,6 +699,7 @@ impl ScStreamSharedState {
             last_complete: Mutex::new(None),
             notify_cv: Condvar::new(),
             stop_error: Mutex::new(None),
+            stop_reason_ready: Condvar::new(),
             on_frame: Mutex::new(on_frame),
         }
     }
@@ -759,14 +774,22 @@ unsafe extern "C" fn sc_output_did_output_sample(
         Ok(None) => {
             state.idle_frames_skipped.fetch_add(1, Ordering::Relaxed);
         }
-        Err(e) => {
+        Err(_) => {
+            // The output queue may beat the delegate. Fence frames immediately,
+            // but let the delegate provide the authoritative NSError.
             state.stopped.store(true, Ordering::Release);
-            if let Ok(mut err) = state.stop_error.lock() {
-                *err = Some(e.to_string());
-            }
             state.notify_cv.notify_all();
         }
     }
+}
+
+unsafe fn sc_error(error: *mut c_void) -> MediaError {
+    // SAFETY: ScreenCaptureKit supplies a borrowed NSError for this callback.
+    let code = unsafe { error.cast::<AnyObject>().as_ref() }.map(|object| {
+        // SAFETY: NSError.code returns NSInteger, pointer-sized on macOS.
+        unsafe { objc2::msg_send![object, code] }
+    });
+    crate::decoder::screen_capture_stop(code, has_screen_capture_permission())
 }
 
 unsafe extern "C" fn sc_delegate_did_stop(
@@ -792,13 +815,8 @@ unsafe extern "C" fn sc_delegate_did_stop(
     }
     // SAFETY: Borrowed reference to live `ScStreamSharedState`.
     let state = unsafe { &*(state_ptr as *const ScStreamSharedState) };
-    state.stopped.store(true, Ordering::Release);
-    if !error.is_null()
-        && let Ok(mut err) = state.stop_error.lock()
-    {
-        *err = Some("ScreenCaptureKit stream stopped by macOS".into());
-    }
-    state.notify_cv.notify_all();
+    // SAFETY: The delegate receives a live NSError or nil.
+    state.stop(unsafe { sc_error(error) });
 }
 
 unsafe extern "C" fn sc_output_dealloc(this: *mut AnyObject, _cmd: Sel) {
@@ -983,10 +1001,10 @@ impl MacScreenCapturer {
             // Retry up to ~1s so a freshly attached `MacVirtualDisplay` appears in `SCShareableContent`.
             let deadline = Instant::now() + Duration::from_millis(1200);
             let sc_display: *mut c_void = loop {
-                let (tx, rx) = mpsc::sync_channel::<Result<usize, String>>(1);
+                let (tx, rx) = mpsc::sync_channel::<Result<usize, MediaError>>(1);
                 let block = RcBlock::new(move |content: *mut c_void, error: *mut c_void| {
                     if !error.is_null() || content.is_null() {
-                        let _ = tx.send(Err("SCShareableContent returned error or nil".into()));
+                        let _ = tx.send(Err(sc_error(error)));
                         return;
                     }
                     let displays = msg_0(content, sel_registerName(c"displays".as_ptr()));
@@ -1051,7 +1069,7 @@ impl MacScreenCapturer {
                             "SCDisplay not found for display_id={target_display_id}"
                         )));
                     }
-                    Ok(Err(e)) => return Err(MediaError::PermissionDenied(e)),
+                    Ok(Err(e)) => return Err(e),
                     Err(_) => {
                         return Err(MediaError::Unavailable(
                             "SCShareableContent timed out after 5s".into(),
@@ -1189,12 +1207,12 @@ impl MacScreenCapturer {
                 ));
             }
 
-            let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), MediaError>>(1);
             let start_block = RcBlock::new(move |err: *mut c_void| {
                 if err.is_null() {
                     let _ = start_tx.send(Ok(()));
                 } else {
-                    let _ = start_tx.send(Err("SCStream startCapture failed".into()));
+                    let _ = start_tx.send(Err(sc_error(err)));
                 }
             });
             let msg_start: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
@@ -1224,7 +1242,7 @@ impl MacScreenCapturer {
                         cfg,
                     };
                     drop(capturer);
-                    Err(MediaError::PermissionDenied(e))
+                    Err(e)
                 }
                 Err(_) => {
                     let capturer = Self {
@@ -1295,7 +1313,36 @@ impl MacScreenCapturer {
 
     /// Returns the last ScreenCaptureKit stop error message if the stream stopped abnormally.
     pub fn stop_error(&self) -> Option<String> {
-        self.state.stop_error.lock().ok()?.clone()
+        self.stop_cause().map(|cause| cause.to_string())
+    }
+
+    /// Check before consuming a queued frame, including a cached idle refresh.
+    pub fn stop_cause(&self) -> Option<MediaError> {
+        if !self.state.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self
+            .state
+            .stop_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Never block a delegate callback. Wait only on the capture consumer,
+        // and fail closed if a bare Stopped sample has no matching delegate.
+        let (guard, _) = self
+            .state
+            .stop_reason_ready
+            .wait_timeout_while(guard, Duration::from_millis(40), |reason| reason.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let authorised = has_screen_capture_permission();
+        Some(match guard.as_ref() {
+            Some(MediaError::Unavailable(reason)) if authorised => {
+                MediaError::Unavailable(reason.clone())
+            }
+            Some(MediaError::PermissionDenied(reason)) => {
+                MediaError::PermissionDenied(reason.clone())
+            }
+            _ => crate::decoder::screen_capture_stop(None, authorised),
+        })
     }
 }
 
@@ -1370,6 +1417,18 @@ impl Drop for MacScreenCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegate_stop_is_terminal_even_if_an_interruption_arrives_later() {
+        let state = ScStreamSharedState::new(None);
+        state.stop(crate::decoder::screen_capture_stop(Some(-3817), true));
+        state.stop(crate::decoder::screen_capture_stop(Some(-3811), true));
+        assert!(state.stopped.load(Ordering::Acquire));
+        let error = state.stop_error.lock().expect("stop cause");
+        assert!(
+            matches!(error.as_ref(), Some(MediaError::PermissionDenied(reason)) if reason.contains("-3817"))
+        );
+    }
 
     #[test]
     fn macos_cg_virtual_display_creates_and_detaches_cleanly() {

@@ -194,11 +194,16 @@ impl ReaderExitState {
     }
 }
 
-struct ReaderExitGuard(Arc<ReaderExitState>);
+struct ReaderExitGuard(Arc<ReaderExitState>, Option<Arc<dyn Fn() + Send + Sync>>);
 
 impl Drop for ReaderExitGuard {
     fn drop(&mut self) {
         self.0.mark_exited();
+        // May run before the last sender drops. Empty polls check the exit latch.
+        if let Some(wake) = &self.1 {
+            // A user callback must not cause a second panic during unwinding.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+        }
     }
 }
 
@@ -284,6 +289,14 @@ impl<T> ReaderChannel<T> {
     }
 
     fn on_pending_eos_error(&self) -> Option<Result<T, MediaError>> {
+        if self.exit.has_exited() {
+            // A final result may have raced the first Empty/Timeout. After the
+            // acquire on exited, the reader cannot publish another result.
+            return match self.rx.try_recv() {
+                Ok(item) => Some(item),
+                Err(_) => self.on_disconnected(),
+            };
+        }
         if !self.exit.is_eos_failed() {
             return None;
         }
@@ -792,7 +805,7 @@ impl LinuxVaapiHevcDecoder {
                 let reader_thread = thread::Builder::new()
                     .name("plugged-in-linux-dmabuf-rx".into())
                     .spawn(move || {
-                        let _exit_guard = ReaderExitGuard(Arc::clone(&exit_state_rx));
+                        let _exit_guard = ReaderExitGuard(Arc::clone(&exit_state_rx), on_frame.clone());
                         let appsink_ptr = appsink_addr as *mut c_void;
                         let mut cached_caps_ptr: usize = 0;
                         let mut negotiated_matrix = matrix;
@@ -926,14 +939,23 @@ impl LinuxVaapiHevcDecoder {
                             let (pts, dmabuf) = match extracted {
                                 Ok(v) => v,
                                 Err(e) => {
-                                    let _ = tx.send(Err(e));
+                                    let _ = tx.send(Err(MediaError::Unavailable(format!(
+                                        "DMA-BUF reader stopped: {e}"
+                                    ))));
                                     break;
                                 }
                             };
                             // Wait for AMD/Intel VCN hardware decode write fence on the dedicated decoder
                             // thread with checked error/timeout handling so Vulkan never samples unwritten surfaces.
                             if let Err(e) = dmabuf.wait_read_ready(25) {
+                                if let Ok(mut pending) = pending_by_pts.lock() {
+                                    pending.remove(&pts);
+                                }
+                                let e = decoder_fence_error(e);
                                 let _ = tx.send(Err(e));
+                                if let Some(wake) = &on_frame {
+                                    wake();
+                                }
                                 continue;
                             }
                             let decode_done_us = now_monotonic_us();
@@ -1093,7 +1115,7 @@ impl LinuxVaapiHevcDecoder {
         let reader_thread = match thread::Builder::new()
             .name("plugged-in-linux-vaapi-rx".into())
             .spawn(move || {
-                let _exit_guard = ReaderExitGuard(Arc::clone(&exit_state_rx));
+                let _exit_guard = ReaderExitGuard(Arc::clone(&exit_state_rx), on_frame.clone());
                 loop {
                     let mut nv12 = pool_rx
                         .try_recv()
@@ -1109,13 +1131,13 @@ impl LinuxVaapiHevcDecoder {
                             break;
                         }
                         SubprocessFrameRead::Truncated(e) => {
-                            let _ = tx.send(Err(MediaError::InvalidBitstream(format!(
+                            let _ = tx.send(Err(MediaError::Unavailable(format!(
                                 "VA-API stdout truncated frame: {e}"
                             ))));
                             break;
                         }
                         SubprocessFrameRead::Io(e) => {
-                            let _ = tx.send(Err(MediaError::InvalidBitstream(format!(
+                            let _ = tx.send(Err(MediaError::Unavailable(format!(
                                 "VA-API stdout read: {e}"
                             ))));
                             break;
@@ -1272,7 +1294,7 @@ impl LinuxVaapiHevcDecoder {
                 if let Ok(mut map) = self.pending_by_pts.lock() {
                     map.remove(&pts);
                 }
-                return Err(MediaError::InvalidBitstream(format!(
+                return Err(MediaError::Unavailable(format!(
                     "gst_app_src_push_buffer returned flow={flow}"
                 )));
             }
@@ -1296,7 +1318,7 @@ impl LinuxVaapiHevcDecoder {
             .ok_or_else(|| MediaError::Unavailable("decoder UDP addr missing".into()))?;
         for chunk in self.annex_b_buf.chunks(60_000) {
             sock.send_to(chunk, dst)
-                .map_err(|e| MediaError::InvalidBitstream(format!("UDP send HEVC AU: {e}")))?;
+                .map_err(|e| MediaError::Unavailable(format!("UDP send HEVC AU: {e}")))?;
         }
         Ok(())
     }
@@ -1400,6 +1422,16 @@ impl Drop for LinuxVaapiHevcDecoder {
     }
 }
 
+// gst_ffi returns strings. Preserve hard sync-file errors for recovery.
+fn decoder_fence_error(error: MediaError) -> MediaError {
+    match error {
+        MediaError::Unavailable(msg) if msg.starts_with("DMA-BUF fence timed out after ") => {
+            MediaError::FrameDropped(msg)
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1413,6 +1445,37 @@ mod tests {
 
     fn snapshot(events: &Events) -> Vec<&'static str> {
         events.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn only_fence_timeouts_are_transient() {
+        let classify = |reason: &str| decoder_fence_error(MediaError::Unavailable(reason.into()));
+        assert!(matches!(
+            classify("DMA-BUF fence timed out after 25ms"),
+            MediaError::FrameDropped(_)
+        ));
+        assert!(matches!(
+            classify("sync_file poll failed: bad fd"),
+            MediaError::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn exit_wakes_idle_viewer_before_sender_is_dropped() {
+        let (_tx, rx) = mpsc::channel::<Result<u8, MediaError>>();
+        let exit = Arc::new(ReaderExitState::default());
+        let channel = ReaderChannel::with_exit_state(rx, "decoder", Arc::clone(&exit));
+        let (wake, ready) = mpsc::channel();
+        drop(ReaderExitGuard(
+            exit,
+            Some(Arc::new(move || wake.send(()).expect("wake"))),
+        ));
+        ready.try_recv().expect("reader exit wake");
+        assert!(matches!(
+            channel.try_recv(),
+            Some(Err(MediaError::Unavailable(_)))
+        ));
+        assert!(channel.try_recv().is_none());
     }
 
     #[test]

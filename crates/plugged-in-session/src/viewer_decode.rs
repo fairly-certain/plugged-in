@@ -123,7 +123,10 @@ pub(crate) fn record_viewer_frame_telemetry(
         && let Some(mut ev) = rec.to_trace_event()
     {
         ev = ev
-            .with_stage(telemetry::viewer_stages::WIRE_FIRST_TO_LAST_SLICE, wire_span_us)
+            .with_stage(
+                telemetry::viewer_stages::WIRE_FIRST_TO_LAST_SLICE,
+                wire_span_us,
+            )
             .with_stage(telemetry::viewer_stages::REASM_TO_DEC_IN, reasm_to_dec_us)
             .with_stage(telemetry::viewer_stages::DECODE, decode_us)
             .with_stage(telemetry::viewer_stages::GPU_UPLOAD, gpu_upload_us)
@@ -354,7 +357,16 @@ pub(crate) fn drain_decoder_outputs_core<S: plugged_in_transport::TransportSessi
             }
             Err(e) => {
                 let msg = e.to_string();
-                had_error = true;
+                // A fence timeout loses presentation only. The decoder still
+                // owns the references needed for the next dependent frame.
+                if !matches!(e, plugged_in_media::MediaError::FrameDropped(_)) {
+                    had_error = true;
+                    clear_decode_metadata(
+                        pending_meta,
+                        prev_viewer_present_us,
+                        prev_host_capture_us,
+                    );
+                }
                 host.on_drop_event("viewer_decode_err", 0, None, &msg);
                 telemetry.record_drop(
                     Some(flight_prod),
@@ -364,8 +376,68 @@ pub(crate) fn drain_decoder_outputs_core<S: plugged_in_transport::TransportSessi
                     None,
                     &msg,
                 );
+                // A failed reader may repeatedly report the same error. Return
+                // immediately so the caller can send its recovery VACK.
+                break;
             }
         }
     }
     (decoded_any, had_error)
+}
+
+/// Also call on synchronous submit failure. The decoder owns the retry window
+/// and IDR gate. The caller owns PLI signalling and terminal session shutdown.
+pub(crate) fn reset_decode_chain(
+    decoder: &dyn VideoDecoder,
+    pending_meta: &mut HashMap<u32, PendingViewerFrameMeta>,
+    prev_viewer_present_us: &mut u64,
+    prev_host_capture_us: &mut u64,
+    host: &dyn ScreenShareHost,
+) {
+    clear_decode_metadata(pending_meta, prev_viewer_present_us, prev_host_capture_us);
+    if let Some(reason) = decoder.terminal_error() {
+        host.on_notice(format!("Video decoding stopped: {reason}"));
+    }
+}
+
+fn clear_decode_metadata(
+    pending_meta: &mut HashMap<u32, PendingViewerFrameMeta>,
+    prev_viewer_present_us: &mut u64,
+    prev_host_capture_us: &mut u64,
+) {
+    pending_meta.clear();
+    *prev_viewer_present_us = 0;
+    *prev_host_capture_us = 0;
+}
+
+#[cfg(test)]
+#[test]
+fn drain_then_terminal_reset_reports_once() {
+    use plugged_in_media::{MediaError, NullVideoDecoder, decoder::RecoveringDecoder};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Host(AtomicUsize);
+    impl ScreenShareHost for Host {
+        fn on_video_frame(
+            &self,
+            _: &plugged_in_media::VideoFrame,
+            _: bool,
+        ) -> crate::config::FramePresentation {
+            panic!("unexpected presentation")
+        }
+        fn on_notice(&self, message: String) {
+            assert!(message.contains("Video decoding stopped"));
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let host = Host(AtomicUsize::new(0));
+    let mut dec = RecoveringDecoder::new(Box::<NullVideoDecoder>::default(), || {
+        Err(MediaError::Unavailable("offline".into()))
+    });
+    dec.reset();
+    let mut meta = HashMap::new();
+    let (mut viewer, mut capture) = (10, 20);
+    clear_decode_metadata(&mut meta, &mut viewer, &mut capture);
+    reset_decode_chain(&dec, &mut meta, &mut viewer, &mut capture, &host);
+    assert_eq!(host.0.load(Ordering::Relaxed), 1);
+    assert_eq!((viewer, capture), (0, 0));
 }

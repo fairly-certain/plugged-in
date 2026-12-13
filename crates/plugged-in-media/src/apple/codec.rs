@@ -286,33 +286,89 @@ impl MacPixelBuffer {
             });
         }
 
-        // SAFETY: Buffer is locked read-only; plane slices are strictly bounded by `bpr * rows`
-        // and dropped before unlocking immediately below.
-        let out = unsafe {
-            let y_ptr = ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 0).cast::<u8>();
-            let y_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 0);
-            let uv_ptr = ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 1).cast::<u8>();
-            let uv_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 1);
-            let uv_rows = self.height as usize / pixel_format.chroma_height_div() as usize;
-
-            let y_slice = std::slice::from_raw_parts(y_ptr, y_bpr * self.height as usize);
-            let uv_slice = std::slice::from_raw_parts(uv_ptr, uv_bpr * uv_rows);
-
-            let res = f(Nv12PlanesRef {
-                width: self.width,
-                height: self.height,
-                y_plane: y_slice,
-                y_stride: y_bpr,
-                uv_plane: uv_slice,
-                uv_stride: uv_bpr,
-                pixel_format,
-                matrix,
-            });
-            ffi::CVPixelBufferUnlockBaseAddress(self.raw, ffi::kCVPixelBufferLock_ReadOnly);
-            res
+        struct ReadLock(ffi::CVPixelBufferRef);
+        impl Drop for ReadLock {
+            fn drop(&mut self) {
+                // SAFETY: Created only after a successful read lock.
+                unsafe {
+                    ffi::CVPixelBufferUnlockBaseAddress(self.0, ffi::kCVPixelBufferLock_ReadOnly);
+                }
+            }
+        }
+        let _lock = ReadLock(self.raw);
+        unsafe extern "C" {
+            fn CVPixelBufferGetPixelFormatType(buffer: ffi::CVPixelBufferRef) -> ffi::OSType;
+            fn CVPixelBufferGetPlaneCount(buffer: ffi::CVPixelBufferRef) -> usize;
+            fn CVPixelBufferGetHeightOfPlane(buffer: ffi::CVPixelBufferRef, plane: usize) -> usize;
+            fn CVPixelBufferGetWidthOfPlane(buffer: ffi::CVPixelBufferRef, plane: usize) -> usize;
+        }
+        let invalid = || {
+            MediaError::InvalidBitstream("CVPixelBuffer format or plane geometry mismatch".into())
         };
-
-        Ok(out)
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let div = pixel_format.chroma_height_div() as usize;
+        // SAFETY: The buffer is live and locked. Check plane count before indexing.
+        let (actual, count) = unsafe {
+            (
+                CVPixelBufferGetPixelFormatType(self.raw),
+                CVPixelBufferGetPlaneCount(self.raw),
+            )
+        };
+        let matches_format = actual == cv_pixel_format_for(pixel_format, ColorMatrix::Bt709Full)
+            || actual == cv_pixel_format_for(pixel_format, ColorMatrix::Bt709Video)
+            || (pixel_format == PixelFormat::P422_10 && actual == u32::from_be_bytes(*b"p422"));
+        if !matches_format
+            || count < 2
+            || w == 0
+            || h == 0
+            || !w.is_multiple_of(2)
+            || !h.is_multiple_of(div)
+        {
+            return Err(invalid());
+        }
+        let row_bytes = w
+            .checked_mul(pixel_format.bytes_per_component())
+            .ok_or_else(invalid)?;
+        let plane = |index, width, rows| {
+            // SAFETY: Only indices 0 and 1 are queried, both present above.
+            let (ptr, stride, cols, height) = unsafe {
+                (
+                    ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, index).cast::<u8>(),
+                    ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, index),
+                    CVPixelBufferGetWidthOfPlane(self.raw, index),
+                    CVPixelBufferGetHeightOfPlane(self.raw, index),
+                )
+            };
+            if ptr.is_null() || cols != width || height != rows || stride < row_bytes {
+                return Err(invalid());
+            }
+            let len = stride
+                .checked_mul(rows)
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(invalid)?;
+            Ok((ptr, stride, len))
+        };
+        let (y, y_stride, y_len) = plane(0, w, h)?;
+        let (uv, uv_stride, uv_len) = plane(1, w / 2, h / div)?;
+        // SAFETY: Both planes match the requested layout and their checked lengths
+        // cover only CoreVideo's locked rows. The callback cannot retain the slices.
+        let (y_plane, uv_plane) = unsafe {
+            (
+                std::slice::from_raw_parts(y, y_len),
+                std::slice::from_raw_parts(uv, uv_len),
+            )
+        };
+        Ok(f(Nv12PlanesRef {
+            width: self.width,
+            height: self.height,
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            pixel_format,
+            matrix,
+        }))
     }
 
     pub fn width(&self) -> u32 {
@@ -878,6 +934,35 @@ pub fn prewarm_hevc_decoder_service() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nv12_buffer_rejects_mislabelled_422_before_callback() {
+        let matrix = ColorMatrix::Bt709Full;
+        let pb = MacPixelBuffer::new_nv12(320, 240, matrix).expect("allocate NV12");
+        let mut frame = VideoFrame {
+            frame_id: 1,
+            width: 320,
+            height: 240,
+            pixel_format: PixelFormat::P422_10,
+            matrix,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::MacPixelBuffer(pb),
+        };
+        assert!(matches!(
+            frame.with_nv12_planes(|_| panic!("invalid planes exposed")),
+            Err(MediaError::InvalidBitstream(_))
+        ));
+        frame.pixel_format = PixelFormat::Nv12;
+        frame
+            .with_nv12_planes(|p| {
+                assert_eq!(p.y_plane.len(), 240 * p.y_stride);
+                assert_eq!(p.uv_plane.len(), 120 * p.uv_stride);
+            })
+            .expect("matching NV12 after rejected read");
+    }
 
     #[test]
     fn apple_pixel_buffer_iosurface_retained_ptr_is_non_null_and_releasable() {
