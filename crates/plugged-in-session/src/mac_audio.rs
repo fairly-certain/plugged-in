@@ -20,6 +20,8 @@ pub fn playback(track: Track) -> Result<AudioPlayback, String> {
     let (ready, wait) = mpsc::channel();
     let paused = Arc::new(AtomicBool::new(false));
     let gate = paused.clone();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let exiting = shutdown.clone();
     let worker = thread::Builder::new()
         .name("screen-audio".into())
         .spawn(move || {
@@ -31,18 +33,20 @@ pub fn playback(track: Track) -> Result<AudioPlayback, String> {
                 }
             };
             if ready.send(Ok(())).is_ok()
-                && let Err(error) = run(track, rx, &gate, output)
+                && let Err(error) = run(track, rx, &gate, &exiting, output)
             {
                 eprintln!("screen audio stopped: {error}");
             }
         })
         .map_err(|e| e.to_string())?;
-    wait.recv().map_err(|e| e.to_string())??;
+    wait.recv_timeout(Duration::from_secs(3))
+        .map_err(|e| e.to_string())??;
     Ok(AudioPlayback::new(
         track,
         Arc::new(Sink {
             tx,
             paused,
+            shutdown,
             worker: Mutex::new(Some(worker)),
         }),
     ))
@@ -57,10 +61,21 @@ enum Message {
 struct Sink {
     tx: mpsc::SyncSender<Message>,
     paused: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl AudioSink for Sink {
+    fn failed(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+            || self
+                .worker
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(thread::JoinHandle::is_finished)
+    }
+
     fn packet(&self, bytes: &[u8]) {
         if bytes.len() <= MAX_DATAGRAM && !self.paused.load(Ordering::Acquire) {
             let _ = self
@@ -77,10 +92,15 @@ impl AudioSink for Sink {
         if muted {
             self.paused.store(true, Ordering::Release);
             let (ack, done) = mpsc::channel();
-            if self.tx.send(Message::Flush(ack)).is_ok() {
-                let _ = done.recv();
+            if self.tx.try_send(Message::Flush(ack)).is_err()
+                || done.recv_timeout(Duration::from_millis(100)).is_err()
+            {
+                // Refuse to resume after a failed flush. A stalled output
+                // device must not wedge the video and input tasks.
+                self.shutdown.store(true, Ordering::Release);
+                let _ = self.tx.try_send(Message::Stop);
             }
-        } else {
+        } else if !self.shutdown.load(Ordering::Acquire) {
             self.paused.store(false, Ordering::Release);
         }
     }
@@ -88,8 +108,11 @@ impl AudioSink for Sink {
     fn stop(&self) {
         if let Some(worker) = self.worker.lock().unwrap().take() {
             self.paused.store(true, Ordering::Release);
-            let _ = self.tx.send(Message::Stop);
-            let _ = worker.join();
+            self.shutdown.store(true, Ordering::Release);
+            let _ = self.tx.try_send(Message::Stop);
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -98,6 +121,7 @@ fn run(
     track: Track,
     rx: mpsc::Receiver<Message>,
     paused: &AtomicBool,
+    shutdown: &AtomicBool,
     mut output: Output,
 ) -> Result<(), String> {
     let start = Instant::now();
@@ -105,6 +129,9 @@ fn run(
     let new_queue = || Playout::new(track, 3).expect("15 ms fits the playout queue");
     let mut queue = new_queue();
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let wait = queue
             .deadline_us()
             .map_or(Duration::from_secs(60), |deadline| {

@@ -1,30 +1,147 @@
 //! A local one-shot permission window owns the host end of a single share.
 //! No network message can open the window, select an output or renew consent.
+use plugged_in_platform::{SeatAuthPolicy, verify_unix_peer_with_policy};
 use plugged_in_session::{
     HostSourceMode, PinnedHostConfig, PrestartedMonitorCapture,
-    audio::{AudioGrant, AudioSource, desktop_track},
+    audio::{AudioSource, desktop_track},
     linux_audio, run_desktop_host,
 };
+use plugged_in_transport::TransportSession;
+use std::fs::{self, Metadata};
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::PathBuf;
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::time::{Instant, sleep, timeout};
 
-async fn connect() -> Option<UnixStream> {
-    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+const LIVE: &str = "plugged-in-live-sound.sock";
+const PROMPT: Duration = Duration::from_secs(90);
+const START: Duration = Duration::from_secs(88);
+
+fn private_dir(dir: &Path) -> Option<u32> {
     let meta = dir.symlink_metadata().ok()?;
-    let uid = std::fs::metadata("/proc/self").ok()?.uid();
-    if !dir.is_absolute() || !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        return None;
+    let uid = fs::metadata("/proc/self").ok()?.uid();
+    (dir.is_absolute() && meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
+        .then_some(uid)
+}
+
+fn trusted(socket: &UnixStream, policy: &SeatAuthPolicy) -> bool {
+    verify_unix_peer_with_policy(socket.as_raw_fd(), policy).is_ok_and(|peer| {
+        !policy.enforces_client_allowlist()
+            || peer
+                .exe_path
+                .as_deref()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "plugged-in-desktop")
+    })
+}
+
+struct SocketPath(PathBuf, Metadata);
+
+impl SocketPath {
+    fn current(&self) -> bool {
+        self.0.symlink_metadata().is_ok_and(|m| {
+            m.file_type().is_socket() && m.dev() == self.1.dev() && m.ino() == self.1.ino()
+        })
     }
+}
+
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        if self.current() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+struct Live {
+    // Unpublish before releasing the listener, even if the task is aborted.
+    _path: SocketPath,
+    listener: UnixListener,
+}
+
+impl Live {
+    fn bind(dir: &Path) -> Option<Self> {
+        let uid = private_dir(dir)?;
+        // Serialise competing recoveries. Never wait for a lock on the video path.
+        let directory = fs::File::open(dir).ok()?;
+        directory.try_lock().ok()?;
+        let path = dir.join(LIVE);
+        if let Ok(old) = path.symlink_metadata() {
+            // A datagram probe refuses a dead inode without consuming an accept
+            // on a live stream listener (which returns EPROTOTYPE).
+            if !old.file_type().is_socket()
+                || old.uid() != uid
+                || UnixDatagram::unbound().ok()?.connect(&path).err()?.kind()
+                    != ErrorKind::ConnectionRefused
+            {
+                return None;
+            }
+            drop(SocketPath(path.clone(), old));
+        }
+        let listener = UnixListener::bind(&path).ok()?;
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.file_type().is_socket() || meta.uid() != uid {
+            return None;
+        }
+        let guard = SocketPath(path, meta);
+        plugged_in_platform::linux::restrict_socket(&guard.0, &guard.1).ok()?;
+        guard.current().then_some(Self {
+            _path: guard,
+            listener,
+        })
+    }
+
+    async fn wait(&self, greeting: &[u8], policy: &SeatAuthPolicy) -> Option<(UnixStream, String)> {
+        loop {
+            let (mut socket, _) = self.listener.accept().await.ok()?;
+            if trusted(&socket, policy) {
+                let prompt = async {
+                    socket.write_all(greeting).await.ok()?;
+                    selected_output(&mut socket).await
+                };
+                match timeout(PROMPT, prompt).await {
+                    Ok(Some(sink)) if connected(&socket) => return Some((socket, sink)),
+                    Err(_) => {
+                        let _ = socket.write_all(b"T").await;
+                    }
+                    _ => {}
+                }
+            }
+            // Abandoned, expired and malformed prompts consume no authority.
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+fn greeting(id: &str) -> Option<String> {
+    (!id.is_empty() && id.len() <= 256 && !id.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .then(|| format!("LIVE1 {id}\n"))
+}
+
+fn connected(socket: &UnixStream) -> bool {
+    matches!(socket.try_read(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock)
+}
+
+async fn legacy(dir: &Path, policy: &SeatAuthPolicy) -> Option<(UnixStream, String)> {
+    let uid = private_dir(dir)?;
     let path = dir.join("plugged-in-sound.sock");
     let file = path.symlink_metadata().ok()?;
-    if !file.file_type().is_socket() || file.uid() != uid {
+    if !file.file_type().is_socket() || file.uid() != uid || file.mode() & 0o077 != 0 {
         return None;
     }
-    let socket = UnixStream::connect(path).await.ok()?;
-    (socket.peer_cred().ok()?.uid() == uid).then_some(socket)
+    let mut socket = UnixStream::connect(path).await.ok()?;
+    if !trusted(&socket, policy) {
+        return None;
+    }
+    let sink = selected_output(&mut socket).await?;
+    connected(&socket).then_some((socket, sink))
 }
 
 async fn selected_output(socket: &mut UnixStream) -> Option<String> {
@@ -32,36 +149,66 @@ async fn selected_output(socket: &mut UnixStream) -> Option<String> {
     let mut reader = BufReader::new(socket.take(264));
     reader.read_line(&mut name).await.ok()?;
     let sink = name.strip_prefix("SOUND1 ")?.strip_suffix('\n')?;
-    (!sink.is_empty() && sink.len() <= 255).then(|| sink.to_owned())
+    (reader.buffer().is_empty()
+        && !sink.is_empty()
+        && sink.len() <= 255
+        && !sink.starts_with('-')
+        && sink
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)))
+    .then(|| sink.to_owned())
 }
 
-async fn hold(mut socket: UnixStream, source: AudioSource, binding: &str) {
-    let Ok(Some(sink)) =
-        tokio::time::timeout(Duration::from_secs(1), selected_output(&mut socket)).await
-    else {
+async fn hold(mut socket: UnixStream, sink: String, source: AudioSource, binding: &str) {
+    if !connected(&socket) || !source.authorise() {
         return;
-    };
+    }
+    let deadline = Instant::now() + START;
     let mut byte = [0];
     // EOF and unexpected input both withdraw permission. Never retain the
     // grant across a reconnect, a new screen share or a closed window.
     while !source.requested() {
+        if source.revoked() {
+            return;
+        }
         tokio::select! {
             biased;
             _ = socket.read(&mut byte) => return,
-            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            () = tokio::time::sleep_until(deadline) => {
+                let _ = socket.write_all(b"T").await;
+                return;
+            }
+            () = sleep(Duration::from_millis(10)) => {}
         }
     }
-    if socket.write_all(b"1").await.is_err() {
+    if !connected(&socket) {
         return;
     }
     let Ok(capture) = linux_audio::start(source, desktop_track(binding), sink) else {
+        let _ = socket.write_all(b"E").await;
         return;
     };
+    let mut started = false;
     loop {
         tokio::select! {
-            _ = socket.read(&mut byte) => break,
-            () = tokio::time::sleep(Duration::from_millis(100)) => {
-                if capture.is_finished() { break; }
+            biased;
+            _ = socket.read(&mut byte) => return,
+            () = sleep(Duration::from_millis(if started { 100 } else { 10 })) => {
+                if capture.is_finished() {
+                    if capture.failed() {
+                        let _ = socket.write_all(b"E").await;
+                    }
+                    return;
+                }
+                if !started && capture.started() {
+                    if socket.write_all(b"1").await.is_err() {
+                        return;
+                    }
+                    started = true;
+                } else if !started && Instant::now() >= deadline {
+                    let _ = socket.write_all(b"T").await;
+                    return;
+                }
             }
         }
     }
@@ -71,19 +218,55 @@ pub(super) async fn run(
     cfg: PinnedHostConfig,
     prestarted: Option<PrestartedMonitorCapture>,
     binding: &str,
+    session: &str,
+    policy: &SeatAuthPolicy,
 ) -> Result<(), String> {
-    if cfg.source != HostSourceMode::Display || cfg.media_session.as_quinn().is_none() {
+    if cfg.source != HostSourceMode::Display
+        || cfg.media_session.as_quinn().is_none()
+        || cfg.control_session.as_quinn().is_none()
+        || cfg.media_session.network_path().is_relayed()
+    {
         return run_desktop_host(cfg, prestarted, None).await;
     }
-    let Ok(Some(socket)) = tokio::time::timeout(Duration::from_millis(100), connect()).await else {
+    let (Some(dir), Some(hello)) = (std::env::var_os("XDG_RUNTIME_DIR"), greeting(session)) else {
         return run_desktop_host(cfg, prestarted, None).await;
     };
-    let (source, grant): (_, AudioGrant) = AudioSource::grant(desktop_track(binding));
+    let dir = PathBuf::from(dir);
+    let mut shutdown = cfg.shutdown.clone();
+    let media = cfg.media_session.clone();
+    let (source, grant) = AudioSource::pending(desktop_track(binding));
     let video = run_desktop_host(cfg, prestarted, Some(grant));
     tokio::pin!(video);
+    let sound = async {
+        let live = Live::bind(&dir);
+        // Probe legacy consent once at startup. Never claim a pre-grant
+        // intended for the next share once this session is underway.
+        let approval = timeout(Duration::from_secs(1), legacy(&dir, policy)).await;
+        let (socket, sink) = match approval {
+            Ok(Some(approval)) => {
+                drop(live);
+                approval
+            }
+            _ => {
+                let Some(listener) = live else { return };
+                let Some(approval) = listener.wait(hello.as_bytes(), policy).await else {
+                    return;
+                };
+                approval
+            }
+        };
+        hold(socket, sink, source, binding).await;
+    };
     tokio::select! {
+        biased;
         result = &mut video => result,
-        () = hold(socket, source, binding) => video.await,
+        () = super::wait_for_shutdown(&mut shutdown) => video.await,
+        () = async {
+            while !media.network_path().is_relayed() {
+                sleep(Duration::from_millis(200)).await;
+            }
+        } => video.await,
+        () = sound => video.await,
     }
 }
 
@@ -95,6 +278,10 @@ mod tests {
         for (msg, expected) in [
             ("SOUND1 test-speaker\n", Some("test-speaker")),
             ("SOUND1 \n", None),
+            ("SOUND1 -option\n", None),
+            ("SOUND1 sink name\n", None),
+            ("SOUND1 speaker\0\n", None),
+            ("SOUND1 speaker\nSTOP\n", None),
             ("SOUND1 speaker", None),
             ("speaker\n", None),
         ] {
@@ -103,5 +290,139 @@ mod tests {
             drop(client);
             assert_eq!(selected_output(&mut server).await.as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn only_a_single_bounded_session_identifier_is_announced() {
+        assert_eq!(greeting("abc-123").unwrap(), "LIVE1 abc-123\n");
+        assert!(greeting(&"x".repeat(256)).is_some());
+        for id in ["", "a b", "abc\n", "a\0b", "a\u{85}", &"a".repeat(257)] {
+            assert!(greeting(id).is_none());
+        }
+    }
+
+    struct Runtime(PathBuf);
+    impl Runtime {
+        fn new(tag: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let path = std::env::temp_dir().join(format!("pi-sound-{}-{tag}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Runtime {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_only_a_dead_socket_and_never_unlink_a_replacement() {
+        let dir = Runtime::new("recover");
+        let path = dir.0.join(LIVE);
+        drop(UnixListener::bind(&path).unwrap()); // Crash left an inode.
+        let first = Live::bind(&dir.0).unwrap();
+        assert_eq!(path.symlink_metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(Live::bind(&dir.0).is_none());
+        fs::remove_file(&path).unwrap();
+        let second = Live::bind(&dir.0).unwrap();
+        drop(first);
+        assert!(UnixStream::connect(&path).await.is_ok());
+        drop(second);
+        assert!(!path.exists());
+        fs::write(&path, "keep").unwrap();
+        assert!(Live::bind(&dir.0).is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("missing"), &path).unwrap();
+        assert!(Live::bind(&dir.0).is_none());
+        assert!(path.is_symlink());
+        fs::remove_file(&path).unwrap();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Live::bind(&dir.0).is_none());
+    }
+
+    async fn prompt(path: &Path) -> UnixStream {
+        let mut client = UnixStream::connect(path).await.unwrap();
+        let mut line = [0; 14];
+        client.read_exact(&mut line).await.unwrap();
+        assert_eq!(&line, b"LIVE1 current\n");
+        client
+    }
+
+    #[tokio::test]
+    async fn cancelled_prompts_can_retry_but_never_reach_a_replacement_listener() {
+        let dir = Runtime::new("cancel");
+        let path = dir.0.join(LIVE);
+        let live = Live::bind(&dir.0).unwrap();
+        let server = tokio::spawn(async move {
+            live.wait(b"LIVE1 current\n", &SeatAuthPolicy::DevSameUid)
+                .await
+                .unwrap()
+        });
+        timeout(Duration::from_secs(3), async {
+            drop(prompt(&path).await);
+            let mut invalid = prompt(&path).await;
+            invalid.write_all(b"SOUND1 -bad\n").await.unwrap();
+            assert_eq!(invalid.read(&mut [0]).await.unwrap(), 0);
+            let mut client = prompt(&path).await;
+            client.write_all(b"SOUND1 test\n").await.unwrap();
+            let (socket, sink) = server.await.unwrap();
+            assert_eq!(sink, "test");
+            assert!(!path.exists());
+            let _next = Live::bind(&dir.0).unwrap();
+            drop(socket);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn abandoning_the_share_closes_a_pinned_prompt() {
+        let dir = Runtime::new("abort");
+        let path = dir.0.join(LIVE);
+        let live = Live::bind(&dir.0).unwrap();
+        let server = tokio::spawn(async move {
+            live.wait(b"LIVE1 current\n", &SeatAuthPolicy::DevSameUid)
+                .await
+        });
+        let mut client = timeout(Duration::from_secs(3), prompt(&path))
+            .await
+            .unwrap();
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert!(!path.exists());
+        let _next = Live::bind(&dir.0).unwrap();
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        assert!(client.write_all(b"SOUND1 old\n").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_consent_waits_for_a_viewer_and_closes_on_revocation() {
+        let dir = Runtime::new("legacy");
+        let path = dir.0.join("plugged-in-sound.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (source, grant) = AudioSource::pending(desktop_track("binding"));
+        let host = async {
+            let (socket, sink) = legacy(&dir.0, &SeatAuthPolicy::DevSameUid).await.unwrap();
+            assert_eq!(sink, "test");
+            hold(socket, sink, source, "binding").await;
+        };
+        let ui = async {
+            let (mut client, _) = listener.accept().await.unwrap();
+            client.write_all(b"SOUND1 test\n").await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(40), client.read_u8())
+                    .await
+                    .is_err()
+            );
+            drop(grant);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        };
+        timeout(Duration::from_secs(3), async { tokio::join!(host, ui) })
+            .await
+            .unwrap();
     }
 }

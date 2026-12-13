@@ -62,7 +62,8 @@ pub use pinned::{
     ViewerEndpointAdvertisement, VtDataRateLimitsMode, accept_pinned_leg, dial_pinned_leg,
     dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, fill_bulk_workload_chunk,
     run_desktop_host, run_pinned_host_streamer, run_pinned_host_streamer_prestarted,
-    run_pinned_host_with_audio, spawn_pinned_viewer, spawn_pinned_viewer_with_audio,
+    run_pinned_host_with_audio, spawn_pinned_viewer, spawn_pinned_viewer_audio_unavailable,
+    spawn_pinned_viewer_with_audio,
 };
 pub use plugged_in_media::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,

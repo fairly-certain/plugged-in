@@ -594,6 +594,7 @@ impl PinnedViewerConfig {
 #[derive(Debug, Clone)]
 enum PinnedViewerCommand {
     Mute(bool),
+    CancelSound,
     ForwardInput(InputEvent),
     /// Mobile `NWPathMonitor` / `ConnectivityManager` transition: rebind `quinn` endpoints
     /// and the active Tier 3 `iroh` rig at once.
@@ -859,6 +860,11 @@ impl PinnedViewerHandle {
         self.sound.as_ref().map(crate::audio::SoundIndicator::get)
     }
 
+    /// Cancel a pending request even if the first packet races the click.
+    pub fn cancel_sound_request(&self) {
+        let _ = self.tx.send(PinnedViewerCommand::CancelSound);
+    }
+
     /// Mute locally without changing the independent screen or input grant.
     pub fn set_audio_muted(&self, muted: bool) {
         let _ = self.tx.send(PinnedViewerCommand::Mute(muted));
@@ -893,6 +899,19 @@ pub fn spawn_pinned_viewer_with_audio(
     audio: crate::audio::AudioPlayback,
 ) -> PinnedViewerHandle {
     spawn_viewer(cfg, host, Some(audio))
+}
+
+/// Fall back to video-only with an explicit local decoder/device error.
+#[must_use]
+pub fn spawn_pinned_viewer_audio_unavailable(
+    cfg: PinnedViewerConfig,
+    host: Arc<dyn ScreenShareHost>,
+) -> PinnedViewerHandle {
+    let mut handle = spawn_viewer(cfg, host, None);
+    handle.sound = Some(crate::audio::SoundIndicator::new(
+        crate::audio::SoundState::OutputFailed,
+    ));
+    handle
 }
 
 fn spawn_viewer(
@@ -1914,6 +1933,7 @@ async fn run_pinned_viewer(
                 biased;
                 cmd = cmd_rx.recv() => match cmd {
                     Some(PinnedViewerCommand::Shutdown) | None => break None,
+                    Some(PinnedViewerCommand::CancelSound) => { if let Some(a) = &mut audio { a.cancel_request(); } }
                     Some(PinnedViewerCommand::Mute(muted)) => { if let Some(a) = &mut audio { a.mute(muted); } }
                     Some(_) => {}
                 },
@@ -2037,11 +2057,13 @@ async fn run_pinned_viewer(
     let mut manual_keyframe_req = false;
     let mut sent_release_on_exit = false;
     let mut hud_ticks: u64 = 0;
-    let mut audio = audio.take().filter(|_| {
-        media.as_quinn().is_some()
-            && control.as_quinn().is_some()
-            && !media.network_path().is_relayed()
-    });
+    if (media.as_quinn().is_none()
+        || control.as_quinn().is_none()
+        || media.network_path().is_relayed())
+        && let Some(mut unavailable) = audio.take()
+    {
+        unavailable.finish(crate::audio::SoundState::Unavailable);
+    }
     let mut renew = crate::audio::AudioPlayback::timer();
 
     loop {
@@ -2095,6 +2117,7 @@ async fn run_pinned_viewer(
                         present_ts_us,
                     });
                 }
+                Some(PinnedViewerCommand::CancelSound) => { if let Some(a) = &mut audio { a.cancel_request(); } }
                 Some(PinnedViewerCommand::Mute(muted)) => {
                     if let Some(a) = &mut audio { a.mute(muted); }
                 }

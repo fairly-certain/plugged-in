@@ -18,10 +18,19 @@ use std::time::{Duration, Instant};
 pub struct LinuxAudio {
     source: Arc<AudioSource>,
     stopped: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl LinuxAudio {
+    pub fn started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     pub fn is_finished(&self) -> bool {
         self.worker.as_ref().is_none_or(JoinHandle::is_finished)
     }
@@ -56,15 +65,22 @@ pub fn start(source: AudioSource, track: Track, sink: String) -> Result<LinuxAud
     let stopped = Arc::new(AtomicBool::new(false));
     let sender = Arc::clone(&source);
     let cancel = Arc::clone(&stopped);
+    let started = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicBool::new(false));
+    let ready = started.clone();
+    let error_flag = failed.clone();
     let worker = thread::Builder::new()
         .name("plugged-in-output-monitor".into())
         .spawn(move || {
-            while !cancel.load(Ordering::Acquire) && !sender.requested() {
+            while !cancel.load(Ordering::Acquire) && !sender.revoked() && !sender.requested() {
                 thread::sleep(Duration::from_millis(10));
             }
             if !cancel.load(Ordering::Acquire)
-                && let Err(error) = record(&sender, track, &sink)
+                && sender.requested()
+                && let Err(error) = record(&sender, track, &sink, &ready)
             {
+                error_flag.store(true, Ordering::Release);
+                sender.capture_failed();
                 eprintln!("[plugged-in] system sound unavailable: {error}");
             }
             sender.revoke();
@@ -73,6 +89,8 @@ pub fn start(source: AudioSource, track: Track, sink: String) -> Result<LinuxAud
     Ok(LinuxAudio {
         source,
         stopped,
+        started,
+        failed,
         worker: Some(worker),
     })
 }
@@ -88,6 +106,7 @@ impl Process {
     fn open(cmd: &mut Command) -> io::Result<Self> {
         let (reader, writer) = UnixStream::pair()?;
         reader.set_read_timeout(Some(Duration::from_millis(10)))?;
+        plugged_in_platform::linux::kill_on_parent_exit(cmd);
         let child = cmd
             .stdin(Stdio::null())
             .stdout(OwnedFd::from(writer))
@@ -159,7 +178,12 @@ fn resolve(source: &AudioSource, sink: &str) -> Result<Option<u64>, String> {
     Ok(None)
 }
 
-fn record(source: &AudioSource, track: Track, sink: &str) -> Result<(), String> {
+fn record(
+    source: &AudioSource,
+    track: Track,
+    sink: &str,
+    started: &AtomicBool,
+) -> Result<(), String> {
     let Some(serial) = resolve(source, sink)? else {
         return Ok(());
     };
@@ -194,7 +218,11 @@ fn record(source: &AudioSource, track: Track, sink: &str) -> Result<(), String> 
     let mut filled = 0;
     let mut index = 0;
     let mut first = Instant::now();
+    let mut progress = first;
     while source.requested() {
+        if progress.elapsed() >= Duration::from_secs(3) {
+            return Err("output monitor stalled".into());
+        }
         let Some(n) = monitor.read(&mut buf[filled..])? else {
             continue;
         };
@@ -215,7 +243,10 @@ fn record(source: &AudioSource, track: Track, sink: &str) -> Result<(), String> 
         let framed = track
             .packet(index, &packet[..count])
             .ok_or("invalid Opus block")?;
-        source.submit(framed, first);
+        progress = Instant::now();
+        if source.submit(framed, first) {
+            started.store(true, Ordering::Release);
+        }
         index += 1;
         filled = 0;
     }

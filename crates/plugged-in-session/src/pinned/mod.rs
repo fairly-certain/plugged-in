@@ -24,7 +24,8 @@ pub use host::{
 pub use legs::{accept_pinned_leg, dial_pinned_leg, dial_pinned_leg_with_scope_ids};
 pub use viewer::{
     PinnedViewerBulkStats, PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport,
-    ViewerEndpointAdvertisement, spawn_pinned_viewer, spawn_pinned_viewer_with_audio,
+    ViewerEndpointAdvertisement, spawn_pinned_viewer, spawn_pinned_viewer_audio_unavailable,
+    spawn_pinned_viewer_with_audio,
 };
 
 use std::time::Duration;

@@ -1958,7 +1958,11 @@ impl SeatService {
             .map_or_else(|_| bind_addr.to_string(), |a| a.to_string());
 
         #[cfg(target_os = "linux")]
-        let sound_binding = offer.session_binding_token.clone();
+        let (sound_binding, sound_session, sound_auth) = (
+            offer.session_binding_token.clone(),
+            offer.session_id.clone(),
+            self.auth_policy.clone(),
+        );
         let host_source = if self.options.capture_os {
             HostSourceMode::from_wire_str(source_mode)
         } else {
@@ -2056,7 +2060,14 @@ impl SeatService {
                     iroh_rig,
                 };
                 #[cfg(target_os = "linux")]
-                let res = sound::run(config, prestarted_capture, &sound_binding).await;
+                let res = sound::run(
+                    config,
+                    prestarted_capture,
+                    &sound_binding,
+                    &sound_session,
+                    &sound_auth,
+                )
+                .await;
                 #[cfg(not(target_os = "linux"))]
                 let res = plugged_in_session::run_pinned_host_streamer_prestarted(
                     config,

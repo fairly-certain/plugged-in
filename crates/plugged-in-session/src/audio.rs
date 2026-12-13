@@ -5,6 +5,8 @@
 //! The viewer renews a short lease on the media leg. An old host already
 //! discards unknown viewer datagrams. An old viewer never asks, so receives
 //! no audio traffic. Stop is terminal even if a renewal arrives out of order.
+pub mod controls;
+
 use bytes::Bytes;
 use plugged_in_media::audio::{Codec, Track};
 use plugged_in_transport::TransportSession;
@@ -35,12 +37,22 @@ pub enum SoundState {
     Receiving,
     Muted,
     Stopped,
+    AwaitingHost,
+    TimedOut,
+    Unavailable,
+    OutputFailed,
+    CaptureFailed,
+    Interrupted,
 }
 
 #[derive(Clone)]
 pub(crate) struct SoundIndicator(Arc<AtomicU8>);
 
 impl SoundIndicator {
+    pub(crate) fn new(state: SoundState) -> Self {
+        Self(Arc::new(AtomicU8::new(state as u8)))
+    }
+
     fn set(&self, value: SoundState) {
         self.0.store(value as u8, Ordering::Release);
     }
@@ -51,6 +63,12 @@ impl SoundIndicator {
             1 => SoundState::Waiting,
             2 => SoundState::Receiving,
             3 => SoundState::Muted,
+            5 => SoundState::AwaitingHost,
+            6 => SoundState::TimedOut,
+            7 => SoundState::Unavailable,
+            8 => SoundState::OutputFailed,
+            9 => SoundState::CaptureFailed,
+            10 => SoundState::Interrupted,
             _ => SoundState::Stopped,
         }
     }
@@ -66,6 +84,16 @@ const RENEW: Duration = Duration::from_millis(100);
 const LEASE: Duration = Duration::from_millis(500);
 const MAX_AGE: Duration = Duration::from_millis(10);
 const CAPACITY: usize = 2;
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(90);
+
+// These hints contain only the existing track discriminator. They neither
+// authorise a source nor refresh playback. Older viewers ignore them.
+fn hint(track: Track, tag: [u8; 4]) -> [u8; 13] {
+    let mut msg = message(track, false);
+    msg[..4].copy_from_slice(&tag);
+    msg
+}
 
 fn message(track: Track, stop: bool) -> [u8; 13] {
     let mut out = [0; 13];
@@ -93,6 +121,9 @@ struct State {
     queue: VecDeque<(Instant, Bytes)>,
     revoked: bool,
     send_stop: bool,
+    awaiting_consent: bool,
+    pending_hint: bool,
+    failed: bool,
     stats: AudioStats,
 }
 
@@ -100,6 +131,7 @@ impl State {
     fn revoke(&mut self) {
         self.revoked = true;
         self.queue.clear();
+        self.pending_hint = false;
         self.send_stop = self.until.take().is_some();
     }
 }
@@ -138,6 +170,12 @@ impl Shared {
             s.send_stop = true;
             self.wake();
         } else {
+            if s.awaiting_consent {
+                // Never bank requests while waiting for local approval.
+                s.pending_hint = true;
+                self.wake();
+                return;
+            }
             s.until = Some(now + LEASE);
         }
     }
@@ -161,6 +199,41 @@ impl AudioSource {
             pending: AtomicBool::new(false),
         });
         (Self(shared.clone()), AudioGrant(shared))
+    }
+
+    /// Attach a dormant track to a display session. No request can start a
+    /// lease or queue samples until the host approves this exact source.
+    pub fn pending(track: Track) -> (Self, AudioGrant) {
+        let (source, grant) = Self::grant(track);
+        source.0.state.lock().unwrap().awaiting_consent = true;
+        (source, grant)
+    }
+
+    /// One-way transition. A dropped or previously approved grant cannot
+    /// be rearmed, even if an old prompt succeeds after disconnect.
+    pub fn authorise(&self) -> bool {
+        let mut s = self.0.state.lock().unwrap();
+        if s.revoked || !s.awaiting_consent {
+            return false;
+        }
+        s.awaiting_consent = false;
+        s.pending_hint = false;
+        true
+    }
+
+    pub fn revoked(&self) -> bool {
+        let s = self.0.state.lock().unwrap();
+        s.revoked || s.until.is_some_and(|end| Instant::now() >= end)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_failed(&self) {
+        let mut s = self.0.state.lock().unwrap();
+        if !s.revoked {
+            s.failed = true;
+            s.revoke();
+            self.0.wake();
+        }
     }
 
     pub fn requested(&self) -> bool {
@@ -239,16 +312,27 @@ impl AudioGrant {
         }
         let mut s = self.0.state.lock().unwrap();
         let now = Instant::now();
-        if s.until
-            .is_some_and(|end| now >= end || session.network_path().is_relayed())
-        {
+        if session.network_path().is_relayed() || s.until.is_some_and(|end| now >= end) {
             s.revoke();
         }
-        if std::mem::take(&mut s.send_stop) {
-            let stop = message(self.0.track, true);
-            if session.datagram_send_buffer_space() >= stop.len() {
-                let _ = session.send_raw_datagram(Bytes::copy_from_slice(&stop));
-            }
+        let notice = if std::mem::take(&mut s.send_stop) {
+            Some(if s.failed {
+                hint(self.0.track, *b"PAE1")
+            } else {
+                message(self.0.track, true)
+            })
+        } else if std::mem::take(&mut s.pending_hint) {
+            Some(hint(self.0.track, *b"PAW1"))
+        } else {
+            None
+        };
+        if let Some(msg) = notice
+            && session.datagram_send_buffer_space() >= msg.len()
+            && session
+                .max_datagram_size()
+                .is_some_and(|mtu| msg.len() <= mtu)
+        {
+            let _ = session.send_raw_datagram(Bytes::copy_from_slice(&msg));
         }
         while let Some((at, bytes)) = s.queue.pop_front() {
             if at.elapsed() >= MAX_AGE {
@@ -272,6 +356,10 @@ impl AudioGrant {
 /// Callbacks on the media reader must be fast. Queue locally and decode on
 /// a worker. On mute or stop, immediately discard queued and device audio.
 pub trait AudioSink: Send + Sync + 'static {
+    /// True if the local playback worker exited unexpectedly.
+    fn failed(&self) -> bool {
+        false
+    }
     fn packet(&self, bytes: &[u8]);
     fn mute(&self, muted: bool);
     fn stop(&self);
@@ -282,6 +370,8 @@ pub struct AudioPlayback {
     track: Track,
     sink: Arc<dyn AudioSink>,
     last: Option<Instant>,
+    waiting_since: Option<Instant>,
+    last_hint: Option<Instant>,
     stopped: bool,
     muted: bool,
     opted_in: bool,
@@ -294,10 +384,12 @@ impl AudioPlayback {
             track,
             sink,
             last: None,
+            waiting_since: None,
+            last_hint: None,
             stopped: false,
             muted: false,
             opted_in: true,
-            status: SoundIndicator(Arc::new(AtomicU8::new(SoundState::Waiting as u8))),
+            status: SoundIndicator::new(SoundState::Waiting),
         }
     }
 
@@ -310,19 +402,48 @@ impl AudioPlayback {
     }
 
     pub(crate) fn stop(&mut self) {
+        self.finish(SoundState::Stopped);
+    }
+
+    pub(crate) fn finish(&mut self, reason: SoundState) {
         if !self.stopped {
             self.stopped = true;
-            self.status.set(SoundState::Stopped);
+            self.status.set(reason);
             self.sink.stop();
+        }
+    }
+
+    fn cancel(&mut self, state: SoundState) {
+        self.opted_in = false;
+        self.muted = true;
+        self.waiting_since = None;
+        self.last_hint = None;
+        self.status.set(state);
+        self.sink.mute(true);
+    }
+
+    pub(crate) fn cancel_request(&mut self) {
+        if self.last.is_some() {
+            // A first packet raced the click. Stop renewing the lease instead
+            // of silently turning Cancel into a local mute.
+            self.stop();
+        } else if self.opted_in && !self.stopped {
+            self.cancel(SoundState::Off);
         }
     }
 
     pub(crate) fn mute(&mut self, muted: bool) {
         if !self.stopped && self.muted != muted {
+            if muted && self.last.is_none() {
+                self.cancel(SoundState::Off);
+                return;
+            }
             self.muted = muted;
             self.opted_in = true;
             self.status.set(if muted {
                 SoundState::Muted
+            } else if self.last.is_some() {
+                SoundState::Receiving
             } else {
                 SoundState::Waiting
             });
@@ -331,14 +452,29 @@ impl AudioPlayback {
     }
 
     pub(crate) fn tick(&mut self, session: &impl TransportSession, now: Instant) {
-        if self
-            .last
-            .is_some_and(|last| now.duration_since(last) >= LEASE)
-            || session.network_path().is_relayed()
-        {
-            self.stop();
+        if self.stopped {
+            return;
         }
-        if self.opted_in && !self.stopped {
+        if session.network_path().is_relayed() {
+            self.finish(SoundState::Unavailable);
+        } else if self.sink.failed() {
+            self.finish(SoundState::OutputFailed);
+        } else if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) >= LEASE)
+        {
+            self.finish(SoundState::Interrupted);
+        } else if self.opted_in {
+            if self.last.is_none() {
+                let since = *self.waiting_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= APPROVAL_TIMEOUT
+                    || now.saturating_duration_since(self.last_hint.unwrap_or(since))
+                        >= RESPONSE_TIMEOUT
+                {
+                    self.cancel(SoundState::TimedOut);
+                    return;
+                }
+            }
             let _ = session.send_raw_datagram(Bytes::copy_from_slice(&message(self.track, false)));
         }
     }
@@ -354,6 +490,17 @@ impl AudioPlayback {
             self.stop();
             return true;
         }
+        if bytes == hint(self.track, *b"PAE1") {
+            self.finish(SoundState::CaptureFailed);
+            return true;
+        }
+        if bytes == hint(self.track, *b"PAW1") {
+            if !self.stopped && self.opted_in && self.last.is_none() {
+                self.last_hint = Some(now);
+                self.status.set(SoundState::AwaitingHost);
+            }
+            return true;
+        }
         if !Track::is_audio(bytes) {
             return false;
         }
@@ -361,10 +508,12 @@ impl AudioPlayback {
             .last
             .is_some_and(|last| now.duration_since(last) >= LEASE)
         {
-            self.stop();
+            self.finish(SoundState::Interrupted);
         }
         if self.opted_in && !self.stopped && self.track.parse(bytes).is_some() {
             self.last = Some(now);
+            self.waiting_since = None;
+            self.last_hint = None;
             if !self.muted {
                 if self.status.get() != SoundState::Receiving {
                     self.status.set(SoundState::Receiving);
@@ -438,6 +587,17 @@ mod tests {
             *sink.0.lock().unwrap(),
             ["resume", "packet", "mute", "stop"]
         );
+    }
+
+    #[test]
+    fn cancellation_racing_first_packet_ends_playback() {
+        let sink = Arc::new(Sink::default());
+        let mut a = AudioPlayback::new(TRACK, sink.clone());
+        a.receive(&packet(1), Instant::now());
+        a.cancel_request();
+        a.receive(&packet(2), Instant::now());
+        assert_eq!(a.status.get(), SoundState::Stopped);
+        assert_eq!(*sink.0.lock().unwrap(), ["packet", "stop"]);
     }
 
     #[test]
@@ -593,5 +753,87 @@ mod tests {
         grant.reader()(&message(TRACK, false));
         assert!(!source.requested());
         assert_eq!(source.stats().sent, 0);
+    }
+
+    #[tokio::test]
+    async fn pending_requires_fresh_renewal_and_cannot_outlive_share() {
+        let (tx, rx) = SimSession::pair(NetProfile::LAN_CLEAN, 52);
+        let (source, grant) = AudioSource::pending(TRACK);
+        let request = grant.reader();
+        request(&message(TRACK, false));
+        assert!(!source.requested());
+        assert!(!source.submit(packet(0), Instant::now()));
+        grant.drain(&tx);
+        let response = tokio::time::timeout(Duration::from_secs(1), rx.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.as_ref(), hint(TRACK, *b"PAW1"));
+        assert!(source.authorise());
+        assert!(!source.authorise());
+        assert!(!source.requested());
+        request(&message(TRACK, false));
+        assert!(source.requested());
+        drop(grant);
+        assert!(source.revoked());
+        let (source, grant) = AudioSource::pending(TRACK);
+        drop(grant);
+        assert!(!source.authorise());
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_ignores_late_packets_and_timeout_can_retry() {
+        let (tx, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 22);
+        let now = Instant::now();
+        let sink = Arc::new(Sink::default());
+        let mut a = AudioPlayback::new(TRACK, sink.clone());
+        a.tick(&tx, now);
+        a.receive(&hint(TRACK, *b"PAW1"), now);
+        assert_eq!(a.status.get(), SoundState::AwaitingHost);
+        a.mute(true);
+        a.receive(&packet(1), now);
+        a.receive(&hint(TRACK, *b"PAW1"), now);
+        assert!(!a.opted_in);
+        assert_eq!(a.status.get(), SoundState::Off);
+        assert_eq!(*sink.0.lock().unwrap(), ["mute"]);
+        a.mute(false);
+        a.tick(&tx, now);
+        a.tick(&tx, now + RESPONSE_TIMEOUT);
+        assert_eq!(a.status.get(), SoundState::TimedOut);
+        a.mute(false);
+        a.tick(&tx, now);
+        a.receive(&hint(TRACK, *b"PAW1"), now + APPROVAL_TIMEOUT);
+        a.tick(&tx, now + APPROVAL_TIMEOUT);
+        assert_eq!(a.status.get(), SoundState::TimedOut);
+        a.mute(false);
+        a.receive(&packet(2), now);
+        a.receive(&hint(TRACK, *b"PAW1"), now);
+        assert_eq!(a.status.get(), SoundState::Receiving);
+        a.tick(&tx, now + LEASE);
+        assert_eq!(a.status.get(), SoundState::Interrupted);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lost_capture_failure_is_retried_without_reopening() {
+        let (tx, rx) = SimSession::pair(NetProfile::LAN_CLEAN, 32);
+        let (source, grant) = AudioSource::grant(TRACK);
+        let request = grant.reader();
+        request(&message(TRACK, false));
+        source.capture_failed();
+        tx.set_datagram_send_buffer_space(0);
+        grant.drain(&tx);
+        tx.set_datagram_send_buffer_space(100);
+        request(&message(TRACK, false));
+        grant.drain(&tx);
+        let response = tokio::time::timeout(Duration::from_secs(1), rx.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut a = AudioPlayback::new(TRACK, Arc::new(Sink::default()));
+        a.receive(&response, Instant::now());
+        a.receive(&packet(1), Instant::now());
+        assert_eq!(a.status.get(), SoundState::CaptureFailed);
+        assert!(!source.requested());
     }
 }

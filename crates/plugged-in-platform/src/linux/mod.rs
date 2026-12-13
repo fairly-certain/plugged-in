@@ -31,3 +31,85 @@ pub use uinput::LinuxUinputInjector;
 async fn portal_connection() -> Result<ashpd::zbus::Connection, ashpd::zbus::Error> {
     ashpd::zbus::Connection::session().await
 }
+
+/// Ensure an output monitor cannot outlive the thread that launched it.
+/// The caller keeps that thread alive for the lifetime of the child.
+pub fn kill_on_parent_exit(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id();
+    // SAFETY: only async-signal-safe syscalls and raw errno values after fork.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent could have died between fork and prctl.
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn recorder_dies_when_launching_thread_exits() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = std::thread::spawn(|| {
+        let mut command = std::process::Command::new("/bin/sleep");
+        kill_on_parent_exit(&mut command);
+        command.arg("10").spawn().unwrap()
+    })
+    .join()
+    .unwrap();
+    for _ in 0..200 {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("orphaned recorder");
+}
+
+/// Set permissions on the socket we inspected, even if its name is replaced.
+pub fn restrict_socket(
+    path: &std::path::Path,
+    expected: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    let actual = handle.metadata()?;
+    if !actual.file_type().is_socket()
+        || actual.dev() != expected.dev()
+        || actual.ino() != expected.ino()
+    {
+        return Err(std::io::Error::other("socket replaced"));
+    }
+    std::fs::set_permissions(
+        format!("/proc/self/fd/{}", handle.as_raw_fd()),
+        std::fs::Permissions::from_mode(0o600),
+    )
+}
+
+#[test]
+fn restrict_socket_refuses_replaced_path() {
+    use std::os::unix::{fs::MetadataExt, net::UnixListener};
+    let path = std::env::temp_dir().join(format!("pi-socket-test-{}", std::process::id()));
+    let _listener = UnixListener::bind(&path).unwrap();
+    let expected = path.symlink_metadata().unwrap();
+    restrict_socket(&path, &expected).unwrap();
+    assert_eq!(path.symlink_metadata().unwrap().mode() & 0o777, 0o600);
+    std::fs::remove_file(&path).unwrap();
+    let _other = UnixListener::bind(&path).unwrap();
+    let before = path.symlink_metadata().unwrap().mode();
+    assert!(restrict_socket(&path, &expected).is_err());
+    assert_eq!(path.symlink_metadata().unwrap().mode(), before);
+    std::fs::remove_file(path).unwrap();
+}
