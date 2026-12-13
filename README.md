@@ -94,4 +94,4 @@ cannot establish physical display latency.
 ## Sibling Repositories
 
 - [`../plugged-in-desktop`](../plugged-in-desktop) — Standalone native desktop app (Rune) and mobile companion apps
-- [`../plugged-in-internal`](../plugged-in-internal) — Vision, architecture specs, ADRs, research briefs, roadmap, and hill-climbing benchmark logs
+- [Plugged-In in the private suite repository](https://github.com/fairly-certain/fairly-certain-internal/tree/main/products/plugged-in) — Vision, architecture specs, ADRs, research briefs, roadmap, and hill-climbing benchmark logs
