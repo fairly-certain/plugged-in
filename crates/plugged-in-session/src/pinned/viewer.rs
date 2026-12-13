@@ -746,6 +746,7 @@ pub struct PinnedViewerHandle {
     tx: tokio::sync::mpsc::UnboundedSender<PinnedViewerCommand>,
     allow_input: bool,
     direct_input: Arc<DirectInputState>,
+    sound: Option<crate::audio::SoundIndicator>,
     _shutdown_guard: Arc<PinnedViewerShutdownGuard>,
 }
 
@@ -854,6 +855,10 @@ impl PinnedViewerHandle {
             .send(PinnedViewerCommand::FramePresented(frame_id, present_ts_us));
     }
 
+    pub fn sound_state(&self) -> Option<crate::audio::SoundState> {
+        self.sound.as_ref().map(crate::audio::SoundIndicator::get)
+    }
+
     /// Mute locally without changing the independent screen or input grant.
     pub fn set_audio_muted(&self, muted: bool) {
         let _ = self.tx.send(PinnedViewerCommand::Mute(muted));
@@ -895,6 +900,7 @@ fn spawn_viewer(
     host: Arc<dyn ScreenShareHost>,
     audio: Option<crate::audio::AudioPlayback>,
 ) -> PinnedViewerHandle {
+    let sound = audio.as_ref().map(|a| a.status.clone());
     let allow_input = cfg.allow_input();
     let shared_telemetry = cfg
         .telemetry
@@ -939,6 +945,7 @@ fn spawn_viewer(
         tx: cmd_tx,
         allow_input,
         direct_input,
+        sound,
         _shutdown_guard: Arc::new(PinnedViewerShutdownGuard {
             tx: guard_tx,
             allow_input,

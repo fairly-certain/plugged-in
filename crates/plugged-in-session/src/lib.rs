@@ -12,6 +12,10 @@
 pub mod audio;
 pub mod binding;
 pub mod leg_pair;
+#[cfg(target_os = "linux")]
+pub mod linux_audio;
+#[cfg(target_os = "macos")]
+pub mod mac_audio;
 pub mod recovery;
 pub mod relay_clamp;
 pub mod stress;
@@ -50,17 +54,21 @@ pub use config::{
 pub use directory::{
     PeerDirectory, PeerDirectoryEntry, StaticPeerDirectory, TailscalePeerDirectory,
 };
-pub use plugged_in_media::{prewarm_platform_decoder_async, prewarm_platform_encoder_async};
+pub use leg_pair::{LegPair, LegSession, LegTransport};
 pub use pinned::{
     PINNED_BULK_WORKLOAD_MIME, PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE,
     PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, PinnedViewerBulkStats,
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, PrestartedMonitorCapture,
     ViewerEndpointAdvertisement, VtDataRateLimitsMode, accept_pinned_leg, dial_pinned_leg,
     dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, fill_bulk_workload_chunk,
-    run_pinned_host_streamer, run_pinned_host_streamer_prestarted, run_pinned_host_with_audio,
-    spawn_pinned_viewer, spawn_pinned_viewer_with_audio,
+    run_desktop_host, run_pinned_host_streamer, run_pinned_host_streamer_prestarted,
+    run_pinned_host_with_audio, spawn_pinned_viewer, spawn_pinned_viewer_with_audio,
 };
-pub use plugged_in_transport::{BulkPressureFeed, BulkYieldMode, BulkYieldPolicy};
+pub use plugged_in_media::{
+    AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,
+    ReceiverVideoCapability, VideoFrame, VideoModeRequest, clamp_negotiated_video_mode,
+};
+pub use plugged_in_media::{prewarm_platform_decoder_async, prewarm_platform_encoder_async};
 pub use plugged_in_platform::{
     HostCursorSampler, MockCursorSampler, UnsupportedCursorSampler, native_cursor_sampler,
 };
@@ -69,11 +77,9 @@ pub use plugged_in_protocol::{
     CursorOwnershipDecision, CursorShape, HostCursorSample, cursor_overlay_top_left_px,
     map_cursor_to_display, resolve_cursor_ownership,
 };
-pub use plugged_in_media::{
-    AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,
-    ReceiverVideoCapability, VideoFrame, VideoModeRequest, clamp_negotiated_video_mode,
-};
-pub use leg_pair::{LegPair, LegSession, LegTransport};
+pub use plugged_in_transport::{BulkPressureFeed, BulkYieldMode, BulkYieldPolicy};
+#[cfg(feature = "iroh-wan")]
+pub use plugged_in_transport_iroh as iroh_wan;
 pub use relay_clamp::{RELAYED_MAX_KBPS, RelayClampGovernor};
 pub use stress::{
     FlightBundleInput, NetemFaultConfig, SessionFlightRecorder, StressController, StressError,
@@ -81,14 +87,12 @@ pub use stress::{
     export_flight_recorder_bundle_json,
 };
 pub use telemetry_hub::TelemetryHub;
-pub use three_tier::{ThreeTierSchedule, three_tier_schedule};
 #[cfg(feature = "iroh-wan")]
 pub use three_tier::{
     IrohTierDial, QuinnTierDial, ThreeTierDial, accept_iroh_tier, accept_quinn_tier,
     accept_three_tier, dial_three_tier,
 };
-#[cfg(feature = "iroh-wan")]
-pub use plugged_in_transport_iroh as iroh_wan;
+pub use three_tier::{ThreeTierSchedule, three_tier_schedule};
 
 /// Shared handle to an active Tier 3 `iroh` dual rig (`PinnedHostConfig::iroh_rig`).
 #[cfg(feature = "iroh-wan")]
@@ -535,16 +539,9 @@ mod tests {
         // delivery, all 5 must arrive promptly.
         let t0 = Instant::now();
         for seq in 1..=5u32 {
-            let pkt = CursorDatagram::from_norm(
-                1,
-                1,
-                seq,
-                1,
-                true,
-                seq as f32 * 0.1,
-                seq as f32 * 0.1,
-            )
-            .encode();
+            let pkt =
+                CursorDatagram::from_norm(1, 1, seq, 1, true, seq as f32 * 0.1, seq as f32 * 0.1)
+                    .encode();
             ctrl_sess
                 .send_raw_datagram(Bytes::copy_from_slice(&pkt))
                 .expect("send PICR on ctrl");
@@ -563,7 +560,10 @@ mod tests {
         client_media.close();
         handle.shutdown();
 
-        assert_eq!(got, 5, "all 5 PICR cursor updates must be delivered uncoalesced");
+        assert_eq!(
+            got, 5,
+            "all 5 PICR cursor updates must be delivered uncoalesced"
+        );
         assert!(
             elapsed < Duration::from_millis(150),
             "expected immediate PICR delivery without 50ms tick coalescing, took {elapsed:?}"

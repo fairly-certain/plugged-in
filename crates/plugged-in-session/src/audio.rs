@@ -9,6 +9,52 @@ use bytes::Bytes;
 use plugged_in_media::audio::{Codec, Track};
 use plugged_in_transport::TransportSession;
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
+use std::sync::atomic::AtomicU8;
+
+/// Per-session discriminator only. Authentication still belongs to the two
+/// mutually pinned legs. Never send or log the binding token in audio packets.
+pub fn desktop_track(binding: &str) -> Track {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"plugged-in/desktop-sound/v1");
+    hash.update(binding.as_bytes());
+    let bytes = hash.finalize();
+    let id = u64::from_le_bytes(bytes[..8].try_into().expect("SHA256 prefix"));
+    Track {
+        codec: Codec::Opus,
+        generation: NonZeroU64::new(id).unwrap_or(NonZeroU64::MIN),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum SoundState {
+    Off,
+    Waiting,
+    Receiving,
+    Muted,
+    Stopped,
+}
+
+#[derive(Clone)]
+pub(crate) struct SoundIndicator(Arc<AtomicU8>);
+
+impl SoundIndicator {
+    fn set(&self, value: SoundState) {
+        self.0.store(value as u8, Ordering::Release);
+    }
+
+    pub(crate) fn get(&self) -> SoundState {
+        match self.0.load(Ordering::Acquire) {
+            0 => SoundState::Off,
+            1 => SoundState::Waiting,
+            2 => SoundState::Receiving,
+            3 => SoundState::Muted,
+            _ => SoundState::Stopped,
+        }
+    }
+}
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -238,6 +284,8 @@ pub struct AudioPlayback {
     last: Option<Instant>,
     stopped: bool,
     muted: bool,
+    opted_in: bool,
+    pub(crate) status: SoundIndicator,
 }
 
 impl AudioPlayback {
@@ -248,12 +296,23 @@ impl AudioPlayback {
             last: None,
             stopped: false,
             muted: false,
+            opted_in: true,
+            status: SoundIndicator(Arc::new(AtomicU8::new(SoundState::Waiting as u8))),
         }
+    }
+
+    /// Leave the device and network idle until the viewer explicitly opts in.
+    pub fn wait_for_user(mut self) -> Self {
+        self.opted_in = false;
+        self.muted = true;
+        self.status.set(SoundState::Off);
+        self
     }
 
     pub(crate) fn stop(&mut self) {
         if !self.stopped {
             self.stopped = true;
+            self.status.set(SoundState::Stopped);
             self.sink.stop();
         }
     }
@@ -261,6 +320,12 @@ impl AudioPlayback {
     pub(crate) fn mute(&mut self, muted: bool) {
         if !self.stopped && self.muted != muted {
             self.muted = muted;
+            self.opted_in = true;
+            self.status.set(if muted {
+                SoundState::Muted
+            } else {
+                SoundState::Waiting
+            });
             self.sink.mute(muted);
         }
     }
@@ -273,7 +338,7 @@ impl AudioPlayback {
         {
             self.stop();
         }
-        if !self.stopped {
+        if self.opted_in && !self.stopped {
             let _ = session.send_raw_datagram(Bytes::copy_from_slice(&message(self.track, false)));
         }
     }
@@ -298,9 +363,12 @@ impl AudioPlayback {
         {
             self.stop();
         }
-        if !self.stopped && self.track.parse(bytes).is_some() {
+        if self.opted_in && !self.stopped && self.track.parse(bytes).is_some() {
             self.last = Some(now);
             if !self.muted {
+                if self.status.get() != SoundState::Receiving {
+                    self.status.set(SoundState::Receiving);
+                }
                 self.sink.packet(bytes);
             }
         }
@@ -342,6 +410,34 @@ mod tests {
         fn stop(&self) {
             self.0.lock().unwrap().push("stop");
         }
+    }
+
+    #[test]
+    fn desktop_audio_waits_for_a_local_click_and_stops_permanently() {
+        assert_ne!(desktop_track("a").generation, desktop_track("b").generation);
+        let sink = Arc::new(Sink::default());
+        let mut a = AudioPlayback::new(TRACK, sink.clone()).wait_for_user();
+        let now = Instant::now();
+        assert!(a.receive(&packet(1), now));
+        assert!(sink.0.lock().unwrap().is_empty());
+        assert_eq!(a.status.get(), SoundState::Off);
+        assert!(!a.opted_in);
+        a.mute(false);
+        assert!(a.opted_in);
+        assert_eq!(a.status.get(), SoundState::Waiting);
+        a.receive(&packet(2), now);
+        assert_eq!(a.status.get(), SoundState::Receiving);
+        a.mute(true);
+        assert_eq!(a.status.get(), SoundState::Muted);
+        a.receive(&packet(3), now);
+        a.stop();
+        a.mute(false);
+        a.receive(&packet(4), now);
+        assert_eq!(a.status.get(), SoundState::Stopped);
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            ["resume", "packet", "mute", "stop"]
+        );
     }
 
     #[test]

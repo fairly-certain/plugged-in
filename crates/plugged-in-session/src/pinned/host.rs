@@ -1623,6 +1623,15 @@ pub async fn run_pinned_host_with_audio(
     run_streamer(cfg, None, None, Some(grant)).await
 }
 
+/// Run a seat session. The seat alone owns the optional local sound grant.
+pub async fn run_desktop_host(
+    cfg: PinnedHostConfig,
+    prestarted: Option<PrestartedMonitorCapture>,
+    grant: Option<AudioGrant>,
+) -> Result<(), String> {
+    run_streamer(cfg, prestarted, None, grant).await
+}
+
 pub(super) type SyntheticRenderer =
     Box<dyn FnMut(u32, u32, u32) -> plugged_in_media::Nv12Buffer + Send>;
 

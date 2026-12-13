@@ -8,6 +8,7 @@
 
 pub mod encode;
 pub mod gst_ffi;
+pub mod opus;
 mod range;
 
 pub use encode::{LinuxEncoderSource, LinuxVaapiHevcEncoder, prewarm_vaapi_encoder_plugins};
