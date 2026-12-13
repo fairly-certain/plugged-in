@@ -21,6 +21,22 @@ pub const RELAYED_MAX_FPS: u32 = 30;
 /// HUD pill label shown while the media leg is relayed and clamped.
 pub const RELAYED_LOW_BANDWIDTH_LABEL: &str = "Relayed · Low-Bandwidth";
 
+/// ADR-006 §5 exit hysteresis: a direct tier must hold **continuously** for this many seconds
+/// before an active `CappedRecovery` clamp lifts. Entering the clamp is immediate.
+pub const RELAY_LIFT_STABILITY_SECS: u64 = 5;
+
+/// [`RELAY_LIFT_STABILITY_SECS`] in milliseconds.
+pub const RELAY_LIFT_STABILITY_MS: u64 = RELAY_LIFT_STABILITY_SECS * 1_000;
+
+/// [`RELAY_LIFT_STABILITY_SECS`] in microseconds (monotonic governor clock unit).
+pub const RELAY_LIFT_STABILITY_US: u64 = RELAY_LIFT_STABILITY_MS * 1_000;
+
+/// [`RELAY_LIFT_STABILITY_SECS`] as a [`std::time::Duration`].
+#[must_use]
+pub const fn relay_lift_stability() -> std::time::Duration {
+    std::time::Duration::from_secs(RELAY_LIFT_STABILITY_SECS)
+}
+
 /// Forbidden public Number 0 / `iroh` infrastructure domain suffixes (shared sovereignty
 /// blocklist for `plugged-in-protocol` and `plugged-in-transport-iroh`).
 pub const FORBIDDEN_PUBLIC_RELAY_DOMAINS: &[&str] = &[
@@ -402,6 +418,19 @@ impl CarrierTier {
         )
     }
 
+    /// `true` only for [`Self::IrohRelay`] with `capped_recovery` set. Tailscale relayed tiers
+    /// cannot carry the flag on the wire (frozen code/serde shape); read the session
+    /// governor's `is_relayed_low_bandwidth` for the tier-independent clamp state.
+    #[must_use]
+    pub const fn is_capped_recovery(self) -> bool {
+        matches!(
+            self,
+            Self::IrohRelay {
+                capped_recovery: true
+            }
+        )
+    }
+
     /// Return `self` with `capped_recovery` set (no-op for non-`IrohRelay` tiers).
     #[must_use]
     pub const fn with_capped_recovery(self, capped: bool) -> Self {
@@ -433,10 +462,42 @@ impl CarrierTier {
 
 /// Returns `true` when the active media leg is relayed over HTTPS/TCP: sovereign
 /// `iroh-relay` ([`CarrierTier::IrohRelay`]) or Tailscale DERP ([`NetworkPath::TailscaleDerp`]).
+///
+/// Literal transport classification for telemetry and wire semantics. It deliberately
+/// excludes [`NetworkPath::TailscalePeerRelay`] (UDP, not HTTPS/TCP). Policy code (clamp,
+/// clipboard, HUD pill) must use [`is_capped_recovery_relayed`] instead.
 #[must_use]
 pub const fn is_https_relayed(tier: CarrierTier, path: &NetworkPath) -> bool {
     matches!(tier, CarrierTier::IrohRelay { .. })
         || matches!(path, NetworkPath::TailscaleDerp { .. })
+}
+
+/// ADR-006 §5 `CappedRecovery` trigger: `true` whenever media traverses **any** relay, i.e.
+/// [`CarrierTier::IrohRelay`], [`NetworkPath::TailscaleDerp`], or
+/// [`NetworkPath::TailscalePeerRelay`]. A superset of [`is_https_relayed`]. It also fails
+/// closed on [`CarrierTier::TailscaleRelay`], which only ever names a peer relay or DERP.
+///
+/// Drives the `<= 1.5 Mbps` / `<= 30 fps` clamp, `HardNoRelay` clipboard suppression in
+/// both directions, and the `Relayed · Low-Bandwidth` HUD pill.
+#[must_use]
+pub const fn is_capped_recovery_relayed(tier: CarrierTier, path: &NetworkPath) -> bool {
+    is_https_relayed(tier, path)
+        || matches!(tier, CarrierTier::TailscaleRelay)
+        || matches!(path, NetworkPath::TailscalePeerRelay)
+}
+
+/// ADR-006 §5 exit predicate: `true` only when both enums agree the media leg is direct,
+/// so the observation may advance the [`RELAY_LIFT_STABILITY_SECS`] stability timer.
+///
+/// Tier must be [`CarrierTier::DirectLan`], [`CarrierTier::TailscaleDirect`], or
+/// [`CarrierTier::IrohDirect`], and the path must be [`NetworkPath::DirectLan`] or
+/// [`NetworkPath::TailscaleDirect`]. `Idle`, `Unavailable`, and every relayed tier or path
+/// return `false` and reset the timer.
+#[must_use]
+pub const fn is_direct_for_relay_lift(tier: CarrierTier, path: &NetworkPath) -> bool {
+    tier.is_direct()
+        && matches!(path, NetworkPath::DirectLan | NetworkPath::TailscaleDirect)
+        && !is_capped_recovery_relayed(tier, path)
 }
 
 /// Locked Decision 3: behaviour of the media leg while relayed over HTTPS/TCP (`Tier 3B`).
@@ -733,6 +794,64 @@ mod tests {
             },
             &NetworkPath::Idle
         ));
+    }
+
+    #[test]
+    fn adr006_capped_recovery_predicate_is_a_superset_of_literal_https_relay() {
+        let derp = NetworkPath::TailscaleDerp {
+            region: "fra".into(),
+        };
+        let relay = CarrierTier::IrohRelay {
+            capped_recovery: false,
+        };
+        // Trap 7: the literal helper keeps excluding UDP peer relay.
+        assert!(!is_https_relayed(
+            CarrierTier::TailscaleRelay,
+            &NetworkPath::TailscalePeerRelay
+        ));
+        // ADR-006 §5: every relay triggers capped recovery.
+        for (tier, path) in [
+            (relay, NetworkPath::Idle),
+            (relay, derp.clone()),
+            (CarrierTier::TailscaleRelay, derp.clone()),
+            (CarrierTier::TailscaleRelay, NetworkPath::TailscalePeerRelay),
+            // Fail closed: a relayed Tailscale tier never counts as direct.
+            (CarrierTier::TailscaleRelay, NetworkPath::Idle),
+            // ADR-006 §4: peer relay may report a direct tailnet tier.
+            (
+                CarrierTier::TailscaleDirect,
+                NetworkPath::TailscalePeerRelay,
+            ),
+        ] {
+            assert!(is_capped_recovery_relayed(tier, &path), "{tier:?}/{path:?}");
+            assert!(!is_direct_for_relay_lift(tier, &path), "{tier:?}/{path:?}");
+        }
+        for (tier, path) in [
+            (CarrierTier::DirectLan, NetworkPath::DirectLan),
+            (CarrierTier::TailscaleDirect, NetworkPath::TailscaleDirect),
+            (CarrierTier::IrohDirect, NetworkPath::DirectLan),
+            (CarrierTier::IrohDirect, NetworkPath::TailscaleDirect),
+        ] {
+            assert!(!is_capped_recovery_relayed(tier, &path));
+            assert!(is_direct_for_relay_lift(tier, &path), "{tier:?}/{path:?}");
+        }
+        // Idle / Unavailable are neither relayed nor direct: they never advance the timer.
+        for (tier, path) in [
+            (CarrierTier::Idle, NetworkPath::Idle),
+            (CarrierTier::Unavailable, NetworkPath::Unavailable),
+            (CarrierTier::IrohDirect, NetworkPath::Idle),
+            (CarrierTier::IrohDirect, NetworkPath::Unavailable),
+            (CarrierTier::Unavailable, NetworkPath::DirectLan),
+        ] {
+            assert!(!is_capped_recovery_relayed(tier, &path));
+            assert!(!is_direct_for_relay_lift(tier, &path), "{tier:?}/{path:?}");
+        }
+        assert_eq!(RELAY_LIFT_STABILITY_MS, 5_000);
+        assert_eq!(RELAY_LIFT_STABILITY_US, 5_000_000);
+        assert_eq!(relay_lift_stability(), std::time::Duration::from_secs(5));
+        assert!(relay.with_capped_recovery(true).is_capped_recovery());
+        assert!(!relay.is_capped_recovery());
+        assert!(!CarrierTier::TailscaleRelay.is_capped_recovery());
     }
 
     #[test]

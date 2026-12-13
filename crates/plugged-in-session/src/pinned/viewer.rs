@@ -169,8 +169,17 @@ impl PinnedViewerBulkStats {
 /// Receive the synthetic bulk workload from `control`'s `-10` uni-stream in 64 KiB chunks,
 /// hashing as it streams (never buffers the payload), then verify it. Viewer shutdown, sleep,
 /// or disconnect (`shutdown_rx`) cancels it at once.
+async fn wait_bulk_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn receive_bulk_workload(
     control: LegSession,
+    relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
     expected_bytes: usize,
     stats: Arc<PinnedViewerBulkStats>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -180,55 +189,86 @@ async fn receive_bulk_workload(
     stats
         .target_bytes
         .store(expected_bytes as u64, Ordering::Release);
-    let mut hasher = Sha256::new();
-    let mut first_chunk_at: Option<Instant> = None;
-    let recv = control.recv_clipboard_bulk_chunks(|chunk| {
-        first_chunk_at.get_or_insert_with(Instant::now);
-        hasher.update(chunk);
-        stats
-            .bytes_completed
-            .fetch_add(chunk.len() as u64, Ordering::AcqRel);
-        Ok(())
-    });
-    let res = tokio::select! {
-        biased;
-        () = async {
-            while !*shutdown_rx.borrow_and_update() {
-                if shutdown_rx.changed().await.is_err() {
-                    return;
-                }
+    let mut abort = relay_clamp.clipboard_abort_signal();
+    loop {
+        if !abort.rearm() {
+            tokio::select! {
+                biased;
+                () = wait_bulk_shutdown(&mut shutdown_rx) => return,
+                () = abort.resumed() => {}
             }
-        } => return,
-        res = recv => res,
-    };
-    let (offer_id, _mime, bytes_received) = match res {
-        Ok(done) => done,
-        Err(e) => {
-            if !control.is_closed() {
-                eprintln!("[plugged-in-session] pinned viewer bulk workload receive failed: {e}");
-            }
-            return;
+            continue;
         }
-    };
-    let duration_us = first_chunk_at.map_or(0, |t| {
-        u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
-    });
-    let received_hex = hex_lower(&hasher.finalize());
-    let digest_ok = offer_id == PINNED_BULK_WORKLOAD_OFFER_ID
-        && bytes_received == expected_bytes
-        && tokio::task::spawn_blocking(move || expected_bulk_workload_sha256_hex(expected_bytes))
+        let mut hasher = Sha256::new();
+        let mut first_chunk_at: Option<Instant> = None;
+        stats.bytes_completed.store(0, Ordering::Release);
+        // Dropping `recv` (clamp abort, shutdown) or an `on_chunk` error sends
+        // `STOP_SENDING(BULK_POLICY_CANCEL_CODE)`, which the host treats as retryable.
+        let recv = control.recv_clipboard_bulk_chunks(|chunk| {
+            if !relay_clamp.clipboard_allowed() {
+                return Err(plugged_in_transport::TransportError::BulkCancelled);
+            }
+            first_chunk_at.get_or_insert_with(Instant::now);
+            hasher.update(chunk);
+            stats
+                .bytes_completed
+                .fetch_add(chunk.len() as u64, Ordering::AcqRel);
+            Ok(())
+        });
+        let res = tokio::select! {
+            biased;
+            () = wait_bulk_shutdown(&mut shutdown_rx) => return,
+            () = abort.aborted() => {
+                stats.bytes_completed.store(0, Ordering::Release);
+                continue;
+            }
+            res = recv => res,
+        };
+        let (offer_id, _mime, bytes_received) = match res {
+            Ok(done) => done,
+            Err(e) => {
+                // A host-side policy reset (`RESET_STREAM(BULK_POLICY_CANCEL_CODE)`: the host
+                // observed the relay first) or our own clamp is a retryable cancellation:
+                // accept the host's next clean direct retry after the 5 s hold.
+                if e.is_bulk_policy_cancelled() || !relay_clamp.clipboard_allowed() {
+                    stats.bytes_completed.store(0, Ordering::Release);
+                    continue;
+                }
+                if !control.is_closed() {
+                    eprintln!(
+                        "[plugged-in-session] pinned viewer bulk workload receive failed: {e}"
+                    );
+                }
+                return;
+            }
+        };
+        if !relay_clamp.clipboard_allowed() {
+            stats.bytes_completed.store(0, Ordering::Release);
+            continue;
+        }
+        let duration_us = first_chunk_at.map_or(0, |t| {
+            u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+        });
+        let received_hex = hex_lower(&hasher.finalize());
+        let digest_ok = offer_id == PINNED_BULK_WORKLOAD_OFFER_ID
+            && bytes_received == expected_bytes
+            && tokio::task::spawn_blocking(move || {
+                expected_bulk_workload_sha256_hex(expected_bytes)
+            })
             .await
             .is_ok_and(|expected_hex| expected_hex == received_hex);
-    stats
-        .bytes_completed
-        .store(bytes_received as u64, Ordering::Release);
-    stats.duration_us.store(duration_us, Ordering::Release);
-    stats.set_received_sha256(received_hex);
-    stats.digest_ok.store(digest_ok, Ordering::Release);
-    // Published last so a reader that sees `true` also sees the digest verdict.
-    stats
-        .completed
-        .store(bytes_received == expected_bytes, Ordering::Release);
+        stats
+            .bytes_completed
+            .store(bytes_received as u64, Ordering::Release);
+        stats.duration_us.store(duration_us, Ordering::Release);
+        stats.set_received_sha256(received_hex);
+        stats.digest_ok.store(digest_ok, Ordering::Release);
+        // Published last so a reader that sees `true` also sees the digest verdict.
+        stats
+            .completed
+            .store(bytes_received == expected_bytes, Ordering::Release);
+        return;
+    }
 }
 
 /// Lazily-started 1-worker Tokio reactor used ONLY when [`PinnedViewerTransport::bind_for_direction`]
@@ -387,6 +427,8 @@ pub struct PinnedViewerConfig {
     pub bulk_expected_bytes: usize,
     /// Results of the concurrent bulk workload receiver.
     pub bulk_stats: Option<Arc<PinnedViewerBulkStats>>,
+    /// ADR-006 §5 relay clamp governor (`None` = fresh default `CappedRecovery` governor).
+    pub relay_clamp: Option<Arc<crate::relay_clamp::RelayClampGovernor>>,
     /// Seat v2 `iroh` grant block: when present (and built with `iroh-wan`), `ViewerDialsHost`
     /// races Tier 1/2 `quinn` against Tier 3 sovereign `iroh` (`+250 ms`, or at once when no
     /// `quinn` candidates exist).
@@ -541,6 +583,7 @@ impl PinnedViewerConfig {
             network,
             bulk_expected_bytes: 0,
             bulk_stats: None,
+            relay_clamp: None,
             iroh,
             expires_at_unix_s: grant.expires_at_unix_s,
         })
@@ -585,6 +628,16 @@ impl PinnedViewerConfig {
     ) -> Self {
         self.bulk_expected_bytes = expected_bytes;
         self.bulk_stats = Some(stats);
+        self
+    }
+
+    /// Attach a shared ADR-006 [`crate::relay_clamp::RelayClampGovernor`] to the viewer.
+    #[must_use]
+    pub fn with_relay_clamp(
+        mut self,
+        relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
+    ) -> Self {
+        self.relay_clamp = Some(relay_clamp);
         self
     }
 
@@ -1246,6 +1299,7 @@ pub struct PinnedViewerHandle {
     tx: tokio::sync::mpsc::UnboundedSender<PinnedViewerCommand>,
     allow_input: bool,
     direct_input: Arc<DirectInputState>,
+    relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
     _shutdown_guard: Arc<PinnedViewerShutdownGuard>,
 }
 
@@ -1313,14 +1367,25 @@ impl PinnedViewerHandle {
         a || b
     }
 
-    /// Live companion carrier tier of the established `VI` media leg (falling back to `VO`;
-    /// `Unavailable` before connect), so it reflects the actual video transport.
+    /// Authoritative companion carrier tier of the session (`Unavailable` before connect),
+    /// already honoring the ADR-006 5 s direct hold before clearing `Relayed`. A pure
+    /// lock-free read of the session's `RelayClampGovernor`: the viewer session loop's 10 Hz
+    /// path tick is the sole writer, so HUD polling can never race the hysteresis.
     #[must_use]
     pub fn carrier_tier(&self) -> plugged_in_protocol::CarrierTier {
-        self.direct_input.live_telemetry_leg().map_or(
-            plugged_in_protocol::CarrierTier::Unavailable,
-            LegSession::carrier_tier,
-        )
+        if self.direct_input.live_telemetry_leg().is_some() {
+            self.relay_clamp.carrier_tier()
+        } else {
+            plugged_in_protocol::CarrierTier::Unavailable
+        }
+    }
+
+    /// `true` while ADR-006 `HardNoRelay` permits clipboard transfer on the viewer side
+    /// (neither `VI` nor `VO` relayed, and past the 5 s direct hold). Lock-free read; the
+    /// session loop is the sole writer.
+    #[must_use]
+    pub fn clipboard_allowed(&self) -> bool {
+        self.relay_clamp.clipboard_allowed()
     }
 
     /// Canonical 6-state network path of the established `VI` media leg (falling back to `VO`).
@@ -1384,6 +1449,11 @@ pub fn spawn_pinned_viewer(
         .telemetry
         .clone()
         .unwrap_or_else(|| Arc::new(TelemetryHub::in_memory()));
+    let relay_clamp = cfg
+        .relay_clamp
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::relay_clamp::RelayClampGovernor::default()));
+    let relay_clamp_bg = Arc::clone(&relay_clamp);
     let direct_input = Arc::new(DirectInputState::new(&shared_telemetry));
     let direct_input_bg = Arc::clone(&direct_input);
     let active_presentation = Arc::new(AtomicBool::new(true));
@@ -1415,6 +1485,7 @@ pub fn spawn_pinned_viewer(
                 cmd_rx,
                 shared_telemetry,
                 direct_input_bg,
+                relay_clamp_bg,
                 active_presentation,
             )));
         }) {
@@ -1429,6 +1500,7 @@ pub fn spawn_pinned_viewer(
         tx: cmd_tx,
         allow_input,
         direct_input,
+        relay_clamp,
         _shutdown_guard: Arc::new(PinnedViewerShutdownGuard {
             tx: guard_tx,
             allow_input,
@@ -1956,6 +2028,7 @@ struct SharedDecodeStats {
     last_width: AtomicU32,
     last_height: AtomicU32,
     decode_error_flag: AtomicBool,
+    decoder_terminal: AtomicBool,
     decoder_error: Mutex<Option<String>>,
 }
 
@@ -2262,6 +2335,25 @@ fn spawn_pinned_decoder_thread(
                     if had_err {
                         shared.decode_error_flag.store(true, Ordering::Release);
                         notify_vack = true;
+                        // M3 N1: a terminal error found on a drain with no new submit exits
+                        // at once instead of waiting for the next host frame. The drain
+                        // already cleared metadata; `reset_decode_chain` emits the single
+                        // "Video decoding stopped" notice.
+                        if let Some(reason) = dec.terminal_error() {
+                            let reason = reason.to_owned();
+                            crate::viewer_decode::reset_decode_chain(
+                                dec.as_mut(),
+                                &mut pending_meta,
+                                &mut prev_viewer_present_us,
+                                &mut prev_host_capture_us,
+                                host.as_ref(),
+                            );
+                            shared.set_error(Some(reason));
+                            shared.decoder_terminal.store(true, Ordering::Release);
+                            vack_notify.notify_one();
+                            drop(decoder.take());
+                            break;
+                        }
                     }
                     if decoded_any {
                         notify_vack = true;
@@ -2376,6 +2468,21 @@ fn spawn_pinned_decoder_thread(
                                 if had_err {
                                     shared.decode_error_flag.store(true, Ordering::Release);
                                     notify_vack = true;
+                                    if let Some(reason) = dec.terminal_error() {
+                                        let reason = reason.to_owned();
+                                        crate::viewer_decode::reset_decode_chain(
+                                            dec.as_mut(),
+                                            &mut pending_meta,
+                                            &mut prev_viewer_present_us,
+                                            &mut prev_host_capture_us,
+                                            host.as_ref(),
+                                        );
+                                        shared.set_error(Some(reason));
+                                        shared.decoder_terminal.store(true, Ordering::Release);
+                                        vack_notify.notify_one();
+                                        drop(decoder.take());
+                                        break;
+                                    }
                                 }
                                 if decoded_any {
                                     notify_vack = true;
@@ -2389,7 +2496,13 @@ fn spawn_pinned_decoder_thread(
                                 let msg = e.to_string();
                                 shared.decode_error_flag.store(true, Ordering::Release);
                                 notify_vack = true;
-                                pending_meta.remove(&encoded.frame_id);
+                                crate::viewer_decode::reset_decode_chain(
+                                    dec.as_mut(),
+                                    &mut pending_meta,
+                                    &mut prev_viewer_present_us,
+                                    &mut prev_host_capture_us,
+                                    host.as_ref(),
+                                );
                                 host.on_drop_event(
                                     "viewer_decode_err",
                                     encoded.capture_seq,
@@ -2404,6 +2517,13 @@ fn spawn_pinned_decoder_thread(
                                     Some(encoded.frame_id),
                                     &msg,
                                 );
+                                if let Some(reason) = dec.terminal_error() {
+                                    shared.set_error(Some(reason.to_owned()));
+                                    shared.decoder_terminal.store(true, Ordering::Release);
+                                    vack_notify.notify_one();
+                                    drop(decoder.take());
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2478,6 +2598,7 @@ async fn run_pinned_viewer(
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<PinnedViewerCommand>,
     telemetry: Arc<TelemetryHub>,
     direct_input: Arc<DirectInputState>,
+    relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
     active_presentation: Arc<AtomicBool>,
 ) {
     let local_addr = cfg
@@ -2497,10 +2618,10 @@ async fn run_pinned_viewer(
         plugged_in_media::prewarm_platform_decoder_async();
     }
 
-    let decoder_factory: Arc<dyn DecoderFactory> = cfg
-        .decoder_factory
-        .clone()
-        .unwrap_or_else(|| Arc::new(NativeDecoderFactory));
+    let decoder_factory: Arc<dyn DecoderFactory> = cfg.decoder_factory.clone().map_or_else(
+        || Arc::new(NativeDecoderFactory) as Arc<dyn DecoderFactory>,
+        |f| Arc::new(plugged_in_media::RecoveringDecoderFactory(f)) as Arc<dyn DecoderFactory>,
+    );
     let mut flight_prod = telemetry.create_producer();
     let mut reassembler = FrameReassembler::new(6);
     let mut cursor_filter = CursorDatagramFilter::default();
@@ -2614,6 +2735,15 @@ async fn run_pinned_viewer(
             format!("Pinned QUIC Tailscale ({label_addr})"),
         ),
     };
+    // Seed the ADR-006 relay clamp governor before publishing legs or starting bulk clipboard.
+    // Both legs: clipboard rides `VO`, so a relayed control leg suppresses it even when `VI`
+    // is direct.
+    relay_clamp.observe_legs(
+        media.carrier_tier(),
+        &media.network_path(),
+        control.carrier_tier(),
+        &control.network_path(),
+    );
     // Publish the live `VO` control session before `on_peer_connected` so `forward_input`
     // immediately uses the lock-free direct datagram fast-path.
     direct_input.publish_legs(control.clone(), media.clone());
@@ -2631,11 +2761,13 @@ async fn run_pinned_viewer(
             .ok()
     });
 
-    // Concurrent `VO` bulk workload receiver, cancelled by this session's own shutdown watch.
+    // Concurrent `VO` bulk workload receiver, cancelled by this session's own shutdown watch
+    // and gated by ADR-006 `HardNoRelay` (`relay_clamp`).
     let (bulk_shutdown_tx, bulk_shutdown_rx) = tokio::sync::watch::channel(false);
     let bulk_task = (cfg.bulk_expected_bytes > 0 || cfg.bulk_stats.is_some()).then(|| {
         tokio::spawn(receive_bulk_workload(
             control.clone(),
+            Arc::clone(&relay_clamp),
             cfg.bulk_expected_bytes,
             cfg.bulk_stats.clone().unwrap_or_default(),
             bulk_shutdown_rx,
@@ -2649,6 +2781,8 @@ async fn run_pinned_viewer(
     let mut prev_fec_recovered: u64 = 0;
     let mut prev_presented: u64 = host.presented_frame_count().unwrap_or(0);
     let mut last_hud = Instant::now();
+    let mut path_tick = tokio::time::interval(Duration::from_millis(100));
+    path_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut hud_tick = tokio::time::interval(Duration::from_millis(250));
     let mut ack_tick = tokio::time::interval(Duration::from_millis(50));
     let mut key_snapshot_tick = tokio::time::interval(PINNED_KEY_SNAPSHOT_INTERVAL);
@@ -2870,7 +3004,19 @@ async fn run_pinned_viewer(
                 win_bytes = 0;
                 last_hud = Instant::now();
             }
+            _ = path_tick.tick() => {
+                // Sole writer of the session governor (handle readers are lock-free).
+                relay_clamp.observe_legs(
+                    media.carrier_tier(),
+                    &media.network_path(),
+                    control.carrier_tier(),
+                    &control.network_path(),
+                );
+            }
             _ = vack_notify.notified() => {
+                if decode_stats.decoder_terminal.load(Ordering::Acquire) {
+                    break;
+                }
                 if decode_stats.decode_error_flag.swap(false, Ordering::AcqRel) {
                     reassembler.mark_decode_error();
                 }
@@ -3189,6 +3335,159 @@ mod tests {
         assert_eq!(media_path_code(&media), PathKindCode::TailscalePeerRelay);
         session.set_network_path(NetworkPath::TailscaleDirect);
         assert_eq!(media_path_code(&media), PathKindCode::TailscaleDirect);
+    }
+
+    /// Which side's relay clamp engages first in the F-18 bulk abort test.
+    #[derive(Clone, Copy, Debug)]
+    enum FirstObserver {
+        Host,
+        Viewer,
+    }
+
+    /// F-18 Bug 6 / Blocker 2: a real backpressured multi-chunk `spawn_bulk_sender` ->
+    /// `receive_bulk_workload` transfer over QUIC loopback is reset the moment either side's
+    /// clamp engages on `TailscalePeerRelay`, never completes while relayed or inside the
+    /// 4.999 s hold, and a fresh direct retry completes with the exact SHA-256 once both
+    /// sides hold direct for 5.0 s, whichever side observed the relay first.
+    async fn bulk_relay_abort_then_direct_retry(first: FirstObserver) {
+        use crate::relay_clamp::RelayClampGovernor;
+        use plugged_in_protocol::{CarrierTier, NetworkPath};
+        use plugged_in_transport::{BulkPressureFeed, BulkYieldMode};
+
+        const BYTES: usize = 4 * 1024 * 1024;
+        let endpoint =
+            || QuicPeer::bind(SocketAddr::new(LOOPBACK, 0), PathKind::DirectLan).expect("bind");
+        let server = endpoint();
+        let client = endpoint();
+        let addr = server.local_addr().expect("server address");
+        let (accepted, connected) =
+            tokio::join!(server.accept(), client.connect(addr, PathKind::DirectLan));
+        let host_session = connected.expect("connect");
+        let viewer_session = accepted.expect("accept").expect("peer");
+
+        let host_g = Arc::new(RelayClampGovernor::default());
+        let viewer_g = Arc::new(RelayClampGovernor::default());
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let observe_all = |tier: CarrierTier, path: &NetworkPath, ms: u64| {
+            host_g.observe_at(tier, path, at(ms));
+            viewer_g.observe_at(tier, path, at(ms));
+        };
+        observe_all(CarrierTier::DirectLan, &NetworkPath::DirectLan, 0);
+
+        // Backpressure: a fresh ABR drain pause makes the sender yield 20 ms per 16 KiB chunk
+        // (~5 s for 4 MiB). It goes stale 500 ms after the refresher stops.
+        let feed = BulkPressureFeed::new();
+        let pressure_on = Arc::new(AtomicBool::new(true));
+        let refresher = {
+            let feed = feed.clone();
+            let on = Arc::clone(&pressure_on);
+            tokio::spawn(async move {
+                while on.load(Ordering::Acquire) {
+                    feed.update_abr_now(Some(20), true, 0);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        };
+
+        let host_stats = Arc::new(super::super::PinnedHostStats::new());
+        let viewer_stats = Arc::new(PinnedViewerBulkStats::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let receiver = tokio::spawn(receive_bulk_workload(
+            LegSession::from(viewer_session.clone()),
+            Arc::clone(&viewer_g),
+            BYTES,
+            Arc::clone(&viewer_stats),
+            shutdown_rx.clone(),
+        ));
+        let sender = super::super::host::spawn_bulk_sender(
+            LegSession::from(host_session.clone()),
+            Arc::clone(&host_g),
+            super::super::PinnedBulkWorkloadConfig::new(BYTES, BulkYieldMode::Enabled),
+            feed,
+            Arc::clone(&host_stats),
+            shutdown_rx,
+        );
+
+        // Wait until the transfer is genuinely in flight (several chunks received).
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while viewer_stats.bytes_completed.load(Ordering::Acquire) < 64 * 1024 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("bulk transfer starts on the direct path");
+        assert!(!viewer_stats.completed.load(Ordering::Acquire), "{first:?}");
+
+        // Relay entry, observed by one side 200 ms before the other.
+        let peer = NetworkPath::TailscalePeerRelay;
+        let (a, b) = match first {
+            FirstObserver::Host => (&host_g, &viewer_g),
+            FirstObserver::Viewer => (&viewer_g, &host_g),
+        };
+        assert!(a.observe_at(CarrierTier::TailscaleRelay, &peer, at(1_000)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(b.observe_at(CarrierTier::TailscaleRelay, &peer, at(1_200)));
+        pressure_on.store(false, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            host_stats.bulk_relay_suppressed.load(Ordering::Acquire) >= 1,
+            "{first:?}: the in-flight stream is reset as a policy cancel, not a failure"
+        );
+        assert!(!sender.is_finished(), "{first:?}: sender waits to retry");
+        assert!(
+            !receiver.is_finished(),
+            "{first:?}: receiver waits to retry"
+        );
+        assert!(!viewer_stats.completed.load(Ordering::Acquire), "{first:?}");
+        assert!(!host_stats.bulk_completed(), "{first:?}");
+
+        // 4.999 s of direct on both legs/sides: still clamped, nothing completes.
+        observe_all(CarrierTier::DirectLan, &NetworkPath::DirectLan, 2_000);
+        observe_all(CarrierTier::DirectLan, &NetworkPath::DirectLan, 6_999);
+        assert!(host_g.is_relayed() && viewer_g.is_relayed());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !viewer_stats.completed.load(Ordering::Acquire),
+            "{first:?}: 4.999 s hold"
+        );
+        assert!(!host_stats.bulk_completed(), "{first:?}: 4.999 s hold");
+
+        // 5.0 s: both lift; the fresh direct retry completes with the exact digest.
+        observe_all(CarrierTier::DirectLan, &NetworkPath::DirectLan, 7_000);
+        assert!(!host_g.is_relayed() && !viewer_g.is_relayed());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !viewer_stats.completed.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("direct retry completes after the 5 s hold");
+        assert!(viewer_stats.digest_ok.load(Ordering::Acquire), "{first:?}");
+        assert_eq!(
+            viewer_stats.received_sha256().as_deref(),
+            Some(super::super::expected_bulk_workload_sha256_hex(BYTES).as_str())
+        );
+        tokio::time::timeout(Duration::from_secs(5), sender)
+            .await
+            .expect("sender exits after completion")
+            .expect("sender task");
+        assert!(host_stats.bulk_completed(), "{first:?}");
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), receiver).await;
+        refresher.abort();
+        host_session.close();
+        viewer_session.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f18_bulk_abort_and_direct_retry_host_observes_relay_first() {
+        bulk_relay_abort_then_direct_retry(FirstObserver::Host).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f18_bulk_abort_and_direct_retry_viewer_observes_relay_first() {
+        bulk_relay_abort_then_direct_retry(FirstObserver::Viewer).await;
     }
 
     fn decode_job(frame_id: u32, is_keyframe: bool) -> DecodeFrameJob {

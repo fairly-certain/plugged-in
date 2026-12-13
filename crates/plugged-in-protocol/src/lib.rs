@@ -51,8 +51,10 @@ pub use seat::{
 };
 pub use wan::{
     CarrierTier, FORBIDDEN_PUBLIC_RELAY_DOMAINS, IrohEndpointsError, IrohSessionEndpoints,
+    RELAY_LIFT_STABILITY_MS, RELAY_LIFT_STABILITY_SECS, RELAY_LIFT_STABILITY_US,
     RELAYED_LOW_BANDWIDTH_LABEL, RELAYED_MAX_BITRATE_BPS, RELAYED_MAX_FPS, RelayDescriptor,
     RelayFallbackPolicy, RelayUrlError, SeatSourceStatus, SourceMode, SourceReadiness,
-    SourceResolution, StressDirective, StressPreset, is_forbidden_public_relay_host,
-    is_https_relayed, resolve_source_mode, validate_sovereign_relay_url,
+    SourceResolution, StressDirective, StressPreset, is_capped_recovery_relayed,
+    is_direct_for_relay_lift, is_forbidden_public_relay_host, is_https_relayed,
+    relay_lift_stability, resolve_source_mode, validate_sovereign_relay_url,
 };

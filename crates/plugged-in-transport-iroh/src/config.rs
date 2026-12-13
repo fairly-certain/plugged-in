@@ -26,6 +26,11 @@ pub const IROH_TICKET_VERSION: u8 = 2;
 pub const LOW_RATE_RELAY_MIN_BITRATE_BPS: u32 = 1_000_000;
 
 /// Maximum allowed bitrate for [`MediaRelayPolicy::ExplicitLowRateFallback`] (2 Mbps).
+///
+/// Transport datagram-credit ceiling only. The ADR-006 §5 `CappedRecovery` default maps to
+/// [`plugged_in_protocol::RELAYED_MAX_BITRATE_BPS`] (`1.5 Mbps`) via
+/// [`MediaRelayPolicy::from_relay_fallback`], and the session `RelayClampGovernor` enforces
+/// that `1.5 Mbps` encoder ceiling independently of this gate.
 pub const LOW_RATE_RELAY_MAX_BITRATE_BPS: u32 = 2_000_000;
 
 /// Maximum allowed frame rate for [`MediaRelayPolicy::ExplicitLowRateFallback`] (30 fps).
@@ -332,11 +337,17 @@ pub(crate) fn validate_sovereign_relay_url(raw: &str) -> Result<iroh::RelayUrl, 
 
 /// Policy governing RFC 9221 video datagrams on [`SessionRole::Media`] connections
 /// when no direct UDP path is currently active (`IROH-AND-TRANSPORT-MODERNIZATION.md` §5.1).
+///
+/// This is a per-datagram transport gate: it reacts to the selected path at once in both
+/// directions. ADR-006 §5 session policy (immediate clamp on any relay, `5 s` continuous
+/// direct hold before caps lift, `HardNoRelay` clipboard both ways) lives in the session
+/// `RelayClampGovernor`, which can only be stricter than this gate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediaRelayPolicy {
     /// Default: immediately pause/gate video datagrams whenever no direct UDP path is
     /// selected, without terminating the session or disrupting `VO` input/control.
-    /// Resumes automatically as soon as a direct UDP path returns.
+    /// The transport gate reopens as soon as a direct UDP path returns; the session encoder
+    /// stays paused until the ADR-006 `5 s` direct hold completes.
     #[default]
     DirectOnlyPause,
     /// Explicitly user-opted low-rate fallback over an operator-configured custom relay,
@@ -348,8 +359,8 @@ pub enum MediaRelayPolicy {
 }
 
 impl MediaRelayPolicy {
-    /// Map the Seat-level [`RelayFallbackPolicy`] (Locked Decision 3) onto the iroh media gate:
-    /// `CappedRecovery` -> `ExplicitLowRateFallback { 1.5 Mbps, 30 fps }`.
+    /// Map the Seat-level [`RelayFallbackPolicy`] (Locked Decision 3 / ADR-006 §5) onto the
+    /// iroh media gate: `CappedRecovery` -> `ExplicitLowRateFallback { 1.5 Mbps, 30 fps }`.
     #[must_use]
     pub const fn from_relay_fallback(policy: RelayFallbackPolicy) -> Self {
         match policy {
@@ -658,6 +669,19 @@ mod tests {
                 max_bitrate_bps: 1_500_000,
                 max_fps: 30,
             }
+        );
+        // ADR-006 §5 caps come from the shared protocol constants, unclamped by the
+        // transport's explicit-fallback range.
+        assert_eq!(
+            MediaRelayPolicy::from_relay_fallback(RelayFallbackPolicy::CappedRecovery),
+            MediaRelayPolicy::ExplicitLowRateFallback {
+                max_bitrate_bps: plugged_in_protocol::RELAYED_MAX_BITRATE_BPS,
+                max_fps: u8::try_from(plugged_in_protocol::RELAYED_MAX_FPS).expect("30 fps"),
+            }
+        );
+        assert!(
+            MediaRelayPolicy::from_relay_fallback(RelayFallbackPolicy::CappedRecovery)
+                .is_capped_recovery()
         );
         assert_eq!(
             MediaRelayPolicy::from_relay_fallback(RelayFallbackPolicy::DirectOnlyPause),

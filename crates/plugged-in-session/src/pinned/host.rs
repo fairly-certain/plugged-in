@@ -1166,10 +1166,21 @@ async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Back-off after the viewer cancels a bulk stream by policy while this side's own clamp has
+/// not engaged (the viewer observed the relay first). The host clamp normally follows within
+/// one 100 ms path tick; the back-off only bounds a retry loop if it never does.
+const BULK_PEER_CANCEL_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Stream the synthetic bulk workload on the `VO` `-10` uni-stream, paced by this session's own
 /// [`PerPathBulkYielder`] fed by its own [`BulkPressureFeed`]. Internal shutdown (disconnect,
 /// shutdown, `SystemWillSleep`) cancels the transfer at once.
-fn spawn_bulk_sender(
+///
+/// ADR-006 `HardNoRelay`: a relay clamp entry drops the send future, which resets the stream
+/// with `BULK_POLICY_CANCEL_CODE` (no queued bytes keep draining over the relay). A viewer-side
+/// policy cancel (`TransportError::BulkCancelled`) is retryable too. Either way the sender
+/// waits for the 5 s direct hold to lift and starts a fresh transfer, whichever side observed
+/// the relay first.
+pub(super) fn spawn_bulk_sender(
     control_session: LegSession,
     relay_clamp: Arc<RelayClampGovernor>,
     workload: PinnedBulkWorkloadConfig,
@@ -1179,15 +1190,18 @@ fn spawn_bulk_sender(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut yielder = PerPathBulkYielder::new(workload.yield_policy).with_pressure_feed(feed);
+        let mut abort = relay_clamp.clipboard_abort_signal();
         loop {
-            // `HardNoRelay`: never start (or continue) bulk clipboard bytes while relayed over
-            // HTTPS/TCP (`IrohRelay` or `TailscaleDerp`); resume once a direct path returns.
-            while !relay_clamp.clipboard_allowed() {
+            // Never start (or continue) bulk clipboard bytes while relayed (`IrohRelay`,
+            // `TailscaleDerp`, or `TailscalePeerRelay` on either leg); resume only after 5 s of
+            // continuous direct stability.
+            if !abort.rearm() {
                 tokio::select! {
                     biased;
                     () = wait_for_shutdown(&mut shutdown_rx) => return,
-                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    () = abort.resumed() => {}
                 }
+                continue;
             }
             let send = control_session.send_clipboard_bulk_stream_paced(
                 PINNED_BULK_WORKLOAD_OFFER_ID,
@@ -1196,28 +1210,37 @@ fn spawn_bulk_sender(
                 &mut yielder,
                 fill_bulk_workload_chunk,
             );
-            let relay_entered = async {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if !relay_clamp.clipboard_allowed() {
-                        return;
-                    }
-                }
-            };
-            tokio::select! {
+            let res = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown_rx) => return,
-                () = relay_entered => {
+                () = abort.aborted() => {
+                    // `send` is dropped here: `RESET_STREAM(BULK_POLICY_CANCEL_CODE)`.
                     stats.bulk_relay_suppressed.fetch_add(1, Ordering::AcqRel);
+                    continue;
                 }
-                res = send => {
-                    match res {
-                        Ok(transfer) => stats.store_bulk_completed(&transfer),
-                        Err(e) => {
-                            if !control_session.is_closed() {
-                                eprintln!("[plugged-in-session] pinned host bulk workload failed: {e}");
-                            }
+                res = send => res,
+            };
+            match res {
+                Ok(transfer) => {
+                    stats.store_bulk_completed(&transfer);
+                    return;
+                }
+                Err(e) if e.is_bulk_policy_cancelled() || abort.is_aborted() => {
+                    stats.bulk_relay_suppressed.fetch_add(1, Ordering::AcqRel);
+                    if !abort.is_aborted() {
+                        // The viewer saw the relay first: give our clamp a moment to follow
+                        // so the loop top waits for the lift instead of spinning.
+                        tokio::select! {
+                            biased;
+                            () = wait_for_shutdown(&mut shutdown_rx) => return,
+                            () = abort.aborted() => {}
+                            () = tokio::time::sleep(BULK_PEER_CANCEL_BACKOFF) => {}
                         }
+                    }
+                }
+                Err(e) => {
+                    if !control_session.is_closed() {
+                        eprintln!("[plugged-in-session] pinned host bulk workload failed: {e}");
                     }
                     return;
                 }
@@ -1990,7 +2013,14 @@ async fn run_streamer(
     let stress = Arc::clone(media_session.stress());
     let diagnostics_stress = cfg.diagnostics_stress;
     let mut last_tier = media_session.carrier_tier();
-    relay_clamp.observe(last_tier, &media_session.network_path());
+    // ADR-006 §5 over both legs: clipboard rides `VO`, so a relayed control leg clamps (and
+    // suppresses clipboard) even while `VI` is direct.
+    relay_clamp.observe_legs(
+        last_tier,
+        &media_session.network_path(),
+        control_session.carrier_tier(),
+        &control_session.network_path(),
+    );
     stats
         .carrier_tier
         .store(relay_clamp.carrier_tier().to_code(), Ordering::Release);
@@ -2450,7 +2480,13 @@ async fn run_streamer(
         }
         let current_path = media_session.network_path();
         let tier = media_session.carrier_tier();
-        if relay_clamp.observe(tier, &current_path) || tier != last_tier {
+        if relay_clamp.observe_legs(
+            tier,
+            &current_path,
+            control_session.carrier_tier(),
+            &control_session.network_path(),
+        ) || tier != last_tier
+        {
             reanchor_abr_on_path_switch(&abr, &stats, true);
             wake_encoder(&input_wake);
         } else if current_path != last_media_network_path {
@@ -2538,18 +2574,19 @@ async fn run_streamer(
                         }
                         let send_us = now_monotonic_us();
                         ef.send_ts_us = send_us;
-                        let (abr_kbps, need_vcfg_reannounce) = abr
+                        let (abr_kbps, need_vcfg_reannounce, current_wire_gen) = abr
                             .lock()
                             .map(|g| {
                                 (
                                     g.current_kbps(),
                                     ef.is_keyframe && !g.is_first_picture_acknowledged(),
+                                    g.wire_stream_gen(),
                                 )
                             })
-                            .unwrap_or((0, false));
+                            .unwrap_or((0, false, wire_gen));
                         if need_vcfg_reannounce
                             && let Some(pkt) = encode_vcfg_datagram(
-                                wire_gen,
+                                current_wire_gen,
                                 ef.width,
                                 ef.height,
                                 60,

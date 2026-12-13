@@ -1,7 +1,9 @@
 //! Authenticated `iroh 1.6` peer session implementing [`TransportSession`] with:
 //! - Mandatory post-handshake 1-RTT [`SessionGrant`] gate (rejects pre-grant & 0-RTT traffic)
 //! - Direct-path media gating via `conn.paths()` / `conn.paths_stream()` (`DirectOnlyPause`
-//!   default, optional clamped `ExplicitLowRateFallback`)
+//!   default, optional clamped `ExplicitLowRateFallback`). This gate is instantaneous; the
+//!   ADR-006 §5 `5 s` direct hold before caps lift is owned by the session
+//!   `RelayClampGovernor`, fed from [`IrohSession::carrier_tier`] and the canonical path.
 //! - Hard no-relay enforcement for `-10` bulk clipboard (`HardNoRelay` requires a relay-disabled
 //!   direct transport; `SoftDirectSticky` pins streams with `StreamAffinity::Sticky` / `Block`)
 
@@ -533,7 +535,9 @@ impl IrohSession {
         }
     }
 
-    /// `true` while this leg is relayed over HTTPS/TCP and clamped (`Relayed · Low-Bandwidth`).
+    /// `true` while this leg is on the sovereign `iroh-relay` (HTTPS/TCP) under a clamped
+    /// relay budget. Instantaneous leg state only: the session `RelayClampGovernor` is the
+    /// ADR-006 authority for the `Relayed · Low-Bandwidth` pill (any relay, `5 s` lift hold).
     #[must_use]
     pub fn is_relayed_low_bandwidth(&self) -> bool {
         matches!(

@@ -40,7 +40,7 @@ session_video=(
   tests::viewer_dials_host_with_null_decoder_factory_works_over_loopback
 )
 recovery_video=(
-  capped_recovery_clamps_relayed_media_and_lifts_instantly_on_direct
+  capped_recovery_clamps_relayed_media_and_lifts_after_5s_direct_hold
   stress_netem_tier_switches_leave_zero_stuck_keys_and_export_bundle
 )
 tier_video=(pinned_viewer_streams_over_tier3_iroh_only_grant)

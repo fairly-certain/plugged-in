@@ -25,6 +25,92 @@ use plugged_in_protocol::NetworkPath;
 
 use crate::traits::TransportStats;
 
+/// QUIC application error code (`"CBCN"`, clipboard bulk cancel) carried by `RESET_STREAM`
+/// and `STOP_SENDING` when a bulk clipboard stream is abandoned by ADR-006 `HardNoRelay`
+/// policy (relay entry) or any other local cancellation. Peers surface it as
+/// [`crate::TransportError::BulkCancelled`]: a retryable cancellation, never a terminal
+/// failure.
+pub const BULK_POLICY_CANCEL_CODE: u32 = 0x4342_434E;
+
+/// RAII guard for a bulk clipboard `SendStream`: if dropped before [`Self::complete`] (the
+/// transfer future was cancelled mid-flight, or it failed), it resets the stream with
+/// [`BULK_POLICY_CANCEL_CODE`] so no queued bytes keep draining. Plain `quinn` drop would
+/// `finish()` the stream instead and keep sending buffered data (possibly over a relay).
+pub(crate) struct ResetOnDropSend {
+    stream: quinn::SendStream,
+    armed: bool,
+}
+
+impl ResetOnDropSend {
+    pub(crate) fn new(stream: quinn::SendStream) -> Self {
+        Self {
+            stream,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn stream(&mut self) -> &mut quinn::SendStream {
+        &mut self.stream
+    }
+
+    /// The peer acknowledged every byte: drop normally from now on.
+    pub(crate) fn complete(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ResetOnDropSend {
+    fn drop(&mut self) {
+        if self.armed {
+            // `ClosedStream` (already reset or fully acknowledged) is harmless.
+            let _ = self
+                .stream
+                .reset(quinn::VarInt::from_u32(BULK_POLICY_CANCEL_CODE));
+        }
+    }
+}
+
+/// RAII guard for a bulk clipboard `RecvStream`: if dropped before [`Self::complete`] (EOF
+/// read), it sends `STOP_SENDING` with [`BULK_POLICY_CANCEL_CODE`] so the sender stops at
+/// once and sees a policy cancel rather than a generic stream error.
+pub(crate) struct StopOnDropRecv {
+    stream: quinn::RecvStream,
+    armed: bool,
+}
+
+impl StopOnDropRecv {
+    pub(crate) fn new(stream: quinn::RecvStream) -> Self {
+        Self {
+            stream,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn stream(&mut self) -> &mut quinn::RecvStream {
+        &mut self.stream
+    }
+
+    /// The stream was read to EOF: drop normally from now on.
+    pub(crate) fn complete(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StopOnDropRecv {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .stream
+                .stop(quinn::VarInt::from_u32(BULK_POLICY_CANCEL_CODE));
+        }
+    }
+}
+
+/// `true` when a QUIC stream error code is [`BULK_POLICY_CANCEL_CODE`].
+pub(crate) fn is_bulk_cancel_code(code: quinn::VarInt) -> bool {
+    code == quinn::VarInt::from_u32(BULK_POLICY_CANCEL_CODE)
+}
+
 /// Whether adaptive bulk yielding is active for a session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BulkYieldMode {

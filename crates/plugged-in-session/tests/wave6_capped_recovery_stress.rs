@@ -1,7 +1,7 @@
 //! Wave 6 `Tier 3B` `CappedRecovery` clamping over a live pinned host (`<= 1.5 Mbps`,
-//! `<= 30 fps`, `HardNoRelay` clipboard suppression, instant un-clamp on direct path) and the
-//! `StressController` torture path (netem drop + forced tier switches with `0` stuck HID keys,
-//! plus flight-recorder bundle export).
+//! `<= 30 fps`, `HardNoRelay` clipboard suppression, ADR-006 `5 s` direct hold before the
+//! un-clamp) and the `StressController` torture path (netem drop + forced tier switches with
+//! `0` stuck HID keys, plus flight-recorder bundle export).
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::collections::BTreeSet;
@@ -31,6 +31,8 @@ const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const RELAY: CarrierTier = CarrierTier::IrohRelay {
     capped_recovery: true,
 };
+/// ADR-006 §5 continuous direct hold before the relay clamp lifts.
+const LIFT_HOLD: Duration = Duration::from_secs(plugged_in_protocol::RELAY_LIFT_STABILITY_SECS);
 
 #[derive(Default)]
 struct InjectorState {
@@ -420,7 +422,7 @@ fn piin(ev: &InputEvent) -> Bytes {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn capped_recovery_clamps_relayed_media_and_lifts_instantly_on_direct() {
+async fn capped_recovery_clamps_relayed_media_and_lifts_after_5s_direct_hold() {
     // Independent control with the same encoder, loopback and bulk workload. A slow
     // control is diagnostic only and never excuses a slow recovery.
     eprintln!(
@@ -523,17 +525,30 @@ async fn run_masked_host(sid: &str, trial: Trial) {
             mask_tier: Some(CarrierTier::IrohDirect),
             ..NetemFaultConfig::default()
         });
+        // Snapshot the actual lift (last instant still clamped) so recovery needs a NEW
+        // IDR emitted after it, not one emitted during the 5 s direct hold.
+        let mut held_until = requested;
         assert!(
-            wait_until(Duration::from_secs(1), || {
-                !stats.is_relayed_low_bandwidth()
-                    && hub.flight_recorder().to_trace_events("").iter().any(|e| {
-                        matches!(e.event, TraceEventKind::FrameHost {
-                            is_keyframe: true, source_pts_us, ..
-                        } if source_pts_us > requested)
-                    })
+            wait_until(LIFT_HOLD + Duration::from_millis(1_500), || {
+                let relayed = stats.is_relayed_low_bandwidth();
+                if relayed {
+                    held_until = now_monotonic_us();
+                }
+                !relayed
             })
             .await,
-            "idle detection suppressed the requested recovery keyframe"
+            "clamp must lift after the 5 s direct hold"
+        );
+        assert!(
+            wait_until(Duration::from_millis(1_500), || {
+                hub.flight_recorder().to_trace_events("").iter().any(|e| {
+                    matches!(e.event, TraceEventKind::FrameHost {
+                        is_keyframe: true, source_pts_us, ..
+                    } if source_pts_us > requested && e.ts_us > held_until)
+                })
+            })
+            .await,
+            "idle detection suppressed the post-lift recovery keyframe"
         );
     } else if initial == RELAY {
         check_recovery(&stats, &governor, &hub, &stress).await;
@@ -591,9 +606,15 @@ async fn sweep_lift_offsets(
         let requested = now_monotonic_us();
         mask(CarrierTier::IrohDirect);
         // Start at the request, never at the end of a polling interval. The
-        // observed lift is an upper bound and is reported separately.
-        tokio::time::timeout(Duration::from_millis(500), async {
+        // observed lift is an upper bound and is reported separately. ADR-006
+        // holds the clamp for 5 s of continuous direct path before lifting.
+        // `held_until` is the last instant the clamp was still seen engaged: the lower
+        // bound of the actual lift. Recovery must come from an IDR emitted after it, not
+        // one emitted (still relayed, paced) during the 5 s direct hold.
+        let mut held_until = requested;
+        tokio::time::timeout(LIFT_HOLD + Duration::from_millis(1_000), async {
             while stats.is_relayed_low_bandwidth() {
+                held_until = now_monotonic_us();
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
@@ -604,6 +625,7 @@ async fn sweep_lift_offsets(
         let mut previous = None;
         let mut fresh = None;
         let mut keyframe = None;
+        let mut hold_keyframes = 0u32;
         let mut buffered = 0;
         for event in hub.flight_recorder().to_trace_events("") {
             let TraceEventKind::FrameHost {
@@ -621,17 +643,21 @@ async fn sweep_lift_offsets(
             } else {
                 assert!(source_pts_us <= event.ts_us);
                 fresh.get_or_insert(event.ts_us);
-                if is_keyframe {
+                if is_keyframe && event.ts_us > held_until {
                     keyframe.get_or_insert(event.ts_us);
+                } else if is_keyframe {
+                    hold_keyframes += 1;
                 }
             }
         }
         let prev = previous.expect("missing relay send");
         let first = fresh.expect("no new source frame after lift");
-        let idr = keyframe.expect("no fresh recovery keyframe after lift");
+        let idr = keyframe.expect("no NEW recovery keyframe emitted after the actual lift");
+        assert!(idr > held_until, "post-lift IDR must follow the lift");
         eprintln!(
-            "wave6 lift offset_ms={delay_ms} since_prev_us={} observed_us={} fresh_us={} keyframe_us={} gap_us={} buffered={buffered}",
+            "wave6 lift offset_ms={delay_ms} since_prev_us={} held_until_us={} observed_us={} fresh_us={} keyframe_us={} gap_us={} buffered={buffered} hold_keyframes={hold_keyframes}",
             requested - prev,
+            held_until - requested,
             observed - requested,
             first - requested,
             idr - requested,
@@ -678,17 +704,34 @@ async fn check_recovery(
         mask_tier: Some(CarrierTier::IrohDirect),
         ..NetemFaultConfig::default()
     });
+    // ADR-006 §5: the clamp and `HardNoRelay` hold through 4.5 s of continuous direct path.
+    tokio::time::sleep(LIFT_HOLD - Duration::from_millis(500)).await;
     assert!(
-        wait_until(Duration::from_millis(500), || !stats
+        stats.is_relayed_low_bandwidth(),
+        "clamp must hold until 5 s of continuous direct path"
+    );
+    assert_eq!(governor.clamp_fps(60), 30);
+    assert_eq!(governor.clamp_kbps(8_000), RELAYED_MAX_KBPS);
+    assert_eq!(
+        stats.bulk_bytes_sent.load(Ordering::Acquire),
+        0,
+        "zero clipboard bytes during the direct hold"
+    );
+    assert!(
+        wait_until(Duration::from_millis(1_500), || !stats
             .is_relayed_low_bandwidth())
         .await,
-        "clamp must lift within 500 ms"
+        "clamp must lift within 1 s after the 5 s hold"
     );
-    assert!(lifted_at.elapsed() < Duration::from_millis(500));
+    let lift_delay = lifted_at.elapsed();
+    assert!(
+        lift_delay >= LIFT_HOLD,
+        "lifted after {lift_delay:?}, before the 5 s hold"
+    );
+    assert!(lift_delay < LIFT_HOLD + Duration::from_millis(1_000));
     assert_eq!(stats.carrier_tier(), CarrierTier::IrohDirect);
     // The encoder target is no longer capped: it follows the (feedback-free, decaying) ABR
     // target again instead of the 1.5 Mbps relay ceiling.
-    let lift_delay = lifted_at.elapsed();
     assert_eq!(governor.carrier_tier(), CarrierTier::IrohDirect);
     assert_eq!(governor.clamp_fps(60), 60);
     assert_eq!(governor.clamp_kbps(8_000), 8_000);
