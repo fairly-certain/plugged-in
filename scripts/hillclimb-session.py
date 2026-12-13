@@ -1090,10 +1090,9 @@ def build_pinned_role_command(
     if bulk_paste_mib > 0:
         # Both roles need it: host sends the W3-05 workload, viewer receives + verifies it.
         cmd += ["--bulk-paste-mib", str(bulk_paste_mib), "--bulk-yielding", bulk_yielding]
+    cmd += ["--workload", workload]
     if role == "viewer":
         cmd += [
-            "--workload",
-            workload,
             "--readback-mode",
             readback_mode,
             "--hover-interval-ms",

@@ -68,6 +68,7 @@ Usage: plugged-in-bench session-e2e --role <host|viewer|loopback>
   [--peer-control-addr <ip:port>] [--peer-media-addr <ip:port>]
   [--session-id <str>] [--binding-token <32-hex>]
   [--readback-mode <final_frame_only|periodic_golden|off>]
+  [--target-fps <30..=120>] (default 60, motion_120 defaults to 120)
   [--pixel-hover] [--hover-interval-ms <N>] [--hover-timeout-ms <ms>]
   Concurrent bulk clipboard workload over the VO leg (W3-05, pinned only):
   [--bulk-paste-mib <0..=32>] [--bulk-yielding <on|off>]
@@ -221,6 +222,8 @@ pub struct SessionE2eConfig {
     pub bulk_yielding: bool,
     /// Optional explicit initial/max encoder target bitrate in kbps (`--bitrate-kbps`).
     pub bitrate_kbps: Option<u32>,
+    /// Requested pinned encoder ceiling, before receiver limits.
+    pub target_fps: Option<u32>,
     /// Use deterministic high-entropy synthetic frames (`--high-entropy-synthetic`) to stress
     /// encoder rate control over live Wi-Fi.
     pub high_entropy_synthetic: bool,
@@ -281,6 +284,7 @@ impl SessionE2eConfig {
             bulk_paste_mib: 0,
             bulk_yielding: true,
             bitrate_kbps: None,
+            target_fps: None,
             high_entropy_synthetic: false,
             vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
             receiver_video_capability: None,
@@ -496,6 +500,16 @@ impl SessionE2eConfig {
                         }
                     };
                 }
+                "--target-fps" => {
+                    let val = take_value(args, &mut i, "--target-fps", "an integer 30..=120")?;
+                    let fps = val
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid --target-fps '{val}'"))?;
+                    if !(30..=120).contains(&fps) {
+                        return Err("--target-fps must be in 30..=120".to_owned());
+                    }
+                    cfg.target_fps = Some(fps);
+                }
                 "--bitrate-kbps" => {
                     let val = take_value(args, &mut i, "--bitrate-kbps", "an integer 750..=120000")?;
                     let parsed: u32 = val
@@ -553,8 +567,18 @@ impl SessionE2eConfig {
         if cfg.source != HostSourceMode::Synthetic {
             cfg.readback_mode = ReadbackMode::Off;
         }
+        if cfg.workload == "motion_120" && cfg.target_fps.is_none() {
+            cfg.target_fps = Some(120);
+        }
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    // Carry the intersection into the pinned host without raising a decoder limit.
+    fn pinned_video_capability(&self) -> plugged_in_media::ReceiverVideoCapability {
+        let mut cap = self.receiver_video_capability.unwrap_or_default();
+        cap.max_fps = cap.max_fps.min(self.target_fps.unwrap_or(60));
+        cap
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -1849,7 +1873,11 @@ fn session_meta_event(cfg: &SessionE2eConfig, role: TraceRole, timing: &MetaTimi
             source: cfg.source.label().to_owned(),
             width,
             height,
-            target_fps: 60,
+            target_fps: if cfg.pinned {
+                cfg.pinned_video_capability().max_fps
+            } else {
+                60
+            },
             path_kind: cfg.transport.path_kind_slug().to_owned(),
             hybrid_pq: false,
             protocol: "seat-v2".to_owned(),
@@ -2300,6 +2328,7 @@ fn pinned_host_config(
     stats: Arc<PinnedHostStats>,
     bulk_workload: Option<PinnedBulkWorkloadConfig>,
     target_bitrate_kbps: Option<u32>,
+    video_capability: plugged_in_media::ReceiverVideoCapability,
     high_entropy_synthetic: bool,
     vt_data_rate_limits_mode: VtDataRateLimitsMode,
 ) -> PinnedHostConfig {
@@ -2327,7 +2356,7 @@ fn pinned_host_config(
         target_bitrate_kbps,
         high_entropy_synthetic,
         vt_data_rate_limits_mode,
-        receiver_video_capability: None,
+        receiver_video_capability: Some(video_capability),
         diagnostics_stress: false,
         relay_clamp: None,
         iroh_rig: None,
@@ -2551,6 +2580,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         let (sid, tok, source) = (session_id.clone(), token.clone(), cfg.source);
         let bulk_workload = cfg.bulk_workload_config();
         let bitrate_kbps = cfg.bitrate_kbps;
+        let video_capability = cfg.pinned_video_capability();
         let pixel_hover = cfg.pixel_hover;
         let high_entropy_synthetic = cfg.high_entropy_synthetic;
         let vt_data_rate_limits_mode = cfg.vt_data_rate_limits_mode;
@@ -2581,6 +2611,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
                     stats,
                     bulk_workload,
                     bitrate_kbps,
+                    video_capability,
                     high_entropy_synthetic,
                     vt_data_rate_limits_mode,
                 );
@@ -2968,7 +2999,7 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     let tele = open_trace_hub(cfg.trace_out.as_deref())?;
     let stats = Arc::new(PinnedHostStats::new());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut host_cfg = pinned_host_config(
+    let host_cfg = pinned_host_config(
         cs,
         ms,
         cfg.source,
@@ -2978,12 +3009,10 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         Arc::clone(&stats),
         cfg.bulk_workload_config(),
         cfg.bitrate_kbps,
+        cfg.pinned_video_capability(),
         cfg.high_entropy_synthetic,
         cfg.vt_data_rate_limits_mode,
     );
-    if let Some(cap) = cfg.receiver_video_capability {
-        host_cfg = host_cfg.with_receiver_video_capability(cap);
-    }
     let task = rt.spawn(run_pinned_host_streamer_prestarted(
         host_cfg,
         prestarted_capture,
@@ -3404,6 +3433,28 @@ mod tests {
 
     fn to_args(slice: &[&str]) -> Vec<String> {
         slice.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn target_fps_defaults_overrides_and_receiver_limit() {
+        let parse = |extra: &[&str]| {
+            let mut args = to_args(&["--role", "loopback", "--pinned"]);
+            args.extend(to_args(extra));
+            SessionE2eConfig::parse(&args)
+        };
+        let default = parse(&[]).unwrap();
+        assert_eq!(default.target_fps, None);
+        assert_eq!(default.pinned_video_capability().max_fps, 60);
+        let motion = parse(&["--workload", "motion_120"]).unwrap();
+        assert_eq!(motion.pinned_video_capability().max_fps, 120);
+        let matched = parse(&["--target-fps", "60", "--workload", "motion_120"]).unwrap();
+        assert_eq!(matched.target_fps, Some(60));
+        let mobile = parse(&["--target-fps", "120", "--receiver-cap", "1080p60"]).unwrap();
+        assert_eq!(mobile.pinned_video_capability().max_fps, 60);
+        assert_eq!(parse(&["--target-fps", "30"]).unwrap().target_fps, Some(30));
+        for bad in ["29", "121", "60.0", ""] {
+            assert!(parse(&["--target-fps", bad]).is_err());
+        }
     }
 
     #[test]

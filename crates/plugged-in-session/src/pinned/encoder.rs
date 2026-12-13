@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::host_streamer::HostCursor;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+use plugged_in_media::abr::AdaptiveFps;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::{
     ColorMatrix, IdleDecision, IdleDetector, MediaError, PixelFormat, VideoModeRequest,
     clamp_negotiated_video_mode, now_monotonic_us,
@@ -64,7 +66,7 @@ impl EncoderWanHooks {
         if self.stress.is_armed()
             && let Some(o) = self.stress.encoder_override()
         {
-            Duration::from_micros(1_000_000 / u64::from(o.fps.max(1)))
+            native.max(frame_period(u32::from(o.fps)))
         } else {
             native
         }
@@ -77,20 +79,22 @@ impl EncoderWanHooks {
 
     /// Pre-encode minimum frame interval (nanoseconds) for live Linux PipeWire capture.
     ///
-    /// - Direct / unclamped (and no stress FPS cap below `native_fps`): `0` (zero-overhead
-    ///   pass-through).
+    /// - Legacy 60 Hz direct sessions keep the zero-overhead pass-through.
+    /// - Otherwise cap the independently negotiated PipeWire source at the active rate.
     /// - Relayed `DirectOnlyPause`: `u64::MAX` (drop raw buffers before VA-API encode).
     /// - Relayed `CappedRecovery` (`<= 30 fps`) or stress FPS cap below `native_fps`: minimum
     ///   inter-frame interval in nanoseconds (e.g. `33_333_000` ns for `<= 30 fps`).
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn live_pre_encode_min_interval_ns(&self, native_fps: u32) -> u64 {
+    pub(super) fn live_pre_encode_min_interval_ns(&self, native_fps: u32, active_fps: u32) -> u64 {
         if self.clamp.video_paused() {
             return u64::MAX;
         }
         let mut min_interval_ns = if self.clamp.is_relayed_low_bandwidth() {
             crate::relay_clamp::RELAYED_MIN_FRAME_INTERVAL_US.saturating_mul(1_000)
-        } else {
+        } else if native_fps == 60 {
             0
+        } else {
+            frame_period(active_fps.min(native_fps)).as_nanos() as u64
         };
         if self.stress.is_armed()
             && let Some(o) = self.stress.encoder_override()
@@ -155,6 +159,11 @@ fn record_encode_failure(
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn frame_period(fps: u32) -> Duration {
+    Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
+}
+
 /// Poll the ABR gate and, when the session runs a bulk pressure feed, publish the fresh ABR
 /// state (drain pause, stress window, EMA queue) so the `VO` bulk yielder backs off at once.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -163,10 +172,13 @@ fn poll_abr_and_publish(
     now_us: u64,
     is_idle: bool,
     bulk_pressure: Option<&BulkPressureFeed>,
+    adaptive: &mut AdaptiveFps,
+    relayed: bool,
 ) -> Option<GatePollAction> {
     abr.lock()
         .map(|mut gate| {
             let act = gate.poll_action(now_us, is_idle);
+            adaptive.update(gate.abr(), now_us, relayed, is_idle);
             if let Some(feed) = bulk_pressure {
                 publish_abr_pressure(feed, &gate, now_us, act.abr.drain_pause_ms);
             }
@@ -316,13 +328,14 @@ pub(super) fn run_pinned_blocking_encoder(
             VideoModeRequest {
                 width: 1920,
                 height: 1080,
-                fps: 60,
+                fps: receiver_video_capability.max_fps.clamp(30, 120),
             },
             receiver_video_capability,
         );
         let width = clamped.width;
         let height = clamped.height;
         let fps = clamped.fps;
+        let mut adaptive = AdaptiveFps::new(fps);
         stats.width.store(width, Ordering::Release);
         stats.height.store(height, Ordering::Release);
         stats
@@ -442,10 +455,10 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_overwritten: u64 = 0;
-        let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
         let mut desired_kbps: u32 = initial_bitrate_kbps;
         let mut applied_kbps: u32 = initial_bitrate_kbps;
         let mut paced_pending = false;
+        let mut next_capture_us = 0u64;
 
         while !stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
@@ -473,7 +486,14 @@ pub(super) fn run_pinned_blocking_encoder(
             };
             let now_us = now_monotonic_us();
             let is_idle = capturer.is_some() && captured_frame.is_none();
-            let action = poll_abr_and_publish(&abr, now_us, is_idle, bulk_pressure.as_ref());
+            let action = poll_abr_and_publish(
+                &abr,
+                now_us,
+                is_idle,
+                bulk_pressure.as_ref(),
+                &mut adaptive,
+                wan_hooks.clamp.is_relayed(),
+            );
             if let Some(kbps) = action.and_then(|a| a.set_bitrate_kbps) {
                 desired_kbps = kbps;
             }
@@ -497,21 +517,51 @@ pub(super) fn run_pinned_blocking_encoder(
                 || wan_hooks.stress_keyframe();
             let fec_group = action.map_or(8, |a| a.fec_group_size);
             let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
+            let active_fps = if fps > 60 { adaptive.ceiling() } else { fps };
+            let period_us = wan_hooks.base_period(frame_period(active_fps)).as_micros() as u64;
+            let paced =
+                period_us > frame_period(fps).as_micros() as u64 && !wan_hooks.clamp.is_relayed();
+            let slot_ready = !paced || now_us.saturating_add(1_000) >= next_capture_us;
             // `CappedRecovery` <= 30 fps pre-encode pacing (never drops an encoded frame, so the
             // HEVC reference chain stays intact). A paced-out capture is refreshed from the
             // latest complete frame on the next admitted slot so a static screen still settles.
             let captured_frame = match captured_frame {
-                Some(_) if !wan_hooks.admit(now_us, force_kf) => {
+                Some(ref captured)
+                    if (!slot_ready && !force_kf) || !wan_hooks.admit(now_us, force_kf) =>
+                {
+                    // Unlike PipeWire, SCK has already assigned this sequence.
+                    record_host_drop(
+                        tele,
+                        enc_flight_prod.as_mut(),
+                        "host_enc_queue_shed",
+                        captured.capture_seq,
+                        None,
+                        "ScreenCaptureKit capture paced out before encode",
+                    );
                     paced_pending = true;
                     None
                 }
                 other => other,
             };
             let refresh_paced = captured_frame.is_none()
+                && slot_ready
                 && paced_pending
                 && capturer.is_some()
                 && wan_hooks.admit(now_us, false);
 
+            if captured_frame.is_some() || refresh_paced {
+                paced_pending = false;
+                next_capture_us = if !paced {
+                    0
+                } else if force_kf
+                    || next_capture_us == 0
+                    || now_us > next_capture_us.saturating_add(period_us)
+                {
+                    now_us.saturating_add(period_us)
+                } else {
+                    next_capture_us.saturating_add(period_us)
+                };
+            }
             let mut enc_start_us = now_monotonic_us();
             let encode_attempt: Option<(u64, Result<EncodedFrame, MediaError>)> =
                 if let Some(captured) = captured_frame {
@@ -530,6 +580,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     ))
                 } else if capturer.is_some() {
                     if (force_kf || refresh_paced)
+                        && !wan_hooks.clamp.video_paused()
                         && let Some(ref cap) = capturer
                         && let Some(last_pb) = cap.last_complete_frame()
                     {
@@ -624,9 +675,13 @@ pub(super) fn run_pinned_blocking_encoder(
             if capturer.is_none() {
                 wait_frame_period_or_input_wake(
                     loop_start,
-                    wan_hooks.base_period(frame_period),
+                    wan_hooks.base_period(frame_period(active_fps)),
                     &wan_hooks.clamp,
-                    MIN_INPUT_WAKE_INTERVAL,
+                    if fps == 60 {
+                        MIN_INPUT_WAKE_INTERVAL
+                    } else {
+                        frame_period(active_fps)
+                    },
                     input_seq,
                     &input_wake,
                     &stop_flag,
@@ -687,13 +742,14 @@ pub(super) fn run_pinned_blocking_encoder(
             VideoModeRequest {
                 width,
                 height,
-                fps: 60,
+                fps: receiver_video_capability.max_fps.clamp(30, 120),
             },
             receiver_video_capability,
         );
         let width = clamped.width;
         let height = clamped.height;
         let fps = clamped.fps;
+        let mut adaptive = AdaptiveFps::new(fps);
         stats.width.store(width, Ordering::Release);
         stats.height.store(height, Ordering::Release);
         let startup_kbps = wan_hooks.effective_kbps(initial_bitrate_kbps);
@@ -713,12 +769,15 @@ pub(super) fn run_pinned_blocking_encoder(
         let _ = vt_data_rate_limits_mode;
         let mut encoder = LinuxVaapiHevcEncoder::new(enc_cfg, enc_source)
             .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
+        let mut active_fps = fps.min(60);
         if is_pipewire {
             // Sample `last_injected_input_seq` at PipeWire buffer ingress (before encode).
             encoder.set_input_seq_source(Arc::clone(&last_injected_input_seq));
             // Enforce pre-encode relay FPS admission before `vapostproc` + `vah265enc`
             // (`0` on direct paths for zero-overhead 60 fps pass-through).
-            encoder.set_pre_encode_min_interval_ns(wan_hooks.live_pre_encode_min_interval_ns(fps));
+            encoder.set_pre_encode_min_interval_ns(
+                wan_hooks.live_pre_encode_min_interval_ns(fps, active_fps),
+            );
         }
 
         // Emit real frame #1 directly as the initial IDR instead of dummy frame #0 `prewarm()`.
@@ -729,7 +788,6 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_pw_capture_seq: u64 = 0;
-        let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
         // Rolling 1 s window of actual encoded bytes `(ts_us, wire_bytes)` used to avoid
         // destructive `vah265enc` VBR ceiling reconfig IDRs when actual rate is far below ceiling.
         let mut recent_encoded_bytes: std::collections::VecDeque<(u64, usize)> =
@@ -742,7 +800,8 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut apply_action = |action: Option<GatePollAction>,
                                 encoder: &mut LinuxVaapiHevcEncoder,
                                 idle: &mut IdleDetector,
-                                recent_bytes: usize| {
+                                recent_bytes: usize,
+                                active_fps: u32| {
             if let Some(kbps) = action.and_then(|act| act.set_bitrate_kbps) {
                 desired_abr_kbps = kbps;
             }
@@ -763,8 +822,9 @@ pub(super) fn run_pinned_blocking_encoder(
             if is_pipewire {
                 // Keep the GStreamer `pwsrc:src` pre-encode admission gate synchronized with
                 // live `RelayClampGovernor` clamp/lift transitions BEFORE recovery IDR arming.
-                encoder
-                    .set_pre_encode_min_interval_ns(wan_hooks.live_pre_encode_min_interval_ns(fps));
+                encoder.set_pre_encode_min_interval_ns(
+                    wan_hooks.live_pre_encode_min_interval_ns(fps, active_fps),
+                );
             }
             let stress_idr = wan_hooks.stress_keyframe();
             let recovery = stress_idr || action.is_some_and(|act| act.force_keyframe);
@@ -795,15 +855,31 @@ pub(super) fn run_pinned_blocking_encoder(
             let mut action = None;
             let mut recovery = false;
             if !poll_after {
-                action = poll_abr_and_publish(&abr, enc_start_us, false, bulk_pressure.as_ref());
-                recovery =
-                    apply_action(action, &mut encoder, &mut idle_detector, recent_encoded_sum);
+                action = poll_abr_and_publish(
+                    &abr,
+                    enc_start_us,
+                    false,
+                    bulk_pressure.as_ref(),
+                    &mut adaptive,
+                    wan_hooks.clamp.is_relayed(),
+                );
+                if fps > 60 {
+                    active_fps = adaptive.ceiling();
+                }
+                recovery = apply_action(
+                    action,
+                    &mut encoder,
+                    &mut idle_detector,
+                    recent_encoded_sum,
+                    active_fps,
+                );
             }
             let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
                 // Pre-encode relay FPS admission runs inside the GStreamer `pwsrc:src` pad probe
                 // BEFORE `vapostproc` + `vah265enc`; never drop already-encoded HEVC frames here.
-                encoder
-                    .set_pre_encode_min_interval_ns(wan_hooks.live_pre_encode_min_interval_ns(fps));
+                encoder.set_pre_encode_min_interval_ns(
+                    wan_hooks.live_pre_encode_min_interval_ns(fps, active_fps),
+                );
                 encoder.recv_timeout(Duration::from_millis(20))
             } else if !wan_hooks.admit(now_monotonic_us(), frame_id == 1) {
                 None
@@ -873,8 +949,24 @@ pub(super) fn run_pinned_blocking_encoder(
             }
             if poll_after {
                 let is_idle = is_pipewire && encode_attempt.is_none();
-                action = poll_abr_and_publish(&abr, now_us, is_idle, bulk_pressure.as_ref());
-                apply_action(action, &mut encoder, &mut idle_detector, recent_encoded_sum);
+                action = poll_abr_and_publish(
+                    &abr,
+                    now_us,
+                    is_idle,
+                    bulk_pressure.as_ref(),
+                    &mut adaptive,
+                    wan_hooks.clamp.is_relayed(),
+                );
+                if fps > 60 {
+                    active_fps = adaptive.ceiling();
+                }
+                apply_action(
+                    action,
+                    &mut encoder,
+                    &mut idle_detector,
+                    recent_encoded_sum,
+                    active_fps,
+                );
             } else if recovery
                 && !matches!(&encode_attempt, Some(Ok(ef)) if ef.is_keyframe)
                 && let Ok(mut gate) = abr.lock()
@@ -942,9 +1034,13 @@ pub(super) fn run_pinned_blocking_encoder(
             if !is_pipewire {
                 wait_frame_period_or_input_wake(
                     loop_start,
-                    wan_hooks.base_period(frame_period),
+                    wan_hooks.base_period(frame_period(active_fps)),
                     &wan_hooks.clamp,
-                    MIN_INPUT_WAKE_INTERVAL,
+                    if fps == 60 {
+                        MIN_INPUT_WAKE_INTERVAL
+                    } else {
+                        frame_period(active_fps)
+                    },
                     input_seq,
                     &input_wake,
                     &stop_flag,
@@ -985,6 +1081,26 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{should_reconfigure_vaapi_vbr_bitrate, wait_frame_period_or_input_wake};
+
+    #[test]
+    fn high_refresh_negotiation_and_pacing() {
+        use plugged_in_media::{
+            ReceiverVideoCapability, VideoModeRequest, clamp_negotiated_video_mode,
+        };
+        let request = VideoModeRequest {
+            width: 1920,
+            height: 1080,
+            fps: 120,
+        };
+        let mode = |cap| clamp_negotiated_video_mode(request, cap);
+        assert_eq!(mode(ReceiverVideoCapability::hevc_1080p60()).fps, 60);
+        let fast = mode(ReceiverVideoCapability::hevc_4k120());
+        assert_eq!(fast.fps, 120);
+        assert_eq!(
+            super::frame_period(fast.fps),
+            Duration::from_nanos(8_333_333)
+        );
+    }
 
     #[test]
     fn vaapi_vbr_bitrate_reconfig_guard_allows_cuts_and_recovery_skips_idle_upscale() {
@@ -1091,8 +1207,12 @@ mod tests {
         let stress = super::StressController::new_shared();
         let hooks = super::EncoderWanHooks::new(Arc::clone(&clamp), Arc::clone(&stress));
 
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(120, 120), 8_333_333);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(120, 60), 16_666_666);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(120, 30), 33_333_333);
+
         // Direct path: zero-overhead unclamped pass-through.
-        assert_eq!(hooks.live_pre_encode_min_interval_ns(60), 0);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60, 60), 0);
 
         // Relayed CappedRecovery: <= 30 fps pre-encode interval (`33_333_000` ns).
         let relay = CarrierTier::IrohRelay {
@@ -1100,13 +1220,14 @@ mod tests {
         };
         assert!(clamp.observe(relay, &NetworkPath::Idle));
         assert_eq!(
-            hooks.live_pre_encode_min_interval_ns(60),
+            hooks.live_pre_encode_min_interval_ns(60, 60),
             crate::relay_clamp::RELAYED_MIN_FRAME_INTERVAL_US * 1_000
         );
 
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(120, 120), 33_333_000);
         // Immediate lift back to DirectLan restores unclamped pass-through.
         assert!(clamp.observe(CarrierTier::IrohDirect, &NetworkPath::DirectLan));
-        assert_eq!(hooks.live_pre_encode_min_interval_ns(60), 0);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60, 60), 0);
 
         // Tailscale DERP also engages pre-encode 30 fps clamp; direct lifts immediately.
         assert!(clamp.observe(
@@ -1116,11 +1237,11 @@ mod tests {
             }
         ));
         assert_eq!(
-            hooks.live_pre_encode_min_interval_ns(60),
+            hooks.live_pre_encode_min_interval_ns(60, 60),
             crate::relay_clamp::RELAYED_MIN_FRAME_INTERVAL_US * 1_000
         );
         assert!(clamp.observe(CarrierTier::TailscaleDirect, &NetworkPath::TailscaleDirect));
-        assert_eq!(hooks.live_pre_encode_min_interval_ns(60), 0);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60, 60), 0);
 
         // Stress sweep requesting 30 fps caps below native 60 fps; 60/120 fps stays unclamped.
         stress
@@ -1134,12 +1255,12 @@ mod tests {
             .expect("start ABR keyframe sweep");
         // Step 0 of ABR_SWEEP_STEPS is (1_500 kbps, 30 fps).
         assert_eq!(
-            hooks.live_pre_encode_min_interval_ns(60),
+            hooks.live_pre_encode_min_interval_ns(60, 60),
             1_000_000_000 / 30
         );
         // Advance to step 1: (5_000 kbps, 60 fps) -> not below native 60 fps, so unclamped.
         stress.tick(2_100_000);
-        assert_eq!(hooks.live_pre_encode_min_interval_ns(60), 0);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60, 60), 0);
 
         // DirectOnlyPause drops raw frames before encode while relayed, then lifts cleanly.
         let pause_clamp = Arc::new(super::RelayClampGovernor::new(
@@ -1149,10 +1270,17 @@ mod tests {
             Arc::clone(&pause_clamp),
             super::StressController::new_shared(),
         );
-        assert_eq!(pause_hooks.live_pre_encode_min_interval_ns(60), 0);
+        assert_eq!(pause_hooks.live_pre_encode_min_interval_ns(60, 60), 0);
         assert!(pause_clamp.observe(relay, &NetworkPath::Idle));
-        assert_eq!(pause_hooks.live_pre_encode_min_interval_ns(60), u64::MAX);
+        assert_eq!(
+            pause_hooks.live_pre_encode_min_interval_ns(60, 60),
+            u64::MAX
+        );
+        assert_eq!(
+            pause_hooks.live_pre_encode_min_interval_ns(120, 120),
+            u64::MAX
+        );
         assert!(pause_clamp.observe(CarrierTier::DirectLan, &NetworkPath::DirectLan));
-        assert_eq!(pause_hooks.live_pre_encode_min_interval_ns(60), 0);
+        assert_eq!(pause_hooks.live_pre_encode_min_interval_ns(60, 60), 0);
     }
 }

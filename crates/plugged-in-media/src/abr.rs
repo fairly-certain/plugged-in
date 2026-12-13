@@ -331,6 +331,7 @@ pub struct LiveVideoAbr {
     stream_gen: u32,
     last_ack_seq: Option<u32>,
     last_echo_probe_us: u64,
+    last_valid_rtt_us: Option<u64>,
     last_applied_kbps: u32,
     last_media_progress_us: u64,
     last_tick_us: u64,
@@ -365,6 +366,7 @@ impl LiveVideoAbr {
             stream_gen,
             last_ack_seq: None,
             last_echo_probe_us: 0,
+            last_valid_rtt_us: None,
             last_applied_kbps: clamped_init,
             last_media_progress_us: 0,
             last_tick_us: 0,
@@ -413,6 +415,7 @@ impl LiveVideoAbr {
     /// current bitrate, keyframe latch, and anti-replay state.
     pub fn on_path_switch(&mut self, now_us: u64, new_baseline_rtt_ms: Option<f64>) {
         self.inner.on_path_switch(now_us, new_baseline_rtt_ms);
+        self.last_valid_rtt_us = None;
         self.rtt_batch.clear();
         self.consecutive_elevated = 0;
         self.pending_false_alarm = None;
@@ -517,6 +520,7 @@ impl LiveVideoAbr {
         }
 
         let rtt_ms = latest_rtt_ms?;
+        self.last_valid_rtt_us = Some(now_us);
         let min_rtt = self.inner.min_rtt();
         let in_resume_grace = now_us < self.resume_grace_until_us;
 
@@ -719,9 +723,147 @@ impl LiveVideoAbr {
     }
 }
 
+/// Per-encoder ceiling. This never requests frames or changes the bitrate controller.
+/// Sample cumulative feedback so a 50 ms ABR tick cannot consume a loss before pacing sees it.
+#[derive(Debug)]
+pub struct AdaptiveFps {
+    max: u32,
+    active: u32,
+    clean_since_us: Option<u64>,
+    previous_kbps: u32,
+    loss_counters: (u64, u32, u32),
+}
+
+impl AdaptiveFps {
+    const HOLD_US: u64 = 1_500_000;
+
+    pub fn new(negotiated_max_fps: u32) -> Self {
+        let max = negotiated_max_fps.clamp(30, 120);
+        Self {
+            max,
+            active: max.min(60),
+            clean_since_us: None,
+            previous_kbps: 0,
+            loss_counters: (0, 0, 0),
+        }
+    }
+
+    pub fn ceiling(&self) -> u32 {
+        self.active
+    }
+
+    /// Require fresh feedback for promotion. Missing capture buffers alone are not loss:
+    /// a 30 Hz source regularly times out a 20 ms receive.
+    pub fn update(&mut self, abr: &LiveVideoAbr, now_us: u64, relayed: bool, idle: bool) {
+        let kbps = abr.current_kbps();
+        let counters = (
+            abr.congestion_events,
+            abr.prev_dropped,
+            abr.prev_fec_recovered,
+        );
+        let cut = kbps < self.previous_kbps || self.loss_counters != counters;
+        self.previous_kbps = kbps;
+        self.loss_counters = counters;
+        let queue = abr.ema_queue_ms();
+        let fresh = abr
+            .last_valid_rtt_us
+            .is_some_and(|ts| now_us.saturating_sub(ts) <= 250_000);
+        if relayed || kbps < 4_000 || queue >= 16.0 {
+            self.active = 30;
+        } else if cut || queue >= 8.0 || abr.is_stressed(now_us) {
+            self.active = if self.active > 60 { 60 } else { 30 };
+        } else if !fresh || (kbps < 12_000 && self.active >= 60) {
+            self.active = self.active.min(60);
+        } else if !idle && self.active < self.max {
+            let since = *self.clean_since_us.get_or_insert(now_us);
+            if now_us.saturating_sub(since) < Self::HOLD_US {
+                return;
+            }
+            self.active = if self.active < 60 {
+                self.max.min(60)
+            } else {
+                self.max
+            };
+        } else if idle {
+            return;
+        }
+        self.clean_since_us = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_fps_requires_clean_feedback_per_rung_and_respects_relay() {
+        let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        let mut fps = AdaptiveFps::new(144);
+        let mut sample = |now, ce, relay| {
+            abr.last_valid_rtt_us = Some(now);
+            abr.set_quic_congestion_events(ce);
+            fps.update(&abr, now, relay, false);
+            fps.ceiling()
+        };
+        assert_eq!(sample(10, 0, false), 60);
+        assert_eq!(sample(1_500_009, 0, false), 60);
+        assert_eq!(sample(1_500_010, 0, false), 120);
+        assert_eq!(sample(1_500_011, 1, false), 60);
+        assert_eq!(sample(1_500_012, 2, false), 30);
+        assert_eq!(sample(2_000_000, 2, false), 30);
+        assert_eq!(sample(3_500_000, 2, false), 60);
+        assert_eq!(sample(3_500_001, 2, false), 60);
+        assert_eq!(sample(5_000_001, 2, false), 120);
+        assert_eq!(sample(5_000_002, 2, true), 30);
+        assert_eq!(sample(5_000_003, 2, false), 30);
+    }
+
+    #[test]
+    fn adaptive_fps_preserves_idle_and_restarts_hold_on_pressure() {
+        let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        let mut fps = AdaptiveFps::new(90);
+        for now in [1, 2_000_000] {
+            let action = abr.poll_action(now, true);
+            fps.update(&abr, now, false, true);
+            assert!(!action.force_keyframe);
+            assert_eq!(action.fec_group_size, 0);
+            assert_eq!(fps.ceiling(), 60);
+        }
+        abr.last_valid_rtt_us = Some(3_000_000);
+        fps.update(&abr, 3_000_001, false, false);
+        abr.last_valid_rtt_us = Some(4_500_000);
+        fps.update(&abr, 4_500_001, false, false);
+        assert_eq!(fps.ceiling(), 90);
+        abr.inner.current_mbps = 18.0;
+        fps.update(&abr, 4_500_002, false, false);
+        assert_eq!(fps.ceiling(), 60);
+        abr.inner.ema_queue_ms = 8.0;
+        fps.update(&abr, 4_500_003, false, false);
+        assert_eq!(fps.ceiling(), 30);
+        assert_eq!(AdaptiveFps::new(10).ceiling(), 30);
+    }
+
+    #[test]
+    fn feedback_gaps_drops_and_path_switch_restart_the_hold() {
+        let mut abr = LiveVideoAbr::new(1, 12_000, 750, 12_000);
+        let mut fps = AdaptiveFps::new(120);
+        for seq in 1..=32 {
+            let now = u64::from(seq) * 50_000;
+            rtt_ack(&mut abr, now, seq, 5_000);
+            abr.poll_action(now, false);
+            fps.update(&abr, now, false, false);
+        }
+        assert_eq!(fps.ceiling(), 120);
+        abr.on_path_switch(1_610_000, Some(5.0));
+        fps.update(&abr, 1_610_000, false, false);
+        assert_eq!(fps.ceiling(), 60);
+        abr.on_video_ack(1_620_000, 1, 33, 33, 0, 1, false, 1_615_000, 0);
+        fps.update(&abr, 1_620_000, false, false);
+        assert_eq!(fps.ceiling(), 30);
+        fps.update(&abr, 1_630_000, false, false);
+        fps.update(&abr, 3_130_000, false, false);
+        assert_eq!(fps.ceiling(), 30);
+    }
 
     #[test]
     fn clean_wan_fec_tracks_rtt_and_resets_on_path_switch() {

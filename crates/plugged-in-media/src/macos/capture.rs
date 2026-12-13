@@ -1055,7 +1055,7 @@ impl MacScreenCapturer {
             msg_set_cmtime(
                 sc_cfg,
                 sel_registerName(c"setMinimumFrameInterval:".as_ptr()),
-                ffi::CMTime::new(1, cfg.fps.max(1) as i32),
+                ffi::CMTime::new(1, cfg.fps.clamp(1, 120) as i32),
             );
             msg_set_ptr(
                 sc_cfg,
