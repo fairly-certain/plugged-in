@@ -39,7 +39,9 @@ use plugged_in_protocol::{
     CandidateAddr, CandidateKind, InputEvent, InputKind, NetworkPath, PinScheme,
     ScreenDialDirection, ScreenPermission, ViewerSessionGrant,
 };
-use plugged_in_session::telemetry::{TraceEvent, TraceEventKind, TraceRole};
+use plugged_in_session::telemetry::{
+    TraceEvent, TraceEventKind, TraceRole, host_stages, viewer_stages,
+};
 use plugged_in_session::{
     BindLegRole, BulkYieldMode, CursorUpdate, FramePresentation, HostSourceMode,
     PINNED_VIEWER_DIAL_DEADLINE, PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats,
@@ -50,6 +52,7 @@ use plugged_in_session::{
     run_pinned_host_streamer_prestarted, spawn_pinned_viewer,
 };
 use plugged_in_transport::{NodeId, PathKind, PeerSession, QuicPeer, SessionRole};
+use serde::{Deserialize, Serialize};
 
 use crate::analyze::{self, Scorecard};
 use crate::oracles::{self, ReadbackMode, StaticVisualScore, WorkloadStep};
@@ -684,7 +687,9 @@ struct HeadlessSessionSink {
     host_streaming: AtomicBool,
     frames_received: AtomicU64,
     frames_presented: AtomicU64,
+    first_connected_ts_us: AtomicU64,
     first_frame_ts_us: AtomicU64,
+    first_decode_done_ts_us: AtomicU64,
     frame_width: AtomicU32,
     frame_height: AtomicU32,
     drops: AtomicU64,
@@ -788,7 +793,9 @@ impl HeadlessSessionSink {
             host_streaming: AtomicBool::new(false),
             frames_received: AtomicU64::new(0),
             frames_presented: AtomicU64::new(0),
+            first_connected_ts_us: AtomicU64::new(0),
             first_frame_ts_us: AtomicU64::new(0),
+            first_decode_done_ts_us: AtomicU64::new(0),
             frame_width: AtomicU32::new(0),
             frame_height: AtomicU32::new(0),
             drops: AtomicU64::new(0),
@@ -859,17 +866,33 @@ impl HeadlessSessionSink {
     /// Count a non-warm-up frame; returns the new received count.
     fn note_frame(&self, width: u32, height: u32) -> u64 {
         let n = self.frames_received.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.first_frame_ts_us.compare_exchange(
-            0,
-            now_monotonic_us(),
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
+        if n == 1 {
+            let _ = self.first_frame_ts_us.compare_exchange(
+                0,
+                now_monotonic_us(),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
         if width > 0 && height > 0 {
             self.frame_width.store(width, Ordering::Relaxed);
             self.frame_height.store(height, Ordering::Relaxed);
         }
         n
+    }
+
+    fn record_first_decode_done(&self, decode_done_us: u64) {
+        let ts = if decode_done_us > 0 {
+            decode_done_us
+        } else {
+            now_monotonic_us()
+        };
+        let _ = self.first_decode_done_ts_us.compare_exchange(
+            0,
+            ts,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
     }
 
     fn golden_due(&self, frames_received: u64) -> bool {
@@ -983,6 +1006,9 @@ impl ScreenShareHost for HeadlessSessionSink {
     fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
         if !is_warmup {
             let n = self.note_frame(frame.width, frame.height);
+            if n == 1 {
+                self.record_first_decode_done(frame.decode_done_us);
+            }
             if let Some(evidence) = &self.pixel_hover {
                 let start = Instant::now();
                 let result = self.readback_rgba(frame)
@@ -1010,8 +1036,11 @@ impl ScreenShareHost for HeadlessSessionSink {
         }
     }
 
-    fn on_surface_rendered(&self, frame_id: u32, width: u32, height: u32, _decode_done_us: u64) {
-        self.note_frame(width, height);
+    fn on_surface_rendered(&self, frame_id: u32, width: u32, height: u32, decode_done_us: u64) {
+        let n = self.note_frame(width, height);
+        if n == 1 {
+            self.record_first_decode_done(decode_done_us);
+        }
         self.report_presented(frame_id, now_monotonic_us());
     }
 
@@ -1024,6 +1053,14 @@ impl ScreenShareHost for HeadlessSessionSink {
     }
 
     fn on_peer_connected(&self, _peer_addr: SocketAddr) {
+        if self.first_connected_ts_us.load(Ordering::Relaxed) == 0 {
+            let _ = self.first_connected_ts_us.compare_exchange(
+                0,
+                now_monotonic_us().max(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
         self.connected.store(true, Ordering::SeqCst);
     }
 
@@ -1166,10 +1203,26 @@ fn merge_jsonl_files(paths: &[&Path], out_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))
 }
 
-fn write_scorecard(path: &Path, scorecard: &Scorecard) -> Result<(), String> {
+fn write_scorecard_with_startup(
+    path: &Path,
+    scorecard: &Scorecard,
+    startup: Option<&StartupStageBreakdown>,
+) -> Result<(), String> {
     ensure_parent_dir(path)?;
-    let json = serde_json::to_string_pretty(scorecard)
-        .map_err(|e| format!("failed to serialize scorecard: {e}"))?;
+    let json = if let Some(stages) = startup.filter(|s| !s.is_empty()) {
+        let mut val = serde_json::to_value(scorecard)
+            .map_err(|e| format!("failed to serialize scorecard: {e}"))?;
+        if let Some(obj) = val.as_object_mut() {
+            let stages_val = serde_json::to_value(stages)
+                .map_err(|e| format!("failed to serialize startup stages: {e}"))?;
+            obj.insert("ttff_stages".to_owned(), stages_val);
+        }
+        serde_json::to_string_pretty(&val)
+            .map_err(|e| format!("failed to serialize scorecard: {e}"))?
+    } else {
+        serde_json::to_string_pretty(scorecard)
+            .map_err(|e| format!("failed to serialize scorecard: {e}"))?
+    };
     fs::write(path, json).map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
 
@@ -1535,6 +1588,242 @@ fn drive_viewer_inputs(
 // SessionMeta (network path, handshake, env_state, visual oracle tags)
 // ---------------------------------------------------------------------------
 
+/// Host-clock startup stage breakdown for TTFF attribution (all `*_ms` anchored strictly on
+/// the host monotonic clock at `handshake_start_us`; never conflated with viewer timestamps).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostStartupStages {
+    /// Host time spent invoking `PrestartedMonitorCapture::try_start` before leg establishment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_prestart_capture_ms: Option<f64>,
+    /// Host monotonic ms from `PINNED_READY` until both `VO` and `VI` legs finished binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_legs_bound_ms: Option<f64>,
+    /// Host monotonic ms from `PINNED_READY` until raw capture ingress of active frame #1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_first_capture_ms: Option<f64>,
+    /// Host monotonic ms from `PINNED_READY` until hardware encode of active frame #1 completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_first_frame_encoded_ms: Option<f64>,
+    /// Host monotonic ms from `PINNED_READY` until all QUIC slices of frame #1 finished TX.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_first_frame_tx_done_ms: Option<f64>,
+    /// Hardware encode duration (`stages_us["encode"]`) of active frame #1 on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_first_frame_encode_stage_ms: Option<f64>,
+    /// Raw encoded HVCC bitstream size (bytes) of the first active frame / IDR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_first_idr_wire_bytes: Option<u32>,
+    /// Post-packetizer wire size including FEC parity slices (bytes) of the first active IDR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_first_idr_wire_with_fec_bytes: Option<u32>,
+}
+
+impl HostStartupStages {
+    fn is_empty(&self) -> bool {
+        self.host_prestart_capture_ms.is_none()
+            && self.host_legs_bound_ms.is_none()
+            && self.host_first_capture_ms.is_none()
+            && self.host_first_frame_encoded_ms.is_none()
+            && self.host_first_frame_tx_done_ms.is_none()
+            && self.host_first_frame_encode_stage_ms.is_none()
+            && self.host_first_idr_wire_bytes.is_none()
+            && self.host_first_idr_wire_with_fec_bytes.is_none()
+    }
+
+    fn needs_first_frame_data(&self) -> bool {
+        self.host_first_frame_encoded_ms.is_none() || self.host_first_idr_wire_bytes.is_none()
+    }
+
+    /// Populate first-frame host stages once from host-domain `FrameHost` flight records.
+    fn fill_from_events(&mut self, events: &[TraceEvent], host_origin_us: u64) {
+        if host_origin_us == 0 {
+            return;
+        }
+        let first = events.iter().find(|ev| {
+            ev.role == TraceRole::Host
+                && matches!(
+                    ev.event,
+                    TraceEventKind::FrameHost {
+                        frame_id,
+                        is_idle_keepalive: false,
+                        ..
+                    } if frame_id >= 1
+                )
+        });
+        let Some(ev) = first else {
+            return;
+        };
+        let TraceEventKind::FrameHost {
+            wire_bytes,
+            wire_with_fec_bytes,
+            source_pts_us,
+            ..
+        } = &ev.event
+        else {
+            return;
+        };
+        if self.host_first_capture_ms.is_none() && *source_pts_us >= host_origin_us {
+            self.host_first_capture_ms = Some(elapsed_ms_since_us(host_origin_us, *source_pts_us));
+        }
+        let ch_queue_us = ev
+            .stages_us
+            .get(host_stages::CHANNEL_QUEUE)
+            .copied()
+            .unwrap_or(0);
+        let quic_tx_us = ev
+            .stages_us
+            .get(host_stages::QUIC_SLICE_TX)
+            .copied()
+            .unwrap_or(0);
+        let enc_done_us = ev
+            .ts_us
+            .saturating_sub(quic_tx_us)
+            .saturating_sub(ch_queue_us);
+        if self.host_first_frame_encoded_ms.is_none() && enc_done_us >= host_origin_us {
+            self.host_first_frame_encoded_ms =
+                Some(elapsed_ms_since_us(host_origin_us, enc_done_us));
+        }
+        if self.host_first_frame_tx_done_ms.is_none() && ev.ts_us >= host_origin_us {
+            self.host_first_frame_tx_done_ms = Some(elapsed_ms_since_us(host_origin_us, ev.ts_us));
+        }
+        if self.host_first_frame_encode_stage_ms.is_none()
+            && let Some(enc_us) = ev.stages_us.get(host_stages::ENCODE).copied()
+        {
+            self.host_first_frame_encode_stage_ms = Some(enc_us as f64 / 1_000.0);
+        }
+        if self.host_first_idr_wire_bytes.is_none() && *wire_bytes > 0 {
+            self.host_first_idr_wire_bytes = Some(*wire_bytes);
+        }
+        if self.host_first_idr_wire_with_fec_bytes.is_none() && *wire_with_fec_bytes > 0 {
+            self.host_first_idr_wire_with_fec_bytes = Some(*wire_with_fec_bytes);
+        }
+    }
+}
+
+/// Viewer-clock startup stage breakdown for TTFF attribution (all `*_ms` measured strictly on
+/// the viewer monotonic clock; never conflated with host timestamps).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ViewerStartupStages {
+    /// Viewer monotonic ms waiting from `PINNED_READY` until `ViewerSessionGrant` arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_grant_ready_ms: Option<f64>,
+    /// Viewer monotonic ms from grant launch until both `VO` and `VI` legs bound (`on_peer_connected`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_legs_bound_ms: Option<f64>,
+    /// Viewer monotonic ms from grant launch until the first `VI` media slice of frame #1 arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_first_slice_received_ms: Option<f64>,
+    /// Viewer wire arrival span (`wire_first_to_last_slice`) for active frame #1 in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_first_wire_span_ms: Option<f64>,
+    /// Viewer monotonic ms from grant launch until hardware decode of frame #1 completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_first_frame_decoded_ms: Option<f64>,
+    /// Viewer hardware decode duration (`stages_us["decode"]`) for active frame #1 in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_first_decode_stage_ms: Option<f64>,
+}
+
+impl ViewerStartupStages {
+    fn is_empty(&self) -> bool {
+        self.viewer_grant_ready_ms.is_none()
+            && self.viewer_legs_bound_ms.is_none()
+            && self.viewer_first_slice_received_ms.is_none()
+            && self.viewer_first_wire_span_ms.is_none()
+            && self.viewer_first_frame_decoded_ms.is_none()
+            && self.viewer_first_decode_stage_ms.is_none()
+    }
+
+    fn needs_first_frame_data(&self) -> bool {
+        self.viewer_first_slice_received_ms.is_none()
+            || self.viewer_first_frame_decoded_ms.is_none()
+    }
+
+    /// Populate first-frame viewer stages once from viewer-domain `FrameViewer` flight records.
+    fn fill_from_events(&mut self, events: &[TraceEvent], viewer_origin_us: u64) {
+        if viewer_origin_us == 0 {
+            return;
+        }
+        let first = events.iter().find(|ev| {
+            ev.role == TraceRole::Viewer
+                && matches!(
+                    ev.event,
+                    TraceEventKind::FrameViewer { frame_id, .. } if frame_id >= 1
+                )
+        });
+        let Some(ev) = first else {
+            return;
+        };
+        let TraceEventKind::FrameViewer {
+            viewer_first_slice_us,
+            viewer_present_call_us,
+            ..
+        } = &ev.event
+        else {
+            return;
+        };
+        if self.viewer_first_slice_received_ms.is_none()
+            && *viewer_first_slice_us >= viewer_origin_us
+        {
+            self.viewer_first_slice_received_ms = Some(elapsed_ms_since_us(
+                viewer_origin_us,
+                *viewer_first_slice_us,
+            ));
+        }
+        if self.viewer_first_wire_span_ms.is_none()
+            && let Some(wire_us) = ev
+                .stages_us
+                .get(viewer_stages::WIRE_FIRST_TO_LAST_SLICE)
+                .copied()
+        {
+            self.viewer_first_wire_span_ms = Some(wire_us as f64 / 1_000.0);
+        }
+        if self.viewer_first_decode_stage_ms.is_none()
+            && let Some(dec_us) = ev.stages_us.get(viewer_stages::DECODE).copied()
+        {
+            self.viewer_first_decode_stage_ms = Some(dec_us as f64 / 1_000.0);
+        }
+        if self.viewer_first_frame_decoded_ms.is_none() {
+            let gpu_us = ev
+                .stages_us
+                .get(viewer_stages::GPU_UPLOAD)
+                .copied()
+                .unwrap_or(0);
+            let present_us = ev
+                .stages_us
+                .get(viewer_stages::TO_PRESENT_CALL)
+                .copied()
+                .unwrap_or(0);
+            let dec_done_us = viewer_present_call_us
+                .saturating_sub(present_us)
+                .saturating_sub(gpu_us);
+            if dec_done_us >= viewer_origin_us {
+                self.viewer_first_frame_decoded_ms =
+                    Some(elapsed_ms_since_us(viewer_origin_us, dec_done_us));
+            }
+        }
+    }
+}
+
+/// Optional additive TTFF stage breakdown split strictly by clock domain (`host` vs `viewer`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct StartupStageBreakdown {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostStartupStages>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<ViewerStartupStages>,
+}
+
+impl StartupStageBreakdown {
+    fn is_empty(&self) -> bool {
+        self.host.as_ref().is_none_or(HostStartupStages::is_empty)
+            && self
+                .viewer
+                .as_ref()
+                .is_none_or(ViewerStartupStages::is_empty)
+    }
+}
+
 struct MetaTiming {
     handshake_ms: f64,
     time_to_first_frame_ms: f64,
@@ -1587,6 +1876,7 @@ fn emit_viewer_session_meta(
     sink: &HeadlessSessionSink,
     bulk: &PinnedViewerBulkStats,
     timing: &MetaTiming,
+    startup: &ViewerStartupStages,
 ) {
     let mut ev = session_meta_event(cfg, TraceRole::Viewer, timing)
         .with_tag("hover_timeout_ms", format!("{}", cfg.hover_timeout_ms))
@@ -1598,6 +1888,29 @@ fn emit_viewer_session_meta(
             "readback_overhead_us",
             sink.readback_overhead_us.load(Ordering::Relaxed).to_string(),
         );
+    if let Some(ms) = startup.viewer_grant_ready_ms {
+        ev = ev.with_tag("viewer_grant_ready_ms", format!("{ms:.3}"));
+    }
+    if let Some(ms) = startup.viewer_legs_bound_ms {
+        ev = ev.with_tag("viewer_legs_bound_ms", format!("{ms:.3}"));
+    }
+    if let Some(ms) = startup.viewer_first_slice_received_ms {
+        ev = ev.with_tag("viewer_first_slice_received_ms", format!("{ms:.3}"));
+    }
+    if let Some(ms) = startup.viewer_first_wire_span_ms {
+        ev = ev.with_tag("viewer_first_wire_span_ms", format!("{ms:.3}"));
+    }
+    if let Some(ms) = startup.viewer_first_frame_decoded_ms {
+        ev = ev.with_tag("viewer_first_frame_decoded_ms", format!("{ms:.3}"));
+    }
+    if let Some(ms) = startup.viewer_first_decode_stage_ms {
+        ev = ev.with_tag("viewer_first_decode_stage_ms", format!("{ms:.3}"));
+    }
+    if !startup.is_empty()
+        && let Ok(json) = serde_json::to_string(startup)
+    {
+        ev = ev.with_tag("viewer_ttff_stages_json", json);
+    }
     if cfg.pixel_hover {
         ev = ev.with_tag("pixel_hover_required", "true");
     }
@@ -1647,9 +1960,39 @@ fn emit_host_session_meta(
     cfg: &SessionE2eConfig,
     stats: &PinnedHostStats,
     timing: &MetaTiming,
+    startup: &HostStartupStages,
 ) {
     let mut ev = session_meta_event(cfg, TraceRole::Host, timing)
         .with_tag("host_thermal", oracles::probe_local_thermal_state());
+    if let Some(ms) = startup.host_prestart_capture_ms {
+        ev = ev.with_tag("host_prestart_capture_ms", format!("{ms:.3}"));
+    }
+    if let Some(ms) = startup.host_legs_bound_ms {
+        ev = ev.with_tag("host_legs_bound_ms", format!("{ms:.3}"));
+    }
+    if let Some(ms) = startup.host_first_capture_ms {
+        ev = ev.with_tag("host_first_capture_ms", format!("{ms:.3}"));
+    }
+    if let Some(ms) = startup.host_first_frame_encoded_ms {
+        ev = ev.with_tag("host_first_frame_encoded_ms", format!("{ms:.3}"));
+    }
+    if let Some(ms) = startup.host_first_frame_tx_done_ms {
+        ev = ev.with_tag("host_first_frame_tx_done_ms", format!("{ms:.3}"));
+    }
+    if let Some(ms) = startup.host_first_frame_encode_stage_ms {
+        ev = ev.with_tag("host_first_frame_encode_stage_ms", format!("{ms:.3}"));
+    }
+    if let Some(bytes) = startup.host_first_idr_wire_bytes {
+        ev = ev.with_counter("host_first_idr_wire_bytes", u64::from(bytes));
+    }
+    if let Some(bytes) = startup.host_first_idr_wire_with_fec_bytes {
+        ev = ev.with_counter("host_first_idr_wire_with_fec_bytes", u64::from(bytes));
+    }
+    if !startup.is_empty()
+        && let Ok(json) = serde_json::to_string(startup)
+    {
+        ev = ev.with_tag("host_ttff_stages_json", json);
+    }
     #[cfg(target_os = "macos")]
     {
         ev = ev
@@ -1745,6 +2088,47 @@ fn viewer_bulk_summary(cfg: &SessionE2eConfig, bulk: &PinnedViewerBulkStats) -> 
     )
 }
 
+/// Host TTFF startup stage summary fragment for the role summary line.
+fn host_startup_summary(startup: &HostStartupStages) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if let Some(ms) = startup.host_prestart_capture_ms {
+        let _ = write!(out, ", host_prestart_capture_ms={ms:.1}");
+    }
+    if let Some(ms) = startup.host_legs_bound_ms {
+        let _ = write!(out, ", host_legs_bound_ms={ms:.1}");
+    }
+    if let Some(ms) = startup.host_first_capture_ms {
+        let _ = write!(out, ", host_first_capture_ms={ms:.1}");
+    }
+    if let Some(ms) = startup.host_first_frame_encoded_ms {
+        let _ = write!(out, ", host_first_frame_encoded_ms={ms:.1}");
+    }
+    if let Some(bytes) = startup.host_first_idr_wire_bytes {
+        let _ = write!(out, ", host_first_idr_wire_bytes={bytes}");
+    }
+    out
+}
+
+/// Viewer TTFF startup stage summary fragment for the role summary line.
+fn viewer_startup_summary(startup: &ViewerStartupStages) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if let Some(ms) = startup.viewer_grant_ready_ms {
+        let _ = write!(out, ", viewer_grant_ready_ms={ms:.1}");
+    }
+    if let Some(ms) = startup.viewer_legs_bound_ms {
+        let _ = write!(out, ", viewer_legs_bound_ms={ms:.1}");
+    }
+    if let Some(ms) = startup.viewer_first_slice_received_ms {
+        let _ = write!(out, ", viewer_first_slice_received_ms={ms:.1}");
+    }
+    if let Some(ms) = startup.viewer_first_frame_decoded_ms {
+        let _ = write!(out, ", viewer_first_frame_decoded_ms={ms:.1}");
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Pinned viewer / host building blocks
 // ---------------------------------------------------------------------------
@@ -1753,8 +2137,10 @@ fn viewer_bulk_summary(cfg: &SessionE2eConfig, bulk: &PinnedViewerBulkStats) -> 
 #[derive(Debug, Clone, Copy, Default)]
 struct PinnedViewerPhase {
     drive: DriveOutcome,
+    handshake_start_us: u64,
     handshake_ms: f64,
     time_to_first_frame_ms: f64,
+    startup: ViewerStartupStages,
 }
 
 fn launch_pinned_viewer(
@@ -1785,9 +2171,17 @@ fn drive_pinned_viewer_phase(
     handle: &PinnedViewerHandle,
     tele: &TelemetryHub,
     handshake_start_us: u64,
+    viewer_grant_ready_ms: Option<f64>,
     workload_dur_s: u64,
 ) -> Result<PinnedViewerPhase, String> {
-    let mut phase = PinnedViewerPhase::default();
+    let mut phase = PinnedViewerPhase {
+        handshake_start_us,
+        startup: ViewerStartupStages {
+            viewer_grant_ready_ms,
+            ..ViewerStartupStages::default()
+        },
+        ..PinnedViewerPhase::default()
+    };
     let connect_deadline = PINNED_VIEWER_DIAL_DEADLINE + Duration::from_secs(5);
     if !wait_until(connect_deadline, || {
         sink.connected.load(Ordering::SeqCst) || sink.disconnected.load(Ordering::SeqCst)
@@ -1800,15 +2194,31 @@ fn drive_pinned_viewer_phase(
         ));
     }
     phase.handshake_ms = elapsed_ms_since_us(handshake_start_us, now_monotonic_us());
+    let connected_ts_us = sink.first_connected_ts_us.load(Ordering::Acquire);
+    phase.startup.viewer_legs_bound_ms = Some(if connected_ts_us >= handshake_start_us {
+        elapsed_ms_since_us(handshake_start_us, connected_ts_us)
+    } else {
+        phase.handshake_ms
+    });
 
     if !wait_until(Duration::from_secs(10), || {
         sink.frames_received.load(Ordering::Relaxed) >= 1
     }) {
         return Err("pinned viewer received no video frame within 10 s".to_owned());
     }
-    phase.time_to_first_frame_ms = elapsed_ms_since_us(
+    let first_frame_ts_us = sink.first_frame_ts_us.load(Ordering::Acquire);
+    phase.time_to_first_frame_ms = elapsed_ms_since_us(handshake_start_us, first_frame_ts_us);
+    let first_decode_ts_us = sink.first_decode_done_ts_us.load(Ordering::Acquire);
+    phase.startup.viewer_first_frame_decoded_ms =
+        Some(if first_decode_ts_us >= handshake_start_us {
+            elapsed_ms_since_us(handshake_start_us, first_decode_ts_us)
+        } else {
+            phase.time_to_first_frame_ms
+        });
+    // Capture first-frame slice/decode stages ONCE right after frame #1 (zero overhead after).
+    phase.startup.fill_from_events(
+        &tele.flight_recorder().to_trace_events(""),
         handshake_start_us,
-        sink.first_frame_ts_us.load(Ordering::Acquire),
     );
 
     phase.drive = drive_viewer_inputs(handle, Some(tele), cfg, workload_dur_s)?;
@@ -1838,7 +2248,7 @@ fn finish_pinned_viewer(
     tele: Arc<TelemetryHub>,
     phase: &PinnedViewerPhase,
     flight_path: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<ViewerStartupStages, String> {
     if cfg.bulk_target_bytes() > 0 && !bulk.completed() {
         // Let the bulk receiver finish hashing before tearing the session down.
         wait_until(BULK_VIEWER_COMPLETION_WAIT, || {
@@ -1850,6 +2260,13 @@ fn finish_pinned_viewer(
     wait_until(Duration::from_secs(2), || sink.disconnected.load(Ordering::SeqCst));
     // Decode loop has exited: score the stashed golden frames off the present path.
     sink.finalize_goldens();
+    let mut viewer_startup = phase.startup;
+    if viewer_startup.needs_first_frame_data() {
+        viewer_startup.fill_from_events(
+            &tele.flight_recorder().to_trace_events(""),
+            phase.handshake_start_us,
+        );
+    }
     emit_viewer_session_meta(
         &tele,
         cfg,
@@ -1861,13 +2278,15 @@ fn finish_pinned_viewer(
             width: sink.frame_width.load(Ordering::Relaxed),
             height: sink.frame_height.load(Ordering::Relaxed),
         },
+        &viewer_startup,
     );
     let flight_res = flight_path.map(|p| {
         ensure_parent_dir(p)?;
         tele.dump_flight_recorder(p, "session_e2e_pinned_viewer").map(|_| ())
     });
     close_telemetry_hub(tele, "viewer");
-    flight_res.unwrap_or(Ok(()))
+    flight_res.unwrap_or(Ok(()))?;
+    Ok(viewer_startup)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2047,6 +2466,8 @@ pub struct LoopbackRunOutcome {
     pub frames_received: u64,
     pub frames_presented: u64,
     pub host_injected_inputs: u64,
+    #[allow(dead_code)]
+    pub startup_stages: Option<StartupStageBreakdown>,
 }
 
 /// Execute a full local host + viewer loopback session (pinned when `cfg.pinned`).
@@ -2088,6 +2509,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
 
     let (transport, advert) = PinnedViewerTransport::bind_for_direction(bind_ip, direction)
         .map_err(|e| format!("bind pinned viewer legs: {e}"))?;
+    let viewer_ready_us = now_monotonic_us();
     let token = generate_session_binding_token()?;
     let session_id = format!(
         "scr-bench-loopback-{}-{}",
@@ -2119,11 +2541,13 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
     };
 
     let stats = Arc::new(PinnedHostStats::new());
+    let host_timing = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let host_task = {
         let host = Arc::clone(&host);
         let tele = Arc::clone(&host_tele);
         let stats = Arc::clone(&stats);
+        let host_timing = Arc::clone(&host_timing);
         let (sid, tok, source) = (session_id.clone(), token.clone(), cfg.source);
         let bulk_workload = cfg.bulk_workload_config();
         let bitrate_kbps = cfg.bitrate_kbps;
@@ -2134,6 +2558,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         let peer_media = (advert.media_node_id, Some(advert.media_addr));
         rt.spawn(async move {
             let res = async {
+                host_timing.0.store(now_monotonic_us(), Ordering::Release);
                 let (cs, ms) = host
                     .establish(
                         direction,
@@ -2145,6 +2570,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
                         PINNED_LOOPBACK_LEG_DEADLINE,
                     )
                     .await?;
+                host_timing.1.store(now_monotonic_us(), Ordering::Release);
                 let config = pinned_host_config(
                     cs,
                     ms,
@@ -2191,6 +2617,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         relay: None,
     };
     let handshake_start_us = now_monotonic_us();
+    let viewer_grant_ready_ms = Some(elapsed_ms_since_us(viewer_ready_us, handshake_start_us));
     let viewer_bulk_stats = Arc::new(PinnedViewerBulkStats::default());
     let handle = launch_pinned_viewer(cfg, &grant, transport, &viewer_tele, &sink, &viewer_bulk_stats)?;
     let phase = drive_pinned_viewer_phase(
@@ -2199,6 +2626,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         &handle,
         &viewer_tele,
         handshake_start_us,
+        viewer_grant_ready_ms,
         cfg.duration_s,
     );
     // Hover stimuli, settle and golden frame are done: give the bulk workload a bounded
@@ -2231,6 +2659,17 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         &phase_value,
         viewer_flight_tmp.as_deref(),
     );
+    let host_origin_us = host_timing.0.load(Ordering::Acquire);
+    let host_bound_us = host_timing.1.load(Ordering::Acquire);
+    let mut host_startup = HostStartupStages {
+        host_legs_bound_ms: (host_origin_us > 0 && host_bound_us >= host_origin_us)
+            .then(|| elapsed_ms_since_us(host_origin_us, host_bound_us)),
+        ..HostStartupStages::default()
+    };
+    host_startup.fill_from_events(
+        &host_tele.flight_recorder().to_trace_events(""),
+        host_origin_us,
+    );
     emit_host_session_meta(
         &host_tele,
         cfg,
@@ -2241,6 +2680,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
             width: stats.width(),
             height: stats.height(),
         },
+        &host_startup,
     );
     let host_flight_res = host_flight_tmp.as_deref().map(|p| {
         host_tele
@@ -2258,10 +2698,13 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
             let _ = fs::remove_file(p);
         }
     };
-    if let Err(e) = phase.and(host_res).and(viewer_finish) {
-        cleanup();
-        return Err(e);
-    }
+    let viewer_startup = match phase.and(host_res).and(viewer_finish) {
+        Ok(vs) => vs,
+        Err(e) => {
+            cleanup();
+            return Err(e);
+        }
+    };
     if let Some(Err(e)) = host_flight_res {
         cleanup();
         return Err(e);
@@ -2276,6 +2719,11 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         }
     }
     let scorecard = analyze::analyze_traces(&host_events, &viewer_events);
+    let startup_stages = StartupStageBreakdown {
+        host: (!host_startup.is_empty()).then_some(host_startup),
+        viewer: (!viewer_startup.is_empty()).then_some(viewer_startup),
+    };
+    let startup_opt = (!startup_stages.is_empty()).then_some(startup_stages);
 
     if let Some(ref trace_out) = cfg.trace_out {
         merge_jsonl_files(&[&host_trace_tmp, &viewer_trace_tmp], trace_out)?;
@@ -2286,7 +2734,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         merge_jsonl_files(&[hf.as_path(), vf.as_path()], flight_out)?;
     }
     if let Some(ref sc_out) = cfg.scorecard_out {
-        write_scorecard(sc_out, &scorecard)?;
+        write_scorecard_with_startup(sc_out, &scorecard, startup_opt.as_ref())?;
     }
     cleanup();
 
@@ -2296,6 +2744,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         frames_received: sink.frames_received.load(Ordering::Relaxed),
         frames_presented: sink.frames_presented.load(Ordering::Relaxed),
         host_injected_inputs: stats.injected_events(),
+        startup_stages: startup_opt,
     })
 }
 
@@ -2422,7 +2871,7 @@ fn run_loopback_legacy(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         merge_jsonl_files(&[hf.as_path(), vf.as_path()], flight_out)?;
     }
     if let Some(ref sc_out) = cfg.scorecard_out {
-        write_scorecard(sc_out, &scorecard)?;
+        write_scorecard_with_startup(sc_out, &scorecard, None)?;
     }
 
     let _ = fs::remove_file(&host_trace_tmp);
@@ -2440,6 +2889,7 @@ fn run_loopback_legacy(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         frames_received: viewer_sink.frames_received.load(Ordering::Relaxed),
         frames_presented: viewer_sink.frames_presented.load(Ordering::Relaxed),
         host_injected_inputs: host_sink.injected_inputs.load(Ordering::Relaxed),
+        startup_stages: None,
     })
 }
 
@@ -2489,6 +2939,8 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
 
     let handshake_start_us = now_monotonic_us();
     let prestarted_capture = PrestartedMonitorCapture::try_start(cfg.source, None);
+    let host_prestart_capture_ms =
+        Some(elapsed_ms_since_us(handshake_start_us, now_monotonic_us()));
     let legs = rt.block_on(host.establish(
         direction,
         &session_id,
@@ -2507,6 +2959,11 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         }
     };
     let handshake_ms = elapsed_ms_since_us(handshake_start_us, now_monotonic_us());
+    let mut host_startup = HostStartupStages {
+        host_prestart_capture_ms,
+        host_legs_bound_ms: Some(handshake_ms),
+        ..HostStartupStages::default()
+    };
 
     let tele = open_trace_hub(cfg.trace_out.as_deref())?;
     let stats = Arc::new(PinnedHostStats::new());
@@ -2537,6 +2994,11 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     }) && stats.frames_sent() >= 1;
     let ttff_ms = elapsed_ms_since_us(handshake_start_us, now_monotonic_us());
     if started {
+        // Capture frame #1 host stages ONCE right after frame #1 (zero overhead after).
+        host_startup.fill_from_events(
+            &tele.flight_recorder().to_trace_events(""),
+            handshake_start_us,
+        );
         let stream_until = Instant::now() + Duration::from_secs(cfg.duration_s);
         while Instant::now() < stream_until && !task.is_finished() {
             std::thread::sleep(Duration::from_millis(25));
@@ -2560,6 +3022,12 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     };
     host.close();
 
+    if host_startup.needs_first_frame_data() {
+        host_startup.fill_from_events(
+            &tele.flight_recorder().to_trace_events(""),
+            handshake_start_us,
+        );
+    }
     emit_host_session_meta(
         &tele,
         cfg,
@@ -2570,6 +3038,7 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
             width: stats.width(),
             height: stats.height(),
         },
+        &host_startup,
     );
     if let Some(ref flight_out) = cfg.flight_out {
         ensure_parent_dir(flight_out)?;
@@ -2578,12 +3047,13 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     close_telemetry_hub(tele, "host");
 
     println!(
-        "session-e2e [host --pinned] summary: frames_sent={}, injected_inputs={}, oversized_drops={}, bitrate_kbps={}, handshake_ms={handshake_ms:.1}{}",
+        "session-e2e [host --pinned] summary: frames_sent={}, injected_inputs={}, oversized_drops={}, bitrate_kbps={}, handshake_ms={handshake_ms:.1}{}{}",
         stats.frames_sent(),
         stats.injected_events(),
         stats.oversized_datagram_drops(),
         stats.bitrate_kbps(),
         host_bulk_summary(cfg, &stats),
+        host_startup_summary(&host_startup),
     );
     if let Some(ref p) = cfg.trace_out {
         println!("  trace_out:  {}", p.display());
@@ -2614,7 +3084,9 @@ fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         advert.control_addr,
         advert.media_addr,
     )?;
+    let ready_printed_us = now_monotonic_us();
     let grant = read_grant_from_stdin()?;
+    let viewer_grant_ready_ms = Some(elapsed_ms_since_us(ready_printed_us, now_monotonic_us()));
     if grant.direction != direction {
         return Err(format!(
             "grant direction {:?} does not match --direction {}",
@@ -2638,7 +3110,15 @@ fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     let handle = launch_pinned_viewer(cfg, &grant, transport, &tele, &sink, &viewer_bulk_stats)?;
     // Leave a clean tail while the host is still streaming for hover settle + golden frame.
     let workload_dur = cfg.duration_s.saturating_sub(1).max(1);
-    let phase = drive_pinned_viewer_phase(cfg, &sink, &handle, &tele, handshake_start_us, workload_dur);
+    let phase = drive_pinned_viewer_phase(
+        cfg,
+        &sink,
+        &handle,
+        &tele,
+        handshake_start_us,
+        viewer_grant_ready_ms,
+        workload_dur,
+    );
     let phase_value = phase.as_ref().copied().unwrap_or_default();
     let finish = finish_pinned_viewer(
         cfg,
@@ -2651,11 +3131,12 @@ fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     );
     drop(handle);
 
+    let viewer_startup = finish.as_ref().copied().unwrap_or(phase_value.startup);
     let fps = f64::from_bits(sink.last_fps_bits.load(Ordering::Relaxed));
     let mbps = f64::from_bits(sink.last_mbps_bits.load(Ordering::Relaxed));
     let rtt_ms = f64::from_bits(sink.last_rtt_bits.load(Ordering::Relaxed));
     println!(
-        "session-e2e [viewer --pinned] summary: frames_rx={}, frames_presented={}, drops={}, inputs_sent={}, hover_stimuli={}, echoed_seq={}, handshake_ms={:.1}, ttff_ms={:.1}, readback_overhead_us={}, visual_psnr_db={}, fps={fps:.1}, mbps={mbps:.2}, rtt={rtt_ms:.2}ms{}",
+        "session-e2e [viewer --pinned] summary: frames_rx={}, frames_presented={}, drops={}, inputs_sent={}, hover_stimuli={}, echoed_seq={}, handshake_ms={:.1}, ttff_ms={:.1}, readback_overhead_us={}, visual_psnr_db={}, fps={fps:.1}, mbps={mbps:.2}, rtt={rtt_ms:.2}ms{}{}",
         sink.frames_received.load(Ordering::Relaxed),
         sink.frames_presented.load(Ordering::Relaxed),
         sink.drops.load(Ordering::Relaxed),
@@ -2668,6 +3149,7 @@ fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         sink.visual_score()
             .map_or_else(|| "n/a".to_owned(), |v| format!("{:.2}", v.psnr_db)),
         viewer_bulk_summary(cfg, &viewer_bulk_stats),
+        viewer_startup_summary(&viewer_startup),
     );
     if let Some(ref p) = cfg.trace_out {
         println!("  trace_out:  {}", p.display());
@@ -3470,5 +3952,190 @@ mod tests {
         sc.stuck_keys = 0;
         sc.telemetry_gap = true;
         assert!(loopback_scorecard_failed(&sc));
+    }
+
+    #[test]
+    fn startup_stage_extraction_keeps_host_and_viewer_clock_domains_separate() {
+        // Deliberately use completely disjoint monotonic epochs (host @ 10_000_000 us,
+        // viewer @ 900_000_000 us) to prove cross-machine clocks are never conflated.
+        let host_origin_us = 10_000_000u64;
+        let viewer_origin_us = 900_000_000u64;
+
+        let host_events = vec![
+            // Idle keepalive must be ignored for first active IDR attribution.
+            TraceEvent::new(
+                host_origin_us + 20_000,
+                TraceRole::Host,
+                TraceEventKind::FrameHost {
+                    capture_seq: 1,
+                    frame_id: 1,
+                    is_keyframe: false,
+                    is_idle_keepalive: true,
+                    wire_bytes: 64,
+                    wire_with_fec_bytes: 64,
+                    slice_count: 1,
+                    fec_group: 8,
+                    abr_kbps: 20_000,
+                    last_injected_input_seq: 0,
+                    source_pts_us: host_origin_us + 19_000,
+                    host_total_us: 1_000,
+                },
+            ),
+            // Active frame #1: capture at +510 ms, encode 12 ms -> encoded at +522 ms,
+            // channel_queue 1 ms, quic_slice_tx 2 ms -> tx_done at +525 ms.
+            TraceEvent::new(
+                host_origin_us + 525_000,
+                TraceRole::Host,
+                TraceEventKind::FrameHost {
+                    capture_seq: 2,
+                    frame_id: 1,
+                    is_keyframe: true,
+                    is_idle_keepalive: false,
+                    wire_bytes: 184_320,
+                    wire_with_fec_bytes: 215_040,
+                    slice_count: 180,
+                    fec_group: 8,
+                    abr_kbps: 20_000,
+                    last_injected_input_seq: 0,
+                    source_pts_us: host_origin_us + 510_000,
+                    host_total_us: 15_000,
+                },
+            )
+            .with_stage(host_stages::ENCODE, 12_000)
+            .with_stage(host_stages::CHANNEL_QUEUE, 1_000)
+            .with_stage(host_stages::QUIC_SLICE_TX, 2_000),
+        ];
+
+        let mut host = HostStartupStages {
+            host_prestart_capture_ms: Some(1.5),
+            host_legs_bound_ms: Some(140.0),
+            ..HostStartupStages::default()
+        };
+        host.fill_from_events(&host_events, host_origin_us);
+        assert_eq!(host.host_first_capture_ms, Some(510.0));
+        assert_eq!(host.host_first_frame_encoded_ms, Some(522.0));
+        assert_eq!(host.host_first_frame_tx_done_ms, Some(525.0));
+        assert_eq!(host.host_first_frame_encode_stage_ms, Some(12.0));
+        assert_eq!(host.host_first_idr_wire_bytes, Some(184_320));
+        assert_eq!(host.host_first_idr_wire_with_fec_bytes, Some(215_040));
+        assert!(!host.needs_first_frame_data());
+
+        let viewer_events = vec![
+            TraceEvent::new(
+                viewer_origin_us + 950_000,
+                TraceRole::Viewer,
+                TraceEventKind::FrameViewer {
+                    frame_id: 1,
+                    last_injected_input_seq: 0,
+                    zero_copy: true,
+                    fec_recovered: false,
+                    fec_wasted_bytes: 0,
+                    inter_frame_gap_us: 0,
+                    pacing_error_us: 0,
+                    viewer_total_us: 18_000,
+                    host_capture_ts_us: host_origin_us + 510_000,
+                    viewer_first_slice_us: viewer_origin_us + 932_000,
+                    viewer_present_call_us: viewer_origin_us + 950_000,
+                },
+            )
+            .with_stage(viewer_stages::WIRE_FIRST_TO_LAST_SLICE, 8_000)
+            .with_stage(viewer_stages::DECODE, 6_500)
+            .with_stage(viewer_stages::GPU_UPLOAD, 1_000)
+            .with_stage(viewer_stages::TO_PRESENT_CALL, 500),
+        ];
+
+        let mut viewer = ViewerStartupStages {
+            viewer_grant_ready_ms: Some(42.0),
+            viewer_legs_bound_ms: Some(135.0),
+            ..ViewerStartupStages::default()
+        };
+        viewer.fill_from_events(&viewer_events, viewer_origin_us);
+        assert_eq!(viewer.viewer_grant_ready_ms, Some(42.0));
+        assert_eq!(viewer.viewer_legs_bound_ms, Some(135.0));
+        assert_eq!(viewer.viewer_first_slice_received_ms, Some(932.0));
+        assert_eq!(viewer.viewer_first_wire_span_ms, Some(8.0));
+        assert_eq!(viewer.viewer_first_decode_stage_ms, Some(6.5));
+        assert_eq!(viewer.viewer_first_frame_decoded_ms, Some(948.5));
+        assert!(!viewer.needs_first_frame_data());
+    }
+
+    #[test]
+    fn write_scorecard_with_startup_preserves_backward_compatible_scorecard_json() {
+        let sc_path = unique_temp_trace_path("startup-scorecard");
+        let sc = Scorecard {
+            schema_version: 1,
+            handshake_ms: Some(123.4),
+            time_to_first_frame_ms: Some(410.5),
+            ..Scorecard::default()
+        };
+        let startup = StartupStageBreakdown {
+            host: Some(HostStartupStages {
+                host_legs_bound_ms: Some(120.0),
+                host_first_frame_encoded_ms: Some(360.0),
+                host_first_idr_wire_bytes: Some(92_000),
+                ..HostStartupStages::default()
+            }),
+            viewer: Some(ViewerStartupStages {
+                viewer_grant_ready_ms: Some(18.0),
+                viewer_legs_bound_ms: Some(123.0),
+                viewer_first_slice_received_ms: Some(380.0),
+                viewer_first_frame_decoded_ms: Some(408.0),
+                ..ViewerStartupStages::default()
+            }),
+        };
+        write_scorecard_with_startup(&sc_path, &sc, Some(&startup))
+            .expect("write backward-compatible scorecard");
+        let raw = fs::read_to_string(&sc_path).expect("read scorecard");
+        let _ = fs::remove_file(&sc_path);
+
+        // Existing Scorecard deserialization must continue working identically.
+        let decoded: Scorecard =
+            serde_json::from_str(&raw).expect("Scorecard must remain backward-compatible");
+        assert_eq!(decoded.handshake_ms, Some(123.4));
+        assert_eq!(decoded.time_to_first_frame_ms, Some(410.5));
+
+        // Additive `ttff_stages` block carries explicit host_* and viewer_* clock domains.
+        let val: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        let stages = &val["ttff_stages"];
+        assert_eq!(stages["host"]["host_legs_bound_ms"], 120.0);
+        assert_eq!(stages["host"]["host_first_frame_encoded_ms"], 360.0);
+        assert_eq!(stages["host"]["host_first_idr_wire_bytes"], 92_000);
+        assert_eq!(stages["viewer"]["viewer_grant_ready_ms"], 18.0);
+        assert_eq!(stages["viewer"]["viewer_legs_bound_ms"], 123.0);
+        assert_eq!(stages["viewer"]["viewer_first_slice_received_ms"], 380.0);
+        assert_eq!(stages["viewer"]["viewer_first_frame_decoded_ms"], 408.0);
+    }
+
+    #[test]
+    fn headless_sink_records_first_frame_timestamps_once_without_overwrite() {
+        let sink = HeadlessSessionSink::new_viewer(ReadbackMode::Off);
+        let addr: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        sink.on_peer_connected(addr);
+        let first_conn = sink.first_connected_ts_us.load(Ordering::Acquire);
+        assert!(first_conn > 0);
+        sink.on_peer_connected(addr);
+        assert_eq!(
+            sink.first_connected_ts_us.load(Ordering::Acquire),
+            first_conn
+        );
+
+        let mut f1 = cpu_test_card_frame(320, 240, 1);
+        f1.decode_done_us = 123_456;
+        sink.on_video_frame(&f1, false);
+        let first_frame = sink.first_frame_ts_us.load(Ordering::Acquire);
+        assert!(first_frame > 0);
+        assert_eq!(
+            sink.first_decode_done_ts_us.load(Ordering::Acquire),
+            123_456
+        );
+
+        let mut f2 = cpu_test_card_frame(320, 240, 2);
+        f2.decode_done_us = 999_999;
+        sink.on_video_frame(&f2, false);
+        assert_eq!(sink.first_frame_ts_us.load(Ordering::Acquire), first_frame);
+        assert_eq!(
+            sink.first_decode_done_ts_us.load(Ordering::Acquire),
+            123_456
+        );
     }
 }
