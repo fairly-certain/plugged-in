@@ -12,8 +12,9 @@ use crate::host_streamer::HostCursor;
 use plugged_in_media::abr::AdaptiveFps;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::{
-    ColorMatrix, IdleDecision, IdleDetector, MediaError, PixelFormat, VideoModeRequest,
-    clamp_negotiated_video_mode, now_monotonic_us,
+    ColorMatrix, IdleDecision, IdleDetector, MediaError, PixelFormat, RefineAction,
+    RefineEligibilityInput, StaticRefinePolicy, StaticRefiner, VideoModeRequest,
+    clamp_negotiated_video_mode, is_refine_eligible, now_monotonic_us,
 };
 use plugged_in_media::{EncodedFrame, ReceiverVideoCapability};
 use plugged_in_transport::BulkPressureFeed;
@@ -95,10 +96,117 @@ impl Drop for PrewarmedHostEncoder {
     fn drop(&mut self) {}
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(super) fn prewarm_host_encoder(_source: HostSourceMode) -> Option<PrewarmedHostEncoder> {
+    plugged_in_media::macos::codec::rearm_hevc_encoder_prewarm();
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn prewarm_host_encoder(_source: HostSourceMode) -> Option<PrewarmedHostEncoder> {
     plugged_in_media::prewarm_platform_encoder_async();
     None
+}
+
+/// Prebuilt Linux PipeWire encoder + `ScreenCast` session prepared during bind.
+///
+/// Field declaration order is load-bearing: `encoder` MUST remain declared before `session`
+/// so Rust's deterministic drop order always transitions GStreamer to `STATE_NULL` and closes
+/// the PipeWire FD before closing the underlying `xdg-desktop-portal` D-Bus session.
+#[cfg(any(target_os = "linux", test))]
+pub(super) struct PrebuiltPipeWire<E, S> {
+    pub(super) encoder: E,
+    pub(super) session: S,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) fps: u32,
+    pub(super) bitrate_kbps: u32,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) type LinuxPrebuiltPipeWire =
+    PrebuiltPipeWire<LinuxVaapiHevcEncoder, plugged_in_platform::linux::LinuxScreenCastSession>;
+
+#[cfg(any(target_os = "linux", test))]
+impl<E, S> PrebuiltPipeWire<E, S> {
+    /// Consume this prebuilt pair only if `(width, height, fps)` match the live negotiated mode.
+    ///
+    /// On ANY mismatch, returns `None` and drops `self` immediately, releasing `encoder` strictly
+    /// before `session` so the PipeWire FD is never reused or duplicated across fallback.
+    pub(super) fn into_matching(self, width: u32, height: u32, fps: u32) -> Option<(E, S, u32)> {
+        if self.width == width && self.height == height && self.fps == fps {
+            Some((self.encoder, self.session, self.bitrate_kbps))
+        } else {
+            drop(self);
+            None
+        }
+    }
+}
+
+/// Build a `PLAYING` PipeWire VA-API encoder with its post-frame-1 hold gate armed so frame #1
+/// IDR encodes during handshake without advancing `capture_seq` on subsequent pre-release frames.
+#[cfg(target_os = "linux")]
+pub(super) fn prebuild_linux_pipewire(
+    mut session: plugged_in_platform::linux::LinuxScreenCastSession,
+    capability: Option<ReceiverVideoCapability>,
+    initial_bitrate_kbps: Option<u32>,
+    cancel: &AtomicBool,
+) -> Option<LinuxPrebuiltPipeWire> {
+    if cancel.load(Ordering::Acquire) {
+        drop(session);
+        return None;
+    }
+    let (sw, sh) = session.size();
+    let cap = capability.unwrap_or_else(|| ReceiverVideoCapability {
+        max_fps: 60,
+        ..ReceiverVideoCapability::default()
+    });
+    let clamped = clamp_negotiated_video_mode(
+        VideoModeRequest {
+            width: sw,
+            height: sh,
+            fps: cap.max_fps.clamp(30, 120),
+        },
+        cap,
+    );
+    let bitrate_kbps = initial_bitrate_kbps.unwrap_or(20_000).clamp(750, 120_000);
+    let node_id = session.node_id();
+    let fd = session.take_pipewire_fd()?;
+    let enc_cfg = EncoderConfig {
+        width: clamped.width,
+        height: clamped.height,
+        fps: clamped.fps,
+        target_bitrate_bps: bitrate_kbps.saturating_mul(1_000),
+        ..LINUX_STARTUP
+    };
+    let encoder = match LinuxVaapiHevcEncoder::new_pipewire_held(enc_cfg, fd, node_id) {
+        Ok(enc) => enc,
+        Err(_) => {
+            drop(session);
+            return None;
+        }
+    };
+    let prebuilt = PrebuiltPipeWire {
+        encoder,
+        session,
+        width: clamped.width,
+        height: clamped.height,
+        fps: clamped.fps,
+        bitrate_kbps,
+    };
+    if cancel.load(Ordering::Acquire) {
+        // Struct field order drops `encoder` strictly before `session`.
+        drop(prebuilt);
+        return None;
+    }
+    Some(prebuilt)
+}
+
+/// Compute newly overwritten capture frames relative to a baseline established once the
+/// encoder loop begins consuming frames (ignoring pre-release overwrites during handshake).
+#[cfg(any(target_os = "macos", test))]
+fn overwrite_delta(current: u64, baseline: u64) -> u64 {
+    current.saturating_sub(baseline)
 }
 
 /// Per-loop `CappedRecovery` + stress-sweep hooks shared by the macOS and Linux encoder loops.
@@ -390,7 +498,11 @@ pub(super) fn run_pinned_blocking_encoder(
             generate_high_entropy_test_card_with_format,
         };
 
-        let _ = prestarted_capture;
+        if stop_flag.load(Ordering::Acquire) {
+            drop(prestarted_capture);
+            return Ok(());
+        }
+        let mut prestarted_capture = prestarted_capture;
         let _latency_guard = plugged_in_platform::LatencyCriticalGuard::acquire();
         plugged_in_media::apple::elevate_media_thread_qos();
 
@@ -447,8 +559,89 @@ pub(super) fn run_pinned_blocking_encoder(
             matrix: ColorMatrix::Bt709Full,
             data_rate_limit_multiplier: drl_mult,
         };
-        let mut encoder = MacHevcEncoder::take_prewarmed_or_new(enc_cfg)
-            .map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
+
+        let _virtual_display = if source == HostSourceMode::Virtual {
+            let vd = MacVirtualDisplay::new(VirtualDisplayConfig {
+                width,
+                height,
+                refresh_hz: f64::from(fps),
+                hi_dpi: false,
+                name: "Plugged-In Virtual Display".into(),
+                serial_num: 1,
+            })
+            .map_err(|e| format!("macOS virtual display failed: {e}"))?;
+            // Cursor sampling follows the captured virtual display.
+            active_display_id.store(vd.display_id(), Ordering::Release);
+            Some(vd)
+        } else {
+            None
+        };
+
+        let cap_cfg = (source != HostSourceMode::Synthetic).then(|| MacCaptureConfig {
+            display_id: _virtual_display.as_ref().map(MacVirtualDisplay::display_id),
+            width,
+            height,
+            fps,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            // Single cursor owner: capture draws the cursor only when embedded in video.
+            shows_cursor: cursor
+                .decision()
+                .expect("macOS cursor resolved")
+                .capture_shows_cursor,
+            queue_depth: 4,
+        });
+
+        let prestarted_cap = cap_cfg.and_then(|expected| {
+            let cap = prestarted_capture
+                .as_mut()
+                .and_then(super::host::PrestartedMonitorCapture::take_mac_capturer)?;
+            if cap.config() == expected && !cap.stats().stopped {
+                Some(cap)
+            } else {
+                drop(cap);
+                None
+            }
+        });
+        // Snapshot pre-release overwrites right at hand-off (before VT setup/diagnostics) so
+        // real post-release overwrites are never masked; fresh capturers always start at 0.
+        let mut prev_overwritten: u64 = prestarted_cap
+            .as_ref()
+            .map_or(0, MacScreenCapturer::frames_overwritten);
+        drop(prestarted_capture);
+
+        let (mut encoder, capturer) = match (prestarted_cap, cap_cfg) {
+            (Some(cap), _) => {
+                let enc = MacHevcEncoder::take_prewarmed_or_new(enc_cfg)
+                    .map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
+                (enc, Some(cap))
+            }
+            (None, Some(cfg)) => {
+                // Overlap ScreenCaptureKit startup with VideoToolbox session take/create.
+                let (enc_res, cap_res) = std::thread::scope(|s| {
+                    let cap_handle = s.spawn(|| {
+                        plugged_in_media::apple::elevate_media_thread_qos();
+                        MacScreenCapturer::start(cfg, None)
+                    });
+                    let enc_res = MacHevcEncoder::take_prewarmed_or_new(enc_cfg);
+                    let cap_res = cap_handle.join().unwrap_or_else(|_| {
+                        Err(MediaError::Unavailable(
+                            "macOS ScreenCaptureKit start thread panicked".into(),
+                        ))
+                    });
+                    (enc_res, cap_res)
+                });
+                let enc = enc_res.map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
+                let cap = cap_res.map_err(|e| format!("macOS ScreenCaptureKit failed: {e}"))?;
+                (enc, Some(cap))
+            }
+            (None, None) => {
+                let enc = MacHevcEncoder::take_prewarmed_or_new(enc_cfg)
+                    .map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
+                (enc, None)
+            }
+        };
+
         stats
             .vt_hw_accel
             .store(encoder.is_hardware_accelerated(), Ordering::Release);
@@ -480,51 +673,13 @@ pub(super) fn run_pinned_blocking_encoder(
             );
         }
 
-        let _virtual_display = if source == HostSourceMode::Virtual {
-            let vd = MacVirtualDisplay::new(VirtualDisplayConfig {
-                width,
-                height,
-                refresh_hz: f64::from(fps),
-                hi_dpi: false,
-                name: "Plugged-In Virtual Display".into(),
-                serial_num: 1,
-            })
-            .map_err(|e| format!("macOS virtual display failed: {e}"))?;
-            // Cursor sampling follows the captured virtual display.
-            active_display_id.store(vd.display_id(), Ordering::Release);
-            Some(vd)
-        } else {
-            None
-        };
-
-        let capturer = if source != HostSourceMode::Synthetic {
-            let cap_cfg = MacCaptureConfig {
-                display_id: _virtual_display.as_ref().map(MacVirtualDisplay::display_id),
-                width,
-                height,
-                fps,
-                pixel_format: PixelFormat::Nv12,
-                matrix: ColorMatrix::Bt709Full,
-                // Single cursor owner: capture draws the cursor only when embedded in video.
-                shows_cursor: cursor
-                    .decision()
-                    .expect("macOS cursor resolved")
-                    .capture_shows_cursor,
-                queue_depth: 4,
-            };
-            let cap = MacScreenCapturer::start(cap_cfg, None)
-                .map_err(|e| format!("macOS ScreenCaptureKit failed: {e}"))?;
-            Some(cap)
-        } else {
-            None
-        };
-
         // Emit real frame #1 directly as the initial IDR instead of an unpresented dummy frame #0
         // so TTFF does not pay for encoding, sending, and discarding a throwaway warm-up AU.
         let mut idle_detector = IdleDetector::new();
+        let mut static_refiner = StaticRefiner::new(StaticRefinePolicy::default());
+        let mut last_observed_input_seq = last_injected_input_seq.load(Ordering::Acquire);
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
-        let mut prev_overwritten: u64 = 0;
         let mut desired_kbps: u32 = initial_bitrate_kbps;
         let mut applied_kbps: u32 = initial_bitrate_kbps;
         let mut paced_pending = false;
@@ -535,8 +690,8 @@ pub(super) fn run_pinned_blocking_encoder(
             let captured_frame = if let Some(ref cap) = capturer {
                 let frame = cap.recv_timeout(Duration::from_millis(20));
                 let now_overwritten = cap.frames_overwritten();
-                if now_overwritten > prev_overwritten {
-                    let delta = now_overwritten - prev_overwritten;
+                let delta = overwrite_delta(now_overwritten, prev_overwritten);
+                if delta > 0 {
                     prev_overwritten = now_overwritten;
                     let base_seq = frame.as_ref().map_or(0, |f| f.capture_seq);
                     for i in 0..delta {
@@ -549,6 +704,9 @@ pub(super) fn run_pinned_blocking_encoder(
                             "ScreenCaptureKit latest-wins slot overwritten before encode",
                         );
                     }
+                }
+                if frame.is_none() && cap.stats().stopped {
+                    break;
                 }
                 frame
             } else {
@@ -582,11 +740,17 @@ pub(super) fn run_pinned_blocking_encoder(
                         .store(true, Ordering::Release);
                 }
             }
-            let force_kf = frame_id == 1
-                || action.is_some_and(|a| a.force_keyframe)
-                || wan_hooks.stress_keyframe();
+            let stress_kf = wan_hooks.stress_keyframe();
+            let action_kf = action.is_some_and(|a| a.force_keyframe);
+            let force_kf = frame_id == 1 || action_kf || stress_kf;
+            let is_recovery_idr = frame_id > 1 && (action_kf || stress_kf);
             let fec_group = action.map_or(8, |a| a.fec_group_size);
             let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
+            let input_pending = input_seq != last_observed_input_seq;
+            last_observed_input_seq = input_seq;
+            if input_pending {
+                static_refiner.cancel();
+            }
             let active_fps = if fps > 60 { adaptive.ceiling() } else { fps };
             let period_us = wan_hooks.base_period(frame_period(active_fps)).as_micros() as u64;
             let paced =
@@ -632,6 +796,20 @@ pub(super) fn run_pinned_blocking_encoder(
                     next_capture_us.saturating_add(period_us)
                 };
             }
+            let refine_eligible = is_refine_eligible(
+                RefineEligibilityInput {
+                    relayed: wan_hooks.clamp.is_relayed(),
+                    video_paused: wan_hooks.clamp.video_paused(),
+                    effective_kbps,
+                    force_keyframe: force_kf,
+                    stress_keyframe: stress_kf,
+                    drain_active: action.is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
+                    input_pending,
+                    new_capture_pending: captured_frame.is_some() || refresh_paced,
+                },
+                static_refiner.policy(),
+            );
+            let mut emitted_refine = false;
             let mut enc_start_us = now_monotonic_us();
             let encode_attempt: Option<(u64, Result<EncodedFrame, MediaError>)> =
                 if let Some(captured) = captured_frame {
@@ -661,6 +839,18 @@ pub(super) fn run_pinned_blocking_encoder(
                                 &last_pb, frame_id, 0, now_us, now_us, input_seq, force_kf,
                             ),
                         ))
+                    } else if static_refiner.poll(now_us, refine_eligible)
+                        == RefineAction::EmitRefine
+                        && let Some(ref cap) = capturer
+                        && let Some(last_pb) = cap.last_complete_frame()
+                    {
+                        emitted_refine = true;
+                        Some((
+                            0,
+                            encoder.encode_pixel_buffer_with_meta(
+                                &last_pb, frame_id, 0, now_us, now_us, input_seq, false,
+                            ),
+                        ))
                     } else {
                         None
                     }
@@ -687,7 +877,19 @@ pub(super) fn run_pinned_blocking_encoder(
                             .expect("fast test card initialized for synthetic mode")
                             .render(frame_id)
                     };
-                    if idle_detector.inspect_nv12(planes, force_kf) == IdleDecision::SkipIdle {
+                    let skip_idle =
+                        idle_detector.inspect_nv12(planes, force_kf) == IdleDecision::SkipIdle;
+                    let emit_now = if !skip_idle {
+                        true
+                    } else if static_refiner.poll(now_us, refine_eligible)
+                        == RefineAction::EmitRefine
+                    {
+                        emitted_refine = true;
+                        true
+                    } else {
+                        false
+                    };
+                    if !emit_now {
                         None
                     } else {
                         // Only frames that reach the encoder consume a capture sequence so idle
@@ -708,7 +910,7 @@ pub(super) fn run_pinned_blocking_encoder(
                                 cap_ts,
                                 cap_ts,
                                 input_seq,
-                                force_kf,
+                                !emitted_refine && force_kf,
                             )
                         });
                         Some((synth_capture_seq, encoded))
@@ -720,6 +922,13 @@ pub(super) fn run_pinned_blocking_encoder(
                     Ok(ef) => {
                         let sent_id = ef.frame_id;
                         let sent_kf = ef.is_keyframe;
+                        let encoded_len = ef.hvcc_payload.len();
+                        let encoded_at = now_monotonic_us();
+                        if emitted_refine {
+                            static_refiner.on_refine_encoded(encoded_len, encoded_at);
+                        } else if !is_recovery_idr {
+                            static_refiner.on_content(encoded_at);
+                        }
                         if frame_tx
                             .blocking_send((ef, fec_group, enc_start_us))
                             .is_err()
@@ -768,86 +977,163 @@ pub(super) fn run_pinned_blocking_encoder(
         };
         use plugged_in_platform::linux::{LinuxScreenCastSession, ScreenCastMode};
 
+        if stop_flag.load(Ordering::Acquire) {
+            drop(prestarted_capture);
+            return Ok(());
+        }
+
         // Linux cursor sampling always targets the default display.
         let _ = &active_display_id;
+        let _ = vt_data_rate_limits_mode;
         let mut prestarted_capture = prestarted_capture;
-        let mut prewarmed = None;
+        // Declared BEFORE `encoder` so Rust's reverse local drop order ALWAYS tears down
+        // `LinuxVaapiHevcEncoder` (`STATE_NULL` + PipeWire FD close) before closing the portal.
         let mut capture: Option<LinuxScreenCastSession> = None;
-        let (width, height, enc_source) = if source != HostSourceMode::Synthetic {
+        let startup_kbps = wan_hooks.effective_kbps(initial_bitrate_kbps);
+        let is_pipewire = source != HostSourceMode::Synthetic;
+
+        let (width, height, fps, mut encoder) = if is_pipewire {
             let mode = if source == HostSourceMode::Virtual {
                 ScreenCastMode::Virtual
             } else {
                 ScreenCastMode::Monitor
             };
-            // Single cursor owner: `EMBEDDED` when embedded in video, `HIDDEN`/`METADATA` only
-            // when the `PICR` overlay owns the cursor.
-            let mut sc = if mode == ScreenCastMode::Monitor
-                && let Some(pending) = prestarted_capture.and_then(|p| p.into_linux_pending())
-            {
-                pending
-                    .finish(Some(stop_flag.as_ref()))
-                    .map_err(|e| format!("Linux ScreenCast failed: {e}"))?
+
+            let linux_prestart_err = if mode == ScreenCastMode::Monitor {
+                prestarted_capture
+                    .as_mut()
+                    .and_then(super::host::PrestartedMonitorCapture::take_linux_prestart_error)
             } else {
-                LinuxScreenCastSession::start_for_stream(
+                None
+            };
+            let prebuilt_match = if mode == ScreenCastMode::Monitor
+                && let Some(prebuilt) = prestarted_capture
+                    .as_mut()
+                    .and_then(super::host::PrestartedMonitorCapture::take_linux_prebuilt)
+            {
+                let (sw, sh) = prebuilt.session.size();
+                let expected = clamp_negotiated_video_mode(
+                    VideoModeRequest {
+                        width: sw,
+                        height: sh,
+                        fps: receiver_video_capability.max_fps.clamp(30, 120),
+                    },
+                    receiver_video_capability,
+                );
+                // Frame #1 IDR was already encoded at `prebuilt.bitrate_kbps`. Never feed a
+                // 20 Mbps prebuilt IDR onto a relayed or severely lower-bitrate link.
+                let bitrate_compatible =
+                    !wan_hooks.clamp.is_relayed() && startup_kbps >= prebuilt.bitrate_kbps / 2;
+                if bitrate_compatible {
+                    // Mismatch drops BOTH `encoder` and `session` cleanly before fallback.
+                    prebuilt.into_matching(expected.width, expected.height, expected.fps)
+                } else {
+                    drop(prebuilt);
+                    None
+                }
+            } else {
+                None
+            };
+            drop(prestarted_capture);
+
+            if let Some((mut enc, sc, prebuilt_kbps)) = prebuilt_match {
+                let (sw, sh) = sc.size();
+                let clamped = clamp_negotiated_video_mode(
+                    VideoModeRequest {
+                        width: sw,
+                        height: sh,
+                        fps: receiver_video_capability.max_fps.clamp(30, 120),
+                    },
+                    receiver_video_capability,
+                );
+                stats.store_cursor_decision(cursor.finish_linux(&sc));
+                capture = Some(sc);
+                if prebuilt_kbps != startup_kbps {
+                    let _ = enc.set_bitrate_kbps(startup_kbps);
+                }
+                (clamped.width, clamped.height, clamped.fps, enc)
+            } else if let Some(err) = linux_prestart_err {
+                // Propagate explicit portal failure/denial from prestart without prompting twice.
+                return Err(format!("Linux ScreenCast failed: {err}"));
+            } else {
+                // Single cursor owner: `EMBEDDED` when embedded in video, `HIDDEN`/`METADATA`
+                // only when the `PICR` overlay owns the cursor.
+                let mut sc = LinuxScreenCastSession::start_for_stream(
                     mode,
                     cursor.requested,
                     cursor.external,
                     Some(stop_flag.as_ref()),
                 )
-                .map_err(|e| format!("Linux ScreenCast failed: {e}"))?
-            };
-            stats.store_cursor_decision(cursor.finish_linux(&sc));
-            let (sw, sh) = sc.size();
-            let node_id = sc.node_id();
-            let fd = sc
-                .take_pipewire_fd()
-                .ok_or_else(|| "Linux ScreenCast missing PipeWire FD".to_owned())?;
-            capture = Some(sc);
-            (sw, sh, LinuxEncoderSource::PipeWire { fd, node_id })
+                .map_err(|e| format!("Linux ScreenCast failed: {e}"))?;
+                stats.store_cursor_decision(cursor.finish_linux(&sc));
+                let (sw, sh) = sc.size();
+                let node_id = sc.node_id();
+                let fd = sc
+                    .take_pipewire_fd()
+                    .ok_or_else(|| "Linux ScreenCast missing PipeWire FD".to_owned())?;
+                capture = Some(sc);
+                let clamped = clamp_negotiated_video_mode(
+                    VideoModeRequest {
+                        width: sw,
+                        height: sh,
+                        fps: receiver_video_capability.max_fps.clamp(30, 120),
+                    },
+                    receiver_video_capability,
+                );
+                let enc_cfg = EncoderConfig {
+                    width: clamped.width,
+                    height: clamped.height,
+                    fps: clamped.fps,
+                    target_bitrate_bps: startup_kbps.saturating_mul(1_000),
+                    ..LINUX_STARTUP
+                };
+                let enc = LinuxVaapiHevcEncoder::new(
+                    enc_cfg,
+                    LinuxEncoderSource::PipeWire { fd, node_id },
+                )
+                .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
+                (clamped.width, clamped.height, clamped.fps, enc)
+            }
         } else {
-            prewarmed = prestarted_capture
+            let prewarmed = prestarted_capture
                 .as_mut()
-                .and_then(|p| p.take_prewarmed_encoder());
-            (
-                LINUX_STARTUP.width,
-                LINUX_STARTUP.height,
-                LinuxEncoderSource::AppSrcNv12,
-            )
+                .and_then(super::host::PrestartedMonitorCapture::take_prewarmed_encoder);
+            drop(prestarted_capture);
+            let clamped = clamp_negotiated_video_mode(
+                VideoModeRequest {
+                    width: LINUX_STARTUP.width,
+                    height: LINUX_STARTUP.height,
+                    fps: receiver_video_capability.max_fps.clamp(30, 120),
+                },
+                receiver_video_capability,
+            );
+            let enc_cfg = EncoderConfig {
+                width: clamped.width,
+                height: clamped.height,
+                fps: clamped.fps,
+                target_bitrate_bps: startup_kbps.saturating_mul(1_000),
+                ..LINUX_STARTUP
+            };
+            // An idle AppSrc cannot have output. A queued error or a closed reader
+            // means PLAYING failed asynchronously during the handshake.
+            let enc = prewarmed
+                .filter(|warm| warm.0.recv_timeout(Duration::ZERO).is_none())
+                .and_then(|warm| {
+                    warm.into_matching(enc_cfg, LinuxVaapiHevcEncoder::set_bitrate_kbps)
+                })
+                .map_or_else(
+                    || LinuxVaapiHevcEncoder::new(enc_cfg, LinuxEncoderSource::AppSrcNv12),
+                    Ok,
+                )
+                .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
+            (clamped.width, clamped.height, clamped.fps, enc)
         };
 
-        let clamped = clamp_negotiated_video_mode(
-            VideoModeRequest {
-                width,
-                height,
-                fps: receiver_video_capability.max_fps.clamp(30, 120),
-            },
-            receiver_video_capability,
-        );
-        let width = clamped.width;
-        let height = clamped.height;
-        let fps = clamped.fps;
         let mut adaptive = AdaptiveFps::new(fps);
         stats.width.store(width, Ordering::Release);
         stats.height.store(height, Ordering::Release);
-        let startup_kbps = wan_hooks.effective_kbps(initial_bitrate_kbps);
         stats.bitrate_kbps.store(startup_kbps, Ordering::Release);
 
-        let is_pipewire = matches!(enc_source, LinuxEncoderSource::PipeWire { .. });
-        let enc_cfg = EncoderConfig {
-            width,
-            height,
-            fps,
-            target_bitrate_bps: startup_kbps.saturating_mul(1_000),
-            ..LINUX_STARTUP
-        };
-        let _ = vt_data_rate_limits_mode;
-        // An idle AppSrc cannot have output. A queued error or a closed reader
-        // means PLAYING failed asynchronously during the handshake.
-        let mut encoder = prewarmed
-            .filter(|warm| warm.0.recv_timeout(Duration::ZERO).is_none())
-            .and_then(|warm| warm.into_matching(enc_cfg, LinuxVaapiHevcEncoder::set_bitrate_kbps))
-            .map_or_else(|| LinuxVaapiHevcEncoder::new(enc_cfg, enc_source), Ok)
-            .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
         let mut active_fps = fps.min(60);
         if is_pipewire {
             // Sample `last_injected_input_seq` at PipeWire buffer ingress (before encode).
@@ -857,10 +1143,15 @@ pub(super) fn run_pinned_blocking_encoder(
             encoder.set_pre_encode_min_interval_ns(
                 wan_hooks.live_pre_encode_min_interval_ns(fps, active_fps),
             );
+            // Release any prebuild post-frame-1 hold gate so the already-encoded frame #1 IDR
+            // drains immediately and frame #2+ flows continuously with zero sequence gaps.
+            encoder.release_hold();
         }
 
         // Emit real frame #1 directly as the initial IDR instead of dummy frame #0 `prewarm()`.
         let mut idle_detector = IdleDetector::new();
+        let mut static_refiner = StaticRefiner::new(StaticRefinePolicy::default());
+        let mut last_observed_input_seq = last_injected_input_seq.load(Ordering::Acquire);
         let mut renderer = renderer;
         let mut fast_test_card = (!is_pipewire && !high_entropy_synthetic && renderer.is_none())
             .then(|| FastTestCardNv12Generator::new(width, height));
@@ -873,6 +1164,7 @@ pub(super) fn run_pinned_blocking_encoder(
             std::collections::VecDeque::with_capacity(64);
         let mut recent_encoded_sum: usize = 0;
         let mut desired_abr_kbps: u32 = initial_bitrate_kbps;
+        let mut last_tick_idle = false;
 
         // AppSrc can configure the next submission synchronously. PipeWire already owns
         // its buffers, so keep polling after receive and never discard an encoded frame.
@@ -926,6 +1218,11 @@ pub(super) fn run_pinned_blocking_encoder(
             }
             let loop_start = Instant::now();
             let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
+            let input_pending = input_seq != last_observed_input_seq;
+            last_observed_input_seq = input_seq;
+            if input_pending {
+                static_refiner.cancel();
+            }
             let mut enc_start_us = now_monotonic_us();
             // AppSrc owns the next frame. Arm recovery before its idle check:
             // a force-key-unit event alone cannot make unchanged pixels flow.
@@ -937,7 +1234,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 action = poll_abr_and_publish(
                     &abr,
                     enc_start_us,
-                    false,
+                    last_tick_idle,
                     bulk_pressure.as_ref(),
                     &mut adaptive,
                     wan_hooks.clamp.is_relayed(),
@@ -953,6 +1250,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     active_fps,
                 );
             }
+            let mut emitted_refine = false;
             let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
                 // Pre-encode relay FPS admission runs inside the GStreamer `pwsrc:src` pad probe
                 // BEFORE `vapostproc` + `vah265enc`; never drop already-encoded HEVC frames here.
@@ -990,7 +1288,34 @@ pub(super) fn run_pinned_blocking_encoder(
                         .expect("fast test card initialized for synthetic mode")
                         .render(frame_id)
                 };
-                if idle_detector.inspect_nv12(planes, force_kf) == IdleDecision::SkipIdle {
+                let skip_idle =
+                    idle_detector.inspect_nv12(planes, force_kf) == IdleDecision::SkipIdle;
+                let emit_now = if !skip_idle {
+                    true
+                } else {
+                    let refine_eligible = is_refine_eligible(
+                        RefineEligibilityInput {
+                            relayed: wan_hooks.clamp.is_relayed(),
+                            video_paused: wan_hooks.clamp.video_paused(),
+                            effective_kbps: wan_hooks.effective_kbps(encoder.current_bitrate_kbps()),
+                            force_keyframe: force_kf || recovery,
+                            stress_keyframe: recovery,
+                            drain_active: action.is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
+                            input_pending,
+                            new_capture_pending: false,
+                        },
+                        static_refiner.policy(),
+                    );
+                    if static_refiner.poll(enc_start_us, refine_eligible)
+                        == RefineAction::EmitRefine
+                    {
+                        emitted_refine = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !emit_now {
                     None
                 } else {
                     synth_capture_seq = synth_capture_seq.wrapping_add(1);
@@ -1008,12 +1333,22 @@ pub(super) fn run_pinned_blocking_encoder(
                 }
             };
             let now_us = now_monotonic_us();
+            last_tick_idle = !is_pipewire && encode_attempt.is_none();
             // Account for the pipeline's automatic first IDR before the first
             // poll so it does not trigger a duplicate IDR on frame two.
+            // Static refinement P-frames are excluded from `recent_encoded_sum` so VA-API VBR
+            // ceiling checks never see a phantom spike and trigger a spurious upward-probe IDR.
             if let Some(Ok(ref ef)) = encode_attempt {
                 let wire_bytes = ef.hvcc_payload.len();
-                recent_encoded_bytes.push_back((now_us, wire_bytes));
-                recent_encoded_sum = recent_encoded_sum.saturating_add(wire_bytes);
+                if emitted_refine {
+                    static_refiner.on_refine_encoded(wire_bytes, now_us);
+                } else {
+                    recent_encoded_bytes.push_back((now_us, wire_bytes));
+                    recent_encoded_sum = recent_encoded_sum.saturating_add(wire_bytes);
+                    if !is_pipewire && !recovery {
+                        static_refiner.on_content(now_us);
+                    }
+                }
                 if let Ok(mut g) = abr.lock() {
                     g.note_frame_sent(now_us, ef.frame_id, ef.is_keyframe);
                 }
@@ -1434,5 +1769,84 @@ mod tests {
         );
         assert!(pause_clamp.observe(CarrierTier::DirectLan, &NetworkPath::DirectLan));
         assert_eq!(pause_hooks.live_pre_encode_min_interval_ns(60, 60), 0);
+    }
+
+    #[test]
+    fn prebuilt_drop_order_encoder_before_session() {
+        struct DropTag(&'static str, Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for DropTag {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let prebuilt = super::PrebuiltPipeWire {
+            encoder: DropTag("encoder", Arc::clone(&log)),
+            session: DropTag("session", Arc::clone(&log)),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 20_000,
+        };
+        drop(prebuilt);
+        assert_eq!(*log.lock().unwrap(), vec!["encoder", "session"]);
+    }
+
+    #[test]
+    fn prebuilt_mismatch_drops_encoder_and_session() {
+        struct DropTag(&'static str, Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for DropTag {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+
+        for (width, height, fps) in [(1280, 1080, 60), (1920, 720, 60), (1920, 1080, 120)] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let prebuilt = super::PrebuiltPipeWire {
+                encoder: DropTag("encoder", Arc::clone(&log)),
+                session: DropTag("session", Arc::clone(&log)),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_kbps: 20_000,
+            };
+            let matched = prebuilt.into_matching(width, height, fps);
+            assert!(matched.is_none());
+            // Both encoder and session MUST be dropped (encoder first) before fallback starts.
+            assert_eq!(*log.lock().unwrap(), vec!["encoder", "session"]);
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let prebuilt = super::PrebuiltPipeWire {
+            encoder: DropTag("encoder", Arc::clone(&log)),
+            session: DropTag("session", Arc::clone(&log)),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 20_000,
+        };
+        let (enc, sess, kbps) = prebuilt
+            .into_matching(1920, 1080, 60)
+            .expect("matching geometry and fps must reuse prebuilt pair");
+        assert_eq!(kbps, 20_000);
+        assert!(log.lock().unwrap().is_empty());
+        drop(enc);
+        drop(sess);
+        assert_eq!(*log.lock().unwrap(), vec!["encoder", "session"]);
+    }
+
+    #[test]
+    fn overwrite_baseline_ignores_pre_release_frames() {
+        // Pre-release overwrites during handshake (baseline == 7) produce zero drops at release.
+        assert_eq!(super::overwrite_delta(7, 7), 0);
+        assert_eq!(super::overwrite_delta(5, 7), 0);
+        // Only post-release overwrites beyond the baseline are counted.
+        assert_eq!(super::overwrite_delta(8, 7), 1);
+        assert_eq!(super::overwrite_delta(12, 7), 5);
+        // Fresh capturer without prestart starts from baseline 0.
+        assert_eq!(super::overwrite_delta(0, 0), 0);
+        assert_eq!(super::overwrite_delta(3, 0), 3);
     }
 }

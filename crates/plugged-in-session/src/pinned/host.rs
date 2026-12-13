@@ -34,10 +34,13 @@ use crate::binding::{BindLegRole, absorb_post_bind_datagram};
 use crate::config::HostSourceMode;
 use crate::host_streamer::{HostCursor, spawn_cursor_sender};
 use crate::leg_pair::LegSession;
-use crate::media_send::{FrameSendError, effective_max_dgram, send_encoded_frame_sliced};
+use crate::media_send::{
+    DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, effective_max_dgram, flush_deferred_parity,
+    send_encoded_frame_sliced_with_bitrate,
+};
 use crate::recovery::{
-    FirstPictureRecoveryConfig, GateAckOutcome, GenerationFencedAbrGate, next_stream_generation,
-    wire_stream_gen,
+    FirstPictureRecoveryConfig, ForcedIdrThrottle, GateAckOutcome, GenerationFencedAbrGate,
+    next_stream_generation, wire_stream_gen,
 };
 use crate::relay_clamp::RelayClampGovernor;
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints};
@@ -549,25 +552,27 @@ pub(crate) async fn send_encoded_frame_pinned<S: TransportSession>(
     max_dgram: usize,
     fec_group_size: usize,
 ) -> PinnedSendOutcome {
-    send_encoded_frame_pinned_counted(media_session, frame, max_dgram, fec_group_size)
+    send_encoded_frame_pinned_counted(media_session, frame, max_dgram, fec_group_size, None)
         .await
         .0
 }
 
-/// [`send_encoded_frame_pinned`] plus the slice count and total wire-with-FEC bytes handed to
-/// QUIC (`0` unless `Sent`), used for `FrameHost` telemetry.
+/// [`send_encoded_frame_pinned`] plus the slice count, total wire-with-FEC bytes handed to
+/// QUIC (`0` unless `Sent`), and any deferred parity slices for 1–2 slice non-keyframe frames.
 async fn send_encoded_frame_pinned_counted<S: TransportSession>(
     media_session: &S,
     frame: &EncodedFrame,
     max_dgram: usize,
     fec_group_size: usize,
-) -> (PinnedSendOutcome, u16, u32) {
-    let outcome = match send_encoded_frame_sliced(
+    target_bitrate_kbps: Option<u32>,
+) -> (PinnedSendOutcome, u16, u32, Vec<Bytes>) {
+    let outcome = match send_encoded_frame_sliced_with_bitrate(
         media_session,
         frame,
         max_dgram,
         fec_group_size,
         true,
+        target_bitrate_kbps,
     )
     .await
     {
@@ -576,6 +581,7 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
                 PinnedSendOutcome::Sent,
                 report.slice_count,
                 report.wire_with_fec_bytes,
+                report.deferred_parity,
             );
         }
         Err(FrameSendError::OversizedDatagram {
@@ -594,7 +600,7 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
         Err(FrameSendError::Rejected) => PinnedSendOutcome::Rejected,
         Err(FrameSendError::Disconnected) => PinnedSendOutcome::Closed,
     };
-    (outcome, 0, 0)
+    (outcome, 0, 0, Vec::new())
 }
 
 /// Recover from a mid-session media path-MTU shrink without touching either session: count the
@@ -1036,6 +1042,20 @@ fn recover_congested_frame(
     wake_encoder(wake);
 }
 
+fn recover_congested_frame_throttled(
+    abr: &std::sync::Mutex<GenerationFencedAbrGate>,
+    wake: &(std::sync::Mutex<u64>, std::sync::Condvar),
+    throttle: &std::sync::Mutex<ForcedIdrThrottle>,
+    srtt: Duration,
+) {
+    let allow = throttle
+        .lock()
+        .is_ok_and(|mut t| t.allow_congested_idr(Instant::now(), srtt));
+    if allow {
+        recover_congested_frame(abr, wake);
+    }
+}
+
 /// Control directives signal directly. Transport tiers and independently armed
 /// diagnostic masks expose snapshots only. Watch them even when the encoder
 /// is idle, without a detached task or running the full send loop on each probe.
@@ -1189,72 +1209,307 @@ impl Drop for EncoderStartup {
     }
 }
 
-/// Pre-bind worker for synthetic sources or persisted Linux monitor capture.
+/// Pre-bind worker for synthetic sources, persisted Linux monitor PipeWire prebuild,
+/// or macOS pre-authorized display capture.
 /// Never opens a virtual display or requests fresh capture consent.
 pub struct PrestartedMonitorCapture {
+    cancel: Arc<AtomicBool>,
+    released: bool,
+    source: HostSourceMode,
     worker: Option<EncoderStartup>,
     prewarmed_encoder: Arc<std::sync::Mutex<Option<super::encoder::PrewarmedHostEncoder>>>,
+    #[cfg(target_os = "macos")]
+    mac_capturer: Arc<std::sync::Mutex<Option<plugged_in_media::macos::MacScreenCapturer>>>,
     #[cfg(target_os = "linux")]
     owner: CursorOwner,
     #[cfg(target_os = "linux")]
-    pending: Option<plugged_in_platform::linux::PendingLinuxScreenCast>,
+    external: bool,
+    #[cfg(target_os = "linux")]
+    linux_prebuilt: Arc<std::sync::Mutex<Option<super::encoder::LinuxPrebuiltPipeWire>>>,
+    #[cfg(target_os = "linux")]
+    linux_prestart_error: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl fmt::Debug for PrestartedMonitorCapture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         #[cfg(target_os = "linux")]
         {
+            let ready = self
+                .linux_prebuilt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
             f.debug_struct("PrestartedMonitorCapture")
+                .field("source", &self.source)
                 .field("owner", &self.owner)
-                .field("active", &self.pending.is_some())
+                .field("external", &self.external)
+                .field("prebuilt_ready", &ready)
                 .finish()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            f.debug_struct("PrestartedMonitorCapture").finish()
+            let ready = self
+                .mac_capturer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+            f.debug_struct("PrestartedMonitorCapture")
+                .field("source", &self.source)
+                .field("capturer_ready", &ready)
+                .finish()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            f.debug_struct("PrestartedMonitorCapture")
+                .field("source", &self.source)
+                .finish()
         }
     }
 }
 
 impl PrestartedMonitorCapture {
-    /// Prepare a capture-free encoder worker and, when eligible, restore a monitor.
+    /// Prepare a capture-free encoder worker and, when eligible, restore a monitor using
+    /// default negotiation parameters (`60 fps`, `20_000 kbps`).
     #[must_use]
     pub fn try_start(source: HostSourceMode, cursor_owner: Option<CursorOwner>) -> Option<Self> {
+        Self::try_start_for(source, cursor_owner, None, None)
+    }
+
+    /// Prepare a pre-bind worker with optional negotiated video capability and initial bitrate.
+    ///
+    /// - Linux `Display`: overlaps `xdg-desktop-portal` restoration + PipeWire VA-API encoder
+    ///   prebuild (held after frame #1 IDR) when a persisted restore token exists.
+    /// - macOS `Display`: re-arms VideoToolbox prewarm and starts `ScreenCaptureKit` ONLY when
+    ///   Screen Recording TCC permission is already granted (never triggers a modal prompt).
+    /// - `Synthetic`: prewarms the platform encoder off the TTFF critical path.
+    #[must_use]
+    pub fn try_start_for(
+        source: HostSourceMode,
+        cursor_owner: Option<CursorOwner>,
+        capability: Option<ReceiverVideoCapability>,
+        initial_bitrate_kbps: Option<u32>,
+    ) -> Option<Self> {
         #[cfg(target_os = "linux")]
-        let owner = cursor_owner.unwrap_or(CursorOwner::PicrOverlay);
-        #[cfg(target_os = "linux")]
-        let pending = match source {
-            HostSourceMode::Synthetic => None,
-            HostSourceMode::Display => Some(
-                plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(owner, false)?,
-            ),
-            _ => return None,
-        };
-        #[cfg(not(target_os = "linux"))]
         {
-            let _ = cursor_owner;
+            let owner = cursor_owner.unwrap_or(CursorOwner::PicrOverlay);
+            match source {
+                HostSourceMode::Synthetic => {
+                    let _ = (capability, initial_bitrate_kbps);
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let cancel_bg = Arc::clone(&cancel);
+                    let prewarmed_encoder = Arc::new(std::sync::Mutex::new(None));
+                    let slot = Arc::clone(&prewarmed_encoder);
+                    let worker = EncoderStartup::start(move || {
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Some(enc) = super::encoder::prewarm_host_encoder(source) {
+                            if cancel_bg.load(Ordering::Acquire) {
+                                drop(enc);
+                                return;
+                            }
+                            *slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(enc);
+                        }
+                    })
+                    .ok();
+                    Some(Self {
+                        cancel,
+                        released: false,
+                        source,
+                        worker,
+                        prewarmed_encoder,
+                        owner,
+                        external: false,
+                        linux_prebuilt: Arc::new(std::sync::Mutex::new(None)),
+                        linux_prestart_error: Arc::new(std::sync::Mutex::new(None)),
+                    })
+                }
+                HostSourceMode::Display => {
+                    Self::start_linux_display(owner, false, capability, initial_bitrate_kbps)
+                }
+                _ => None,
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = initial_bitrate_kbps;
+            if !matches!(source, HostSourceMode::Synthetic | HostSourceMode::Display) {
+                return None;
+            }
+            let owner = cursor_owner.unwrap_or(CursorOwner::PicrOverlay);
+            let expected_cfg = (source == HostSourceMode::Display).then(|| {
+                let sampler = plugged_in_platform::native_cursor_sampler();
+                let decision =
+                    plugged_in_protocol::resolve_cursor_ownership(owner, sampler.supports_picr());
+                let cap = capability.unwrap_or_else(|| ReceiverVideoCapability {
+                    max_fps: 60,
+                    ..ReceiverVideoCapability::default()
+                });
+                let clamped = plugged_in_media::clamp_negotiated_video_mode(
+                    plugged_in_media::VideoModeRequest {
+                        width: 1920,
+                        height: 1080,
+                        fps: cap.max_fps.clamp(30, 120),
+                    },
+                    cap,
+                );
+                plugged_in_media::macos::MacCaptureConfig {
+                    display_id: None,
+                    width: clamped.width,
+                    height: clamped.height,
+                    fps: clamped.fps,
+                    pixel_format: plugged_in_media::PixelFormat::Nv12,
+                    matrix: plugged_in_media::ColorMatrix::Bt709Full,
+                    shows_cursor: decision.capture_shows_cursor,
+                    queue_depth: 4,
+                }
+            });
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
+            let prewarmed_encoder = Arc::new(std::sync::Mutex::new(None));
+            let mac_capturer = Arc::new(std::sync::Mutex::new(None));
+            let cap_slot = Arc::clone(&mac_capturer);
+            let worker = EncoderStartup::start(move || {
+                if let Some(cfg) = expected_cfg {
+                    plugged_in_media::macos::codec::rearm_hevc_encoder_prewarm();
+                    if cancel_bg.load(Ordering::Acquire)
+                        || !plugged_in_media::macos::has_screen_capture_permission()
+                    {
+                        return;
+                    }
+                    if let Ok(cap) = plugged_in_media::macos::MacScreenCapturer::start(cfg, None) {
+                        if cancel_bg.load(Ordering::Acquire) {
+                            // Drop immediately so the macOS menu-bar indicator clears with zero leaks.
+                            drop(cap);
+                            return;
+                        }
+                        *cap_slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cap);
+                    }
+                } else {
+                    let _ = super::encoder::prewarm_host_encoder(source);
+                }
+            })
+            .ok();
+            Some(Self {
+                cancel,
+                released: false,
+                source,
+                worker,
+                prewarmed_encoder,
+                mac_capturer,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (cursor_owner, capability, initial_bitrate_kbps);
             if source != HostSourceMode::Synthetic {
                 return None;
             }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let prewarmed_encoder = Arc::new(std::sync::Mutex::new(None));
+            let slot = Arc::clone(&prewarmed_encoder);
+            let worker = EncoderStartup::start(move || {
+                if let Some(enc) = super::encoder::prewarm_host_encoder(source) {
+                    *slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(enc);
+                }
+            })
+            .ok();
+            Some(Self {
+                cancel,
+                released: false,
+                source,
+                worker,
+                prewarmed_encoder,
+            })
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_linux_display(
+        owner: CursorOwner,
+        external: bool,
+        capability: Option<ReceiverVideoCapability>,
+        initial_bitrate_kbps: Option<u32>,
+    ) -> Option<Self> {
+        let pending =
+            plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(owner, external)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
         let prewarmed_encoder = Arc::new(std::sync::Mutex::new(None));
-        let slot = Arc::clone(&prewarmed_encoder);
+        let linux_prebuilt = Arc::new(std::sync::Mutex::new(None));
+        let linux_prestart_error = Arc::new(std::sync::Mutex::new(None));
+        let slot = Arc::clone(&linux_prebuilt);
+        let err_slot = Arc::clone(&linux_prestart_error);
         let worker = EncoderStartup::start(move || {
-            if let Some(enc) = super::encoder::prewarm_host_encoder(source) {
+            // Overlap GStreamer/VA-API plugin registry warmup with the already-running D-Bus
+            // ScreenCast restoration thread before finishing the portal session.
+            plugged_in_media::linux::prewarm_vaapi_encoder_plugins();
+            let session = match pending.finish(Some(cancel_bg.as_ref())) {
+                Ok(session) => session,
+                Err(err) => {
+                    if !cancel_bg.load(Ordering::Acquire) {
+                        *err_slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(err.to_string());
+                    }
+                    return;
+                }
+            };
+            if let Some(prebuilt) = super::encoder::prebuild_linux_pipewire(
+                session,
+                capability,
+                initial_bitrate_kbps,
+                cancel_bg.as_ref(),
+            ) {
+                if cancel_bg.load(Ordering::Acquire) {
+                    drop(prebuilt);
+                    return;
+                }
                 *slot
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(enc);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(prebuilt);
             }
         })
-        .ok();
+        .ok()?;
         Some(Self {
-            worker,
+            cancel,
+            released: false,
+            source: HostSourceMode::Display,
+            worker: Some(worker),
             prewarmed_encoder,
-            #[cfg(target_os = "linux")]
             owner,
-            #[cfg(target_os = "linux")]
-            pending,
+            external,
+            linux_prebuilt,
+            linux_prestart_error,
         })
+    }
+
+    /// Cancel any in-flight prestart and run blocking teardown off the Tokio runtime.
+    pub fn cancel_in_background(self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || drop(self));
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-prestart-cancel".into())
+                .spawn(move || drop(self));
+        }
+    }
+
+    pub(super) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    fn take_worker_for_release(&mut self) -> Option<EncoderStartup> {
+        self.released = true;
+        self.worker.take()
     }
 
     pub(super) fn take_prewarmed_encoder(
@@ -1266,28 +1521,54 @@ impl PrestartedMonitorCapture {
             .take()
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn matches_owner(&self, owner: CursorOwner) -> bool {
-        self.owner == owner
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_mac_capturer(
+        &mut self,
+    ) -> Option<plugged_in_media::macos::MacScreenCapturer> {
+        self.mac_capturer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn into_linux_pending(
-        mut self,
-    ) -> Option<plugged_in_platform::linux::PendingLinuxScreenCast> {
-        self.pending.take()
+    pub(super) fn take_linux_prebuilt(&mut self) -> Option<super::encoder::LinuxPrebuiltPipeWire> {
+        self.linux_prebuilt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_linux_prestart_error(&mut self) -> Option<String> {
+        self.linux_prestart_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn matches_owner(&self, owner: CursorOwner) -> bool {
+        self.owner == owner
     }
 }
 
 impl Drop for PrestartedMonitorCapture {
     fn drop(&mut self) {
-        drop(self.worker.take());
-        drop(self.take_prewarmed_encoder());
-        #[cfg(target_os = "linux")]
-        if let Some(pending) = self.pending.take() {
-            pending.cancel();
-            drop(pending);
+        // 1. Signal cancellation FIRST (unless already handed off to the live streamer's
+        //    shared `stop_flag`, which owns cancellation from that point onward).
+        if !self.released {
+            self.cancel.store(true, Ordering::Release);
         }
+        // 2. Close the release channel and join the preparation worker BEFORE touching any slot
+        //    so no closure can write into a slot after drop begins.
+        drop(self.worker.take());
+        // 3. Drop slot contents (on Linux `PrebuiltPipeWire` drops `encoder` before `session`).
+        drop(self.take_prewarmed_encoder());
+        #[cfg(target_os = "macos")]
+        drop(self.take_mac_capturer());
+        #[cfg(target_os = "linux")]
+        drop(self.take_linux_prebuilt());
     }
 }
 
@@ -1328,6 +1609,9 @@ async fn run_streamer(
     prestarted_capture: Option<PrestartedMonitorCapture>,
     renderer: Option<SyntheticRenderer>,
 ) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    plugged_in_media::macos::codec::rearm_hevc_encoder_prewarm();
+    #[cfg(not(target_os = "macos"))]
     plugged_in_media::prewarm_platform_encoder_async();
     let cursor = HostCursor::new(cfg.source, cfg.cursor_owner, cfg.cursor_sampler.take());
     if let Some(decision) = cursor.decision() {
@@ -1338,42 +1622,47 @@ async fn run_streamer(
     let control_session = cfg.control_session;
     let media_session = cfg.media_session;
     if *cfg.shutdown.borrow() || control_session.is_closed() || media_session.is_closed() {
-        drop(prestarted_capture);
+        if let Some(prestarted) = prestarted_capture {
+            prestarted.cancel_in_background();
+        }
         media_session.close();
         control_session.close();
         return Ok(());
     }
 
     let source = cfg.source;
-    let mut prestarted_capture = prestarted_capture;
-    let worker = prestarted_capture.as_mut().and_then(|p| p.worker.take());
-    // Overlap persisted Linux `Monitor` ScreenCast setup with `CLKP` / `first_viewer_activity`
-    // (keep `Virtual` and tokenless `Monitor` strictly gated on `first_viewer_activity`).
-    #[cfg(target_os = "linux")]
-    let prestarted_capture = prestarted_capture
-        .filter(|p| {
-            (source == HostSourceMode::Synthetic && p.pending.is_none())
+    // Keep `worker` owned by `prestarted_capture` until viewer readiness so any early
+    // shutdown/disconnect cancels and joins preparation off the Tokio runtime.
+    let mut prestarted_capture = match prestarted_capture {
+        #[cfg(target_os = "linux")]
+        Some(p)
+            if (source == HostSourceMode::Synthetic && p.source == HostSourceMode::Synthetic)
                 || (source == HostSourceMode::Display
-                    && p.pending.is_some()
-                    && !cursor.external
-                    && p.matches_owner(cursor.requested))
-        })
-        .or_else(|| {
-            if source == HostSourceMode::Display {
-                plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(
-                    cursor.requested,
-                    cursor.external,
-                )
-                .map(|pending| PrestartedMonitorCapture {
-                    worker: None,
-                    prewarmed_encoder: Arc::new(std::sync::Mutex::new(None)),
-                    owner: cursor.requested,
-                    pending: Some(pending),
-                })
-            } else {
-                None
-            }
-        });
+                    && p.source == HostSourceMode::Display
+                    && p.external == cursor.external
+                    && p.matches_owner(cursor.requested)) =>
+        {
+            Some(p)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Some(p) if p.source == source => Some(p),
+        Some(p) => {
+            p.cancel_in_background();
+            None
+        }
+        None => None,
+    };
+    // Overlap persisted Linux `Monitor` ScreenCast + PipeWire encoder setup with `CLKP` /
+    // `first_viewer_activity` (keep `Virtual` and tokenless `Monitor` gated on activity).
+    #[cfg(target_os = "linux")]
+    if prestarted_capture.is_none() && source == HostSourceMode::Display {
+        prestarted_capture = PrestartedMonitorCapture::start_linux_display(
+            cursor.requested,
+            cursor.external,
+            cfg.receiver_video_capability,
+            cfg.target_bitrate_kbps,
+        );
+    }
     let mut power = HostPowerSession::start(cfg.power.as_ref(), cfg.physical_wake_policy, source);
     // ~75 ms debounced wake / network-change rebind (inert without `power` and `network`).
     let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
@@ -1408,7 +1697,12 @@ async fn run_streamer(
 
     let stream_generation = next_stream_generation();
     let wire_gen = wire_stream_gen(stream_generation);
-    let stop_flag = Arc::new(AtomicBool::new(false));
+    // Share the prestart cancel flag as `stop_flag` so post-release shutdown/disconnect also
+    // aborts any still-in-flight prestart preparation immediately.
+    let stop_flag = prestarted_capture
+        .as_ref()
+        .map(PrestartedMonitorCapture::cancel_flag)
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let initial_kbps = cfg
         .target_bitrate_kbps
         .unwrap_or(20_000)
@@ -1484,6 +1778,8 @@ async fn run_streamer(
     let ctrl_tele = telemetry.clone();
     let ctrl_stress = Arc::clone(&stress);
     let ctrl_bulk_feed = bulk_feed.clone();
+    let forced_idr_throttle = Arc::new(std::sync::Mutex::new(ForcedIdrThrottle::new()));
+    let ctrl_idr_throttle = Arc::clone(&forced_idr_throttle);
 
     let ctrl_task = tokio::spawn(async move {
         let mut ctrl_flight_prod = ctrl_tele.as_deref().map(TelemetryHub::create_producer);
@@ -1644,14 +1940,23 @@ async fn run_streamer(
                     guard.key_state.on_keepalive(rx_us);
                 }
                 let ce = media_congestion_events(&feedback_media);
+                let mut ack_accepted = false;
                 if let Ok(mut g) = ctrl_abr.lock() {
                     g.set_quic_congestion_events(ce);
                     let outcome = g.on_wire_video_ack(rx_us, &ack);
-                    if let Some(ref feed) = ctrl_bulk_feed
-                        && let GateAckOutcome::Accepted { drain_pause_ms, .. } = outcome
-                    {
-                        publish_abr_pressure(feed, &g, rx_us, drain_pause_ms);
+                    if let GateAckOutcome::Accepted { drain_pause_ms, .. } = outcome {
+                        ack_accepted = true;
+                        if let Some(ref feed) = ctrl_bulk_feed {
+                            publish_abr_pressure(feed, &g, rx_us, drain_pause_ms);
+                        }
                     }
+                }
+                if ack_accepted
+                    && !ack.needs_keyframe
+                    && ack.last_decoded_frame > 0
+                    && let Ok(mut throttle) = ctrl_idr_throttle.lock()
+                {
+                    throttle.on_idr_acked(ack.last_decoded_frame);
                 }
             } else if dgram.len() > 4 && dgram[0..4] == MAGIC_STRS {
                 // Authorized stress directive (`diagnostics_stress` / owner gate).
@@ -1767,7 +2072,9 @@ async fn run_streamer(
         () = viewer_activity(control_session.as_quinn(), &first_viewer_activity) => true,
     };
     if !active {
-        drop(prestarted_capture);
+        if let Some(prestarted) = prestarted_capture {
+            prestarted.cancel_in_background();
+        }
         stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
         stop_flag.store(true, Ordering::SeqCst);
         media_session.close();
@@ -1776,6 +2083,10 @@ async fn run_streamer(
         power.finish(gate_sleep_ack);
         return Ok(());
     }
+
+    let worker = prestarted_capture
+        .as_mut()
+        .and_then(PrestartedMonitorCapture::take_worker_for_release);
 
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(EncodedFrame, usize, u64)>(2);
     let (err_tx, mut err_rx) = tokio::sync::oneshot::channel::<String>();
@@ -1870,6 +2181,8 @@ async fn run_streamer(
     let mut shutdown_requested = false;
     let mut sleep_ack: Option<SleepAck> = None;
     let mut last_media_network_path: NetworkPath = media_session.network_path();
+    let mut deferred_parity: Vec<Bytes> = Vec::new();
+    let mut deferred_parity_deadline: Option<tokio::time::Instant> = None;
     // 10 Hz path/tier observation so relay clamping engages and lifts even on a static screen
     // (no frames flowing) and time-driven stress presets advance.
     let mut path_tick = tokio::time::interval(Duration::from_millis(100));
@@ -1938,6 +2251,17 @@ async fn run_streamer(
                 last_media_network_path = media_session.network_path();
             }
             () = carrier_changed(&carrier_signal, last_tier, || media_session.carrier_tier()) => continue,
+            () = async {
+                if let Some(dl) = deferred_parity_deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if !deferred_parity.is_empty() => {
+                let slices = std::mem::take(&mut deferred_parity);
+                deferred_parity_deadline = None;
+                flush_deferred_parity(&media_session, slices).await;
+            }
             _ = path_tick.tick() => {
                 // Drain the lock-free `rtrb` producer rings into the flight recorder every
                 // 100 ms so they never fill (256 KiB) on long sessions.
@@ -1948,6 +2272,11 @@ async fn run_streamer(
             maybe_frame = frame_rx.recv() => {
                 match maybe_frame {
                     Some((mut ef, fec_group, enc_start_us)) => {
+                        if !deferred_parity.is_empty() {
+                            let slices = std::mem::take(&mut deferred_parity);
+                            deferred_parity_deadline = None;
+                            flush_deferred_parity(&media_session, slices).await;
+                        }
                         if relay_clamp.video_paused() {
                             // `DirectOnlyPause`: drop video while relayed; `VO` stays live.
                             continue;
@@ -1977,16 +2306,28 @@ async fn run_streamer(
                         }
                         // Query the live `VI` datagram ceiling per frame (never cached).
                         let max_dgram = effective_max_dgram(&media_session, remote_ip);
-                        let (outcome, slice_count, wire_with_fec_bytes) =
+                        let (outcome, slice_count, wire_with_fec_bytes, frame_deferred) =
                             send_encoded_frame_pinned_counted(
                                 &media_session,
                                 &ef,
                                 max_dgram,
                                 fec_group,
+                                (abr_kbps > 0).then_some(abr_kbps),
                             )
                             .await;
                         match outcome {
                             PinnedSendOutcome::Sent => {
+                                if ef.is_keyframe
+                                    && let Ok(mut throttle) = forced_idr_throttle.lock()
+                                {
+                                    throttle.on_idr_sent(Instant::now(), ef.frame_id);
+                                }
+                                if !frame_deferred.is_empty() {
+                                    deferred_parity = frame_deferred;
+                                    deferred_parity_deadline = Some(
+                                        tokio::time::Instant::now() + DEFERRED_PARITY_IDLE_FLUSH,
+                                    );
+                                }
                                 if ef.frame_id > 0 {
                                     stats.frames_sent.fetch_add(1, Ordering::Release);
                                     stats.width.store(ef.width, Ordering::Release);
@@ -2024,7 +2365,12 @@ async fn run_streamer(
                             }
                             PinnedSendOutcome::DroppedCongested | PinnedSendOutcome::Rejected => {
                                 if outcome == PinnedSendOutcome::DroppedCongested {
-                                    recover_congested_frame(&abr, &input_wake);
+                                    recover_congested_frame_throttled(
+                                        &abr,
+                                        &input_wake,
+                                        &forced_idr_throttle,
+                                        media_session.rtt(),
+                                    );
                                 }
                                 if ef.frame_id > 0
                                     && let Some(ref tele) = telemetry
@@ -2060,6 +2406,11 @@ async fn run_streamer(
                 }
             }
         }
+    }
+
+    if !deferred_parity.is_empty() && !media_session.is_closed() {
+        let slices = std::mem::take(&mut deferred_parity);
+        flush_deferred_parity(&media_session, slices).await;
     }
 
     // No rebind may race teardown; also unregisters its power/network listeners.
@@ -2209,17 +2560,67 @@ mod startup_tests {
         // Simulate the pre-bind owner dropping its handle on a failed proof.
         // Observe the actual worker return, independently of its Drop impl.
         let mut handle = PrestartedMonitorCapture {
+            cancel: Arc::new(AtomicBool::new(false)),
+            released: false,
+            source: HostSourceMode::Synthetic,
             worker: Some(worker),
             prewarmed_encoder: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            mac_capturer: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
             owner: CursorOwner::PicrOverlay,
             #[cfg(target_os = "linux")]
-            pending: None,
+            external: false,
+            #[cfg(target_os = "linux")]
+            linux_prebuilt: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            linux_prestart_error: Arc::new(std::sync::Mutex::new(None)),
         };
         let thread = handle.worker.as_mut().unwrap().thread.take().unwrap();
         drop(handle);
         thread.join().unwrap();
         assert!(PrestartedMonitorCapture::try_start(HostSourceMode::Virtual, None).is_none());
+    }
+
+    #[test]
+    fn prestart_drop_cancels_before_join() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = EncoderStartup::start(move || {
+            let _ = tx.send(());
+            while !cancel_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+        .unwrap();
+        rx.recv().unwrap();
+
+        let handle = PrestartedMonitorCapture {
+            cancel: Arc::clone(&cancel),
+            released: false,
+            source: HostSourceMode::Display,
+            worker: Some(worker),
+            prewarmed_encoder: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            mac_capturer: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            owner: CursorOwner::PicrOverlay,
+            #[cfg(target_os = "linux")]
+            external: false,
+            #[cfg(target_os = "linux")]
+            linux_prebuilt: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            linux_prestart_error: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let start = Instant::now();
+        drop(handle);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "PrestartedMonitorCapture::drop must cancel before joining worker (took {:?})",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@
 //! Everything here is pure and clock-parameterised (`now_us`), so tests are deterministic.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use plugged_in_media::{LiveAbrAction, LiveVideoAbr};
 use plugged_in_protocol::VideoAckData;
@@ -460,6 +461,95 @@ impl GenerationFencedAbrGate {
             force_keyframe,
             set_bitrate_kbps: abr.set_bitrate_kbps,
             fec_group_size: abr.fec_group_size,
+        }
+    }
+}
+
+/// Minimum cooldown floor for congestion/backpressure-triggered forced IDRs (100 ms).
+pub const FORCED_IDR_MIN_INTERVAL: Duration = Duration::from_millis(100);
+/// Maximum cooldown ceiling for congestion/backpressure-triggered forced IDRs (400 ms).
+pub const FORCED_IDR_MAX_INTERVAL: Duration = Duration::from_millis(400);
+/// Safety margin added on top of smoothed RTT for forced-IDR cooldown (50 ms).
+pub const FORCED_IDR_SRTT_MARGIN: Duration = Duration::from_millis(50);
+
+/// Rate-limiter for congestion/backpressure-triggered forced IDRs.
+///
+/// Tracks whether a forced IDR is already requested or in flight and suppresses consecutive shed
+/// frames from spawning back-to-back IDRs inside `(srtt + 50 ms).clamp(100 ms, 400 ms)`.
+/// Re-arms cleanly once the cooldown expires or the viewer acknowledges the recovery IDR.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForcedIdrThrottle {
+    last_request_at: Option<Instant>,
+    pending_request: bool,
+    in_flight_idr_frame: Option<u32>,
+}
+
+impl ForcedIdrThrottle {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            last_request_at: None,
+            pending_request: false,
+            in_flight_idr_frame: None,
+        }
+    }
+
+    /// Compute the minimum spacing between congestion-triggered forced IDRs for `srtt`.
+    #[must_use]
+    pub fn min_interval(srtt: Duration) -> Duration {
+        srtt.saturating_add(FORCED_IDR_SRTT_MARGIN)
+            .clamp(FORCED_IDR_MIN_INTERVAL, FORCED_IDR_MAX_INTERVAL)
+    }
+
+    /// Whether a forced recovery IDR is currently requested or in flight.
+    #[must_use]
+    pub const fn is_in_flight(&self) -> bool {
+        self.pending_request || self.in_flight_idr_frame.is_some()
+    }
+
+    /// Timestamp of the last forced-IDR request or send, if armed.
+    #[must_use]
+    pub const fn last_request_at(&self) -> Option<Instant> {
+        self.last_request_at
+    }
+
+    /// Returns `true` at most once per [`Self::min_interval`] while a forced IDR is in flight,
+    /// suppressing consecutive backpressure drops from spawning an infinite IDR death spiral.
+    pub fn allow_congested_idr(&mut self, now: Instant, srtt: Duration) -> bool {
+        let interval = Self::min_interval(srtt);
+        if self.is_in_flight()
+            && let Some(last) = self.last_request_at
+            && now.saturating_duration_since(last) < interval
+        {
+            return false;
+        }
+        self.last_request_at = Some(now);
+        self.pending_request = true;
+        self.in_flight_idr_frame = None;
+        true
+    }
+
+    /// Record that an IDR actually finished sending on the wire at `now`, anchoring the
+    /// in-flight cooldown window to the transmit timestamp and correlating future ACKs
+    /// against `frame_id` under the same lock.
+    pub fn on_idr_sent(&mut self, now: Instant, frame_id: u32) {
+        self.last_request_at = Some(now);
+        self.pending_request = false;
+        self.in_flight_idr_frame = Some(frame_id);
+    }
+
+    /// Clear the in-flight latch once the viewer acknowledges `acked_frame_id >= in_flight_idr_frame`
+    /// after the requested IDR has actually been sent (ignoring stale ACKs for older frames while
+    /// a newly requested IDR is still encoding).
+    pub fn on_idr_acked(&mut self, acked_frame_id: u32) {
+        if !self.pending_request
+            && acked_frame_id > 0
+            && self
+                .in_flight_idr_frame
+                .is_some_and(|sent_id| acked_frame_id >= sent_id)
+        {
+            self.in_flight_idr_frame = None;
+            self.last_request_at = None;
         }
     }
 }
@@ -949,5 +1039,77 @@ mod tests {
             wire_stream_gen((1u64 << 33) + 7),
             wire_stream_gen((1u64 << 33) + 8)
         );
+    }
+
+    #[test]
+    fn forced_idr_throttle_prevents_backpressure_death_spiral() {
+        // Verify (srtt + 50 ms).clamp(100 ms, 400 ms) bounds.
+        assert_eq!(
+            ForcedIdrThrottle::min_interval(Duration::from_millis(1)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            ForcedIdrThrottle::min_interval(Duration::from_millis(50)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            ForcedIdrThrottle::min_interval(Duration::from_millis(80)),
+            Duration::from_millis(130)
+        );
+        assert_eq!(
+            ForcedIdrThrottle::min_interval(Duration::from_millis(200)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            ForcedIdrThrottle::min_interval(Duration::from_millis(500)),
+            Duration::from_millis(400)
+        );
+
+        let mut throttle = ForcedIdrThrottle::new();
+        let t0 = Instant::now();
+        let srtt = Duration::from_millis(80); // min_interval = 130 ms
+
+        assert!(!throttle.is_in_flight());
+        assert_eq!(throttle.last_request_at(), None);
+
+        // First congested drop requests exactly 1 IDR; consecutive drops inside 130 ms are suppressed.
+        assert!(throttle.allow_congested_idr(t0, srtt));
+        assert!(throttle.is_in_flight());
+        for offset_ms in [0u64, 5, 16, 50, 100, 129] {
+            assert!(
+                !throttle.allow_congested_idr(t0 + Duration::from_millis(offset_ms), srtt),
+                "drop at +{offset_ms} ms must be suppressed while IDR is in flight"
+            );
+        }
+
+        // Cooldown expiry re-arms cleanly.
+        let t_retry = t0 + Duration::from_millis(130);
+        assert!(throttle.allow_congested_idr(t_retry, srtt));
+        assert!(!throttle.allow_congested_idr(t_retry + Duration::from_millis(1), srtt));
+
+        // A delayed ACK for an older frame while the requested IDR is still encoding must NOT
+        // defeat the throttle.
+        throttle.on_idr_acked(999);
+        assert!(throttle.is_in_flight());
+        assert!(!throttle.allow_congested_idr(t_retry + Duration::from_millis(5), srtt));
+
+        // Sending the IDR anchors the cooldown to the wire transmit timestamp and frame ID.
+        let t_sent = t_retry + Duration::from_millis(20);
+        throttle.on_idr_sent(t_sent, 42);
+        assert!(throttle.is_in_flight());
+        assert_eq!(throttle.last_request_at(), Some(t_sent));
+        assert!(!throttle.allow_congested_idr(t_sent + Duration::from_millis(129), srtt));
+
+        // An ACK older than frame 42 does not clear the in-flight IDR.
+        throttle.on_idr_acked(41);
+        assert!(throttle.is_in_flight());
+        assert!(!throttle.allow_congested_idr(t_sent + Duration::from_millis(10), srtt));
+
+        // Viewer ACK for frame >= 42 re-arms immediately even inside the cooldown window.
+        throttle.on_idr_acked(42);
+        assert!(!throttle.is_in_flight());
+        assert_eq!(throttle.last_request_at(), None);
+        assert!(throttle.allow_congested_idr(t_sent + Duration::from_millis(10), srtt));
+        assert!(!throttle.allow_congested_idr(t_sent + Duration::from_millis(20), srtt));
     }
 }

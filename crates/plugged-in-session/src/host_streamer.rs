@@ -17,19 +17,23 @@ use plugged_in_protocol::{
     ControlMessage, CursorOwner, CursorOwnershipDecision, INPUT_EVENT_WIRE_LEN, InputEvent,
     InputKind, ReceiverKeyState, resolve_cursor_ownership,
 };
-use plugged_in_transport::{
-    NetworkPath, NodeId, PathKind, QuicPeer, SessionRole, TrafficClass, TransportSession,
-};
+#[cfg(test)]
+use plugged_in_transport::TransportSession;
+use plugged_in_transport::{NetworkPath, NodeId, PathKind, QuicPeer, SessionRole, TrafficClass};
 
 use crate::capture_loop::run_blocking_host_encoder;
 use crate::config::{HostSourceMode, ScreenShareHost};
 use crate::directory::{PeerDirectory, spawn_transport_probe};
 use crate::recovery::{
-    FirstPictureRecoveryConfig, GenerationFencedAbrGate, next_stream_generation, wire_stream_gen,
+    FirstPictureRecoveryConfig, ForcedIdrThrottle, GateAckOutcome, GenerationFencedAbrGate,
+    next_stream_generation, wire_stream_gen,
 };
 use crate::media_send::{
-    FrameSendError, SlicedSendReport, effective_max_dgram, send_encoded_frame_sliced,
+    DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, effective_max_dgram, flush_deferred_parity,
+    send_encoded_frame_sliced_with_bitrate,
 };
+#[cfg(test)]
+use crate::media_send::{SlicedSendReport, send_encoded_frame_sliced};
 use crate::pairing::{MEDIA_PAIRING_TIMEOUT, dialer_pair_media, listener_pair_media};
 use crate::runtime::{
     HostEndpointMode, RebindSources, emit_rebind_trace, network_path_code, rebind_endpoints,
@@ -46,6 +50,7 @@ use crate::{
 ///
 /// `max_dgram` must be queried per frame via [`effective_max_dgram`] right before calling.
 /// Returns `Ok(SlicedSendReport)` on success.
+#[cfg(test)]
 pub(crate) async fn send_encoded_frame_backpressured<S: TransportSession>(
     media_session: &S,
     frame: &EncodedFrame,
@@ -516,6 +521,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
     )));
     let last_injected_input_seq = Arc::new(AtomicU64::new(0));
     let peer_supports_ext_meta = Arc::new(AtomicBool::new(false));
+    let forced_idr_throttle = Arc::new(std::sync::Mutex::new(ForcedIdrThrottle::new()));
 
     let kf_gate_fwd = Arc::clone(&abr);
     let kf_task = tokio::spawn(async move {
@@ -534,6 +540,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
     let ctrl_tele = Arc::clone(&telemetry);
     let input_seq_rx = Arc::clone(&last_injected_input_seq);
     let ext_meta_rx = Arc::clone(&peer_supports_ext_meta);
+    let idr_throttle_rx = Arc::clone(&forced_idr_throttle);
     let mut ack_flight_prod = telemetry.create_producer();
     let ack_task = tokio::spawn(async move {
         let mut injector: Box<dyn InputInjector> = if effective_noop_injector {
@@ -567,9 +574,20 @@ pub(crate) async fn run_host_streamer_with_cursor(
             } else if dgram.len() > 4
                 && dgram[0..4] == MAGIC_VACK
                 && let Ok(ControlMessage::VideoAck(ack)) = ControlMessage::from_bytes(&dgram[4..])
-                && let Ok(mut g) = abr_rx.lock()
             {
-                let _ = g.on_wire_video_ack(now_monotonic_us(), &ack);
+                let accepted = abr_rx.lock().is_ok_and(|mut g| {
+                    matches!(
+                        g.on_wire_video_ack(now_monotonic_us(), &ack),
+                        GateAckOutcome::Accepted { .. }
+                    )
+                });
+                if accepted
+                    && !ack.needs_keyframe
+                    && ack.last_decoded_frame > 0
+                    && let Ok(mut throttle) = idr_throttle_rx.lock()
+                {
+                    throttle.on_idr_acked(ack.last_decoded_frame);
+                }
             } else if dgram.len() == INPUT_EVENT_WIRE_LEN
                 && let Some(ev) = InputEvent::decode(&dgram)
             {
@@ -696,6 +714,8 @@ pub(crate) async fn run_host_streamer_with_cursor(
 
     let mut host_tx_prod = telemetry.create_producer();
     let mut backpressure_since: Option<Instant> = None;
+    let mut deferred_parity: Vec<Bytes> = Vec::new();
+    let mut deferred_parity_deadline: Option<tokio::time::Instant> = None;
     let mut exit_reason = "Host sharing stopped".to_owned();
     // ~75 ms debounced wake / network-change rebind (`W3-03`; inert without sources).
     let mut rebind = rebind_sources.coordinator();
@@ -736,12 +756,29 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 host.on_notice(format!("host {}", rebind_notice(&ev, elapsed_us, &failures)));
                 continue;
             }
+            () = async {
+                if let Some(deadline) = deferred_parity_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if !deferred_parity.is_empty() => {
+                let slices = std::mem::take(&mut deferred_parity);
+                deferred_parity_deadline = None;
+                flush_deferred_parity(&media_session, slices).await;
+                continue;
+            }
             next = tokio::time::timeout(Duration::from_millis(25), frame_rx.recv()) => next,
         };
         match next_frame {
             Ok(Some((mut ef, fec_group, enc_start_us))) => {
                 if host_stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if !deferred_parity.is_empty() {
+                    let slices = std::mem::take(&mut deferred_parity);
+                    deferred_parity_deadline = None;
+                    flush_deferred_parity(&media_session, slices).await;
                 }
                 let send_us = now_monotonic_us();
                 ef.send_ts_us = send_us;
@@ -769,17 +806,28 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 // Query the live path datagram ceiling per frame (never cached at startup) so a
                 // mid-session PMTU shrink is honoured on the very next frame.
                 let max_dgram = effective_max_dgram(&media_session, peer_addr.ip());
-                match send_encoded_frame_backpressured(
+                match send_encoded_frame_sliced_with_bitrate(
                     &media_session,
                     &ef,
                     max_dgram,
                     fec_group,
                     include_ext,
+                    (abr_kbps > 0).then_some(abr_kbps),
                 )
                 .await
                 {
                     Ok(send_report) => {
                         backpressure_since = None;
+                        if ef.is_keyframe
+                            && let Ok(mut throttle) = forced_idr_throttle.lock()
+                        {
+                            throttle.on_idr_sent(Instant::now(), ef.frame_id);
+                        }
+                        if !send_report.deferred_parity.is_empty() {
+                            deferred_parity = send_report.deferred_parity;
+                            deferred_parity_deadline =
+                                Some(tokio::time::Instant::now() + DEFERRED_PARITY_IDLE_FLUSH);
+                        }
                         let tx_done_us = now_monotonic_us();
                         if ef.frame_id > 0 {
                             let origin_us = if ef.source_pts_us > 0 {
@@ -892,7 +940,10 @@ pub(crate) async fn run_host_streamer_with_cursor(
                             Some(ef.frame_id),
                             "Host media send backpressure stall (>50 ms); frame shed and IDR requested",
                         );
-                        if let Ok(mut g) = abr.lock() {
+                        let allow_idr = forced_idr_throttle.lock().is_ok_and(|mut throttle| {
+                            throttle.allow_congested_idr(Instant::now(), media_session.rtt())
+                        });
+                        if allow_idr && let Ok(mut g) = abr.lock() {
                             g.request_manual_keyframe();
                         }
                         let started = backpressure_since.get_or_insert_with(Instant::now);
@@ -929,6 +980,10 @@ pub(crate) async fn run_host_streamer_with_cursor(
         }
     }
 
+    if !deferred_parity.is_empty() && !media_session.is_closed() {
+        let slices = std::mem::take(&mut deferred_parity);
+        flush_deferred_parity(&media_session, slices).await;
+    }
     host_stop.store(true, Ordering::SeqCst);
     // Allow QUIC transport a brief flush window so the final logged `FrameHost` datagrams
     // leave the socket before `media_session` drops and sends `CONNECTION_CLOSE`.
