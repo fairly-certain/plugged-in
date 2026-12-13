@@ -9,6 +9,7 @@
 //! frontend) implement [`ScreenShareHost`] to present decoded [`VideoFrame`]s and fold status.
 #![forbid(unsafe_code)]
 
+pub mod audio;
 pub mod binding;
 pub mod leg_pair;
 pub mod recovery;
@@ -56,7 +57,8 @@ pub use pinned::{
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, PrestartedMonitorCapture,
     ViewerEndpointAdvertisement, VtDataRateLimitsMode, accept_pinned_leg, dial_pinned_leg,
     dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, fill_bulk_workload_chunk,
-    run_pinned_host_streamer, run_pinned_host_streamer_prestarted, spawn_pinned_viewer,
+    run_pinned_host_streamer, run_pinned_host_streamer_prestarted, run_pinned_host_with_audio,
+    spawn_pinned_viewer, spawn_pinned_viewer_with_audio,
 };
 pub use plugged_in_transport::{BulkPressureFeed, BulkYieldMode, BulkYieldPolicy};
 pub use plugged_in_platform::{

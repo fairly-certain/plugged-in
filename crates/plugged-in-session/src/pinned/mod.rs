@@ -18,12 +18,12 @@ mod viewer;
 
 pub use host::{
     PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, PrestartedMonitorCapture,
-    VtDataRateLimitsMode, run_pinned_host_streamer, run_pinned_host_streamer_prestarted,
+    VtDataRateLimitsMode, run_pinned_host_streamer, run_pinned_host_streamer_prestarted, run_pinned_host_with_audio,
 };
 pub use legs::{accept_pinned_leg, dial_pinned_leg, dial_pinned_leg_with_scope_ids};
 pub use viewer::{
     PinnedViewerBulkStats, PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport,
-    ViewerEndpointAdvertisement, spawn_pinned_viewer,
+    ViewerEndpointAdvertisement, spawn_pinned_viewer, spawn_pinned_viewer_with_audio,
 };
 
 use std::time::Duration;

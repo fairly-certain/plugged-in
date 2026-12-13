@@ -30,13 +30,14 @@ use super::{
     PINNED_DEADMAN_TIMEOUT_US, PINNED_INJECTOR_INIT_TIMEOUT, PINNED_INPUT_WIRE_LEN,
     fill_bulk_workload_chunk,
 };
+use crate::audio::AudioGrant;
 use crate::binding::{BindLegRole, absorb_post_bind_datagram};
 use crate::config::HostSourceMode;
 use crate::host_streamer::{HostCursor, spawn_cursor_sender};
 use crate::leg_pair::LegSession;
 use crate::media_send::{
     DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, effective_max_dgram, flush_deferred_parity,
-    send_encoded_frame_sliced_with_bitrate,
+    send_scheduled,
 };
 use crate::recovery::{
     FirstPictureRecoveryConfig, ForcedIdrThrottle, GateAckOutcome, GenerationFencedAbrGate,
@@ -410,13 +411,24 @@ impl PinnedHostConfig {
         self,
         render: impl FnMut(u32, u32, u32) -> plugged_in_media::Nv12Buffer + Send + 'static,
     ) -> Result<(), String> {
+        self.run_synthetic_av_benchmark(render, None).await
+    }
+
+    /// The same generated-pixel benchmark with an optional, separately
+    /// granted audio track. No desktop capture or OS input injection.
+    #[cfg(target_os = "linux")]
+    pub async fn run_synthetic_av_benchmark(
+        self,
+        render: impl FnMut(u32, u32, u32) -> plugged_in_media::Nv12Buffer + Send + 'static,
+        audio: Option<AudioGrant>,
+    ) -> Result<(), String> {
         if self.source != HostSourceMode::Synthetic
             || !self.use_noop_injector
             || self.high_entropy_synthetic
         {
             return Err("benchmark requires synthetic source and no OS injection".into());
         }
-        run_streamer(self, None, Some(Box::new(render))).await
+        run_streamer(self, None, Some(Box::new(render)), audio).await
     }
 
     /// Rebind the session endpoints (debounced ~75 ms) on network changes from `network`.
@@ -552,7 +564,7 @@ pub(crate) async fn send_encoded_frame_pinned<S: TransportSession>(
     max_dgram: usize,
     fec_group_size: usize,
 ) -> PinnedSendOutcome {
-    send_encoded_frame_pinned_counted(media_session, frame, max_dgram, fec_group_size, None)
+    send_encoded_frame_pinned_counted(media_session, frame, max_dgram, fec_group_size, None, None)
         .await
         .0
 }
@@ -565,14 +577,16 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
     max_dgram: usize,
     fec_group_size: usize,
     target_bitrate_kbps: Option<u32>,
+    audio: Option<&AudioGrant>,
 ) -> (PinnedSendOutcome, u16, u32, Vec<Bytes>) {
-    let outcome = match send_encoded_frame_sliced_with_bitrate(
+    let outcome = match send_scheduled(
         media_session,
         frame,
         max_dgram,
         fec_group_size,
         true,
         target_bitrate_kbps,
+        audio,
     )
     .await
     {
@@ -1597,7 +1611,16 @@ pub async fn run_pinned_host_streamer_prestarted(
     cfg: PinnedHostConfig,
     prestarted_capture: Option<PrestartedMonitorCapture>,
 ) -> Result<(), String> {
-    run_streamer(cfg, prestarted_capture, None).await
+    run_streamer(cfg, prestarted_capture, None, None).await
+}
+
+/// Run one pinned host with a separate, single-use grant for an externally
+/// authorised source. Without a matching viewer request, video stays silent.
+pub async fn run_pinned_host_with_audio(
+    cfg: PinnedHostConfig,
+    grant: AudioGrant,
+) -> Result<(), String> {
+    run_streamer(cfg, None, None, Some(grant)).await
 }
 
 pub(super) type SyntheticRenderer =
@@ -1608,6 +1631,7 @@ async fn run_streamer(
     mut cfg: PinnedHostConfig,
     prestarted_capture: Option<PrestartedMonitorCapture>,
     renderer: Option<SyntheticRenderer>,
+    audio: Option<AudioGrant>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     plugged_in_media::macos::codec::rearm_hevc_encoder_prewarm();
@@ -1731,8 +1755,13 @@ async fn run_streamer(
     };
     let first_viewer_activity = Arc::new(tokio::sync::Notify::new());
 
-    // `VI` media reader: the viewer never sends media-plane data after binding; absorb late
-    // `MAGIC_BIND` retransmits (re-ACK with `MAGIC_BOK`) and discard everything else.
+    // Only the two already-bound native legs support this extension.
+    let audio = audio.filter(|_| {
+        media_session.as_quinn().is_some()
+            && control_session.as_quinn().is_some()
+            && !media_session.network_path().is_relayed()
+    });
+    let renew = audio.as_ref().map(AudioGrant::reader);
     let media_rx_session = media_session.clone();
     let mut media_rx_shutdown = internal_shutdown_rx.clone();
     let media_rx_task = tokio::spawn(async move {
@@ -1746,7 +1775,8 @@ async fn run_streamer(
                 }
                 res = media_rx_session.recv_raw_datagram() => match res {
                     Ok(d) => {
-                        let _ = absorb_post_bind_datagram(&media_rx_session, &d, BindLegRole::Media);
+                        if !absorb_post_bind_datagram(&media_rx_session, &d, BindLegRole::Media)
+                            && let Some(request) = &renew { request(&d); }
                     }
                     Err(_) => break,
                 }
@@ -2238,6 +2268,9 @@ async fn run_streamer(
             }
             () = control_session.closed() => break,
             () = media_session.closed() => break,
+            () = AudioGrant::ready(audio.as_ref()), if audio.is_some() => {
+                if let Some(grant) = &audio { grant.drain(&media_session); }
+            }
             ev = rebind.next_rebind() => {
                 // Tier 3: rebind the active `iroh` rig at once (Wi-Fi <-> cellular / wake).
                 #[cfg(feature = "iroh-wan")]
@@ -2321,6 +2354,7 @@ async fn run_streamer(
                                 max_dgram,
                                 fec_group,
                                 (abr_kbps > 0).then_some(abr_kbps),
+                                audio.as_ref(),
                             )
                             .await;
                         match outcome {
@@ -2416,6 +2450,7 @@ async fn run_streamer(
         }
     }
 
+    drop(audio);
     if !deferred_parity.is_empty() && !media_session.is_closed() {
         let slices = std::mem::take(&mut deferred_parity);
         flush_deferred_parity(&media_session, slices).await;

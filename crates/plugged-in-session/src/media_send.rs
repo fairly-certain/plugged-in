@@ -190,6 +190,29 @@ pub async fn send_encoded_frame_sliced_with_bitrate<S: TransportSession>(
     include_ext_meta: bool,
     target_bitrate_kbps: Option<u32>,
 ) -> Result<SlicedSendReport, FrameSendError> {
+    send_scheduled(
+        session,
+        frame,
+        max_dgram,
+        fec_group_size,
+        include_ext_meta,
+        target_bitrate_kbps,
+        None,
+    )
+    .await
+}
+
+/// Keep the existing video headroom available to short audio packets.
+/// Service the same bounded queue while slicing and waiting on QUIC.
+pub(crate) async fn send_scheduled<S: TransportSession>(
+    session: &S,
+    frame: &EncodedFrame,
+    max_dgram: usize,
+    fec_group_size: usize,
+    include_ext_meta: bool,
+    target_bitrate_kbps: Option<u32>,
+    audio: Option<&crate::audio::AudioGrant>,
+) -> Result<SlicedSendReport, FrameSendError> {
     let frame_deadline = Instant::now() + frame_send_budget(frame, target_bitrate_kbps);
     let slice_cfg = if fec_group_size > 0 {
         SliceConfig {
@@ -228,6 +251,9 @@ pub async fn send_encoded_frame_sliced_with_bitrate<S: TransportSession>(
             deferred_parity.push(slice);
             return;
         }
+        if let Some(grant) = audio {
+            grant.drain(session);
+        }
         if pending.is_empty()
             && session.datagram_send_buffer_space() >= slice.len() + SEND_BUFFER_HEADROOM
         {
@@ -242,7 +268,7 @@ pub async fn send_encoded_frame_sliced_with_bitrate<S: TransportSession>(
         return Err(err);
     }
     for slice in pending {
-        wait_for_slice_space(session, slice.len(), frame_deadline).await?;
+        wait_for_slice_space(session, slice.len(), frame_deadline, audio).await?;
         if let Err(e) = session.send_raw_datagram(slice) {
             return Err(classify_send_error(session, &e));
         }
@@ -265,7 +291,7 @@ pub async fn flush_deferred_parity<S: TransportSession>(session: &S, slices: Vec
     }
     let deadline = Instant::now() + DEFERRED_PARITY_FLUSH_BUDGET;
     for slice in slices {
-        if wait_for_slice_space(session, slice.len(), deadline)
+        if wait_for_slice_space(session, slice.len(), deadline, None)
             .await
             .is_err()
         {
@@ -281,6 +307,7 @@ async fn wait_for_slice_space<S: TransportSession>(
     session: &S,
     len: usize,
     frame_deadline: Instant,
+    audio: Option<&crate::audio::AudioGrant>,
 ) -> Result<(), FrameSendError> {
     let needed = len + SEND_BUFFER_HEADROOM;
     let mut yields = 0u8;
@@ -292,6 +319,9 @@ async fn wait_for_slice_space<S: TransportSession>(
         let now = Instant::now();
         if now >= frame_deadline {
             return Err(FrameSendError::Backpressure);
+        }
+        if let Some(grant) = audio {
+            grant.drain(session);
         }
         let space = session.datagram_send_buffer_space();
         if space >= needed {
@@ -345,14 +375,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_video_still_services_fresh_audio_in_reserved_space() {
+        use crate::audio::{AudioPlayback, AudioSink, AudioSource};
+        use plugged_in_media::audio::{Codec, Track};
+        use std::{num::NonZeroU64, sync::Arc};
+        struct Null;
+        impl AudioSink for Null {
+            fn packet(&self, _: &[u8]) {}
+            fn mute(&self, _: bool) {}
+            fn stop(&self) {}
+        }
+        let (tx, rx) = SimSession::pair(NetProfile::LAN_CLEAN, 42);
+        let track = Track {
+            generation: NonZeroU64::MIN,
+            codec: Codec::Opus,
+        };
+        let (source, grant) = AudioSource::grant(track);
+        let mut viewer = AudioPlayback::new(track, Arc::new(Null));
+        viewer.tick(&rx, Instant::now());
+        let next = |session: SimSession| async move {
+            tokio::time::timeout(Duration::from_secs(1), session.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        grant.reader()(&next(tx.clone()).await);
+        tx.set_datagram_send_buffer_space(SEND_BUFFER_HEADROOM);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let audio = async {
+            tokio::task::yield_now().await;
+            let packet = track.packet(0, &[7]).unwrap();
+            assert!(source.submit(packet.clone(), Instant::now()));
+            assert_eq!(next(rx).await, packet);
+            tx.set_datagram_send_buffer_space(8192);
+        };
+        let (result, ()) = tokio::join!(
+            wait_for_slice_space(&tx, 1200, deadline, Some(&grant)),
+            audio
+        );
+        assert!(result.is_ok());
+        assert_eq!(source.stats().sent, 1);
+    }
+
+    #[tokio::test]
     async fn queued_slice_cannot_restart_an_expired_frame_budget() {
         let (tx, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 42);
         tx.set_datagram_send_buffer_space(8192);
         let deadline = Instant::now() + SLICE_BACKPRESSURE_WAIT;
-        assert_eq!(wait_for_slice_space(&tx, 1200, deadline).await, Ok(()));
+        assert_eq!(
+            wait_for_slice_space(&tx, 1200, deadline, None).await,
+            Ok(())
+        );
         // Even a ready buffer cannot rescue the next slice once the budget is spent.
         assert_eq!(
-            wait_for_slice_space(&tx, 1200, deadline - SLICE_BACKPRESSURE_WAIT).await,
+            wait_for_slice_space(&tx, 1200, deadline - SLICE_BACKPRESSURE_WAIT, None).await,
             Err(FrameSendError::Backpressure)
         );
     }

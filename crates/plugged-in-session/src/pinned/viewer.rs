@@ -593,6 +593,7 @@ impl PinnedViewerConfig {
 
 #[derive(Debug, Clone)]
 enum PinnedViewerCommand {
+    Mute(bool),
     ForwardInput(InputEvent),
     /// Mobile `NWPathMonitor` / `ConnectivityManager` transition: rebind `quinn` endpoints
     /// and the active Tier 3 `iroh` rig at once.
@@ -853,6 +854,11 @@ impl PinnedViewerHandle {
             .send(PinnedViewerCommand::FramePresented(frame_id, present_ts_us));
     }
 
+    /// Mute locally without changing the independent screen or input grant.
+    pub fn set_audio_muted(&self, muted: bool) {
+        let _ = self.tx.send(PinnedViewerCommand::Mute(muted));
+    }
+
     /// Gracefully release held keys (when interactive) and shut down the viewer.
     pub fn shutdown(&self) {
         if self.allow_input {
@@ -870,6 +876,24 @@ impl PinnedViewerHandle {
 pub fn spawn_pinned_viewer(
     cfg: PinnedViewerConfig,
     host: Arc<dyn ScreenShareHost>,
+) -> PinnedViewerHandle {
+    spawn_viewer(cfg, host, None)
+}
+
+/// Request a specific track on the bound media leg. Older hosts stay silent.
+#[must_use]
+pub fn spawn_pinned_viewer_with_audio(
+    cfg: PinnedViewerConfig,
+    host: Arc<dyn ScreenShareHost>,
+    audio: crate::audio::AudioPlayback,
+) -> PinnedViewerHandle {
+    spawn_viewer(cfg, host, Some(audio))
+}
+
+fn spawn_viewer(
+    cfg: PinnedViewerConfig,
+    host: Arc<dyn ScreenShareHost>,
+    audio: Option<crate::audio::AudioPlayback>,
 ) -> PinnedViewerHandle {
     let allow_input = cfg.allow_input();
     let shared_telemetry = cfg
@@ -901,6 +925,7 @@ pub fn spawn_pinned_viewer(
                 cmd_rx,
                 shared_telemetry,
                 direct_input_bg,
+                audio,
             ));
         }) {
         Ok(handle) => Some(handle),
@@ -1830,6 +1855,7 @@ async fn run_pinned_viewer(
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<PinnedViewerCommand>,
     telemetry: Arc<TelemetryHub>,
     direct_input: Arc<DirectInputState>,
+    mut audio: Option<crate::audio::AudioPlayback>,
 ) {
     let local_addr = cfg
         .transport
@@ -1881,6 +1907,7 @@ async fn run_pinned_viewer(
                 biased;
                 cmd = cmd_rx.recv() => match cmd {
                     Some(PinnedViewerCommand::Shutdown) | None => break None,
+                    Some(PinnedViewerCommand::Mute(muted)) => { if let Some(a) = &mut audio { a.mute(muted); } }
                     Some(_) => {}
                 },
                 ack = sleep_listener.next_will_sleep() => {
@@ -2003,6 +2030,12 @@ async fn run_pinned_viewer(
     let mut manual_keyframe_req = false;
     let mut sent_release_on_exit = false;
     let mut hud_ticks: u64 = 0;
+    let mut audio = audio.take().filter(|_| {
+        media.as_quinn().is_some()
+            && control.as_quinn().is_some()
+            && !media.network_path().is_relayed()
+    });
+    let mut renew = crate::audio::AudioPlayback::timer();
 
     loop {
         let was_waiting = reassembler.needs_keyframe();
@@ -2054,6 +2087,9 @@ async fn run_pinned_viewer(
                         frame_id,
                         present_ts_us,
                     });
+                }
+                Some(PinnedViewerCommand::Mute(muted)) => {
+                    if let Some(a) = &mut audio { a.mute(muted); }
                 }
                 Some(PinnedViewerCommand::ForceKeyframe) => {
                     manual_keyframe_req = true;
@@ -2281,7 +2317,10 @@ async fn run_pinned_viewer(
                     telemetry.emit_record_if_tracing(rec);
                 }
             }
-            // `VI` media plane: PIVD FEC video slices only (+ late bind retransmits).
+            _ = renew.tick(), if audio.is_some() => {
+                if let Some(a) = &mut audio { a.tick(&media, Instant::now()); }
+            }
+            // One media reader routes negotiated sound before video reassembly.
             res = async {
                 match early.media.pop_front() {
                     Some(d) => Ok(d),
@@ -2293,6 +2332,9 @@ async fn run_pinned_viewer(
                     continue;
                 }
                 win_bytes += dgram.len() as u64;
+                if let Some(a) = &mut audio && a.receive(&dgram, Instant::now()) {
+                    continue;
+                }
                 let reasm_res = reassembler.push_datagram_bytes(dgram);
                 for drop_rec in reassembler.drain_drops() {
                     let (stage, detail) = match drop_rec.reason {
@@ -2406,6 +2448,7 @@ async fn run_pinned_viewer(
         }
     }
 
+    drop(audio);
     // No rebind may race teardown; also unregisters its power/network listeners.
     drop(rebind);
     // Step 1 (either leg closing, Shutdown, or system sleep): redundant ReleaseAll on `VO`
