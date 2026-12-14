@@ -1,10 +1,9 @@
-//! Output-only AudioQueue adapter. The decoder worker owns all native handles.
-//! The audio callback only returns a preallocated slot to that worker.
+//! The Mac default output unit pulls stereo PCM from a bounded ring.
 use crate::audio::{Codec, FRAMES, SAMPLES, Tick};
 use libloading::Library;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 type Decode = unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut i16, i32, i32) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
@@ -114,7 +113,7 @@ impl Drop for Opus {
     }
 }
 
-// AudioToolbox/AudioQueue.h and CoreAudioTypes/AudioStreamBasicDescription.
+// AudioToolbox/AudioUnit.h and CoreAudioTypes/AudioStreamBasicDescription.
 // All packets are native-endian interleaved stereo PCM on supported Macs.
 #[repr(C)]
 struct Format {
@@ -130,50 +129,144 @@ struct Format {
 }
 
 #[repr(C)]
-struct Buffer {
-    capacity: u32,
-    data: *mut i16,
-    size: u32,
-    user: *mut AtomicBool,
-    descriptors_capacity: u32,
-    descriptors: *mut c_void,
-    descriptors_count: u32,
+struct Component {
+    kind: u32,
+    subtype: u32,
+    manufacturer: u32,
+    flags: u32,
+    mask: u32,
 }
 
-type Queue = *mut c_void;
-type Callback = unsafe extern "C" fn(*mut c_void, Queue, *mut Buffer);
+type Handle = *mut c_void;
+#[repr(C)]
+struct Buffer {
+    channels: u32,
+    bytes: u32,
+    data: *mut i16,
+}
+
+#[repr(C)]
+struct BufferList {
+    count: u32,
+    first: Buffer,
+}
+
+#[repr(C)]
+struct Callback {
+    render: unsafe extern "C" fn(Handle, *mut u32, *const c_void, u32, u32, *mut BufferList) -> i32,
+    context: Handle,
+}
 
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
-    fn AudioQueueNewOutput(
-        format: *const Format,
-        callback: Callback,
-        user: *mut c_void,
-        runloop: *const c_void,
-        mode: *const c_void,
-        flags: u32,
-        out: *mut Queue,
+    fn AudioComponentFindNext(previous: Handle, desc: *const Component) -> Handle;
+    fn AudioComponentInstanceNew(component: Handle, unit: *mut Handle) -> i32;
+    fn AudioComponentInstanceDispose(unit: Handle) -> i32;
+    fn AudioUnitSetProperty(
+        unit: Handle,
+        id: u32,
+        scope: u32,
+        element: u32,
+        data: *const c_void,
+        size: u32,
     ) -> i32;
-    fn AudioQueueAllocateBuffer(queue: Queue, bytes: u32, out: *mut *mut Buffer) -> i32;
-    fn AudioQueueEnqueueBuffer(
-        queue: Queue,
-        buffer: *mut Buffer,
-        n: u32,
-        desc: *const c_void,
-    ) -> i32;
-    fn AudioQueueStart(queue: Queue, start: *const c_void) -> i32;
-    fn AudioQueueStop(queue: Queue, immediate: u8) -> i32;
-    fn AudioQueueDispose(queue: Queue, immediate: u8) -> i32;
+    fn AudioUnitInitialize(unit: Handle) -> i32;
+    fn AudioUnitUninitialize(unit: Handle) -> i32;
+    fn AudioOutputUnitStart(unit: Handle) -> i32;
+    fn AudioOutputUnitStop(unit: Handle) -> i32;
 }
 
-unsafe extern "C" fn returned(_: *mut c_void, _: Queue, buffer: *mut Buffer) {
-    // SAFETY: We set user before enqueue. It points into a stable allocation
-    // retained until synchronous disposal ends all callbacks.
-    unsafe { (*(*buffer).user).store(true, Ordering::Release) }
+// A single decoder publishes complete stereo blocks. A single device
+// callback consumes any number of frames. No allocation, locks or codec
+// work on the audio thread. Power-of-two indexing survives counter wrap.
+const CAPACITY: usize = 2048;
+struct Ring {
+    frames: [AtomicU32; CAPACITY],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    primed: AtomicBool,
+}
+
+impl Ring {
+    fn new() -> Self {
+        Self {
+            frames: [const { AtomicU32::new(0) }; CAPACITY],
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            primed: AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self, pcm: &[i16; SAMPLES]) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        if head.wrapping_sub(self.tail.load(Ordering::Acquire)) > CAPACITY - FRAMES {
+            return false;
+        }
+        for (i, &[l, r]) in pcm.as_chunks::<2>().0.iter().enumerate() {
+            let frame = l as u16 as u32 | ((r as u32) << 16);
+            self.frames[head.wrapping_add(i) % CAPACITY].store(frame, Ordering::Relaxed);
+        }
+        self.head
+            .store(head.wrapping_add(FRAMES), Ordering::Release);
+        true
+    }
+
+    fn pull(&self, out: &mut [i16]) {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let ready = self.head.load(Ordering::Acquire).wrapping_sub(tail);
+        let wanted = out.len() / 2;
+        // Rebuild 10 ms after a shortfall. Larger device pulls need at
+        // least one full callback buffered, bounded by the producer limit.
+        let threshold = wanted.clamp(2 * FRAMES, CAPACITY - FRAMES);
+        if !self.primed.load(Ordering::Relaxed) && ready < threshold {
+            out.fill(0);
+            return;
+        }
+        let count = ready.min(wanted);
+        for (i, pair) in out[..count * 2]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let frame = self.frames[tail.wrapping_add(i) % CAPACITY].load(Ordering::Relaxed);
+            *pair = [frame as i16, (frame >> 16) as i16];
+        }
+        out[count * 2..].fill(0);
+        self.primed.store(count == wanted, Ordering::Relaxed);
+        self.tail.store(tail.wrapping_add(count), Ordering::Release);
+    }
+}
+
+unsafe extern "C" fn render(
+    context: Handle,
+    _: *mut u32,
+    _: *const c_void,
+    _: u32,
+    frames: u32,
+    buffers: *mut BufferList,
+) -> i32 {
+    if frames == 0 {
+        return 0;
+    }
+    // SAFETY: DefaultOutput supplies writable buffers for this invocation.
+    // We negotiated one packed stereo buffer. Reject unexpected layouts.
+    unsafe {
+        if buffers.is_null() || (*buffers).count != 1 {
+            return -50;
+        }
+        let buf = &mut (*buffers).first;
+        if buf.channels != 2 || buf.data.is_null() || frames > buf.bytes / 4 {
+            return -50;
+        }
+        let out = std::slice::from_raw_parts_mut(buf.data, frames as usize * 2);
+        // The worker retains the ring until synchronous disposal.
+        (&*context.cast::<Ring>()).pull(out);
+    }
+    0
 }
 
 const BYTES: u32 = size_of::<[i16; SAMPLES]>() as u32;
-const SLOTS: usize = 4;
 const FORMAT: Format = Format {
     rate: 48000.,
     format: u32::from_be_bytes(*b"lpcm"),
@@ -190,108 +283,107 @@ fn status(code: i32) -> Result<(), String> {
     if code == 0 {
         Ok(())
     } else {
-        Err(format!("AudioQueue error {code}"))
+        Err(format!("AudioUnit error {code}"))
     }
 }
 
 struct Device {
-    queue: Queue,
-    slots: [*mut Buffer; SLOTS],
-    available: Box<[AtomicBool; SLOTS]>,
+    unit: Handle,
+    ring: std::sync::Arc<Ring>,
+    initialised: bool,
     running: bool,
 }
 
 impl Device {
     fn open() -> Result<Self, String> {
-        let mut queue = ptr::null_mut();
-        // SAFETY: The format is PCM, the callback is static and the system
-        // provides its own dispatch thread when the run loop is null.
-        status(unsafe {
-            AudioQueueNewOutput(
-                &FORMAT,
-                returned,
-                ptr::null_mut(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                &mut queue,
-            )
-        })?;
-        let mut output = Self {
-            queue,
-            slots: [ptr::null_mut(); SLOTS],
-            available: Box::new(std::array::from_fn(|_| AtomicBool::new(true))),
-            running: false,
+        let desc = Component {
+            kind: u32::from_be_bytes(*b"auou"),
+            subtype: u32::from_be_bytes(*b"def "),
+            manufacturer: u32::from_be_bytes(*b"appl"),
+            flags: 0,
+            mask: 0,
         };
-        for (buf, ready) in output.slots.iter_mut().zip(output.available.iter()) {
-            // SAFETY: On success, the queue owns this writable BYTES buffer.
-            // Every callback sees a pointer to the corresponding stable flag.
-            unsafe {
-                status(AudioQueueAllocateBuffer(queue, BYTES, buf))?;
-                (**buf).user = ptr::from_ref(ready).cast_mut();
+        // SAFETY: AudioToolbox AUComponent.h and AudioUnitProperties.h.
+        // Set the client format and callback on input scope, output bus 0.
+        // The system converts to the current hardware rate and layout.
+        unsafe {
+            let component = AudioComponentFindNext(ptr::null_mut(), &desc);
+            if component.is_null() {
+                return Err("Missing default audio output".into());
             }
+            let mut unit = ptr::null_mut();
+            status(AudioComponentInstanceNew(component, &mut unit))?;
+            let mut device = Self {
+                unit,
+                ring: std::sync::Arc::new(Ring::new()),
+                initialised: false,
+                running: false,
+            };
+            let callback = Callback {
+                render,
+                context: std::sync::Arc::as_ptr(&device.ring).cast_mut().cast(),
+            };
+            status(AudioUnitSetProperty(
+                unit,
+                8,
+                1,
+                0,
+                ptr::from_ref(&FORMAT).cast(),
+                size_of::<Format>() as u32,
+            ))?;
+            status(AudioUnitSetProperty(
+                unit,
+                23,
+                1,
+                0,
+                ptr::from_ref(&callback).cast(),
+                size_of::<Callback>() as u32,
+            ))?;
+            status(AudioUnitInitialize(unit))?;
+            device.initialised = true;
+            Ok(device)
         }
-        Ok(output)
     }
 
     fn clear(&mut self) -> Result<(), String> {
         if self.running {
-            // SAFETY: Called by the owner outside the callback. Immediate
-            // stop drains outstanding callbacks and resets the queue.
-            status(unsafe { AudioQueueStop(self.queue, 1) })?;
+            // SAFETY: Only the owning worker starts and stops this unit.
+            status(unsafe { AudioOutputUnitStop(self.unit) })?;
             self.running = false;
         }
         Ok(())
     }
 
-    fn enqueue(&self, pcm: &[i16; SAMPLES]) -> Result<bool, String> {
-        let Some(i) = self
-            .available
-            .iter()
-            .position(|f| f.swap(false, Ordering::Acquire))
-        else {
-            // Never delay media reception or grow the hardware queue.
-            return Ok(false);
-        };
-        let buf = self.slots[i];
-        // SAFETY: Only a slot returned by its callback (or never submitted)
-        // is writable. The queue allocated exactly one stereo block.
-        unsafe {
-            ptr::copy_nonoverlapping(pcm.as_ptr(), (*buf).data, SAMPLES);
-            (*buf).size = BYTES;
-            status(AudioQueueEnqueueBuffer(self.queue, buf, 0, ptr::null()))?;
-            Ok(true)
-        }
-    }
-
     fn submit(&mut self, pcm: &[i16; SAMPLES]) -> Result<bool, String> {
-        if !self.running {
-            if !self.enqueue(&[0; SAMPLES])? || !self.enqueue(pcm)? {
-                return Err("AudioQueue failed to prime".into());
-            }
-            // SAFETY: Two buffers have been primed on this live queue.
-            status(unsafe { AudioQueueStart(self.queue, ptr::null()) })?;
-            self.running = true;
-            Ok(true)
-        } else {
-            self.enqueue(pcm)
+        if !self.ring.push(pcm) {
+            return Ok(false);
         }
+        if !self.running {
+            // SAFETY: The unit is initialised and its callback state is live.
+            status(unsafe { AudioOutputUnitStart(self.unit) })?;
+            self.running = true;
+        }
+        Ok(true)
     }
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
         let _ = self.clear();
-        // SAFETY: No queue calls after synchronous disposal. On an OS error
-        // preserve the tiny callback context rather than free it prematurely.
-        if unsafe { AudioQueueDispose(self.queue, 1) } != 0 {
-            Box::leak(std::mem::take(&mut self.available));
+        // SAFETY: Keep callback state alive through disposal, including
+        // partial construction. Never free it under a failed disposal.
+        unsafe {
+            if self.initialised {
+                AudioUnitUninitialize(self.unit);
+            }
+            if AudioComponentInstanceDispose(self.unit) != 0 {
+                std::mem::forget(self.ring.clone());
+            }
         }
     }
 }
 
-// Four 5 ms slots can fill briefly. A queue that returns no slots for
-// 100 ms needs a fresh device. Never spin reopening a broken output.
+// A device that consumes nothing for 100 ms needs a fresh output.
 #[derive(Default)]
 struct OutputProgress {
     full_since: Option<u64>,
@@ -311,7 +403,7 @@ impl OutputProgress {
             .last_restart
             .is_some_and(|t| now_us.saturating_sub(t) < 5_000_000)
         {
-            return Err("AudioQueue repeatedly stopped returning buffers".into());
+            return Err("AudioUnit repeatedly stopped consuming samples".into());
         }
         self.full_since = None;
         self.last_restart = Some(now_us);
@@ -329,7 +421,7 @@ pub struct Output {
 
 impl Output {
     /// Check codec availability before asking a peer for sound. Silent
-    /// sessions and old peers never cause AudioQueue to open.
+    /// sessions and old peers never cause AudioUnit to open.
     pub fn open(codec: Codec) -> Result<Self, String> {
         let opus = (codec == Codec::Opus).then(Opus::open).transpose()?;
         Ok(Self {
@@ -396,6 +488,48 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_pulls_cross_packets_reprime_after_silence_and_preserve_stereo() {
+        let ring = Ring::new();
+        let a = std::array::from_fn(|i| if i % 2 == 0 { -300 } else { 200 });
+        let mut out = [9; 256];
+        assert!(ring.push(&a));
+        ring.pull(&mut out);
+        assert_eq!(out, [0; 256]);
+        assert!(ring.push(&[7; SAMPLES]));
+        ring.pull(&mut out);
+        assert_eq!(out, a[..256]);
+        ring.pull(&mut out);
+        assert_eq!(out[..224], a[256..]);
+        assert_eq!(out[224..], [7; 32]);
+        let mut end = [9; 512];
+        ring.pull(&mut end);
+        assert_eq!(end[..448], [7; 448]);
+        assert_eq!(end[448..], [0; 64]);
+        assert!(ring.push(&a));
+        ring.pull(&mut out);
+        assert_eq!(out, [0; 256]);
+        assert!(ring.push(&a));
+        ring.pull(&mut out);
+        assert_eq!(out, a[..256]);
+    }
+
+    #[test]
+    fn full_ring_never_overwrites_or_replays_on_wrap() {
+        let ring = Ring::new();
+        for _ in 0..10 {
+            for i in 0..CAPACITY / FRAMES {
+                assert!(ring.push(&[i as i16; SAMPLES]));
+            }
+            assert!(!ring.push(&[-1; SAMPLES]));
+            for i in 0..CAPACITY / FRAMES {
+                let mut out = [0; SAMPLES];
+                ring.pull(&mut out);
+                assert_eq!(out, [i as i16; SAMPLES]);
+            }
+        }
+    }
 
     #[test]
     fn short_full_queue_recovers_but_repeated_stalls_fail_closed() {
