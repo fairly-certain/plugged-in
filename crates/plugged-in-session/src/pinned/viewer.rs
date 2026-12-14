@@ -2644,6 +2644,10 @@ fn spawn_pinned_decoder_thread(
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Each session worker takes ownership of its independent channel and shutdown handles"
+)]
 async fn run_pinned_viewer(
     cfg: PinnedViewerConfig,
     host: Arc<dyn ScreenShareHost>,
