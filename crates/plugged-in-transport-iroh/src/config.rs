@@ -412,8 +412,9 @@ pub enum ClipboardRelayPolicy {
     #[default]
     HardNoRelay,
     /// Soft cost-control policy: pins `-10` bulk streams to an active direct IP path with
-    /// `StreamAffinity::Sticky(direct_path_id)` and switches to `StreamAffinity::Block` on
-    /// direct-path loss so queued bytes pause rather than spilling onto a relay.
+    /// `StreamAffinity::Sticky(direct_path_id)` and blocks/resets with
+    /// `BULK_POLICY_CANCEL_CODE` (`TransportError::BulkCancelled`, retryable) on
+    /// direct-path loss so queued bytes never spill onto a relay.
     SoftDirectSticky,
 }
 

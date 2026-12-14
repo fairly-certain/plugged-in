@@ -22,6 +22,7 @@ use noq_proto::StreamAffinity;
 use plugged_in_protocol::{
     CarrierTier, ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, NetworkPath,
 };
+use plugged_in_transport::bulk::BULK_POLICY_CANCEL_CODE;
 use plugged_in_transport::{
     BulkTransferStats, BulkYieldPolicy, ConnectionFailure, DatagramSendFailure, PathKind,
     PerPathBulkYielder, SessionRole, StreamReadFailure, StreamWriteFailure, TransportError,
@@ -225,18 +226,92 @@ impl PathGateState {
     }
 }
 
-struct AbortGuard {
-    handle: tokio::task::JoinHandle<()>,
+struct ResetOnDropSend {
+    stream: iroh::endpoint::SendStream,
+    watch: iroh::endpoint::SendStream,
+    armed: bool,
 }
 
-impl Drop for AbortGuard {
-    fn drop(&mut self) {
-        self.handle.abort();
+impl ResetOnDropSend {
+    fn new(stream: iroh::endpoint::SendStream) -> Self {
+        let watch = stream.clone();
+        Self {
+            stream,
+            watch,
+            armed: true,
+        }
     }
+
+    fn complete(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ResetOnDropSend {
+    fn drop(&mut self) {
+        if self.armed {
+            // Apply Block and reset before either SendStream field drops so noq's
+            // Drop::finish() on the `watch` clone runs on an already-reset stream.
+            let _ = self.stream.set_affinity(StreamAffinity::Block);
+            let _ = self.stream.reset(BULK_POLICY_CANCEL_CODE.into());
+        }
+    }
+}
+
+struct StopOnDropRecv {
+    stream: RecvStream,
+    armed: bool,
+}
+
+impl Drop for StopOnDropRecv {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.stream.stop(BULK_POLICY_CANCEL_CODE.into());
+        }
+    }
+}
+
+fn bulk_write_error(error: iroh::endpoint::WriteError) -> TransportError {
+    match error {
+        iroh::endpoint::WriteError::Stopped(code)
+            if code.into_inner() == u64::from(BULK_POLICY_CANCEL_CODE) =>
+        {
+            TransportError::BulkCancelled
+        }
+        other => TransportError::Write(StreamWriteFailure::new(other.to_string())),
+    }
+}
+
+fn bulk_read_error(error: iroh::endpoint::ReadError) -> TransportError {
+    match error {
+        iroh::endpoint::ReadError::Reset(code)
+            if code.into_inner() == u64::from(BULK_POLICY_CANCEL_CODE) =>
+        {
+            TransportError::BulkCancelled
+        }
+        other => TransportError::Read(StreamReadFailure::new(other.to_string())),
+    }
+}
+
+async fn read_bulk_exact(
+    stream: &mut RecvStream,
+    mut buf: &mut [u8],
+) -> Result<(), TransportError> {
+    while !buf.is_empty() {
+        let Some(n) = stream.read(buf).await.map_err(bulk_read_error)? else {
+            return Err(TransportError::Config("truncated clipboard stream".into()));
+        };
+        buf = &mut buf[n..];
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
 struct SessionInner {
+    #[cfg(test)]
+    bulk_pause: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    #[cfg(test)]
+    bulk_header_received: tokio::sync::Notify,
     conn: Connection,
     local_id: IrohEndpointId,
     role: SessionRole,
@@ -328,6 +403,10 @@ impl IrohSession {
 
         Self {
             inner: Arc::new(SessionInner {
+                #[cfg(test)]
+                bulk_pause: Mutex::default(),
+                #[cfg(test)]
+                bulk_header_received: tokio::sync::Notify::new(),
                 conn,
                 local_id,
                 role,
@@ -727,110 +806,119 @@ impl IrohSession {
         let header = encode_bulk_header(offer_id, mime_type, data.len())?;
         let started = Instant::now();
 
-        let mut stream = self
+        let stream = self
             .inner
             .conn
             .open_uni()
             .await
             .map_err(connection_error_to_transport)?;
+        let mut guard = ResetOnDropSend::new(stream);
+        let stream = &mut guard.stream;
+        let watch_stream = &guard.watch;
         let _ = stream.set_priority(-10);
 
-        // Pin stream to the verified direct IP path BEFORE writing a single byte.
-        let _affinity_guard = if self.inner.clipboard_relay_policy
-            == ClipboardRelayPolicy::SoftDirectSticky
-        {
-            stream
-                .set_affinity(StreamAffinity::Sticky(initial_direct_path))
-                .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
-
-            let watch_conn = self.inner.conn.clone();
-            let watch_stream = stream.clone();
-            let watch_gate = Arc::clone(&self.inner.path_gate);
-            let handle = tokio::spawn(async move {
-                let mut current_direct = initial_direct_path;
-                let mut paths_watcher = watch_conn.paths_stream();
-                while let Some(paths) = paths_watcher.wait_closed(current_direct).await {
-                    if let Some(next_ip) = paths.iter().find(|p| {
-                        p.is_ip() && !watch_gate.direct_path_lost_override.load(Ordering::Acquire)
-                    }) {
-                        current_direct = next_ip.id();
-                        if watch_stream
-                            .set_affinity(StreamAffinity::Sticky(current_direct))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    } else {
-                        if watch_stream.set_affinity(StreamAffinity::Block).is_err() {
-                            break;
-                        }
-                        let Some(recovered) = paths_watcher.wait_any(|p| p.is_ip()).await else {
-                            break;
-                        };
-                        current_direct = recovered.id();
-                        if watch_stream
-                            .set_affinity(StreamAffinity::Sticky(current_direct))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            });
-            Some(AbortGuard { handle })
-        } else {
-            stream
-                .set_affinity(StreamAffinity::Sticky(initial_direct_path))
-                .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
-            None
-        };
-
         stream
-            .write_all(&header)
-            .await
+            .set_affinity(StreamAffinity::Sticky(initial_direct_path))
             .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
 
-        let mut transfer = BulkTransferStats::default();
-        let mut offset = 0usize;
-        while offset < data.len() {
-            if !self.has_active_direct_path() {
-                let _ = stream.set_affinity(StreamAffinity::Block);
-                let _ = stream.reset(1u32.into());
-                self.inner
-                    .counters
-                    .clipboard_blocked_no_direct_path
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(TransportError::Config(
-                    "clipboard transfer aborted: direct IP path lost mid-stream (zero relay spill)"
-                        .into(),
-                ));
+        // Poll the path watcher alongside writes and the final acknowledgement.
+        // Because `watch` lives inside `ResetOnDropSend`, Drop blocks and resets
+        // the stream before any SendStream clone can run its implicit `finish()`.
+        let path_lost = async {
+            let mut current = initial_direct_path;
+            let mut watcher = self.inner.conn.paths_stream();
+            while let Some(paths) = watcher.wait_closed(current).await {
+                let Some(next) = paths.iter().find(|p| p.is_ip()) else {
+                    break;
+                };
+                if !self.has_active_direct_path() {
+                    break;
+                }
+                current = next.id();
+                if watch_stream
+                    .set_affinity(StreamAffinity::Sticky(current))
+                    .is_err()
+                {
+                    // Let the writer translate a concurrent peer stop.
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        let send = async {
+            stream.write_all(&header).await.map_err(bulk_write_error)?;
+
+            let mut transfer = BulkTransferStats::default();
+            let mut offset = 0usize;
+            while offset < data.len() {
+                if !self.has_active_direct_path() {
+                    self.inner
+                        .counters
+                        .clipboard_blocked_no_direct_path
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(TransportError::BulkCancelled);
+                }
+
+                let decision = yielder.decide_next_chunk(
+                    yielder.now_us(),
+                    &self.stats(),
+                    self.datagram_send_buffer_space(),
+                    None,
+                );
+                if !decision.yield_delay.is_zero() {
+                    tokio::time::sleep(decision.yield_delay).await;
+                }
+                let end = offset
+                    .saturating_add(decision.chunk_bytes.max(1))
+                    .min(data.len());
+                let chunk = &data[offset..end];
+                stream.write_all(chunk).await.map_err(bulk_write_error)?;
+                yielder.record_chunk_sent(chunk.len(), &decision);
+                transfer.record_chunk(chunk.len(), &decision);
+                #[cfg(test)]
+                if offset == 0 {
+                    let pause = self.inner.bulk_pause.lock().unwrap().take();
+                    if let Some(pause) = pause {
+                        pause.notified().await;
+                    }
+                }
+                offset = end;
             }
 
-            let decision = yielder.decide_next_chunk(
-                yielder.now_us(),
-                &self.stats(),
-                self.datagram_send_buffer_space(),
-                None,
-            );
-            if !decision.yield_delay.is_zero() {
-                tokio::time::sleep(decision.yield_delay).await;
-            }
-            let end = offset
-                .saturating_add(decision.chunk_bytes.max(1))
-                .min(data.len());
-            let chunk = &data[offset..end];
             stream
-                .write_all(chunk)
-                .await
-                .map_err(|e| TransportError::Write(StreamWriteFailure::new(e.to_string())))?;
-            yielder.record_chunk_sent(chunk.len(), &decision);
-            transfer.record_chunk(chunk.len(), &decision);
-            offset = end;
-        }
-
-        stream
-            .finish()
-            .map_err(|e| TransportError::Config(e.to_string()))?;
+                .finish()
+                .map_err(|e| TransportError::Config(e.to_string()))?;
+            match stream.stopped().await {
+                Ok(None) => {}
+                Ok(Some(code)) if code.into_inner() == u64::from(BULK_POLICY_CANCEL_CODE) => {
+                    return Err(TransportError::BulkCancelled);
+                }
+                Ok(Some(code)) => {
+                    return Err(TransportError::Write(StreamWriteFailure::new(format!(
+                        "bulk stream stopped by peer (code {code})"
+                    ))));
+                }
+                Err(iroh::endpoint::StoppedError::ConnectionLost(e)) => {
+                    return Err(connection_error_to_transport(e));
+                }
+                Err(e) => {
+                    return Err(TransportError::Write(StreamWriteFailure::new(
+                        e.to_string(),
+                    )));
+                }
+            }
+            Ok(transfer)
+        };
+        let mut transfer = tokio::select! {
+            result = send => result?,
+            () = path_lost => {
+                if let Some(error) = self.inner.conn.close_reason() {
+                    return Err(connection_error_to_transport(error));
+                }
+                self.inner.counters.clipboard_blocked_no_direct_path.fetch_add(1, Ordering::Relaxed);
+                return Err(TransportError::BulkCancelled);
+            }
+        };
+        guard.complete();
         transfer.duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.inner
             .counters
@@ -1127,12 +1215,17 @@ impl TransportSession for IrohSession {
         let this = self.clone();
         async move {
             this.require_grant_verified()?;
-            let mut stream = this
+            let stream = this
                 .inner
                 .conn
                 .accept_uni()
                 .await
                 .map_err(connection_error_to_transport)?;
+            let mut guard = StopOnDropRecv {
+                stream,
+                armed: true,
+            };
+            let stream = &mut guard.stream;
             if stream.is_0rtt() {
                 this.inner
                     .counters
@@ -1142,12 +1235,20 @@ impl TransportSession for IrohSession {
                     "0-RTT early data rejected on clipboard bulk stream".into(),
                 ));
             }
-            let (offer_id, mime, data_len) = read_bulk_header(&mut stream).await?;
+            let (offer_id, mime, data_len) = read_bulk_header(stream).await?;
+            #[cfg(test)]
+            this.inner.bulk_header_received.notify_one();
             let mut data = vec![0u8; data_len];
-            stream
-                .read_exact(&mut data)
+            read_bulk_exact(stream, &mut data).await?;
+            if stream
+                .read(&mut [0])
                 .await
-                .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+                .map_err(bulk_read_error)?
+                .is_some()
+            {
+                return Err(TransportError::Config("trailing clipboard bytes".into()));
+            }
+            guard.armed = false;
             Ok((offer_id, mime, data))
         }
     }
@@ -1209,10 +1310,7 @@ fn encode_bulk_header(
 
 async fn read_bulk_header(stream: &mut RecvStream) -> Result<(u64, String, usize), TransportError> {
     let mut head = [0u8; 12];
-    stream
-        .read_exact(&mut head)
-        .await
-        .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+    read_bulk_exact(stream, &mut head).await?;
     let mut offer_bytes = [0u8; 8];
     offer_bytes.copy_from_slice(&head[0..8]);
     let mut mime_len_bytes = [0u8; 4];
@@ -1223,17 +1321,11 @@ async fn read_bulk_header(stream: &mut RecvStream) -> Result<(u64, String, usize
         return Err(TransportError::Config("clipboard mime_type > 256B".into()));
     }
     let mut mime_buf = vec![0u8; mime_len];
-    stream
-        .read_exact(&mut mime_buf)
-        .await
-        .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+    read_bulk_exact(stream, &mut mime_buf).await?;
     let mime = String::from_utf8(mime_buf)
         .map_err(|e| TransportError::Config(format!("invalid clipboard mime utf8: {e}")))?;
     let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
+    read_bulk_exact(stream, &mut len_buf).await?;
     let data_len = u32::from_le_bytes(len_buf) as usize;
     if data_len > MAX_CLIPBOARD_BYTES {
         return Err(TransportError::Config(
@@ -1246,6 +1338,123 @@ async fn read_bulk_header(stream: &mut RecvStream) -> Result<(u64, String, usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn connected_loopback_pair() -> (
+        crate::IrohEndpoint,
+        crate::IrohEndpoint,
+        IrohSession,
+        IrohSession,
+    ) {
+        use crate::{IrohEndpoint, IrohEndpointConfig};
+        use plugged_in_transport::TransportEndpoint;
+
+        let config = || {
+            IrohEndpointConfig::new(SessionRole::Input)
+                .with_bind_addrs(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+        };
+        let client = IrohEndpoint::bind(config()).await.unwrap();
+        let server = IrohEndpoint::bind(config()).await.unwrap();
+        let addrs = server.bound_sockets();
+        let (tx, rx) = tokio::try_join!(
+            client.connect_peer(server.endpoint_id(), &addrs, None),
+            server.accept(),
+        )
+        .unwrap();
+        let rx = rx.unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        tokio::try_join!(
+            tx.exchange_post_handshake_grant(token, 100, 160),
+            rx.verify_post_handshake_grant(token, Some(client.endpoint_id()), 100),
+        )
+        .unwrap();
+        (client, server, tx, rx)
+    }
+
+    #[tokio::test]
+    async fn bulk_drop_resets_or_stops_only_the_current_stream() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (_client, _server, tx, rx) = connected_loopback_pair().await;
+
+            let payload = vec![7; 1024 * 1024];
+            for action in ["sender", "receiver", "path"] {
+                let resume = Arc::new(tokio::sync::Notify::new());
+                *tx.inner.bulk_pause.lock().unwrap() = Some(resume.clone());
+                let mut send = Box::pin(tx.send_clipboard_bulk(1, "text/plain", &payload));
+                let mut recv = Box::pin(rx.recv_clipboard_bulk());
+                tokio::select! {
+                    result = &mut send => panic!("premature send: {result:?}"),
+                    result = &mut recv => panic!("premature receive: {result:?}"),
+                    () = rx.inner.bulk_header_received.notified() => {}
+                }
+                match action {
+                    "sender" => {
+                        drop(send);
+                        assert!(matches!(recv.await, Err(TransportError::BulkCancelled)));
+                    }
+                    "receiver" => {
+                        drop(recv);
+                        resume.notify_one();
+                        assert!(matches!(send.await, Err(TransportError::BulkCancelled)));
+                    }
+                    _ => {
+                        tx.set_direct_path_lost(true);
+                        resume.notify_one();
+                        assert!(matches!(send.await, Err(TransportError::BulkCancelled)));
+                        assert!(matches!(recv.await, Err(TransportError::BulkCancelled)));
+                        tx.set_direct_path_lost(false);
+                    }
+                }
+            }
+            let (_, received) = tokio::try_join!(
+                tx.send_clipboard_bulk(2, "text/plain", b"next"),
+                rx.recv_clipboard_bulk(),
+            )
+            .unwrap();
+            assert_eq!(received, (2, "text/plain".to_owned(), b"next".to_vec()));
+        })
+        .await
+        .expect("bulk cancellation stalled");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bulk_sender_drop_under_multithread_always_resets_with_bulk_cancelled() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (_client, _server, tx, rx) = connected_loopback_pair().await;
+            let payload = vec![0xA5u8; 512 * 1024];
+            for iter in 0..64u64 {
+                let pause = Arc::new(tokio::sync::Notify::new());
+                *tx.inner.bulk_pause.lock().unwrap() = Some(Arc::clone(&pause));
+                let recv = tokio::spawn({
+                    let rx = rx.clone();
+                    async move { rx.recv_clipboard_bulk().await }
+                });
+                let send = tokio::spawn({
+                    let tx = tx.clone();
+                    let payload = payload.clone();
+                    async move { tx.send_clipboard_bulk(iter, "text/plain", &payload).await }
+                });
+                rx.inner.bulk_header_received.notified().await;
+                send.abort();
+                let _ = send.await;
+                let res = recv.await.expect("receiver task panicked");
+                assert!(
+                    matches!(res, Err(TransportError::BulkCancelled)),
+                    "iter {iter}: expected BulkCancelled, got {res:?}"
+                );
+            }
+            let (_, received) = tokio::try_join!(
+                tx.send_clipboard_bulk(999, "text/plain", b"after-stress"),
+                rx.recv_clipboard_bulk(),
+            )
+            .unwrap();
+            assert_eq!(
+                received,
+                (999, "text/plain".to_owned(), b"after-stress".to_vec())
+            );
+        })
+        .await
+        .expect("multithread bulk cancellation stress stalled");
+    }
 
     const BITRATE: u32 = 1_500_000;
     const FPS: u8 = 30;
