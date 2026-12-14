@@ -31,7 +31,9 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::bulk::{BulkTransferStats, BulkYieldPolicy, PerPathBulkYielder};
+use crate::bulk::{
+    BulkTransferStats, BulkYieldPolicy, PerPathBulkYielder, ResetOnDropSend, StopOnDropRecv,
+};
 use crate::identity::{DeviceIdentity, is_valid_ml_dsa_65_spki_der};
 // Linked only to feature-unify `__rustls-post-quantum-test` onto quinn's `quinn-proto`
 // (exposes `HandshakeData::negotiated_key_exchange_group`; see Cargo.toml).
@@ -370,6 +372,12 @@ pub enum TransportError {
     DialTimeout(String),
     #[error("QUIC config error: {0}")]
     Config(String),
+    /// A bulk clipboard stream was cancelled by policy (ADR-006 `HardNoRelay` relay entry)
+    /// on either side: `RESET_STREAM` / `STOP_SENDING` with
+    /// [`crate::bulk::BULK_POLICY_CANCEL_CODE`], or a local cancel. Retryable: wait for the
+    /// relay clamp to lift and start a fresh transfer.
+    #[error("bulk clipboard stream cancelled by relay policy")]
+    BulkCancelled,
 }
 
 impl TransportError {
@@ -391,6 +399,41 @@ impl TransportError {
 
     fn from_read_exact_error(err: quinn::ReadExactError) -> Self {
         Self::Read(StreamReadFailure::new(err.to_string()))
+    }
+
+    /// Bulk-stream write error: a peer `STOP_SENDING` with the policy cancel code maps to
+    /// [`Self::BulkCancelled`].
+    fn from_bulk_write_error(err: quinn::WriteError) -> Self {
+        match err {
+            quinn::WriteError::Stopped(code) if crate::bulk::is_bulk_cancel_code(code) => {
+                Self::BulkCancelled
+            }
+            other => Self::from_write_error(other),
+        }
+    }
+
+    /// Bulk-stream read error: a peer `RESET_STREAM` with the policy cancel code maps to
+    /// [`Self::BulkCancelled`].
+    fn from_bulk_read_error(err: quinn::ReadError) -> Self {
+        match err {
+            quinn::ReadError::Reset(code) if crate::bulk::is_bulk_cancel_code(code) => {
+                Self::BulkCancelled
+            }
+            other => Self::Read(StreamReadFailure::new(other.to_string())),
+        }
+    }
+
+    fn from_bulk_read_exact_error(err: quinn::ReadExactError) -> Self {
+        match err {
+            quinn::ReadExactError::ReadError(e) => Self::from_bulk_read_error(e),
+            other => Self::from_read_exact_error(other),
+        }
+    }
+
+    /// `true` for a retryable bulk clipboard policy cancellation (either side).
+    #[must_use]
+    pub fn is_bulk_policy_cancelled(&self) -> bool {
+        matches!(self, Self::BulkCancelled)
     }
 
     /// Returns `true` when this failure indicates a stale socket, network change, sleep/wake
@@ -2050,16 +2093,20 @@ impl PeerSession {
     {
         let header = encode_bulk_header(offer_id, mime_type, total_len)?;
         let started = std::time::Instant::now();
-        let mut stream = self
-            .conn
-            .open_uni()
-            .await
-            .map_err(TransportError::from_connection_error)?;
-        let _ = stream.set_priority(-10);
+        // Dropping this future (relay clamp abort, shutdown) or any early error resets the
+        // stream with `BULK_POLICY_CANCEL_CODE`: queued bytes never keep draining.
+        let mut stream = ResetOnDropSend::new(
+            self.conn
+                .open_uni()
+                .await
+                .map_err(TransportError::from_connection_error)?,
+        );
+        let _ = stream.stream().set_priority(-10);
         stream
+            .stream()
             .write_all(&header)
             .await
-            .map_err(TransportError::from_write_error)?;
+            .map_err(TransportError::from_bulk_write_error)?;
 
         let mut scratch = match source {
             BulkSource::Borrowed(_) => Vec::new(),
@@ -2096,33 +2143,60 @@ impl PeerSession {
                 }
             };
             stream
+                .stream()
                 .write_all(chunk)
                 .await
-                .map_err(TransportError::from_write_error)?;
+                .map_err(TransportError::from_bulk_write_error)?;
             yielder.record_chunk_sent(chunk.len(), &decision);
             transfer.record_chunk(chunk.len(), &decision);
             offset = end;
         }
         stream
+            .stream()
             .finish()
             .map_err(|e| TransportError::Config(e.to_string()))?;
+        // Stay cancellable until the peer acknowledges every byte, so a relay entry after
+        // `finish()` still resets the buffered tail instead of draining it.
+        match stream.stream().stopped().await {
+            Ok(None) => {}
+            Ok(Some(code)) if crate::bulk::is_bulk_cancel_code(code) => {
+                return Err(TransportError::BulkCancelled);
+            }
+            Ok(Some(code)) => {
+                return Err(TransportError::Write(StreamWriteFailure::new(format!(
+                    "bulk stream stopped by peer (code {code})"
+                ))));
+            }
+            Err(quinn::StoppedError::ConnectionLost(e)) => {
+                return Err(TransportError::from_connection_error(e));
+            }
+            Err(e) => {
+                return Err(TransportError::Write(StreamWriteFailure::new(
+                    e.to_string(),
+                )));
+            }
+        }
+        stream.complete();
         transfer.duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok(transfer)
     }
 
     /// Receive a lazy clipboard payload from a low-priority (`-10`) unidirectional QUIC stream.
     pub async fn recv_clipboard_bulk(&self) -> Result<(u64, String, Vec<u8>), TransportError> {
-        let mut stream = self
-            .conn
-            .accept_uni()
-            .await
-            .map_err(TransportError::from_connection_error)?;
-        let (offer_id, mime, data_len) = read_bulk_header(&mut stream).await?;
+        let mut stream = StopOnDropRecv::new(
+            self.conn
+                .accept_uni()
+                .await
+                .map_err(TransportError::from_connection_error)?,
+        );
+        let (offer_id, mime, data_len) = read_bulk_header(stream.stream()).await?;
         let mut data = vec![0u8; data_len];
         stream
+            .stream()
             .read_exact(&mut data)
             .await
-            .map_err(TransportError::from_read_exact_error)?;
+            .map_err(TransportError::from_bulk_read_exact_error)?;
+        expect_bulk_eof(&mut stream).await?;
         Ok((offer_id, mime, data))
     }
 
@@ -2137,23 +2211,28 @@ impl PeerSession {
         F: FnMut(&[u8]) -> Result<(), TransportError> + Send,
     {
         const RECV_CHUNK_BYTES: usize = 64 * 1024;
-        let mut stream = self
-            .conn
-            .accept_uni()
-            .await
-            .map_err(TransportError::from_connection_error)?;
-        let (offer_id, mime, data_len) = read_bulk_header(&mut stream).await?;
+        // Dropping this future (relay clamp abort, shutdown), an `on_chunk` error, or any read
+        // error sends `STOP_SENDING` with `BULK_POLICY_CANCEL_CODE`.
+        let mut stream = StopOnDropRecv::new(
+            self.conn
+                .accept_uni()
+                .await
+                .map_err(TransportError::from_connection_error)?,
+        );
+        let (offer_id, mime, data_len) = read_bulk_header(stream.stream()).await?;
         let mut buf = vec![0u8; RECV_CHUNK_BYTES.min(data_len)];
         let mut remaining = data_len;
         while remaining > 0 {
             let n = remaining.min(RECV_CHUNK_BYTES);
             stream
+                .stream()
                 .read_exact(&mut buf[..n])
                 .await
-                .map_err(TransportError::from_read_exact_error)?;
+                .map_err(TransportError::from_bulk_read_exact_error)?;
             on_chunk(&buf[..n])?;
             remaining -= n;
         }
+        expect_bulk_eof(&mut stream).await?;
         Ok((offer_id, mime, data_len))
     }
 
@@ -2185,6 +2264,26 @@ enum BulkSource<'a, F> {
     Filled(F),
 }
 
+/// Read the bulk stream's FIN after the declared payload so the receiver never sends a
+/// spurious `STOP_SENDING` and the sender's ACK wait completes cleanly.
+async fn expect_bulk_eof(stream: &mut StopOnDropRecv) -> Result<(), TransportError> {
+    let mut trailing = [0u8; 1];
+    match stream
+        .stream()
+        .read(&mut trailing)
+        .await
+        .map_err(TransportError::from_bulk_read_error)?
+    {
+        None => {
+            stream.complete();
+            Ok(())
+        }
+        Some(_) => Err(TransportError::Config(
+            "clipboard bulk stream carries bytes past its declared length".into(),
+        )),
+    }
+}
+
 /// `[offer_id: u64 LE][mime_len: u32 LE][mime][data_len: u32 LE]`.
 fn encode_bulk_header(
     offer_id: u64,
@@ -2210,7 +2309,7 @@ async fn read_bulk_header(stream: &mut RecvStream) -> Result<(u64, String, usize
     stream
         .read_exact(&mut head)
         .await
-        .map_err(TransportError::from_read_exact_error)?;
+        .map_err(TransportError::from_bulk_read_exact_error)?;
     let mut offer_bytes = [0u8; 8];
     offer_bytes.copy_from_slice(&head[0..8]);
     let mut mime_len_bytes = [0u8; 4];
@@ -2224,14 +2323,14 @@ async fn read_bulk_header(stream: &mut RecvStream) -> Result<(u64, String, usize
     stream
         .read_exact(&mut mime_buf)
         .await
-        .map_err(TransportError::from_read_exact_error)?;
+        .map_err(TransportError::from_bulk_read_exact_error)?;
     let mime = String::from_utf8(mime_buf)
         .map_err(|e| TransportError::Config(format!("invalid clipboard mime utf8: {e}")))?;
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
         .await
-        .map_err(TransportError::from_read_exact_error)?;
+        .map_err(TransportError::from_bulk_read_exact_error)?;
     let data_len = u32::from_le_bytes(len_buf) as usize;
     if data_len > MAX_CLIPBOARD_BYTES {
         return Err(TransportError::Config(
@@ -2814,6 +2913,109 @@ mod tests {
         assert_eq!(mime, "image/png");
         assert_eq!(got, payload);
         sess.close();
+        client.close();
+    }
+
+    /// Blocker 2: dropping a paced bulk send mid-flight resets the stream with
+    /// `BULK_POLICY_CANCEL_CODE` (never `finish()`), so the receiver sees a retryable
+    /// `BulkCancelled` instead of a completed or generic failure.
+    #[tokio::test]
+    async fn dropped_bulk_send_resets_with_policy_cancel_code() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let (accepted, connected) =
+            tokio::join!(server.accept(), client.connect(addr, PathKind::DirectLan));
+        let receiver = accepted.unwrap().unwrap();
+        let sender = connected.unwrap();
+
+        let (first_chunk_tx, first_chunk_rx) = tokio::sync::oneshot::channel::<()>();
+        let rx_task = tokio::spawn(async move {
+            let mut first = Some(first_chunk_tx);
+            let res = receiver
+                .recv_clipboard_bulk_chunks(|_| {
+                    if let Some(tx) = first.take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                })
+                .await;
+            (res, receiver)
+        });
+        // Slow, multi-chunk send: 16 KiB chunks with a 20 ms yield each.
+        let policy = BulkYieldPolicy {
+            max_chunk_bytes: 16 * 1024,
+            ..BulkYieldPolicy::default()
+        };
+        let feed = crate::bulk::BulkPressureFeed::new();
+        feed.update_abr_now(Some(20), true, 0);
+        let mut yielder = PerPathBulkYielder::new(policy).with_pressure_feed(feed);
+        let send = sender.send_clipboard_bulk_stream_paced(
+            9,
+            "application/octet-stream",
+            8 * 1024 * 1024,
+            &mut yielder,
+            |_, buf| buf.fill(0xA5),
+        );
+        tokio::select! {
+            res = send => panic!("8 MiB paced send must still be in flight: {res:?}"),
+            _ = first_chunk_rx => {}
+        }
+        // `send` dropped above: RESET_STREAM(BULK_POLICY_CANCEL_CODE).
+        let (res, receiver) = tokio::time::timeout(Duration::from_secs(5), rx_task)
+            .await
+            .expect("receiver sees the reset")
+            .unwrap();
+        let err = res.expect_err("transfer must not complete after a policy reset");
+        assert!(err.is_bulk_policy_cancelled(), "{err:?}");
+        assert!(!receiver.is_closed(), "only the stream is cancelled");
+        sender.close();
+        client.close();
+    }
+
+    /// Blocker 2: a receiver that abandons a bulk stream sends
+    /// `STOP_SENDING(BULK_POLICY_CANCEL_CODE)` and the sender surfaces `BulkCancelled`.
+    #[tokio::test]
+    async fn dropped_bulk_receive_stops_sender_with_policy_cancel_code() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let (accepted, connected) =
+            tokio::join!(server.accept(), client.connect(addr, PathKind::DirectLan));
+        let receiver = accepted.unwrap().unwrap();
+        let sender = connected.unwrap();
+
+        let rx_task = tokio::spawn(async move {
+            let mut seen = 0usize;
+            let res = receiver
+                .recv_clipboard_bulk_chunks(|chunk| {
+                    seen += chunk.len();
+                    if seen >= 64 * 1024 {
+                        return Err(TransportError::BulkCancelled);
+                    }
+                    Ok(())
+                })
+                .await;
+            (res, receiver)
+        });
+        let mut yielder = PerPathBulkYielder::new(BulkYieldPolicy::disabled());
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            sender.send_clipboard_bulk_stream_paced(
+                11,
+                "application/octet-stream",
+                32 * 1024 * 1024,
+                &mut yielder,
+                |_, buf| buf.fill(0x5A),
+            ),
+        )
+        .await
+        .expect("sender must observe STOP_SENDING")
+        .expect_err("send must not complete after the receiver cancels");
+        assert!(err.is_bulk_policy_cancelled(), "{err:?}");
+        let (res, _receiver) = rx_task.await.unwrap();
+        assert!(res.unwrap_err().is_bulk_policy_cancelled());
+        sender.close();
         client.close();
     }
 

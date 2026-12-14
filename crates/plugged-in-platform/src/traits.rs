@@ -48,26 +48,27 @@ pub trait InputInjector: Send {
     /// so cumulative deltas from an earlier session never cause a phantom jump.
     fn reset_mouse_accumulator(&mut self) {}
 
-    /// Zero-Stuck-Keys safety invariant: release every currently held key and mouse button
-    /// in `key_state` with zero heap allocations.
+    /// Zero-Stuck-Keys safety invariant: release every currently held (or dirty-release) key and
+    /// mouse button in `key_state` with zero heap allocations.
+    ///
+    /// Commits OS injection BEFORE clearing each bit in `key_state`: if any OS release fails,
+    /// that key/button stays held and marked dirty in `key_state` so subsequent retries release it
+    /// once the OS backend recovers.
     fn release_all(&mut self, key_state: &mut ReceiverKeyState) -> Result<(), PlatformError> {
         use plugged_in_protocol::{InputKind, KeyTransition};
-        let mut first_err: Option<PlatformError> = None;
-        key_state.release_all(|tr| {
+        let res = key_state.try_release_all(|tr| {
             let ev = match tr {
-                KeyTransition::KeyUp(hid) => InputEvent::new(0, 0, InputKind::KeyUp, hid as u16, 0, 0),
-                KeyTransition::ButtonUp(btn) => {
-                    InputEvent::new(0, 0, InputKind::MouseButton, btn as u16, 0, 0)
+                KeyTransition::KeyUp(hid) => {
+                    InputEvent::new(0, 0, InputKind::KeyUp, u16::from(hid), 0, 0)
                 }
-                KeyTransition::KeyDown(_) | KeyTransition::ButtonDown(_) => return,
+                KeyTransition::ButtonUp(btn) => {
+                    InputEvent::new(0, 0, InputKind::MouseButton, u16::from(btn), 0, 0)
+                }
+                KeyTransition::KeyDown(_) | KeyTransition::ButtonDown(_) => return Ok(()),
             };
-            if let Err(e) = self.inject(&ev)
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
+            self.inject(&ev)
         });
-        if let Some(e) = first_err {
+        if let Some(e) = res.first_error {
             return Err(e);
         }
         Ok(())

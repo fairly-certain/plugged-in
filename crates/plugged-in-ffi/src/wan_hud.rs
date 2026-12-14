@@ -4,13 +4,14 @@
 //!
 //! Mobile apps run one viewer at a time, so the HUD state is process-global.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use plugged_in_media::now_monotonic_us;
 use plugged_in_protocol::{
     CarrierTier, NetworkPath, RELAYED_LOW_BANDWIDTH_LABEL, RelayFallbackPolicy, StressDirective,
-    StressPreset, is_https_relayed,
+    StressPreset, is_capped_recovery_relayed,
 };
+use plugged_in_session::relay_clamp::is_held_relay_tier;
 use plugged_in_session::{
     FlightBundleInput, StressController, StressSnapshot, TelemetryHub, WaterfallRecorder,
     WaterfallSnapshot, export_flight_recorder_bundle_json,
@@ -35,6 +36,14 @@ pub struct WanHudSnapshot {
 }
 
 /// Process-global viewer HUD state.
+///
+/// The `Relayed · Low-Bandwidth` pill follows ADR-006 §5 through the live session's own
+/// `RelayClampGovernor`: [`backend_link`] reads `PinnedViewerHandle::carrier_tier`, which
+/// already shows a relay tier at once on any relay (`IrohRelay`, `TailscaleDerp`,
+/// `TailscalePeerRelay`, on either leg) and keeps it until `5 s` of continuous direct path.
+/// The HUD keeps **no** hold of its own: a second timer would stack to ~10 s, and per-HUD
+/// state would leak one session's hold into the next. Swapping or dropping the backend
+/// therefore shows the new session's state at once.
 #[derive(Debug)]
 pub struct ViewerWanHud {
     stress: Arc<StressController>,
@@ -77,17 +86,25 @@ impl ViewerWanHud {
         &self.stress
     }
 
-    /// `true` when the link is relayed over HTTPS/TCP and `CappedRecovery`-clamped.
+    /// `true` while the link is `CappedRecovery`-clamped under ADR-006 §5. `tier` is the
+    /// session governor's authoritative (already held) tier, so a relay tier alone keeps the
+    /// pill through the `5 s` direct hold; a relayed raw `path` also shows it at once.
     #[must_use]
     pub fn is_relayed_low_bandwidth(&self, tier: CarrierTier, path: &NetworkPath) -> bool {
-        self.policy == RelayFallbackPolicy::CappedRecovery && is_https_relayed(tier, path)
+        self.link_state(tier, path).1
+    }
+
+    /// Displayed tier and pill state for one authoritative `(tier, path)` reading. Stateless.
+    fn link_state(&self, tier: CarrierTier, path: &NetworkPath) -> (CarrierTier, bool) {
+        let relayed = self.policy == RelayFallbackPolicy::CappedRecovery
+            && (is_held_relay_tier(tier) || is_capped_recovery_relayed(tier, path));
+        (tier.with_capped_recovery(relayed), relayed)
     }
 
     /// Build the HUD snapshot for `(tier, path)`.
     #[must_use]
     pub fn snapshot(&self, tier: CarrierTier, path: NetworkPath) -> WanHudSnapshot {
-        let relayed = self.is_relayed_low_bandwidth(tier, &path);
-        let tier = tier.with_capped_recovery(relayed);
+        let (tier, relayed) = self.link_state(tier, &path);
         WanHudSnapshot {
             carrier_tier: tier,
             carrier_tier_slug: tier.slug(),
@@ -99,7 +116,7 @@ impl ViewerWanHud {
             waterfall: self
                 .waterfall
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .latest(),
         }
     }
@@ -142,7 +159,7 @@ impl ViewerWanHud {
         };
         self.waterfall
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .record(sample)
     }
 
@@ -168,7 +185,7 @@ impl ViewerWanHud {
     #[must_use]
     pub fn export_bundle_json(&self, backend: Option<&ViewerSessionBackend>) -> String {
         let (tier, path) = backend_link(backend);
-        let relayed = self.is_relayed_low_bandwidth(tier, &path);
+        let (shown_tier, _) = self.link_state(tier, &path);
         let events = backend
             .and_then(ViewerSessionBackend::pinned_telemetry)
             .map(|hub: &Arc<TelemetryHub>| {
@@ -179,7 +196,7 @@ impl ViewerWanHud {
         let waterfall = self
             .waterfall
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .to_vec();
         let ts_unix_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -190,7 +207,7 @@ impl ViewerWanHud {
             role: "viewer",
             dial_direction: "viewer_dials_host",
             network_path: path,
-            carrier_tier: tier.with_capped_recovery(relayed),
+            carrier_tier: shown_tier,
             waterfall: &waterfall,
             stress: self.stress.snapshot(),
             trace_events: &events,
@@ -211,7 +228,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hud_snapshot_shows_relayed_pill_only_on_https_relay() {
+    fn hud_snapshot_shows_relayed_pill_on_every_relay() {
         let hud = ViewerWanHud::default();
         let direct = hud.snapshot(CarrierTier::IrohDirect, NetworkPath::DirectLan);
         assert!(!direct.is_relayed_low_bandwidth);
@@ -232,16 +249,92 @@ mod tests {
                 capped_recovery: true
             }
         );
-        let derp = hud.snapshot(
-            CarrierTier::TailscaleRelay,
-            NetworkPath::TailscaleDerp {
-                region: "fra".into(),
-            },
-        );
-        assert!(derp.is_relayed_low_bandwidth);
         let v = serde_json::to_value(&relay).expect("json");
         assert_eq!(v["carrier_tier_slug"], "iroh_relay");
         assert_eq!(v["pill_label"], "Relayed · Low-Bandwidth");
+        for path in [
+            NetworkPath::TailscaleDerp {
+                region: "fra".into(),
+            },
+            NetworkPath::TailscalePeerRelay,
+        ] {
+            let hud = ViewerWanHud::default();
+            let snap = hud.snapshot(CarrierTier::TailscaleRelay, path.clone());
+            assert!(snap.is_relayed_low_bandwidth, "{path:?}");
+            assert_eq!(snap.pill_label, Some(RELAYED_LOW_BANDWIDTH_LABEL));
+        }
+    }
+
+    /// Drive the HUD the way `backend_link` does: from a session governor's held tier.
+    fn hud_from(
+        hud: &ViewerWanHud,
+        g: &plugged_in_session::RelayClampGovernor,
+        path: &NetworkPath,
+    ) -> WanHudSnapshot {
+        hud.snapshot(g.carrier_tier(), path.clone())
+    }
+
+    #[test]
+    fn hud_pill_clears_at_5s_not_10s_from_a_held_session_tier() {
+        use std::time::{Duration, Instant};
+        let hud = ViewerWanHud::default();
+        let g = plugged_in_session::RelayClampGovernor::default();
+        let t0 = Instant::now();
+        let ms = |v| t0 + Duration::from_millis(v);
+        let peer = NetworkPath::TailscalePeerRelay;
+        let direct_path = NetworkPath::TailscaleDirect;
+        g.observe_at(CarrierTier::TailscaleRelay, &peer, ms(0));
+        assert_eq!(
+            hud_from(&hud, &g, &peer).pill_label,
+            Some(RELAYED_LOW_BANDWIDTH_LABEL)
+        );
+        let direct = |t| {
+            g.observe_at(CarrierTier::TailscaleDirect, &direct_path, t);
+            hud_from(&hud, &g, &direct_path)
+        };
+        let held = direct(ms(10));
+        assert!(held.is_relayed_low_bandwidth, "pill must not clear at once");
+        assert_eq!(held.carrier_tier, CarrierTier::TailscaleRelay);
+        assert_eq!(held.network_path, NetworkPath::TailscaleDirect);
+        assert!(direct(ms(5_009)).is_relayed_low_bandwidth, "4.999 s held");
+        let lifted = direct(ms(5_010));
+        assert!(
+            !lifted.is_relayed_low_bandwidth,
+            "clears at 5.0 s, not 10 s"
+        );
+        assert!(lifted.pill_label.is_none());
+        assert_eq!(lifted.carrier_tier, CarrierTier::TailscaleDirect);
+        // Path-only relay (`TailscaleDirect` over peer relay) is held as a relay tier too.
+        g.observe_at(CarrierTier::TailscaleDirect, &peer, ms(6_000));
+        assert!(direct(ms(6_010)).is_relayed_low_bandwidth);
+        assert!(direct(ms(11_009)).is_relayed_low_bandwidth);
+        assert!(!direct(ms(11_010)).is_relayed_low_bandwidth);
+    }
+
+    #[test]
+    fn hud_session_replacement_shows_the_new_session_at_once() {
+        use std::time::Instant;
+        let hud = ViewerWanHud::default();
+        let old = plugged_in_session::RelayClampGovernor::default();
+        old.observe_at(
+            CarrierTier::IrohRelay {
+                capped_recovery: false,
+            },
+            &NetworkPath::Idle,
+            Instant::now(),
+        );
+        assert!(hud_from(&hud, &old, &NetworkPath::Idle).is_relayed_low_bandwidth);
+        // A fresh direct session replaces it: no leaked hold.
+        let new = plugged_in_session::RelayClampGovernor::default();
+        new.observe(CarrierTier::DirectLan, &NetworkPath::DirectLan);
+        let snap = hud_from(&hud, &new, &NetworkPath::DirectLan);
+        assert!(!snap.is_relayed_low_bandwidth);
+        assert_eq!(snap.carrier_tier, CarrierTier::DirectLan);
+        // No live session at all.
+        let mut probe = ProbeStatsSnapshot::default();
+        hud.decorate(&mut probe, None);
+        assert!(!probe.is_relayed_low_bandwidth);
+        assert!(!hud.is_relayed_low_bandwidth(CarrierTier::DirectLan, &NetworkPath::DirectLan));
     }
 
     #[test]

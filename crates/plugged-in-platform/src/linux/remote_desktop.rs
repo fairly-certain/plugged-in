@@ -8,17 +8,17 @@
 
 use std::os::unix::net::UnixStream;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 
-use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use ashpd::desktop::remote_desktop::{
     ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions,
 };
+use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use futures_util::StreamExt;
-use plugged_in_protocol::{
-    DisplayRect, DisplayTopology, InputEvent, InputKind, MouseAccumulator,
-};
+use plugged_in_protocol::{DisplayRect, DisplayTopology, InputEvent, InputKind, MouseAccumulator};
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent};
 
@@ -27,6 +27,17 @@ use crate::now_monotonic_us;
 use crate::traits::{InputInjector, PlatformError};
 
 const REMOTE_DESKTOP_TOKEN_FILE: &str = "remote_desktop_token.txt";
+/// Bounded wait for synchronous EIS submission + flush acknowledgement on discrete key/button/release
+/// events so OS-before-logical state never commits a release that failed to reach the compositor.
+const EIS_DISCRETE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(80);
+
+#[inline]
+fn is_discrete_eis_event(kind: InputKind) -> bool {
+    matches!(
+        kind,
+        InputKind::KeyDown | InputKind::KeyUp | InputKind::MouseButton | InputKind::ReleaseAll
+    )
+}
 
 /// Returns `true` if a persisted `RemoteDesktop` portal restore token exists on disk
 /// (so headless/SSH startup can attach silently without blocking on a GNOME confirmation dialog).
@@ -136,7 +147,11 @@ fn parse_mutter_logical_monitors(gdbus_out: &str) -> Option<Vec<DisplayRect>> {
 }
 
 enum EisCmd {
-    Event(InputEvent),
+    Event {
+        event: InputEvent,
+        ack: Option<SyncSender<Result<(), PlatformError>>>,
+        cancelled: Option<Arc<AtomicBool>>,
+    },
     WarpNorm(f64, f64),
     ResetAcc,
     Shutdown,
@@ -144,7 +159,7 @@ enum EisCmd {
 
 /// Compositor-native Wayland input injector using `RemoteDesktop.ConnectToEIS` (`reis`).
 pub struct LinuxRemoteDesktopInjector {
-    tx: SyncSender<EisCmd>,
+    tx: Option<SyncSender<EisCmd>>,
     topology: DisplayTopology,
     handle: Option<JoinHandle<()>>,
 }
@@ -179,7 +194,7 @@ impl LinuxRemoteDesktopInjector {
             })??;
 
         Ok(Self {
-            tx: cmd_tx,
+            tx: Some(cmd_tx),
             topology,
             handle: Some(handle),
         })
@@ -193,7 +208,12 @@ impl LinuxRemoteDesktopInjector {
 
 impl Drop for LinuxRemoteDesktopInjector {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(EisCmd::Shutdown);
+        // Drop the sender BEFORE joining the worker so even a full command queue signals
+        // `TryRecvError::Disconnected` instead of hanging teardown indefinitely.
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(EisCmd::Shutdown);
+            drop(tx);
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -202,17 +222,78 @@ impl Drop for LinuxRemoteDesktopInjector {
 
 impl InputInjector for LinuxRemoteDesktopInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<(), PlatformError> {
-        let _ = self.tx.try_send(EisCmd::Event(*event));
-        Ok(())
+        let Some(ref tx) = self.tx else {
+            return Err(PlatformError::Unavailable(
+                "EIS injector already shut down".into(),
+            ));
+        };
+        if is_discrete_eis_event(event.kind) {
+            let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(), PlatformError>>(1);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            tx.try_send(EisCmd::Event {
+                event: *event,
+                ack: Some(ack_tx),
+                cancelled: Some(Arc::clone(&cancelled)),
+            })
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => {
+                    PlatformError::Unavailable("EIS injector command queue full".into())
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    PlatformError::Unavailable("EIS injector worker disconnected".into())
+                }
+            })?;
+            return match ack_rx.recv_timeout(EIS_DISCRETE_ACK_TIMEOUT) {
+                Ok(res) => res,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Cancel any queued discrete press so a late worker drain cannot inject an
+                    // untracked key/button after we returned Err.
+                    cancelled.store(true, Ordering::Release);
+                    Err(PlatformError::Unavailable(
+                        "EIS injector timed out awaiting discrete event flush ack".into(),
+                    ))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(PlatformError::Unavailable(
+                    "EIS injector worker disconnected before discrete event ack".into(),
+                )),
+            };
+        }
+        tx.try_send(EisCmd::Event {
+            event: *event,
+            ack: None,
+            cancelled: None,
+        })
+        .map_err(|err| match err {
+            mpsc::TrySendError::Full(_) => {
+                PlatformError::Unavailable("EIS injector command queue full".into())
+            }
+            mpsc::TrySendError::Disconnected(_) => {
+                PlatformError::Unavailable("EIS injector worker disconnected".into())
+            }
+        })
     }
 
     fn warp_normalized(&mut self, norm_x: f64, norm_y: f64) -> Result<(), PlatformError> {
-        let _ = self.tx.try_send(EisCmd::WarpNorm(norm_x, norm_y));
-        Ok(())
+        let Some(ref tx) = self.tx else {
+            return Err(PlatformError::Unavailable(
+                "EIS injector already shut down".into(),
+            ));
+        };
+        tx.try_send(EisCmd::WarpNorm(norm_x, norm_y))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => {
+                    PlatformError::Unavailable("EIS injector command queue full".into())
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    PlatformError::Unavailable("EIS injector worker disconnected".into())
+                }
+            })
     }
 
     fn reset_mouse_accumulator(&mut self) {
-        let _ = self.tx.try_send(EisCmd::ResetAcc);
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(EisCmd::ResetAcc);
+        }
     }
 }
 
@@ -295,7 +376,12 @@ async fn run_eis_injector_loop(
 
         // Drain incoming commands from the engine thread.
         let mut did_work = false;
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        loop {
+            let cmd = match cmd_rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            };
             did_work = true;
             match cmd {
                 EisCmd::Shutdown => return Ok(()),
@@ -304,88 +390,142 @@ async fn run_eis_injector_loop(
                     if let Some(ref dev) = abs_dev
                         && let Some(ptr_abs) = dev.interface::<ei::PointerAbsolute>()
                     {
-                        let x = reg_x as f32 + (nx.clamp(0.0, 1.0) as f32) * (reg_w.saturating_sub(1) as f32);
-                        let y = reg_y as f32 + (ny.clamp(0.0, 1.0) as f32) * (reg_h.saturating_sub(1) as f32);
+                        let x = reg_x as f32
+                            + (nx.clamp(0.0, 1.0) as f32) * (reg_w.saturating_sub(1) as f32);
+                        let y = reg_y as f32
+                            + (ny.clamp(0.0, 1.0) as f32) * (reg_h.saturating_sub(1) as f32);
                         ptr_abs.motion_absolute(x, y);
                         dev.device().frame(conn.serial(), now_monotonic_us());
                         let _ = conn.flush();
                     }
                 }
-                EisCmd::Event(ev) => match ev.kind {
-                    InputKind::MouseAbs => {
-                        if let Some(ref dev) = abs_dev
-                            && let Some(ptr_abs) = dev.interface::<ei::PointerAbsolute>()
-                        {
-                            let nx = (ev.val_a as f32 / 65_535.0).clamp(0.0, 1.0);
-                            let ny = (ev.val_b as f32 / 65_535.0).clamp(0.0, 1.0);
-                            let x = reg_x as f32 + nx * (reg_w.saturating_sub(1) as f32);
-                            let y = reg_y as f32 + ny * (reg_h.saturating_sub(1) as f32);
-                            ptr_abs.motion_absolute(x, y);
-                            dev.device().frame(conn.serial(), now_monotonic_us());
-                            let _ = conn.flush();
+                EisCmd::Event {
+                    event: ev,
+                    ack,
+                    cancelled,
+                } => {
+                    let is_press = matches!(ev.kind, InputKind::KeyDown)
+                        || (ev.kind == InputKind::MouseButton && ev.val_a != 0);
+                    let res = if is_press
+                        && cancelled
+                            .as_ref()
+                            .is_some_and(|c| c.load(Ordering::Acquire))
+                    {
+                        Err(PlatformError::Unavailable(
+                            "EIS discrete press cancelled after ack timeout".into(),
+                        ))
+                    } else {
+                        match ev.kind {
+                            InputKind::MouseAbs => {
+                                if let Some(ref dev) = abs_dev
+                                    && let Some(ptr_abs) = dev.interface::<ei::PointerAbsolute>()
+                                {
+                                    let nx = (ev.val_a as f32 / 65_535.0).clamp(0.0, 1.0);
+                                    let ny = (ev.val_b as f32 / 65_535.0).clamp(0.0, 1.0);
+                                    let x = reg_x as f32 + nx * (reg_w.saturating_sub(1) as f32);
+                                    let y = reg_y as f32 + ny * (reg_h.saturating_sub(1) as f32);
+                                    ptr_abs.motion_absolute(x, y);
+                                    dev.device().frame(conn.serial(), now_monotonic_us());
+                                    let _ = conn.flush();
+                                }
+                                Ok(())
+                            }
+                            InputKind::MouseAccum => {
+                                if let Some((dx, dy)) =
+                                    mouse_acc.apply_remote(ev.seq, ev.val_a, ev.val_b)
+                                    && let Some(ref dev) = rel_dev
+                                    && let Some(ptr) = dev.interface::<ei::Pointer>()
+                                {
+                                    ptr.motion_relative(dx as f32, dy as f32);
+                                    dev.device().frame(conn.serial(), now_monotonic_us());
+                                    let _ = conn.flush();
+                                }
+                                Ok(())
+                            }
+                            InputKind::MouseButton => {
+                                if let Some(ref dev) = btn_dev
+                                    && let Some(btn) = dev.interface::<ei::Button>()
+                                {
+                                    let evdev_btn = 0x110u32 + (ev.code as u32);
+                                    let state = if ev.val_a != 0 {
+                                        ei::button::ButtonState::Press
+                                    } else {
+                                        ei::button::ButtonState::Released
+                                    };
+                                    btn.button(evdev_btn, state);
+                                    dev.device().frame(conn.serial(), now_monotonic_us());
+                                    conn.flush().map_err(|e| {
+                                        PlatformError::Unavailable(format!(
+                                            "EIS mouse button flush failed: {e}"
+                                        ))
+                                    })
+                                } else {
+                                    Err(PlatformError::Unavailable(
+                                        "EIS seat has no button interface".into(),
+                                    ))
+                                }
+                            }
+                            InputKind::KeyDown | InputKind::KeyUp => {
+                                let mapped = policy.map_hid(ev.code as u8);
+                                if let Some(evdev) = hid_to_evdev(mapped) {
+                                    if let Some(ref dev) = kbd_dev
+                                        && let Some(kbd) = dev.interface::<ei::Keyboard>()
+                                    {
+                                        let state = if ev.kind == InputKind::KeyDown {
+                                            ei::keyboard::KeyState::Press
+                                        } else {
+                                            ei::keyboard::KeyState::Released
+                                        };
+                                        kbd.key(evdev as u32, state);
+                                        dev.device().frame(conn.serial(), now_monotonic_us());
+                                        conn.flush().map_err(|e| {
+                                            PlatformError::Unavailable(format!(
+                                                "EIS keyboard flush failed: {e}"
+                                            ))
+                                        })
+                                    } else {
+                                        Err(PlatformError::Unavailable(
+                                            "EIS seat has no keyboard interface".into(),
+                                        ))
+                                    }
+                                } else {
+                                    Err(PlatformError::Unavailable(format!(
+                                        "EIS key has no Linux evdev mapping for HID {mapped:#04x}"
+                                    )))
+                                }
+                            }
+                            InputKind::ReleaseAll => conn.flush().map_err(|e| {
+                                PlatformError::Unavailable(format!(
+                                    "EIS release_all flush failed: {e}"
+                                ))
+                            }),
+                            InputKind::ScrollContinuous => {
+                                if let Some(ref dev) = scroll_dev
+                                    && let Some(scr) = dev.interface::<ei::Scroll>()
+                                {
+                                    scr.scroll(ev.val_a as f32 / 256.0, -(ev.val_b as f32) / 256.0);
+                                    dev.device().frame(conn.serial(), now_monotonic_us());
+                                    let _ = conn.flush();
+                                }
+                                Ok(())
+                            }
+                            InputKind::ScrollDiscrete => {
+                                if let Some(ref dev) = scroll_dev
+                                    && let Some(scr) = dev.interface::<ei::Scroll>()
+                                {
+                                    scr.scroll_discrete(ev.val_a, -ev.val_b);
+                                    dev.device().frame(conn.serial(), now_monotonic_us());
+                                    let _ = conn.flush();
+                                }
+                                Ok(())
+                            }
+                            _ => Ok(()),
                         }
+                    };
+                    if let Some(reply) = ack {
+                        let _ = reply.send(res);
                     }
-                    InputKind::MouseAccum => {
-                        if let Some((dx, dy)) = mouse_acc.apply_remote(ev.seq, ev.val_a, ev.val_b)
-                            && let Some(ref dev) = rel_dev
-                            && let Some(ptr) = dev.interface::<ei::Pointer>()
-                        {
-                            ptr.motion_relative(dx as f32, dy as f32);
-                            dev.device().frame(conn.serial(), now_monotonic_us());
-                            let _ = conn.flush();
-                        }
-                    }
-                    InputKind::MouseButton => {
-                        if let Some(ref dev) = btn_dev
-                            && let Some(btn) = dev.interface::<ei::Button>()
-                        {
-                            let evdev_btn = 0x110u32 + (ev.code as u32);
-                            let state = if ev.val_a != 0 {
-                                ei::button::ButtonState::Press
-                            } else {
-                                ei::button::ButtonState::Released
-                            };
-                            btn.button(evdev_btn, state);
-                            dev.device().frame(conn.serial(), now_monotonic_us());
-                            let _ = conn.flush();
-                        }
-                    }
-                    InputKind::KeyDown | InputKind::KeyUp => {
-                        let mapped = policy.map_hid(ev.code as u8);
-                        if let Some(evdev) = hid_to_evdev(mapped)
-                            && let Some(ref dev) = kbd_dev
-                            && let Some(kbd) = dev.interface::<ei::Keyboard>()
-                        {
-                            let state = if ev.kind == InputKind::KeyDown {
-                                ei::keyboard::KeyState::Press
-                            } else {
-                                ei::keyboard::KeyState::Released
-                            };
-                            kbd.key(evdev as u32, state);
-                            dev.device().frame(conn.serial(), now_monotonic_us());
-                            let _ = conn.flush();
-                        }
-                    }
-                    InputKind::ScrollContinuous => {
-                        if let Some(ref dev) = scroll_dev
-                            && let Some(scr) = dev.interface::<ei::Scroll>()
-                        {
-                            scr.scroll(ev.val_a as f32 / 256.0, -(ev.val_b as f32) / 256.0);
-                            dev.device().frame(conn.serial(), now_monotonic_us());
-                            let _ = conn.flush();
-                        }
-                    }
-                    InputKind::ScrollDiscrete => {
-                        if let Some(ref dev) = scroll_dev
-                            && let Some(scr) = dev.interface::<ei::Scroll>()
-                        {
-                            scr.scroll_discrete(ev.val_a, -ev.val_b);
-                            dev.device().frame(conn.serial(), now_monotonic_us());
-                            let _ = conn.flush();
-                        }
-                    }
-                    _ => {}
-                },
+                }
             }
         }
         if !did_work {
@@ -418,7 +558,9 @@ async fn setup_eis_sender() -> Result<EisSetupTuple, PlatformError> {
     let session = portal
         .create_session(CreateSessionOptions::default())
         .await
-        .map_err(|e| PlatformError::PermissionDenied(format!("RemoteDesktop create_session: {e}")))?;
+        .map_err(|e| {
+            PlatformError::PermissionDenied(format!("RemoteDesktop create_session: {e}"))
+        })?;
 
     let existing_token = crate::portal_token::read_token(REMOTE_DESKTOP_TOKEN_FILE);
 
@@ -438,7 +580,9 @@ async fn setup_eis_sender() -> Result<EisSetupTuple, PlatformError> {
         .await
         .map_err(|e| PlatformError::PermissionDenied(format!("RemoteDesktop start: {e}")))?
         .response()
-        .map_err(|e| PlatformError::PermissionDenied(format!("RemoteDesktop start response: {e}")))?;
+        .map_err(|e| {
+            PlatformError::PermissionDenied(format!("RemoteDesktop start response: {e}"))
+        })?;
 
     if let Some(new_tok) = started.restore_token() {
         crate::portal_token::write_token(REMOTE_DESKTOP_TOKEN_FILE, new_tok);
@@ -538,4 +682,181 @@ async fn setup_eis_sender() -> Result<EisSetupTuple, PlatformError> {
         region_bounds,
         session,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugged_in_protocol::{KeyTransition, ReceiverKeyState, hid::KEY_A};
+
+    #[test]
+    fn eis_discrete_release_flush_failure_returns_err_and_keeps_key_dirty_for_retry() {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EisCmd>(16);
+        let worker = thread::spawn(move || {
+            let mut key_up_attempts = 0u32;
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    EisCmd::Shutdown => break,
+                    EisCmd::Event {
+                        event,
+                        ack,
+                        cancelled: _,
+                    } => match event.kind {
+                        InputKind::MouseAbs | InputKind::MouseAccum => {
+                            assert!(
+                                ack.is_none(),
+                                "high-rate pointer motion must stay non-blocking without ack"
+                            );
+                        }
+                        InputKind::KeyDown => {
+                            let reply = ack.expect("KeyDown must request synchronous ack");
+                            let _ = reply.send(Ok(()));
+                        }
+                        InputKind::KeyUp => {
+                            let reply = ack.expect("KeyUp must request synchronous ack");
+                            key_up_attempts += 1;
+                            if key_up_attempts == 1 {
+                                let _ = reply.send(Err(PlatformError::Unavailable(
+                                    "simulated EIS flush EPIPE".into(),
+                                )));
+                            } else {
+                                let _ = reply.send(Ok(()));
+                            }
+                        }
+                        InputKind::ReleaseAll => {
+                            let reply = ack.expect("ReleaseAll must request synchronous ack");
+                            let _ = reply.send(Err(PlatformError::Unavailable(
+                                "simulated EIS release_all flush failure".into(),
+                            )));
+                        }
+                        _ => {
+                            if let Some(reply) = ack {
+                                let _ = reply.send(Ok(()));
+                            }
+                        }
+                    },
+                    EisCmd::WarpNorm(_, _) | EisCmd::ResetAcc => {}
+                }
+            }
+        });
+
+        let mut injector = LinuxRemoteDesktopInjector {
+            tx: Some(cmd_tx),
+            topology: DisplayTopology {
+                generation: 1,
+                displays: Vec::new(),
+            },
+            handle: Some(worker),
+        };
+        let mut key_state = ReceiverKeyState::new();
+
+        // Pointer motion remains non-blocking.
+        let motion = InputEvent::new(1, 100, InputKind::MouseAbs, 0, 32_768, 32_768);
+        assert!(injector.inject(&motion).is_ok());
+
+        // Discrete KeyDown waits for ack and commits logically on Ok.
+        let down = InputEvent::new(2, 200, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
+        assert!(
+            key_state
+                .try_key_down(KEY_A, 200, |_| injector.inject(&down))
+                .expect("acked KeyDown succeeds")
+                .is_some()
+        );
+        assert!(key_state.pressed_keys().contains(KEY_A));
+
+        // Discrete KeyUp whose EIS flush fails returns Err and leaves KEY_A held + dirty for retry.
+        let up = InputEvent::new(3, 300, InputKind::KeyUp, u16::from(KEY_A), 0, 0);
+        assert!(
+            key_state
+                .try_key_up(KEY_A, 300, |_| injector.inject(&up))
+                .is_err(),
+            "failed EIS worker flush must propagate Err from inject()"
+        );
+        assert!(key_state.pressed_keys().contains(KEY_A));
+        assert!(key_state.dirty_release_keys().contains(KEY_A));
+
+        // ReleaseAll also waits for ack and propagates flush failure.
+        let rel_all = InputEvent::new(0, 350, InputKind::ReleaseAll, 0, 0, 0);
+        assert!(injector.inject(&rel_all).is_err());
+
+        // Subsequent dirty retry succeeds once EIS flush recovers.
+        let retry = key_state.retry_dirty_releases(|tr| match tr {
+            KeyTransition::KeyUp(k) => injector.inject(&InputEvent::new(
+                0,
+                400,
+                InputKind::KeyUp,
+                u16::from(k),
+                0,
+                0,
+            )),
+            other => panic!("unexpected transition: {other:?}"),
+        });
+        assert_eq!(retry.released, 1);
+        assert!(retry.first_error.is_none());
+        assert!(!key_state.has_held_inputs());
+        assert!(!key_state.has_dirty_releases());
+    }
+
+    #[test]
+    fn eis_discrete_event_returns_err_when_worker_disconnects_before_ack() {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EisCmd>(4);
+        let worker = thread::spawn(move || {
+            // Read the command and exit without replying (simulates EIS disconnect mid-flight).
+            let _ = cmd_rx.recv();
+        });
+        let mut injector = LinuxRemoteDesktopInjector {
+            tx: Some(cmd_tx),
+            topology: DisplayTopology {
+                generation: 1,
+                displays: Vec::new(),
+            },
+            handle: Some(worker),
+        };
+        let up = InputEvent::new(1, 100, InputKind::KeyUp, u16::from(KEY_A), 0, 0);
+        assert!(
+            injector.inject(&up).is_err(),
+            "disconnected EIS worker must return Err for discrete event"
+        );
+    }
+
+    #[test]
+    fn eis_ack_timeout_cancels_queued_press_and_full_queue_drop_exits_cleanly() {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EisCmd>(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let worker_saw_cancelled = Arc::new(AtomicBool::new(false));
+        let saw_clone = Arc::clone(&worker_saw_cancelled);
+        let worker = thread::spawn(move || {
+            let _ = release_rx.recv();
+            while let Ok(cmd) = cmd_rx.recv() {
+                if let EisCmd::Event {
+                    event, cancelled, ..
+                } = cmd
+                    && event.kind == InputKind::KeyDown
+                    && cancelled
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire))
+                {
+                    saw_clone.store(true, Ordering::Release);
+                }
+            }
+        });
+        let mut injector = LinuxRemoteDesktopInjector {
+            tx: Some(cmd_tx),
+            topology: DisplayTopology {
+                generation: 1,
+                displays: Vec::new(),
+            },
+            handle: Some(worker),
+        };
+        let down = InputEvent::new(1, 100, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
+        // Queue holds `down` while worker is paused -> times out after 80 ms and sets cancelled.
+        assert!(injector.inject(&down).is_err());
+        // Release worker and drop injector while queue is full -> Drop closes sender so join finishes.
+        let _ = release_tx.send(());
+        drop(injector);
+        assert!(
+            worker_saw_cancelled.load(Ordering::Acquire),
+            "timed-out EIS discrete press must be marked cancelled so worker never injects untracked key"
+        );
+    }
 }

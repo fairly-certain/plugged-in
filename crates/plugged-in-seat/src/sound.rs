@@ -1,4 +1,4 @@
-//! A local one-shot permission window owns the host end of a single share.
+//! A one-shot local approval or an owner-pinned peer and output authorise a share.
 //! No network message can open the window, select an output or renew consent.
 use plugged_in_platform::{SeatAuthPolicy, verify_unix_peer_with_policy};
 use plugged_in_session::{
@@ -149,14 +149,122 @@ async fn selected_output(socket: &mut UnixStream) -> Option<String> {
     let mut reader = BufReader::new(socket.take(264));
     reader.read_line(&mut name).await.ok()?;
     let sink = name.strip_prefix("SOUND1 ")?.strip_suffix('\n')?;
-    (reader.buffer().is_empty()
-        && !sink.is_empty()
+    (reader.buffer().is_empty() && valid_sink(sink)).then(|| sink.to_owned())
+}
+
+fn valid_sink(sink: &str) -> bool {
+    !sink.is_empty()
         && sink.len() <= 255
         && !sink.starts_with('-')
         && sink
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)))
-    .then(|| sink.to_owned())
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
+// Only use this after verify_unix_peer_with_policy. Require the active
+// installation as well as the release path allowlist (old builds can linger).
+pub(super) fn installed_daemon(policy: &SeatAuthPolicy, exe: Option<&Path>) -> bool {
+    let Some(exe) = exe else { return false };
+    policy.enforces_client_allowlist()
+        && exe.file_name().is_some_and(|name| name == "swd")
+        && std::env::var_os("HOME").is_some_and(|home| {
+            fs::canonicalize(PathBuf::from(home).join(".local/bin/swd"))
+                .is_ok_and(|active| active == exe)
+        })
+}
+
+// ~/.config/plugged-in/trusted-sound (0600 in a private directory):
+// one line "dmn_<ULID> <PipeWire sink name>\n". Never follow the default
+// output or let a network request choose a device. Pin the open inode so
+// unlink + recreate cannot silently extend permission for this session.
+struct TrustedOutput {
+    path: PathBuf,
+    file: fs::File,
+    original: Metadata,
+    sink: String,
+}
+
+impl TrustedOutput {
+    fn for_peer(peer: &str) -> Option<Self> {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        Self::load(home.join(".config/plugged-in/trusted-sound"), peer)
+    }
+
+    fn load(path: PathBuf, peer: &str) -> Option<Self> {
+        let id = peer.strip_prefix("dmn_")?;
+        if id.len() != 26
+            || !id
+                .bytes()
+                .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+        {
+            return None;
+        }
+        let uid = private_dir(path.parent()?)?;
+        let original = path.symlink_metadata().ok()?;
+        if !original.is_file()
+            || original.uid() != uid
+            || original.mode() & 0o7777 != 0o600
+            || original.nlink() != 1
+            || original.len() > 287
+        {
+            return None;
+        }
+        let file = fs::File::open(&path).ok()?;
+        let opened = file.metadata().ok()?;
+        if opened.dev() != original.dev() || opened.ino() != original.ino() {
+            return None;
+        }
+        let mut line = String::new();
+        std::io::Read::read_to_string(&mut std::io::Read::take(&file, 288), &mut line).ok()?;
+        let (expected, sink) = line.strip_suffix('\n')?.split_once(' ')?;
+        if expected != peer || !valid_sink(sink) {
+            return None;
+        }
+        let output = Self {
+            path,
+            file,
+            original,
+            sink: sink.to_owned(),
+        };
+        output.current().then_some(output)
+    }
+
+    fn current(&self) -> bool {
+        let original = &self.original;
+        self.path.parent().and_then(private_dir) == Some(original.uid())
+            && self.file.metadata().is_ok_and(|m| m.nlink() == 1)
+            && self.path.symlink_metadata().is_ok_and(|m| {
+                m.dev() == original.dev()
+                    && m.ino() == original.ino()
+                    && m.ctime() == original.ctime()
+                    && m.ctime_nsec() == original.ctime_nsec()
+                    && m.mode() == original.mode()
+                    && m.uid() == original.uid()
+            })
+    }
+
+    async fn hold(self, source: AudioSource, binding: &str) {
+        if !self.current() || !source.authorise() {
+            return;
+        }
+        // Only a live viewer request for this track can start capture.
+        while !source.requested() {
+            if source.revoked() || !self.current() {
+                return;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        if !self.current() {
+            return;
+        }
+        let Ok(capture) = linux_audio::start(source, desktop_track(binding), self.sink.clone())
+        else {
+            return;
+        };
+        while !capture.is_finished() && self.current() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 async fn hold(mut socket: UnixStream, sink: String, source: AudioSource, binding: &str) {
@@ -220,6 +328,7 @@ pub(super) async fn run(
     binding: &str,
     session: &str,
     policy: &SeatAuthPolicy,
+    authenticated_peer: Option<&str>,
 ) -> Result<(), String> {
     if cfg.source != HostSourceMode::Display
         || cfg.media_session.as_quinn().is_none()
@@ -248,6 +357,10 @@ pub(super) async fn run(
                 approval
             }
             _ => {
+                if let Some(output) = authenticated_peer.and_then(TrustedOutput::for_peer) {
+                    drop(live);
+                    return output.hold(source, binding).await;
+                }
                 let Some(listener) = live else { return };
                 let Some(approval) = listener.wait(hello.as_bytes(), policy).await else {
                     return;
@@ -314,6 +427,95 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    const PEER: &str = "dmn_01JBQB3C4D5E6F7G8H9J0K1M2N";
+
+    fn config(dir: &Runtime) -> PathBuf {
+        let path = dir.0.join("trusted-sound");
+        fs::write(&path, format!("{PEER} alsa_output.test-1\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    #[test]
+    fn only_a_release_daemon_can_attest_a_peer() {
+        let release = SeatAuthPolicy::Release {
+            team_id: String::new(),
+        };
+        assert!(!installed_daemon(&release, None));
+        assert!(!installed_daemon(
+            &release,
+            Some(Path::new("/tmp/plugged-in-desktop"))
+        ));
+        assert!(!installed_daemon(
+            &SeatAuthPolicy::DevSameUid,
+            Some(Path::new("/tmp/swd"))
+        ));
+    }
+
+    #[test]
+    fn exact_peer_and_single_pinned_output_only() {
+        let dir = Runtime::new("pins");
+        let path = config(&dir);
+        assert_eq!(
+            TrustedOutput::load(path.clone(), PEER).unwrap().sink,
+            "alsa_output.test-1"
+        );
+        assert!(TrustedOutput::load(path.clone(), "dmn_01JBQB3C4D5E6F7G8H9J0K1M2P").is_none());
+        for peer in ["*", "my-mac", "dmn_", ""] {
+            fs::write(&path, format!("{peer} speaker\n")).unwrap();
+            assert!(TrustedOutput::load(path.clone(), peer).is_none());
+        }
+        for sink in [
+            "",
+            "*",
+            "-a",
+            "foo bar",
+            "foo\npeer output",
+            "foo\0",
+            "@DEFAULT_SINK@",
+        ] {
+            fs::write(&path, format!("{PEER} {sink}\n")).unwrap();
+            assert!(TrustedOutput::load(path.clone(), PEER).is_none());
+        }
+    }
+
+    #[test]
+    fn replacement_and_permission_changes_revoke_trust() {
+        let dir = Runtime::new("revocation");
+        let path = config(&dir);
+        let first = TrustedOutput::load(path.clone(), PEER).unwrap();
+        fs::remove_file(&path).unwrap();
+        config(&dir);
+        assert!(!first.current());
+        let next = TrustedOutput::load(path.clone(), PEER).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!next.current());
+        assert!(TrustedOutput::load(path.clone(), PEER).is_none());
+        config(&dir);
+        let link = dir.0.join("alias");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(TrustedOutput::load(link, PEER).is_none());
+        fs::hard_link(&path, dir.0.join("hard")).unwrap();
+        assert!(TrustedOutput::load(path, PEER).is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_peer_waits_for_request_and_honours_removal() {
+        let dir = Runtime::new("idle");
+        let path = config(&dir);
+        let output = TrustedOutput::load(path.clone(), PEER).unwrap();
+        let (source, _grant) = AudioSource::pending(desktop_track("test"));
+        let hold = output.hold(source, "test");
+        tokio::pin!(hold);
+        tokio::select! {
+            biased;
+            () = &mut hold => panic!("idle approval must wait for the viewer"),
+            () = tokio::task::yield_now() => {}
+        }
+        fs::remove_file(&path).unwrap();
+        timeout(Duration::from_secs(2), hold).await.unwrap();
     }
 
     #[tokio::test]

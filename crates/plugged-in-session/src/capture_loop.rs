@@ -2,24 +2,256 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::{Duration, Instant};
 
+use crate::host_streamer::HostCursor;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::{
     ColorMatrix, MediaError, PixelFormat, clamp_negotiated_video_mode, now_monotonic_us,
 };
 use plugged_in_media::{EncodedFrame, ReceiverVideoCapability, VideoModeRequest};
-use crate::host_streamer::HostCursor;
 
 use crate::config::{HostSourceMode, ScreenShareHost};
 use crate::recovery::GenerationFencedAbrGate;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::telemetry;
 use crate::telemetry_hub::TelemetryHub;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use plugged_in_media::decoder::CodecHealBudget;
+
+/// Validate before publishing a generation. The legacy sender keeps its negotiated
+/// wire epoch and monotonically increasing frame IDs across local codec changes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn check_encoded(
+    budget: &mut CodecHealBudget,
+    result: Result<EncodedFrame, MediaError>,
+) -> Result<EncodedFrame, MediaError> {
+    let frame = result?;
+    if !budget.accepts(&frame) {
+        return Err(MediaError::Unavailable(
+            "replacement encoder omitted IDR or VPS/SPS/PPS".into(),
+        ));
+    }
+    budget.accepted();
+    Ok(frame)
+}
+
+/// Keep native drops and both constructor attempts under one deadline. A late
+/// result stays on the registered worker when the receiver has gone away.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn bounded_rebuild<T: Send + 'static>(
+    budget: &mut CodecHealBudget,
+    cause: MediaError,
+    stop: &Arc<AtomicBool>,
+    global: Option<&Arc<AtomicBool>>,
+    mut build: impl FnMut(&dyn Fn() -> bool) -> Result<Option<T>, MediaError> + Send + 'static,
+) -> Result<Option<T>, String> {
+    let stopped =
+        || stop.load(Ordering::Acquire) || global.is_some_and(|g| g.load(Ordering::Acquire));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::clone(&cancelled);
+    let worker_stop = Arc::clone(stop);
+    let worker_global = global.cloned();
+    let mut window = std::mem::take(budget);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let detail = cause.to_string();
+    let outcome = plugged_in_media::bounded_native::run_bounded_teardown(
+        "codec-recovery",
+        Duration::from_millis(800),
+        move || {
+            let stopped = || {
+                worker_stop.load(Ordering::Acquire)
+                    || worker_global
+                        .as_ref()
+                        .is_some_and(|g| g.load(Ordering::Acquire))
+                    || cancelled.load(Ordering::Acquire)
+            };
+            let mut error = cause;
+            for attempt in 0..2 {
+                if stopped() {
+                    return;
+                }
+                if let Err(message) = window.reserve(Instant::now(), &error) {
+                    let _ = tx.send((window, Err(message)));
+                    return;
+                }
+                let result = build(&stopped);
+                if stopped() {
+                    return;
+                }
+                match result {
+                    Err(e) if attempt == 0 => error = e,
+                    result => {
+                        let _ = tx.send((
+                            window,
+                            result.map_err(|e| {
+                                format!("codec recreation failed twice after {error}: {e}")
+                            }),
+                        ));
+                        return;
+                    }
+                }
+            }
+        },
+    );
+    cancel.store(true, Ordering::Release);
+    if stopped() {
+        return Ok(None);
+    }
+    if outcome == plugged_in_media::TeardownOutcome::Abandoned {
+        return Err(format!("encoder recovery timed out after {detail}"));
+    }
+    let (window, result) = rx
+        .try_recv()
+        .map_err(|_| format!("recovery worker exited after {detail}"))?;
+    *budget = window;
+    result
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn rebuild_mac(
+    budget: &mut CodecHealBudget,
+    mut cause: MediaError,
+    old: plugged_in_media::macos::MacHevcEncoder,
+    capture: &mut Option<plugged_in_media::macos::MacScreenCapturer>,
+    config: plugged_in_media::EncoderConfig,
+    stop: &Arc<AtomicBool>,
+    global: Option<&Arc<AtomicBool>>,
+) -> Result<Option<plugged_in_media::macos::MacHevcEncoder>, String> {
+    use plugged_in_media::macos::{MacHevcEncoder, MacScreenCapturer};
+    let mut restart = None;
+    if let Some(cap) = capture.as_ref()
+        && let Some(stop) = cap.stop_cause()
+    {
+        cause = stop;
+        restart = Some(cap.config());
+    }
+    let mut old = Some(old);
+    let mut cap = capture.take();
+    let result = bounded_rebuild(budget, cause, stop, global, move |stopped| {
+        drop(old.take());
+        if let Some(cfg) = restart {
+            drop(cap.take());
+            if stopped() {
+                return Ok(None);
+            }
+            cap = Some(MacScreenCapturer::start(cfg, None)?);
+            restart = None;
+        }
+        if let Some(stop) = cap.as_ref().and_then(MacScreenCapturer::stop_cause) {
+            restart = cap.take().map(|cap| cap.config());
+            return Err(stop);
+        }
+        if stopped() {
+            return Ok(None);
+        }
+        Ok(Some((MacHevcEncoder::new(config)?, cap.take())))
+    })?;
+    Ok(result.map(|(fresh, cap)| {
+        *capture = cap;
+        fresh
+    }))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rebuild_linux(
+    budget: &mut CodecHealBudget,
+    cause: MediaError,
+    old: plugged_in_media::linux::LinuxVaapiHevcEncoder,
+    capture: &mut Option<plugged_in_platform::linux::LinuxScreenCastSession>,
+    mut config: plugged_in_media::EncoderConfig,
+    input: &Arc<AtomicU64>,
+    cursor: &HostCursor,
+    stop: &Arc<AtomicBool>,
+    global: Option<&Arc<AtomicBool>>,
+    min_interval_ns: u64,
+) -> Result<Option<plugged_in_media::linux::LinuxVaapiHevcEncoder>, String> {
+    use plugged_in_media::linux::{LinuxEncoderSource, LinuxVaapiHevcEncoder};
+    use plugged_in_platform::linux::{LinuxScreenCastSession, has_persisted_screencast_token_for};
+
+    config.target_bitrate_bps = old.current_bitrate_kbps().saturating_mul(1000);
+    let portal = capture.take();
+    let mode = portal.as_ref().map(LinuxScreenCastSession::mode);
+    let native_cursor = portal
+        .as_ref()
+        .is_some_and(|sc| sc.cursor_sampler().is_some());
+    let cursor = cursor.clone();
+    let input = Arc::clone(input);
+    let mut old = Some(old);
+    let mut portal = portal;
+    let detail = cause.to_string();
+    let portal_stop = Arc::clone(stop);
+    let result = bounded_rebuild(budget, cause, stop, global, move |stopped| {
+        drop(old.take());
+        drop(portal.take());
+        if stopped() {
+            return Ok(None);
+        }
+        let mut session = None;
+        let source = if let Some(mode) = mode {
+            // HostCursor binds its sampler once. Never leave it pointing at a dead observer.
+            if native_cursor || !has_persisted_screencast_token_for(mode) {
+                return Err(MediaError::PermissionDenied(format!(
+                    "ScreenCast needs a new cursor or portal grant after {detail}; restart sharing"
+                )));
+            }
+            let mut sc = LinuxScreenCastSession::start_for_stream(
+                mode,
+                cursor.requested,
+                cursor.external,
+                Some(portal_stop.as_ref()),
+            )
+            .map_err(|e| {
+                MediaError::PermissionDenied(format!(
+                    "ScreenCast restart failed after {detail}: {e}"
+                ))
+            })?;
+            if stopped() {
+                return Ok(None);
+            }
+            if cursor
+                .decision()
+                .is_none_or(|d| d.owner != sc.cursor_owner())
+                || sc.cursor_sampler().is_some()
+            {
+                return Err(MediaError::PermissionDenied(
+                    "ScreenCast cursor ownership changed; restart sharing".into(),
+                ));
+            }
+            let node_id = sc.node_id();
+            let fd = sc.take_pipewire_fd().ok_or_else(|| {
+                MediaError::Unavailable("ScreenCast restart missing PipeWire FD".into())
+            })?;
+            session = Some(sc);
+            LinuxEncoderSource::PipeWire { fd, node_id }
+        } else {
+            LinuxEncoderSource::AppSrcNv12
+        };
+        let fresh = LinuxVaapiHevcEncoder::new(config, source)?;
+        if mode.is_some() {
+            fresh.set_input_seq_source(Arc::clone(&input));
+            fresh.set_pre_encode_min_interval_ns(min_interval_ns);
+        }
+        if !fresh.force_keyframe()? {
+            return Err(MediaError::Unavailable(
+                "replacement encoder rejected IDR request".into(),
+            ));
+        }
+        // Tuple field order also retires the encoder before its portal
+        // if the caller has already timed out and dropped the receiver.
+        Ok(Some((fresh, session)))
+    })?;
+    Ok(result.map(|(fresh, session)| {
+        *capture = session;
+        fresh
+    }))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_blocking_host_encoder(
@@ -52,10 +284,8 @@ pub(crate) fn run_blocking_host_encoder(
             height: 1080,
             fps: 60,
         });
-        let clamped_mode = clamp_negotiated_video_mode(
-            req_mode,
-            receiver_video_capability.unwrap_or_default(),
-        );
+        let clamped_mode =
+            clamp_negotiated_video_mode(req_mode, receiver_video_capability.unwrap_or_default());
         let width = clamped_mode.width;
         let height = clamped_mode.height;
         let fps = clamped_mode.fps;
@@ -110,18 +340,19 @@ pub(crate) fn run_blocking_host_encoder(
             None
         };
 
-        let capturer = if source != HostSourceMode::Synthetic {
+        let mut capturer = if source != HostSourceMode::Synthetic {
             let cap_cfg = MacCaptureConfig {
-                display_id: _virtual_display
-                    .as_ref()
-                    .map(MacVirtualDisplay::display_id),
+                display_id: _virtual_display.as_ref().map(MacVirtualDisplay::display_id),
                 width,
                 height,
                 fps,
                 pixel_format: PixelFormat::Nv12,
                 matrix: ColorMatrix::Bt709Full,
                 // Single cursor owner: capture draws the cursor only when embedded in video.
-                shows_cursor: cursor.decision().expect("macOS cursor resolved").capture_shows_cursor,
+                shows_cursor: cursor
+                    .decision()
+                    .expect("macOS cursor resolved")
+                    .capture_shows_cursor,
                 queue_depth: 4,
             };
             match MacScreenCapturer::start(cap_cfg, None) {
@@ -150,20 +381,56 @@ pub(crate) fn run_blocking_host_encoder(
             ColorMatrix::Bt709Full,
         ) && pb.copy_from_nv12(warm_planes).is_ok()
             && let Ok(warm) = encoder.encode_pixel_buffer(&pb, 0, now_monotonic_us(), true)
-            && frame_tx.blocking_send((warm, 8, now_monotonic_us())).is_err()
+            && frame_tx
+                .blocking_send((warm, 8, now_monotonic_us()))
+                .is_err()
         {
             return;
         }
 
+        let mut applied_kbps = enc_cfg.target_bitrate_bps / 1000;
+        let mut heal = CodecHealBudget::default();
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_overwritten: u64 = 0;
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
+        let mut failed_encoder = None;
         while !host_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
+            if let Some(e) = failed_encoder.take() {
+                if host_stop.load(Ordering::Acquire) || global_stop.load(Ordering::Acquire) {
+                    return;
+                }
+                encoder = match crate::capture_loop::rebuild_mac(
+                    &mut heal,
+                    e,
+                    encoder,
+                    &mut capturer,
+                    EncoderConfig {
+                        target_bitrate_bps: applied_kbps.saturating_mul(1000),
+                        ..enc_cfg
+                    },
+                    &host_stop,
+                    Some(&global_stop),
+                ) {
+                    Ok(Some(fresh)) => fresh,
+                    Ok(None) => return,
+                    Err(msg) => {
+                        host.on_host_state(false, Some(target_ctrl), source, msg);
+                        return;
+                    }
+                };
+                prev_overwritten = capturer
+                    .as_ref()
+                    .map_or(0, MacScreenCapturer::frames_overwritten);
+            }
             let loop_start = Instant::now();
             let captured_frame = if let Some(ref cap) = capturer {
                 let frame = cap.recv_timeout(Duration::from_millis(20));
+                if let Some(e) = cap.stop_cause() {
+                    failed_encoder = Some(e);
+                    continue;
+                }
                 let now_overwritten = cap.frames_overwritten();
                 if now_overwritten > prev_overwritten {
                     let delta = now_overwritten - prev_overwritten;
@@ -197,10 +464,12 @@ pub(crate) fn run_blocking_host_encoder(
             if let Some(act) = action
                 && let Some(kbps) = act.set_bitrate_kbps
             {
+                applied_kbps = kbps;
                 let _ = encoder.set_bitrate_kbps(kbps);
                 host.on_host_abr(kbps, act.fec_group_size);
             }
-            let force_kf = frame_id == 1 || action.is_some_and(|a| a.force_keyframe);
+            let force_kf =
+                heal.needs_keyframe() || frame_id == 1 || action.is_some_and(|a| a.force_keyframe);
             let fec_group = action.map_or(8, |a| a.fec_group_size);
             let input_seq = last_injected_input_seq.load(Ordering::Acquire);
 
@@ -264,11 +533,14 @@ pub(crate) fn run_blocking_host_encoder(
                 };
 
             if let Some((cap_seq, res)) = encode_attempt {
-                match res {
+                match check_encoded(&mut heal, res) {
                     Ok(ef) => {
                         let sent_id = ef.frame_id;
                         let sent_kf = ef.is_keyframe;
-                        if frame_tx.blocking_send((ef, fec_group, enc_start_us)).is_err() {
+                        if frame_tx
+                            .blocking_send((ef, fec_group, enc_start_us))
+                            .is_err()
+                        {
                             break;
                         }
                         if let Ok(mut g) = abr.lock() {
@@ -276,33 +548,25 @@ pub(crate) fn run_blocking_host_encoder(
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                     }
-                    Err(MediaError::FrameDropped(detail)) => {
-                        host.on_drop_event(
-                            "host_enc_dropped_flag",
-                            cap_seq,
-                            Some(frame_id),
-                            &detail,
-                        );
-                        telemetry.record_drop(
-                            Some(&mut enc_flight_prod),
-                            telemetry::TraceRole::Host,
-                            "host_enc_dropped_flag",
-                            cap_seq,
-                            Some(frame_id),
-                            &detail,
-                        );
-                    }
                     Err(e) => {
+                        let stage = if matches!(e, MediaError::FrameDropped(_)) {
+                            "host_enc_dropped_flag"
+                        } else {
+                            "host_enc_err"
+                        };
                         let msg = e.to_string();
-                        host.on_drop_event("host_enc_err", cap_seq, Some(frame_id), &msg);
+                        host.on_drop_event(stage, cap_seq, Some(frame_id), &msg);
                         telemetry.record_drop(
                             Some(&mut enc_flight_prod),
                             telemetry::TraceRole::Host,
-                            "host_enc_err",
+                            stage,
                             cap_seq,
                             Some(frame_id),
                             &msg,
                         );
+                        if heal.should_recreate_encoder(&e) {
+                            failed_encoder = Some(e);
+                        }
                     }
                 }
             }
@@ -375,10 +639,8 @@ pub(crate) fn run_blocking_host_encoder(
             height,
             fps: 60,
         });
-        let clamped_mode = clamp_negotiated_video_mode(
-            req_mode,
-            receiver_video_capability.unwrap_or_default(),
-        );
+        let clamped_mode =
+            clamp_negotiated_video_mode(req_mode, receiver_video_capability.unwrap_or_default());
         let width = clamped_mode.width;
         let height = clamped_mode.height;
         let fps = clamped_mode.fps;
@@ -409,19 +671,26 @@ pub(crate) fn run_blocking_host_encoder(
             encoder.set_input_seq_source(Arc::clone(&last_injected_input_seq));
         }
         if let Ok(Some(warm)) = encoder.prewarm()
-            && frame_tx.blocking_send((warm, 8, now_monotonic_us())).is_err()
+            && frame_tx
+                .blocking_send((warm, 8, now_monotonic_us()))
+                .is_err()
         {
             return;
         }
 
-        let mut fast_test_card = (!is_pipewire).then(|| FastTestCardNv12Generator::new(width, height));
+        let mut fast_test_card =
+            (!is_pipewire).then(|| FastTestCardNv12Generator::new(width, height));
+        let mut heal = CodecHealBudget::default();
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_pw_capture_seq: u64 = 0;
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !host_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
-            if capture.as_ref().is_some_and(LinuxScreenCastSession::cursor_failed) {
+            if capture
+                .as_ref()
+                .is_some_and(LinuxScreenCastSession::cursor_failed)
+            {
                 host.on_host_state(
                     false,
                     Some(target_ctrl),
@@ -453,6 +722,14 @@ pub(crate) fn run_blocking_host_encoder(
                     input_seq,
                 ))
             };
+            let encode_attempt = encode_attempt.map(|result| -> Result<_, MediaError> {
+                let mut frame = check_encoded(&mut heal, result)?;
+                // PipeWire restarts its internal counter at one. Wire IDs must not rewind.
+                if is_pipewire {
+                    frame.frame_id = frame_id;
+                }
+                Ok(frame)
+            });
             let now_us = now_monotonic_us();
             let is_idle = is_pipewire && encode_attempt.is_none();
             let action = abr.lock().map(|mut a| a.poll_action(now_us, is_idle)).ok();
@@ -503,7 +780,10 @@ pub(crate) fn run_blocking_host_encoder(
                         };
                         let sent_id = ef.frame_id;
                         let sent_kf = ef.is_keyframe;
-                        if frame_tx.blocking_send((ef, fec_group, frame_enc_start)).is_err() {
+                        if frame_tx
+                            .blocking_send((ef, fec_group, frame_enc_start))
+                            .is_err()
+                        {
                             break;
                         }
                         if let Ok(mut g) = abr.lock() {
@@ -511,38 +791,49 @@ pub(crate) fn run_blocking_host_encoder(
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                     }
-                    Err(MediaError::FrameDropped(detail)) => {
-                        host.on_drop_event(
-                            "host_enc_dropped_flag",
-                            prev_pw_capture_seq,
-                            Some(frame_id),
-                            &detail,
-                        );
-                        telemetry.record_drop(
-                            Some(&mut enc_flight_prod),
-                            telemetry::TraceRole::Host,
-                            "host_enc_dropped_flag",
-                            prev_pw_capture_seq,
-                            Some(frame_id),
-                            &detail,
-                        );
-                    }
                     Err(e) => {
+                        let stage = if matches!(e, MediaError::FrameDropped(_)) {
+                            "host_enc_dropped_flag"
+                        } else {
+                            "host_enc_err"
+                        };
                         let msg = e.to_string();
-                        host.on_drop_event(
-                            "host_enc_err",
-                            prev_pw_capture_seq,
-                            Some(frame_id),
-                            &msg,
-                        );
+                        host.on_drop_event(stage, prev_pw_capture_seq, Some(frame_id), &msg);
                         telemetry.record_drop(
                             Some(&mut enc_flight_prod),
                             telemetry::TraceRole::Host,
-                            "host_enc_err",
+                            stage,
                             prev_pw_capture_seq,
                             Some(frame_id),
                             &msg,
                         );
+                        if heal.should_recreate_encoder(&e) {
+                            if host_stop.load(Ordering::Acquire)
+                                || global_stop.load(Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            encoder = match crate::capture_loop::rebuild_linux(
+                                &mut heal,
+                                e,
+                                encoder,
+                                &mut capture,
+                                enc_cfg,
+                                &last_injected_input_seq,
+                                &cursor,
+                                &host_stop,
+                                Some(&global_stop),
+                                0,
+                            ) {
+                                Ok(Some(fresh)) => fresh,
+                                Ok(None) => return,
+                                Err(msg) => {
+                                    host.on_host_state(false, Some(target_ctrl), source, msg);
+                                    return;
+                                }
+                            };
+                            prev_pw_capture_seq = 0;
+                        }
                     }
                 }
             }
@@ -576,4 +867,37 @@ pub(crate) fn run_blocking_host_encoder(
             "Host streaming requires macOS or Linux".into(),
         );
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn stop_during_blocked_constructor_finishes_within_join_budget() {
+    use std::sync::mpsc::channel;
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let (started, ready) = channel();
+    let (release, blocked) = channel();
+    let worker = std::thread::spawn(move || {
+        bounded_rebuild(
+            &mut CodecHealBudget::default(),
+            MediaError::Unavailable("dead encoder".into()),
+            &worker_stop,
+            None,
+            move |_| {
+                started.send(()).expect("signal start");
+                let _ = blocked.recv_timeout(Duration::from_secs(3));
+                Ok(Some(()))
+            },
+        )
+    });
+    ready
+        .recv_timeout(Duration::from_secs(2))
+        .expect("constructor started");
+    let start = Instant::now();
+    stop.store(true, Ordering::Release);
+    let outcome = worker.join().expect("encoder thread");
+    let elapsed = start.elapsed();
+    let _ = release.send(());
+    assert_eq!(outcome, Ok(None));
+    assert!(elapsed < Duration::from_secs(1), "stop took {elapsed:?}");
 }

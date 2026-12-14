@@ -243,7 +243,11 @@ impl FirstPictureRecovery {
             return FirstPictureAckResult::NeedsKeyframe;
         }
         let visible_frame = last_presented_frame.max(last_decoded_frame);
-        if visible_frame > 0 {
+        if visible_frame > 0
+            && self
+                .first_emitted_frame_id
+                .is_some_and(|first| visible_frame >= first)
+        {
             if self.is_acknowledged() {
                 return FirstPictureAckResult::AlreadyAcknowledged;
             }
@@ -288,7 +292,6 @@ pub struct GatePollAction {
 #[derive(Clone, Debug)]
 pub struct GenerationFencedAbrGate {
     stream_generation: u64,
-    initial_kbps: u32,
     min_kbps: u32,
     max_kbps: u32,
     abr: LiveVideoAbr,
@@ -307,7 +310,6 @@ impl GenerationFencedAbrGate {
     ) -> Self {
         Self {
             stream_generation,
-            initial_kbps,
             min_kbps,
             max_kbps,
             abr: LiveVideoAbr::new(
@@ -366,15 +368,18 @@ impl GenerationFencedAbrGate {
         self.first_picture.rearm_if_unacknowledged();
     }
 
-    /// Switch to `new_generation`, discarding all ABR and first-picture state.
+    /// Reset feedback sequencing and picture recovery on the same network path.
     pub fn advance_generation(&mut self, new_generation: u64) {
         self.stream_generation = new_generation;
+        let min_rtt = self.abr.min_rtt_ms();
         self.abr = LiveVideoAbr::new(
             wire_stream_gen(new_generation),
-            self.initial_kbps,
+            self.current_kbps(),
             self.min_kbps,
             self.max_kbps,
         );
+        self.abr
+            .seed_initial_rtt_ms(min_rtt, plugged_in_media::now_monotonic_us());
         self.first_picture.reset_for_generation(new_generation);
         self.manual_keyframe_pending = false;
     }
@@ -855,6 +860,31 @@ mod tests {
         ));
         assert!(!g.is_first_picture_acknowledged());
         assert!(g.poll_action(30, true).force_keyframe);
+    }
+
+    #[test]
+    fn codec_heal_keeps_settled_rate_and_rtt() {
+        let mut g = gate(1);
+        // Model the controller after a cut from the 20 Mbps startup rate.
+        g.abr = LiveVideoAbr::new(g.wire_stream_gen(), 2000, MIN_KBPS, MAX_KBPS);
+        g.on_path_switch(100, Some(18.0));
+        g.advance_generation(2);
+        assert_eq!(g.current_kbps(), 2000);
+        assert_eq!(g.abr().min_rtt_ms(), 18.0);
+    }
+
+    #[test]
+    fn replacement_ack_requires_a_frame_from_this_generation() {
+        let mut g = gate(1);
+        g.note_frame_sent(1, 49, true);
+        g.advance_generation(2);
+        g.on_video_ack_for_generation(2, 2, &vack(&g, 1, 49));
+        assert!(!g.is_first_picture_acknowledged());
+        g.note_frame_sent(3, 50, true);
+        g.on_video_ack_for_generation(4, 2, &vack(&g, 2, 49));
+        assert!(!g.is_first_picture_acknowledged());
+        g.on_video_ack_for_generation(5, 2, &vack(&g, 3, 50));
+        assert!(g.is_first_picture_acknowledged());
     }
 
     fn assert_stale_feedback_ignored(old_gen: u64, new_gen: u64) {

@@ -16,8 +16,7 @@ use plugged_in_platform::{
     PowerListenerGuard, SeatLease, SleepAck,
 };
 use plugged_in_protocol::{
-    CarrierTier, ControlMessage, CursorOwner, CursorOwnershipDecision, InputEvent, InputKind,
-    KeyTransition, ReceiverKeyState, ScreenPermission, SeqWindow,
+    CarrierTier, CursorOwner, CursorOwnershipDecision, ReceiverKeyState, ScreenPermission,
 };
 use plugged_in_transport::{
     BulkPressureFeed, BulkTransferStats, BulkYieldMode, BulkYieldPolicy, NetworkPath,
@@ -26,8 +25,7 @@ use plugged_in_transport::{
 
 use super::encoder::run_pinned_blocking_encoder;
 use super::{
-    MAGIC_PIIN, PINNED_BULK_WORKLOAD_MIME, PINNED_BULK_WORKLOAD_OFFER_ID,
-    PINNED_DEADMAN_TIMEOUT_US, PINNED_INJECTOR_INIT_TIMEOUT, PINNED_INPUT_WIRE_LEN,
+    PINNED_BULK_WORKLOAD_MIME, PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_INJECTOR_INIT_TIMEOUT,
     fill_bulk_workload_chunk,
 };
 use crate::audio::AudioGrant;
@@ -45,10 +43,10 @@ use crate::recovery::{
 };
 use crate::relay_clamp::RelayClampGovernor;
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints};
-use crate::telemetry_hub::{TelemetryHub, input_kind_code};
+use crate::telemetry_hub::TelemetryHub;
 use crate::{
-    MAGIC_CLKP, MAGIC_CLKR, MAGIC_RDY0, MAGIC_STRS, MAGIC_SYNC, MAGIC_VACK,
-    decode_stress_directive, encode_vcfg_datagram, telemetry,
+    InputInjectorGuard, PinnedControlDatagramOutcome, PinnedHostInputProcessor,
+    encode_vcfg_datagram, telemetry,
 };
 
 /// Lock-free live telemetry updated by [`run_pinned_host_streamer`].
@@ -59,7 +57,7 @@ pub struct PinnedHostStats {
     pub width: AtomicU32,
     pub height: AtomicU32,
     pub injected_events: AtomicU64,
-    /// Count of viewer control/feedback datagrams (`VACK`, `CLKP`, `SYNC`, `RDY0`, `PIIN`)
+    /// Count of viewer control/feedback datagrams (`VACK`, `CLKP`, `SYNC`, `RDY0`, `PIIN`, `PIKS`)
     /// received on the `VO` control session.
     pub control_packets_rx: AtomicU64,
     /// Frames whose remaining slices were aborted because the live media path
@@ -115,6 +113,16 @@ pub struct PinnedHostStats {
     pub stress_directives_applied: AtomicU64,
     /// Refused (unauthorized) `STRS` stress directives.
     pub stress_directives_refused: AtomicU64,
+    /// Native capture/encode/control workers detached or faulted at teardown (F-13).
+    /// Non-zero means the session did NOT exit cleanly: a wedged or panicked worker occurred.
+    pub abandoned_workers: AtomicU64,
+    /// Age (time since spawn) of the most recently abandoned worker, in milliseconds.
+    pub last_abandoned_worker_age_ms: AtomicU64,
+    /// Name and fault line of the most recently abandoned worker.
+    last_abandoned_worker: std::sync::Mutex<Option<String>>,
+    /// Shared bounded collector of every abandoned/faulted worker with exact name, spawn time,
+    /// teardown wait, and disposition (F-13).
+    fault_collector: super::FaultCollector,
 }
 
 impl PinnedHostStats {
@@ -124,6 +132,59 @@ impl PinnedHostStats {
         s.carrier_tier
             .store(CarrierTier::Unavailable.to_code(), Ordering::Release);
         s
+    }
+
+    /// Record a worker detached or faulted at teardown (F-13) so callers report a fault, not a
+    /// clean exit.
+    pub(crate) fn record_abandoned_worker(&self, worker: &super::AbandonedWorker) {
+        let age_ms = u64::try_from(worker.age.as_millis()).unwrap_or(u64::MAX);
+        self.last_abandoned_worker_age_ms
+            .store(age_ms, Ordering::Release);
+        *self
+            .last_abandoned_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker.notice());
+        self.fault_collector.record(worker.clone());
+        self.abandoned_workers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Native workers abandoned or faulted at teardown (`0` = every worker exited cleanly).
+    #[must_use]
+    pub fn abandoned_workers(&self) -> u64 {
+        self.abandoned_workers.load(Ordering::Acquire)
+    }
+
+    /// Fault line of the most recently abandoned worker (name, wait and age), if any.
+    #[must_use]
+    pub fn last_abandoned_worker(&self) -> Option<String> {
+        self.last_abandoned_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Every recorded teardown worker fault as `(name, age, waited, disposition, notice)`.
+    ///
+    /// Preserves distinct worker identities and actual spawn-based ages when multiple workers
+    /// abandon or panic during the same teardown.
+    #[must_use]
+    pub fn abandoned_worker_records(
+        &self,
+    ) -> Vec<(String, Duration, Duration, &'static str, String)> {
+        self.fault_collector
+            .snapshot()
+            .into_iter()
+            .map(|w| {
+                let notice = w.notice();
+                (
+                    w.name.to_owned(),
+                    w.age,
+                    w.waited,
+                    w.disposition.as_str(),
+                    notice,
+                )
+            })
+            .collect()
     }
 
     /// Live companion carrier tier of the `VI` leg.
@@ -528,20 +589,6 @@ impl Drop for HostStopGuard {
     }
 }
 
-/// RAII guard guaranteeing `release_all` is unconditionally called on disconnect, error,
-/// shutdown, or task cancellation whenever `allow_input == true`.
-struct InputInjectorGuard {
-    _owned_lease: Option<SeatLease>,
-    injector: Box<dyn InputInjector>,
-    key_state: ReceiverKeyState,
-}
-
-impl Drop for InputInjectorGuard {
-    fn drop(&mut self) {
-        let _ = self.injector.release_all(&mut self.key_state);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PinnedSendOutcome {
     Sent,
@@ -643,33 +690,6 @@ pub(crate) fn handle_pinned_oversized_datagram(
         );
     }
     let _ = abr.lock().map(|mut g| g.request_manual_keyframe());
-}
-
-/// Record a host-side `InputTrace` (`rx -> inject`) for one received `PIIN` event.
-fn record_host_input_trace(
-    tele: &TelemetryHub,
-    prod: Option<&mut telemetry::FlightRecorderProducer>,
-    ev: &InputEvent,
-    key_code: u16,
-    rx_us: u64,
-    inject_us: u64,
-) {
-    let rec = telemetry::FlightRecord::input_trace(
-        inject_us,
-        telemetry::TraceRole::Host,
-        ev.seq,
-        input_kind_code(ev.kind),
-        key_code,
-        ev.ts_us,
-        0,
-        0,
-        rx_us,
-        inject_us,
-    );
-    if !prod.is_some_and(|p| p.record(rec)) {
-        tele.record_flight(rec);
-    }
-    tele.emit_record_if_tracing(rec);
 }
 
 /// Send-loop timestamps for one successfully transmitted frame.
@@ -819,32 +839,234 @@ fn build_pinned_input_guard(
     }
 }
 
-/// Waits briefly for the `PICR` cursor task to observe the stop flag, then always aborts it.
-async fn stop_cursor_task(cursor_task: tokio::task::JoinHandle<()>) {
-    let mut cursor_handle = cursor_task;
-    if tokio::time::timeout(Duration::from_millis(500), &mut cursor_handle)
-        .await
-        .is_err()
-    {
-        cursor_handle.abort();
-        let _ = cursor_handle.await;
+/// Waits briefly for the `PICR` cursor task to observe the stop flag, then always aborts it
+/// with a bounded post-abort grace (F-13).
+/// Thread name of the dedicated capture/encode worker (reported if teardown abandons it).
+const ENCODER_THREAD_NAME: &str = "plugged-in-screen-host";
+/// Thread name reported when an unreleased prestart worker is abandoned or panics on drop.
+const PRESTART_THREAD_NAME: &str = "plugged-in-pinned-host-prestart";
+/// Name reported when the `VO` control/input task is abandoned or panics at teardown (F-13).
+const CTRL_TASK_NAME: &str = "plugged-in-pinned-host-input";
+/// Name reported when the `PICR` cursor sender task misses its teardown grace or panics (F-13).
+const CURSOR_TASK_NAME: &str = "plugged-in-pinned-host-cursor";
+/// Name reported when the synthetic bulk sender task misses its teardown grace or panics (F-13).
+const BULK_TASK_NAME: &str = "plugged-in-pinned-host-bulk";
+/// Wait for the `VO` control task to see the stop and drop its injector guard.
+const CTRL_TASK_STOP_BUDGET: Duration = Duration::from_millis(500);
+/// Grace after aborting the control task. A task stuck inside a synchronous injector call
+/// never sees the abort, so it is detached and reported after this (F-13).
+const CTRL_TASK_ABORT_GRACE: Duration = Duration::from_millis(250);
+
+/// Bounded async-task stop helper shared across `control`, `cursor`, and `bulk` workers (F-13).
+///
+/// Records missed stop grace (`Cancelled`), post-abort wedged tasks (`TimedOut`), and task panics
+/// (`Panicked`) into `stats` with the worker's exact name and actual spawn time.
+async fn stop_tokio_task_bounded(
+    mut handle: tokio::task::JoinHandle<()>,
+    name: &'static str,
+    spawned_at: Instant,
+    stop_budget: Duration,
+    abort_grace: Duration,
+    stats: &PinnedHostStats,
+) -> bool {
+    let stop_started = Instant::now();
+    match tokio::time::timeout(stop_budget, &mut handle).await {
+        Ok(Ok(())) => false,
+        Ok(Err(err)) => {
+            let (disposition, detail) = if err.is_panic() {
+                (
+                    super::WorkerFaultDisposition::Panicked,
+                    Some(super::panic_payload_message(err.into_panic().as_ref())),
+                )
+            } else {
+                (
+                    super::WorkerFaultDisposition::Cancelled,
+                    Some("task cancelled before clean teardown".to_owned()),
+                )
+            };
+            let worker = super::AbandonedWorker::new(
+                name,
+                spawned_at,
+                stop_started.elapsed(),
+                disposition,
+                detail,
+            );
+            eprintln!("[plugged-in-session] {}", worker.notice());
+            stats.record_abandoned_worker(&worker);
+            true
+        }
+        Err(_timeout) => {
+            handle.abort();
+            let worker = match tokio::time::timeout(abort_grace, &mut handle).await {
+                Ok(Err(err)) if err.is_panic() => super::AbandonedWorker::new(
+                    name,
+                    spawned_at,
+                    stop_started.elapsed(),
+                    super::WorkerFaultDisposition::Panicked,
+                    Some(super::panic_payload_message(err.into_panic().as_ref())),
+                ),
+                Ok(_) => super::AbandonedWorker::new(
+                    name,
+                    spawned_at,
+                    stop_started.elapsed(),
+                    super::WorkerFaultDisposition::Cancelled,
+                    Some("missed stop budget and was aborted".to_owned()),
+                ),
+                Err(_abort_timeout) => super::AbandonedWorker::new(
+                    name,
+                    spawned_at,
+                    stop_started.elapsed(),
+                    super::WorkerFaultDisposition::TimedOut,
+                    None,
+                ),
+            };
+            eprintln!("[plugged-in-session] {}", worker.notice());
+            stats.record_abandoned_worker(&worker);
+            true
+        }
     }
+}
+
+/// Waits briefly for the `PICR` cursor task to observe the stop flag, then always aborts it
+/// with a bounded post-abort grace and records any missed grace or panic into `stats` (F-13).
+async fn stop_cursor_task(
+    cursor_task: tokio::task::JoinHandle<()>,
+    cursor_spawned_at: Instant,
+    stats: &PinnedHostStats,
+) {
+    let _ = stop_tokio_task_bounded(
+        cursor_task,
+        CURSOR_TASK_NAME,
+        cursor_spawned_at,
+        Duration::from_millis(500),
+        Duration::from_millis(100),
+        stats,
+    )
+    .await;
 }
 
 /// Teardown step 1: stop `PIIN` intake and await the control task (bounded, abort fallback) so
 /// `InputInjectorGuard::drop` runs `release_all()` before any media drain or session close.
+///
+/// Bounded at [`CTRL_TASK_STOP_BUDGET`] + [`CTRL_TASK_ABORT_GRACE`] (F-13). Only a task wedged
+/// inside a synchronous injector call outlives that: it owns the injector, so nothing else
+/// can release through it. It is detached and recorded in `stats` as faulted with its age;
+/// its guard still releases at its next await point, when the abort lands.
 async fn stop_ctrl_and_release_input(
     internal_shutdown_tx: &tokio::sync::watch::Sender<bool>,
     ctrl_task: tokio::task::JoinHandle<()>,
+    ctrl_spawned_at: Instant,
+    stats: &PinnedHostStats,
 ) {
     let _ = internal_shutdown_tx.send(true);
-    let mut ctrl_handle = ctrl_task;
-    if tokio::time::timeout(Duration::from_millis(500), &mut ctrl_handle)
-        .await
-        .is_err()
+    let _ = stop_tokio_task_bounded(
+        ctrl_task,
+        CTRL_TASK_NAME,
+        ctrl_spawned_at,
+        CTRL_TASK_STOP_BUDGET,
+        CTRL_TASK_ABORT_GRACE,
+        stats,
+    )
+    .await;
+}
+
+/// Teardown: join the capture/encode thread within [`super::HOST_ENCODER_JOIN_BUDGET`]
+/// (F-13). A worker wedged in a native call (VideoToolbox callback, GStreamer `STATE_NULL`) or
+/// panicked is recorded in `stats` as faulted with its actual spawn age. Returns `true` when it
+/// did not exit cleanly.
+async fn join_encoder_bounded(
+    enc_thread: std::thread::JoinHandle<()>,
+    enc_spawned_at: Instant,
+    stats: &PinnedHostStats,
+) -> bool {
+    match super::join_bounded_async(
+        enc_thread,
+        ENCODER_THREAD_NAME,
+        enc_spawned_at,
+        super::HOST_ENCODER_JOIN_BUDGET,
+    )
+    .await
     {
-        ctrl_handle.abort();
-        let _ = ctrl_handle.await;
+        super::BoundedJoin::Abandoned(worker) | super::BoundedJoin::Panicked { worker, .. } => {
+            eprintln!("[plugged-in-session] {}", worker.notice());
+            stats.record_abandoned_worker(&worker);
+            true
+        }
+        super::BoundedJoin::Joined(()) | super::BoundedJoin::SelfDetached => false,
+    }
+}
+
+/// Slot for one live host worker tracked by [`HostWorkersGuard`] so an external abort of
+/// `run_streamer` (e.g. Seat's outer deadline) still records every unresolved worker identity
+/// and exact spawn time into `PinnedHostStats` (F-13).
+struct TrackedHostWorker {
+    name: &'static str,
+    spawned_at: Instant,
+    teardown_started: Option<Instant>,
+    abort_handle: Option<tokio::task::AbortHandle>,
+}
+
+struct HostWorkersGuard {
+    stats: Arc<PinnedHostStats>,
+    media_rx: Option<tokio::task::AbortHandle>,
+    ctrl: Option<TrackedHostWorker>,
+    cursor: Option<TrackedHostWorker>,
+    bulk: Option<TrackedHostWorker>,
+    encoder: Option<TrackedHostWorker>,
+}
+
+impl HostWorkersGuard {
+    fn new(stats: Arc<PinnedHostStats>) -> Self {
+        Self {
+            stats,
+            media_rx: None,
+            ctrl: None,
+            cursor: None,
+            bulk: None,
+            encoder: None,
+        }
+    }
+
+    fn record_unresolved(stats: &PinnedHostStats, slot: &mut Option<TrackedHostWorker>) {
+        let Some(worker) = slot.take() else {
+            return;
+        };
+        if let Some(abort) = worker.abort_handle {
+            abort.abort();
+        }
+        let (waited, disposition, detail) = match worker.teardown_started {
+            Some(started) => (
+                started.elapsed(),
+                super::WorkerFaultDisposition::TimedOut,
+                Some("outer session teardown aborted while waiting for worker".to_owned()),
+            ),
+            None => (
+                Duration::ZERO,
+                super::WorkerFaultDisposition::Cancelled,
+                Some("outer session teardown aborted worker before clean join".to_owned()),
+            ),
+        };
+        let record = super::AbandonedWorker::new(
+            worker.name,
+            worker.spawned_at,
+            waited,
+            disposition,
+            detail,
+        );
+        eprintln!("[plugged-in-session] {}", record.notice());
+        stats.record_abandoned_worker(&record);
+    }
+}
+
+impl Drop for HostWorkersGuard {
+    fn drop(&mut self) {
+        if let Some(abort) = self.media_rx.take() {
+            abort.abort();
+        }
+        Self::record_unresolved(&self.stats, &mut self.ctrl);
+        Self::record_unresolved(&self.stats, &mut self.bulk);
+        Self::record_unresolved(&self.stats, &mut self.cursor);
+        Self::record_unresolved(&self.stats, &mut self.encoder);
     }
 }
 
@@ -958,10 +1180,21 @@ async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Back-off after the viewer cancels a bulk stream by policy while this side's own clamp has
+/// not engaged (the viewer observed the relay first). The host clamp normally follows within
+/// one 100 ms path tick; the back-off only bounds a retry loop if it never does.
+const BULK_PEER_CANCEL_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Stream the synthetic bulk workload on the `VO` `-10` uni-stream, paced by this session's own
 /// [`PerPathBulkYielder`] fed by its own [`BulkPressureFeed`]. Internal shutdown (disconnect,
 /// shutdown, `SystemWillSleep`) cancels the transfer at once.
-fn spawn_bulk_sender(
+///
+/// ADR-006 `HardNoRelay`: a relay clamp entry drops the send future, which resets the stream
+/// with `BULK_POLICY_CANCEL_CODE` (no queued bytes keep draining over the relay). A viewer-side
+/// policy cancel (`TransportError::BulkCancelled`) is retryable too. Either way the sender
+/// waits for the 5 s direct hold to lift and starts a fresh transfer, whichever side observed
+/// the relay first.
+pub(super) fn spawn_bulk_sender(
     control_session: LegSession,
     relay_clamp: Arc<RelayClampGovernor>,
     workload: PinnedBulkWorkloadConfig,
@@ -971,15 +1204,18 @@ fn spawn_bulk_sender(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut yielder = PerPathBulkYielder::new(workload.yield_policy).with_pressure_feed(feed);
+        let mut abort = relay_clamp.clipboard_abort_signal();
         loop {
-            // `HardNoRelay`: never start (or continue) bulk clipboard bytes while relayed over
-            // HTTPS/TCP (`IrohRelay` or `TailscaleDerp`); resume once a direct path returns.
-            while !relay_clamp.clipboard_allowed() {
+            // Never start (or continue) bulk clipboard bytes while relayed (`IrohRelay`,
+            // `TailscaleDerp`, or `TailscalePeerRelay` on either leg); resume only after 5 s of
+            // continuous direct stability.
+            if !abort.rearm() {
                 tokio::select! {
                     biased;
                     () = wait_for_shutdown(&mut shutdown_rx) => return,
-                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    () = abort.resumed() => {}
                 }
+                continue;
             }
             let send = control_session.send_clipboard_bulk_stream_paced(
                 PINNED_BULK_WORKLOAD_OFFER_ID,
@@ -988,28 +1224,37 @@ fn spawn_bulk_sender(
                 &mut yielder,
                 fill_bulk_workload_chunk,
             );
-            let relay_entered = async {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if !relay_clamp.clipboard_allowed() {
-                        return;
-                    }
-                }
-            };
-            tokio::select! {
+            let res = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown_rx) => return,
-                () = relay_entered => {
+                () = abort.aborted() => {
+                    // `send` is dropped here: `RESET_STREAM(BULK_POLICY_CANCEL_CODE)`.
                     stats.bulk_relay_suppressed.fetch_add(1, Ordering::AcqRel);
+                    continue;
                 }
-                res = send => {
-                    match res {
-                        Ok(transfer) => stats.store_bulk_completed(&transfer),
-                        Err(e) => {
-                            if !control_session.is_closed() {
-                                eprintln!("[plugged-in-session] pinned host bulk workload failed: {e}");
-                            }
+                res = send => res,
+            };
+            match res {
+                Ok(transfer) => {
+                    stats.store_bulk_completed(&transfer);
+                    return;
+                }
+                Err(e) if e.is_bulk_policy_cancelled() || abort.is_aborted() => {
+                    stats.bulk_relay_suppressed.fetch_add(1, Ordering::AcqRel);
+                    if !abort.is_aborted() {
+                        // The viewer saw the relay first: give our clamp a moment to follow
+                        // so the loop top waits for the lift instead of spinning.
+                        tokio::select! {
+                            biased;
+                            () = wait_for_shutdown(&mut shutdown_rx) => return,
+                            () = abort.aborted() => {}
+                            () = tokio::time::sleep(BULK_PEER_CANCEL_BACKOFF) => {}
                         }
+                    }
+                }
+                Err(e) => {
+                    if !control_session.is_closed() {
+                        eprintln!("[plugged-in-session] pinned host bulk workload failed: {e}");
                     }
                     return;
                 }
@@ -1018,18 +1263,24 @@ fn spawn_bulk_sender(
     })
 }
 
-/// Teardown step 2 helper: wait briefly for the (already signalled) bulk sender, then abort.
-async fn stop_bulk_task(bulk_task: Option<tokio::task::JoinHandle<()>>) {
-    let Some(mut handle) = bulk_task else {
+/// Teardown step 2 helper: wait briefly for the (already signalled) bulk sender, then abort
+/// with a bounded post-abort grace and record any missed grace or panic into `stats` (F-13).
+async fn stop_bulk_task(
+    bulk_task: Option<(tokio::task::JoinHandle<()>, Instant)>,
+    stats: &PinnedHostStats,
+) {
+    let Some((handle, spawned_at)) = bulk_task else {
         return;
     };
-    if tokio::time::timeout(Duration::from_millis(200), &mut handle)
-        .await
-        .is_err()
-    {
-        handle.abort();
-        let _ = handle.await;
-    }
+    let _ = stop_tokio_task_bounded(
+        handle,
+        BULK_TASK_NAME,
+        spawned_at,
+        Duration::from_millis(200),
+        Duration::from_millis(100),
+        stats,
+    )
+    .await;
 }
 
 // A VACK travels over VO but describes the VI sender.
@@ -1185,13 +1436,15 @@ type EncoderJob = Box<dyn FnOnce() + Send>;
 struct EncoderStartup {
     release: Option<std::sync::mpsc::Sender<EncoderJob>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    spawned_at: Instant,
+    stats: Option<Arc<PinnedHostStats>>,
 }
 
 impl EncoderStartup {
     fn start(prepare: impl FnOnce() + Send + 'static) -> std::io::Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<EncoderJob>();
         let thread = std::thread::Builder::new()
-            .name("plugged-in-screen-host".into())
+            .name(ENCODER_THREAD_NAME.into())
             .spawn(move || {
                 prepare();
                 if let Ok(run) = rx.recv() {
@@ -1201,7 +1454,19 @@ impl EncoderStartup {
         Ok(Self {
             release: Some(tx),
             thread: Some(thread),
+            spawned_at: Instant::now(),
+            stats: None,
         })
+    }
+
+    /// Attach a host stats sink so an abandoned or panicked prestart worker is reported on drop.
+    fn attach_stats(&mut self, stats: Arc<PinnedHostStats>) {
+        self.stats = Some(stats);
+    }
+
+    /// When the worker thread was spawned (its age is reported if teardown abandons it).
+    fn spawned_at(&self) -> Instant {
+        self.spawned_at
     }
 
     fn release(mut self, job: EncoderJob) -> std::io::Result<std::thread::JoinHandle<()>> {
@@ -1218,7 +1483,25 @@ impl Drop for EncoderStartup {
     fn drop(&mut self) {
         drop(self.release.take());
         if let Some(worker) = self.thread.take() {
-            let _ = worker.join();
+            match super::join_bounded_blocking(
+                worker,
+                PRESTART_THREAD_NAME,
+                self.spawned_at,
+                super::HOST_ENCODER_JOIN_BUDGET,
+            ) {
+                super::BoundedJoin::Abandoned(abandoned)
+                | super::BoundedJoin::Panicked {
+                    worker: abandoned, ..
+                } => {
+                    // A wedged or panicked prepare step (portal, PipeWire, VideoToolbox) must
+                    // not hang teardown and must be surfaced in the shared fault collector.
+                    eprintln!("[plugged-in-session] {}", abandoned.notice());
+                    if let Some(ref stats) = self.stats {
+                        stats.record_abandoned_worker(&abandoned);
+                    }
+                }
+                super::BoundedJoin::Joined(()) | super::BoundedJoin::SelfDetached => {}
+            }
         }
     }
 }
@@ -1505,6 +1788,53 @@ impl PrestartedMonitorCapture {
         })
     }
 
+    /// Test-only helper for deterministic Tier A bounded-teardown tests (F-13): spawns the
+    /// `plugged-in-screen-host` worker running `prepare` so teardown can verify OS input release
+    /// ordering and bounded encoder join without requiring a physical GPU or display portal.
+    #[doc(hidden)]
+    pub fn from_test_worker(
+        source: HostSourceMode,
+        prepare: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            released: false,
+            source,
+            worker: Some(EncoderStartup::start(prepare)?),
+            prewarmed_encoder: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            mac_capturer: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            owner: CursorOwner::PicrOverlay,
+            #[cfg(target_os = "linux")]
+            external: false,
+            #[cfg(target_os = "linux")]
+            linux_prebuilt: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            linux_prestart_error: Arc::new(std::sync::Mutex::new(None)),
+        })
+    }
+
+    /// Attach a host stats sink so an abandoned or panicked prestart worker is reported on drop.
+    pub fn attach_stats(&mut self, stats: Arc<PinnedHostStats>) {
+        if let Some(worker) = self.worker.as_mut() {
+            worker.attach_stats(stats);
+        }
+    }
+
+    /// Cancel any in-flight prestart and await bounded teardown off the Tokio runtime so any
+    /// abandoned/panicked prestart worker fault is recorded into attached `stats` before return.
+    pub async fn cancel_bounded(self) {
+        self.cancel.store(true, Ordering::Release);
+        let budget = super::HOST_ENCODER_JOIN_BUDGET + Duration::from_millis(250);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let join = handle.spawn_blocking(move || drop(self));
+            let _ = tokio::time::timeout(budget, join).await;
+        } else {
+            drop(self);
+        }
+    }
+
     /// Cancel any in-flight prestart and run blocking teardown off the Tokio runtime.
     pub fn cancel_in_background(self) {
         self.cancel.store(true, Ordering::Release);
@@ -1638,7 +1968,7 @@ pub(super) type SyntheticRenderer =
 #[allow(clippy::too_many_lines)]
 async fn run_streamer(
     mut cfg: PinnedHostConfig,
-    prestarted_capture: Option<PrestartedMonitorCapture>,
+    mut prestarted_capture: Option<PrestartedMonitorCapture>,
     renderer: Option<SyntheticRenderer>,
     audio: Option<AudioGrant>,
 ) -> Result<(), String> {
@@ -1649,6 +1979,9 @@ async fn run_streamer(
     let cursor = HostCursor::new(cfg.source, cfg.cursor_owner, cfg.cursor_sampler.take());
     if let Some(decision) = cursor.decision() {
         cfg.stats.store_cursor_decision(decision);
+    }
+    if let Some(prestarted) = prestarted_capture.as_mut() {
+        prestarted.attach_stats(Arc::clone(&cfg.stats));
     }
     // `0` = primary/default display; the encoder thread stores the virtual display id.
     let active_display_id = Arc::new(AtomicU32::new(0));
@@ -1695,6 +2028,9 @@ async fn run_streamer(
             cfg.receiver_video_capability,
             cfg.target_bitrate_kbps,
         );
+        if let Some(prestarted) = prestarted_capture.as_mut() {
+            prestarted.attach_stats(Arc::clone(&cfg.stats));
+        }
     }
     let mut power = HostPowerSession::start(cfg.power.as_ref(), cfg.physical_wake_policy, source);
     // ~75 ms debounced wake / network-change rebind (inert without `power` and `network`).
@@ -1710,7 +2046,14 @@ async fn run_streamer(
     let stress = Arc::clone(media_session.stress());
     let diagnostics_stress = cfg.diagnostics_stress;
     let mut last_tier = media_session.carrier_tier();
-    relay_clamp.observe(last_tier, &media_session.network_path());
+    // ADR-006 §5 over both legs: clipboard rides `VO`, so a relayed control leg clamps (and
+    // suppresses clipboard) even while `VI` is direct.
+    relay_clamp.observe_legs(
+        last_tier,
+        &media_session.network_path(),
+        control_session.carrier_tier(),
+        &control_session.network_path(),
+    );
     stats
         .carrier_tier
         .store(relay_clamp.carrier_tier().to_code(), Ordering::Release);
@@ -1762,6 +2105,7 @@ async fn run_streamer(
         shutdown_tx: internal_shutdown_tx.clone(),
         input_wake: Arc::clone(&input_wake),
     };
+    let mut workers_guard = HostWorkersGuard::new(Arc::clone(&stats));
     let first_viewer_activity = Arc::new(tokio::sync::Notify::new());
 
     // Only the two already-bound native legs support this extension.
@@ -1792,6 +2136,7 @@ async fn run_streamer(
             }
         }
     });
+    workers_guard.media_rx = Some(media_rx_task.abort_handle());
 
     // `VO` control/feedback + optional input-injection reader.
     let ctrl_session = control_session.clone();
@@ -1820,13 +2165,14 @@ async fn run_streamer(
     let forced_idr_throttle = Arc::new(std::sync::Mutex::new(ForcedIdrThrottle::new()));
     let ctrl_idr_throttle = Arc::clone(&forced_idr_throttle);
 
+    let ctrl_spawned_at = Instant::now();
     let ctrl_task = tokio::spawn(async move {
-        let mut ctrl_flight_prod = ctrl_tele.as_deref().map(TelemetryHub::create_producer);
+        let ctrl_flight_prod = ctrl_tele.as_deref().map(TelemetryHub::create_producer);
         // NEVER instantiate an injector when permissions != Interactive.
         // Build injector off-thread concurrently so the `VO` reader immediately answers initial
         // `CLKP` probes and wakes `first_viewer_activity` instead of blocking TTFF on injector
         // setup (SeatLease / uinput / portal prompts).
-        let (mut input_guard, mut injector_init_rx) = if !allow_input {
+        let (initial_guard, mut injector_init_rx) = if !allow_input {
             (None, None)
         } else if let Some(injector) = ctrl_custom {
             (
@@ -1861,8 +2207,16 @@ async fn run_streamer(
             (None, Some(rx))
         };
 
-        let mut seq_window = SeqWindow::new();
-        let mut order = plugged_in_protocol::TransitionOrder::default();
+        let mut input_processor = PinnedHostInputProcessor::new_for_host(
+            allow_input,
+            initial_guard,
+            Arc::clone(&ctrl_stats),
+            ctrl_first_rx,
+            ctrl_input_seq,
+            ctrl_input_wake,
+            ctrl_tele,
+            ctrl_flight_prod,
+        );
         let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
         deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1883,43 +2237,12 @@ async fn run_streamer(
                 }, if injector_init_rx.is_some() => {
                     injector_init_rx = None;
                     if let Ok(guard) = init_res {
-                        input_guard = guard;
+                        input_processor.install_injector_guard(guard);
                     }
                     continue;
                 }
                 _ = deadman_tick.tick() => {
-                    if let Some(ref mut guard) = input_guard {
-                        let now_us = now_monotonic_us();
-                        let injector = &mut guard.injector;
-                        let mut released = 0u64;
-                        guard.key_state.check_deadman(now_us, PINNED_DEADMAN_TIMEOUT_US, |tr| {
-                            let ev = match tr {
-                                KeyTransition::KeyUp(k) => InputEvent::new(
-                                    0,
-                                    now_us,
-                                    InputKind::KeyUp,
-                                    u16::from(k),
-                                    0,
-                                    0,
-                                ),
-                                KeyTransition::ButtonUp(b) => InputEvent::new(
-                                    0,
-                                    now_us,
-                                    InputKind::MouseButton,
-                                    u16::from(b),
-                                    0,
-                                    0,
-                                ),
-                                KeyTransition::KeyDown(_) | KeyTransition::ButtonDown(_) => return,
-                            };
-                            if injector.inject(&ev).is_ok() {
-                                released += 1;
-                            }
-                        });
-                        if released > 0 {
-                            ctrl_stats.injected_events.fetch_add(released, Ordering::Release);
-                        }
-                    }
+                    let _ = input_processor.tick(now_monotonic_us());
                     continue;
                 }
                 res = ctrl_session.recv_raw_datagram() => match res {
@@ -1934,72 +2257,34 @@ async fn run_streamer(
             }
 
             let rx_us = now_monotonic_us();
-            if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
-                ctrl_stats
-                    .control_packets_rx
-                    .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_one();
-                if let Some(ref mut guard) = input_guard {
-                    guard.key_state.on_keepalive(rx_us);
-                }
-                let mut reply = [0u8; 20];
-                reply[0..4].copy_from_slice(&MAGIC_CLKR);
-                reply[4..12].copy_from_slice(&dgram[4..12]);
-                reply[12..20].copy_from_slice(&rx_us.to_le_bytes());
-                let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&reply));
-            } else if dgram.len() >= 4 && dgram[0..4] == MAGIC_SYNC {
-                ctrl_stats
-                    .control_packets_rx
-                    .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_one();
-                if let Some(ref mut guard) = input_guard {
-                    guard.key_state.on_keepalive(rx_us);
-                }
-                let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&MAGIC_SYNC));
-            } else if dgram.len() >= 4 && dgram[0..4] == MAGIC_RDY0 {
-                ctrl_stats
-                    .control_packets_rx
-                    .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_one();
-                if let Some(ref mut guard) = input_guard {
-                    guard.key_state.on_keepalive(rx_us);
-                }
-                if let Ok(mut g) = ctrl_abr.lock() {
-                    g.request_manual_keyframe();
-                }
-            } else if dgram.len() > 4
-                && dgram[0..4] == MAGIC_VACK
-                && let Ok(ControlMessage::VideoAck(ack)) = ControlMessage::from_bytes(&dgram[4..])
-            {
-                ctrl_stats
-                    .control_packets_rx
-                    .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_one();
-                if let Some(ref mut guard) = input_guard {
-                    guard.key_state.on_keepalive(rx_us);
-                }
-                let ce = media_congestion_events(&feedback_media);
-                let mut ack_accepted = false;
-                if let Ok(mut g) = ctrl_abr.lock() {
-                    g.set_quic_congestion_events(ce);
-                    let outcome = g.on_wire_video_ack(rx_us, &ack);
-                    if let GateAckOutcome::Accepted { drain_pause_ms, .. } = outcome {
-                        ack_accepted = true;
-                        if let Some(ref feed) = ctrl_bulk_feed {
-                            publish_abr_pressure(feed, &g, rx_us, drain_pause_ms);
-                        }
+            match input_processor.handle_control_datagram(&ctrl_session, &dgram, rx_us) {
+                PinnedControlDatagramOutcome::Ready0 => {
+                    if let Ok(mut g) = ctrl_abr.lock() {
+                        g.request_manual_keyframe();
                     }
                 }
-                if ack_accepted
-                    && !ack.needs_keyframe
-                    && ack.last_decoded_frame > 0
-                    && let Ok(mut throttle) = ctrl_idr_throttle.lock()
-                {
-                    throttle.on_idr_acked(ack.last_decoded_frame);
+                PinnedControlDatagramOutcome::VideoAck(ack) => {
+                    let ce = media_congestion_events(&feedback_media);
+                    let mut ack_accepted = false;
+                    if let Ok(mut g) = ctrl_abr.lock() {
+                        g.set_quic_congestion_events(ce);
+                        let outcome = g.on_wire_video_ack(rx_us, &ack);
+                        if let GateAckOutcome::Accepted { drain_pause_ms, .. } = outcome {
+                            ack_accepted = true;
+                            if let Some(ref feed) = ctrl_bulk_feed {
+                                publish_abr_pressure(feed, &g, rx_us, drain_pause_ms);
+                            }
+                        }
+                    }
+                    if ack_accepted
+                        && !ack.needs_keyframe
+                        && ack.last_decoded_frame > 0
+                        && let Ok(mut throttle) = ctrl_idr_throttle.lock()
+                    {
+                        throttle.on_idr_acked(ack.last_decoded_frame);
+                    }
                 }
-            } else if dgram.len() > 4 && dgram[0..4] == MAGIC_STRS {
-                // Authorized stress directive (`diagnostics_stress` / owner gate).
-                if let Some(directive) = decode_stress_directive(&dgram) {
+                PinnedControlDatagramOutcome::StressDirective(directive) => {
                     match ctrl_stress.apply_directive(
                         directive,
                         diagnostics_stress,
@@ -2016,81 +2301,22 @@ async fn run_streamer(
                             .fetch_add(1, Ordering::AcqRel),
                     };
                 }
-            } else if dgram.len() == PINNED_INPUT_WIRE_LEN && dgram[0..4] == MAGIC_PIIN {
-                // Hard refusal: `PIIN` frames on a `ViewOnly` session are never decoded,
-                // counted as viewer activity, or injected.
-                if !allow_input {
-                    continue;
-                }
-                let Some(ev) = InputEvent::decode(&dgram[4..]) else {
-                    continue;
-                };
-                ctrl_stats
-                    .control_packets_rx
-                    .fetch_add(1, Ordering::Release);
-                ctrl_first_rx.notify_one();
-                if let Some(ref mut guard) = input_guard {
-                    guard.key_state.on_keepalive(rx_us);
-                    if !order.accept(&ev) {
-                        continue;
-                    }
-                    if ev.kind == InputKind::ReleaseAll {
-                        let _ = guard.injector.release_all(&mut guard.key_state);
-                        if let Some(ref tele) = ctrl_tele {
-                            let inject_us = now_monotonic_us();
-                            // Never clobber `last_injected_input_seq` with `ReleaseAll`.
-                            record_host_input_trace(
-                                tele,
-                                ctrl_flight_prod.as_mut(),
-                                &ev,
-                                0,
-                                rx_us,
-                                inject_us,
-                            );
-                        }
-                    } else if ev.seq == 0 || seq_window.mark_seen(ev.seq) {
-                        let should_inject = match ev.kind {
-                            InputKind::KeyDown => {
-                                guard.key_state.on_key_down(ev.code as u8, rx_us).is_some()
-                            }
-                            InputKind::KeyUp => {
-                                guard.key_state.on_key_up(ev.code as u8, rx_us).is_some()
-                            }
-                            InputKind::MouseButton => guard
-                                .key_state
-                                .on_button(ev.code as u8, ev.val_a != 0, rx_us)
-                                .is_some(),
-                            _ => true,
-                        };
-                        if should_inject && guard.injector.inject(&ev).is_ok() {
-                            let inject_us = now_monotonic_us();
-                            ctrl_stats.injected_events.fetch_add(1, Ordering::Release);
-                            if ev.seq > 0 {
-                                ctrl_input_seq.fetch_max(ev.seq, Ordering::Release);
-                                if let Ok(mut woken_seq) = ctrl_input_wake.0.lock()
-                                    && ev.seq > *woken_seq
-                                {
-                                    *woken_seq = ev.seq;
-                                    ctrl_input_wake.1.notify_one();
-                                }
-                            }
-                            if let Some(ref tele) = ctrl_tele {
-                                record_host_input_trace(
-                                    tele,
-                                    ctrl_flight_prod.as_mut(),
-                                    &ev,
-                                    ev.code,
-                                    rx_us,
-                                    inject_us,
-                                );
-                            }
-                        }
-                    }
-                }
+                PinnedControlDatagramOutcome::ClockProbe
+                | PinnedControlDatagramOutcome::Sync
+                | PinnedControlDatagramOutcome::KeyStateSnapshot { .. }
+                | PinnedControlDatagramOutcome::InputEvent { .. }
+                | PinnedControlDatagramOutcome::Ignored => {}
             }
         }
-        // Explicitly drop `input_guard` (its Drop impl unconditionally calls `release_all`).
-        drop(input_guard);
+        // Explicitly drop `input_processor` (drops its `InputInjectorGuard`, which runs bounded
+        // teardown `release_all` retries).
+        drop(input_processor);
+    });
+    workers_guard.ctrl = Some(TrackedHostWorker {
+        name: CTRL_TASK_NAME,
+        spawned_at: ctrl_spawned_at,
+        teardown_started: None,
+        abort_handle: Some(ctrl_task.abort_handle()),
     });
 
     // Both legs have already authenticated. Only now consume the optional
@@ -2112,14 +2338,29 @@ async fn run_streamer(
     };
     if !active {
         if let Some(prestarted) = prestarted_capture {
-            prestarted.cancel_in_background();
+            prestarted.cancel_bounded().await;
         }
-        stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
+        if let Some(w) = workers_guard.ctrl.as_mut() {
+            w.teardown_started = Some(Instant::now());
+        }
+        stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task, ctrl_spawned_at, &stats)
+            .await;
+        workers_guard.ctrl = None;
         stop_flag.store(true, Ordering::SeqCst);
         media_session.close();
         control_session.close();
         media_rx_task.abort();
+        workers_guard.media_rx = None;
         power.finish(gate_sleep_ack);
+        let faults = stats.abandoned_worker_records();
+        if !faults.is_empty() {
+            let summary = faults
+                .iter()
+                .map(|(_, _, _, _, notice)| notice.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(summary);
+        }
         return Ok(());
     }
 
@@ -2174,28 +2415,58 @@ async fn run_streamer(
             let _ = err_tx.send(err);
         }
     };
+    let had_prestarted = worker.is_some();
+    let enc_spawned_at = worker
+        .as_ref()
+        .map_or_else(Instant::now, EncoderStartup::spawned_at);
     let spawned = match worker {
         Some(worker) => worker.release(Box::new(run_encoder)),
         None => std::thread::Builder::new()
-            .name("plugged-in-screen-host".into())
+            .name(ENCODER_THREAD_NAME.into())
             .spawn(run_encoder),
     };
     let enc_thread = match spawned {
         Ok(t) => t,
         Err(e) => {
-            stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
+            let failed_worker = super::AbandonedWorker::new(
+                if had_prestarted {
+                    PRESTART_THREAD_NAME
+                } else {
+                    ENCODER_THREAD_NAME
+                },
+                enc_spawned_at,
+                Duration::ZERO,
+                super::WorkerFaultDisposition::SpawnFailed,
+                Some(e.to_string()),
+            );
+            eprintln!("[plugged-in-session] {}", failed_worker.notice());
+            stats.record_abandoned_worker(&failed_worker);
+            if let Some(w) = workers_guard.ctrl.as_mut() {
+                w.teardown_started = Some(Instant::now());
+            }
+            stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task, ctrl_spawned_at, &stats)
+                .await;
+            workers_guard.ctrl = None;
             stop_flag.store(true, Ordering::SeqCst);
             media_session.close();
             control_session.close();
             media_rx_task.abort();
+            workers_guard.media_rx = None;
             power.finish(None);
             return Err(format!(
                 "failed to spawn plugged-in-screen-host thread: {e}"
             ));
         }
     };
+    workers_guard.encoder = Some(TrackedHostWorker {
+        name: ENCODER_THREAD_NAME,
+        spawned_at: enc_spawned_at,
+        teardown_started: None,
+        abort_handle: None,
+    });
 
     // Platform-agnostic `PICR` cursor sender over the `VO` control session (single owner).
+    let cursor_spawned_at = Instant::now();
     let cursor_task = {
         let cur_session = control_session.clone();
         let cur_stop = Arc::clone(&stop_flag);
@@ -2208,19 +2479,33 @@ async fn run_streamer(
             move || cur_stop.load(Ordering::Relaxed) || *cur_shutdown_rx.borrow(),
         )
     };
+    workers_guard.cursor = Some(TrackedHostWorker {
+        name: CURSOR_TASK_NAME,
+        spawned_at: cursor_spawned_at,
+        teardown_started: None,
+        abort_handle: Some(cursor_task.abort_handle()),
+    });
 
     // Concurrent low-priority bulk workload on `VO`, started only after viewer activity.
     let bulk_task = bulk_workload
         .zip(bulk_feed.clone())
         .map(|(workload, feed)| {
-            spawn_bulk_sender(
+            let spawned_at = Instant::now();
+            let handle = spawn_bulk_sender(
                 control_session.clone(),
                 Arc::clone(&relay_clamp),
                 workload,
                 feed,
                 Arc::clone(&stats),
                 internal_shutdown_rx.clone(),
-            )
+            );
+            workers_guard.bulk = Some(TrackedHostWorker {
+                name: BULK_TASK_NAME,
+                spawned_at,
+                teardown_started: None,
+                abort_handle: Some(handle.abort_handle()),
+            });
+            (handle, spawned_at)
         });
     let mut last_media_stats_publish: Option<Instant> = None;
 
@@ -2242,7 +2527,13 @@ async fn run_streamer(
         }
         let current_path = media_session.network_path();
         let tier = media_session.carrier_tier();
-        if relay_clamp.observe(tier, &current_path) || tier != last_tier {
+        if relay_clamp.observe_legs(
+            tier,
+            &current_path,
+            control_session.carrier_tier(),
+            &control_session.network_path(),
+        ) || tier != last_tier
+        {
             reanchor_abr_on_path_switch(&abr, &stats, true);
             wake_encoder(&input_wake);
         } else if current_path != last_media_network_path {
@@ -2333,18 +2624,19 @@ async fn run_streamer(
                         }
                         let send_us = now_monotonic_us();
                         ef.send_ts_us = send_us;
-                        let (abr_kbps, need_vcfg_reannounce) = abr
+                        let (abr_kbps, need_vcfg_reannounce, current_wire_gen) = abr
                             .lock()
                             .map(|g| {
                                 (
                                     g.current_kbps(),
                                     ef.is_keyframe && !g.is_first_picture_acknowledged(),
+                                    g.wire_stream_gen(),
                                 )
                             })
-                            .unwrap_or((0, false));
+                            .unwrap_or((0, false, wire_gen));
                         if need_vcfg_reannounce
                             && let Some(pkt) = encode_vcfg_datagram(
-                                wire_gen,
+                                current_wire_gen,
                                 ef.width,
                                 ef.height,
                                 60,
@@ -2460,16 +2752,21 @@ async fn run_streamer(
     }
 
     drop(audio);
+    // No rebind may race teardown; also unregisters its power/network listeners.
+    drop(rebind);
+    // Step 1: stop `PIIN` intake and release held input with zero delay (`ctrl_task` exits and
+    // `InputInjectorGuard::drop` runs `release_all()`). F-13: this runs unconditionally
+    // before any media wait (deferred parity flush, drain, encoder join).
+    if let Some(w) = workers_guard.ctrl.as_mut() {
+        w.teardown_started = Some(Instant::now());
+    }
+    stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task, ctrl_spawned_at, &stats).await;
+    workers_guard.ctrl = None;
+
     if !deferred_parity.is_empty() && !media_session.is_closed() {
         let slices = std::mem::take(&mut deferred_parity);
         flush_deferred_parity(&media_session, slices).await;
     }
-
-    // No rebind may race teardown; also unregisters its power/network listeners.
-    drop(rebind);
-    // Step 1: stop `PIIN` intake and release held input with zero delay (`ctrl_task` exits and
-    // `InputInjectorGuard::drop` runs `release_all()` before any media drain).
-    stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task).await;
 
     // Step 2: stop capture, cancel the bulk workload, and drop every queued media slice.
     drop(frame_rx);
@@ -2477,7 +2774,11 @@ async fn run_streamer(
     if let Ok(_guard) = input_wake.0.lock() {
         input_wake.1.notify_all();
     }
-    stop_bulk_task(bulk_task).await;
+    if let Some(w) = workers_guard.bulk.as_mut() {
+        w.teardown_started = Some(Instant::now());
+    }
+    stop_bulk_task(bulk_task, &stats).await;
+    workers_guard.bulk = None;
     // Only a graceful host-initiated shutdown with a JSONL trace writer gives in-flight
     // `FrameHost` slices a bounded drain window (covering wireless/AWDL jitter bursts up to
     // ~350 ms) before `CONNECTION_CLOSE`; exit immediately if the viewer already closed. Sleep,
@@ -2496,15 +2797,23 @@ async fn run_streamer(
     media_session.close();
     control_session.close();
     media_rx_task.abort();
+    workers_guard.media_rx = None;
 
-    stop_cursor_task(cursor_task).await;
+    if let Some(w) = workers_guard.cursor.as_mut() {
+        w.teardown_started = Some(Instant::now());
+    }
+    stop_cursor_task(cursor_task, cursor_spawned_at, &stats).await;
+    workers_guard.cursor = None;
 
-    // Join the dedicated OS capture/encode thread off the Tokio worker pool so
-    // `MacVirtualDisplay` / `MacScreenCapturer` / `LinuxVaapiHevcEncoder` drop cleanly.
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = enc_thread.join();
-    })
-    .await;
+    // Join the dedicated OS capture/encode thread (bounded, F-13) so `MacVirtualDisplay` /
+    // `MacScreenCapturer` / `LinuxVaapiHevcEncoder` drop cleanly. A wedged or panicked worker is
+    // recorded as a fault with its actual spawn age; input was already released in step 1 and the
+    // legs are closed.
+    if let Some(w) = workers_guard.encoder.as_mut() {
+        w.teardown_started = Some(Instant::now());
+    }
+    let _encoder_faulted = join_encoder_bounded(enc_thread, enc_spawned_at, &stats).await;
+    workers_guard.encoder = None;
 
     if let Some(ref tele) = telemetry {
         tele.drain_producers();
@@ -2521,6 +2830,16 @@ async fn run_streamer(
         if !shutdown_requested && !sleep_triggered {
             return Err(err);
         }
+    }
+    let faults = stats.abandoned_worker_records();
+    if !faults.is_empty() {
+        // Never report a session that ended with an abandoned, aborted, or panicked worker as clean.
+        let summary = faults
+            .iter()
+            .map(|(_, _, _, _, notice)| notice.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(summary);
     }
     Ok(())
 }

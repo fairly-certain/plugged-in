@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use plugged_in_media::{
-    CursorDatagram, CursorDatagramFilter, DecoderFactory, FrameReassembler,
-    PixelFormat, ReassemblerDropReason, VideoDecoder, now_monotonic_us,
+    CursorDatagram, CursorDatagramFilter, DecoderFactory, FrameReassembler, PixelFormat,
+    ReassemblerDropReason, VideoDecoder, now_monotonic_us,
 };
 use plugged_in_platform::BufferProfile;
 use plugged_in_protocol::{
@@ -156,68 +156,67 @@ pub(crate) async fn run_receiver_loop(
 ) {
     // ~75 ms debounced wake / network-change rebind of both viewer endpoints (`W3-03`).
     let mut rebind = rebind_sources.coordinator();
-    let (ctrl_peer, media_peer, disconnect_label_addr) = if let Some(target_ctrl) =
-        viewer_dial_target
-    {
-        let bind_any = ephemeral_bind_for(target_ctrl);
-        let path = PathKind::classify_ip(target_ctrl.ip());
-        let ctrl_peer = match QuicPeer::bind_with_options(
-            bind_any,
-            path,
-            TrafficClass::InteractiveVoice,
-            BufferProfile::Input,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                host.on_notice(format!("viewer dial ctrl bind error: {e}"));
-                return;
-            }
-        };
-        let media_peer = match QuicPeer::bind_with_options(
-            bind_any,
-            path,
-            TrafficClass::InteractiveVideo,
-            BufferProfile::Media,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                host.on_notice(format!("viewer dial media bind error: {e}"));
-                return;
-            }
-        };
-        (ctrl_peer, media_peer, target_ctrl)
-    } else {
-        // Media leg binds an OS-assigned ephemeral port on the control IP (announced to the
-        // dialer via `MAGIC_MEDI`) unless an explicit media address is configured.
-        let media_addr = media_bind_addr.unwrap_or_else(|| SocketAddr::new(bind_addr.ip(), 0));
-        let bind_path = PathKind::classify_ip(bind_addr.ip());
+    let (ctrl_peer, media_peer, disconnect_label_addr) =
+        if let Some(target_ctrl) = viewer_dial_target {
+            let bind_any = ephemeral_bind_for(target_ctrl);
+            let path = PathKind::classify_ip(target_ctrl.ip());
+            let ctrl_peer = match QuicPeer::bind_with_options(
+                bind_any,
+                path,
+                TrafficClass::InteractiveVoice,
+                BufferProfile::Input,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    host.on_notice(format!("viewer dial ctrl bind error: {e}"));
+                    return;
+                }
+            };
+            let media_peer = match QuicPeer::bind_with_options(
+                bind_any,
+                path,
+                TrafficClass::InteractiveVideo,
+                BufferProfile::Media,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    host.on_notice(format!("viewer dial media bind error: {e}"));
+                    return;
+                }
+            };
+            (ctrl_peer, media_peer, target_ctrl)
+        } else {
+            // Media leg binds an OS-assigned ephemeral port on the control IP (announced to the
+            // dialer via `MAGIC_MEDI`) unless an explicit media address is configured.
+            let media_addr = media_bind_addr.unwrap_or_else(|| SocketAddr::new(bind_addr.ip(), 0));
+            let bind_path = PathKind::classify_ip(bind_addr.ip());
 
-        let ctrl_peer = match QuicPeer::bind_with_options(
-            bind_addr,
-            bind_path,
-            TrafficClass::InteractiveVoice,
-            BufferProfile::Input,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                host.on_notice(format!("bind error ({bind_addr}): {e}"));
-                return;
-            }
+            let ctrl_peer = match QuicPeer::bind_with_options(
+                bind_addr,
+                bind_path,
+                TrafficClass::InteractiveVoice,
+                BufferProfile::Input,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    host.on_notice(format!("bind error ({bind_addr}): {e}"));
+                    return;
+                }
+            };
+            let media_peer = match QuicPeer::bind_with_options(
+                media_addr,
+                bind_path,
+                TrafficClass::InteractiveVideo,
+                BufferProfile::Media,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    host.on_notice(format!("media bind error ({media_addr}): {e}"));
+                    return;
+                }
+            };
+            (ctrl_peer, media_peer, bind_addr)
         };
-        let media_peer = match QuicPeer::bind_with_options(
-            media_addr,
-            bind_path,
-            TrafficClass::InteractiveVideo,
-            BufferProfile::Media,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                host.on_notice(format!("media bind error ({media_addr}): {e}"));
-                return;
-            }
-        };
-        (ctrl_peer, media_peer, bind_addr)
-    };
 
     while !stop.load(Ordering::Relaxed) {
         let (ctrl_session, media_session) = if let Some(target_ctrl) = viewer_dial_target {
@@ -373,7 +372,6 @@ pub(crate) async fn run_receiver_loop(
         let dec_notify = Arc::new(tokio::sync::Notify::new());
         let mut decoder: Option<Box<dyn VideoDecoder>> = None;
         let mut decoder_dims: Option<(u32, u32)> = None;
-        let mut decoder_error: Option<String> = None;
 
         let mut frames_rendered: u64 = 0;
         let mut win_frames: u64 = 0;
@@ -403,11 +401,15 @@ pub(crate) async fn run_receiver_loop(
         let mut anomaly_detector = telemetry::AnomalyDetector::new();
 
         // Unified platform-agnostic receiver loop driven by `VideoDecoder` + `DecoderFactory`.
-        loop {
+        let decoder_failure = loop {
+            // Both the asynchronous drain and synchronous submit return here.
+            if let Some(reason) = viewer_decoder_failure(decoder.as_deref()) {
+                break Some(reason);
+            }
             tokio::select! {
                 _ = shutdown_notify.notified() => {
                     send_redundant_release_all(&ctrl_for_input);
-                    break;
+                    break None;
                 }
                 Some(()) = release_all_rx.recv() => {
                     send_redundant_release_all(&ctrl_for_input);
@@ -520,9 +522,7 @@ pub(crate) async fn run_receiver_loop(
                     let needs_kf = reassembler.needs_keyframe();
                     let fec_delta = stats.frames_fec_recovered.saturating_sub(prev_fec_recovered);
                     prev_fec_recovered = stats.frames_fec_recovered;
-                    let status = if decoder_error.is_some() {
-                        SessionLinkStatus::Degraded
-                    } else if frames_rendered == 0 {
+                    let status = if frames_rendered == 0 {
                         SessionLinkStatus::Waiting
                     } else if win_frames == 0 && win_bytes == 0 {
                         SessionLinkStatus::IdleSkipping
@@ -531,9 +531,7 @@ pub(crate) async fn run_receiver_loop(
                     } else {
                         SessionLinkStatus::Live
                     };
-                    let notice = if decoder_error.is_some() {
-                        decoder_error.clone()
-                    } else if frames_rendered == 0 && hud_ticks >= 12 {
+                    let notice = if frames_rendered == 0 && hud_ticks >= 12 {
                         Some(
                             "Waiting for remote video stream — if sharing a Linux screen or Sidecar Display for the first time, approve the ScreenCast prompt on the remote host."
                                 .into(),
@@ -627,7 +625,7 @@ pub(crate) async fn run_receiver_loop(
                     }
                 }
                 res = media_session.recv_raw_datagram() => {
-                    let Ok(dgram) = res else { break };
+                    let Ok(dgram) = res else { break None };
                     // Late `MAGIC_BIND` retransmits / duplicate `MAGIC_BOK`s from pairing.
                     if absorb_post_bind_datagram(&media_session, &dgram, BindLegRole::Media) {
                         continue;
@@ -719,17 +717,12 @@ pub(crate) async fn run_receiver_loop(
                             Ok(d) => {
                                 decoder = Some(d);
                                 decoder_dims = Some(dims);
-                                decoder_error = None;
                             }
                             Err(e) => {
                                 let msg = format!(
                                     "Video decoder init failed ({}x{}): {e}",
                                     dims.0, dims.1
                                 );
-                                decoder = None;
-                                decoder_dims = None;
-                                decoder_error = Some(msg.clone());
-                                reassembler.mark_decode_error();
                                 host.on_drop_event(
                                     "viewer_decode_err",
                                     encoded.capture_seq,
@@ -744,6 +737,7 @@ pub(crate) async fn run_receiver_loop(
                                     Some(encoded.frame_id),
                                     &msg,
                                 );
+                                break Some(msg);
                             }
                         }
                     }
@@ -832,10 +826,66 @@ pub(crate) async fn run_receiver_loop(
                     }
                 }
             }
-        }
+        };
 
         send_redundant_release_all(&ctrl_for_input);
         ctrl_task.abort();
-        host.on_peer_disconnected(disconnect_label_addr);
+        if finish_viewer_session(host.as_ref(), disconnect_label_addr, decoder_failure).is_break() {
+            return;
+        }
     }
+}
+
+fn viewer_decoder_failure(decoder: Option<&dyn VideoDecoder>) -> Option<String> {
+    decoder?
+        .terminal_error()
+        .map(|reason| format!("Video decoding stopped: {reason}"))
+}
+
+fn finish_viewer_session(
+    host: &dyn ScreenShareHost,
+    address: SocketAddr,
+    decoder_failure: Option<String>,
+) -> std::ops::ControlFlow<()> {
+    host.on_peer_disconnected(address);
+    if let Some(reason) = decoder_failure {
+        host.on_notice(reason);
+        return std::ops::ControlFlow::Break(());
+    }
+    std::ops::ControlFlow::Continue(())
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_viewer_exits_when_decoder_factory_cannot_recover() {
+    use plugged_in_media::{MediaError, NullVideoDecoder, decoder::RecoveringDecoder};
+    let mut decoder = RecoveringDecoder::new(Box::<NullVideoDecoder>::default(), || {
+        Err(MediaError::Unavailable("GPU offline".into()))
+    });
+    assert!(viewer_decoder_failure(Some(&decoder)).is_none());
+    decoder.reset();
+    #[derive(Default)]
+    struct Host(std::sync::Mutex<Vec<String>>);
+    impl ScreenShareHost for Host {
+        fn on_video_frame(
+            &self,
+            _: &plugged_in_media::VideoFrame,
+            _: bool,
+        ) -> crate::config::FramePresentation {
+            panic!("terminal decoder produced a frame")
+        }
+        fn on_notice(&self, msg: String) {
+            self.0.lock().expect("events").push(msg);
+        }
+        fn on_peer_disconnected(&self, _: SocketAddr) {
+            self.0.lock().expect("events").push("disconnected".into());
+        }
+    }
+    let host = Host::default();
+    let failure = viewer_decoder_failure(Some(&decoder));
+    assert!(finish_viewer_session(&host, ([127, 0, 0, 1], 1234).into(), failure).is_break());
+    let events = host.0.lock().expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], "disconnected");
+    assert!(events[1].contains("GPU offline"));
 }

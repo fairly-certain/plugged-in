@@ -276,8 +276,9 @@ impl MacPixelBuffer {
         f: impl FnOnce(Nv12PlanesRef<'_>) -> R,
     ) -> Result<R, MediaError> {
         // SAFETY: Read-only lock on a live `CVPixelBufferRef`.
-        let lock =
-            unsafe { ffi::CVPixelBufferLockBaseAddress(self.raw, ffi::kCVPixelBufferLock_ReadOnly) };
+        let lock = unsafe {
+            ffi::CVPixelBufferLockBaseAddress(self.raw, ffi::kCVPixelBufferLock_ReadOnly)
+        };
         if lock != ffi::kCVReturnSuccess {
             return Err(MediaError::OsStatus {
                 context: "CVPixelBufferLockBaseAddress(read)",
@@ -285,33 +286,89 @@ impl MacPixelBuffer {
             });
         }
 
-        // SAFETY: Buffer is locked read-only; plane slices are strictly bounded by `bpr * rows`
-        // and dropped before unlocking immediately below.
-        let out = unsafe {
-            let y_ptr = ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 0).cast::<u8>();
-            let y_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 0);
-            let uv_ptr = ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 1).cast::<u8>();
-            let uv_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 1);
-            let uv_rows = self.height as usize / pixel_format.chroma_height_div() as usize;
-
-            let y_slice = std::slice::from_raw_parts(y_ptr, y_bpr * self.height as usize);
-            let uv_slice = std::slice::from_raw_parts(uv_ptr, uv_bpr * uv_rows);
-
-            let res = f(Nv12PlanesRef {
-                width: self.width,
-                height: self.height,
-                y_plane: y_slice,
-                y_stride: y_bpr,
-                uv_plane: uv_slice,
-                uv_stride: uv_bpr,
-                pixel_format,
-                matrix,
-            });
-            ffi::CVPixelBufferUnlockBaseAddress(self.raw, ffi::kCVPixelBufferLock_ReadOnly);
-            res
+        struct ReadLock(ffi::CVPixelBufferRef);
+        impl Drop for ReadLock {
+            fn drop(&mut self) {
+                // SAFETY: Created only after a successful read lock.
+                unsafe {
+                    ffi::CVPixelBufferUnlockBaseAddress(self.0, ffi::kCVPixelBufferLock_ReadOnly);
+                }
+            }
+        }
+        let _lock = ReadLock(self.raw);
+        unsafe extern "C" {
+            fn CVPixelBufferGetPixelFormatType(buffer: ffi::CVPixelBufferRef) -> ffi::OSType;
+            fn CVPixelBufferGetPlaneCount(buffer: ffi::CVPixelBufferRef) -> usize;
+            fn CVPixelBufferGetHeightOfPlane(buffer: ffi::CVPixelBufferRef, plane: usize) -> usize;
+            fn CVPixelBufferGetWidthOfPlane(buffer: ffi::CVPixelBufferRef, plane: usize) -> usize;
+        }
+        let invalid = || {
+            MediaError::InvalidBitstream("CVPixelBuffer format or plane geometry mismatch".into())
         };
-
-        Ok(out)
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let div = pixel_format.chroma_height_div() as usize;
+        // SAFETY: The buffer is live and locked. Check plane count before indexing.
+        let (actual, count) = unsafe {
+            (
+                CVPixelBufferGetPixelFormatType(self.raw),
+                CVPixelBufferGetPlaneCount(self.raw),
+            )
+        };
+        let matches_format = actual == cv_pixel_format_for(pixel_format, ColorMatrix::Bt709Full)
+            || actual == cv_pixel_format_for(pixel_format, ColorMatrix::Bt709Video)
+            || (pixel_format == PixelFormat::P422_10 && actual == u32::from_be_bytes(*b"p422"));
+        if !matches_format
+            || count < 2
+            || w == 0
+            || h == 0
+            || !w.is_multiple_of(2)
+            || !h.is_multiple_of(div)
+        {
+            return Err(invalid());
+        }
+        let row_bytes = w
+            .checked_mul(pixel_format.bytes_per_component())
+            .ok_or_else(invalid)?;
+        let plane = |index, width, rows| {
+            // SAFETY: Only indices 0 and 1 are queried, both present above.
+            let (ptr, stride, cols, height) = unsafe {
+                (
+                    ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, index).cast::<u8>(),
+                    ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, index),
+                    CVPixelBufferGetWidthOfPlane(self.raw, index),
+                    CVPixelBufferGetHeightOfPlane(self.raw, index),
+                )
+            };
+            if ptr.is_null() || cols != width || height != rows || stride < row_bytes {
+                return Err(invalid());
+            }
+            let len = stride
+                .checked_mul(rows)
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(invalid)?;
+            Ok((ptr, stride, len))
+        };
+        let (y, y_stride, y_len) = plane(0, w, h)?;
+        let (uv, uv_stride, uv_len) = plane(1, w / 2, h / div)?;
+        // SAFETY: Both planes match the requested layout and their checked lengths
+        // cover only CoreVideo's locked rows. The callback cannot retain the slices.
+        let (y_plane, uv_plane) = unsafe {
+            (
+                std::slice::from_raw_parts(y, y_len),
+                std::slice::from_raw_parts(uv, uv_len),
+            )
+        };
+        Ok(f(Nv12PlanesRef {
+            width: self.width,
+            height: self.height,
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            pixel_format,
+            matrix,
+        }))
     }
 
     pub fn width(&self) -> u32 {
@@ -355,25 +412,41 @@ impl MacPixelBuffer {
     }
 }
 
+use crate::bounded_native::{
+    CallbackFence, CallbackRegistry, TEARDOWN_BUDGET, run_bounded_teardown,
+};
+
 struct DecodeContext {
-    last_frame: std::sync::Mutex<Option<Result<MacPixelBuffer, MediaError>>>,
+    /// Single in-flight frame slot. The ticket it issues is the `sourceFrameRefCon`.
+    fence: CallbackFence<(), Result<MacPixelBuffer, MediaError>>,
 }
 
+/// Live decoder callback contexts keyed by decoder token. The token is the
+/// `decompressionOutputRefCon`, so `VideoToolbox` never holds a pointer into Rust-owned memory.
+static DECODE_CONTEXTS: CallbackRegistry<DecodeContext> = CallbackRegistry::new();
+
+/// `VTDecompressionOutputCallback`.
+///
+/// Both refcons are opaque integers issued by [`DECODE_CONTEXTS`] (decoder token) and
+/// [`CallbackFence::begin`] (frame ticket). A callback for a dropped decoder, a torn-down
+/// session, or an abandoned frame resolves to nothing and returns without retaining
+/// `image_buffer` or touching any decoder state.
 unsafe extern "C" fn vt_decode_callback(
     decompression_output_ref_con: *mut c_void,
-    _source_frame_ref_con: *mut c_void,
+    source_frame_ref_con: *mut c_void,
     status: ffi::OSStatus,
     info_flags: ffi::VTDecodeInfoFlags,
     image_buffer: ffi::CVImageBufferRef,
     _pts: ffi::CMTime,
     _duration: ffi::CMTime,
 ) {
-    if decompression_output_ref_con.is_null() {
+    let Some(ctx) = DECODE_CONTEXTS.resolve(decompression_output_ref_con.addr()) else {
+        return;
+    };
+    let ticket = source_frame_ref_con.addr();
+    if ctx.fence.claim(ticket).is_none() {
         return;
     }
-    // SAFETY: `decompression_output_ref_con` points to the pinned `DecodeContext` owned by
-    // `MacHevcDecoder`, which invalidates the session before dropping the box.
-    let ctx = unsafe { &*decompression_output_ref_con.cast::<DecodeContext>() };
     let res = if (info_flags & ffi::kVTDecodeInfo_FrameDropped) != 0 {
         Err(MediaError::FrameDropped(format!(
             "VideoToolbox decoder dropped frame (status={status}, info_flags={info_flags:#x})"
@@ -403,8 +476,25 @@ unsafe extern "C" fn vt_decode_callback(
             Ok(MacPixelBuffer::from_retained(image_buffer))
         }
     };
-    if let Ok(mut guard) = ctx.last_frame.lock() {
-        *guard = Some(res);
+    // A stale ticket drops `res` here, which releases the retained pixel buffer.
+    let _ = ctx.fence.deliver(ticket, res);
+}
+
+/// Owned `VTDecompressionSessionRef` handed to the bounded teardown worker.
+struct RetiredDecompressionSession(ffi::VTDecompressionSessionRef);
+
+// SAFETY: The session's in-flight frame is fenced before this value is built, the decoder never
+// touches the session again, and `VTDecompressionSessionInvalidate` / `CFRelease` may be called
+// from any thread.
+unsafe impl Send for RetiredDecompressionSession {}
+
+impl RetiredDecompressionSession {
+    fn invalidate_and_release(self) {
+        // SAFETY: `self.0` is a live session owned exclusively by this value.
+        unsafe {
+            ffi::VTDecompressionSessionInvalidate(self.0);
+            ffi::CFRelease(self.0.cast());
+        }
     }
 }
 
@@ -415,7 +505,10 @@ pub struct MacHevcDecoder {
     format_desc: Option<ffi::CMFormatDescriptionRef>,
     last_param_sets: Option<HevcParamSets>,
     session_creates: u64,
-    ctx: Box<DecodeContext>,
+    ctx: std::sync::Arc<DecodeContext>,
+    /// Decoder token registered in [`DECODE_CONTEXTS`] and passed as
+    /// `decompressionOutputRefCon`.
+    callback_token: usize,
     pixel_format: PixelFormat,
     matrix: ColorMatrix,
 }
@@ -424,8 +517,8 @@ pub struct MacHevcDecoder {
 pub type AppleHevcDecoder = MacHevcDecoder;
 
 // SAFETY: `VTDecompressionSessionRef` and `CMFormatDescriptionRef` are exclusively owned by
-// `MacHevcDecoder` (all decode/reconfigure operations require `&mut self`, callbacks synchronize
-// via `Mutex`, and `Drop` invalidates the session before releasing `ctx`).
+// `MacHevcDecoder` (all decode/reconfigure operations require `&mut self`, callbacks reach the
+// shared `DecodeContext` only through its registry token, and `Drop` retires that token).
 unsafe impl Send for MacHevcDecoder {}
 
 impl MacHevcDecoder {
@@ -434,14 +527,17 @@ impl MacHevcDecoder {
     }
 
     pub fn with_format(pixel_format: PixelFormat, matrix: ColorMatrix) -> Self {
+        let ctx = std::sync::Arc::new(DecodeContext {
+            fence: CallbackFence::new(),
+        });
+        let callback_token = DECODE_CONTEXTS.register(std::sync::Arc::clone(&ctx));
         Self {
             session: None,
             format_desc: None,
             last_param_sets: None,
             session_creates: 0,
-            ctx: Box::new(DecodeContext {
-                last_frame: std::sync::Mutex::new(None),
-            }),
+            ctx,
+            callback_token,
             pixel_format,
             matrix,
         }
@@ -453,13 +549,22 @@ impl MacHevcDecoder {
         self.session_creates
     }
 
+    /// Cumulative count of output callbacks that arrived for a frame or session that was already
+    /// abandoned and were discarded.
+    pub fn late_callbacks(&self) -> u64 {
+        self.ctx.fence.late_callbacks()
+    }
+
     fn teardown_session(&mut self) {
+        // Fence any in-flight frame first so a callback racing the invalidate is discarded.
+        self.ctx.fence.invalidate();
         if let Some(session) = self.session.take() {
-            // SAFETY: Invalidate & release existing VideoToolbox decompression session.
-            unsafe {
-                ffi::VTDecompressionSessionInvalidate(session);
-                ffi::CFRelease(session.cast());
-            }
+            let session = RetiredDecompressionSession(session);
+            // A wedged decoder service must not hang viewer shutdown. Past the deadline the
+            // invalidate call is abandoned and reported via `abandoned_native_workers()`.
+            let _ = run_bounded_teardown("vt-decoder-invalidate", TEARDOWN_BUDGET, move || {
+                session.invalidate_and_release();
+            });
         }
         if let Some(desc) = self.format_desc.take() {
             // SAFETY: Release owned format description.
@@ -469,7 +574,9 @@ impl MacHevcDecoder {
 
     fn init_with_param_sets(&mut self, ps: &HevcParamSets) -> Result<(), MediaError> {
         if ps.is_empty() {
-            return Err(MediaError::InvalidBitstream("empty HEVC parameter sets".into()));
+            return Err(MediaError::InvalidBitstream(
+                "empty HEVC parameter sets".into(),
+            ));
         }
         if self.last_param_sets.as_ref() == Some(ps) && self.session.is_some() {
             return Ok(());
@@ -529,11 +636,12 @@ impl MacHevcDecoder {
 
         let cb_rec = ffi::VTDecompressionOutputCallbackRecord {
             decompression_output_callback: Some(vt_decode_callback),
-            decompression_output_ref_con: (&raw mut *self.ctx).cast::<c_void>(),
+            decompression_output_ref_con: ptr::without_provenance_mut(self.callback_token),
         };
 
         let mut session: ffi::VTDecompressionSessionRef = ptr::null_mut();
-        // SAFETY: Valid format description, destination attributes, and pinned `ctx` callback refcon.
+        // SAFETY: Valid format description and destination attributes; the callback refcon is an
+        // opaque registry token that is never dereferenced.
         let status = unsafe {
             ffi::VTDecompressionSessionCreate(
                 ptr::null(),
@@ -656,22 +764,25 @@ impl MacHevcDecoder {
         }
         let _sample_guard = CfGuard(sample.cast());
 
-        if let Ok(mut g) = self.ctx.last_frame.lock() {
-            *g = None;
-        }
+        // Opening a new ticket fences every earlier frame of this decoder.
+        let ticket = self.ctx.fence.begin(());
 
         // `decode_flags = 0` performs synchronous low-latency decode so callback completes before return.
-        // SAFETY: `session` and `sample` are valid; callback writes result into `self.ctx.last_frame`.
+        // SAFETY: `session` and `sample` are valid; the frame refcon is an opaque ticket that is
+        // never dereferenced, and the callback publishes its result through `self.ctx.fence`.
         let d_st = unsafe {
             ffi::VTDecompressionSessionDecodeFrame(
                 session,
                 sample,
                 0,
-                ptr::null_mut(),
+                ptr::without_provenance_mut(ticket),
                 ptr::null_mut(),
             )
         };
         if d_st != 0 {
+            // Fence the ticket. A callback that already ran had its output dropped here, and one
+            // that still arrives is discarded.
+            self.ctx.fence.cancel(ticket);
             return Err(MediaError::OsStatus {
                 context: "VTDecompressionSessionDecodeFrame",
                 status: d_st,
@@ -679,13 +790,13 @@ impl MacHevcDecoder {
         }
 
         let decode_done_us = now_monotonic_us();
+        // Synchronous decode has already run the callback, so this never blocks. If no output was
+        // published the ticket is fenced and a late callback cannot reach a newer frame.
         let pb = self
             .ctx
-            .last_frame
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-            .ok_or_else(|| {
+            .fence
+            .wait(ticket, std::time::Duration::ZERO)
+            .map_err(|_| {
                 MediaError::InvalidBitstream("VideoToolbox decoder produced no output frame".into())
             })??;
 
@@ -705,6 +816,8 @@ impl MacHevcDecoder {
 
 impl Drop for MacHevcDecoder {
     fn drop(&mut self) {
+        // Retire the token first: from here on every callback of this decoder resolves to nothing.
+        DECODE_CONTEXTS.retire(self.callback_token);
         self.teardown_session();
     }
 }
@@ -721,9 +834,7 @@ const PREWARM_1080P_SPS: &[u8] = &[
     0x00, 0x7b, 0xa0, 0x03, 0xc0, 0x80, 0x11, 0x07, 0xcb, 0x88, 0x17, 0xb9, 0x16, 0x45, 0x2f, 0xfc,
     0xb9, 0xfc, 0x4f, 0xea, 0x6e, 0x04, 0x04, 0x04, 0x01,
 ];
-const PREWARM_1080P_PPS: &[u8] = &[
-    0x44, 0x01, 0xc0, 0x72, 0xf0, 0x53, 0x24,
-];
+const PREWARM_1080P_PPS: &[u8] = &[0x44, 0x01, 0xc0, 0x72, 0xf0, 0x53, 0x24];
 const PREWARM_1080P_HVCC_IDR: &[u8] = &[
     0x00, 0x00, 0x00, 0x3b, 0x4e, 0x01, 0x05, 0x32, 0x47, 0x56, 0x4a, 0xdc, 0x5c, 0x4c, 0x43, 0x3f,
     0x94, 0xef, 0xc5, 0x11, 0x3c, 0xd1, 0x43, 0xa8, 0x01, 0x00, 0x00, 0x03, 0x00, 0x01, 0x03, 0x00,
@@ -824,13 +935,45 @@ pub fn prewarm_hevc_decoder_service() {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nv12_buffer_rejects_mislabelled_422_before_callback() {
+        let matrix = ColorMatrix::Bt709Full;
+        let pb = MacPixelBuffer::new_nv12(320, 240, matrix).expect("allocate NV12");
+        let mut frame = VideoFrame {
+            frame_id: 1,
+            width: 320,
+            height: 240,
+            pixel_format: PixelFormat::P422_10,
+            matrix,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::MacPixelBuffer(pb),
+        };
+        assert!(matches!(
+            frame.with_nv12_planes(|_| panic!("invalid planes exposed")),
+            Err(MediaError::InvalidBitstream(_))
+        ));
+        frame.pixel_format = PixelFormat::Nv12;
+        frame
+            .with_nv12_planes(|p| {
+                assert_eq!(p.y_plane.len(), 240 * p.y_stride);
+                assert_eq!(p.uv_plane.len(), 120 * p.uv_stride);
+            })
+            .expect("matching NV12 after rejected read");
+    }
+
     #[test]
     fn apple_pixel_buffer_iosurface_retained_ptr_is_non_null_and_releasable() {
         let pb = MacPixelBuffer::new_nv12(320, 240, ColorMatrix::Bt709Full)
             .expect("create IOSurface-backed CVPixelBuffer");
         assert!(pb.has_iosurface());
         let retained = pb.iosurface_retained_ptr();
-        assert!(!retained.is_null(), "expected non-null retained IOSurfaceRef");
+        assert!(
+            !retained.is_null(),
+            "expected non-null retained IOSurfaceRef"
+        );
         assert_eq!(retained, pb.iosurface_ptr());
         // SAFETY: Balances the +1 CFRetain returned by `iosurface_retained_ptr()`.
         unsafe { ffi::CFRelease(retained.cast()) };

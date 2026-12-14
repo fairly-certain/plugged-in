@@ -33,7 +33,10 @@ pub use identity::{
     TrustAuthority, is_valid_sha256_hex,
 };
 pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow, TransitionOrder};
-pub use key_state::{KeyTransition, PressedKeys, ReceiverKeyState};
+pub use key_state::{
+    KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KEY_STATE_SNAPSHOT_WIRE_LEN, KeyStateSnapshot, KeyTransition,
+    MAGIC_PIKS, PressedKeys, ReceiverKeyState, ReleaseResult,
+};
 pub use mobile::{
     DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, MobileNetworkAction, MobileNetworkKind,
     MobileNetworkStateMachine, MobileNetworkTransition,
@@ -48,8 +51,10 @@ pub use seat::{
 };
 pub use wan::{
     CarrierTier, FORBIDDEN_PUBLIC_RELAY_DOMAINS, IrohEndpointsError, IrohSessionEndpoints,
+    RELAY_LIFT_STABILITY_MS, RELAY_LIFT_STABILITY_SECS, RELAY_LIFT_STABILITY_US,
     RELAYED_LOW_BANDWIDTH_LABEL, RELAYED_MAX_BITRATE_BPS, RELAYED_MAX_FPS, RelayDescriptor,
     RelayFallbackPolicy, RelayUrlError, SeatSourceStatus, SourceMode, SourceReadiness,
-    SourceResolution, StressDirective, StressPreset, is_forbidden_public_relay_host,
-    is_https_relayed, resolve_source_mode, validate_sovereign_relay_url,
+    SourceResolution, StressDirective, StressPreset, is_capped_recovery_relayed,
+    is_direct_for_relay_lift, is_forbidden_public_relay_host, is_https_relayed,
+    relay_lift_stability, resolve_source_mode, validate_sovereign_relay_url,
 };

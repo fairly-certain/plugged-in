@@ -130,6 +130,8 @@ pub(crate) const MAGIC_EXTM: [u8; 4] = *b"EXTM";
 /// [`plugged_in_protocol::StressDirective`]. Applied only with the host-side
 /// `diagnostics_stress` / owner permission.
 pub const MAGIC_STRS: [u8; 4] = *b"STRS";
+/// Authoritative viewer -> host key-state snapshot datagram magic (`PIKS`).
+pub use plugged_in_protocol::MAGIC_PIKS;
 pub(crate) const MAX_HOLD_US: u32 = 10_000_000;
 
 /// Encode an `STRS` stress directive datagram.
@@ -192,6 +194,573 @@ pub(crate) fn ephemeral_bind_for(remote: SocketAddr) -> SocketAddr {
         SocketAddr::from(([0u16; 8], 0))
     } else {
         SocketAddr::from(([0u8; 4], 0))
+    }
+}
+
+const TEARDOWN_RELEASE_MAX_ATTEMPTS: usize = 5;
+const TEARDOWN_RELEASE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+#[inline]
+const fn pinned_seq_is_strictly_newer(candidate: u64, baseline: u64) -> bool {
+    candidate != 0 && (baseline == 0 || (candidate.wrapping_sub(baseline) as i64) > 0)
+}
+
+/// RAII guard guaranteeing `release_all` is unconditionally called (with bounded retries on
+/// transient OS failure) on disconnect, error, shutdown, or task cancellation whenever
+/// `allow_input == true`.
+pub(crate) struct InputInjectorGuard {
+    pub(crate) _owned_lease: Option<plugged_in_platform::SeatLease>,
+    pub(crate) injector: Box<dyn plugged_in_platform::InputInjector>,
+    pub(crate) key_state: plugged_in_protocol::ReceiverKeyState,
+}
+
+impl Drop for InputInjectorGuard {
+    fn drop(&mut self) {
+        let mut last_err = None;
+        for attempt in 0..TEARDOWN_RELEASE_MAX_ATTEMPTS {
+            match self.injector.release_all(&mut self.key_state) {
+                Ok(())
+                    if !self.key_state.has_held_inputs()
+                        && !self.key_state.has_dirty_releases() =>
+                {
+                    return;
+                }
+                Ok(()) => {}
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+            if !self.key_state.has_held_inputs() && !self.key_state.has_dirty_releases() {
+                return;
+            }
+            if attempt + 1 < TEARDOWN_RELEASE_MAX_ATTEMPTS {
+                std::thread::sleep(TEARDOWN_RELEASE_RETRY_DELAY);
+            }
+        }
+        let unresolved_keys = plugged_in_protocol::PressedKeys([
+            self.key_state.pressed_keys().0[0] | self.key_state.dirty_release_keys().0[0],
+            self.key_state.pressed_keys().0[1] | self.key_state.dirty_release_keys().0[1],
+            self.key_state.pressed_keys().0[2] | self.key_state.dirty_release_keys().0[2],
+            self.key_state.pressed_keys().0[3] | self.key_state.dirty_release_keys().0[3],
+        ])
+        .count();
+        let unresolved_buttons = (self.key_state.pressed_buttons()
+            | self.key_state.dirty_release_buttons())
+        .count_ones();
+        if unresolved_keys > 0 || unresolved_buttons > 0 {
+            eprintln!(
+                "[plugged-in-session] WARNING: teardown release_all left {unresolved_keys} unresolved key(s) and {unresolved_buttons} unresolved button(s) after {TEARDOWN_RELEASE_MAX_ATTEMPTS} attempts (last_err={last_err:?})"
+            );
+        }
+    }
+}
+
+/// Inject one synthesized [`plugged_in_protocol::KeyTransition`] (watchdog/dirty-retry/snapshot
+/// release) with `seq = 0`.
+fn inject_pinned_key_transition(
+    injector: &mut dyn plugged_in_platform::InputInjector,
+    tr: plugged_in_protocol::KeyTransition,
+    now_us: u64,
+) -> Result<(), plugged_in_platform::PlatformError> {
+    use plugged_in_protocol::{InputEvent, InputKind, KeyTransition};
+    let ev = match tr {
+        KeyTransition::KeyUp(k) => InputEvent::new(0, now_us, InputKind::KeyUp, u16::from(k), 0, 0),
+        KeyTransition::KeyDown(k) => {
+            InputEvent::new(0, now_us, InputKind::KeyDown, u16::from(k), 1, 0)
+        }
+        KeyTransition::ButtonUp(b) => {
+            InputEvent::new(0, now_us, InputKind::MouseButton, u16::from(b), 0, 0)
+        }
+        KeyTransition::ButtonDown(b) => {
+            InputEvent::new(0, now_us, InputKind::MouseButton, u16::from(b), 1, 0)
+        }
+    };
+    injector.inject(&ev)
+}
+
+/// Record a host-side `InputTrace` (`rx -> inject`) for one received `PIIN` event.
+fn record_pinned_host_input_trace(
+    tele: &TelemetryHub,
+    prod: Option<&mut telemetry::FlightRecorderProducer>,
+    ev: &plugged_in_protocol::InputEvent,
+    key_code: u16,
+    rx_us: u64,
+    inject_us: u64,
+) {
+    let rec = telemetry::FlightRecord::input_trace(
+        inject_us,
+        telemetry::TraceRole::Host,
+        ev.seq,
+        crate::telemetry_hub::input_kind_code(ev.kind),
+        key_code,
+        ev.ts_us,
+        0,
+        0,
+        rx_us,
+        inject_us,
+    );
+    if !prod.is_some_and(|p| p.record(rec)) {
+        tele.record_flight(rec);
+    }
+    tele.emit_record_if_tracing(rec);
+}
+
+/// Outcome of processing one incoming `VO` control/input datagram in
+/// [`PinnedHostInputProcessor::handle_control_datagram`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinnedControlDatagramOutcome {
+    /// Datagram was ignored (malformed, unknown magic, or hard-refused in `ViewOnly` mode).
+    Ignored,
+    /// `CLKP` clock probe handled and `CLKR` reply transmitted on the control session.
+    ClockProbe,
+    /// `SYNC` keepalive echoed on the control session.
+    Sync,
+    /// `RDY0` viewer-ready signal received (caller should request a manual keyframe).
+    Ready0,
+    /// `VACK` video acknowledgement decoded (caller should apply ABR + IDR throttle).
+    VideoAck(VideoAckData),
+    /// `STRS` stress directive decoded (caller should authorize and apply it).
+    StressDirective(plugged_in_protocol::StressDirective),
+    /// `PIKS` authoritative key-state snapshot handled.
+    KeyStateSnapshot { accepted: bool, released: u32 },
+    /// `PIIN` input event handled (`injected` is `true` iff OS injection committed).
+    InputEvent { accepted: bool, injected: bool },
+}
+
+/// Production `VO` control/input datagram processor shared directly between
+/// [`run_pinned_host_streamer`]'s `ctrl_task` and GPU-free Tier A regression tests.
+///
+/// Owns the [`InputInjectorGuard`] (running bounded teardown `release_all` retries on drop),
+/// hard-refuses both `PIIN` and `PIKS` in `ViewOnly` mode, keeps `VACK`/`CLKP`/`SYNC`/`RDY0`
+/// out of the input deadman, stops refreshing the deadman on pointer motion/scroll once any
+/// `PIKS` snapshot has been accepted, and fences delayed older presses against every accepted
+/// `PIKS` snapshot (empty or non-empty).
+pub struct PinnedHostInputProcessor {
+    allow_input: bool,
+    input_guard: Option<InputInjectorGuard>,
+    seq_window: plugged_in_protocol::SeqWindow,
+    order: plugged_in_protocol::TransitionOrder,
+    saw_piks: bool,
+    last_accepted_snapshot: Option<plugged_in_protocol::KeyStateSnapshot>,
+    stats: std::sync::Arc<PinnedHostStats>,
+    first_rx: Option<std::sync::Arc<tokio::sync::Notify>>,
+    last_injected_input_seq: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    input_wake: Option<std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>>,
+    telemetry: Option<std::sync::Arc<TelemetryHub>>,
+    flight_prod: Option<telemetry::FlightRecorderProducer>,
+}
+
+impl PinnedHostInputProcessor {
+    /// Construct a standalone production `VO` input processor (for GPU-free Tier A tests and
+    /// embedded callers). When `allow_input == false`, any supplied injector is dropped unused.
+    #[must_use]
+    pub fn new(
+        allow_input: bool,
+        injector: Option<Box<dyn plugged_in_platform::InputInjector>>,
+        stats: std::sync::Arc<PinnedHostStats>,
+    ) -> Self {
+        let input_guard = if allow_input {
+            injector.map(|injector| InputInjectorGuard {
+                _owned_lease: None,
+                injector,
+                key_state: plugged_in_protocol::ReceiverKeyState::default(),
+            })
+        } else {
+            drop(injector);
+            None
+        };
+        Self {
+            allow_input,
+            input_guard,
+            seq_window: plugged_in_protocol::SeqWindow::new(),
+            order: plugged_in_protocol::TransitionOrder::default(),
+            saw_piks: false,
+            last_accepted_snapshot: None,
+            stats,
+            first_rx: None,
+            last_injected_input_seq: None,
+            input_wake: None,
+            telemetry: None,
+            flight_prod: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_for_host(
+        allow_input: bool,
+        input_guard: Option<InputInjectorGuard>,
+        stats: std::sync::Arc<PinnedHostStats>,
+        first_rx: std::sync::Arc<tokio::sync::Notify>,
+        last_injected_input_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        input_wake: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+        telemetry: Option<std::sync::Arc<TelemetryHub>>,
+        flight_prod: Option<telemetry::FlightRecorderProducer>,
+    ) -> Self {
+        Self {
+            allow_input,
+            input_guard: if allow_input { input_guard } else { None },
+            seq_window: plugged_in_protocol::SeqWindow::new(),
+            order: plugged_in_protocol::TransitionOrder::default(),
+            saw_piks: false,
+            last_accepted_snapshot: None,
+            stats,
+            first_rx: Some(first_rx),
+            last_injected_input_seq: Some(last_injected_input_seq),
+            input_wake: Some(input_wake),
+            telemetry,
+            flight_prod,
+        }
+    }
+
+    pub(crate) fn install_injector_guard(&mut self, guard: Option<InputInjectorGuard>) {
+        if self.allow_input {
+            self.input_guard = guard;
+        }
+    }
+
+    /// Inspect current logical receiver key state (`None` in `ViewOnly` or before injector init).
+    #[must_use]
+    pub fn key_state(&self) -> Option<&plugged_in_protocol::ReceiverKeyState> {
+        self.input_guard.as_ref().map(|g| &g.key_state)
+    }
+
+    /// Whether at least one valid `PIKS` snapshot has been accepted on this session.
+    #[must_use]
+    pub const fn saw_piks(&self) -> bool {
+        self.saw_piks
+    }
+
+    /// Shared host statistics updated by this processor.
+    #[must_use]
+    pub fn stats(&self) -> &std::sync::Arc<PinnedHostStats> {
+        &self.stats
+    }
+
+    /// Run one 100 ms host deadman + dirty-release retry tick at monotonic timestamp `now_us`.
+    /// Returns the total number of OS releases confirmed on this tick.
+    pub fn tick(&mut self, now_us: u64) -> u32 {
+        use std::sync::atomic::Ordering;
+
+        let Some(ref mut guard) = self.input_guard else {
+            return 0;
+        };
+        let injector = guard.injector.as_mut();
+        let mut released = 0u32;
+        if guard.key_state.has_dirty_releases() {
+            let retry = guard
+                .key_state
+                .retry_dirty_releases(|tr| inject_pinned_key_transition(injector, tr, now_us));
+            released = released.saturating_add(retry.released);
+        }
+        let (_fired, deadman) = guard.key_state.try_check_deadman(
+            now_us,
+            crate::pinned::PINNED_DEADMAN_TIMEOUT_US,
+            |tr| inject_pinned_key_transition(injector, tr, now_us),
+        );
+        released = released.saturating_add(deadman.released);
+        if released > 0 {
+            self.stats
+                .injected_events
+                .fetch_add(u64::from(released), Ordering::Release);
+        }
+        released
+    }
+
+    fn note_control_rx(&self) {
+        self.stats
+            .control_packets_rx
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        if let Some(ref notify) = self.first_rx {
+            notify.notify_one();
+        }
+    }
+
+    /// Process one incoming `VO` control/input datagram at monotonic receive timestamp `rx_us`.
+    pub fn handle_control_datagram<S: plugged_in_transport::TransportSession>(
+        &mut self,
+        ctrl_session: &S,
+        dgram: &[u8],
+        rx_us: u64,
+    ) -> PinnedControlDatagramOutcome {
+        use plugged_in_protocol::{
+            InputEvent, InputKind, KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KeyStateSnapshot,
+        };
+        use std::sync::atomic::Ordering;
+
+        if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
+            self.note_control_rx();
+            let mut reply = [0u8; 20];
+            reply[0..4].copy_from_slice(&MAGIC_CLKR);
+            reply[4..12].copy_from_slice(&dgram[4..12]);
+            reply[12..20].copy_from_slice(&rx_us.to_le_bytes());
+            let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&reply));
+            return PinnedControlDatagramOutcome::ClockProbe;
+        }
+        if dgram.len() >= 4 && dgram[0..4] == MAGIC_SYNC {
+            self.note_control_rx();
+            let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&MAGIC_SYNC));
+            return PinnedControlDatagramOutcome::Sync;
+        }
+        if dgram.len() >= 4 && dgram[0..4] == MAGIC_RDY0 {
+            self.note_control_rx();
+            return PinnedControlDatagramOutcome::Ready0;
+        }
+        if dgram.len() > 4
+            && dgram[0..4] == MAGIC_VACK
+            && let Ok(ControlMessage::VideoAck(ack)) = ControlMessage::from_bytes(&dgram[4..])
+        {
+            self.note_control_rx();
+            return PinnedControlDatagramOutcome::VideoAck(ack);
+        }
+        if dgram.len() > 4 && dgram[0..4] == MAGIC_STRS {
+            if let Some(directive) = decode_stress_directive(dgram) {
+                return PinnedControlDatagramOutcome::StressDirective(directive);
+            }
+            return PinnedControlDatagramOutcome::Ignored;
+        }
+        if dgram.len() == KEY_STATE_SNAPSHOT_DATAGRAM_LEN && dgram[0..4] == MAGIC_PIKS {
+            // Hard refusal: `PIKS` snapshots on a `ViewOnly` session are never decoded,
+            // counted as viewer activity, or applied.
+            if !self.allow_input {
+                return PinnedControlDatagramOutcome::Ignored;
+            }
+            let Some(snapshot) = KeyStateSnapshot::decode_datagram(dgram) else {
+                return PinnedControlDatagramOutcome::Ignored;
+            };
+            self.note_control_rx();
+            let Some(ref mut guard) = self.input_guard else {
+                return PinnedControlDatagramOutcome::KeyStateSnapshot {
+                    accepted: false,
+                    released: 0,
+                };
+            };
+            let injector = guard.injector.as_mut();
+            let Some(res) = guard.key_state.try_apply_snapshot(&snapshot, rx_us, |tr| {
+                inject_pinned_key_transition(injector, tr, rx_us)
+            }) else {
+                return PinnedControlDatagramOutcome::KeyStateSnapshot {
+                    accepted: false,
+                    released: 0,
+                };
+            };
+            self.saw_piks = true;
+            self.last_accepted_snapshot = Some(snapshot);
+            if !snapshot.has_held_inputs() {
+                let _ = self.order.accept(&InputEvent::new(
+                    snapshot.seq,
+                    rx_us,
+                    InputKind::ReleaseAll,
+                    0,
+                    0,
+                    0,
+                ));
+            } else {
+                // Non-empty snapshot: fence every absent key and button at `snapshot.seq` so a
+                // delayed press (`seq <= snapshot.seq`) for an absent control cannot sneak in.
+                for k in 0..=255u8 {
+                    if !snapshot.held_keys.contains(k) {
+                        let _ = self.order.accept(&InputEvent::new(
+                            snapshot.seq,
+                            rx_us,
+                            InputKind::KeyUp,
+                            u16::from(k),
+                            0,
+                            0,
+                        ));
+                    }
+                }
+                for b in 0..16u8 {
+                    if (snapshot.held_buttons & (1u16 << b)) == 0 {
+                        let _ = self.order.accept(&InputEvent::new(
+                            snapshot.seq,
+                            rx_us,
+                            InputKind::MouseButton,
+                            u16::from(b),
+                            0,
+                            0,
+                        ));
+                    }
+                }
+            }
+            if res.released > 0 {
+                self.stats
+                    .injected_events
+                    .fetch_add(u64::from(res.released), Ordering::Release);
+            }
+            return PinnedControlDatagramOutcome::KeyStateSnapshot {
+                accepted: true,
+                released: res.released,
+            };
+        }
+        if dgram.len() == crate::pinned::PINNED_INPUT_WIRE_LEN
+            && dgram[0..4] == crate::pinned::MAGIC_PIIN
+        {
+            // Hard refusal: `PIIN` frames on a `ViewOnly` session are never decoded,
+            // counted as viewer activity, or injected.
+            if !self.allow_input {
+                return PinnedControlDatagramOutcome::Ignored;
+            }
+            let Some(ev) = InputEvent::decode(&dgram[4..]) else {
+                return PinnedControlDatagramOutcome::Ignored;
+            };
+            self.note_control_rx();
+            let Some(ref mut guard) = self.input_guard else {
+                return PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                };
+            };
+            // Wrapping-safe snapshot fence supplementing `TransitionOrder`: drop any delayed press
+            // with `seq <= last_accepted_snapshot.seq` for a key/button absent from that snapshot.
+            if ev.seq != 0
+                && let Some(snap) = self.last_accepted_snapshot
+                && !pinned_seq_is_strictly_newer(ev.seq, snap.seq)
+            {
+                let fenced = match ev.kind {
+                    InputKind::KeyDown => {
+                        u8::try_from(ev.code).is_ok_and(|k| !snap.held_keys.contains(k))
+                    }
+                    InputKind::MouseButton if ev.val_a != 0 => {
+                        ev.code < 16 && (snap.held_buttons & (1u16 << ev.code)) == 0
+                    }
+                    _ => false,
+                };
+                if fenced {
+                    return PinnedControlDatagramOutcome::InputEvent {
+                        accepted: false,
+                        injected: false,
+                    };
+                }
+            }
+            if !self.order.accept(&ev) {
+                return PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                };
+            }
+            if ev.kind == InputKind::ReleaseAll {
+                if ev.seq > 0 {
+                    guard.key_state.note_input_seq(ev.seq);
+                }
+                let ok = guard.injector.release_all(&mut guard.key_state).is_ok();
+                if ok {
+                    guard.key_state.on_keepalive(rx_us);
+                }
+                if let Some(ref tele) = self.telemetry {
+                    let inject_us = plugged_in_media::now_monotonic_us();
+                    // Never clobber `last_injected_input_seq` with `ReleaseAll`.
+                    record_pinned_host_input_trace(
+                        tele,
+                        self.flight_prod.as_mut(),
+                        &ev,
+                        0,
+                        rx_us,
+                        inject_us,
+                    );
+                }
+                return PinnedControlDatagramOutcome::InputEvent {
+                    accepted: true,
+                    injected: ok,
+                };
+            }
+            if ev.seq != 0 && !self.seq_window.mark_seen(ev.seq) {
+                return PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                };
+            }
+            let injector = guard.injector.as_mut();
+            let injected = match ev.kind {
+                InputKind::KeyDown => {
+                    if let Ok(hid) = u8::try_from(ev.code) {
+                        guard.key_state.note_input_seq(ev.seq);
+                        matches!(
+                            guard
+                                .key_state
+                                .try_key_down(hid, rx_us, |_| injector.inject(&ev)),
+                            Ok(Some(_))
+                        )
+                    } else {
+                        false
+                    }
+                }
+                InputKind::KeyUp => {
+                    if let Ok(hid) = u8::try_from(ev.code) {
+                        guard.key_state.note_input_seq(ev.seq);
+                        matches!(
+                            guard
+                                .key_state
+                                .try_key_up(hid, rx_us, |_| injector.inject(&ev)),
+                            Ok(Some(_))
+                        )
+                    } else {
+                        false
+                    }
+                }
+                InputKind::MouseButton => {
+                    if ev.code < 16 {
+                        guard.key_state.note_input_seq(ev.seq);
+                        matches!(
+                            guard
+                                .key_state
+                                .try_button(ev.code as u8, ev.val_a != 0, rx_us, |_| injector
+                                    .inject(&ev),),
+                            Ok(Some(_))
+                        )
+                    } else {
+                        false
+                    }
+                }
+                InputKind::MouseAccum
+                | InputKind::MouseAbs
+                | InputKind::ScrollContinuous
+                | InputKind::ScrollDiscrete => {
+                    if injector.inject(&ev).is_ok() {
+                        // Once `PIKS` has been observed on this session, only discrete events and
+                        // accepted `PIKS` heartbeats refresh the held-input deadman. Legacy
+                        // viewers without `PIKS` still refresh on successful drag motion.
+                        if !self.saw_piks {
+                            guard.key_state.on_keepalive(rx_us);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => injector.inject(&ev).is_ok(),
+            };
+            if injected {
+                let inject_us = plugged_in_media::now_monotonic_us();
+                self.stats.injected_events.fetch_add(1, Ordering::Release);
+                if ev.seq > 0 {
+                    if let Some(ref last_seq) = self.last_injected_input_seq {
+                        last_seq.fetch_max(ev.seq, Ordering::Release);
+                    }
+                    if let Some(ref wake) = self.input_wake
+                        && let Ok(mut woken_seq) = wake.0.lock()
+                        && ev.seq > *woken_seq
+                    {
+                        *woken_seq = ev.seq;
+                        wake.1.notify_one();
+                    }
+                }
+                if let Some(ref tele) = self.telemetry {
+                    record_pinned_host_input_trace(
+                        tele,
+                        self.flight_prod.as_mut(),
+                        &ev,
+                        ev.code,
+                        rx_us,
+                        inject_us,
+                    );
+                }
+            }
+            return PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected,
+            };
+        }
+        PinnedControlDatagramOutcome::Ignored
     }
 }
 
