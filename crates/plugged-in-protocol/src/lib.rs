@@ -45,9 +45,9 @@ pub use permissions::{PermissionEntry, PermissionKind, PermissionReport, Permiss
 pub use seat::{
     ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, FormFactor, NetworkPath,
     PinScheme, SEAT_KVM_MIN_PROTOCOL_VERSION, SEAT_PROTOCOL_VERSION, SESSION_BINDING_TOKEN_HEX_LEN,
-    ScreenDialDirection, ScreenPermission, ScreenShareAnswer, ScreenShareOffer, SeatAnswer,
-    SeatDescriptor, SeatOffer, SeatReadiness, SeatRequest, SeatResponse, SeatRole, SeatSummary,
-    ViewerSessionGrant, is_valid_session_binding_token,
+    ScreenDialDirection, ScreenPermission, ScreenReplaceAnswer, ScreenShareAnswer,
+    ScreenShareOffer, SeatAnswer, SeatDescriptor, SeatOffer, SeatReadiness, SeatRequest,
+    SeatResponse, SeatRole, SeatSummary, ViewerSessionGrant, is_valid_session_binding_token,
 };
 pub use wan::{
     CarrierTier, FORBIDDEN_PUBLIC_RELAY_DOMAINS, IrohEndpointsError, IrohSessionEndpoints,

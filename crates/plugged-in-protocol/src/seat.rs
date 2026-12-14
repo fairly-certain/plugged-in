@@ -491,6 +491,20 @@ pub struct ScreenShareOffer {
     pub iroh: Option<IrohSessionEndpoints>,
 }
 
+/// Fresh host legs for an existing grant. No binding secret or permission changes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenReplaceAnswer {
+    pub session_id: String,
+    pub pair_generation: u64,
+    pub host_node_id: String,
+    pub host_media_node_id: String,
+    pub pin_scheme: PinScheme,
+    pub direction: ScreenDialDirection,
+    pub control_candidates: Vec<CandidateAddr>,
+    pub media_candidates: Vec<CandidateAddr>,
+}
+
 /// Ephemeral screen-sharing answer returned by the screen-source host seat after binding/preparing
 /// mutually pinned dual-channel (`VO` + `VI`) endpoints for the authorized viewer.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -621,6 +635,22 @@ pub enum SeatRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_daemon_id: Option<String>,
     },
+    ReplaceScreenSession {
+        session_id: String,
+        pair_generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_daemon_id: Option<String>,
+        viewer_node_id: String,
+        viewer_media_node_id: String,
+        session_binding_token: String,
+        pin_scheme: PinScheme,
+        #[serde(default)]
+        direction: ScreenDialDirection,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        control_candidates: Vec<CandidateAddr>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media_candidates: Vec<CandidateAddr>,
+    },
     CommitScreenViewer {
         session_id: String,
         answer: ScreenShareAnswer,
@@ -667,20 +697,41 @@ fn default_pin_scheme_v2() -> PinScheme {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum SeatResponse {
-    Status { descriptor: SeatDescriptor },
-    Offer { offer: SeatOffer },
-    Answer { answer: SeatAnswer },
-    Committed { connected: bool, message: String },
-    ScreenOffer { offer: ScreenShareOffer },
-    ScreenAnswer { answer: ScreenShareAnswer },
+    Status {
+        descriptor: SeatDescriptor,
+    },
+    Offer {
+        offer: SeatOffer,
+    },
+    Answer {
+        answer: SeatAnswer,
+    },
+    Committed {
+        connected: bool,
+        message: String,
+    },
+    ScreenOffer {
+        offer: ScreenShareOffer,
+    },
+    ScreenAnswer {
+        answer: ScreenShareAnswer,
+    },
+    ScreenReplaceAnswer {
+        answer: ScreenReplaceAnswer,
+    },
     ScreenCommitted {
         connected: bool,
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         viewer_grant: Option<ViewerSessionGrant>,
     },
-    Ok { message: String },
-    Error { code: String, message: String },
+    Ok {
+        message: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
     /// Flight-recorder export (`bundle_json` is a self-contained JSON document).
     Telemetry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -694,11 +745,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replacement_wire_is_additive_and_never_echoes_the_binding_token() {
+        let request = serde_json::json!({
+            "op": "replace_screen_session", "session_id": "live", "pair_generation": 2,
+            "viewer_node_id": "aa".repeat(32), "viewer_media_node_id": "bb".repeat(32),
+            "session_binding_token": "01".repeat(16),
+            "pin_scheme": PinScheme::SpkiDerSha256V2, "future_field": true,
+        });
+        let req: SeatRequest = serde_json::from_value(request).unwrap();
+        assert!(matches!(
+            req,
+            SeatRequest::ReplaceScreenSession {
+                peer_daemon_id: None,
+                pair_generation: 2,
+                ..
+            }
+        ));
+        let response: SeatResponse = serde_json::from_value(serde_json::json!({
+            "kind": "screen_replace_answer",
+            "answer": { "session_id": "live", "pair_generation": 2, "future_field": true }
+        }))
+        .unwrap();
+        let wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["answer"]["pair_generation"], 2);
+        assert!(wire["answer"].get("session_binding_token").is_none());
+    }
+
+    #[test]
     fn canonical_network_path_json_and_slugs_roundtrip() {
         let cases = [
             (NetworkPath::DirectLan, "direct_lan", false, false, None),
-            (NetworkPath::TailscaleDirect, "tailscale_direct", true, false, None),
-            (NetworkPath::TailscalePeerRelay, "tailscale_peer_relay", true, true, None),
+            (
+                NetworkPath::TailscaleDirect,
+                "tailscale_direct",
+                true,
+                false,
+                None,
+            ),
+            (
+                NetworkPath::TailscalePeerRelay,
+                "tailscale_peer_relay",
+                true,
+                true,
+                None,
+            ),
             (
                 NetworkPath::TailscaleDerp {
                     region: "fra".into(),
@@ -762,8 +852,12 @@ mod tests {
     #[test]
     fn seat_v2_offer_answer_and_token_validation() {
         assert_eq!(SEAT_PROTOCOL_VERSION, 2);
-        assert!(is_valid_session_binding_token(&"0123456789abcdef".repeat(2)));
-        assert!(!is_valid_session_binding_token(&"0123456789ABCDEF".repeat(2)));
+        assert!(is_valid_session_binding_token(
+            &"0123456789abcdef".repeat(2)
+        ));
+        assert!(!is_valid_session_binding_token(
+            &"0123456789ABCDEF".repeat(2)
+        ));
         assert!(!is_valid_session_binding_token("short"));
         assert!(!is_valid_session_binding_token(&"g".repeat(32)));
 
@@ -927,10 +1021,23 @@ mod tests {
 
         let hex = "a".repeat(64);
         assert_eq!(PinScheme::parse_pin(&hex), None, "missing prefix");
-        assert_eq!(PinScheme::parse_pin(&format!("rpk-v3:{hex}")), None, "unknown prefix");
-        assert_eq!(PinScheme::parse_pin(&format!("spki_der_sha256_v2:{hex}")), None);
-        assert_eq!(PinScheme::parse_pin(&format!("spki-v2:{}", "A".repeat(64))), None);
-        assert_eq!(PinScheme::parse_pin(&format!("spki-v2:{}", "a".repeat(63))), None);
+        assert_eq!(
+            PinScheme::parse_pin(&format!("rpk-v3:{hex}")),
+            None,
+            "unknown prefix"
+        );
+        assert_eq!(
+            PinScheme::parse_pin(&format!("spki_der_sha256_v2:{hex}")),
+            None
+        );
+        assert_eq!(
+            PinScheme::parse_pin(&format!("spki-v2:{}", "A".repeat(64))),
+            None
+        );
+        assert_eq!(
+            PinScheme::parse_pin(&format!("spki-v2:{}", "a".repeat(63))),
+            None
+        );
         assert_eq!(PinScheme::parse_pin(&format!("spki-v2:{hex}:extra")), None);
     }
 

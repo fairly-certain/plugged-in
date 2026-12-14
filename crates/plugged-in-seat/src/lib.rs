@@ -16,7 +16,7 @@
 #[cfg(target_os = "linux")]
 mod sound;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
@@ -34,6 +34,7 @@ use plugged_in_platform::{
     native_display_topology, probe_permissions, request_and_open_settings,
     resolve_auth_policy_for_allowlist, reveal_current_app_in_finder, verify_unix_peer_with_policy,
 };
+use plugged_in_protocol::seat::ScreenReplaceAnswer;
 use plugged_in_protocol::{
     ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, Edge, FormFactor,
     PermissionKind, PermissionStatus, PinScheme, ReceiverKeyState, SEAT_KVM_MIN_PROTOCOL_VERSION,
@@ -57,6 +58,10 @@ use plugged_in_session::{
 use plugged_in_session::{
     LegPair, RelayClampGovernor, SessionFlightRecorder, StressController, WaterfallSnapshot,
     accept_three_tier,
+};
+use plugged_in_session::{
+    RecoveryError, ReplacementFuture, ReplacementLegPair, ReplacementPairProvider,
+    ReplacementPairRequest, SessionRecoveryConfig,
 };
 use plugged_in_transport::{
     NodeId, PathKind, PeerSession, QuicPeer, SessionRole, SocketAddressFamily, TransportSession,
@@ -1318,6 +1323,7 @@ impl ScreenCleanupSupervisor {
 }
 
 struct ActiveScreenSessionRuntime {
+    replacement: Option<Arc<SeatHostReplacementProvider>>,
     /// Custody generation of the reservation that installed this session.
     custody_gen: u64,
     session_id: String,
@@ -1343,7 +1349,7 @@ struct ActiveScreenSessionRuntime {
 
 impl Drop for ActiveScreenSessionRuntime {
     fn drop(&mut self) {
-        self.supervisor.revoke_and_supervise();
+        self.revoke();
     }
 }
 
@@ -1351,6 +1357,9 @@ impl ActiveScreenSessionRuntime {
     /// Signal the custody task to stop capture, input, and both legs and spawn the
     /// cancellation-independent cleanup supervisor immediately under the state lock.
     fn revoke(&self) {
+        if let Some(provider) = &self.replacement {
+            provider.cancel();
+        }
         self.supervisor.revoke_and_supervise();
     }
 
@@ -1449,6 +1458,7 @@ struct ReservationGuard {
 /// reservation stays refused after the newer session that overtook it has been taken down.
 #[derive(Default)]
 struct CustodyFence {
+    host_provider: Weak<SeatHostReplacementProvider>,
     /// Last issued generation.
     custody_gen: u64,
     /// Seat-wide stop watermark: every generation at or below it is dead.
@@ -1543,6 +1553,11 @@ impl CustodyFence {
     /// Targeted stop: revoke every in-flight reservation for `session_id`, leaving other
     /// sessions untouched. Returns how many were revoked.
     fn fence_session(&mut self, session_id: &str) -> usize {
+        if let Some(provider) = self.host_provider.upgrade()
+            && provider.session_id == session_id
+        {
+            provider.cancel();
+        }
         self.prune_dropped();
         self.revoke_where(|r| r.session_id == session_id)
     }
@@ -1550,6 +1565,9 @@ impl CustodyFence {
     /// Seat-wide stop: revoke every in-flight reservation and fence every issued generation.
     /// Returns how many were revoked.
     fn fence_all(&mut self) -> usize {
+        if let Some(provider) = self.host_provider.upgrade() {
+            provider.cancel();
+        }
         self.prune_dropped();
         self.fenced_through = self.custody_gen;
         self.revoke_where(|_| true)
@@ -1940,6 +1958,11 @@ impl SeatState {
         &mut self,
         session: ActiveScreenSessionRuntime,
     ) -> Option<ActiveScreenSessionRuntime> {
+        self.custody.host_provider = session
+            .replacement
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default();
         let successor = session.session_id.clone();
         let successor_is_host = session.role == "host";
         let prev = self.active_screen.replace(session)?;
@@ -2616,6 +2639,12 @@ impl SeatService {
             } => {
                 self.handle_accept_screen_offer(offer, peer_daemon_id, from_daemon)
                     .await
+            }
+            req @ SeatRequest::ReplaceScreenSession { .. } => {
+                match self.replace_screen_session(req, from_daemon).await {
+                    Ok(answer) => SeatResponse::ScreenReplaceAnswer { answer },
+                    Err(reason) => reject(reason),
+                }
             }
             SeatRequest::CommitScreenViewer { session_id, answer } => {
                 self.handle_commit_screen_viewer(&session_id, answer).await
@@ -3842,6 +3871,164 @@ impl SeatService {
         Ok(st.custody.reserve(CustodyStage::AcceptingHost, session_id))
     }
 
+    #[allow(clippy::too_many_lines)]
+    async fn replace_screen_session(
+        &self,
+        req: SeatRequest,
+        from_daemon: bool,
+    ) -> Result<ScreenReplaceAnswer, Reject> {
+        let SeatRequest::ReplaceScreenSession {
+            session_id,
+            pair_generation,
+            peer_daemon_id,
+            viewer_node_id,
+            viewer_media_node_id,
+            session_binding_token,
+            pin_scheme,
+            direction,
+            control_candidates,
+            media_candidates,
+        } = req
+        else {
+            return Err(invalid_replacement());
+        };
+        let provider = {
+            let st = self.state.lock().await;
+            let active = st.active_screen.as_ref().ok_or_else(invalid_replacement)?;
+            let provider = active
+                .replacement
+                .as_ref()
+                .ok_or_else(invalid_replacement)?;
+            st.verify_same_generation_grant(&session_id, provider.custody_generation)
+                .map_err(|_| invalid_replacement())?;
+            if active.peer_daemon_id != peer_daemon_id || (provider.from_daemon && !from_daemon) {
+                return Err(invalid_replacement());
+            }
+            provider.check_generation(pair_generation)?;
+            Arc::clone(provider)
+        };
+        require_active_pin_scheme(pin_scheme)?;
+        let parse = |id: &str| {
+            if id.len() != 64 {
+                return Err(invalid_replacement());
+            }
+            NodeId::from_hex(id).map_err(|_| invalid_replacement())
+        };
+        let pins = [parse(&viewer_node_id)?, parse(&viewer_media_node_id)?];
+        if pins[0] == pins[1] || !is_valid_session_binding_token(&session_binding_token) {
+            return Err(invalid_replacement());
+        }
+        // Refuse replay before binding sockets. Publish checks again after discovery.
+        {
+            let state = provider.lock();
+            if state
+                .used_tokens
+                .contains(&provider.token_keys.hash_one(&session_binding_token))
+                || pins.iter().any(|id| state.used_pins.contains(id))
+            {
+                return Err(invalid_replacement());
+            }
+        }
+        let targets = match direction {
+            ScreenDialDirection::HostDialsViewer => Some(
+                validate_role_candidates(
+                    &control_candidates,
+                    &media_candidates,
+                    self.options.loopback_only,
+                )
+                .map_err(|_| invalid_replacement())?,
+            ),
+            ScreenDialDirection::ViewerDialsHost
+                if control_candidates.is_empty() && media_candidates.is_empty() =>
+            {
+                None
+            }
+            ScreenDialDirection::ViewerDialsHost => return Err(invalid_replacement()),
+        };
+        let bind_addr = SocketAddr::new(self.bind_ip(), 0);
+        let bind = |class, profile, pin| -> Result<Arc<QuicPeer>, Reject> {
+            if targets.is_some() {
+                QuicPeer::bind_client_only(bind_addr, class, profile)
+            } else {
+                QuicPeer::bind_mutual_pinned(bind_addr, PathKind::DirectLan, class, profile, pin)
+            }
+            .map(Arc::new)
+            .map_err(|_| ("screen_host_bind_failed", "replacement bind failed".into()))
+        };
+        let slot = SingleUseBindSlot::new(&session_id, &session_binding_token)
+            .map_err(|_| invalid_replacement())?;
+        let control = bind(
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+            pins[0],
+        )?;
+        let media = bind(
+            TrafficClass::InteractiveVideo,
+            BufferProfile::Media,
+            pins[1],
+        )
+        .inspect_err(|_| control.close())?;
+        let legs = match targets {
+            None => HostLegs::Listen {
+                control,
+                media,
+                slot: Arc::new(slot),
+                timeout: plugged_in_session::RECOVERY_PER_ATTEMPT_TIMEOUT,
+                token: session_binding_token.clone(),
+                iroh: None,
+            },
+            Some((control_candidates, media_candidates)) => HostLegs::Dial {
+                control,
+                media,
+                control_candidates,
+                media_candidates,
+                expected_control: pins[0],
+                expected_media: pins[1],
+                session_id: session_id.clone(),
+                token: session_binding_token.clone(),
+            },
+        };
+        let candidate = ReplacementCandidate {
+            legs,
+            pair_generation,
+            handed_off: false,
+        };
+        let (control, media) = candidate.legs.peers();
+        let (control_candidates, media_candidates) =
+            if direction == ScreenDialDirection::ViewerDialsHost {
+                let pair = tokio::select! {
+                    biased;
+                    () = provider.cancelled() => return Err(invalid_replacement()),
+                    pair = self.paired_candidates(control, media) => pair,
+                };
+                if pair.0.is_empty() || pair.1.is_empty() {
+                    return Err(invalid_replacement());
+                }
+                pair
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let answer = ScreenReplaceAnswer {
+            session_id,
+            pair_generation,
+            pin_scheme,
+            direction,
+            host_node_id: control.node_id().to_hex(),
+            host_media_node_id: media.node_id().to_hex(),
+            control_candidates,
+            media_candidates,
+        };
+
+        // Candidate gathering may have crossed a stop or a same-id re-accept.
+        let st = self.state.lock().await;
+        st.verify_same_generation_grant(&answer.session_id, provider.custody_generation)
+            .map_err(|_| invalid_replacement())?;
+        let active = st.active_screen.as_ref().ok_or_else(invalid_replacement)?;
+        provider.publish(candidate, pins, &session_binding_token)?;
+        active.stats.request_pair_replacement(pair_generation);
+        Ok(answer)
+    }
+
     /// Bind the host's two legs for `offer.direction`, then, only while `custody` is still
     /// live and the offer is still live on its ledger entry under the state lock, spawn the
     /// custody task and install it as the active screen session. A fenced or expired accept
@@ -4119,6 +4306,19 @@ impl SeatService {
             Arc::clone(&self.fault_sink),
             Arc::clone(&self.resource_fence),
         );
+        let provider = Arc::new(SeatHostReplacementProvider::new(
+            offer,
+            custody.generation,
+            from_daemon,
+            self.network.clone(),
+        ));
+        let mut recovery = SessionRecoveryConfig::new(
+            offer.session_id.clone(),
+            custody.generation,
+            provider.clone(),
+        );
+        recovery.enabled = true;
+        let task_provider = Arc::clone(&provider);
         let sup_task = Arc::clone(&supervisor);
         let task = tokio::spawn(async move {
             let legs = legs_task;
@@ -4239,7 +4439,7 @@ impl SeatService {
                     receiver_video_capability: None,
                     diagnostics_stress,
                     relay_clamp: Some(relay_clamp),
-                    recovery: None,
+                    recovery: Some(recovery),
                     iroh_rig,
                 };
                 #[cfg(target_os = "linux")]
@@ -4267,6 +4467,7 @@ impl SeatService {
             } else if let Some(cap) = prestarted_capture {
                 cap.cancel_bounded().await;
             }
+            task_provider.cancel();
             // F-13 Bug 9: route natural completion through the EXACT SAME protective cleanup +
             // fault-recording path as explicit stop BEFORE flipping `running = false`.
             sup_task.run_natural_exit_cleanup(ran_streamer).await;
@@ -4278,6 +4479,7 @@ impl SeatService {
 
         // A displaced session is revoked here, under the lock, and joined outside it.
         let prev = st.install_screen(ActiveScreenSessionRuntime {
+            replacement: Some(provider),
             custody_gen: custody.generation,
             session_id: offer.session_id.clone(),
             binding_token: offer.session_binding_token.clone(),
@@ -4468,6 +4670,7 @@ impl SeatService {
                 });
                 supervisor.set_task(task);
                 let prev = st.install_screen(ActiveScreenSessionRuntime {
+                    replacement: None,
                     custody_gen: reservation.generation,
                     session_id: pending_session_id,
                     binding_token,
@@ -4588,6 +4791,7 @@ impl SeatService {
                 });
                 supervisor.set_task(task);
                 let prev = st.install_screen(ActiveScreenSessionRuntime {
+                    replacement: None,
                     custody_gen: reservation.generation,
                     session_id: pending_session_id,
                     binding_token,
@@ -4885,6 +5089,226 @@ struct ValidatedScreenAnswer {
     host_media: NodeId,
     /// Sanitized host `(VO, VI)` dial candidates (`ViewerDialsHost` only).
     host_candidates: Option<(OrderedCandidates, OrderedCandidates)>,
+}
+
+fn invalid_replacement() -> Reject {
+    (
+        "invalid_replacement",
+        "invalid or inactive screen replacement".into(),
+    )
+}
+
+/// Own both endpoints until the supervisor takes the proved pair. This guard
+/// also covers cancellation during discovery, accept, dial and bind proof.
+struct ReplacementCandidate {
+    legs: HostLegs,
+    pair_generation: u64,
+    handed_off: bool,
+}
+
+impl Drop for ReplacementCandidate {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            self.legs.close();
+        }
+    }
+}
+
+struct ReplacementState {
+    installed: u64,
+    last_offered: u64,
+    used_tokens: HashSet<u64>,
+    used_pins: HashSet<NodeId>,
+    pending: Option<ReplacementCandidate>,
+}
+
+struct ReplacementAttemptGuard<'a> {
+    provider: &'a SeatHostReplacementProvider,
+    generation: u64,
+    armed: bool,
+}
+
+impl Drop for ReplacementAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.provider.lock();
+            if state.installed < self.generation && state.pending.is_none() {
+                state.last_offered = state.installed;
+            }
+        }
+    }
+}
+
+struct SeatHostReplacementProvider {
+    session_id: String,
+    custody_generation: u64,
+    from_daemon: bool,
+    network: Option<Arc<NetworkCoordinator>>,
+    token_keys: RandomState,
+    state: Mutex<ReplacementState>,
+    ready: tokio::sync::Notify,
+    revoked: watch::Sender<bool>,
+}
+
+impl SeatHostReplacementProvider {
+    fn new(
+        offer: &ScreenShareOffer,
+        custody_generation: u64,
+        from_daemon: bool,
+        network: Option<Arc<NetworkCoordinator>>,
+    ) -> Self {
+        let token_keys = RandomState::new();
+        let used_pins = [
+            Some(offer.viewer_node_id.as_str()),
+            offer.viewer_media_node_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|s| NodeId::from_hex(s).ok())
+        .collect();
+        Self {
+            session_id: offer.session_id.clone(),
+            custody_generation,
+            from_daemon,
+            network,
+            state: Mutex::new(ReplacementState {
+                installed: 1,
+                last_offered: 1,
+                used_tokens: HashSet::from([token_keys.hash_one(&offer.session_binding_token)]),
+                used_pins,
+                pending: None,
+            }),
+            token_keys,
+            ready: tokio::sync::Notify::new(),
+            revoked: watch::channel(false).0,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReplacementState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn check_generation(&self, generation: u64) -> Result<(), Reject> {
+        let state = self.lock();
+        if *self.revoked.borrow()
+            || generation <= state.last_offered
+            || state.installed.checked_add(1) != Some(generation)
+        {
+            return Err(invalid_replacement());
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        candidate: ReplacementCandidate,
+        pins: [NodeId; 2],
+        token: &str,
+    ) -> Result<(), Reject> {
+        let mut state = self.lock();
+        if *self.revoked.borrow()
+            || candidate.pair_generation <= state.last_offered
+            || state.installed.checked_add(1) != Some(candidate.pair_generation)
+            || pins.iter().any(|id| state.used_pins.contains(id))
+            || !state.used_tokens.insert(self.token_keys.hash_one(token))
+        {
+            return Err(invalid_replacement());
+        }
+        state.used_pins.extend(pins);
+        state.last_offered = candidate.pair_generation;
+        state.pending = Some(candidate);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    async fn establish(
+        &self,
+        req: ReplacementPairRequest,
+    ) -> Result<ReplacementLegPair, RecoveryError> {
+        let invalid = || RecoveryError::Terminal("screen replacement revoked or stale".into());
+        if req.session_id != self.session_id || req.custody_generation != self.custody_generation {
+            return Err(invalid());
+        }
+        let mut candidate = loop {
+            {
+                let mut state = self.lock();
+                if *self.revoked.borrow()
+                    || state.installed.checked_add(1) != Some(req.next_pair_generation)
+                {
+                    return Err(invalid());
+                }
+                if let Some(candidate) = state.pending.take() {
+                    break candidate;
+                }
+            }
+            self.ready.notified().await;
+        };
+        let mut attempt_guard = ReplacementAttemptGuard {
+            provider: self,
+            generation: candidate.pair_generation,
+            armed: true,
+        };
+        let pair = candidate
+            .legs
+            .establish(self.network.as_ref())
+            .await
+            .map_err(|err| RecoveryError::Transient(format!("replacement bind failed: {err}")))?;
+        let carrier = pair.carrier_tier();
+        let LegPair::Quinn { control, media } = pair else {
+            return Err(invalid());
+        };
+        let label_addr = control.remote_addr();
+        let (control_peer, media_peer) = candidate.legs.peer_handles();
+        let mut state = self.lock();
+        if *self.revoked.borrow() {
+            return Err(invalid());
+        }
+        if control.is_closed() || media.is_closed() {
+            return Err(RecoveryError::Transient(
+                "replacement leg closed before handoff".into(),
+            ));
+        }
+        state.installed = candidate.pair_generation;
+        candidate.handed_off = true;
+        attempt_guard.armed = false;
+        Ok(ReplacementLegPair {
+            pair_generation: candidate.pair_generation,
+            control: control.into(),
+            media: media.into(),
+            label_addr,
+            path: PathKind::classify_ip(label_addr.ip()),
+            carrier,
+            control_peer: Some(control_peer),
+            media_peer: Some(media_peer),
+        })
+    }
+}
+
+impl ReplacementPairProvider for SeatHostReplacementProvider {
+    fn establish_replacement(&self, request: ReplacementPairRequest) -> ReplacementFuture<'_> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = self.cancelled() => Err(RecoveryError::Terminal("screen grant revoked".into())),
+                result = self.establish(request) => result,
+            }
+        })
+    }
+
+    fn cancelled(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let mut rx = self.revoked.subscribe();
+            wait_for_shutdown(&mut rx).await;
+        })
+    }
+
+    fn cancel(&self) {
+        let mut state = self.lock();
+        self.revoked.send_replace(true);
+        drop(state.pending.take());
+    }
 }
 
 /// Host-side endpoints for one screen session's two legs.
@@ -9960,6 +10384,7 @@ mod tests {
         let custody_gen = st.custody.custody_gen + 1;
         st.custody.custody_gen = custody_gen;
         let _ = st.install_screen(ActiveScreenSessionRuntime {
+            replacement: None,
             custody_gen,
             session_id: session_id.to_owned(),
             binding_token: "0123456789abcdef0123456789abcdef".into(),
@@ -9976,6 +10401,359 @@ mod tests {
             flight: None,
             supervisor,
         });
+    }
+
+    fn replace_request(
+        sid: &str,
+        advert: &ViewerEndpointAdvertisement,
+        token: &str,
+    ) -> SeatRequest {
+        SeatRequest::ReplaceScreenSession {
+            session_id: sid.into(),
+            pair_generation: 2,
+            peer_daemon_id: None,
+            viewer_node_id: advert.control_node_id.to_hex(),
+            viewer_media_node_id: advert.media_node_id.to_hex(),
+            session_binding_token: token.into(),
+            pin_scheme: ACTIVE_PIN_SCHEME,
+            direction: ScreenDialDirection::ViewerDialsHost,
+            control_candidates: Vec::new(),
+            media_candidates: Vec::new(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn viewer_first_replacement_wakes_live_host_and_proves_both_new_legs() {
+        let _serial = media_lock().lock().await;
+        let host = test_seat("replace-host", None);
+        let viewer = test_seat("replace-viewer", None);
+        let sid = "replace-live";
+        let direction = ScreenDialDirection::ViewerDialsHost;
+        let n = negotiate(&viewer, &host, sid, direction, false).await;
+        let (old_control, old_media) = dial_raw_legs(&n.transport, &n.grant).await;
+        let provider = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                {
+                    let st = host.svc.state.lock().await;
+                    let active = st.active_screen.as_ref().unwrap();
+                    if active.connected.load(Ordering::Acquire) {
+                        break active.replacement.clone().unwrap();
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (transport, advert) =
+            PinnedViewerTransport::bind_for_direction(LOOPBACK, direction).unwrap();
+        let token = generate_session_binding_token().unwrap();
+        let req = replace_request(sid, &advert, &token);
+        let SeatResponse::ScreenReplaceAnswer { answer } =
+            host.svc.handle_request(req.clone()).await
+        else {
+            panic!("live replacement refused");
+        };
+        assert_eq!(answer.pair_generation, 2);
+        assert_ne!(answer.host_node_id, n.answer.host_node_id);
+        assert_ne!(
+            Some(&answer.host_media_node_id),
+            n.answer.host_media_node_id.as_ref()
+        );
+        assert_ne!(
+            answer.control_candidates[0].addr,
+            n.grant.control_candidates[0].addr
+        );
+        assert_ne!(
+            answer.media_candidates[0].addr,
+            n.grant.media_candidates[0].addr
+        );
+        assert!(matches!(
+            host.svc.handle_request(req).await,
+            SeatResponse::Error { .. }
+        ));
+        let grant = ViewerSessionGrant {
+            host_node_id: answer.host_node_id,
+            host_media_node_id: Some(answer.host_media_node_id),
+            control_candidates: answer.control_candidates,
+            media_candidates: answer.media_candidates,
+            session_binding_token: token,
+            ..n.grant
+        };
+        let (control, media) = dial_raw_legs(&transport, &grant).await;
+        assert!(
+            wait_until(Duration::from_secs(3), || provider.lock().installed == 2
+                && old_control.is_closed()
+                && old_media.is_closed())
+            .await
+        );
+        assert_eq!(
+            old_control.close_disposition(),
+            plugged_in_transport::SessionCloseDisposition::Superseded
+        );
+        assert!(!control.is_closed() && !media.is_closed());
+        stop_screen(&host, sid).await;
+        stop_screen(&viewer, sid).await;
+    }
+
+    async fn replacement_fixture(tag: &str) -> (TestSeat, Arc<SeatHostReplacementProvider>) {
+        let seat = test_seat(tag, None);
+        let (tx, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move { wait_for_shutdown(&mut rx).await });
+        install_test_host_screen(
+            &seat.svc,
+            "active",
+            Arc::new(PinnedHostStats::new()),
+            tx,
+            task,
+            None,
+            None,
+        )
+        .await;
+        let provider = {
+            let mut st = seat.svc.state.lock().await;
+            let active = st.active_screen.as_mut().unwrap();
+            let provider = Arc::new(SeatHostReplacementProvider::new(
+                &host_offer("active"),
+                active.custody_gen,
+                true,
+                None,
+            ));
+            active.peer_daemon_id = Some("owner".into());
+            active.replacement = Some(provider.clone());
+            st.custody.host_provider = Arc::downgrade(&provider);
+            provider
+        };
+        (seat, provider)
+    }
+
+    #[tokio::test]
+    async fn replacement_rejects_bad_grants_and_cannot_cross_custody_fences() {
+        let (_transport, advert) = PinnedViewerTransport::bind_for_direction(
+            LOOPBACK,
+            ScreenDialDirection::ViewerDialsHost,
+        )
+        .unwrap();
+        let mut valid = replace_request(
+            "active",
+            &advert,
+            &generate_session_binding_token().unwrap(),
+        );
+        if let SeatRequest::ReplaceScreenSession { peer_daemon_id, .. } = &mut valid {
+            *peer_daemon_id = Some("owner".into());
+        }
+        for action in ["stop", "yield", "sleep", "lockdown", "fence"] {
+            let (seat, provider) = replacement_fixture(&format!("replace-{action}")).await;
+            let svc = &seat.svc;
+            assert!(matches!(
+                svc.handle_request(valid.clone()).await,
+                SeatResponse::Error { .. }
+            ));
+            for case in 0..8 {
+                let mut bad = valid.clone();
+                let SeatRequest::ReplaceScreenSession {
+                    session_id,
+                    peer_daemon_id,
+                    pair_generation,
+                    viewer_node_id,
+                    viewer_media_node_id,
+                    session_binding_token,
+                    ..
+                } = &mut bad
+                else {
+                    unreachable!()
+                };
+                match case {
+                    0 => *session_id = "other".into(),
+                    1 => *peer_daemon_id = Some("other".into()),
+                    2 => *pair_generation = 1,
+                    3 => *pair_generation = 3,
+                    4 => *viewer_node_id = "z".repeat(64),
+                    5 => viewer_media_node_id.clear(),
+                    6 => session_binding_token.clear(),
+                    _ => *session_binding_token = host_offer("active").session_binding_token,
+                }
+                assert!(matches!(
+                    svc.dispatch_request(bad, true).await,
+                    SeatResponse::Error { .. }
+                ));
+                assert_eq!(provider.lock().last_offered, 1);
+                assert!(
+                    svc.verify_same_generation_grant("active", provider.custody_generation)
+                        .await
+                        .is_ok()
+                );
+            }
+            match action {
+                "stop" => stop_screen(&seat, "active").await,
+                "yield" => {
+                    svc.handle_request(SeatRequest::Yield).await;
+                }
+                "sleep" => svc.shutdown_active().await,
+                "lockdown" => {
+                    stop_message(&seat, None).await;
+                }
+                _ => {
+                    svc.state.lock().await.custody.fence_all();
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(1), provider.cancelled())
+                .await
+                .unwrap();
+            assert!(matches!(
+                svc.dispatch_request(valid.clone(), true).await,
+                SeatResponse::Error { .. }
+            ));
+            assert!(provider.lock().pending.is_none());
+            svc.shutdown_active().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_or_revoking_replacement_closes_both_candidate_peers() {
+        for revoke in [false, true] {
+            let (seat, provider) = replacement_fixture("replace-abort").await;
+            let (_transport, advert) = PinnedViewerTransport::bind_for_direction(
+                LOOPBACK,
+                ScreenDialDirection::ViewerDialsHost,
+            )
+            .unwrap();
+            let mut req = replace_request(
+                "active",
+                &advert,
+                &generate_session_binding_token().unwrap(),
+            );
+            if let SeatRequest::ReplaceScreenSession { peer_daemon_id, .. } = &mut req {
+                *peer_daemon_id = Some("owner".into());
+            }
+            assert!(matches!(
+                seat.svc.dispatch_request(req, true).await,
+                SeatResponse::ScreenReplaceAnswer { .. }
+            ));
+            let (control, media) = provider
+                .lock()
+                .pending
+                .as_ref()
+                .unwrap()
+                .legs
+                .peer_handles();
+            let mut establishing = provider.establish_replacement(ReplacementPairRequest {
+                session_id: "active".into(),
+                custody_generation: provider.custody_generation,
+                next_pair_generation: 2,
+                attempt: 1,
+                max_attempts: 1,
+                deadline: Duration::from_secs(5),
+                failure_kind: plugged_in_session::LegFailureKind::PeerSuperseded,
+            });
+            tokio::select! {
+                biased;
+                _ = &mut establishing => panic!("unexpected handoff without viewer"),
+                () = std::future::ready(()) => {}
+            }
+            assert!(provider.lock().pending.is_none());
+            if revoke {
+                stop_screen(&seat, "active").await;
+                assert!(matches!(
+                    establishing.await,
+                    Err(RecoveryError::Terminal(_))
+                ));
+            } else {
+                drop(establishing);
+            }
+            for peer in [control, media] {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), peer.accept())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            seat.svc.shutdown_active().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_replacement_attempt_rolls_back_and_allows_fresh_same_generation_retry() {
+        let (seat, provider) = replacement_fixture("replace-retry").await;
+        let direction = ScreenDialDirection::ViewerDialsHost;
+        let (_t1, advert1) =
+            PinnedViewerTransport::bind_for_direction(LOOPBACK, direction).unwrap();
+        let token1 = generate_session_binding_token().unwrap();
+        let mut req1 = replace_request("active", &advert1, &token1);
+        if let SeatRequest::ReplaceScreenSession { peer_daemon_id, .. } = &mut req1 {
+            *peer_daemon_id = Some("owner".into());
+        }
+        assert!(matches!(
+            seat.svc.dispatch_request(req1.clone(), true).await,
+            SeatResponse::ScreenReplaceAnswer { .. }
+        ));
+        // Simulate a 5 s per-attempt dial timeout (no viewer dial) dropping the future.
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(40),
+            provider.establish_replacement(ReplacementPairRequest {
+                session_id: "active".into(),
+                custody_generation: provider.custody_generation,
+                next_pair_generation: 2,
+                attempt: 1,
+                max_attempts: 6,
+                deadline: Duration::from_secs(5),
+                failure_kind: plugged_in_session::LegFailureKind::Both,
+            }),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert_eq!(provider.lock().last_offered, 1);
+        // Replaying the burned token/pins from attempt 1 must still fail closed.
+        assert!(matches!(
+            seat.svc.dispatch_request(req1, true).await,
+            SeatResponse::Error { .. }
+        ));
+        // A second attempt for generation 2 with fresh pins and token must succeed.
+        let (t2, advert2) = PinnedViewerTransport::bind_for_direction(LOOPBACK, direction).unwrap();
+        let token2 = generate_session_binding_token().unwrap();
+        let mut req2 = replace_request("active", &advert2, &token2);
+        if let SeatRequest::ReplaceScreenSession { peer_daemon_id, .. } = &mut req2 {
+            *peer_daemon_id = Some("owner".into());
+        }
+        let SeatResponse::ScreenReplaceAnswer { answer } =
+            seat.svc.dispatch_request(req2, true).await
+        else {
+            panic!("fresh retry for generation 2 refused");
+        };
+        assert_eq!(answer.pair_generation, 2);
+        let grant = ViewerSessionGrant {
+            session_id: "active".into(),
+            host_label: "replace-retry".into(),
+            host_node_id: answer.host_node_id,
+            host_media_node_id: Some(answer.host_media_node_id),
+            pin_scheme: answer.pin_scheme,
+            direction,
+            permissions: ScreenPermission::ViewOnly,
+            control_candidates: answer.control_candidates,
+            media_candidates: answer.media_candidates,
+            session_binding_token: token2,
+            expires_at_unix_s: u64::MAX,
+            ..ViewerSessionGrant::default()
+        };
+        let (host_res, (viewer_ctrl, viewer_media)) = tokio::join!(
+            provider.establish_replacement(ReplacementPairRequest {
+                session_id: "active".into(),
+                custody_generation: provider.custody_generation,
+                next_pair_generation: 2,
+                attempt: 2,
+                max_attempts: 6,
+                deadline: Duration::from_secs(5),
+                failure_kind: plugged_in_session::LegFailureKind::Both,
+            }),
+            dial_raw_legs(&t2, &grant),
+        );
+        let replaced = host_res.expect("fresh retry establish should succeed");
+        assert_eq!(replaced.pair_generation, 2);
+        assert_eq!(provider.lock().installed, 2);
+        assert!(!viewer_ctrl.is_closed() && !viewer_media.is_closed());
+        seat.svc.shutdown_active().await;
     }
 
     #[tokio::test]
@@ -11153,6 +11931,7 @@ mod tests {
             let custody_gen = st.custody.custody_gen + 1;
             st.custody.custody_gen = custody_gen;
             let _ = st.install_screen(ActiveScreenSessionRuntime {
+                replacement: None,
                 custody_gen,
                 session_id: "b9-natural-exit".into(),
                 binding_token: "0123456789abcdef0123456789abcdef".into(),

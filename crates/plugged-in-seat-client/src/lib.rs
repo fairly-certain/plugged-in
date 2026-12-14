@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use plugged_in_protocol::seat::ScreenReplaceAnswer;
 use plugged_in_protocol::{
-    CandidateAddr, CandidateKind, Edge, PermissionKind, PinScheme, SEAT_PROTOCOL_VERSION,
-    ScreenDialDirection, ScreenPermission, ScreenShareAnswer, ScreenShareOffer, SeatAnswer,
-    SeatDescriptor, SeatOffer, SeatRequest, SeatResponse, ViewerSessionGrant,
-    IrohSessionEndpoints, RelayDescriptor, is_valid_session_binding_token,
+    CandidateAddr, CandidateKind, Edge, IrohSessionEndpoints, PermissionKind, PinScheme,
+    RelayDescriptor, SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission,
+    ScreenShareAnswer, ScreenShareOffer, SeatAnswer, SeatDescriptor, SeatOffer, SeatRequest,
+    SeatResponse, ViewerSessionGrant, is_valid_session_binding_token,
 };
 use thiserror::Error;
 
@@ -39,6 +40,20 @@ pub enum SeatClientError {
     Remote { code: String, message: String },
     #[error("unexpected seat response: {0}")]
     UnexpectedResponse(String),
+}
+
+/// Replacement keeps the active host grant and changes only the two transport legs.
+pub struct ReplaceScreenSessionParams {
+    pub session_id: String,
+    pub pair_generation: u64,
+    pub peer_daemon_id: Option<String>,
+    pub viewer_node_id: String,
+    pub viewer_media_node_id: String,
+    pub session_binding_token: String,
+    pub pin_scheme: PinScheme,
+    pub direction: ScreenDialDirection,
+    pub control_candidates: Vec<CandidateAddr>,
+    pub media_candidates: Vec<CandidateAddr>,
 }
 
 /// Seat Wire Protocol v2 (`ADR-004`) request parameters for
@@ -360,6 +375,45 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             }
             SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
             other => Err(SeatClientError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    fn replace_screen_session(
+        &self,
+        params: ReplaceScreenSessionParams,
+    ) -> Result<ScreenReplaceAnswer, SeatClientError> {
+        let req = SeatRequest::ReplaceScreenSession {
+            session_id: params.session_id.clone(),
+            pair_generation: params.pair_generation,
+            peer_daemon_id: params.peer_daemon_id,
+            viewer_node_id: params.viewer_node_id,
+            viewer_media_node_id: params.viewer_media_node_id,
+            session_binding_token: params.session_binding_token,
+            pin_scheme: params.pin_scheme,
+            direction: params.direction,
+            control_candidates: params.control_candidates,
+            media_candidates: params.media_candidates,
+        };
+        match self.request(&req)? {
+            SeatResponse::ScreenReplaceAnswer { answer }
+                if answer.session_id == params.session_id
+                    && answer.pair_generation == params.pair_generation
+                    && answer.pin_scheme == params.pin_scheme
+                    && answer.direction == params.direction
+                    && answer.host_node_id != answer.host_media_node_id
+                    && (answer.direction != ScreenDialDirection::ViewerDialsHost
+                        || (!answer.control_candidates.is_empty()
+                            && !answer.media_candidates.is_empty()))
+                    && [&answer.host_node_id, &answer.host_media_node_id]
+                        .iter()
+                        .all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())) =>
+            {
+                Ok(answer)
+            }
+            SeatResponse::Error { code, message } => Err(SeatClientError::Remote { code, message }),
+            _ => Err(SeatClientError::UnexpectedResponse(
+                "invalid replacement answer".into(),
+            )),
         }
     }
 
@@ -818,6 +872,10 @@ impl SeatClient for FakeSeatClient {
                     message: "ok".into(),
                 })
             }
+            SeatRequest::ReplaceScreenSession { .. } => Ok(SeatResponse::Error {
+                code: "unsupported".into(),
+                message: "fake seat has no running host".into(),
+            }),
             SeatRequest::CommitSender { .. }
             | SeatRequest::RequestFocus { .. }
             | SeatRequest::StopSession { .. }
@@ -1330,8 +1388,12 @@ mod tests {
             urls: vec!["https://use1-1.relay.iroh.network".into()],
             ..RelayDescriptor::default()
         });
-        let err = fake.accept_screen_offer(offer.clone()).expect_err("n0 relay rejected");
-        assert!(matches!(err, SeatClientError::Remote { ref code, .. } if code == "forbidden_relay"));
+        let err = fake
+            .accept_screen_offer(offer.clone())
+            .expect_err("n0 relay rejected");
+        assert!(
+            matches!(err, SeatClientError::Remote { ref code, .. } if code == "forbidden_relay")
+        );
 
         offer.relay = Some(RelayDescriptor {
             urls: vec!["https://relay.example.org".into()],
@@ -1343,7 +1405,9 @@ mod tests {
             relay_urls: vec!["https://relay.example.org".into()],
             ..IrohSessionEndpoints::default()
         });
-        let answer = fake.accept_screen_offer(offer).expect("sovereign relay accepted");
+        let answer = fake
+            .accept_screen_offer(offer)
+            .expect("sovereign relay accepted");
         assert_eq!(
             answer.relay.as_ref().map(|r| r.urls.clone()),
             Some(vec!["https://relay.example.org".to_owned()])

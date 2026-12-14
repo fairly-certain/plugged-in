@@ -55,6 +55,8 @@ use crate::{
 /// Lock-free live telemetry updated by [`run_pinned_host_streamer`].
 #[derive(Debug, Default)]
 pub struct PinnedHostStats {
+    replacement_generation: AtomicU64,
+    replacement_ready: tokio::sync::Notify,
     pub frames_sent: AtomicU64,
     pub bitrate_kbps: AtomicU32,
     pub width: AtomicU32,
@@ -131,6 +133,20 @@ pub struct PinnedHostStats {
 }
 
 impl PinnedHostStats {
+    /// Wake only the pair preceding a validated seat rendezvous. A wake that races
+    /// transport failure cannot tear down the newly installed pair.
+    pub fn request_pair_replacement(&self, generation: u64) {
+        self.replacement_generation
+            .fetch_max(generation, Ordering::Release);
+        self.replacement_ready.notify_one();
+    }
+
+    async fn replacement_requested(&self, active: u64) {
+        while self.replacement_generation.load(Ordering::Acquire) <= active {
+            self.replacement_ready.notified().await;
+        }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         let s = Self::default();
@@ -2168,6 +2184,7 @@ async fn run_streamer(
         let remote_ip = media_session.remote_addr().ip();
         let mut require_idr = pair_generation > 1;
         let mut disconnected = false;
+        let mut superseded = false;
         // Only direct native legs support the optional audio grant; drop it if a
         // replacement pair is relayed or non-Quinn.
         audio = audio.filter(|_| {
@@ -2429,6 +2446,11 @@ async fn run_streamer(
             () = wait_for_shutdown(&mut cfg.shutdown) => { shutdown_requested = true; false }
             ack = power.next_will_sleep() => { sleep_ack = Some(ack); false }
             () = &mut revocation => { revoked = true; false }
+            () = stats.replacement_requested(pair_generation), if can_recover => {
+                superseded = true;
+                disconnected = true;
+                false
+            }
             () = control_session.closed() => { disconnected = true; false }
             () = media_session.closed() => { disconnected = true; false }
             () = async {
@@ -2674,6 +2696,11 @@ async fn run_streamer(
                         break;
                     }
                     () = &mut revocation => { revoked = true; break; }
+                    () = stats.replacement_requested(pair_generation), if can_recover => {
+                        superseded = true;
+                        disconnected = true;
+                        break;
+                    }
                     () = control_session.closed() => { disconnected = true; break; }
                     () = media_session.closed() => { disconnected = true; break; }
                     () = AudioGrant::ready(audio.as_ref()), if audio.is_some() => {
@@ -2888,6 +2915,9 @@ async fn run_streamer(
         }
         let failure = disconnected
             .then(|| {
+                if superseded {
+                    return Some(LegFailureKind::PeerSuperseded);
+                }
                 LegFailureKind::classify(
                     control_session.close_disposition(),
                     media_session.close_disposition(),
