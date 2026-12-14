@@ -2941,7 +2941,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
             let _ = fs::remove_file(p);
         }
     };
-    let viewer_startup = match phase.and(host_res).and(viewer_finish) {
+    let viewer_startup = match host_res.and(phase).and(viewer_finish) {
         Ok(vs) => vs,
         Err(e) => {
             cleanup();
@@ -3238,9 +3238,11 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         ))
     };
 
-    let started = wait_until(Duration::from_secs(30), || {
+    let wait_hit = wait_until(Duration::from_secs(30), || {
         stats.frames_sent() >= 1 || task.is_finished()
-    }) && stats.frames_sent() >= 1;
+    });
+    let started = stats.frames_sent() >= 1;
+    let exited_before_first_frame = !started && (wait_hit || task.is_finished());
     let ttff_ms = elapsed_ms_since_us(handshake_start_us, now_monotonic_us());
     if started {
         // Capture frame #1 host stages ONCE right after frame #1 (zero overhead after).
@@ -3307,10 +3309,23 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
     if let Some(ref p) = cfg.trace_out {
         println!("  trace_out:  {}", p.display());
     }
-    if !started {
-        return Err("host never sent a video frame within 30 s".to_owned());
+    resolve_pinned_host_outcome(started, exited_before_first_frame, res)
+}
+
+fn resolve_pinned_host_outcome(
+    started: bool,
+    exited_before_first_frame: bool,
+    res: Result<(), String>,
+) -> Result<i32, String> {
+    if started {
+        return res.map(|()| 0);
     }
-    res.map(|()| 0)
+    match (exited_before_first_frame, res) {
+        (true, Err(err)) => Err(err),
+        (true, Ok(())) => Err("host streamer exited before sending a video frame".to_owned()),
+        (false, Ok(())) => Err("host never sent a video frame within 30 s".to_owned()),
+        (false, Err(err)) => Err(format!("host never sent a video frame within 30 s ({err})")),
+    }
 }
 
 fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
@@ -4667,5 +4682,38 @@ mod tests {
         assert!(score.psnr_db > 29.0, "{score:?}");
         assert!(score.color_bar_max_err <= 4, "{score:?}");
         assert!(sink.readback_error.lock().expect("err").is_none());
+    }
+
+    #[test]
+    fn pinned_host_outcome_preserves_early_task_errors_and_reports_true_timeouts() {
+        let unsupported = "--workload code_scroll_hold host synthesis currently requires Linux";
+        assert_eq!(
+            resolve_pinned_host_outcome(false, true, Err(unsupported.to_owned())),
+            Err(unsupported.to_owned()),
+        );
+        assert_eq!(
+            resolve_pinned_host_outcome(false, true, Ok(())),
+            Err("host streamer exited before sending a video frame".to_owned()),
+        );
+        assert_eq!(
+            resolve_pinned_host_outcome(false, false, Ok(())),
+            Err("host never sent a video frame within 30 s".to_owned()),
+        );
+        assert_eq!(
+            resolve_pinned_host_outcome(
+                false,
+                false,
+                Err("host streamer did not exit within 6 s".to_owned()),
+            ),
+            Err(
+                "host never sent a video frame within 30 s (host streamer did not exit within 6 s)"
+                    .to_owned()
+            ),
+        );
+        assert_eq!(resolve_pinned_host_outcome(true, false, Ok(())), Ok(0));
+        assert_eq!(
+            resolve_pinned_host_outcome(true, false, Err("late stream failure".to_owned())),
+            Err("late stream failure".to_owned()),
+        );
     }
 }
