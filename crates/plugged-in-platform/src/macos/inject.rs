@@ -5,7 +5,7 @@ use std::ptr;
 use plugged_in_protocol::key_state::MacModifierFlagsState;
 use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator};
 
-use crate::keymap::{ModifierPolicy, hid_to_macos};
+use crate::keymap::{ModifierPolicy, plan_macos_key_event};
 use crate::macos::ffi::*;
 use crate::traits::{DisplayBounds, InputInjector, PLUGGED_IN_SELF_TAG, PlatformError};
 
@@ -270,23 +270,22 @@ impl InputInjector for MacInputInjector {
             }
             InputKind::KeyDown | InputKind::KeyUp => {
                 let down = event.kind == InputKind::KeyDown;
-                let mapped = self.policy.map_hid(event.code as u8);
-                let next_modifiers = self.modifier_state.preview(mapped, down);
-                let next_flags = next_modifiers.cg_event_flags();
-                if let Some(vk) = hid_to_macos(mapped) {
+                if let Some(plan) =
+                    plan_macos_key_event(self.modifier_state, self.policy, event.code as u8, down)
+                {
                     // SAFETY: `self.source` is valid; creates and posts a tagged keyboard event
                     // before committing `modifier_state` (OS-before-logical).
                     unsafe {
-                        let ev = CGEventCreateKeyboardEvent(self.source, vk, down);
+                        let ev = CGEventCreateKeyboardEvent(self.source, plan.virtual_key, down);
                         if ev.is_null() {
                             return Err(PlatformError::Unavailable(
                                 "CGEventCreateKeyboardEvent returned null".into(),
                             ));
                         }
-                        CGEventSetFlags(ev, next_flags);
+                        CGEventSetFlags(ev, plan.cg_flags);
                         self.post_tagged(ev);
                     }
-                    self.modifier_state = next_modifiers;
+                    self.modifier_state = plan.next_modifiers;
                 }
             }
             InputKind::ScrollContinuous => {
@@ -407,5 +406,47 @@ mod tests {
         );
         st.clear();
         assert_eq!(st.cg_event_flags(), 0);
+    }
+
+    #[test]
+    fn mac_ctrl_arrow_plan_preserves_numeric_pad_and_secondary_fn() {
+        use crate::keymap::{MACOS_CG_FLAG_NUMERIC_PAD, MACOS_CG_FLAG_SECONDARY_FN};
+
+        let mut mods = MacModifierFlagsState::new();
+        let ctrl_down =
+            plan_macos_key_event(mods, ModifierPolicy::Physical, hid::KEY_LEFT_CTRL, true).unwrap();
+        assert_eq!(
+            ctrl_down.cg_flags,
+            kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK
+        );
+        mods = ctrl_down.next_modifiers;
+
+        for &(arrow_hid, expected_vk) in &[
+            (hid::KEY_LEFT_ARROW, 123u16),
+            (hid::KEY_RIGHT_ARROW, 124u16),
+            (hid::KEY_DOWN_ARROW, 125u16),
+            (hid::KEY_UP_ARROW, 126u16),
+        ] {
+            let down =
+                plan_macos_key_event(mods, ModifierPolicy::Physical, arrow_hid, true).unwrap();
+            assert_eq!(down.virtual_key, expected_vk);
+            assert_eq!(
+                down.cg_flags,
+                kCGEventFlagMaskControl
+                    | NX_DEVICELCTLKEYMASK
+                    | MACOS_CG_FLAG_NUMERIC_PAD
+                    | MACOS_CG_FLAG_SECONDARY_FN
+            );
+            let up =
+                plan_macos_key_event(mods, ModifierPolicy::Physical, arrow_hid, false).unwrap();
+            assert_eq!(up.cg_flags, down.cg_flags);
+        }
+
+        let ctrl_c =
+            plan_macos_key_event(mods, ModifierPolicy::Physical, hid::KEY_C, true).unwrap();
+        assert_eq!(
+            ctrl_c.cg_flags,
+            kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK
+        );
     }
 }
