@@ -360,12 +360,29 @@ pub trait AudioSink: Send + Sync + 'static {
     fn failed(&self) -> bool {
         false
     }
+    /// Single-clock receiver and device-clock playback telemetry, if supported.
+    fn telemetry(&self) -> Option<plugged_in_media::audio::AudioPlaybackTelemetry> {
+        None
+    }
     fn packet(&self, bytes: &[u8]);
     fn mute(&self, muted: bool);
     fn stop(&self);
 }
 
 /// Explicit opt-in for one viewer, independent of screen permission.
+/// Read-only snapshot handle for live audio receiver and device-clock telemetry.
+#[derive(Clone)]
+pub struct AudioTelemetryHandle {
+    sink: Arc<dyn AudioSink>,
+}
+
+impl AudioTelemetryHandle {
+    #[must_use]
+    pub fn snapshot(&self) -> Option<plugged_in_media::audio::AudioPlaybackTelemetry> {
+        self.sink.telemetry()
+    }
+}
+
 pub struct AudioPlayback {
     track: Track,
     sink: Arc<dyn AudioSink>,
@@ -407,6 +424,34 @@ impl AudioPlayback {
 
     pub(crate) fn stop(&mut self) {
         self.finish(SoundState::Stopped);
+    }
+
+    /// Snapshot single-clock receiver and device telemetry from the active sink.
+    #[must_use]
+    pub fn telemetry(&self) -> Option<plugged_in_media::audio::AudioPlaybackTelemetry> {
+        self.sink.telemetry()
+    }
+
+    /// Return a read-only telemetry handle that remains readable after `AudioPlayback`
+    /// is moved into the viewer session worker.
+    #[must_use]
+    pub fn telemetry_handle(&self) -> AudioTelemetryHandle {
+        AudioTelemetryHandle {
+            sink: Arc::clone(&self.sink),
+        }
+    }
+
+    /// Bound stale playout and prevent automatic regrant across transport loss
+    /// (including while session recovery replaces the QUIC pair).
+    pub(crate) fn on_transport_loss(&mut self) {
+        if self.stopped {
+            return;
+        }
+        if self.last.is_some() {
+            self.finish(SoundState::Interrupted);
+        } else if self.opted_in {
+            self.cancel(SoundState::Off);
+        }
     }
 
     pub(crate) fn finish(&mut self, reason: SoundState) {
@@ -510,7 +555,7 @@ impl AudioPlayback {
         }
         if self
             .last
-            .is_some_and(|last| now.duration_since(last) >= LEASE)
+            .is_some_and(|last| now.saturating_duration_since(last) >= LEASE)
         {
             self.finish(SoundState::Interrupted);
         }
@@ -551,6 +596,10 @@ impl Drop for AudioPlayback {
         self.stop();
     }
 }
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "mac_audio.rs"]
+mod mac_audio_portable_tests;
 
 #[cfg(test)]
 mod tests {
@@ -912,5 +961,85 @@ mod tests {
         a.receive(&packet(1), Instant::now());
         assert_eq!(a.status.get(), SoundState::CaptureFailed);
         assert!(!source.requested());
+    }
+
+    #[tokio::test]
+    async fn abrupt_host_loss_stops_within_bound_with_zero_post_stop_audio_and_no_regrant() {
+        let (tx, rx) = SimSession::pair(NetProfile::LAN_CLEAN, 77);
+        let now = Instant::now();
+        let sink = Arc::new(Sink::default());
+        let mut viewer = AudioPlayback::new(TRACK, sink.clone());
+
+        // Steady stream, then host vanishes silently without sending PAX1 Stop.
+        for i in 0..10u64 {
+            viewer.receive(&packet(i), now + Duration::from_millis(i * 5));
+        }
+        assert_eq!(viewer.status.get(), SoundState::Receiving);
+        let before_loss = sink.0.lock().unwrap().len();
+        assert_eq!(before_loss, 10);
+
+        // Renew ticks continue at 100 ms intervals with zero incoming packets.
+        // Stop must occur strictly within 1.2 s (specifically at 500 ms LEASE).
+        let mut stopped_at = None;
+        for step in 1..=12u64 {
+            let t = now + Duration::from_millis(45 + step * 100);
+            viewer.tick(&tx, t);
+            if viewer.status.get() == SoundState::Interrupted {
+                stopped_at = Some(t.duration_since(now + Duration::from_millis(45)));
+                break;
+            }
+        }
+        let elapsed = stopped_at.expect("host loss must trigger Interrupted");
+        assert!(
+            elapsed <= Duration::from_millis(1200),
+            "expected stop <= 1.2 s, got {elapsed:?}"
+        );
+        assert_eq!(sink.0.lock().unwrap().last(), Some(&"stop"));
+        let stop_events = sink.0.lock().unwrap().len();
+
+        // Drain any renewal datagrams sent prior to stop, then confirm zero
+        // renewals and zero audio callbacks occur after Stop (no regrant).
+        while tokio::time::timeout(Duration::from_millis(10), rx.recv_raw_datagram())
+            .await
+            .is_ok()
+        {}
+        viewer.mute(false);
+        viewer.tick(&tx, now + Duration::from_secs(2));
+        viewer.receive(&packet(11), now + Duration::from_secs(2));
+        viewer.receive(&hint(TRACK, *b"PAW1"), now + Duration::from_secs(2));
+        assert_eq!(viewer.status.get(), SoundState::Interrupted);
+        assert_eq!(sink.0.lock().unwrap().len(), stop_events);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), rx.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn transport_loss_stops_active_audio_and_prevents_automatic_regrant() {
+        let now = Instant::now();
+        let active_sink = Arc::new(Sink::default());
+        let mut active = AudioPlayback::new(TRACK, active_sink.clone());
+        active.receive(&packet(1), now);
+        assert_eq!(active.status.get(), SoundState::Receiving);
+        active.on_transport_loss();
+        assert_eq!(active.status.get(), SoundState::Interrupted);
+        // Post-loss packets and unmute attempts must not resume or regrant.
+        active.mute(false);
+        active.receive(&packet(2), now + Duration::from_millis(5));
+        assert_eq!(active.status.get(), SoundState::Interrupted);
+        assert_eq!(*active_sink.0.lock().unwrap(), ["packet", "stop"]);
+
+        // Pending opt-in request is cancelled back to Off (no silent regrant).
+        let pending_sink = Arc::new(Sink::default());
+        let mut pending = AudioPlayback::new(TRACK, pending_sink.clone());
+        pending.receive(&hint(TRACK, *b"PAW1"), now);
+        assert_eq!(pending.status.get(), SoundState::AwaitingHost);
+        pending.on_transport_loss();
+        assert_eq!(pending.status.get(), SoundState::Off);
+        assert!(!pending.opted_in);
+        pending.receive(&packet(1), now + Duration::from_millis(5));
+        assert_eq!(*pending_sink.0.lock().unwrap(), ["mute"]);
     }
 }

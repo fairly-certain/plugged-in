@@ -1,33 +1,222 @@
 //! Optional stereo playback for an explicitly opted-in Mac viewer.
 //! No microphone, loopback capture or system volume changes.
 use crate::audio::{AudioPlayback, AudioSink};
-use plugged_in_media::{
-    audio::{MAX_DATAGRAM, Playout, Track},
-    mac_audio::Output,
+use plugged_in_media::audio::{
+    AudioPlaybackTelemetry, Counts, DeviceClockMetrics, MAX_DATAGRAM, PERIOD_US, Playout, Tick,
+    Track,
 };
+#[cfg(target_os = "macos")]
+use plugged_in_media::mac_audio::Output;
+use plugged_in_media::now_monotonic_us;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread;
 use std::time::{Duration, Instant};
 
 const BATCH: usize = 16;
+const STALE_CHANNEL_AGE_US: u64 = 35_000;
+/// Bound stale queued or unprimed playout independently of packet arrival or
+/// `AudioPlayback`'s lease. Keeps host-loss audio strictly well under 1.2 s.
+const STALE_PLAYOUT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Inter-packet arrival gap threshold (5x the 5 ms packet period) recorded as
+/// an active delivery gap on the single receiver monotonic clock.
+const ARRIVAL_GAP_THRESHOLD_US: u64 = 25_000;
+
+trait PlaybackOutput {
+    fn clear(&mut self) -> Result<(), String>;
+    fn concealment_wait(&self) -> Option<Duration>;
+    fn conceal_if_due(&mut self) -> Result<(), String>;
+    fn writable_reserve(&mut self) -> Result<Option<usize>, String>;
+    fn play(&mut self, tick: Tick) -> Result<(), String>;
+}
+
+#[cfg(target_os = "macos")]
+impl PlaybackOutput for Output {
+    fn clear(&mut self) -> Result<(), String> {
+        Output::clear(self)
+    }
+
+    fn concealment_wait(&self) -> Option<Duration> {
+        Output::concealment_wait(self)
+    }
+
+    fn conceal_if_due(&mut self) -> Result<(), String> {
+        Output::conceal_if_due(self)
+    }
+
+    fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
+        Output::writable_reserve(self)
+    }
+
+    fn play(&mut self, tick: Tick) -> Result<(), String> {
+        Output::play(self, tick)
+    }
+}
+
+struct ReceiverTelemetry {
+    packets_received: AtomicU64,
+    channel_dropped_full: AtomicU64,
+    channel_dropped_stale: AtomicU64,
+    channel_dropped_muted: AtomicU64,
+    arrival_gaps: AtomicU64,
+    max_arrival_gap_us: AtomicU64,
+    last_packet_us: AtomicU64,
+    stale_flushes: AtomicU64,
+    playout_invalid: AtomicU64,
+    playout_duplicate: AtomicU64,
+    playout_late: AtomicU64,
+    playout_skipped: AtomicU64,
+    playout_missing: AtomicU64,
+    playout_rebuffered: AtomicU64,
+    playout_delivered: AtomicU64,
+    playout_peak: AtomicU64,
+    highest_seen_next: AtomicU64,
+    device: Arc<DeviceClockMetrics>,
+}
+
+impl ReceiverTelemetry {
+    fn new(device: Arc<DeviceClockMetrics>) -> Self {
+        Self {
+            packets_received: AtomicU64::new(0),
+            channel_dropped_full: AtomicU64::new(0),
+            channel_dropped_stale: AtomicU64::new(0),
+            channel_dropped_muted: AtomicU64::new(0),
+            arrival_gaps: AtomicU64::new(0),
+            max_arrival_gap_us: AtomicU64::new(0),
+            last_packet_us: AtomicU64::new(0),
+            stale_flushes: AtomicU64::new(0),
+            playout_invalid: AtomicU64::new(0),
+            playout_duplicate: AtomicU64::new(0),
+            playout_late: AtomicU64::new(0),
+            playout_skipped: AtomicU64::new(0),
+            playout_missing: AtomicU64::new(0),
+            playout_rebuffered: AtomicU64::new(0),
+            playout_delivered: AtomicU64::new(0),
+            playout_peak: AtomicU64::new(0),
+            highest_seen_next: AtomicU64::new(0),
+            device,
+        }
+    }
+
+    fn record_seen_index(&self, index: u64) {
+        self.highest_seen_next
+            .fetch_max(index.saturating_add(1), Ordering::AcqRel);
+    }
+
+    fn highest_seen_next(&self) -> u64 {
+        self.highest_seen_next.load(Ordering::Acquire)
+    }
+
+    fn record_packet_received(&self) {
+        self.packets_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_channel_dropped_full(&self) {
+        self.channel_dropped_full.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_channel_dropped_stale(&self) {
+        self.channel_dropped_stale.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_channel_dropped_muted(&self) {
+        self.channel_dropped_muted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_stale_flush(&self) {
+        self.stale_flushes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_arrival(&self, rx_us: u64, prev_arrival_us: &mut Option<u64>) {
+        if let Some(prev) = *prev_arrival_us {
+            let gap_us = rx_us.saturating_sub(prev);
+            self.max_arrival_gap_us.fetch_max(gap_us, Ordering::Relaxed);
+            if gap_us > ARRIVAL_GAP_THRESHOLD_US {
+                self.arrival_gaps.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        *prev_arrival_us = Some(rx_us);
+        self.last_packet_us.store(rx_us, Ordering::Relaxed);
+    }
+
+    fn sync_playout(&self, prev: &mut Counts, cur: Counts) {
+        let add = |dst: &AtomicU64, before: u64, after: u64| {
+            let delta = after.saturating_sub(before);
+            if delta > 0 {
+                dst.fetch_add(delta, Ordering::Relaxed);
+            }
+        };
+        add(&self.playout_invalid, prev.invalid, cur.invalid);
+        add(&self.playout_duplicate, prev.duplicate, cur.duplicate);
+        add(&self.playout_late, prev.late, cur.late);
+        add(&self.playout_skipped, prev.skipped, cur.skipped);
+        add(&self.playout_missing, prev.missing, cur.missing);
+        add(&self.playout_rebuffered, prev.rebuffered, cur.rebuffered);
+        add(&self.playout_delivered, prev.delivered, cur.delivered);
+        self.playout_peak
+            .fetch_max(cur.peak as u64, Ordering::Relaxed);
+        *prev = cur;
+    }
+
+    fn snapshot(&self) -> AudioPlaybackTelemetry {
+        AudioPlaybackTelemetry {
+            packets_received: self.packets_received.load(Ordering::Relaxed),
+            channel_dropped_full: self.channel_dropped_full.load(Ordering::Relaxed),
+            channel_dropped_stale: self.channel_dropped_stale.load(Ordering::Relaxed),
+            channel_dropped_muted: self.channel_dropped_muted.load(Ordering::Relaxed),
+            arrival_gaps: self.arrival_gaps.load(Ordering::Relaxed),
+            max_arrival_gap_us: self.max_arrival_gap_us.load(Ordering::Relaxed),
+            last_packet_us: self.last_packet_us.load(Ordering::Relaxed),
+            stale_flushes: self.stale_flushes.load(Ordering::Relaxed),
+            playout: Counts {
+                invalid: self.playout_invalid.load(Ordering::Relaxed),
+                duplicate: self.playout_duplicate.load(Ordering::Relaxed),
+                late: self.playout_late.load(Ordering::Relaxed),
+                skipped: self.playout_skipped.load(Ordering::Relaxed),
+                missing: self.playout_missing.load(Ordering::Relaxed),
+                rebuffered: self.playout_rebuffered.load(Ordering::Relaxed),
+                delivered: self.playout_delivered.load(Ordering::Relaxed),
+                peak: self.playout_peak.load(Ordering::Relaxed) as usize,
+            },
+            device: self.device.snapshot(),
+        }
+    }
+}
 
 /// Check the codec on a worker. Open hardware only on a due block. This lets the
 /// caller continue with a silent viewer if the codec is missing.
+#[cfg(target_os = "macos")]
 pub fn playback(track: Track) -> Result<AudioPlayback, String> {
+    playback_with_output(track, STALE_PLAYOUT_TIMEOUT, move |silenced, metrics| {
+        Output::open_with_controls(track.codec, silenced, metrics)
+    })
+}
+
+fn playback_with_output<O, F>(
+    track: Track,
+    stale_timeout: Duration,
+    open: F,
+) -> Result<AudioPlayback, String>
+where
+    O: PlaybackOutput + 'static,
+    F: FnOnce(Arc<AtomicBool>, Arc<DeviceClockMetrics>) -> Result<O, String> + Send + 'static,
+{
     let (tx, rx) = mpsc::sync_channel(BATCH);
     let (ready, wait) = mpsc::channel();
     let paused = Arc::new(AtomicBool::new(false));
     let gate = paused.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
     let exiting = shutdown.clone();
+    let device_metrics = Arc::new(DeviceClockMetrics::new());
+    let telemetry = Arc::new(ReceiverTelemetry::new(Arc::clone(&device_metrics)));
+    let worker_telemetry = Arc::clone(&telemetry);
     let worker = thread::Builder::new()
         .name("screen-audio".into())
         .spawn(move || {
-            let output = match Output::open(track.codec) {
+            let output = match open(gate.clone(), device_metrics) {
                 Ok(output) => output,
                 Err(error) => {
                     let _ = ready.send(Err(error));
@@ -35,7 +224,15 @@ pub fn playback(track: Track) -> Result<AudioPlayback, String> {
                 }
             };
             if ready.send(Ok(())).is_ok()
-                && let Err(error) = run(track, rx, &gate, &exiting, output)
+                && let Err(error) = run(
+                    track,
+                    rx,
+                    &gate,
+                    &exiting,
+                    &worker_telemetry,
+                    output,
+                    stale_timeout,
+                )
             {
                 eprintln!("screen audio stopped: {error}");
             }
@@ -46,24 +243,28 @@ pub fn playback(track: Track) -> Result<AudioPlayback, String> {
     Ok(AudioPlayback::new(
         track,
         Arc::new(Sink {
+            track,
             tx,
             paused,
             shutdown,
+            telemetry,
             worker: Mutex::new(Some(worker)),
         }),
     ))
 }
 
 enum Message {
-    Packet(Instant, Vec<u8>),
+    Packet(u64, Vec<u8>),
     Flush(mpsc::Sender<()>),
     Stop,
 }
 
 struct Sink {
+    track: Track,
     tx: mpsc::SyncSender<Message>,
     paused: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    telemetry: Arc<ReceiverTelemetry>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -78,11 +279,32 @@ impl AudioSink for Sink {
                 .is_some_and(thread::JoinHandle::is_finished)
     }
 
+    fn telemetry(&self) -> Option<AudioPlaybackTelemetry> {
+        Some(self.telemetry.snapshot())
+    }
+
     fn packet(&self, bytes: &[u8]) {
-        if bytes.len() <= MAX_DATAGRAM && !self.paused.load(Ordering::Acquire) {
-            let _ = self
-                .tx
-                .try_send(Message::Packet(Instant::now(), bytes.to_vec()));
+        if bytes.len() > MAX_DATAGRAM {
+            return;
+        }
+        // Record the highest validated sequence index before any channel/mute discard so
+        // a later flush cannot let delayed older packets reprime the ring.
+        if let Some((index, _)) = self.track.parse(bytes) {
+            self.telemetry.record_seen_index(index);
+        }
+        if self.paused.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
+            self.telemetry.record_channel_dropped_muted();
+            return;
+        }
+        match self
+            .tx
+            .try_send(Message::Packet(now_monotonic_us(), bytes.to_vec()))
+        {
+            Ok(()) => self.telemetry.record_packet_received(),
+            Err(mpsc::TrySendError::Full(_)) => self.telemetry.record_channel_dropped_full(),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.telemetry.record_channel_dropped_muted();
+            }
         }
     }
 
@@ -119,70 +341,624 @@ impl AudioSink for Sink {
     }
 }
 
-fn run(
+fn run<O: PlaybackOutput>(
     track: Track,
     rx: mpsc::Receiver<Message>,
     paused: &AtomicBool,
     shutdown: &AtomicBool,
-    mut output: Output,
+    telemetry: &ReceiverTelemetry,
+    mut output: O,
+    stale_timeout: Duration,
 ) -> Result<(), String> {
-    let start = Instant::now();
-    let now = || start.elapsed().as_micros() as u64;
     let new_queue = || Playout::new(track, 3).expect("15 ms fits the playout queue");
     let mut queue = new_queue();
+    let mut prev_counts = Counts::default();
     let idle = Duration::from_secs(60);
     let mut wait = idle;
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        // Drain one bounded channel batch before deciding a packet was
-        // lost. AudioUnit consumes the reserve on its own hardware clock.
-        let first = match rx.recv_timeout(wait) {
-            Ok(msg) => Some(msg),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-        };
-        let timed_out = first.is_none();
-        for message in first.into_iter().chain(rx.try_iter()).take(BATCH) {
-            match message {
-                Message::Packet(at, packet) if !paused.load(Ordering::Acquire) => {
-                    if at.elapsed() < Duration::from_millis(35) {
-                        queue.push(now(), &packet);
+    let mut last_fresh_packet: Option<Instant> = None;
+    let mut prev_arrival_us: Option<u64> = None;
+
+    let flush_stale = |queue: &mut Playout,
+                       prev_counts: &mut Counts,
+                       output: &mut O,
+                       last_fresh_packet: &mut Option<Instant>,
+                       prev_arrival_us: &mut Option<u64>|
+     -> Result<(), String> {
+        queue.flush_preserving_fence_at(telemetry.highest_seen_next());
+        telemetry.sync_playout(prev_counts, queue.counts());
+        output.clear()?;
+        *last_fresh_packet = None;
+        *prev_arrival_us = None;
+        telemetry.record_stale_flush();
+        Ok(())
+    };
+
+    let res: Result<(), String> = (|| {
+        loop {
+            if shutdown.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            // Drain one bounded channel batch before deciding a packet was
+            // lost. AudioUnit consumes the reserve on its own hardware clock.
+            let first = match rx.recv_timeout(wait) {
+                Ok(msg) => Some(msg),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+            };
+            let timed_out = first.is_none();
+            for message in first.into_iter().chain(rx.try_iter()).take(BATCH) {
+                match message {
+                    Message::Packet(rx_us, packet)
+                        if !paused.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) =>
+                    {
+                        if let Some((index, _)) = track.parse(&packet) {
+                            telemetry.record_seen_index(index);
+                        }
+                        let now_us = now_monotonic_us();
+                        if now_us.saturating_sub(rx_us) >= STALE_CHANNEL_AGE_US {
+                            telemetry.record_channel_dropped_stale();
+                            continue;
+                        }
+                        if last_fresh_packet.is_some_and(|at| at.elapsed() >= stale_timeout) {
+                            flush_stale(
+                                &mut queue,
+                                &mut prev_counts,
+                                &mut output,
+                                &mut last_fresh_packet,
+                                &mut prev_arrival_us,
+                            )?;
+                        }
+                        if queue.push(now_us, &packet) {
+                            last_fresh_packet = Some(Instant::now());
+                            telemetry.record_arrival(rx_us, &mut prev_arrival_us);
+                        }
+                    }
+                    Message::Flush(ack) => {
+                        queue.flush_preserving_fence_at(telemetry.highest_seen_next());
+                        telemetry.sync_playout(&mut prev_counts, queue.counts());
+                        output.clear()?;
+                        last_fresh_packet = None;
+                        prev_arrival_us = None;
+                        let _ = ack.send(());
+                    }
+                    Message::Stop => return Ok(()),
+                    Message::Packet(..) => {
+                        telemetry.record_channel_dropped_muted();
                     }
                 }
-                Message::Flush(ack) => {
-                    queue = new_queue();
-                    output.clear()?;
-                    let _ = ack.send(());
+            }
+            if !paused.load(Ordering::Acquire)
+                && !shutdown.load(Ordering::Acquire)
+                && last_fresh_packet.is_some_and(|at| at.elapsed() >= stale_timeout)
+            {
+                flush_stale(
+                    &mut queue,
+                    &mut prev_counts,
+                    &mut output,
+                    &mut last_fresh_packet,
+                    &mut prev_arrival_us,
+                )?;
+            }
+            wait = idle;
+            for _ in 0..8 {
+                if paused.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                    break;
                 }
-                Message::Stop => return Ok(()),
-                Message::Packet(..) => (),
+                let Some(buffered) = output.writable_reserve()? else {
+                    break;
+                };
+                let tick = queue.pull_for_device(buffered);
+                if matches!(tick, Tick::Wait) {
+                    break;
+                }
+                output.play(tick)?;
+            }
+            telemetry.sync_playout(&mut prev_counts, queue.counts());
+            if !paused.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
+                if queue.has_pending() {
+                    wait = Duration::from_micros(PERIOD_US);
+                } else {
+                    if timed_out {
+                        output.conceal_if_due()?;
+                    }
+                    wait = output.concealment_wait().unwrap_or(idle);
+                }
+                if let Some(at) = last_fresh_packet {
+                    wait = wait.min(stale_timeout.saturating_sub(at.elapsed()));
+                }
             }
         }
-        wait = idle;
-        for _ in 0..8 {
-            if paused.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
-                break;
+    })();
+    telemetry.sync_playout(&mut prev_counts, queue.counts());
+    let _ = output.clear();
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::SoundState;
+    use plugged_in_media::audio::{Codec, FRAMES};
+    use std::num::NonZeroU64;
+    use std::sync::atomic::AtomicUsize;
+
+    const TRACK: Track = Track {
+        generation: NonZeroU64::MIN,
+        codec: Codec::Opus,
+    };
+    const RING_CAPACITY: usize = 2048;
+
+    fn packet(id: u64) -> Vec<u8> {
+        TRACK.packet(id, &[id as u8]).unwrap()
+    }
+
+    struct FakeDeviceState {
+        buffered_frames: AtomicUsize,
+        primed: AtomicBool,
+        running: AtomicBool,
+        clear_calls: AtomicUsize,
+        played_ticks: AtomicUsize,
+        silenced: Arc<AtomicBool>,
+        metrics: Arc<DeviceClockMetrics>,
+    }
+
+    impl FakeDeviceState {
+        fn pull_device(&self, wanted: usize, now_us: u64) -> usize {
+            if self.silenced.load(Ordering::Acquire) || !self.running.load(Ordering::Acquire) {
+                self.primed.store(false, Ordering::Relaxed);
+                self.metrics.record_silenced_pull(now_us);
+                return 0;
             }
-            let Some(buffered) = output.writable_reserve()? else {
-                break;
-            };
-            let tick = queue.pull_for_device(buffered);
-            if matches!(tick, plugged_in_media::audio::Tick::Wait) {
-                break;
+            let ready = self.buffered_frames.load(Ordering::Acquire);
+            let threshold = wanted.clamp(4 * FRAMES, RING_CAPACITY - FRAMES);
+            if !self.primed.load(Ordering::Relaxed) && ready < threshold {
+                self.metrics.record_priming_pull(now_us);
+                return 0;
             }
-            output.play(tick)?;
-        }
-        if !paused.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
-            if queue.has_pending() {
-                wait = Duration::from_micros(plugged_in_media::audio::PERIOD_US);
+            let count = ready.min(wanted);
+            self.buffered_frames.fetch_sub(count, Ordering::AcqRel);
+            if count < wanted {
+                self.primed.store(false, Ordering::Relaxed);
+                self.metrics.record_underrun(count, wanted - count, now_us);
             } else {
-                if timed_out {
-                    output.conceal_if_due()?;
-                }
-                wait = output.concealment_wait().unwrap_or(idle);
+                self.primed.store(true, Ordering::Relaxed);
+                self.metrics.record_consumed(count, now_us);
             }
+            count
         }
+    }
+
+    struct FakeOutput {
+        state: Arc<FakeDeviceState>,
+        conceal_budget: usize,
+    }
+
+    impl PlaybackOutput for FakeOutput {
+        fn clear(&mut self) -> Result<(), String> {
+            self.state.running.store(false, Ordering::Release);
+            self.state.primed.store(false, Ordering::Release);
+            self.state.buffered_frames.store(0, Ordering::Release);
+            self.state.clear_calls.fetch_add(1, Ordering::AcqRel);
+            self.conceal_budget = 0;
+            Ok(())
+        }
+
+        fn concealment_wait(&self) -> Option<Duration> {
+            if !self.state.primed.load(Ordering::Acquire) || self.conceal_budget >= 2 {
+                return None;
+            }
+            Some(Duration::from_millis(5))
+        }
+
+        fn conceal_if_due(&mut self) -> Result<(), String> {
+            if self.state.primed.load(Ordering::Acquire) && self.conceal_budget < 2 {
+                self.conceal_budget += 1;
+                self.state.metrics.record_concealed_block();
+                self.state
+                    .buffered_frames
+                    .fetch_add(FRAMES, Ordering::AcqRel);
+            }
+            Ok(())
+        }
+
+        fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
+            let ready = self.state.buffered_frames.load(Ordering::Acquire);
+            if ready >= RING_CAPACITY - FRAMES {
+                return Ok(None);
+            }
+            Ok(Some(ready))
+        }
+
+        fn play(&mut self, tick: Tick) -> Result<(), String> {
+            if matches!(tick, Tick::Wait) {
+                return Ok(());
+            }
+            self.conceal_budget = 0;
+            self.state.running.store(true, Ordering::Release);
+            self.state
+                .buffered_frames
+                .fetch_add(FRAMES, Ordering::AcqRel);
+            self.state.played_ticks.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    fn spawn_fake(stale_timeout: Duration) -> (AudioPlayback, Arc<FakeDeviceState>) {
+        let holder: Arc<Mutex<Option<Arc<FakeDeviceState>>>> = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&holder);
+        let playback = playback_with_output(TRACK, stale_timeout, move |silenced, metrics| {
+            let state = Arc::new(FakeDeviceState {
+                buffered_frames: AtomicUsize::new(0),
+                primed: AtomicBool::new(false),
+                running: AtomicBool::new(false),
+                clear_calls: AtomicUsize::new(0),
+                played_ticks: AtomicUsize::new(0),
+                silenced,
+                metrics,
+            });
+            *slot.lock().unwrap() = Some(Arc::clone(&state));
+            Ok(FakeOutput {
+                state,
+                conceal_budget: 0,
+            })
+        })
+        .expect("fake playback opens");
+        let state = holder.lock().unwrap().take().expect("fake device created");
+        (playback, state)
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        pred()
+    }
+
+    #[test]
+    fn host_loss_flushes_stale_unprimed_audio_within_bound_and_prevents_regrant() {
+        assert!(
+            STALE_PLAYOUT_TIMEOUT <= Duration::from_millis(1200),
+            "production stale flush timeout must stay strictly within 1.2 s"
+        );
+        let stale_timeout = Duration::from_millis(60);
+        let (mut playback, device) = spawn_fake(stale_timeout);
+        let now = Instant::now();
+
+        // Push 2 packets (10 ms = 480 frames, below the 20 ms priming threshold).
+        playback.receive(&packet(0), now);
+        playback.receive(&packet(1), now + Duration::from_millis(5));
+        assert!(wait_until(Duration::from_millis(200), || {
+            device.buffered_frames.load(Ordering::Acquire) == 2 * FRAMES
+        }));
+        assert!(device.running.load(Ordering::Acquire));
+
+        // Host vanishes silently: no further packets and no PAX1 Stop yet.
+        // The worker must flush stale samples and stop the output device well
+        // within 1.2 s without waiting for the 60 s idle timeout.
+        assert!(wait_until(Duration::from_millis(400), || {
+            playback.telemetry().is_some_and(|t| t.stale_flushes >= 1)
+                && !device.running.load(Ordering::Acquire)
+        }));
+        assert_eq!(device.buffered_frames.load(Ordering::Acquire), 0);
+        assert_eq!(device.pull_device(128, now_monotonic_us()), 0);
+        assert_eq!(playback.telemetry().unwrap().device.underruns, 0);
+
+        // Once Stop arrives, playback is permanently closed with zero post-Stop
+        // audio and no automatic regrant.
+        let played_before_stop = device.played_ticks.load(Ordering::Acquire);
+        playback.stop();
+        playback.mute(false);
+        playback.receive(&packet(2), now + Duration::from_secs(1));
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(playback.status.get(), SoundState::Stopped);
+        assert_eq!(
+            device.played_ticks.load(Ordering::Acquire),
+            played_before_stop
+        );
+        assert_eq!(device.pull_device(128, now_monotonic_us()), 0);
+        assert_eq!(playback.telemetry().unwrap().device.underruns, 0);
+    }
+
+    #[test]
+    fn unprimed_ring_with_reordering_hole_flushes_at_stale_bound() {
+        let stale_timeout = Duration::from_millis(60);
+        let (mut playback, device) = spawn_fake(stale_timeout);
+        let now = Instant::now();
+
+        // 3 packets leave 720 frames (>= 2 * FRAMES, unprimed), followed by a
+        // reordered future packet (index 4, missing 3) so pull_for_device holds
+        // Tick::Wait with queue.has_pending() == true.
+        for (i, id) in [0u64, 1, 2, 4].into_iter().enumerate() {
+            playback.receive(&packet(id), now + Duration::from_millis(i as u64 * 5));
+        }
+        assert!(wait_until(Duration::from_millis(200), || {
+            device.buffered_frames.load(Ordering::Acquire) == 3 * FRAMES
+        }));
+
+        // Abrupt packet cessation must still flush stale state instead of
+        // spinning forever on the 5 ms pending timer.
+        assert!(wait_until(Duration::from_millis(400), || {
+            playback.telemetry().is_some_and(|t| t.stale_flushes == 1)
+                && !device.running.load(Ordering::Acquire)
+                && device.buffered_frames.load(Ordering::Acquire) == 0
+        }));
+        playback.stop();
+    }
+
+    #[test]
+    fn intentional_mute_and_shutdown_exclude_underruns_and_arrival_gaps() {
+        let (mut playback, device) = spawn_fake(Duration::from_millis(250));
+        let now = Instant::now();
+
+        for i in 0..5u64 {
+            playback.receive(&packet(i), now + Duration::from_millis(i * 5));
+        }
+        assert!(wait_until(Duration::from_millis(200), || {
+            device.buffered_frames.load(Ordering::Acquire) >= 4 * FRAMES
+        }));
+        // Pull cleanly while active and primed.
+        assert_eq!(device.pull_device(240, now_monotonic_us()), 240);
+        assert_eq!(playback.telemetry().unwrap().device.underruns, 0);
+
+        // Intentional mute immediately silences the device without counting an
+        // underrun, and waiting > ARRIVAL_GAP_THRESHOLD_US while muted must not
+        // pollute arrival_gaps on resume.
+        playback.mute(true);
+        assert_eq!(device.pull_device(240, now_monotonic_us()), 0);
+        thread::sleep(Duration::from_millis(40));
+        playback.mute(false);
+        playback.receive(&packet(15), now + Duration::from_millis(65));
+        assert!(wait_until(Duration::from_millis(200), || {
+            playback
+                .telemetry()
+                .is_some_and(|t| t.playout.delivered >= 6)
+        }));
+        let after_resume = playback.telemetry().unwrap();
+        assert_eq!(after_resume.device.underruns, 0);
+        assert_eq!(after_resume.arrival_gaps, 0);
+        assert!(after_resume.device.silenced_pulls >= 1);
+
+        // Intentional shutdown immediately silences the device without counting
+        // an underrun.
+        playback.stop();
+        assert_eq!(device.pull_device(240, now_monotonic_us()), 0);
+        let after_stop = playback.telemetry().unwrap();
+        assert_eq!(after_stop.device.underruns, 0);
+        assert!(after_stop.device.silenced_pulls >= 2);
+    }
+
+    #[test]
+    fn single_clock_telemetry_separates_arrival_gaps_channel_discards_and_starvation() {
+        let (mut playback, device) = spawn_fake(Duration::from_millis(250));
+        let now = Instant::now();
+
+        for i in 0..4u64 {
+            playback.receive(&packet(i), now + Duration::from_millis(i * 5));
+        }
+        assert!(wait_until(Duration::from_millis(200), || {
+            device.buffered_frames.load(Ordering::Acquire) >= 4 * FRAMES
+        }));
+
+        // Introduce an active inter-packet arrival gap (> 25 ms).
+        thread::sleep(Duration::from_millis(35));
+        playback.receive(&packet(10), now + Duration::from_millis(50));
+        assert!(wait_until(Duration::from_millis(200), || {
+            playback.telemetry().is_some_and(|t| t.arrival_gaps >= 1)
+        }));
+        let after_gap = playback.telemetry().unwrap();
+        assert_eq!(after_gap.arrival_gaps, 1);
+        assert!(after_gap.max_arrival_gap_us >= ARRIVAL_GAP_THRESHOLD_US);
+        assert!(after_gap.last_packet_us > 0);
+        assert_eq!(after_gap.device.underruns, 0);
+
+        // Drain the fake ring completely, then trigger one genuine device
+        // starvation pull on the same receiver monotonic clock.
+        while device.buffered_frames.load(Ordering::Acquire) >= FRAMES {
+            assert_eq!(device.pull_device(FRAMES, now_monotonic_us()), FRAMES);
+        }
+        let starvation_ts = now_monotonic_us();
+        let consumed = device.pull_device(FRAMES, starvation_ts);
+        assert!(consumed < FRAMES);
+        let after_starve = playback.telemetry().unwrap();
+        assert_eq!(after_starve.device.underruns, 1);
+        assert!(after_starve.device.underrun_frames > 0);
+        assert_eq!(after_starve.device.last_underrun_us, starvation_ts);
+        assert!(after_starve.device.last_underrun_us >= after_starve.last_packet_us);
+        assert_eq!(after_starve.channel_dropped_full, 0);
+        assert_eq!(after_starve.channel_dropped_stale, 0);
+
+        // Direct channel discard accounting: stale message age vs muted drop.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let paused = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(DeviceClockMetrics::new());
+        let telemetry = Arc::new(ReceiverTelemetry::new(Arc::clone(&metrics)));
+        let sink = Sink {
+            track: TRACK,
+            tx,
+            paused: Arc::clone(&paused),
+            shutdown: Arc::clone(&shutdown),
+            telemetry: Arc::clone(&telemetry),
+            worker: Mutex::new(None),
+        };
+        sink.packet(&packet(0));
+        // Second packet overflows the 1-slot channel -> channel_dropped_full.
+        sink.packet(&packet(1));
+        paused.store(true, Ordering::Release);
+        // Packet while paused -> channel_dropped_muted.
+        sink.packet(&packet(2));
+        let snap = sink.telemetry().unwrap();
+        assert_eq!(snap.packets_received, 1);
+        assert_eq!(snap.channel_dropped_full, 1);
+        assert_eq!(snap.channel_dropped_muted, 1);
+        assert_eq!(snap.device.underruns, 0);
+        drop(rx);
+
+        // Worker stale-channel discard accounting (> STALE_CHANNEL_AGE_US).
+        let (tx, rx) = mpsc::sync_channel(4);
+        let paused = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(DeviceClockMetrics::new());
+        let telemetry = Arc::new(ReceiverTelemetry::new(Arc::clone(&metrics)));
+        let stale_ts = now_monotonic_us().saturating_sub(STALE_CHANNEL_AGE_US + 5_000);
+        tx.send(Message::Packet(stale_ts, packet(0))).unwrap();
+        tx.send(Message::Stop).unwrap();
+        let fake_state = Arc::new(FakeDeviceState {
+            buffered_frames: AtomicUsize::new(0),
+            primed: AtomicBool::new(false),
+            running: AtomicBool::new(false),
+            clear_calls: AtomicUsize::new(0),
+            played_ticks: AtomicUsize::new(0),
+            silenced: Arc::clone(&paused),
+            metrics: Arc::clone(&metrics),
+        });
+        run(
+            TRACK,
+            rx,
+            &paused,
+            &shutdown,
+            &telemetry,
+            FakeOutput {
+                state: fake_state,
+                conceal_budget: 0,
+            },
+            Duration::from_millis(250),
+        )
+        .unwrap();
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.channel_dropped_stale, 1);
+        assert_eq!(snap.playout.delivered, 0);
+        assert_eq!(snap.device.underruns, 0);
+
+        playback.stop();
+    }
+
+    #[test]
+    fn delayed_packets_between_stale_flush_and_lease_cannot_reprime_ring() {
+        // Use a short stale flush bound (< 500 ms AudioPlayback lease) and verify that
+        // delayed/reordered packets arriving between the stale flush and lease expiry
+        // cannot reprime the cleared ring because the sequence high-water mark persists.
+        let (mut playback, device) = spawn_fake(Duration::from_millis(60));
+        let now = Instant::now();
+
+        // Deliver packets 1, 2, 3, 5 (leaving seq 4 missing) so the high-water mark is 6.
+        for (step, seq) in [1u64, 2, 3, 5].into_iter().enumerate() {
+            playback.receive(&packet(seq), now + Duration::from_millis(step as u64 * 5));
+        }
+        assert!(wait_until(Duration::from_millis(200), || {
+            device.buffered_frames.load(Ordering::Acquire) >= 3 * FRAMES
+        }));
+
+        // Wait past the 60 ms stale flush bound (still well under the 500 ms lease).
+        assert!(wait_until(Duration::from_millis(250), || {
+            device.clear_calls.load(Ordering::Acquire) >= 1
+        }));
+        assert_eq!(device.buffered_frames.load(Ordering::Acquire), 0);
+        let played_before_delayed = device.played_ticks.load(Ordering::Acquire);
+
+        // Four delayed packets from before the flush arrive before the 500 ms lease expires
+        // (simulating the 250–500 ms window). None may reprime the ring.
+        for (step, seq) in [0u64, 1, 2, 4].into_iter().enumerate() {
+            assert!(playback.receive(
+                &packet(seq),
+                now + Duration::from_millis(280 + step as u64 * 5),
+            ));
+        }
+        assert!(wait_until(Duration::from_millis(200), || {
+            playback.telemetry().is_some_and(|t| t.playout.late >= 4)
+        }));
+        assert_eq!(device.buffered_frames.load(Ordering::Acquire), 0);
+        assert_eq!(
+            device.played_ticks.load(Ordering::Acquire),
+            played_before_delayed
+        );
+
+        playback.stop();
+    }
+
+    #[test]
+    fn channel_discarded_packet_still_advances_flush_fence_against_delayed_replay() {
+        // Reproduces the exact edge case: deliver packets 1..=2, discard packet 7 via the
+        // 35 ms channel-age limit, flush at stale_timeout, then deliver delayed packets 3..=6
+        // before the 500 ms lease expires. Packets 3..=6 must all be rejected as late and
+        // never reprime the cleared ring.
+        let (tx, rx) = mpsc::sync_channel(BATCH);
+        let paused = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(DeviceClockMetrics::new());
+        let telemetry = Arc::new(ReceiverTelemetry::new(Arc::clone(&metrics)));
+        let fake_state = Arc::new(FakeDeviceState {
+            buffered_frames: AtomicUsize::new(0),
+            primed: AtomicBool::new(false),
+            running: AtomicBool::new(false),
+            clear_calls: AtomicUsize::new(0),
+            played_ticks: AtomicUsize::new(0),
+            silenced: Arc::clone(&paused),
+            metrics: Arc::clone(&metrics),
+        });
+        let device = Arc::clone(&fake_state);
+        let worker_paused = Arc::clone(&paused);
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker_telemetry = Arc::clone(&telemetry);
+        let worker = thread::spawn(move || {
+            run(
+                TRACK,
+                rx,
+                &worker_paused,
+                &worker_shutdown,
+                &worker_telemetry,
+                FakeOutput {
+                    state: fake_state,
+                    conceal_budget: 0,
+                },
+                Duration::from_millis(60),
+            )
+            .unwrap();
+        });
+
+        // Ensure the process monotonic clock is past STALE_CHANNEL_AGE_US so subtracting
+        // produces a strictly older timestamp even right after test binary startup.
+        if now_monotonic_us() < STALE_CHANNEL_AGE_US + 10_000 {
+            thread::sleep(Duration::from_millis(45));
+        }
+        let now = now_monotonic_us();
+        tx.send(Message::Packet(now, packet(1))).unwrap();
+        tx.send(Message::Packet(now, packet(2))).unwrap();
+        // Packet 7 exceeds the 35 ms channel-age limit and is discarded before Playout::push.
+        let stale_ts = now.saturating_sub(STALE_CHANNEL_AGE_US + 5_000);
+        tx.send(Message::Packet(stale_ts, packet(7))).unwrap();
+        assert!(wait_until(Duration::from_millis(200), || {
+            telemetry.snapshot().channel_dropped_stale >= 1
+        }));
+
+        // Wait past the 60 ms stale flush bound (well under the 500 ms AudioPlayback lease).
+        assert!(wait_until(Duration::from_millis(250), || {
+            device.clear_calls.load(Ordering::Acquire) >= 1
+        }));
+        assert_eq!(device.buffered_frames.load(Ordering::Acquire), 0);
+        let played_before_delayed = device.played_ticks.load(Ordering::Acquire);
+
+        // Delayed packets 3..=6 arrive after the flush. Because packet 7 advanced the fence
+        // to 8 even though it was discarded for channel age, all four must be rejected as late.
+        let after = now_monotonic_us();
+        for seq in 3..=6u64 {
+            tx.send(Message::Packet(after, packet(seq))).unwrap();
+        }
+        assert!(wait_until(Duration::from_millis(200), || {
+            telemetry.snapshot().playout.late >= 4
+        }));
+        assert_eq!(device.buffered_frames.load(Ordering::Acquire), 0);
+        assert_eq!(
+            device.played_ticks.load(Ordering::Acquire),
+            played_before_delayed
+        );
+
+        shutdown.store(true, Ordering::Release);
+        let _ = tx.send(Message::Stop);
+        worker.join().unwrap();
     }
 }

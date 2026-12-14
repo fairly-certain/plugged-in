@@ -1,16 +1,30 @@
 //! The Mac default output unit pulls stereo PCM from a bounded ring.
-use crate::audio::{Codec, FRAMES, SAMPLES, Tick};
+#[cfg(target_os = "macos")]
+use crate::audio::{Codec, DeviceClockStats, Tick};
+use crate::audio::{DeviceClockMetrics, FRAMES, SAMPLES};
+#[cfg_attr(not(target_os = "macos"), path = "mac_audio/reserve.rs")]
 mod reserve;
+#[cfg(target_os = "macos")]
 use libloading::Library;
+#[cfg(target_os = "macos")]
 use std::ffi::c_void;
+#[cfg(target_os = "macos")]
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+};
 
+#[cfg(target_os = "macos")]
 type Decode = unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut i16, i32, i32) -> i32;
+#[cfg(target_os = "macos")]
 type Destroy = unsafe extern "C" fn(*mut c_void);
+#[cfg(target_os = "macos")]
 type Create = unsafe extern "C" fn(i32, i32, *mut i32) -> *mut c_void;
+#[cfg(target_os = "macos")]
 type Reset = unsafe extern "C" fn(*mut c_void, i32, ...) -> i32;
 
+#[cfg(target_os = "macos")]
 struct Opus {
     state: NonNull<c_void>,
     decode: Decode,
@@ -29,6 +43,7 @@ fn bundled_opus(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(dir.parent()?.join("Frameworks/libopus.0.dylib"))
 }
 
+#[cfg(target_os = "macos")]
 impl Opus {
     fn open() -> Result<Self, String> {
         #[cfg(target_arch = "aarch64")]
@@ -107,6 +122,7 @@ impl Opus {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Opus {
     fn drop(&mut self) {
         // SAFETY: The worker is the sole owner of this decoder.
@@ -116,6 +132,7 @@ impl Drop for Opus {
 
 // AudioToolbox/AudioUnit.h and CoreAudioTypes/AudioStreamBasicDescription.
 // All packets are native-endian interleaved stereo PCM on supported Macs.
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct Format {
     rate: f64,
@@ -129,6 +146,7 @@ struct Format {
     reserved: u32,
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct Component {
     kind: u32,
@@ -138,7 +156,9 @@ struct Component {
     mask: u32,
 }
 
+#[cfg(target_os = "macos")]
 type Handle = *mut c_void;
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct Buffer {
     channels: u32,
@@ -146,18 +166,21 @@ struct Buffer {
     data: *mut i16,
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct BufferList {
     count: u32,
     first: Buffer,
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct Callback {
     render: unsafe extern "C" fn(Handle, *mut u32, *const c_void, u32, u32, *mut BufferList) -> i32,
     context: Handle,
 }
 
+#[cfg(target_os = "macos")]
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
     fn AudioComponentFindNext(previous: Handle, desc: *const Component) -> Handle;
@@ -187,17 +210,38 @@ struct Ring {
     tail: AtomicUsize,
     primed: AtomicBool,
     resume: AtomicBool,
+    stopping: AtomicBool,
+    silenced: Arc<AtomicBool>,
+    metrics: Arc<DeviceClockMetrics>,
 }
 
 impl Ring {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_controls(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(DeviceClockMetrics::new()),
+        )
+    }
+
+    fn with_controls(silenced: Arc<AtomicBool>, metrics: Arc<DeviceClockMetrics>) -> Self {
+        // Pre-warm the process-global monotonic clock before any real-time
+        // audio callback runs.
+        let _ = crate::now_monotonic_us();
         Self {
             frames: [const { AtomicU32::new(0) }; CAPACITY],
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
             primed: AtomicBool::new(false),
             resume: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            silenced,
+            metrics,
         }
+    }
+
+    fn silence_for_stop(&self) {
+        self.stopping.store(true, Ordering::Release);
     }
 
     fn push(&self, pcm: &[i16]) -> bool {
@@ -205,6 +249,7 @@ impl Ring {
         debug_assert!(frames.abs_diff(FRAMES) <= 1 && pcm.len().is_multiple_of(2));
         let head = self.head.load(Ordering::Relaxed);
         if head.wrapping_sub(self.tail.load(Ordering::Acquire)) > CAPACITY - frames {
+            self.metrics.record_rejected_write();
             return false;
         }
         for (i, &[l, r]) in pcm.as_chunks::<2>().0.iter().enumerate() {
@@ -217,6 +262,19 @@ impl Ring {
     }
 
     fn pull(&self, out: &mut [i16]) {
+        self.pull_at(out, crate::now_monotonic_us());
+    }
+
+    fn pull_at(&self, out: &mut [i16], now_us: u64) {
+        // Intentional mute or shutdown immediately outputs silence and never
+        // counts as device starvation.
+        if self.stopping.load(Ordering::Acquire) || self.silenced.load(Ordering::Acquire) {
+            out.fill(0);
+            self.primed.store(false, Ordering::Relaxed);
+            self.resume.store(true, Ordering::Relaxed);
+            self.metrics.record_silenced_pull(now_us);
+            return;
+        }
         let tail = self.tail.load(Ordering::Relaxed);
         let ready = self.head.load(Ordering::Acquire).wrapping_sub(tail);
         let wanted = out.len() / 2;
@@ -225,6 +283,7 @@ impl Ring {
         let threshold = wanted.clamp(4 * FRAMES, CAPACITY - FRAMES);
         if !self.primed.load(Ordering::Relaxed) && ready < threshold {
             out.fill(0);
+            self.metrics.record_priming_pull(now_us);
             return;
         }
         let count = ready.min(wanted);
@@ -261,6 +320,22 @@ impl Ring {
                 }
             }
         }
+        // Recheck the silence/stop fence before committing PCM or starvation counters so a
+        // concurrent mute() or Device::clear() racing this callback emits silence without
+        // recording a spurious underrun. Once this callback returns, only frames already inside
+        // Core Audio's active hardware IO buffer can still play before AudioOutputUnitStop returns.
+        if self.stopping.load(Ordering::Acquire) || self.silenced.load(Ordering::Acquire) {
+            out.fill(0);
+            self.primed.store(false, Ordering::Relaxed);
+            self.resume.store(true, Ordering::Relaxed);
+            self.metrics.record_silenced_pull(now_us);
+            return;
+        }
+        if count < wanted {
+            self.metrics.record_underrun(count, wanted - count, now_us);
+        } else {
+            self.metrics.record_consumed(count, now_us);
+        }
         self.resume.store(count < wanted, Ordering::Relaxed);
         out[count * 2..].fill(0);
         self.primed.store(count == wanted, Ordering::Relaxed);
@@ -268,6 +343,7 @@ impl Ring {
     }
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" fn render(
     context: Handle,
     _: *mut u32,
@@ -296,7 +372,9 @@ unsafe extern "C" fn render(
     0
 }
 
+#[cfg(target_os = "macos")]
 const BYTES: u32 = size_of::<[i16; SAMPLES]>() as u32;
+#[cfg(target_os = "macos")]
 const FORMAT: Format = Format {
     rate: 48000.,
     format: u32::from_be_bytes(*b"lpcm"),
@@ -309,6 +387,7 @@ const FORMAT: Format = Format {
     reserved: 0,
 };
 
+#[cfg(target_os = "macos")]
 fn status(code: i32) -> Result<(), String> {
     if code == 0 {
         Ok(())
@@ -317,15 +396,17 @@ fn status(code: i32) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct Device {
     unit: Handle,
-    ring: std::sync::Arc<Ring>,
+    ring: Arc<Ring>,
     initialised: bool,
     running: bool,
 }
 
+#[cfg(target_os = "macos")]
 impl Device {
-    fn open() -> Result<Self, String> {
+    fn open(silenced: Arc<AtomicBool>, metrics: Arc<DeviceClockMetrics>) -> Result<Self, String> {
         let desc = Component {
             kind: u32::from_be_bytes(*b"auou"),
             subtype: u32::from_be_bytes(*b"def "),
@@ -345,13 +426,13 @@ impl Device {
             status(AudioComponentInstanceNew(component, &mut unit))?;
             let mut device = Self {
                 unit,
-                ring: std::sync::Arc::new(Ring::new()),
+                ring: Arc::new(Ring::with_controls(silenced, metrics)),
                 initialised: false,
                 running: false,
             };
             let callback = Callback {
                 render,
-                context: std::sync::Arc::as_ptr(&device.ring).cast_mut().cast(),
+                context: Arc::as_ptr(&device.ring).cast_mut().cast(),
             };
             status(AudioUnitSetProperty(
                 unit,
@@ -376,6 +457,9 @@ impl Device {
     }
 
     fn clear(&mut self) -> Result<(), String> {
+        // Silence any racing render callback before stopping the AudioUnit so
+        // shutdown and mute never leak buffered frames or count as underruns.
+        self.ring.silence_for_stop();
         if self.running {
             // SAFETY: Only the owning worker starts and stops this unit.
             status(unsafe { AudioOutputUnitStop(self.unit) })?;
@@ -397,6 +481,7 @@ impl Device {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Device {
     fn drop(&mut self) {
         let _ = self.clear();
@@ -407,7 +492,7 @@ impl Drop for Device {
                 AudioUnitUninitialize(self.unit);
             }
             if AudioComponentInstanceDispose(self.unit) != 0 {
-                let _retained_by_unit = std::sync::Arc::into_raw(self.ring.clone());
+                let _retained_by_unit = Arc::into_raw(self.ring.clone());
             }
         }
     }
@@ -442,18 +527,37 @@ impl OutputProgress {
 }
 
 /// Decoder and lazy output, confined to one worker thread.
+#[cfg(target_os = "macos")]
 pub struct Output {
     device: Option<Device>,
     opus: Option<Opus>,
     previous: Option<u64>,
     progress: OutputProgress,
     reserve: reserve::Reserve,
+    silenced: Arc<AtomicBool>,
+    metrics: Arc<DeviceClockMetrics>,
 }
 
+#[cfg(target_os = "macos")]
 impl Output {
     /// Check codec availability before asking a peer for sound. Silent
     /// sessions and old peers never cause AudioUnit to open.
     pub fn open(codec: Codec) -> Result<Self, String> {
+        Self::open_with_controls(
+            codec,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(DeviceClockMetrics::new()),
+        )
+    }
+
+    /// Open decoder with a caller-owned silence gate (for synchronous mute/stop
+    /// fencing) and shared lock-free device-clock telemetry counters.
+    pub fn open_with_controls(
+        codec: Codec,
+        silenced: Arc<AtomicBool>,
+        metrics: Arc<DeviceClockMetrics>,
+    ) -> Result<Self, String> {
+        let _ = crate::now_monotonic_us();
         let opus = (codec == Codec::Opus).then(Opus::open).transpose()?;
         Ok(Self {
             device: None,
@@ -461,7 +565,15 @@ impl Output {
             previous: None,
             progress: OutputProgress::default(),
             reserve: reserve::Reserve::default(),
+            silenced,
+            metrics,
         })
+    }
+
+    /// Snapshot lock-free device-clock telemetry collected so far.
+    #[must_use]
+    pub fn telemetry(&self) -> DeviceClockStats {
+        self.metrics.snapshot()
     }
 
     /// Synchronously discard all queued data and codec history.
@@ -503,6 +615,7 @@ impl Output {
                 .running_frames()
                 .is_some_and(|n| self.reserve.bridge(n))
         {
+            self.metrics.record_concealed_block();
             self.decode(None, FRAMES)?;
         }
         Ok(())
@@ -519,7 +632,10 @@ impl Output {
         });
         if frames >= CAPACITY - FRAMES {
             if self.progress.restart(false, crate::now_monotonic_us())? {
-                self.device.take();
+                self.metrics.record_device_restart();
+                if let Some(mut device) = self.device.take() {
+                    let _ = device.clear();
+                }
                 self.reserve.reset();
             }
             return Ok(None);
@@ -567,7 +683,10 @@ impl Output {
         // Keep 6 dB of headroom without changing the system output volume.
         pcm.iter_mut().for_each(|v| *v /= 2);
         if self.device.is_none() {
-            self.device = Some(Device::open()?);
+            self.device = Some(Device::open(
+                Arc::clone(&self.silenced),
+                Arc::clone(&self.metrics),
+            )?);
         }
         let mut adjusted = [0; SAMPLES + 2];
         let samples = if frames == FRAMES {
@@ -584,7 +703,10 @@ impl Output {
         if self.progress.restart(accepted, crate::now_monotonic_us())? {
             // Discard the stalled queue. Only a subsequent due tick may
             // open output again. No packet replay or change to permission.
-            self.device.take();
+            self.metrics.record_device_restart();
+            if let Some(mut device) = self.device.take() {
+                let _ = device.clear();
+            }
             self.reserve.reset();
         }
         Ok(())
@@ -592,4 +714,5 @@ impl Output {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(target_os = "macos"), path = "mac_audio/tests.rs")]
 mod tests;

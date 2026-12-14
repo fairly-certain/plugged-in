@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Each packet covers exactly 5 ms, indexed from the start of this track.
 pub const FRAMES: usize = 240;
@@ -75,7 +76,7 @@ impl Track {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
     pub invalid: u64,
     pub duplicate: u64,
@@ -85,6 +86,126 @@ pub struct Counts {
     pub rebuffered: u64,
     pub delivered: u64,
     pub peak: usize,
+}
+
+/// Lock-free hardware-clock playback counters collected on the receiver's
+/// single monotonic clock (`crate::now_monotonic_us`). Priming waits,
+/// intentional mute, and shutdown are accounted separately and never
+/// increment `underruns`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceClockStats {
+    pub consumed_frames: u64,
+    pub priming_pulls: u64,
+    pub silenced_pulls: u64,
+    pub underruns: u64,
+    pub underrun_frames: u64,
+    pub rejected_writes: u64,
+    pub concealed_blocks: u64,
+    pub device_restarts: u64,
+    pub last_pull_us: u64,
+    pub last_underrun_us: u64,
+}
+
+/// Wait-free atomic backing for [`DeviceClockStats`], safe to update from a
+/// real-time audio render callback and read concurrently from any thread.
+#[derive(Debug, Default)]
+pub struct DeviceClockMetrics {
+    consumed_frames: AtomicU64,
+    priming_pulls: AtomicU64,
+    silenced_pulls: AtomicU64,
+    underruns: AtomicU64,
+    underrun_frames: AtomicU64,
+    rejected_writes: AtomicU64,
+    concealed_blocks: AtomicU64,
+    device_restarts: AtomicU64,
+    last_pull_us: AtomicU64,
+    last_underrun_us: AtomicU64,
+}
+
+impl DeviceClockMetrics {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn record_priming_pull(&self, now_us: u64) {
+        self.priming_pulls.fetch_add(1, Ordering::Relaxed);
+        self.last_pull_us.store(now_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_silenced_pull(&self, now_us: u64) {
+        self.silenced_pulls.fetch_add(1, Ordering::Relaxed);
+        self.last_pull_us.store(now_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_consumed(&self, frames: usize, now_us: u64) {
+        self.consumed_frames
+            .fetch_add(frames as u64, Ordering::Relaxed);
+        self.last_pull_us.store(now_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_underrun(&self, consumed: usize, missing: usize, now_us: u64) {
+        if consumed > 0 {
+            self.consumed_frames
+                .fetch_add(consumed as u64, Ordering::Relaxed);
+        }
+        self.underruns.fetch_add(1, Ordering::Relaxed);
+        self.underrun_frames
+            .fetch_add(missing as u64, Ordering::Relaxed);
+        self.last_pull_us.store(now_us, Ordering::Relaxed);
+        self.last_underrun_us.store(now_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_rejected_write(&self) {
+        self.rejected_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_concealed_block(&self) {
+        self.concealed_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_device_restart(&self) {
+        self.device_restarts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> DeviceClockStats {
+        DeviceClockStats {
+            consumed_frames: self.consumed_frames.load(Ordering::Relaxed),
+            priming_pulls: self.priming_pulls.load(Ordering::Relaxed),
+            silenced_pulls: self.silenced_pulls.load(Ordering::Relaxed),
+            underruns: self.underruns.load(Ordering::Relaxed),
+            underrun_frames: self.underrun_frames.load(Ordering::Relaxed),
+            rejected_writes: self.rejected_writes.load(Ordering::Relaxed),
+            concealed_blocks: self.concealed_blocks.load(Ordering::Relaxed),
+            device_restarts: self.device_restarts.load(Ordering::Relaxed),
+            last_pull_us: self.last_pull_us.load(Ordering::Relaxed),
+            last_underrun_us: self.last_underrun_us.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Single-clock receiver telemetry separating channel discards, arrival gaps,
+/// playout queue decisions, host-loss stale flushes, and device starvation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AudioPlaybackTelemetry {
+    pub packets_received: u64,
+    pub channel_dropped_full: u64,
+    pub channel_dropped_stale: u64,
+    pub channel_dropped_muted: u64,
+    pub arrival_gaps: u64,
+    pub max_arrival_gap_us: u64,
+    pub last_packet_us: u64,
+    pub stale_flushes: u64,
+    pub playout: Counts,
+    pub device: DeviceClockStats,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -128,6 +249,23 @@ impl Playout {
     }
     pub fn deadline_us(&self) -> Option<u64> {
         self.due
+    }
+
+    /// Drop any queued stale audio while preserving the sequence high-water mark so
+    /// delayed or reordered packets from before the flush cannot reprime the ring.
+    pub fn flush_preserving_fence(&mut self) {
+        self.flush_preserving_fence_at(0);
+    }
+
+    /// Drop queued stale audio and advance the sequence fence to at least `min_next`
+    /// (covering validated packets discarded upstream before reaching `Playout`).
+    pub fn flush_preserving_fence_at(&mut self, min_next: u64) {
+        self.next = self.next.max(min_next);
+        if let Some((last, _)) = self.queue.back() {
+            self.next = self.next.max(last.saturating_add(1));
+        }
+        self.queue.clear();
+        self.due = None;
     }
 
     /// Irreversible. Create a new instance and generation for a new grant.
@@ -253,6 +391,10 @@ impl Playout {
         }
     }
 }
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "mac_audio.rs"]
+mod mac_audio_portable_tests;
 
 #[cfg(test)]
 mod tests {

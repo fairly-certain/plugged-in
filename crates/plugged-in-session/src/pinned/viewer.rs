@@ -1350,6 +1350,7 @@ pub struct PinnedViewerHandle {
     allow_input: bool,
     direct_input: Arc<DirectInputState>,
     sound: Option<crate::audio::SoundIndicator>,
+    audio_telemetry: Option<crate::audio::AudioTelemetryHandle>,
     relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
     _shutdown_guard: Arc<PinnedViewerShutdownGuard>,
 }
@@ -1429,6 +1430,15 @@ impl PinnedViewerHandle {
         } else {
             plugged_in_protocol::CarrierTier::Unavailable
         }
+    }
+
+    /// Snapshot single-clock audio receiver and device-clock telemetry while the viewer
+    /// session is active (`None` when audio playback is not attached or unsupported).
+    #[must_use]
+    pub fn audio_telemetry(&self) -> Option<plugged_in_media::audio::AudioPlaybackTelemetry> {
+        self.audio_telemetry
+            .as_ref()
+            .and_then(crate::audio::AudioTelemetryHandle::snapshot)
     }
 
     /// `true` while ADR-006 `HardNoRelay` permits clipboard transfer on the viewer side
@@ -1541,6 +1551,9 @@ fn spawn_viewer(
     audio: Option<crate::audio::AudioPlayback>,
 ) -> PinnedViewerHandle {
     let sound = audio.as_ref().map(|a| a.status.clone());
+    let audio_telemetry = audio
+        .as_ref()
+        .map(crate::audio::AudioPlayback::telemetry_handle);
     let allow_input = cfg.allow_input();
     let shared_telemetry = cfg
         .telemetry
@@ -1604,6 +1617,7 @@ fn spawn_viewer(
         allow_input,
         direct_input,
         sound,
+        audio_telemetry,
         relay_clamp,
         _shutdown_guard: Arc::new(PinnedViewerShutdownGuard {
             tx: guard_tx,
@@ -3042,6 +3056,9 @@ async fn run_pinned_viewer(
                 break;
             }
             direct_input.pause(&control, allow_input);
+            if let Some(a) = &mut audio {
+                a.on_transport_loss();
+            }
             before_recovery = decode_stats.frames_rendered.load(Ordering::Acquire);
             close_pair(&control, &media, APP_CLOSE_SUPERSEDED);
             if let Some(task) = bulk_task.take() {
@@ -4403,5 +4420,106 @@ mod tests {
         holder.join().expect("holder join");
         server.close();
         client.close();
+    }
+
+    #[tokio::test]
+    async fn pinned_viewer_handle_exposes_live_audio_telemetry_snapshot() {
+        use crate::audio::AudioSink as _;
+        use plugged_in_media::audio::{AudioPlaybackTelemetry, Codec, DeviceClockStats, Track};
+
+        struct StubTelemetrySink {
+            packets: std::sync::atomic::AtomicU64,
+        }
+        impl crate::audio::AudioSink for StubTelemetrySink {
+            fn failed(&self) -> bool {
+                false
+            }
+            fn packet(&self, _bytes: &[u8]) {
+                self.packets.fetch_add(1, Ordering::Relaxed);
+            }
+            fn mute(&self, _muted: bool) {}
+            fn stop(&self) {}
+            fn telemetry(&self) -> Option<AudioPlaybackTelemetry> {
+                Some(AudioPlaybackTelemetry {
+                    packets_received: self.packets.load(Ordering::Relaxed),
+                    device: DeviceClockStats {
+                        consumed_frames: 960,
+                        ..DeviceClockStats::default()
+                    },
+                    ..AudioPlaybackTelemetry::default()
+                })
+            }
+        }
+
+        let sink = Arc::new(StubTelemetrySink {
+            packets: std::sync::atomic::AtomicU64::new(7),
+        });
+        let playback = crate::audio::AudioPlayback::new(
+            Track {
+                generation: std::num::NonZeroU64::new(42).expect("nonzero"),
+                codec: Codec::Opus,
+            },
+            Arc::clone(&sink) as Arc<dyn crate::audio::AudioSink>,
+        );
+        let control_peer = QuicPeer::bind_client_only(
+            SocketAddr::new(LOOPBACK, 0),
+            plugged_in_platform::TrafficClass::InteractiveVoice,
+            plugged_in_platform::BufferProfile::Input,
+        )
+        .expect("bind control");
+        let media_peer = QuicPeer::bind_client_only(
+            SocketAddr::new(LOOPBACK, 0),
+            plugged_in_platform::TrafficClass::InteractiveVideo,
+            plugged_in_platform::BufferProfile::Media,
+        )
+        .expect("bind media");
+        let transport = PinnedViewerTransport::Dial {
+            control_peer,
+            media_peer,
+        };
+        let cfg = PinnedViewerConfig {
+            session_id: "telemetry-live-test".into(),
+            pin_scheme: plugged_in_protocol::PinScheme::SpkiDerSha256V2,
+            direction: ScreenDialDirection::ViewerDialsHost,
+            transport,
+            expected_host_control: NodeId::from_hex(&"1".repeat(64)).expect("ctrl pin"),
+            expected_host_media: NodeId::from_hex(&"2".repeat(64)).expect("media pin"),
+            control_candidates: Vec::new(),
+            media_candidates: Vec::new(),
+            session_binding_token: "a".repeat(32),
+            permissions: ScreenPermission::ViewOnly,
+            decoder_factory: None,
+            recovery: None,
+            telemetry: None,
+            power: None,
+            network: None,
+            bulk_expected_bytes: 0,
+            bulk_stats: None,
+            relay_clamp: None,
+            iroh: None,
+            expires_at_unix_s: 0,
+        };
+        struct NullHost;
+        impl ScreenShareHost for NullHost {
+            fn on_video_frame(
+                &self,
+                _frame: &plugged_in_media::VideoFrame,
+                _is_warmup: bool,
+            ) -> crate::FramePresentation {
+                crate::FramePresentation::default()
+            }
+        }
+
+        let handle = spawn_viewer(cfg, Arc::new(NullHost), Some(playback));
+        let snap1 = handle
+            .audio_telemetry()
+            .expect("live viewer handle exposes audio telemetry");
+        assert_eq!(snap1.packets_received, 7);
+        assert_eq!(snap1.device.consumed_frames, 960);
+
+        sink.packet(&[1, 2, 3]);
+        let snap2 = handle.audio_telemetry().expect("updated snapshot");
+        assert_eq!(snap2.packets_received, 8);
+        drop(handle);
     }
 }
