@@ -18,7 +18,9 @@ fn device_pulls_cross_packets_reprime_after_silence_and_preserve_stereo() {
     assert_eq!(out[224..], [7; 32]);
     let mut end = [9; 1472];
     ring.pull(&mut end);
-    assert_eq!(end[..1408], [7; 1408]);
+    assert_eq!(end[..1312], [7; 1312]);
+    assert!(end[1312..1408].windows(2).all(|s| s[0] >= s[1]));
+    assert_eq!(end[1406..1408], [0; 2]);
     assert_eq!(end[1408..], [0; 64]);
     assert!(ring.push(&a));
     assert!(ring.push(&a));
@@ -27,7 +29,29 @@ fn device_pulls_cross_packets_reprime_after_silence_and_preserve_stereo() {
     assert_eq!(out, [0; 256]);
     assert!(ring.push(&a));
     ring.pull(&mut out);
-    assert_eq!(out, a[..256]);
+    assert_eq!(out[..2], [0, 0]);
+    assert_eq!(out[48..50], [-150, 100]);
+    assert_eq!(out[96..], a[96..256]);
+}
+
+#[test]
+fn empty_callback_and_one_frame_tail_recover_without_a_click() {
+    let ring = Ring::new();
+    for _ in 0..4 {
+        assert!(ring.push(&[900; SAMPLES]));
+    }
+    ring.pull(&mut [0; 1918]);
+    let mut out = [3; 256];
+    ring.pull(&mut out);
+    assert_eq!(out, [0; 256]);
+    for _ in 0..4 {
+        assert!(ring.push(&[900; SAMPLES]));
+    }
+    ring.pull(&mut out);
+    assert_eq!(out[..2], [0; 2]);
+    assert_eq!(out[96..], [900; 160]);
+    ring.pull(&mut out);
+    assert_eq!(out, [900; 256]);
 }
 
 #[test]

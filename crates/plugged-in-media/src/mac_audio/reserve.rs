@@ -3,7 +3,9 @@ use super::{FRAMES, SAMPLES};
 use std::time::Duration;
 
 const LOW: usize = FRAMES + FRAMES / 2;
-const MAX_BRIDGES: usize = 2;
+// Six 5 ms blocks cover common delivery bursts. Stop predicting after
+// 30 ms even when the device is still requesting more audio.
+const MAX_BRIDGES: usize = 6;
 
 #[derive(Default)]
 pub(super) struct Reserve {
@@ -102,12 +104,14 @@ mod tests {
     fn concealment_stops_and_confirmed_loss_is_counted_once() {
         let mut r = Reserve::default();
         assert!(!r.bridge(LOW + 1));
-        assert!(r.bridge(LOW));
-        assert!(r.bridge(0));
+        for _ in 0..6 {
+            assert!(r.bridge(LOW));
+        }
         assert!(!r.bridge(0));
         assert_eq!(r.wake(0), None);
-        assert!(r.covered_gap());
-        assert!(r.covered_gap());
+        for _ in 0..6 {
+            assert!(r.covered_gap());
+        }
         assert!(!r.covered_gap());
         assert!(!r.bridge(0));
         assert_eq!(r.wake(0), None);

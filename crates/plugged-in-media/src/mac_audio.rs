@@ -186,6 +186,7 @@ struct Ring {
     head: AtomicUsize,
     tail: AtomicUsize,
     primed: AtomicBool,
+    resume: AtomicBool,
 }
 
 impl Ring {
@@ -195,6 +196,7 @@ impl Ring {
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
             primed: AtomicBool::new(false),
+            resume: AtomicBool::new(false),
         }
     }
 
@@ -235,6 +237,31 @@ impl Ring {
             let frame = self.frames[tail.wrapping_add(i) % CAPACITY].load(Ordering::Relaxed);
             *pair = [frame as i16, (frame >> 16) as i16];
         }
+        // Only the callback touches resume. Taper at most 1 ms of real
+        // samples around a hard outage, without adding a frame of delay.
+        if count > 0 && self.resume.load(Ordering::Relaxed) {
+            let n = count.min(48);
+            for (i, pair) in out[..n * 2].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                for sample in pair {
+                    *sample = (i32::from(*sample) * i as i32 / n as i32) as i16;
+                }
+            }
+        }
+        if count < wanted {
+            let n = count.min(48);
+            for (i, pair) in out[(count - n) * 2..count * 2]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .rev()
+                .enumerate()
+            {
+                for sample in pair {
+                    *sample = (i32::from(*sample) * i as i32 / n as i32) as i16;
+                }
+            }
+        }
+        self.resume.store(count < wanted, Ordering::Relaxed);
         out[count * 2..].fill(0);
         self.primed.store(count == wanted, Ordering::Relaxed);
         self.tail.store(tail.wrapping_add(count), Ordering::Release);
