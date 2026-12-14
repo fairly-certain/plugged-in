@@ -492,6 +492,7 @@ pub struct LinuxVaapiHevcEncoder {
     width: u32,
     height: u32,
     bitrate_kbps: u32,
+    pending_reconfig: bool,
     hw_accelerated: bool,
 }
 
@@ -954,6 +955,7 @@ impl LinuxVaapiHevcEncoder {
             width,
             height,
             bitrate_kbps,
+            pending_reconfig: false,
             hw_accelerated: true,
         })
     }
@@ -1020,17 +1022,46 @@ impl LinuxVaapiHevcEncoder {
         self.bitrate_kbps
     }
 
+    /// True after a dynamic [`Self::set_bitrate_kbps`] call on an `AppSrcNv12` encoder has armed
+    /// a pending `vah265enc` reconfiguration IDR that has not yet been observed as a keyframe
+    /// from [`Self::encode_nv12_with_meta`]. Always `false` in live `PipeWire` mode, where
+    /// `StaticRefiner` does not run.
+    pub fn has_pending_reconfig(&self) -> bool {
+        self.appsrc.is_some() && self.pending_reconfig
+    }
+
     /// Dynamically adjust `vah265enc` target VBR max bitrate (kbps) in PLAYING state without
     /// restarting the VA-API pipeline (aligned with `VirtualAbrV4`'s `750 kbps` floor).
+    ///
+    /// Also resets `cpb-size` to `0` (auto-calculate) after updating `bitrate`: GStreamer's
+    /// `vah265enc` overwrites its own `cpb-size` property with `2 * max_bitrate` on initial
+    /// negotiation and never shrinks it on later `bitrate` changes unless reset. Keeping a
+    /// stale 20–44 Mb CPB after a congestion cut to `750 kbps` causes AMD VCN VBR rate control
+    /// to collapse recovery keyframes to ~49 KB (QP ~51, ~18 dB) until bitrate nears the
+    /// initial ceiling. In `AppSrcNv12` mode the caller owns frame submission, so the two
+    /// property writes occur at a clean frame boundary and arm [`Self::has_pending_reconfig`].
+    /// In live `PipeWire` mode, writing `bitrate` before `cpb-size = 0` ensures any frame that
+    /// crosses between the two writes self-heals on the immediately following `cpb-size = 0`
+    /// reconfiguration.
     pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), MediaError> {
         let clamped = kbps.clamp(750, 120_000);
-        // SAFETY: `self.vaenc` is an owned live `vah265enc` element with writable `guint bitrate`.
+        if clamped == self.bitrate_kbps {
+            return Ok(());
+        }
+        // SAFETY: `self.vaenc` is an owned live `vah265enc` element with writable `guint`
+        // `bitrate` and `cpb-size` properties.
         unsafe {
             self.api
                 .set_uint_property(self.vaenc, "bitrate", clamped)
                 .map_err(MediaError::Unavailable)?;
+            self.api
+                .set_uint_property(self.vaenc, "cpb-size", 0)
+                .map_err(MediaError::Unavailable)?;
         }
         self.bitrate_kbps = clamped;
+        if self.appsrc.is_some() {
+            self.pending_reconfig = true;
+        }
         Ok(())
     }
 
@@ -1184,13 +1215,17 @@ impl LinuxVaapiHevcEncoder {
             )));
         }
 
-        self.recv_timeout(Duration::from_secs(3)).ok_or_else(|| {
+        let result = self.recv_timeout(Duration::from_secs(3)).ok_or_else(|| {
             if self.rx.as_ref().is_some_and(EncoderChannel::is_closed) {
                 encoder_output_closed()
             } else {
                 MediaError::Unavailable("VA-API HEVC encoder timed out".into())
             }
-        })?
+        })?;
+        if matches!(&result, Ok(ef) if ef.is_keyframe) {
+            self.pending_reconfig = false;
+        }
+        result
     }
 
     /// Pull the next live-encoded frame (used in `PipeWire` `ScreenCast` mode).
@@ -1906,5 +1941,233 @@ mod tests {
             f3.param_sets.as_ref().is_some_and(|p| !p.is_empty()),
             "forced recovery frame must carry VPS/SPS/PPS"
         );
+    }
+
+    #[test]
+    fn linux_vaapi_encoder_recovers_code_scroll_quality_after_750kbps_cut() {
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return;
+        }
+        use crate::pattern::{CodeScrollHoldCard, nv12_to_rgba_bt709};
+
+        let width = 1920u32;
+        let height = 1080u32;
+        let cfg = EncoderConfig {
+            width,
+            height,
+            fps: 60,
+            target_bitrate_bps: 10_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: None,
+        };
+        let mut enc = match LinuxVaapiHevcEncoder::new(cfg, LinuxEncoderSource::AppSrcNv12) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        let api = match GstApi::get() {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        let dec_pipe = match api.parse_launch(
+            "appsrc name=dsrc is-live=true format=time do-timestamp=false \
+             caps=video/x-h265,stream-format=byte-stream,alignment=au \
+             ! h265parse ! vah265dec ! video/x-raw,format=NV12 \
+             ! appsink name=dsink sync=false drop=false max-buffers=4",
+        ) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        // SAFETY: `dec_pipe` is a live `GstPipeline` just created by `parse_launch` with named `dsrc`/`dsink`.
+        let dsrc = unsafe { api.bin_get_by_name(dec_pipe, "dsrc") }.expect("dsrc");
+        // SAFETY: `dec_pipe` is a live `GstPipeline` containing `appsink name=dsink`.
+        let dsink = unsafe { api.bin_get_by_name(dec_pipe, "dsink") }.expect("dsink");
+        // SAFETY: Transition the freshly built test decoder pipeline to `PLAYING`.
+        if unsafe { (api.gst_element_set_state)(dec_pipe, GST_STATE_PLAYING) }
+            == GST_STATE_CHANGE_FAILURE
+        {
+            // SAFETY: Pipeline failed to start; release owned element refs once.
+            unsafe {
+                (api.gst_object_unref)(dsrc);
+                (api.gst_object_unref)(dsink);
+                (api.gst_object_unref)(dec_pipe);
+            }
+            return;
+        }
+
+        let decode_frame_rgba = |ef: &EncodedFrame, need_rgba: bool| -> Option<Vec<u8>> {
+            let mut annex_b = Vec::with_capacity(ef.hvcc_payload.len() + 256);
+            ef.to_annex_b_streaming(&mut annex_b, true, false)
+                .expect("annex_b");
+            // SAFETY: Allocates an owned `GstBuffer`, pushes it into live `dsrc`, pulls one decoded
+            // NV12 sample from `dsink`, optionally maps it read-only, then unmaps and unrefs it.
+            unsafe {
+                let gbuf =
+                    (api.gst_buffer_new_allocate)(ptr::null_mut(), annex_b.len(), ptr::null_mut());
+                assert!(!gbuf.is_null());
+                (api.gst_buffer_fill)(gbuf, 0, annex_b.as_ptr().cast(), annex_b.len());
+                let hdr = &mut *gbuf.cast::<GstBufferHeader>();
+                let pts = u64::from(ef.frame_id).saturating_mul(16_666_667);
+                hdr.pts = pts;
+                hdr.dts = pts;
+                assert_eq!((api.gst_app_src_push_buffer)(dsrc, gbuf), GST_FLOW_OK);
+                let sample = (api.gst_app_sink_try_pull_sample)(dsink, 3_000_000_000);
+                assert!(!sample.is_null(), "decode timeout for f={}", ef.frame_id);
+                let rgba = if need_rgba {
+                    let buf = (api.gst_sample_get_buffer)(sample);
+                    let vmeta = (api.gst_buffer_get_video_meta)(buf);
+                    let (y_stride, uv_stride, uv_offset) =
+                        if !vmeta.is_null() && (*vmeta).n_planes >= 2 {
+                            (
+                                (*vmeta).stride[0] as usize,
+                                (*vmeta).stride[1] as usize,
+                                (*vmeta).offset[1],
+                            )
+                        } else {
+                            (width as usize, width as usize, (width * height) as usize)
+                        };
+                    let mut map: GstMapInfo = std::mem::zeroed();
+                    assert_ne!((api.gst_buffer_map)(buf, &mut map, GST_MAP_READ), 0);
+                    let data = std::slice::from_raw_parts(map.data, map.size);
+                    let planes = Nv12PlanesRef {
+                        width,
+                        height,
+                        pixel_format: PixelFormat::Nv12,
+                        matrix: ColorMatrix::Bt709Video,
+                        y_plane: &data[..uv_offset],
+                        y_stride,
+                        uv_plane: &data[uv_offset..],
+                        uv_stride,
+                    };
+                    let out = nv12_to_rgba_bt709(planes);
+                    (api.gst_buffer_unmap)(buf, &mut map);
+                    Some(out)
+                } else {
+                    None
+                };
+                (api.gst_sample_unref)(sample);
+                rgba
+            }
+        };
+
+        let compute_psnr = |ref_rgba: &[u8], dec_rgba: &[u8]| -> (f64, f64) {
+            let n = (width * height) as usize;
+            let mut rgb_sq = 0.0f64;
+            let mut y_sq = 0.0f64;
+            for i in 0..n {
+                let o = i * 4;
+                let (rr, rg, rb) = (
+                    ref_rgba[o] as f64,
+                    ref_rgba[o + 1] as f64,
+                    ref_rgba[o + 2] as f64,
+                );
+                let (dr, dg, db) = (
+                    dec_rgba[o] as f64,
+                    dec_rgba[o + 1] as f64,
+                    dec_rgba[o + 2] as f64,
+                );
+                rgb_sq += (rr - dr).powi(2) + (rg - dg).powi(2) + (rb - db).powi(2);
+                let ry = 0.2126 * rr + 0.7152 * rg + 0.0722 * rb;
+                let dy = 0.2126 * dr + 0.7152 * dg + 0.0722 * db;
+                y_sq += (ry - dy).powi(2);
+            }
+            let rgb_psnr = 10.0 * ((255.0 * 255.0) / (rgb_sq / (n * 3) as f64).max(1e-9)).log10();
+            let y_psnr = 10.0 * ((255.0 * 255.0) / (y_sq / n as f64).max(1e-9)).log10();
+            (rgb_psnr, y_psnr)
+        };
+
+        let mut card = CodeScrollHoldCard::new(width, height);
+        let mut frame_id = 1u32;
+
+        // Initial 10 Mbps encode + forced IDR on frame 5.
+        assert!(!enc.has_pending_reconfig());
+        for tick in 0..5u32 {
+            if tick == 4 {
+                enc.force_keyframe().expect("force_keyframe");
+            }
+            let (_, planes) = card.render_tick_nv12(tick);
+            let _ = enc
+                .encode_nv12(planes, frame_id, now_monotonic_us())
+                .expect("encode init");
+            frame_id += 1;
+        }
+
+        // Severe congestion cut to 750 kbps; no-op same-bitrate write must not arm reconfig.
+        enc.set_bitrate_kbps(750).expect("cut to 750 kbps");
+        assert!(enc.has_pending_reconfig());
+        for tick in 5..15u32 {
+            let (_, planes) = card.render_tick_nv12(tick);
+            let _ = enc
+                .encode_nv12(planes, frame_id, now_monotonic_us())
+                .expect("encode 750k");
+            assert!(!enc.has_pending_reconfig());
+            frame_id += 1;
+        }
+        enc.set_bitrate_kbps(750).expect("no-op 750 kbps");
+        assert!(
+            !enc.has_pending_reconfig(),
+            "unchanged bitrate must not arm a redundant VA-API reconfig"
+        );
+
+        // Step back up through coalesced rungs (3,024 -> 6,216 -> 10,000 kbps): without
+        // resetting `cpb-size=0`, AMD VCN stalls recovery IDRs at ~49 KB (~17.8 dB RGB / ~18.3 dB luma).
+        let mut tick = 15u32;
+        for &(kbps, min_idr_bytes, min_rgb_db, min_y_db) in &[
+            (3_024u32, 120_000usize, 23.0f64, 25.0f64),
+            (6_216u32, 150_000usize, 25.5f64, 28.0f64),
+            (10_000u32, 200_000usize, 27.5f64, 33.0f64),
+        ] {
+            enc.set_bitrate_kbps(kbps).expect("ramp bitrate");
+            assert!(enc.has_pending_reconfig());
+            let (cid, planes) = card.render_tick_nv12(tick);
+            let idr = enc
+                .encode_nv12(planes, frame_id, now_monotonic_us())
+                .expect("encode recovery IDR");
+            assert!(!enc.has_pending_reconfig());
+            assert!(idr.is_keyframe, "reconfig at {kbps} kbps must emit IDR");
+            let idr_bytes = idr.hvcc_payload.len();
+            let idr_rgba = decode_frame_rgba(&idr, true).expect("idr rgba");
+            let ref_rgba = card.render_content_rgba(cid);
+            let (rgb_psnr, y_psnr) = compute_psnr(&ref_rgba, &idr_rgba);
+            assert!(
+                idr_bytes >= min_idr_bytes,
+                "post-750k IDR at {kbps} kbps stayed collapsed: {idr_bytes} B < {min_idr_bytes} B"
+            );
+            assert!(
+                rgb_psnr >= min_rgb_db && y_psnr >= min_y_db,
+                "post-750k PSNR at {kbps} kbps regressed: rgb={rgb_psnr:.2}dB y={y_psnr:.2}dB"
+            );
+            frame_id += 1;
+            tick += 1;
+
+            // Advance 5 P-frames through the decoder so rate control and reference chain settle.
+            for j in 0..5 {
+                let (p_cid, p_planes) = card.render_tick_nv12(tick);
+                let p_ef = enc
+                    .encode_nv12(p_planes, frame_id, now_monotonic_us())
+                    .expect("encode recovery P");
+                let maybe_rgba = decode_frame_rgba(&p_ef, j == 4);
+                if let Some(p_rgba) = maybe_rgba {
+                    let p_ref = card.render_content_rgba(p_cid);
+                    let (p_rgb, p_y) = compute_psnr(&p_ref, &p_rgba);
+                    assert!(
+                        p_rgb >= rgb_psnr && p_y >= y_psnr,
+                        "P-frames at {kbps} kbps must converge upward: rgb={p_rgb:.2}<{rgb_psnr:.2} y={p_y:.2}<{y_psnr:.2}"
+                    );
+                }
+                frame_id += 1;
+                tick += 1;
+            }
+        }
+
+        // SAFETY: End stream, transition live test decoder pipeline to `NULL`, and unref each owned element once.
+        unsafe {
+            let _ = (api.gst_app_src_end_of_stream)(dsrc);
+            let _ = (api.gst_element_set_state)(dec_pipe, GST_STATE_NULL);
+            (api.gst_object_unref)(dsrc);
+            (api.gst_object_unref)(dsink);
+            (api.gst_object_unref)(dec_pipe);
+        }
     }
 }

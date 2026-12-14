@@ -470,11 +470,14 @@ fn poll_abr_and_publish(
 
 /// Decide whether to apply a dynamic `vah265enc` VBR bitrate change.
 ///
-/// GStreamer `vah265enc` triggers a full VA-API encoder reconfig + IDR keyframe (~100+ KB on
-/// 1080p desktop) on every `g_object_set("bitrate", ...)`. Under VBR, congestion step-downs and
-/// recovery back up to `initial_kbps` always apply immediately, while probing increases above
-/// `initial_kbps` defer until actual encoded throughput approaches the current VBR ceiling
-/// (`>= 50%` utilized).
+/// GStreamer `vah265enc` triggers a full VA-API encoder reconfig + IDR keyframe (~200–400 KB on
+/// 1080p high-contrast desktop text) on every `g_object_set("bitrate", ...)`. Under VBR:
+/// - Congestion step-downs (`target_kbps < cur_kbps`) always apply immediately.
+/// - Upward recovery below `initial_kbps` coalesces small +12% ABR nibbles until ABR rises by
+///   `>= 50%` or reaches `initial_kbps`, avoiding ~150 ms IDR bursts that re-congest a recovering
+///   WAN link and reset P-frame convergence.
+/// - Probing increases above `initial_kbps` defer until actual encoded throughput approaches the
+///   current VBR ceiling (`>= 50%` utilized).
 #[cfg(any(target_os = "linux", test))]
 fn should_reconfigure_vaapi_vbr_bitrate(
     cur_kbps: u32,
@@ -485,8 +488,12 @@ fn should_reconfigure_vaapi_vbr_bitrate(
     if target_kbps == cur_kbps {
         return false;
     }
-    if target_kbps < cur_kbps || cur_kbps < initial_kbps {
+    if target_kbps < cur_kbps {
         return true;
+    }
+    if cur_kbps < initial_kbps {
+        return target_kbps >= initial_kbps
+            || target_kbps.saturating_mul(2) >= cur_kbps.saturating_mul(3);
     }
     actual_1s_kbps.saturating_mul(2) >= cur_kbps
 }
@@ -1499,7 +1506,7 @@ pub(super) fn run_pinned_blocking_encoder(
                             video_paused: wan_hooks.clamp.video_paused(),
                             effective_kbps: wan_hooks
                                 .effective_kbps(encoder.current_bitrate_kbps()),
-                            force_keyframe: force_kf || recovery,
+                            force_keyframe: force_kf || recovery || encoder.has_pending_reconfig(),
                             stress_keyframe: recovery,
                             drain_active: action
                                 .is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
@@ -1943,7 +1950,28 @@ mod tests {
         assert!(should_reconfigure_vaapi_vbr_bitrate(
             20_000, 12_000, 20_000, 500
         ));
-        // Recovery back up toward initial ceiling ALWAYS applies immediately.
+        // Recovery back up toward initial ceiling coalesces small +12% nibbles (<50%)
+        // so `vah265enc` does not fire a full reconfig IDR every ~150 ms while recovering.
+        assert!(!should_reconfigure_vaapi_vbr_bitrate(
+            3_024, 3_624, 10_000, 500
+        ));
+        assert!(!should_reconfigure_vaapi_vbr_bitrate(
+            3_024, 4_224, 10_000, 500
+        ));
+        assert!(!should_reconfigure_vaapi_vbr_bitrate(
+            6_216, 6_962, 10_000, 500
+        ));
+        // Recovery jumps >= 50% (including fast false-alarm recovery) or reaching
+        // `initial_kbps` apply immediately.
+        assert!(should_reconfigure_vaapi_vbr_bitrate(
+            750, 3_024, 10_000, 500
+        ));
+        assert!(should_reconfigure_vaapi_vbr_bitrate(
+            3_024, 4_824, 10_000, 500
+        ));
+        assert!(should_reconfigure_vaapi_vbr_bitrate(
+            6_962, 10_000, 10_000, 500
+        ));
         assert!(should_reconfigure_vaapi_vbr_bitrate(
             12_000, 18_000, 20_000, 500
         ));
