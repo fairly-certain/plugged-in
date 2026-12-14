@@ -4089,10 +4089,17 @@ impl SeatService {
             let legs = legs_task;
             // A stop can win the race to this task's first poll: start no capture then.
             let stopped = *shutdown_rx.borrow();
+            // On an idle Mutter desktop the first PipeWire consumer can get
+            // the only image until damage. For view-only physical shares let
+            // video be that consumer, including prebuild and cold fallback.
+            let cursor_owner = (cfg!(target_os = "linux")
+                && host_source == HostSourceMode::Display
+                && !granted_allow_input)
+                .then_some(plugged_in_protocol::CursorOwner::EmbeddedInVideo);
             let mut started_capture = if stopped {
                 None
             } else {
-                PrestartedMonitorCapture::try_start(host_source, None)
+                PrestartedMonitorCapture::try_start(host_source, cursor_owner)
             };
             if let Some(ref mut cap) = started_capture {
                 cap.attach_stats(Arc::clone(&stats_task));
@@ -4187,7 +4194,7 @@ impl SeatService {
                     network: network_task,
                     control_peer: Some(control_handle),
                     media_peer: Some(media_handle),
-                    cursor_owner: None,
+                    cursor_owner,
                     cursor_sampler: None,
                     bulk_pressure_feed: None,
                     bulk_workload: None,

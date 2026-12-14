@@ -457,6 +457,45 @@ async fn screencast_portal() -> Result<Screencast, ashpd::Error> {
     Screencast::with_connection(super::portal_connection().await?).await
 }
 
+// Separate portal threads run on separate runtimes. Only one start may read,
+// spend and replace a given single-use token at a time. Never lock playback.
+fn rotation(mode: ScreenCastMode) -> &'static tokio::sync::Mutex<()> {
+    static DISPLAY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static VIRTUAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    match mode {
+        ScreenCastMode::Monitor => &DISPLAY,
+        ScreenCastMode::Virtual => &VIRTUAL,
+    }
+}
+
+async fn finish_rotation<T>(
+    start: impl std::future::Future<Output = T>,
+    stop: &mut tokio::sync::oneshot::Receiver<()>,
+    restoring: bool,
+) -> Option<T> {
+    // Never initiate a new Start after cancellation. Only an in-flight call
+    // needs a bounded opportunity to return the replacement token.
+    if !matches!(
+        stop.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ) {
+        return None;
+    }
+    tokio::pin!(start);
+    tokio::select! {
+        biased;
+        _ = stop => {
+            // A saved Start may have consumed the old token already. Drain
+            // just its reply, never open PipeWire or publish a cancelled grant.
+            if restoring {
+                let _ = tokio::time::timeout(Duration::from_millis(350), start).await;
+            }
+            None
+        }
+        result = &mut start => Some(result),
+    }
+}
+
 async fn run_screencast_session(
     mode: ScreenCastMode,
     cursor_policy: CursorPolicy,
@@ -578,9 +617,18 @@ async fn run_screencast_session(
             None => return,
         };
 
-    let start_stream = async {
-        let token_filename = screencast_token_filename_for(mode);
-        let existing_token = crate::portal_token::read_token(token_filename);
+    let guard = tokio::select! {
+        biased;
+        _ = &mut stop_rx => None,
+        guard = rotation(mode).lock() => Some(guard),
+    };
+    let Some(guard) = guard else {
+        let _ = tokio::time::timeout(Duration::from_millis(150), session.close()).await;
+        return;
+    };
+    let token_filename = screencast_token_filename_for(mode);
+    let existing_token = crate::portal_token::read_token(token_filename);
+    let select = async {
         if existing_token.is_none() && crate::portal_token::unattended_requires_token() {
             return Err(PlatformError::PermissionDenied(format!(
                 "needs_consent: no persisted ScreenCast restore token for {mode:?}; run `plugged-in-agent --arm-unattended` while seated"
@@ -606,6 +654,14 @@ async fn run_screencast_session(
             .await
             .map_err(|e| PlatformError::Unavailable(format!("Screencast select_sources: {e}")))?;
 
+        Ok::<_, PlatformError>(())
+    };
+    let selection = tokio::select! {
+        biased;
+        _ = &mut stop_rx => None,
+        result = select => Some(result),
+    };
+    let start = async {
         let started = match portal
             .start(&session, None, StartCastOptions::default())
             .await
@@ -647,6 +703,20 @@ async fn run_screencast_session(
             crate::portal_token::write_token(token_filename, new_tok);
         }
 
+        Ok(started)
+    };
+    let result = match selection {
+        Some(Ok(())) => finish_rotation(start, &mut stop_rx, existing_token.is_some()).await,
+        Some(Err(e)) => Some(Err(e)),
+        None => None,
+    };
+    drop(guard);
+    let Some(result) = result else {
+        let _ = tokio::time::timeout(Duration::from_millis(150), session.close()).await;
+        return;
+    };
+    let start_stream = async {
+        let started = result?;
         let stream = started.streams().first().ok_or_else(|| {
             PlatformError::Unavailable("Screencast portal returned 0 PipeWire streams".into())
         })?;
@@ -696,8 +766,9 @@ async fn run_screencast_session(
     };
 
     let setup_res = tokio::select! {
-        res = start_stream => Some(res),
+        biased;
         _ = &mut stop_rx => None,
+        res = start_stream => Some(res),
     };
 
     match setup_res {
@@ -722,6 +793,34 @@ async fn run_screencast_session(
 #[cfg(test)]
 mod portal_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_preserves_rotation_but_never_publishes_stream() {
+        let guard = rotation(ScreenCastMode::Monitor).lock().await;
+        assert!(rotation(ScreenCastMode::Virtual).try_lock().is_ok());
+        let (cancel, mut stop) = tokio::sync::oneshot::channel();
+        let mut saved = false;
+        let reply = async {
+            cancel.send(()).unwrap();
+            tokio::task::yield_now().await;
+            assert!(rotation(ScreenCastMode::Monitor).try_lock().is_err());
+            saved = true;
+        };
+        assert_eq!(finish_rotation(reply, &mut stop, true).await, None);
+        drop(guard);
+        assert!(saved);
+        assert!(rotation(ScreenCastMode::Monitor).try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_interactive_prompt_is_not_drained() {
+        let (cancel, mut stop) = tokio::sync::oneshot::channel();
+        cancel.send(()).unwrap();
+        assert_eq!(
+            finish_rotation(async { panic!("opened prompt") }, &mut stop, false).await,
+            None::<()>
+        );
+    }
 
     #[test]
     fn managed_cursor_needs_a_consumer_and_stops_before_portal_access() {
