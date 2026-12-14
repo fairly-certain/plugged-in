@@ -173,6 +173,18 @@ pub(super) fn installed_daemon(policy: &SeatAuthPolicy, exe: Option<&Path>) -> b
         })
 }
 
+// The normal View Screen action requests Auto. Gate trust on what the
+// host actually selected, without granting Auto any physical wake rights.
+pub(super) fn eligible(from_daemon: bool, requested: &str, resolved: &str) -> bool {
+    use super::SourceMode;
+    from_daemon
+        && matches!(
+            SourceMode::parse(requested),
+            Some(SourceMode::Display | SourceMode::Auto)
+        )
+        && SourceMode::parse(resolved) == Some(SourceMode::Display)
+}
+
 // ~/.config/plugged-in/trusted-sound (0600 in a private directory):
 // one line "dmn_<ULID> <PipeWire sink name>\n". Never follow the default
 // output or let a network request choose a device. Pin the open inode so
@@ -385,6 +397,20 @@ pub(super) async fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_must_resolve_to_the_authorised_physical_display() {
+        for requested in ["display", "auto"] {
+            assert!(eligible(true, requested, "display"));
+            assert!(!eligible(false, requested, "display"));
+            for resolved in ["auto", "virtual", "synthetic", "", "unknown"] {
+                assert!(!eligible(true, requested, resolved));
+            }
+        }
+        for requested in ["virtual", "synthetic", "", "unknown"] {
+            assert!(!eligible(true, requested, "display"));
+        }
+    }
+
     use super::*;
     #[tokio::test]
     async fn one_shot_local_grant_requires_a_complete_output_name() {

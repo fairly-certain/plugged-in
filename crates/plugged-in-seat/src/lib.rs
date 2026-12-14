@@ -4002,7 +4002,7 @@ impl SeatService {
         #[cfg(target_os = "linux")]
         let sound_peer = peer_daemon_id
             .clone()
-            .filter(|_| from_daemon && source_explicit_display);
+            .filter(|_| sound::eligible(from_daemon, &offer.source_mode, source_mode));
         #[cfg(target_os = "linux")]
         let (sound_binding, sound_session, sound_auth) = (
             offer.session_binding_token.clone(),
