@@ -1,5 +1,6 @@
 //! The Mac default output unit pulls stereo PCM from a bounded ring.
 use crate::audio::{Codec, FRAMES, SAMPLES, Tick};
+mod reserve;
 use libloading::Library;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
@@ -197,9 +198,11 @@ impl Ring {
         }
     }
 
-    fn push(&self, pcm: &[i16; SAMPLES]) -> bool {
+    fn push(&self, pcm: &[i16]) -> bool {
+        let frames = pcm.len() / 2;
+        debug_assert!(frames.abs_diff(FRAMES) <= 1 && pcm.len().is_multiple_of(2));
         let head = self.head.load(Ordering::Relaxed);
-        if head.wrapping_sub(self.tail.load(Ordering::Acquire)) > CAPACITY - FRAMES {
+        if head.wrapping_sub(self.tail.load(Ordering::Acquire)) > CAPACITY - frames {
             return false;
         }
         for (i, &[l, r]) in pcm.as_chunks::<2>().0.iter().enumerate() {
@@ -207,7 +210,7 @@ impl Ring {
             self.frames[head.wrapping_add(i) % CAPACITY].store(frame, Ordering::Relaxed);
         }
         self.head
-            .store(head.wrapping_add(FRAMES), Ordering::Release);
+            .store(head.wrapping_add(frames), Ordering::Release);
         true
     }
 
@@ -354,7 +357,7 @@ impl Device {
         Ok(())
     }
 
-    fn submit(&mut self, pcm: &[i16; SAMPLES]) -> Result<bool, String> {
+    fn submit(&mut self, pcm: &[i16]) -> Result<bool, String> {
         if !self.ring.push(pcm) {
             return Ok(false);
         }
@@ -377,7 +380,7 @@ impl Drop for Device {
                 AudioUnitUninitialize(self.unit);
             }
             if AudioComponentInstanceDispose(self.unit) != 0 {
-                std::mem::forget(self.ring.clone());
+                let _retained_by_unit = std::sync::Arc::into_raw(self.ring.clone());
             }
         }
     }
@@ -417,6 +420,7 @@ pub struct Output {
     opus: Option<Opus>,
     previous: Option<u64>,
     progress: OutputProgress,
+    reserve: reserve::Reserve,
 }
 
 impl Output {
@@ -429,6 +433,7 @@ impl Output {
             opus,
             previous: None,
             progress: OutputProgress::default(),
+            reserve: reserve::Reserve::default(),
         })
     }
 
@@ -439,8 +444,39 @@ impl Output {
             dec.reset();
         }
         self.progress = OutputProgress::default();
+        self.reserve.reset();
         if let Some(mut device) = self.device.take() {
             device.clear()?;
+        }
+        Ok(())
+    }
+
+    fn running_frames(&self) -> Option<usize> {
+        let ring = &self.device.as_ref()?.ring;
+        if !ring.primed.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(
+            ring.head
+                .load(Ordering::Relaxed)
+                .wrapping_sub(ring.tail.load(Ordering::Acquire)),
+        )
+    }
+
+    /// Recheck a draining Opus stream before hardware runs out of PCM.
+    pub fn concealment_wait(&self) -> Option<std::time::Duration> {
+        self.opus.as_ref()?;
+        self.reserve.wake(self.running_frames()?)
+    }
+
+    /// Cover a short delivery pause without advancing the packet fence.
+    pub fn conceal_if_due(&mut self) -> Result<(), String> {
+        if self.opus.is_some()
+            && self
+                .running_frames()
+                .is_some_and(|n| self.reserve.bridge(n))
+        {
+            self.decode(None, FRAMES)?;
         }
         Ok(())
     }
@@ -454,9 +490,10 @@ impl Output {
                 .load(Ordering::Relaxed)
                 .wrapping_sub(ring.tail.load(Ordering::Acquire))
         });
-        if frames > CAPACITY - FRAMES {
+        if frames >= CAPACITY - FRAMES {
             if self.progress.restart(false, crate::now_monotonic_us())? {
                 self.device.take();
+                self.reserve.reset();
             }
             return Ok(None);
         }
@@ -469,133 +506,63 @@ impl Output {
             Tick::Gap(id) => (id, None),
             Tick::Data(id, payload) => (id, Some(payload)),
         };
-        let mut pcm = [0; SAMPLES];
-        if let Some(dec) = &mut self.opus {
-            if self
-                .previous
-                .is_some_and(|last| last.checked_add(1) != Some(id))
-            {
+        if self
+            .previous
+            .is_some_and(|last| last.checked_add(1) != Some(id))
+        {
+            if let Some(dec) = &mut self.opus {
                 dec.reset();
             }
+            self.reserve.reset();
+        }
+        self.previous = Some(id);
+        if data.is_none() && self.reserve.covered_gap() {
+            return Ok(());
+        }
+        let frames = if data.is_some() {
+            self.reserve
+                .packet(self.running_frames().unwrap_or(3 * FRAMES))
+        } else {
+            FRAMES
+        };
+        self.decode(data, frames)
+    }
+
+    fn decode(&mut self, data: Option<Vec<u8>>, frames: usize) -> Result<(), String> {
+        let mut pcm = [0; SAMPLES];
+        if let Some(dec) = &mut self.opus {
             dec.render(data.as_deref(), &mut pcm);
         } else if let Some(bytes) = data.filter(|data| data.len() == BYTES as usize) {
             for (dst, src) in pcm.iter_mut().zip(bytes.as_chunks::<2>().0) {
                 *dst = i16::from_le_bytes(*src);
             }
         }
-        self.previous = Some(id);
         // Keep 6 dB of headroom without changing the system output volume.
         pcm.iter_mut().for_each(|v| *v /= 2);
         if self.device.is_none() {
             self.device = Some(Device::open()?);
         }
+        let mut adjusted = [0; SAMPLES + 2];
+        let samples = if frames == FRAMES {
+            &pcm[..]
+        } else {
+            reserve::adjust(&pcm, frames, &mut adjusted);
+            &adjusted[..frames * 2]
+        };
         let accepted = self
             .device
             .as_mut()
             .expect("prepared device")
-            .submit(&pcm)?;
+            .submit(samples)?;
         if self.progress.restart(accepted, crate::now_monotonic_us())? {
             // Discard the stalled queue. Only a subsequent due tick may
             // open output again. No packet replay or change to permission.
             self.device.take();
+            self.reserve.reset();
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn device_pulls_cross_packets_reprime_after_silence_and_preserve_stereo() {
-        let ring = Ring::new();
-        let a = std::array::from_fn(|i| if i % 2 == 0 { -300 } else { 200 });
-        let mut out = [9; 256];
-        assert!(ring.push(&a));
-        ring.pull(&mut out);
-        assert_eq!(out, [0; 256]);
-        assert!(ring.push(&[7; SAMPLES]));
-        assert!(ring.push(&[7; SAMPLES]));
-        assert!(ring.push(&[7; SAMPLES]));
-        ring.pull(&mut out);
-        assert_eq!(out, a[..256]);
-        ring.pull(&mut out);
-        assert_eq!(out[..224], a[256..]);
-        assert_eq!(out[224..], [7; 32]);
-        let mut end = [9; 1472];
-        ring.pull(&mut end);
-        assert_eq!(end[..1408], [7; 1408]);
-        assert_eq!(end[1408..], [0; 64]);
-        assert!(ring.push(&a));
-        assert!(ring.push(&a));
-        assert!(ring.push(&a));
-        ring.pull(&mut out);
-        assert_eq!(out, [0; 256]);
-        assert!(ring.push(&a));
-        ring.pull(&mut out);
-        assert_eq!(out, a[..256]);
-    }
-
-    #[test]
-    fn full_ring_never_overwrites_or_replays_on_wrap() {
-        let ring = Ring::new();
-        for _ in 0..10 {
-            for i in 0..CAPACITY / FRAMES {
-                assert!(ring.push(&[i as i16; SAMPLES]));
-            }
-            assert!(!ring.push(&[-1; SAMPLES]));
-            for i in 0..CAPACITY / FRAMES {
-                let mut out = [0; SAMPLES];
-                ring.pull(&mut out);
-                assert_eq!(out, [i as i16; SAMPLES]);
-            }
-        }
-    }
-
-    #[test]
-    fn short_full_queue_recovers_but_repeated_stalls_fail_closed() {
-        let mut p = OutputProgress::default();
-        assert!(!p.restart(false, 0).unwrap());
-        assert!(!p.restart(false, 99_999).unwrap());
-        assert!(!p.restart(true, 100_000).unwrap());
-        assert!(!p.restart(false, 105_000).unwrap());
-        assert!(p.restart(false, 205_000).unwrap());
-        assert!(!p.restart(true, 210_000).unwrap());
-        assert!(!p.restart(false, 300_000).unwrap());
-        assert!(p.restart(false, 400_000).is_err());
-    }
-
-    #[test]
-    fn silent_session_never_opens_output() {
-        let mut output = Output::open(Codec::PcmS16Le).unwrap();
-        output.play(Tick::Wait).unwrap();
-        output.clear().unwrap();
-        assert!(output.device.is_none());
-    }
-
-    #[test]
-    fn resolve_only_bundle_relative_frameworks() {
-        use std::path::Path;
-        assert_eq!(
-            bundled_opus(Path::new("/Applications/Test.app/Contents/MacOS/Test")),
-            Some("/Applications/Test.app/Contents/Frameworks/libopus.0.dylib".into())
-        );
-        assert!(bundled_opus(Path::new("/tmp/debug/Test")).is_none());
-    }
-
-    #[test]
-    fn decoder_handles_loss_and_rejects_bad_duration_off_device() {
-        let Ok(mut opus) = Opus::open() else {
-            // Optional Homebrew dependency on developer Macs only.
-            return;
-        };
-        let mut pcm = [1; SAMPLES];
-        opus.render(None, &mut pcm);
-        assert!(pcm.iter().all(|v| *v == 0));
-        pcm.fill(1);
-        // A 20 ms silence packet does not fit the negotiated 5 ms frame.
-        opus.render(Some(&[0xf8, 0xff, 0xfe]), &mut pcm);
-        assert!(pcm.iter().all(|v| *v == 0));
-    }
-}
+mod tests;

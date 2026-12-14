@@ -143,6 +143,7 @@ fn run(
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
         };
+        let timed_out = first.is_none();
         for message in first.into_iter().chain(rx.try_iter()).take(BATCH) {
             match message {
                 Message::Packet(at, packet) if !paused.load(Ordering::Acquire) => {
@@ -173,8 +174,15 @@ fn run(
             }
             output.play(tick)?;
         }
-        if queue.has_pending() && !paused.load(Ordering::Acquire) {
-            wait = Duration::from_micros(plugged_in_media::audio::PERIOD_US);
+        if !paused.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
+            if queue.has_pending() {
+                wait = Duration::from_micros(plugged_in_media::audio::PERIOD_US);
+            } else {
+                if timed_out {
+                    output.conceal_if_due()?;
+                }
+                wait = output.concealment_wait().unwrap_or(idle);
+            }
         }
     }
 }
