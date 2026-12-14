@@ -244,14 +244,14 @@ impl Device {
         Ok(())
     }
 
-    fn enqueue(&self, pcm: &[i16; SAMPLES]) -> Result<(), String> {
+    fn enqueue(&self, pcm: &[i16; SAMPLES]) -> Result<bool, String> {
         let Some(i) = self
             .available
             .iter()
             .position(|f| f.swap(false, Ordering::Acquire))
         else {
             // Never delay media reception or grow the hardware queue.
-            return Ok(());
+            return Ok(false);
         };
         let buf = self.slots[i];
         // SAFETY: Only a slot returned by its callback (or never submitted)
@@ -259,21 +259,23 @@ impl Device {
         unsafe {
             ptr::copy_nonoverlapping(pcm.as_ptr(), (*buf).data, SAMPLES);
             (*buf).size = BYTES;
-            status(AudioQueueEnqueueBuffer(self.queue, buf, 0, ptr::null()))
+            status(AudioQueueEnqueueBuffer(self.queue, buf, 0, ptr::null()))?;
+            Ok(true)
         }
     }
 
-    fn submit(&mut self, pcm: &[i16; SAMPLES]) -> Result<(), String> {
+    fn submit(&mut self, pcm: &[i16; SAMPLES]) -> Result<bool, String> {
         if !self.running {
-            self.enqueue(&[0; SAMPLES])?;
-            self.enqueue(pcm)?;
+            if !self.enqueue(&[0; SAMPLES])? || !self.enqueue(pcm)? {
+                return Err("AudioQueue failed to prime".into());
+            }
             // SAFETY: Two buffers have been primed on this live queue.
             status(unsafe { AudioQueueStart(self.queue, ptr::null()) })?;
             self.running = true;
+            Ok(true)
         } else {
-            self.enqueue(pcm)?;
+            self.enqueue(pcm)
         }
-        Ok(())
     }
 }
 
@@ -288,11 +290,41 @@ impl Drop for Device {
     }
 }
 
+// Four 5 ms slots can fill briefly. A queue that returns no slots for
+// 100 ms needs a fresh device. Never spin reopening a broken output.
+#[derive(Default)]
+struct OutputProgress {
+    full_since: Option<u64>,
+    last_restart: Option<u64>,
+}
+
+impl OutputProgress {
+    fn restart(&mut self, accepted: bool, now_us: u64) -> Result<bool, String> {
+        if accepted {
+            self.full_since = None;
+            return Ok(false);
+        }
+        if now_us.saturating_sub(*self.full_since.get_or_insert(now_us)) < 100_000 {
+            return Ok(false);
+        }
+        if self
+            .last_restart
+            .is_some_and(|t| now_us.saturating_sub(t) < 5_000_000)
+        {
+            return Err("AudioQueue repeatedly stopped returning buffers".into());
+        }
+        self.full_since = None;
+        self.last_restart = Some(now_us);
+        Ok(true)
+    }
+}
+
 /// Decoder and lazy output, confined to one worker thread.
 pub struct Output {
     device: Option<Device>,
     opus: Option<Opus>,
     previous: Option<u64>,
+    progress: OutputProgress,
 }
 
 impl Output {
@@ -304,6 +336,7 @@ impl Output {
             device: None,
             opus,
             previous: None,
+            progress: OutputProgress::default(),
         })
     }
 
@@ -313,7 +346,8 @@ impl Output {
         if let Some(dec) = &mut self.opus {
             dec.reset();
         }
-        if let Some(device) = &mut self.device {
+        self.progress = OutputProgress::default();
+        if let Some(mut device) = self.device.take() {
             device.clear()?;
         }
         Ok(())
@@ -345,13 +379,36 @@ impl Output {
         if self.device.is_none() {
             self.device = Some(Device::open()?);
         }
-        self.device.as_mut().expect("prepared device").submit(&pcm)
+        let accepted = self
+            .device
+            .as_mut()
+            .expect("prepared device")
+            .submit(&pcm)?;
+        if self.progress.restart(accepted, crate::now_monotonic_us())? {
+            // Discard the stalled queue. Only a subsequent due tick may
+            // open output again. No packet replay or change to permission.
+            self.device.take();
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_full_queue_recovers_but_repeated_stalls_fail_closed() {
+        let mut p = OutputProgress::default();
+        assert!(!p.restart(false, 0).unwrap());
+        assert!(!p.restart(false, 99_999).unwrap());
+        assert!(!p.restart(true, 100_000).unwrap());
+        assert!(!p.restart(false, 105_000).unwrap());
+        assert!(p.restart(false, 205_000).unwrap());
+        assert!(!p.restart(true, 210_000).unwrap());
+        assert!(!p.restart(false, 300_000).unwrap());
+        assert!(p.restart(false, 400_000).is_err());
+    }
 
     #[test]
     fn silent_session_never_opens_output() {
