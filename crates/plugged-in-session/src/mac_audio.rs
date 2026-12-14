@@ -13,10 +13,12 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+const BATCH: usize = 16;
+
 /// Check the codec on a worker. Open hardware only on a due block. This lets the
 /// caller continue with a silent viewer if the codec is missing.
 pub fn playback(track: Track) -> Result<AudioPlayback, String> {
-    let (tx, rx) = mpsc::sync_channel(16);
+    let (tx, rx) = mpsc::sync_channel(BATCH);
     let (ready, wait) = mpsc::channel();
     let paused = Arc::new(AtomicBool::new(false));
     let gate = paused.clone();
@@ -128,34 +130,51 @@ fn run(
     let now = || start.elapsed().as_micros() as u64;
     let new_queue = || Playout::new(track, 3).expect("15 ms fits the playout queue");
     let mut queue = new_queue();
+    let idle = Duration::from_secs(60);
+    let mut wait = idle;
     loop {
         if shutdown.load(Ordering::Acquire) {
             return Ok(());
         }
-        let wait = queue
-            .deadline_us()
-            .map_or(Duration::from_secs(60), |deadline| {
-                Duration::from_micros(deadline.saturating_sub(now()))
-            });
-        match rx.recv_timeout(wait) {
-            Ok(Message::Packet(at, packet)) if !paused.load(Ordering::Acquire) => {
-                if at.elapsed() < Duration::from_millis(80) {
-                    queue.push(
-                        at.saturating_duration_since(start).as_micros() as u64,
-                        &packet,
-                    );
+        // Drain one bounded channel batch before deciding a packet was
+        // lost. AudioUnit consumes the reserve on its own hardware clock.
+        let first = match rx.recv_timeout(wait) {
+            Ok(msg) => Some(msg),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+        };
+        for message in first.into_iter().chain(rx.try_iter()).take(BATCH) {
+            match message {
+                Message::Packet(at, packet) if !paused.load(Ordering::Acquire) => {
+                    if at.elapsed() < Duration::from_millis(35) {
+                        queue.push(now(), &packet);
+                    }
                 }
+                Message::Flush(ack) => {
+                    queue = new_queue();
+                    output.clear()?;
+                    let _ = ack.send(());
+                }
+                Message::Stop => return Ok(()),
+                Message::Packet(..) => (),
             }
-            Ok(Message::Flush(ack)) => {
-                queue = new_queue();
-                output.clear()?;
-                let _ = ack.send(());
-            }
-            Ok(Message::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            Ok(Message::Packet(..)) | Err(mpsc::RecvTimeoutError::Timeout) => (),
         }
-        if !paused.load(Ordering::Acquire) {
-            output.play(queue.tick(now()))?;
+        wait = idle;
+        for _ in 0..8 {
+            if paused.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(buffered) = output.writable_reserve()? else {
+                break;
+            };
+            let tick = queue.pull_for_device(buffered);
+            if matches!(tick, plugged_in_media::audio::Tick::Wait) {
+                break;
+            }
+            output.play(tick)?;
+        }
+        if queue.has_pending() && !paused.load(Ordering::Acquire) {
+            wait = Duration::from_micros(plugged_in_media::audio::PERIOD_US);
         }
     }
 }

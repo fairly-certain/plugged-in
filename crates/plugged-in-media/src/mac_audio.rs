@@ -215,9 +215,9 @@ impl Ring {
         let tail = self.tail.load(Ordering::Relaxed);
         let ready = self.head.load(Ordering::Acquire).wrapping_sub(tail);
         let wanted = out.len() / 2;
-        // Rebuild 10 ms after a shortfall. Larger device pulls need at
+        // Rebuild 20 ms after a shortfall. Larger device pulls need at
         // least one full callback buffered, bounded by the producer limit.
-        let threshold = wanted.clamp(2 * FRAMES, CAPACITY - FRAMES);
+        let threshold = wanted.clamp(4 * FRAMES, CAPACITY - FRAMES);
         if !self.primed.load(Ordering::Relaxed) && ready < threshold {
             out.fill(0);
             return;
@@ -445,6 +445,24 @@ impl Output {
         Ok(())
     }
 
+    /// Leave compressed packets in the reorder queue when PCM is full.
+    /// Keep the stall watchdog active even while no writes are attempted.
+    pub fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
+        let frames = self.device.as_ref().map_or(0, |device| {
+            let ring = &device.ring;
+            ring.head
+                .load(Ordering::Relaxed)
+                .wrapping_sub(ring.tail.load(Ordering::Acquire))
+        });
+        if frames > CAPACITY - FRAMES {
+            if self.progress.restart(false, crate::now_monotonic_us())? {
+                self.device.take();
+            }
+            return Ok(None);
+        }
+        Ok(Some(frames))
+    }
+
     pub fn play(&mut self, tick: Tick) -> Result<(), String> {
         let (id, data) = match tick {
             Tick::Wait => return Ok(()),
@@ -498,15 +516,19 @@ mod tests {
         ring.pull(&mut out);
         assert_eq!(out, [0; 256]);
         assert!(ring.push(&[7; SAMPLES]));
+        assert!(ring.push(&[7; SAMPLES]));
+        assert!(ring.push(&[7; SAMPLES]));
         ring.pull(&mut out);
         assert_eq!(out, a[..256]);
         ring.pull(&mut out);
         assert_eq!(out[..224], a[256..]);
         assert_eq!(out[224..], [7; 32]);
-        let mut end = [9; 512];
+        let mut end = [9; 1472];
         ring.pull(&mut end);
-        assert_eq!(end[..448], [7; 448]);
-        assert_eq!(end[448..], [0; 64]);
+        assert_eq!(end[..1408], [7; 1408]);
+        assert_eq!(end[1408..], [0; 64]);
+        assert!(ring.push(&a));
+        assert!(ring.push(&a));
         assert!(ring.push(&a));
         ring.pull(&mut out);
         assert_eq!(out, [0; 256]);

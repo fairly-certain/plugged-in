@@ -177,6 +177,37 @@ impl Playout {
         }
     }
 
+    /// A device-paced worker only needs a timer while holding packets.
+    pub fn has_pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    /// Alternative to tick for hardware-clocked sinks. The device holds
+    /// the jitter reserve. A late worker wake must not discard audio the
+    /// device still needs, or invent loss when no successor has arrived.
+    pub fn pull_for_device(&mut self, buffered_frames: usize) -> Tick {
+        let Some(&(first, _)) = self.queue.front() else {
+            return Tick::Wait;
+        };
+        let target = (self.delay / PERIOD_US) as usize + 1;
+        // Count both queues. Allow bursts up to twice the reserve, then
+        // shed old encoded packets before decoding. Never replay a stall.
+        let in_device = buffered_frames / FRAMES;
+        if self.queue.len() + in_device > 2 * target {
+            let retain = target.saturating_sub(in_device).max(1);
+            self.skip_to(self.queue[self.queue.len() - retain].0);
+        } else if first > self.next && buffered_frames >= 2 * FRAMES && self.queue.len() < target {
+            // Leave time for reordering while the device has headroom.
+            return Tick::Wait;
+        }
+        let first = self.queue[0].0;
+        if first.saturating_sub(self.next) > self.delay / PERIOD_US {
+            // A long outage should resume at live audio, not a PLC backlog.
+            self.skip_to(first);
+        }
+        self.pop_next()
+    }
+
     /// A delayed worker emits at most one current block. Never fill a
     /// device queue with all the periods that elapsed while it was asleep.
     pub fn tick(&mut self, now: u64) -> Tick {
@@ -201,6 +232,10 @@ impl Playout {
             self.skip_to(resume);
         }
         self.due = Some(now.saturating_add(PERIOD_US - (now - due) % PERIOD_US));
+        self.pop_next()
+    }
+
+    fn pop_next(&mut self) -> Tick {
         let id = self.next;
         self.next = self.next.saturating_add(1);
         if let Some((_, data)) = self.queue.pop_front_if(|(i, _)| *i == id) {
@@ -228,6 +263,47 @@ mod tests {
     };
     fn packet(id: u64) -> Vec<u8> {
         TRACK.packet(id, &[id as u8]).unwrap()
+    }
+
+    #[test]
+    fn device_clock_preserves_late_bursts_without_synthesising_silence() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        for id in 0..4 {
+            q.push(0, &packet(id));
+        }
+        for id in 0..4 {
+            assert_eq!(
+                q.pull_for_device(id as usize * FRAMES),
+                Tick::Data(id, vec![id as u8])
+            );
+        }
+        assert_eq!(q.pull_for_device(0), Tick::Wait);
+        q.push(40_000, &packet(5));
+        assert_eq!(q.pull_for_device(2 * FRAMES), Tick::Wait);
+        assert!(q.push(41_000, &packet(4)));
+        assert_eq!(q.pull_for_device(FRAMES), Tick::Data(4, vec![4]));
+        assert_eq!(q.pull_for_device(FRAMES), Tick::Data(5, vec![5]));
+        assert_eq!(q.counts().missing, 0);
+        assert_eq!(q.counts().skipped, 0);
+        q.push(51_000, &packet(7));
+        assert_eq!(q.pull_for_device(FRAMES), Tick::Gap(6));
+        assert_eq!(q.pull_for_device(FRAMES), Tick::Data(7, vec![7]));
+        q.push(95_000, &packet(16));
+        assert_eq!(q.pull_for_device(0), Tick::Data(16, vec![16]));
+        q.close();
+        assert_eq!(q.pull_for_device(0), Tick::Wait);
+    }
+
+    #[test]
+    fn device_reserve_bounds_backlog_across_both_queues() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        for id in 0..7 {
+            q.push(0, &packet(id));
+        }
+        assert_eq!(q.pull_for_device(FRAMES), Tick::Data(0, vec![0]));
+        assert_eq!(q.pull_for_device(3 * FRAMES), Tick::Data(6, vec![6]));
+        assert!(!q.has_pending());
+        assert_eq!(q.counts().skipped, 5);
     }
 
     #[test]
