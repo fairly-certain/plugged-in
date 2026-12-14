@@ -1516,7 +1516,8 @@ fn spawn_viewer(
 
     let join_handle = match std::thread::Builder::new()
         .name("plugged-in-pinned-viewer".into())
-        .stack_size(4 * 1024 * 1024)
+        // Unoptimised Tier 3 handshake futures exceed 4 MiB on Linux.
+        .stack_size(if cfg!(debug_assertions) { 16 } else { 4 } * 1024 * 1024)
         .spawn(move || {
             let _latency_guard = LatencyCriticalGuard::acquire();
             #[cfg(any(target_os = "macos", target_os = "ios"))]
