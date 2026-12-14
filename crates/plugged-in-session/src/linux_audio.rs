@@ -204,7 +204,9 @@ fn record(
         "--rate=48000",
         "--channels=2",
         "--channel-map=FL,FR",
-        "--latency=128",
+        // Give the monitor one 256-frame graph cycle (5.33 ms at 48 kHz).
+        // A 128-frame cycle missed deadlines under concurrent video capture.
+        "--latency=256",
         "--properties",
         "{ node.name = PluggedInSound media.name = \"Plugged In system sound\" \
          stream.capture.sink = true node.dont-fallback = true node.dont-reconnect = true \
