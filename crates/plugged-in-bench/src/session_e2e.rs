@@ -2941,7 +2941,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
             let _ = fs::remove_file(p);
         }
     };
-    let viewer_startup = match host_res.and(phase).and(viewer_finish) {
+    let viewer_startup = match combine_loopback_outcomes(host_res, phase, viewer_finish) {
         Ok(vs) => vs,
         Err(e) => {
             cleanup();
@@ -3310,6 +3310,21 @@ fn run_host_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         println!("  trace_out:  {}", p.display());
     }
     resolve_pinned_host_outcome(started, exited_before_first_frame, res)
+}
+
+fn combine_loopback_outcomes<P, V>(
+    host_res: Result<(), String>,
+    phase: Result<P, String>,
+    viewer_finish: Result<V, String>,
+) -> Result<V, String> {
+    match (host_res, phase) {
+        (Ok(()), Ok(_)) => viewer_finish,
+        (Err(host_err), Err(phase_err)) => {
+            Err(format!("host error: {host_err}; viewer phase error: {phase_err}"))
+        }
+        (Err(host_err), Ok(_)) => Err(host_err),
+        (Ok(()), Err(phase_err)) => Err(phase_err),
+    }
 }
 
 fn resolve_pinned_host_outcome(
@@ -4714,6 +4729,31 @@ mod tests {
         assert_eq!(
             resolve_pinned_host_outcome(true, false, Err("late stream failure".to_owned())),
             Err("late stream failure".to_owned()),
+        );
+    }
+
+    #[test]
+    fn loopback_outcome_combiner_preserves_both_host_and_viewer_errors() {
+        assert_eq!(combine_loopback_outcomes(Ok(()), Ok(1u8), Ok(42u32)), Ok(42));
+        assert_eq!(
+            combine_loopback_outcomes(Err("host unsupported".into()), Ok(1u8), Ok(42u32)),
+            Err("host unsupported".to_owned()),
+        );
+        assert_eq!(
+            combine_loopback_outcomes::<u8, u32>(
+                Ok(()),
+                Err("viewer decode failed".into()),
+                Ok(42u32),
+            ),
+            Err("viewer decode failed".to_owned()),
+        );
+        assert_eq!(
+            combine_loopback_outcomes::<u8, u32>(
+                Err("host shutdown failed".into()),
+                Err("viewer decode failed".into()),
+                Ok(42u32),
+            ),
+            Err("host error: host shutdown failed; viewer phase error: viewer decode failed".to_owned()),
         );
     }
 }
