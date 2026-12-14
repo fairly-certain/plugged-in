@@ -41,11 +41,17 @@ use crate::config::{
 };
 use crate::leg_pair::LegSession;
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints, rebind_notice};
+use crate::session_recovery::{cancelled, close_pair, replace_pair};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::viewer::maybe_send_vack;
 use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs_core};
+use crate::{LegFailureKind, RecoveryPhase, RecoveryStatus, SessionRecoverySupervisor};
 use crate::{
     MAGIC_CLKP, MAGIC_CLKR, MAGIC_SYNC, MAGIC_VCFG, PROMPT_VACK_MIN_INTERVAL_US, telemetry,
+};
+use plugged_in_transport::{
+    APP_CLOSE_NORMAL, APP_CLOSE_REVOKED, APP_CLOSE_SUPERSEDED, APP_CLOSE_SYSTEM_SLEEP,
+    APP_CLOSE_USER_STOP,
 };
 
 /// Viewer-side `VO` + `VI` endpoint identities and bound addresses advertised to the
@@ -393,6 +399,7 @@ impl PinnedViewerTransport {
 /// Configuration for [`spawn_pinned_viewer`]: one dual-channel (`VO` + `VI`) pinned screen
 /// session described by a validated [`ViewerSessionGrant`].
 pub struct PinnedViewerConfig {
+    pub recovery: Option<crate::SessionRecoveryConfig>,
     pub session_id: String,
     /// Single-use 32-lowercase-hex token proven on BOTH legs right after the TLS handshake.
     pub session_binding_token: String,
@@ -567,6 +574,7 @@ impl PinnedViewerConfig {
             return Err("ViewerDialsHost grant needs dialable control AND media candidates".into());
         }
         Ok(Self {
+            recovery: None,
             session_id: grant.session_id.clone(),
             session_binding_token: grant.session_binding_token.clone(),
             pin_scheme: grant.pin_scheme,
@@ -1012,10 +1020,12 @@ enum TrySendOutcome {
     NotPublished,
 }
 
+type PublishedPair = (LegSession, LegSession);
+
 struct DirectInputState {
-    control: OnceLock<LegSession>,
-    /// `VI` media leg (carrier tier / network path telemetry source).
-    media: OnceLock<LegSession>,
+    // Preserve the single-publication fast path unless recovery is opted in.
+    fixed: OnceLock<PublishedPair>,
+    replaceable: Option<std::sync::RwLock<Option<PublishedPair>>>,
     active: AtomicBool,
     /// Permanently `true` once shutdown/final-release starts, so `publish_legs` or queued
     /// fallback sends can never re-open input emission after final release (F-13 Bug 10).
@@ -1027,8 +1037,8 @@ struct DirectInputState {
 impl DirectInputState {
     fn new(telemetry: &Arc<TelemetryHub>) -> Self {
         Self {
-            control: OnceLock::new(),
-            media: OnceLock::new(),
+            fixed: OnceLock::new(),
+            replaceable: None,
             active: AtomicBool::new(false),
             deactivated: AtomicBool::new(false),
             telemetry: Arc::downgrade(telemetry),
@@ -1036,9 +1046,38 @@ impl DirectInputState {
         }
     }
 
+    fn leg(&self, media: bool) -> Option<std::borrow::Cow<'_, LegSession>> {
+        use std::borrow::Cow;
+        if let Some(slot) = &self.replaceable {
+            let pair = slot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (c, m) = pair.as_ref()?;
+            Some(Cow::Owned(if media { m } else { c }.clone()))
+        } else {
+            let (c, m) = self.fixed.get()?;
+            Some(Cow::Borrowed(if media { m } else { c }))
+        }
+    }
+
+    fn pause(&self, control: &LegSession, allow_input: bool) {
+        self.active.store(false, Ordering::Release);
+        let mut tracker = self
+            .key_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if allow_input {
+            send_pinned_release_all(control);
+            if let Some(snapshot) = tracker.record_release_all() {
+                send_pinned_key_state_snapshot(control, &snapshot, 2);
+            }
+        }
+        *tracker = ViewerKeyTracker::default();
+    }
+
     /// Transmit one input event on `control`.
     ///
-    /// High-rate pointer motion and scroll stay lock-free. Discrete key/button/release events
+    /// High-rate pointer motion and scroll bypass the tracker. Discrete key/button/release events
     /// hold `key_tracker` across the `active` recheck, sequence validation, state update, and
     /// wire transmission so concurrent callers can never interleave `Down(1)` after `Up(2)` or
     /// emit a racing `KeyDown` after final release (`active = false`) (F-13 Bug 10).
@@ -1057,6 +1096,10 @@ impl DirectInputState {
         // F-13 Bug 10: recheck `active` AFTER acquiring `key_tracker` so a thread that passed
         // the pre-lock check before final release can NEVER emit after `active = false`.
         if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        // An old sender may have been descheduled across pause + republish.
+        if self.replaceable.is_some() && control.is_closed() {
             return false;
         }
         match tracker.record_event(ev) {
@@ -1124,22 +1167,27 @@ impl DirectInputState {
             .key_tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = self.control.set(control);
-        let _ = self.media.set(media);
+        if let Some(slot) = &self.replaceable {
+            *slot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((control, media));
+        } else {
+            let _ = self.fixed.set((control, media));
+        }
         if !self.deactivated.load(Ordering::Acquire) {
             self.active.store(true, Ordering::Release);
         }
     }
 
-    fn live_media(&self) -> Option<&LegSession> {
+    fn live_media(&self) -> Option<std::borrow::Cow<'_, LegSession>> {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }
-        self.media.get().filter(|m| !m.is_closed())
+        self.leg(true).filter(|m| !m.is_closed())
     }
 
     /// Live `VI` media leg first (actual video transport), else the `VO` control leg.
-    fn live_telemetry_leg(&self) -> Option<&LegSession> {
+    fn live_telemetry_leg(&self) -> Option<std::borrow::Cow<'_, LegSession>> {
         self.live_media().or_else(|| self.live_control())
     }
 
@@ -1157,11 +1205,11 @@ impl DirectInputState {
         self.active.store(false, Ordering::Release);
     }
 
-    fn live_control(&self) -> Option<&LegSession> {
+    fn live_control(&self) -> Option<std::borrow::Cow<'_, LegSession>> {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }
-        self.control.get().filter(|c| !c.is_closed())
+        self.leg(false).filter(|c| !c.is_closed())
     }
 
     fn try_send_input(&self, ev: &InputEvent) -> TrySendOutcome {
@@ -1169,20 +1217,20 @@ impl DirectInputState {
             return TrySendOutcome::Deactivated;
         }
         if !self.active.load(Ordering::Acquire) {
-            return if self.control.get().is_none() {
+            return if self.leg(false).is_none() {
                 TrySendOutcome::NotPublished
             } else {
                 TrySendOutcome::Deactivated
             };
         }
-        let Some(control) = self.control.get() else {
+        let Some(control) = self.leg(false) else {
             return TrySendOutcome::NotPublished;
         };
         if control.is_closed() {
             return TrySendOutcome::Deactivated;
         }
         let tx_us = now_monotonic_us();
-        if !self.send_input_on(control, ev) {
+        if !self.send_input_on(control.as_ref(), ev) {
             return TrySendOutcome::Handled;
         }
         if let Some(tele) = self.telemetry.upgrade() {
@@ -1208,14 +1256,14 @@ impl DirectInputState {
         if !self.active.load(Ordering::Acquire) {
             return false;
         }
-        let Some(control) = self.control.get() else {
+        let Some(control) = self.leg(false) else {
             return false;
         };
         if control.is_closed() {
             return false;
         }
         let tx_us = now_monotonic_us();
-        self.send_release_all_on(control);
+        self.send_release_all_on(control.as_ref());
         if let Some(tele) = self.telemetry.upgrade() {
             let ev = InputEvent::new(0, tx_us, InputKind::ReleaseAll, 0, 0, 0);
             let rec = telemetry::FlightRecord::input_trace(
@@ -1244,7 +1292,7 @@ impl DirectInputState {
     fn try_deactivate_and_release_all_bounded(&self, max_wait: Duration) -> bool {
         self.deactivated.store(true, Ordering::Release);
         self.active.store(false, Ordering::Release);
-        let Some(control) = self.control.get() else {
+        let Some(control) = self.leg(false) else {
             return false;
         };
         if control.is_closed() {
@@ -1266,9 +1314,9 @@ impl DirectInputState {
         };
         let tx_us = now_monotonic_us();
         let snapshot = tracker.record_release_all();
-        send_pinned_release_all(control);
+        send_pinned_release_all(control.as_ref());
         if let Some(snapshot) = snapshot {
-            send_pinned_key_state_snapshot(control, &snapshot, 2);
+            send_pinned_key_state_snapshot(control.as_ref(), &snapshot, 2);
         }
         drop(tracker);
         if let Some(tele) = self.telemetry.upgrade() {
@@ -1372,7 +1420,7 @@ impl PinnedViewerHandle {
 
     /// Authoritative companion carrier tier of the session (`Unavailable` before connect),
     /// already honoring the ADR-006 5 s direct hold before clearing `Relayed`. A pure
-    /// lock-free read of the session's `RelayClampGovernor`: the viewer session loop's 10 Hz
+    /// read of the session's `RelayClampGovernor`: the viewer session loop's 10 Hz
     /// path tick is the sole writer, so HUD polling can never race the hysteresis.
     #[must_use]
     pub fn carrier_tier(&self) -> plugged_in_protocol::CarrierTier {
@@ -1503,7 +1551,11 @@ fn spawn_viewer(
         .clone()
         .unwrap_or_else(|| Arc::new(crate::relay_clamp::RelayClampGovernor::default()));
     let relay_clamp_bg = Arc::clone(&relay_clamp);
-    let direct_input = Arc::new(DirectInputState::new(&shared_telemetry));
+    let mut direct_input = DirectInputState::new(&shared_telemetry);
+    if cfg.recovery.as_ref().is_some_and(|c| c.enabled) {
+        direct_input.replaceable = Some(std::sync::RwLock::new(None));
+    }
+    let direct_input = Arc::new(direct_input);
     let direct_input_bg = Arc::clone(&direct_input);
     let active_presentation = Arc::new(AtomicBool::new(true));
     let guard_active_presentation = Arc::clone(&active_presentation);
@@ -1914,10 +1966,22 @@ fn media_path_code(media: &LegSession) -> telemetry::PathKindCode {
     network_path_code(&media.network_path())
 }
 
+type ReplacementPeers = Option<(Option<Arc<QuicPeer>>, Option<Arc<QuicPeer>>)>;
+
+fn viewer_peers<'a>(
+    initial: &'a PinnedViewerTransport,
+    replacement: &'a ReplacementPeers,
+) -> Option<(&'a QuicPeer, &'a QuicPeer)> {
+    match replacement {
+        None => Some(initial.peers()),
+        Some((control, media)) => control.as_deref().zip(media.as_deref()),
+    }
+}
+
 /// Debounced wake / network change: port-preserving `rebind_and_flush()` of both viewer
 /// endpoints, then an immediate `CLKP` so the host sees the (possibly migrated) path at once.
 async fn rebind_viewer_endpoints(
-    transport: &PinnedViewerTransport,
+    peers: Option<(&QuicPeer, &QuicPeer)>,
     control: &LegSession,
     ev: &RebindEvent,
     host: &dyn ScreenShareHost,
@@ -1925,8 +1989,11 @@ async fn rebind_viewer_endpoints(
     media: &LegSession,
 ) {
     let started = Instant::now();
-    let (control_peer, media_peer) = transport.peers();
-    let failures = rebind_endpoints(&[control_peer, media_peer]).await;
+    let failures = if let Some((control_peer, media_peer)) = peers {
+        rebind_endpoints(&[control_peer, media_peer]).await
+    } else {
+        Vec::new()
+    };
     send_clkp_probe(control);
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     emit_rebind_trace(
@@ -1970,6 +2037,7 @@ struct DecodeFrameJob {
 enum DecodeControlMsg {
     FramePresented { frame_id: u32, present_ts_us: u64 },
     DropPendingMeta(u32),
+    Replace(u64, Box<LegSession>),
 }
 
 struct DecodeQueueState {
@@ -2037,6 +2105,20 @@ impl DecodeQueue {
         result
     }
 
+    fn replace(&self, generation: u64, control: LegSession) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.frames.clear();
+        state.control.clear();
+        state.decoder_ready = false;
+        state
+            .control
+            .push_back(DecodeControlMsg::Replace(generation, Box::new(control)));
+        self.cv.notify_one();
+    }
+
     fn push_control(&self, msg: DecodeControlMsg) {
         let mut guard = self
             .state
@@ -2069,6 +2151,8 @@ impl DecodeQueue {
 
 #[derive(Default)]
 struct SharedDecodeStats {
+    decoder_generation: AtomicU64,
+    visible_generation: AtomicU64,
     last_decoded_frame: AtomicU32,
     last_presented_frame: AtomicU32,
     frames_rendered: AtomicU64,
@@ -2241,12 +2325,17 @@ fn spawn_pinned_decoder_thread(
 
             // Initialise in parallel with TLS. No presentation or feedback
             // until the viewer commits both legs. Setup cancellation drops tx.
-            let Ok(control) = bound_control.recv() else {
+            let Ok(mut control) = bound_control.recv() else {
                 return pending_meta;
             };
             let mut last_decoded_frame: u32 = 0;
             let mut last_presented_frame: u32 = 0;
             let mut frames_rendered: u64 = 0;
+            let mut generation = 1;
+            let mut generation_baseline = 0;
+            shared
+                .decoder_generation
+                .store(generation, Ordering::Release);
             let mut win_frames: u64 = 0;
             let mut last_dec_ms = 0.0f64;
             let mut last_gpu_ms = 0.0f64;
@@ -2352,6 +2441,23 @@ fn spawn_pinned_decoder_thread(
                                     .last_presented_frame
                                     .store(last_presented_frame, Ordering::Release);
                             }
+                        }
+                        DecodeControlMsg::Replace(next, leg) => {
+                            // This runs on the decoder thread after any in-flight
+                            // presentation. Old output can never satisfy the new barrier.
+                            drop(decoder.take());
+                            decoder_dims = None;
+                            pending_meta.clear();
+                            control = *leg;
+                            last_decoded_frame = 0;
+                            last_presented_frame = 0;
+                            prev_viewer_present_us = 0;
+                            prev_host_capture_us = 0;
+                            generation = next;
+                            generation_baseline = frames_rendered;
+                            shared.last_decoded_frame.store(0, Ordering::Release);
+                            shared.last_presented_frame.store(0, Ordering::Release);
+                            shared.decoder_generation.store(next, Ordering::Release);
                         }
                         DecodeControlMsg::DropPendingMeta(fid) => {
                             pending_meta.remove(&fid);
@@ -2594,6 +2700,11 @@ fn spawn_pinned_decoder_thread(
                         last_nv12_renderer,
                         last_dims,
                     );
+                    if frames_rendered > generation_baseline {
+                        shared
+                            .visible_generation
+                            .store(generation, Ordering::Release);
+                    }
                     vack_notify.notify_one();
                 }
 
@@ -2759,8 +2870,8 @@ async fn run_pinned_viewer(
     };
     let EstablishedLegs {
         mut early,
-        control,
-        media,
+        mut control,
+        mut media,
         label_addr,
         path,
         carrier,
@@ -2772,7 +2883,7 @@ async fn run_pinned_viewer(
     // Still required for legacy hosts and clock sync. Send before callbacks.
     send_clkp_probe(&control);
 
-    let (transport_kind, transport_label) = match (carrier, path) {
+    let describe = |carrier, path, label_addr: SocketAddr| match (carrier, path) {
         (plugged_in_protocol::CarrierTier::IrohRelay { .. }, _) => (
             SessionTransportKind::DerpRelay,
             format!("Pinned iroh Relay ({label_addr})"),
@@ -2794,6 +2905,7 @@ async fn run_pinned_viewer(
             format!("Pinned QUIC Tailscale ({label_addr})"),
         ),
     };
+    let (transport_kind, transport_label) = describe(carrier, path, label_addr);
     // Seed the ADR-006 relay clamp governor before publishing legs or starting bulk clipboard.
     // Both legs: clipboard rides `VO`, so a relayed control leg suppresses it even when `VI`
     // is direct.
@@ -2804,7 +2916,7 @@ async fn run_pinned_viewer(
         &control.network_path(),
     );
     // Publish the live `VO` control session before `on_peer_connected` so `forward_input`
-    // immediately uses the lock-free direct datagram fast-path.
+    // immediately uses the direct datagram fast-path.
     direct_input.publish_legs(control.clone(), media.clone());
     host.on_transport_discovered(transport_kind, transport_label);
     host.on_peer_connected(label_addr);
@@ -2823,15 +2935,19 @@ async fn run_pinned_viewer(
     // Concurrent `VO` bulk workload receiver, cancelled by this session's own shutdown watch
     // and gated by ADR-006 `HardNoRelay` (`relay_clamp`).
     let (bulk_shutdown_tx, bulk_shutdown_rx) = tokio::sync::watch::channel(false);
-    let bulk_task = (cfg.bulk_expected_bytes > 0 || cfg.bulk_stats.is_some()).then(|| {
-        tokio::spawn(receive_bulk_workload(
-            control.clone(),
-            Arc::clone(&relay_clamp),
-            cfg.bulk_expected_bytes,
-            cfg.bulk_stats.clone().unwrap_or_default(),
-            bulk_shutdown_rx,
-        ))
-    });
+    let start_bulk = |control: &LegSession| {
+        (cfg.bulk_expected_bytes > 0 || cfg.bulk_stats.is_some()).then(|| {
+            tokio::spawn(receive_bulk_workload(
+                control.clone(),
+                Arc::clone(&relay_clamp),
+                cfg.bulk_expected_bytes,
+                cfg.bulk_stats.clone().unwrap_or_default(),
+                bulk_shutdown_rx.clone(),
+            ))
+        })
+    };
+
+    let mut bulk_task = start_bulk(&control);
 
     // ~75 ms debounced wake / network-change rebind of both viewer endpoints.
     let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
@@ -2873,13 +2989,214 @@ async fn run_pinned_viewer(
     }
     let mut renew = crate::audio::AudioPlayback::timer();
 
-    loop {
+    let recovery = cfg.recovery.as_ref().filter(|c| c.enabled);
+    let mut revocation = std::pin::pin!(cancelled(recovery));
+    let mut replacement_peers = None;
+    let mut pair_generation = 1;
+    let mut close_code = APP_CLOSE_NORMAL;
+    let mut lost = false;
+    let mut blackout: Option<SessionRecoverySupervisor> = None;
+    let mut before_recovery = 0;
+    let mut status = RecoveryStatus {
+        phase: RecoveryPhase::Idle,
+        pair_generation,
+        attempt: 0,
+        max_attempts: recovery.map_or(0, |c| c.max_attempts.min(crate::RECOVERY_MAX_ATTEMPTS)),
+        reason: None,
+        next_retry_ms: None,
+    };
+    let report = |event: &RecoveryStatus, last_dims: (u32, u32)| {
+        host.on_recovery_state(event.clone());
+        if matches!(
+            event.phase,
+            RecoveryPhase::Reconnecting | RecoveryPhase::Recovered
+        ) {
+            host.on_stats(SessionStats {
+                status: if event.phase == RecoveryPhase::Recovered {
+                    SessionLinkStatus::Live
+                } else {
+                    SessionLinkStatus::Reconnecting
+                },
+                width: last_dims.0,
+                height: last_dims.1,
+                frames_rendered: decode_stats.frames_rendered.load(Ordering::Acquire),
+                ..SessionStats::default()
+            });
+        }
+    };
+    'session: loop {
+        if decode_stats.decoder_terminal.load(Ordering::Acquire) {
+            break;
+        }
+        if lost {
+            let Some(config) = recovery else { break };
+            let Some(kind) =
+                LegFailureKind::classify(control.close_disposition(), media.close_disposition())
+            else {
+                break;
+            };
+            if config.session_id != cfg.session_id {
+                status.phase = RecoveryPhase::FailedTerminal;
+                status.reason = Some("grant session mismatch".into());
+                report(&status, last_dims);
+                break;
+            }
+            direct_input.pause(&control, allow_input);
+            before_recovery = decode_stats.frames_rendered.load(Ordering::Acquire);
+            close_pair(&control, &media, APP_CLOSE_SUPERSEDED);
+            if let Some(task) = bulk_task.take() {
+                task.abort();
+            }
+            early = EarlyViewerData::default();
+            reassembler = FrameReassembler::new(6);
+            cursor_filter = CursorDatagramFilter::default();
+            let ledger = blackout.get_or_insert_with(|| {
+                SessionRecoverySupervisor::new(
+                    now_monotonic_us(),
+                    config.overall_budget,
+                    config.max_attempts,
+                )
+            });
+            let result = {
+                let mut establish = Box::pin(replace_pair(
+                    config,
+                    pair_generation,
+                    kind,
+                    &mut rebind,
+                    ledger,
+                    |event| {
+                        status = event;
+                        report(&status, last_dims);
+                    },
+                ));
+                loop {
+                    tokio::select! {
+                        biased;
+                        ack = sleep_listener.next_will_sleep() => {
+                            sleep_ack = Some(ack);
+                            close_code = APP_CLOSE_SYSTEM_SLEEP;
+                            break 'session;
+                        }
+                        () = &mut revocation => { close_code = APP_CLOSE_REVOKED; break 'session; }
+                        cmd = cmd_rx.recv() => match cmd {
+                            Some(PinnedViewerCommand::Shutdown) | None => {
+                                close_code = APP_CLOSE_USER_STOP;
+                                break 'session;
+                            }
+                            Some(PinnedViewerCommand::CancelSound) => {
+                                if let Some(a) = &mut audio {
+                                    a.cancel_request();
+                                }
+                            }
+                            Some(PinnedViewerCommand::Mute(muted)) => {
+                                if let Some(a) = &mut audio {
+                                    a.mute(muted);
+                                }
+                            }
+                            Some(_) => continue,
+                        },
+                        () = vack_notify.notified() => {
+                            if decode_stats.decoder_terminal.load(Ordering::Acquire) { break 'session; }
+                        }
+                        result = &mut establish => break result,
+                    }
+                }
+            };
+            let pair = match result {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    status.phase = RecoveryPhase::FailedTerminal;
+                    status.reason = Some(reason);
+                    status.next_retry_ms = None;
+                    report(&status, last_dims);
+                    break;
+                }
+            };
+            if direct_input.deactivated.load(Ordering::Acquire) {
+                close_pair(&pair.control, &pair.media, APP_CLOSE_USER_STOP);
+                break;
+            }
+            lost = false;
+            pair_generation = pair.pair_generation;
+            control = pair.control;
+            media = pair.media;
+            if (media.as_quinn().is_none()
+                || control.as_quinn().is_none()
+                || media.network_path().is_relayed())
+                && let Some(mut unavailable) = audio.take()
+            {
+                unavailable.finish(crate::audio::SoundState::Unavailable);
+            }
+            if replacement_peers.is_none() {
+                cfg.transport.close();
+            }
+            replacement_peers = Some((pair.control_peer, pair.media_peer));
+            relay_clamp.observe_legs(
+                media.carrier_tier(),
+                &media.network_path(),
+                control.carrier_tier(),
+                &control.network_path(),
+            );
+            let (kind, label) = describe(pair.carrier, pair.path, pair.label_addr);
+            host.on_transport_discovered(kind, label);
+            bulk_task = start_bulk(&control);
+            decode_queue.replace(pair_generation, control.clone());
+            active_stream_gen = 0;
+            ack_seq = 0;
+            last_vack_sent_us = 0;
+            last_probe_ts_us = 0;
+            last_probe_rx_us = 0;
+            manual_keyframe_req = false;
+            win_bytes = 0;
+            prev_fec_recovered = 0;
+            last_hud = Instant::now();
+            let _ = control.send_raw_datagram(Bytes::copy_from_slice(&crate::MAGIC_RDY0));
+            send_clkp_probe(&control);
+            status.phase = RecoveryPhase::AwaitingFirstFrame;
+            status.pair_generation = pair_generation;
+            status.reason = None;
+            status.next_retry_ms = None;
+            report(&status, last_dims);
+        }
+        if let Some(ledger) = blackout.as_ref() {
+            if ledger.remaining(now_monotonic_us()).is_zero() {
+                status.phase = RecoveryPhase::FailedTerminal;
+                status.reason = Some("first frame deadline expired".into());
+                report(&status, last_dims);
+                break;
+            }
+            if active_stream_gen != 0
+                && decode_stats.visible_generation.load(Ordering::Acquire) == pair_generation
+                && decode_stats.frames_rendered.load(Ordering::Acquire) > before_recovery
+                && !control.is_closed()
+                && !media.is_closed()
+                && !direct_input.deactivated.load(Ordering::Acquire)
+            {
+                // A sleep or revocation already queued with the first picture
+                // wins before input can be published.
+                tokio::select! {
+                    biased;
+                    ack = sleep_listener.next_will_sleep() => {
+                        sleep_ack = Some(ack);
+                        close_code = APP_CLOSE_SYSTEM_SLEEP;
+                        break;
+                    }
+                    () = &mut revocation => { close_code = APP_CLOSE_REVOKED; break; }
+                    () = std::future::ready(()) => {}
+                }
+                direct_input.publish_legs(control.clone(), media.clone());
+                status.phase = RecoveryPhase::Recovered;
+                report(&status, last_dims);
+                blackout = None;
+            }
+        }
         let was_waiting = reassembler.needs_keyframe();
         let mut scheduled_vack = None;
         tokio::select! {
+            () = &mut revocation => { close_code = APP_CLOSE_REVOKED; break; }
             cmd = cmd_rx.recv() => match cmd {
                 Some(PinnedViewerCommand::ForwardInput(ev)) => {
-                    if allow_input {
+                    if allow_input && pair_generation == 1 {
                         let tx_us = now_monotonic_us();
                         if direct_input.send_input_on(&control, &ev) {
                             record_viewer_input_trace(
@@ -2893,13 +3210,13 @@ async fn run_pinned_viewer(
                     }
                 }
                 Some(PinnedViewerCommand::ReleaseAllNow) => {
-                    if allow_input {
+                    if allow_input && blackout.is_none() {
                         release_all_traced(&control, &direct_input, &telemetry, &mut flight_prod);
                     }
                 }
                 Some(PinnedViewerCommand::NetworkChange(kind, network_id)) => {
                     #[cfg(feature = "iroh-wan")]
-                    if let Some(rig) = iroh_rig.as_ref() {
+                    if pair_generation == 1 && let Some(rig) = iroh_rig.as_ref() {
                         // Debounced (75 ms) inside the rig; never stall the media loop.
                         let rig = rig.clone();
                         let network_id = network_id.clone();
@@ -2915,7 +3232,7 @@ async fn run_pinned_viewer(
                             coalesced_events: 1,
                         };
                         rebind_viewer_endpoints(
-                            &cfg.transport,
+                            viewer_peers(&cfg.transport, &replacement_peers),
                             &control,
                             &ev,
                             host.as_ref(),
@@ -2926,6 +3243,7 @@ async fn run_pinned_viewer(
                     }
                 }
                 Some(PinnedViewerCommand::FramePresented(frame_id, present_ts_us)) => {
+                    if blackout.is_some() { continue; }
                     decode_queue.push_control(DecodeControlMsg::FramePresented {
                         frame_id,
                         present_ts_us,
@@ -2941,6 +3259,7 @@ async fn run_pinned_viewer(
                     scheduled_vack = Some(0);
                 }
                 Some(PinnedViewerCommand::Shutdown) | None => {
+                    close_code = APP_CLOSE_USER_STOP;
                     if allow_input {
                         deactivate_and_release_all_traced(
                             &control,
@@ -2968,10 +3287,11 @@ async fn run_pinned_viewer(
                 } else {
                     direct_input.deactivate();
                 }
+                close_code = APP_CLOSE_SYSTEM_SLEEP;
                 sleep_ack = Some(ack);
                 break;
             }
-            _ = key_snapshot_tick.tick(), if allow_input => {
+            _ = key_snapshot_tick.tick(), if allow_input && blackout.is_none() => {
                 let _ = direct_input.send_periodic_snapshot_on(&control);
             }
             _ = startup_clkp_tick.tick(), if !startup_clkr_seen && decode_stats.frames_rendered.load(Ordering::Acquire) == 0 && startup_clkp_retries < 20 => {
@@ -3012,7 +3332,9 @@ async fn run_pinned_viewer(
                 let needs_kf = reassembler.needs_keyframe();
                 let fec_delta = stats.frames_fec_recovered.saturating_sub(prev_fec_recovered);
                 prev_fec_recovered = stats.frames_fec_recovered;
-                let status = if decoder_error.is_some() {
+                let status = if blackout.is_some() {
+                    SessionLinkStatus::Reconnecting
+                } else if decoder_error.is_some() {
                     SessionLinkStatus::Degraded
                 } else if frames_rendered == 0 {
                     SessionLinkStatus::Waiting
@@ -3096,12 +3418,12 @@ async fn run_pinned_viewer(
             ev = rebind.next_rebind() => {
                 // Tier 3: rebind the active `iroh` rig at once (wake / network change).
                 #[cfg(feature = "iroh-wan")]
-                if let Some(rig) = iroh_rig.as_ref() {
+                if pair_generation == 1 && let Some(rig) = iroh_rig.as_ref() {
                     let rig = rig.clone();
                     tokio::spawn(async move { rig.network_change().await });
                 }
                 rebind_viewer_endpoints(
-                    &cfg.transport,
+                    viewer_peers(&cfg.transport, &replacement_peers),
                     &control,
                     &ev,
                     host.as_ref(),
@@ -3117,7 +3439,7 @@ async fn run_pinned_viewer(
                     None => control.recv_raw_datagram().await,
                 }
             } => {
-                let Ok(dgram) = res else { break };
+                let Ok(dgram) = res else { lost = true; continue };
                 if absorb_post_bind_datagram(&control, &dgram, BindLegRole::Control) {
                     continue;
                 }
@@ -3200,7 +3522,7 @@ async fn run_pinned_viewer(
                     None => media.recv_raw_datagram().await,
                 }
             } => {
-                let Ok(dgram) = res else { break };
+                let Ok(dgram) = res else { lost = true; continue };
                 if absorb_post_bind_datagram(&media, &dgram, BindLegRole::Media) {
                     continue;
                 }
@@ -3278,8 +3600,11 @@ async fn run_pinned_viewer(
                 }
             }
         }
-        if let Some(interval) =
-            vack_interval_us(was_waiting, reassembler.needs_keyframe(), scheduled_vack)
+        if active_stream_gen != 0
+            && (pair_generation == 1
+                || decode_stats.decoder_generation.load(Ordering::Acquire) == pair_generation)
+            && let Some(interval) =
+                vack_interval_us(was_waiting, reassembler.needs_keyframe(), scheduled_vack)
         {
             let _ = maybe_send_vack(
                 &control,
@@ -3299,6 +3624,16 @@ async fn run_pinned_viewer(
         }
     }
 
+    if blackout.is_some() && status.phase != RecoveryPhase::FailedTerminal {
+        status.phase = if decode_stats.decoder_terminal.load(Ordering::Acquire) {
+            RecoveryPhase::FailedTerminal
+        } else {
+            RecoveryPhase::Cancelled
+        };
+        status.reason = decode_stats.error();
+        status.next_retry_ms = None;
+        report(&status, last_dims);
+    }
     // No rebind may race teardown; also unregisters its power/network listeners.
     drop(audio);
     drop(rebind);
@@ -3313,6 +3648,9 @@ async fn run_pinned_viewer(
         direct_input.deactivate();
     }
 
+    if let Some(config) = recovery {
+        config.provider.cancel();
+    }
     // Forward any queued `FramePresented` timestamps, close the decoder queue, and join the
     // dedicated decode thread (bounded) so in-flight frames drain and `decoder` drops cleanly.
     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -3367,21 +3705,21 @@ async fn run_pinned_viewer(
     if allow_input {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    media.close();
-    control.close();
+    close_pair(&control, &media, close_code);
     cfg.transport.close();
     #[cfg(feature = "iroh-wan")]
     if let Some(rig) = iroh_rig {
         let _ = tokio::time::timeout(Duration::from_millis(250), rig.close()).await;
     }
-    let (control_peer, media_peer) = cfg.transport.peers();
-    let _ = tokio::time::timeout(Duration::from_millis(250), async {
-        tokio::join!(control_peer.wait_idle(), media_peer.wait_idle());
-    })
-    .await;
+    if let Some((control_peer, media_peer)) = viewer_peers(&cfg.transport, &replacement_peers) {
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            tokio::join!(control_peer.wait_idle(), media_peer.wait_idle());
+        })
+        .await;
+    }
     // Steps 3 + 4: release the display-sleep assertion, then acknowledge sleep strictly last.
     sleep_listener.finish(display_assertion, sleep_ack);
-    host.on_peer_disconnected(label_addr);
+    host.on_peer_disconnected(local_addr);
 }
 
 #[cfg(test)]

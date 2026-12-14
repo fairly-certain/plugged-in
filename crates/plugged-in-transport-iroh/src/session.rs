@@ -263,6 +263,26 @@ pub struct IrohSession {
 }
 
 impl IrohSession {
+    pub fn close_with_reason(&self, code: u32, reason: &[u8]) {
+        self.inner.conn.close(code.into(), reason);
+    }
+
+    #[must_use]
+    pub fn close_disposition(&self) -> plugged_in_transport::SessionCloseDisposition {
+        use iroh::endpoint::ConnectionError as E;
+        use plugged_in_transport::SessionCloseDisposition as D;
+        match self.inner.conn.close_reason() {
+            None => D::Open,
+            Some(E::LocallyClosed) => D::LocalClose,
+            Some(E::ApplicationClosed(close)) => {
+                D::from_application_code(close.error_code.into_inner())
+            }
+            Some(E::TimedOut) => D::IdleTimeout,
+            Some(E::Reset) => D::Reset,
+            Some(err) => D::TransportLost(err.to_string()),
+        }
+    }
+
     pub(crate) fn from_connection(
         conn: Connection,
         local_id: IrohEndpointId,
@@ -1133,7 +1153,7 @@ impl TransportSession for IrohSession {
     }
 
     fn close(&self) {
-        self.inner.conn.close(0u32.into(), b"bye");
+        self.close_with_reason(plugged_in_transport::APP_CLOSE_NORMAL, b"bye");
     }
 
     fn closed(&self) -> impl Future<Output = ()> + Send {

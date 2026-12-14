@@ -58,6 +58,7 @@ impl HostSourceMode {
 pub enum SessionLinkStatus {
     #[default]
     Waiting,
+    Reconnecting,
     Live,
     IdleSkipping,
     Degraded,
@@ -291,7 +292,10 @@ impl fmt::Debug for SessionConfig {
             .field("initial_host_target", &self.initial_host_target)
             .field("initial_host_source", &self.initial_host_source)
             .field("use_noop_injector", &self.use_noop_injector)
-            .field("has_custom_decoder_factory", &self.decoder_factory.is_some())
+            .field(
+                "has_custom_decoder_factory",
+                &self.decoder_factory.is_some(),
+            )
             .field("has_custom_peer_directory", &self.peer_directory.is_some())
             .field("viewer_dial_target", &self.viewer_dial_target)
             .field("host_listen_addr", &self.host_listen_addr)
@@ -299,7 +303,10 @@ impl fmt::Debug for SessionConfig {
             .field("viewer_dial_media_target", &self.viewer_dial_media_target)
             .field("host_listen_media_addr", &self.host_listen_media_addr)
             .field("initial_host_media_target", &self.initial_host_media_target)
-            .field("host_listener_expected_client", &self.host_listener_expected_client)
+            .field(
+                "host_listener_expected_client",
+                &self.host_listener_expected_client,
+            )
             .field("trace_out_path", &self.trace_out_path)
             .field("requested_video_mode", &self.requested_video_mode)
             .field("receiver_video_capability", &self.receiver_video_capability)
@@ -471,15 +478,9 @@ pub enum SessionCommand {
     SetVirtualDisplay(bool),
     /// Asynchronous compositor/vsync presentation confirmation (`CAMetalDrawable.presentedTime`,
     /// Wayland `wp_presentation`, or Android `ASurfaceTransaction`).
-    FramePresented {
-        frame_id: u32,
-        present_ts_us: u64,
-    },
+    FramePresented { frame_id: u32, present_ts_us: u64 },
     /// Freeze and dump the always-on ~1 MiB `rtrb` flight-recorder ring to `path` as JSONL.
-    DumpFlightRecorder {
-        path: PathBuf,
-        reason: String,
-    },
+    DumpFlightRecorder { path: PathBuf, reason: String },
     /// Gracefully release all keys and terminate receiver + host loops.
     Shutdown,
 }
@@ -500,6 +501,8 @@ pub trait ScreenShareHost: Send + Sync + 'static {
     fn on_peer_connected(&self, _peer_addr: SocketAddr) {}
     fn on_peer_disconnected(&self, _listen_addr: SocketAddr) {}
     fn on_stats(&self, _stats: SessionStats) {}
+
+    fn on_recovery_state(&self, _status: crate::RecoveryStatus) {}
     fn on_cursor(&self, _cursor: CursorUpdate) {}
     fn on_rtt_ms(&self, _rtt_ms: f64) {}
     /// 4-timestamp NTP-style clock sync sample (`t1_tx`, `t2_rx`, `t3_tx`, `t4_rx`) on `ctrl_session`.
@@ -522,13 +525,7 @@ pub trait ScreenShareHost: Send + Sync + 'static {
 
     /// Called when a [`VideoDecoder`](plugged_in_media::VideoDecoder) renders directly onto an opaque surface (or
     /// [`plugged_in_media::NullVideoDecoder`]) without returning a [`VideoFrame`].
-    fn on_surface_rendered(
-        &self,
-        _frame_id: u32,
-        _width: u32,
-        _height: u32,
-        _decode_done_us: u64,
-    ) {
+    fn on_surface_rendered(&self, _frame_id: u32, _width: u32, _height: u32, _decode_done_us: u64) {
     }
 
     /// Per-frame measurement metadata received on the viewer (`capture_seq`, true OS

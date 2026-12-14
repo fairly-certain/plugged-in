@@ -17,6 +17,8 @@ pub mod linux_audio;
 #[cfg(target_os = "macos")]
 pub mod mac_audio;
 pub mod recovery;
+mod session_recovery;
+pub use session_recovery::*;
 pub mod relay_clamp;
 pub mod stress;
 pub mod telemetry;
@@ -214,8 +216,8 @@ pub(crate) struct InputInjectorGuard {
     pub(crate) key_state: plugged_in_protocol::ReceiverKeyState,
 }
 
-impl Drop for InputInjectorGuard {
-    fn drop(&mut self) {
+impl InputInjectorGuard {
+    fn release_held(&mut self) -> bool {
         let mut last_err = None;
         for attempt in 0..TEARDOWN_RELEASE_MAX_ATTEMPTS {
             match self.injector.release_all(&mut self.key_state) {
@@ -223,7 +225,7 @@ impl Drop for InputInjectorGuard {
                     if !self.key_state.has_held_inputs()
                         && !self.key_state.has_dirty_releases() =>
                 {
-                    return;
+                    return true;
                 }
                 Ok(()) => {}
                 Err(e) => {
@@ -231,7 +233,7 @@ impl Drop for InputInjectorGuard {
                 }
             }
             if !self.key_state.has_held_inputs() && !self.key_state.has_dirty_releases() {
-                return;
+                return true;
             }
             if attempt + 1 < TEARDOWN_RELEASE_MAX_ATTEMPTS {
                 std::thread::sleep(TEARDOWN_RELEASE_RETRY_DELAY);
@@ -252,6 +254,13 @@ impl Drop for InputInjectorGuard {
                 "[plugged-in-session] WARNING: teardown release_all left {unresolved_keys} unresolved key(s) and {unresolved_buttons} unresolved button(s) after {TEARDOWN_RELEASE_MAX_ATTEMPTS} attempts (last_err={last_err:?})"
             );
         }
+        false
+    }
+}
+
+impl Drop for InputInjectorGuard {
+    fn drop(&mut self) {
+        self.release_held();
     }
 }
 

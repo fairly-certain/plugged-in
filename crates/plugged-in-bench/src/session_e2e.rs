@@ -150,7 +150,9 @@ impl PinnedTransportKind {
         match raw {
             "lan" => Ok(Self::Lan),
             "tailscale" => Ok(Self::Tailscale),
-            other => Err(format!("invalid --transport '{other}' (expected lan or tailscale)")),
+            other => Err(format!(
+                "invalid --transport '{other}' (expected lan or tailscale)"
+            )),
         }
     }
 
@@ -238,7 +240,12 @@ pub struct SessionE2eConfig {
     pub receiver_video_capability: Option<plugged_in_media::ReceiverVideoCapability>,
 }
 
-fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str, hint: &str) -> Result<&'a str, String> {
+fn take_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    hint: &str,
+) -> Result<&'a str, String> {
     *i += 1;
     args.get(*i)
         .map(String::as_str)
@@ -253,7 +260,10 @@ fn parse_node_id_flag(flag: &str, raw: &str) -> Result<NodeId, String> {
 }
 
 fn is_valid_binding_token(raw: &str) -> bool {
-    raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    raw.len() == 32
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl SessionE2eConfig {
@@ -343,8 +353,7 @@ impl SessionE2eConfig {
                     };
                 }
                 "--source" => {
-                    let val =
-                        take_value(args, &mut i, "--source", "display|virtual|synthetic")?;
+                    let val = take_value(args, &mut i, "--source", "display|virtual|synthetic")?;
                     cfg.source = match val {
                         "display" => HostSourceMode::Display,
                         "virtual" => HostSourceMode::Virtual,
@@ -420,8 +429,7 @@ impl SessionE2eConfig {
                 }
                 "--peer-media-node-id" => {
                     let val = take_value(args, &mut i, "--peer-media-node-id", "<64-hex>")?;
-                    cfg.peer_media_node_id =
-                        Some(parse_node_id_flag("--peer-media-node-id", val)?);
+                    cfg.peer_media_node_id = Some(parse_node_id_flag("--peer-media-node-id", val)?);
                 }
                 "--peer-control-addr" => {
                     let val = take_value(args, &mut i, "--peer-control-addr", "<ip:port>")?;
@@ -486,9 +494,9 @@ impl SessionE2eConfig {
                 }
                 "--bulk-paste-mib" => {
                     let val = take_value(args, &mut i, "--bulk-paste-mib", "an integer 0..=32")?;
-                    let parsed: u32 = val
-                        .parse()
-                        .map_err(|_| format!("invalid --bulk-paste-mib '{val}' (expected 0..=32)"))?;
+                    let parsed: u32 = val.parse().map_err(|_| {
+                        format!("invalid --bulk-paste-mib '{val}' (expected 0..=32)")
+                    })?;
                     if parsed > MAX_BULK_PASTE_MIB {
                         return Err(format!(
                             "--bulk-paste-mib {parsed} exceeds the {MAX_BULK_PASTE_MIB} MiB clipboard cap"
@@ -519,7 +527,8 @@ impl SessionE2eConfig {
                     cfg.target_fps = Some(fps);
                 }
                 "--bitrate-kbps" => {
-                    let val = take_value(args, &mut i, "--bitrate-kbps", "an integer 750..=120000")?;
+                    let val =
+                        take_value(args, &mut i, "--bitrate-kbps", "an integer 750..=120000")?;
                     let parsed: u32 = val
                         .parse()
                         .map_err(|_| format!("invalid --bitrate-kbps '{val}'"))?;
@@ -545,7 +554,8 @@ impl SessionE2eConfig {
                             format!("invalid --vt-data-rate-limit-mult '{val}' (expected off or 1.0..=4.0)")
                         })?;
                         if !parsed.is_finite() || !(1.0..=4.0).contains(&parsed) {
-                            return Err("--vt-data-rate-limit-mult must be 'off' or in 1.0..=4.0".to_owned());
+                            return Err("--vt-data-rate-limit-mult must be 'off' or in 1.0..=4.0"
+                                .to_owned());
                         }
                         VtDataRateLimitsMode::Multiplier(parsed)
                     };
@@ -553,7 +563,9 @@ impl SessionE2eConfig {
                 "--receiver-cap" => {
                     let val = take_value(args, &mut i, "--receiver-cap", "1080p60|4k60|4k120")?;
                     cfg.receiver_video_capability = Some(match val.to_ascii_lowercase().as_str() {
-                        "1080p60" | "mobile" => plugged_in_media::ReceiverVideoCapability::hevc_1080p60(),
+                        "1080p60" | "mobile" => {
+                            plugged_in_media::ReceiverVideoCapability::hevc_1080p60()
+                        }
                         "4k60" => plugged_in_media::ReceiverVideoCapability::hevc_4k60(),
                         "4k120" => plugged_in_media::ReceiverVideoCapability::hevc_4k120(),
                         other => {
@@ -624,7 +636,10 @@ impl SessionE2eConfig {
                 for (present, flag) in [
                     (self.session_id.is_some(), "--session-id"),
                     (self.binding_token.is_some(), "--binding-token"),
-                    (self.peer_control_node_id.is_some(), "--peer-control-node-id"),
+                    (
+                        self.peer_control_node_id.is_some(),
+                        "--peer-control-node-id",
+                    ),
                     (self.peer_media_node_id.is_some(), "--peer-media-node-id"),
                 ] {
                     if !present {
@@ -1053,7 +1068,13 @@ impl HeadlessSessionSink {
                     } else {
                         generate_test_card_with_format(w, h, frame.frame_id, PixelFormat::Nv12)
                     };
-                    oracles::score_static_visual_quality(&ref_rgba, &test_rgba, w, h, frame.frame_id)
+                    oracles::score_static_visual_quality(
+                        &ref_rgba,
+                        &test_rgba,
+                        w,
+                        h,
+                        frame.frame_id,
+                    )
                 };
                 match result {
                     Ok(score) => {
@@ -1085,7 +1106,8 @@ impl ScreenShareHost for HeadlessSessionSink {
             }
             if let Some(evidence) = &self.pixel_hover {
                 let start = Instant::now();
-                let result = self.readback_rgba(frame)
+                let result = self
+                    .readback_rgba(frame)
                     .and_then(|rgba| pixel_hover::observe(&rgba, frame.width, frame.height));
                 self.readback_overhead_us.fetch_max(
                     u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
@@ -1160,7 +1182,8 @@ impl ScreenShareHost for HeadlessSessionSink {
     }
 
     fn on_rtt_ms(&self, rtt_ms: f64) {
-        self.last_rtt_bits.store(rtt_ms.to_bits(), Ordering::Relaxed);
+        self.last_rtt_bits
+            .store(rtt_ms.to_bits(), Ordering::Relaxed);
     }
 
     fn on_host_state(
@@ -2042,7 +2065,9 @@ fn emit_viewer_session_meta(
         .with_tag("readback_mode", cfg.readback_mode.as_str())
         .with_tag(
             "readback_overhead_us",
-            sink.readback_overhead_us.load(Ordering::Relaxed).to_string(),
+            sink.readback_overhead_us
+                .load(Ordering::Relaxed)
+                .to_string(),
         );
     if let Some(ms) = startup.viewer_grant_ready_ms {
         ev = ev.with_tag("viewer_grant_ready_ms", format!("{ms:.3}"));
@@ -2081,9 +2106,18 @@ fn emit_viewer_session_meta(
             .with_tag("visual_psnr_db", v.psnr_db.to_string())
             .with_tag("visual_luma_psnr_db", format!("{:.4}", v.luma_psnr_db))
             .with_tag("visual_ssim", v.ssim.to_string())
-            .with_tag("visual_max_chroma_delta", format!("{:.4}", v.max_chroma_delta))
-            .with_tag("visual_mean_chroma_delta", format!("{:.4}", v.mean_chroma_delta))
-            .with_tag("visual_text_psnr_db", format!("{:.4}", v.text_region_psnr_db))
+            .with_tag(
+                "visual_max_chroma_delta",
+                format!("{:.4}", v.max_chroma_delta),
+            )
+            .with_tag(
+                "visual_mean_chroma_delta",
+                format!("{:.4}", v.mean_chroma_delta),
+            )
+            .with_tag(
+                "visual_text_psnr_db",
+                format!("{:.4}", v.text_region_psnr_db),
+            )
             .with_tag("visual_text_ssim", format!("{:.6}", v.text_region_ssim))
             .with_tag("visual_color_bar_max_err", v.color_bar_max_err.to_string())
             .with_tag("visual_barcode_ok", v.barcode_ok.to_string());
@@ -2307,7 +2341,8 @@ fn launch_pinned_viewer(
     sink: &Arc<HeadlessSessionSink>,
     bulk: &Arc<PinnedViewerBulkStats>,
 ) -> Result<PinnedViewerHandle, String> {
-    let mut vcfg = PinnedViewerConfig::from_grant(grant, transport)?.with_telemetry(Arc::clone(tele));
+    let mut vcfg =
+        PinnedViewerConfig::from_grant(grant, transport)?.with_telemetry(Arc::clone(tele));
     if cfg.use_null_decoder() {
         vcfg = vcfg.with_decoder_factory(Arc::new(NullDecoderFactory));
     }
@@ -2416,9 +2451,13 @@ fn finish_pinned_viewer(
             bulk.completed() || sink.disconnected.load(Ordering::SeqCst)
         });
     }
-    wait_until(HOST_DISCONNECT_WAIT, || sink.disconnected.load(Ordering::SeqCst));
+    wait_until(HOST_DISCONNECT_WAIT, || {
+        sink.disconnected.load(Ordering::SeqCst)
+    });
     handle.shutdown();
-    wait_until(Duration::from_secs(2), || sink.disconnected.load(Ordering::SeqCst));
+    wait_until(Duration::from_secs(2), || {
+        sink.disconnected.load(Ordering::SeqCst)
+    });
     // Decode loop has exited: score the stashed golden frames off the present path.
     sink.finalize_goldens();
     let mut viewer_startup = phase.startup;
@@ -2443,7 +2482,8 @@ fn finish_pinned_viewer(
     );
     let flight_res = flight_path.map(|p| {
         ensure_parent_dir(p)?;
-        tele.dump_flight_recorder(p, "session_e2e_pinned_viewer").map(|_| ())
+        tele.dump_flight_recorder(p, "session_e2e_pinned_viewer")
+            .map(|_| ())
     });
     close_telemetry_hub(tele, "viewer");
     flight_res.unwrap_or(Ok(()))?;
@@ -2466,6 +2506,7 @@ fn pinned_host_config(
     vt_data_rate_limits_mode: VtDataRateLimitsMode,
 ) -> PinnedHostConfig {
     PinnedHostConfig {
+        recovery: None,
         control_session: control_session.into(),
         media_session: media_session.into(),
         source,
@@ -2529,8 +2570,16 @@ impl PinnedHostPeers {
                 ),
             ),
             ScreenDialDirection::HostDialsViewer => (
-                QuicPeer::bind_client_only(bind, TrafficClass::InteractiveVoice, BufferProfile::Input),
-                QuicPeer::bind_client_only(bind, TrafficClass::InteractiveVideo, BufferProfile::Media),
+                QuicPeer::bind_client_only(
+                    bind,
+                    TrafficClass::InteractiveVoice,
+                    BufferProfile::Input,
+                ),
+                QuicPeer::bind_client_only(
+                    bind,
+                    TrafficClass::InteractiveVideo,
+                    BufferProfile::Media,
+                ),
             ),
         };
         Ok(Self {
@@ -2570,7 +2619,12 @@ impl PinnedHostPeers {
                         .map_err(|e| format!("invalid bind slot: {e}"))?,
                 );
                 tokio::try_join!(
-                    accept_pinned_leg(&self.control, BindLegRole::Control, Arc::clone(&slot), deadline),
+                    accept_pinned_leg(
+                        &self.control,
+                        BindLegRole::Control,
+                        Arc::clone(&slot),
+                        deadline
+                    ),
                     accept_pinned_leg(&self.media, BindLegRole::Media, Arc::clone(&slot), deadline),
                 )
             }
@@ -2656,13 +2710,20 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         .with_code_scroll_hold(cfg.workload == CODE_SCROLL_HOLD_WORKLOAD);
     sink.pixel_hover = cfg.pixel_hover.then(pixel_hover::Evidence::default);
     #[cfg(feature = "gpu-bench")]
-    let sink = if cfg.wants_gpu_readback() { sink.with_gpu(&rt) } else { sink };
+    let sink = if cfg.wants_gpu_readback() {
+        sink.with_gpu(&rt)
+    } else {
+        sink
+    };
     let sink = Arc::new(sink);
 
     let _rt_guard = rt.enter();
     let host_trace_tmp = unique_temp_trace_path("pinned-host");
     let viewer_trace_tmp = unique_temp_trace_path("pinned-viewer");
-    let host_flight_tmp = cfg.flight_out.as_ref().map(|_| unique_temp_trace_path("pinned-flight-host"));
+    let host_flight_tmp = cfg
+        .flight_out
+        .as_ref()
+        .map(|_| unique_temp_trace_path("pinned-flight-host"));
     let viewer_flight_tmp = cfg
         .flight_out
         .as_ref()
@@ -2788,7 +2849,14 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
     let handshake_start_us = now_monotonic_us();
     let viewer_grant_ready_ms = Some(elapsed_ms_since_us(viewer_ready_us, handshake_start_us));
     let viewer_bulk_stats = Arc::new(PinnedViewerBulkStats::default());
-    let handle = launch_pinned_viewer(cfg, &grant, transport, &viewer_tele, &sink, &viewer_bulk_stats)?;
+    let handle = launch_pinned_viewer(
+        cfg,
+        &grant,
+        transport,
+        &viewer_tele,
+        &sink,
+        &viewer_bulk_stats,
+    )?;
     let phase = drive_pinned_viewer_phase(
         cfg,
         &sink,
@@ -2811,7 +2879,8 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
 
     // Host stops FIRST: it flushes and closes both legs so the viewer sees a clean EOF.
     let _ = shutdown_tx.send(true);
-    let host_res = rt.block_on(async { tokio::time::timeout(Duration::from_secs(6), host_task).await });
+    let host_res =
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(6), host_task).await });
     let host_res = match host_res {
         Ok(Ok(res)) => res,
         Ok(Err(join)) => Err(format!("host task panicked: {join}")),
@@ -2860,9 +2929,14 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
     drop(handle);
 
     let cleanup = || {
-        for p in [Some(&host_trace_tmp), Some(&viewer_trace_tmp), host_flight_tmp.as_ref(), viewer_flight_tmp.as_ref()]
-            .into_iter()
-            .flatten()
+        for p in [
+            Some(&host_trace_tmp),
+            Some(&viewer_trace_tmp),
+            host_flight_tmp.as_ref(),
+            viewer_flight_tmp.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             let _ = fs::remove_file(p);
         }
@@ -2969,10 +3043,8 @@ fn run_loopback_legacy(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
     let host_sink = Arc::new(HeadlessSessionSink::new());
 
     let (host_handle, viewer_handle) = if cfg.viewer_dials_host {
-        let hh = ScreenShareHandle::spawn(
-            host_cfg,
-            Arc::clone(&host_sink) as Arc<dyn ScreenShareHost>,
-        );
+        let hh =
+            ScreenShareHandle::spawn(host_cfg, Arc::clone(&host_sink) as Arc<dyn ScreenShareHost>);
         host_sink.bind_handle(hh.clone());
         std::thread::sleep(Duration::from_millis(120));
         let vh = ScreenShareHandle::spawn(
@@ -2988,10 +3060,8 @@ fn run_loopback_legacy(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         );
         viewer_sink.bind_handle(vh.clone());
         std::thread::sleep(Duration::from_millis(120));
-        let hh = ScreenShareHandle::spawn(
-            host_cfg,
-            Arc::clone(&host_sink) as Arc<dyn ScreenShareHost>,
-        );
+        let hh =
+            ScreenShareHandle::spawn(host_cfg, Arc::clone(&host_sink) as Arc<dyn ScreenShareHost>);
         host_sink.bind_handle(hh.clone());
         (hh, vh)
     };
@@ -3251,12 +3321,17 @@ fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
         .with_high_entropy_synthetic(cfg.high_entropy_synthetic)
         .with_code_scroll_hold(cfg.workload == CODE_SCROLL_HOLD_WORKLOAD);
     #[cfg(feature = "gpu-bench")]
-    let sink = if cfg.wants_gpu_readback() { sink.with_gpu(&rt) } else { sink };
+    let sink = if cfg.wants_gpu_readback() {
+        sink.with_gpu(&rt)
+    } else {
+        sink
+    };
     let sink = Arc::new(sink);
 
     let _rt_guard = rt.enter();
-    let (transport, advert) = PinnedViewerTransport::bind_for_direction(cfg.pinned_bind_ip(), direction)
-        .map_err(|e| format!("bind pinned viewer legs: {e}"))?;
+    let (transport, advert) =
+        PinnedViewerTransport::bind_for_direction(cfg.pinned_bind_ip(), direction)
+            .map_err(|e| format!("bind pinned viewer legs: {e}"))?;
     print_pinned_ready(
         "viewer",
         advert.control_node_id,
@@ -3374,10 +3449,8 @@ fn run_host_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
     };
 
     let sink = Arc::new(HeadlessSessionSink::new());
-    let handle = ScreenShareHandle::spawn(
-        session_cfg,
-        Arc::clone(&sink) as Arc<dyn ScreenShareHost>,
-    );
+    let handle =
+        ScreenShareHandle::spawn(session_cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
     sink.bind_handle(handle.clone());
 
     println!(
@@ -3468,10 +3541,8 @@ fn run_viewer_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
     }
 
     let sink = Arc::new(HeadlessSessionSink::new());
-    let handle = ScreenShareHandle::spawn(
-        session_cfg,
-        Arc::clone(&sink) as Arc<dyn ScreenShareHost>,
-    );
+    let handle =
+        ScreenShareHandle::spawn(session_cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
     sink.bind_handle(handle.clone());
 
     println!(
@@ -3535,8 +3606,13 @@ fn loopback_scorecard_failed(scorecard: &Scorecard) -> bool {
         .hover_oracle
         .as_ref()
         .is_some_and(|h| !h.passes_gate || h.wrong_matches > 0);
-    scorecard.telemetry_gap || scorecard.stuck_keys > 0 || hover_failed
-        || scorecard.static_visual.as_ref().is_some_and(|v| !v.lan_gate())
+    scorecard.telemetry_gap
+        || scorecard.stuck_keys > 0
+        || hover_failed
+        || scorecard
+            .static_visual
+            .as_ref()
+            .is_some_and(|v| !v.lan_gate())
 }
 
 /// CLI entrypoint for `plugged-in-bench session-e2e`.
@@ -3610,8 +3686,18 @@ mod tests {
 
     #[test]
     fn pixel_hover_is_limited_to_real_decode_on_pinned_synthetic_loopback() {
-        let args = ["--role", "loopback", "--pinned", "--pixel-hover", "--workload", HOVER_WORKLOAD];
-        assert_eq!(SessionE2eConfig::parse(&to_args(&args)).is_ok(), cfg!(target_os = "linux"));
+        let args = [
+            "--role",
+            "loopback",
+            "--pinned",
+            "--pixel-hover",
+            "--workload",
+            HOVER_WORKLOAD,
+        ];
+        assert_eq!(
+            SessionE2eConfig::parse(&to_args(&args)).is_ok(),
+            cfg!(target_os = "linux")
+        );
         for extra in [
             &["--null-decoder"][..],
             &["--readback-mode", "off"],
@@ -3623,9 +3709,16 @@ mod tests {
             invalid.extend(to_args(extra));
             assert!(SessionE2eConfig::parse(&invalid).is_err());
         }
-        assert!(SessionE2eConfig::parse(&to_args(&[
-            "--role", "loopback", "--pixel-hover", "--workload", HOVER_WORKLOAD,
-        ])).is_err());
+        assert!(
+            SessionE2eConfig::parse(&to_args(&[
+                "--role",
+                "loopback",
+                "--pixel-hover",
+                "--workload",
+                HOVER_WORKLOAD,
+            ]))
+            .is_err()
+        );
     }
 
     #[test]
@@ -3653,9 +3746,15 @@ mod tests {
         assert_eq!(cfg.workload, "rapid_mouse_sweep");
         assert_eq!(cfg.duration_s, 3);
         assert!(cfg.null_decoder);
-        assert!(!cfg.pinned, "pinned custody is opt-in for backward compatibility");
+        assert!(
+            !cfg.pinned,
+            "pinned custody is opt-in for backward compatibility"
+        );
         assert_eq!(cfg.trace_out, Some(PathBuf::from("/tmp/test.trace.jsonl")));
-        assert_eq!(cfg.flight_out, Some(PathBuf::from("/tmp/test.flight.jsonl")));
+        assert_eq!(
+            cfg.flight_out,
+            Some(PathBuf::from("/tmp/test.flight.jsonl"))
+        );
         assert_eq!(
             cfg.scorecard_out,
             Some(PathBuf::from("/tmp/test.scorecard.json"))
@@ -3712,7 +3811,8 @@ mod tests {
             .is_err()
         );
         assert!(
-            SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--duration-s", "0"])).is_err()
+            SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--duration-s", "0"]))
+                .is_err()
         );
     }
 
@@ -3751,7 +3851,10 @@ mod tests {
         assert_eq!(host.transport.path_kind(), PathKind::Tailscale);
         assert_eq!(host.transport.network_path(), NetworkPath::TailscaleDirect);
         assert_eq!(host.binding_token.as_deref(), Some(tok));
-        assert_eq!(host.peer_media_addr, Some("100.64.0.2:41001".parse().expect("addr")));
+        assert_eq!(
+            host.peer_media_addr,
+            Some("100.64.0.2:41001".parse().expect("addr"))
+        );
 
         let viewer = SessionE2eConfig::parse(&to_args(&[
             "--role",
@@ -3777,8 +3880,14 @@ mod tests {
 
         // Pinned host without session material fails closed.
         assert!(
-            SessionE2eConfig::parse(&to_args(&["--role", "host", "--pinned", "--direction", "viewer-dials-host"]))
-                .is_err()
+            SessionE2eConfig::parse(&to_args(&[
+                "--role",
+                "host",
+                "--pinned",
+                "--direction",
+                "viewer-dials-host"
+            ]))
+            .is_err()
         );
         // HostDialsViewer host needs both viewer addrs.
         assert!(
@@ -3799,13 +3908,32 @@ mod tests {
             ]))
             .is_err()
         );
-        assert!(SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--binding-token", "ABC"])).is_err());
         assert!(
-            SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--peer-control-node-id", "zz"]))
+            SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--binding-token", "ABC"]))
                 .is_err()
         );
-        assert!(SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--readback-mode", "always"])).is_err());
-        assert!(SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--direction", "sideways"])).is_err());
+        assert!(
+            SessionE2eConfig::parse(&to_args(&[
+                "--role",
+                "loopback",
+                "--peer-control-node-id",
+                "zz"
+            ]))
+            .is_err()
+        );
+        assert!(
+            SessionE2eConfig::parse(&to_args(&[
+                "--role",
+                "loopback",
+                "--readback-mode",
+                "always"
+            ]))
+            .is_err()
+        );
+        assert!(
+            SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--direction", "sideways"]))
+                .is_err()
+        );
     }
 
     #[test]
@@ -3865,17 +3993,27 @@ mod tests {
             outcome.frames_received
         );
         assert_eq!(sc.stuck_keys, 0, "0 stuck keys after balanced key probe");
-        assert!(!sc.telemetry_gap, "unexpected TELEMETRY_GAP: {:?}", sc.gap_reasons);
+        assert!(
+            !sc.telemetry_gap,
+            "unexpected TELEMETRY_GAP: {:?}",
+            sc.gap_reasons
+        );
         let hover = sc.hover_oracle.as_ref().expect("hover oracle report");
         assert_eq!(hover.wrong_matches, 0, "{hover:?}");
         assert!(hover.stimuli_sent >= 5, "{hover:?}");
         assert!(hover.matched >= 1, "{hover:?}");
         assert_eq!(sc.network_path, NetworkPath::DirectLan);
         assert!(sc.handshake_ms.is_some(), "viewer SessionMeta handshake_ms");
-        let env = sc.env_state.as_ref().expect("env_state from SessionMeta tags");
+        let env = sc
+            .env_state
+            .as_ref()
+            .expect("env_state from SessionMeta tags");
         assert!(env.foreground);
         assert_eq!(env.readback_mode, ReadbackMode::FinalFrameOnly);
-        assert!(outcome.host_injected_inputs >= 1, "host injected pinned PIIN input");
+        assert!(
+            outcome.host_injected_inputs >= 1,
+            "host injected pinned PIIN input"
+        );
     }
 
     #[test]
@@ -3897,8 +4035,9 @@ mod tests {
         assert_eq!(base.bulk_yield_mode(), BulkYieldMode::Enabled);
         assert!(base.bulk_workload_config().is_none());
 
-        let zero = SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-paste-mib", "0"]))
-            .expect("0 MiB");
+        let zero =
+            SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-paste-mib", "0"]))
+                .expect("0 MiB");
         assert_eq!(zero.bulk_target_bytes(), 0);
 
         let max = SessionE2eConfig::parse(&to_args(&[
@@ -3916,23 +4055,34 @@ mod tests {
         assert_eq!(max.bulk_yield_mode(), BulkYieldMode::Disabled);
         assert_eq!(
             max.bulk_workload_config(),
-            Some(PinnedBulkWorkloadConfig::new(33_554_432, BulkYieldMode::Disabled))
+            Some(PinnedBulkWorkloadConfig::new(
+                33_554_432,
+                BulkYieldMode::Disabled
+            ))
         );
 
-        let on = SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-yielding", "on"]))
-            .expect("yielding on");
+        let on =
+            SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-yielding", "on"]))
+                .expect("yielding on");
         assert_eq!(on.bulk_yield_mode(), BulkYieldMode::Enabled);
 
-        let too_big = SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-paste-mib", "33"]))
-            .expect_err("33 MiB exceeds the cap");
+        let too_big =
+            SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-paste-mib", "33"]))
+                .expect_err("33 MiB exceeds the cap");
         assert!(too_big.contains("32 MiB"), "{too_big}");
-        for bad in [["--bulk-paste-mib", "-1"], ["--bulk-paste-mib", "lots"], ["--bulk-yielding", "maybe"]] {
+        for bad in [
+            ["--bulk-paste-mib", "-1"],
+            ["--bulk-paste-mib", "lots"],
+            ["--bulk-yielding", "maybe"],
+        ] {
             assert!(
                 SessionE2eConfig::parse(&to_args(&["--role", "loopback", bad[0], bad[1]])).is_err(),
                 "{bad:?} must be rejected"
             );
         }
-        assert!(SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-yielding"])).is_err());
+        assert!(
+            SessionE2eConfig::parse(&to_args(&["--role", "loopback", "--bulk-yielding"])).is_err()
+        );
     }
 
     #[test]
@@ -3997,7 +4147,11 @@ mod tests {
         assert!(hover.stimuli_sent >= 5, "{hover:?}");
         assert_eq!(hover.wrong_matches, 0, "{hover:?}");
         assert_eq!(sc.stuck_keys, 0);
-        assert!(!sc.telemetry_gap, "unexpected TELEMETRY_GAP: {:?}", sc.gap_reasons);
+        assert!(
+            !sc.telemetry_gap,
+            "unexpected TELEMETRY_GAP: {:?}",
+            sc.gap_reasons
+        );
         let bt = sc.bulk_transfer.clone().expect("bulk_transfer present");
         assert_eq!(bt.bulk_target_bytes, TARGET, "{bt:?}");
         assert_eq!(bt.bulk_bytes_completed, TARGET, "{bt:?}");
@@ -4028,13 +4182,25 @@ mod tests {
 
         // Not requested yet: nothing stashed.
         sink.on_video_frame(&frame, false);
-        assert!(sink.golden_stash.lock().expect("stash").final_frame.is_none());
+        assert!(
+            sink.golden_stash
+                .lock()
+                .expect("stash")
+                .final_frame
+                .is_none()
+        );
 
         sink.capture_golden_now.store(true, Ordering::Release);
         sink.on_video_frame(&frame, false);
         // Held immediately (final-frame wait returns), but nothing scored on the decode path.
         assert!(sink.golden_captured.load(Ordering::Acquire));
-        assert!(sink.golden_stash.lock().expect("stash").final_frame.is_some());
+        assert!(
+            sink.golden_stash
+                .lock()
+                .expect("stash")
+                .final_frame
+                .is_some()
+        );
         assert!(sink.visual_score().is_none());
         assert_eq!(sink.readback_overhead_us.load(Ordering::Relaxed), 0);
 
@@ -4057,7 +4223,13 @@ mod tests {
         assert!(score.barcode_ok, "{score:?}");
         assert!(sink.readback_overhead_us.load(Ordering::Relaxed) > 0);
         assert!(sink.readback_error.lock().expect("err").is_none());
-        assert!(sink.golden_stash.lock().expect("stash").final_frame.is_none());
+        assert!(
+            sink.golden_stash
+                .lock()
+                .expect("stash")
+                .final_frame
+                .is_none()
+        );
 
         // Finalize is idempotent once drained.
         sink.finalize_goldens();
@@ -4072,13 +4244,20 @@ mod tests {
         for _ in 0..periods * GOLDEN_PERIOD_FRAMES {
             sink.on_video_frame(&frame, false);
         }
-        assert!(sink.visual_score().is_none(), "no scoring on the decode path");
+        assert!(
+            sink.visual_score().is_none(),
+            "no scoring on the decode path"
+        );
         assert_eq!(sink.readback_overhead_us.load(Ordering::Relaxed), 0);
         assert!(!sink.golden_captured.load(Ordering::Acquire));
         {
             let stash = sink.golden_stash.lock().expect("stash");
             assert!(!stash.periodic.is_empty());
-            assert!(stash.periodic.len() <= MAX_PERIODIC_GOLDEN_STASH, "{}", stash.periodic.len());
+            assert!(
+                stash.periodic.len() <= MAX_PERIODIC_GOLDEN_STASH,
+                "{}",
+                stash.periodic.len()
+            );
             // 40 periods at cap 8 -> stride 8: periods 8, 16, 24, 32, 40.
             assert_eq!(stash.periodic_stride, 8);
             assert_eq!(stash.periodic.len(), 5);
@@ -4098,19 +4277,34 @@ mod tests {
     #[test]
     fn periodic_score_preserves_failures_even_when_psnr_improves() {
         let good = StaticVisualScore {
-            psnr_db: 38.0, ssim: 0.97, barcode_ok: true, passes_lan_gate: true,
+            psnr_db: 38.0,
+            ssim: 0.97,
+            barcode_ok: true,
+            passes_lan_gate: true,
             ..Default::default()
         };
         for bad in [
-            StaticVisualScore { psnr_db: 42., ssim: 0.96, ..good.clone() },
-            StaticVisualScore { psnr_db: 41., barcode_ok: false, ..good.clone() },
-            StaticVisualScore { psnr_db: 37.99999, ..good.clone() },
+            StaticVisualScore {
+                psnr_db: 42.,
+                ssim: 0.96,
+                ..good.clone()
+            },
+            StaticVisualScore {
+                psnr_db: 41.,
+                barcode_ok: false,
+                ..good.clone()
+            },
+            StaticVisualScore {
+                psnr_db: 37.99999,
+                ..good.clone()
+            },
         ] {
             let merged = good.worst_with(&bad);
             assert_eq!(merged, bad.worst_with(&good));
             assert!(!merged.passes_lan_gate);
             assert!(loopback_scorecard_failed(&Scorecard {
-                static_visual: Some(merged), ..Default::default()
+                static_visual: Some(merged),
+                ..Default::default()
             }));
         }
         assert!(good.worst_with(&good).passes_lan_gate);

@@ -60,6 +60,15 @@ macro_rules! dispatch {
 }
 
 impl LegSession {
+    pub fn close_with_reason(&self, code: u32, reason: &[u8]) {
+        dispatch!(self, s => s.close_with_reason(code, reason));
+    }
+
+    #[must_use]
+    pub fn close_disposition(&self) -> plugged_in_transport::SessionCloseDisposition {
+        dispatch!(self, s => s.close_disposition())
+    }
+
     /// Wrap `transport` with the process-global stress controller.
     #[must_use]
     pub fn new(transport: LegTransport) -> Self {

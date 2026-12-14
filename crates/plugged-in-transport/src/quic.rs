@@ -11,7 +11,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use plugged_in_platform::{BufferProfile, GrantedBuffers, TrafficClass, apply_udp_qos, tune_udp_buffers};
+use plugged_in_platform::{
+    BufferProfile, GrantedBuffers, TrafficClass, apply_udp_qos, tune_udp_buffers,
+};
 use plugged_in_protocol::{
     ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, NetworkPath, PinScheme,
 };
@@ -21,7 +23,6 @@ use quinn::{
     AckFrequencyConfig, ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig,
     RecvStream, SendStream, ServerConfig, TransportConfig, VarInt,
 };
-use socket2::{Domain, Protocol, Socket, Type};
 use rustls::client::AlwaysResolvesClientRawPublicKeys;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
@@ -29,6 +30,7 @@ use rustls::server::AlwaysResolvesServerRawPublicKeys;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use sha2::{Digest, Sha256};
+use socket2::{Domain, Protocol, Socket, Type};
 use thiserror::Error;
 
 use crate::bulk::{
@@ -37,11 +39,11 @@ use crate::bulk::{
 use crate::identity::{DeviceIdentity, is_valid_ml_dsa_65_spki_der};
 // Linked only to feature-unify `__rustls-post-quantum-test` onto quinn's `quinn-proto`
 // (exposes `HandshakeData::negotiated_key_exchange_group`; see Cargo.toml).
-use quinn_proto as _;
 use crate::traits::{
     TransportEndpoint, TransportIncoming, TransportPathStats, TransportSession, TransportStats,
     TransportUdpStats,
 };
+use quinn_proto as _;
 
 const ALPN_PLUGGED_IN: &[u8] = b"plugged-in/1";
 
@@ -355,7 +357,9 @@ pub enum TransportError {
     Connection(ConnectionFailure),
     #[error("QUIC datagram send error: {0}")]
     Datagram(DatagramSendFailure),
-    #[error("datagram payload ({attempted} bytes) exceeds peer max_datagram_size ({max_allowed:?})")]
+    #[error(
+        "datagram payload ({attempted} bytes) exceeds peer max_datagram_size ({max_allowed:?})"
+    )]
     OversizedDatagram {
         attempted: usize,
         max_allowed: Option<usize>,
@@ -943,12 +947,9 @@ fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
 #[must_use]
 pub fn normalize_target_for_socket(addr: SocketAddr, family: SocketAddressFamily) -> SocketAddr {
     match (family, addr) {
-        (SocketAddressFamily::DualStack, SocketAddr::V4(v4)) => SocketAddr::V6(SocketAddrV6::new(
-            v4.ip().to_ipv6_mapped(),
-            v4.port(),
-            0,
-            0,
-        )),
+        (SocketAddressFamily::DualStack, SocketAddr::V4(v4)) => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
         (SocketAddressFamily::Ipv4Only, SocketAddr::V6(_)) => canonical_socket_addr(addr),
         _ => addr,
     }
@@ -1092,12 +1093,12 @@ impl Future for IncomingPeerFuture {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match &mut self.state {
-            IncomingPeerFutureState::Refused => Poll::Ready(Err(TransportError::Connection(
-                ConnectionFailure::new(
+            IncomingPeerFutureState::Refused => {
+                Poll::Ready(Err(TransportError::Connection(ConnectionFailure::new(
                     "incoming QUIC handshake refused: listener pin not yet armed",
                     false,
-                ),
-            ))),
+                ))))
+            }
             IncomingPeerFutureState::Connecting {
                 connecting,
                 server_path,
@@ -1371,12 +1372,7 @@ impl QuicPeer {
             bind_udp_socket(bind_addr, traffic_class, buffer_profile)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TransportError::Config("no async runtime found".into()))?;
-        let endpoint = Endpoint::new(
-            EndpointConfig::default(),
-            server_cfg,
-            std_sock,
-            runtime,
-        )?;
+        let endpoint = Endpoint::new(EndpointConfig::default(), server_cfg, std_sock, runtime)?;
         let actual_addr = endpoint.local_addr()?;
 
         let unpinned = |path, role| {
@@ -1666,13 +1662,8 @@ impl QuicPeer {
         pin_scheme: PinScheme,
         expected_peer: NodeId,
     ) -> Result<PeerSession, TransportError> {
-        let cfg = Self::make_client_config(
-            path,
-            role,
-            pin_scheme,
-            Some(expected_peer),
-            &self.identity,
-        )?;
+        let cfg =
+            Self::make_client_config(path, role, pin_scheme, Some(expected_peer), &self.identity)?;
         let addr = normalize_target_for_socket(addr, self.socket_family);
         let connecting = self
             .endpoint
@@ -1783,6 +1774,26 @@ pub struct PeerSession {
 }
 
 impl PeerSession {
+    pub fn close_with_reason(&self, code: u32, reason: &[u8]) {
+        self.conn.close(code.into(), reason);
+    }
+
+    #[must_use]
+    pub fn close_disposition(&self) -> crate::SessionCloseDisposition {
+        use crate::SessionCloseDisposition as D;
+        use quinn::ConnectionError as E;
+        match self.conn.close_reason() {
+            None => D::Open,
+            Some(E::LocallyClosed) => D::LocalClose,
+            Some(E::ApplicationClosed(close)) => {
+                D::from_application_code(close.error_code.into_inner())
+            }
+            Some(E::TimedOut) => D::IdleTimeout,
+            Some(E::Reset) => D::Reset,
+            Some(err) => D::TransportLost(err.to_string()),
+        }
+    }
+
     fn from_connection(conn: Connection, network_path: NetworkPath) -> Self {
         Self {
             conn,
@@ -2000,7 +2011,9 @@ impl PeerSession {
             .write_all(&payload)
             .await
             .map_err(TransportError::from_write_error)?;
-        stream.finish().map_err(|e| TransportError::Config(e.to_string()))?;
+        stream
+            .finish()
+            .map_err(|e| TransportError::Config(e.to_string()))?;
         Ok(())
     }
 
@@ -2237,7 +2250,7 @@ impl PeerSession {
     }
 
     pub fn close(&self) {
-        self.conn.close(0u32.into(), b"bye");
+        self.close_with_reason(crate::APP_CLOSE_NORMAL, b"bye");
     }
 
     /// Resolves as soon as the underlying QUIC connection closes (graceful close or idle timeout).
@@ -2760,13 +2773,10 @@ mod tests {
         match impostor_res {
             Err(TransportError::Connection(_)) => {}
             Ok(sess) => {
-                let io_err = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    sess.recv_raw_datagram(),
-                )
-                .await
-                .expect("impostor session must be closed promptly by server alert")
-                .expect_err("impostor recv must fail after TLS client-cert rejection");
+                let io_err = tokio::time::timeout(Duration::from_secs(2), sess.recv_raw_datagram())
+                    .await
+                    .expect("impostor session must be closed promptly by server alert")
+                    .expect_err("impostor recv must fail after TLS client-cert rejection");
                 assert!(
                     matches!(io_err, TransportError::Connection(_)),
                     "expected Connection error on impostor session, got: {io_err:?}"
@@ -3266,13 +3276,10 @@ mod tests {
         match impostor_res {
             Err(TransportError::Connection(_)) => {}
             Ok(sess) => {
-                let io_err = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    sess.recv_raw_datagram(),
-                )
-                .await
-                .expect("impostor session must be closed promptly by server alert")
-                .expect_err("impostor recv must fail after TLS client-cert rejection");
+                let io_err = tokio::time::timeout(Duration::from_secs(2), sess.recv_raw_datagram())
+                    .await
+                    .expect("impostor session must be closed promptly by server alert")
+                    .expect_err("impostor recv must fail after TLS client-cert rejection");
                 assert!(
                     matches!(io_err, TransportError::Connection(_)),
                     "expected Connection error on impostor session, got: {io_err:?}"
@@ -3486,7 +3493,11 @@ mod tests {
             Some(rustls::NamedGroup::X25519MLKEM768),
             "server must negotiate hybrid PQ X25519MLKEM768"
         );
-        assert_eq!(srv_peer, Some(client_id), "server sees client's ML-DSA-65 SPKI NodeId");
+        assert_eq!(
+            srv_peer,
+            Some(client_id),
+            "server sees client's ML-DSA-65 SPKI NodeId"
+        );
         assert_eq!(srv_ev, ping);
         client.close();
 
@@ -3507,11 +3518,9 @@ mod tests {
             Some(server_identity.node_id()),
         )
         .unwrap();
-        let mut c = rustls::ClientConnection::new(
-            Arc::new(client_tls),
-            ServerName::try_from(SNI).unwrap(),
-        )
-        .unwrap();
+        let mut c =
+            rustls::ClientConnection::new(Arc::new(client_tls), ServerName::try_from(SNI).unwrap())
+                .unwrap();
         let mut s = rustls::ServerConnection::new(Arc::new(server_tls)).unwrap();
         drive_tls(&mut c, &mut s).expect("in-memory RPK handshake");
         for (side, group, version, certs) in [
@@ -3528,11 +3537,23 @@ mod tests {
                 s.peer_certificates().map(<[_]>::to_vec),
             ),
         ] {
-            assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768), "{side} kex");
-            assert_eq!(version, Some(rustls::ProtocolVersion::TLSv1_3), "{side} version");
+            assert_eq!(
+                group,
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                "{side} kex"
+            );
+            assert_eq!(
+                version,
+                Some(rustls::ProtocolVersion::TLSv1_3),
+                "{side} version"
+            );
             let certs = certs.expect("peer RPK present");
             assert_eq!(certs.len(), 1, "{side}: RPK carries exactly one SPKI");
-            assert_eq!(certs[0].as_ref().len(), 1974, "{side}: ML-DSA-65 SPKI length");
+            assert_eq!(
+                certs[0].as_ref().len(),
+                1974,
+                "{side}: ML-DSA-65 SPKI length"
+            );
         }
         assert_eq!(
             NodeId::from_spki_der(c.peer_certificates().unwrap()[0].as_ref()),
@@ -3597,7 +3618,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(results, [false, false, true], "server sees two failed + one good handshake");
+        assert_eq!(
+            results,
+            [false, false, true],
+            "server sees two failed + one good handshake"
+        );
         client.close();
 
         // (b) Late-armed cert-v1: covered end-to-end by
@@ -3606,13 +3631,15 @@ mod tests {
         // (c) Real rustls handshake: standard X.509 (non-RPK) client vs production server config.
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server_identity = DeviceIdentity::generate_ml_dsa_65().unwrap();
-        let server_tls = build_server_tls_config(&server_identity, ClientPinPolicy::AnyRpk).unwrap();
-        let mut x509_client_tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(X509OnlyVerifier(Arc::clone(&provider))))
-            .with_no_client_auth();
+        let server_tls =
+            build_server_tls_config(&server_identity, ClientPinPolicy::AnyRpk).unwrap();
+        let mut x509_client_tls =
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(X509OnlyVerifier(Arc::clone(&provider))))
+                .with_no_client_auth();
         x509_client_tls.alpn_protocols = vec![ALPN_PLUGGED_IN.to_vec()];
         let mut c = rustls::ClientConnection::new(
             Arc::new(x509_client_tls),
@@ -3661,7 +3688,11 @@ mod tests {
             pin_scheme: PinScheme::SpkiDerSha256V2,
             expected_peer: Some(other.node_id()),
         };
-        assert!(sv_other.verify_server_cert(&spki, &[], &name, &[], now).is_err());
+        assert!(
+            sv_other
+                .verify_server_cert(&spki, &[], &name, &[], now)
+                .is_err()
+        );
         let sv_v1 = PeerCertVerifier {
             provider: Arc::clone(&provider),
             pin_scheme: PinScheme::CertDerSha256V1,
@@ -3678,7 +3709,10 @@ mod tests {
         };
         assert!(cv_any.requires_raw_public_keys());
         assert!(cv_any.client_auth_mandatory() && cv_any.offer_client_auth());
-        assert_eq!(cv_any.supported_verify_schemes(), [SignatureScheme::ML_DSA_65]);
+        assert_eq!(
+            cv_any.supported_verify_schemes(),
+            [SignatureScheme::ML_DSA_65]
+        );
         assert!(cv_any.verify_client_cert(&spki, &[], now).is_ok());
         for bad in [&x509, &wrong_oid] {
             assert!(cv_any.verify_client_cert(bad, &[], now).is_err());
@@ -3728,7 +3762,10 @@ mod tests {
         let other_spki = CertificateDer::from(other.spki_der().to_vec());
         assert!(sv.verify_tls13_signature(msg, &spki, &good).is_ok());
         assert!(cv_any.verify_tls13_signature(msg, &spki, &good).is_ok());
-        assert!(sv.verify_tls13_signature(b"tampered", &spki, &good).is_err());
+        assert!(
+            sv.verify_tls13_signature(b"tampered", &spki, &good)
+                .is_err()
+        );
         assert!(sv.verify_tls13_signature(msg, &other_spki, &good).is_err());
         assert!(sv.verify_tls13_signature(msg, &x509, &good).is_err());
         for v in [
@@ -3838,7 +3875,11 @@ mod tests {
 
         let hello = raw_tls12_client_hello();
         assert_eq!(&hello[..3], &[0x16, 0x03, 0x01]);
-        assert_eq!(&hello[9..11], &[0x03, 0x03], "ClientHello.client_version = TLS 1.2");
+        assert_eq!(
+            &hello[9..11],
+            &[0x03, 0x03],
+            "ClientHello.client_version = TLS 1.2"
+        );
         assert_eq!(server.read_tls(&mut hello.as_slice()).unwrap(), hello.len());
         let err = server
             .process_new_packets()
@@ -3852,7 +3893,11 @@ mod tests {
         while server.wants_write() {
             server.write_tls(&mut out).unwrap();
         }
-        assert_eq!(out.first(), Some(&0x15), "fatal alert record expected, got {out:02x?}");
+        assert_eq!(
+            out.first(),
+            Some(&0x15),
+            "fatal alert record expected, got {out:02x?}"
+        );
         assert!(server.protocol_version().is_none() || !server.is_handshaking());
     }
 
@@ -3969,7 +4014,8 @@ mod tests {
         let server_id = server.node_id();
 
         // Production configs: 0-RTT is off on both sides.
-        let server_tls = build_server_tls_config(&server.identity, ClientPinPolicy::AnyRpk).unwrap();
+        let server_tls =
+            build_server_tls_config(&server.identity, ClientPinPolicy::AnyRpk).unwrap();
         assert_eq!(server_tls.max_early_data_size, 0);
         let client_tls = build_client_tls_config(
             &client.identity,
@@ -4020,7 +4066,10 @@ mod tests {
                 }));
             tls.enable_early_data = rogue_client_early_data;
             let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-            cfg.transport_config(build_transport_config(PathKind::DirectLan, SessionRole::Input));
+            cfg.transport_config(build_transport_config(
+                PathKind::DirectLan,
+                SessionRole::Input,
+            ));
 
             // 1st connection: full 1-RTT handshake, then wait for the NewSessionTicket.
             let conn1 = client
@@ -4190,7 +4239,10 @@ mod tests {
                 pinned_server_id,
             )
             .await;
-        assert!(stale.is_err(), "stale epoch-1 pin must fail closed after rotation");
+        assert!(
+            stale.is_err(),
+            "stale epoch-1 pin must fail closed after rotation"
+        );
         let fresh = client
             .connect_pinned_with_role(addr2, PathKind::DirectLan, SessionRole::Input, rotated_id)
             .await
@@ -4219,7 +4271,10 @@ mod tests {
     }
 
     /// Spawn an echo server that echoes every input datagram on up to `sessions` connections.
-    fn spawn_echo_server(server: QuicPeer, sessions: usize) -> tokio::task::JoinHandle<Vec<SocketAddr>> {
+    fn spawn_echo_server(
+        server: QuicPeer,
+        sessions: usize,
+    ) -> tokio::task::JoinHandle<Vec<SocketAddr>> {
         tokio::spawn(async move {
             let mut remotes = Vec::new();
             for _ in 0..sessions {
@@ -4276,11 +4331,26 @@ mod tests {
         let mapped: SocketAddr = "[::ffff:127.0.0.1]:4433".parse().unwrap();
         let v6: SocketAddr = "[fd00::1]:4433".parse().unwrap();
 
-        assert_eq!(normalize_target_for_socket(v4, SocketAddressFamily::DualStack), mapped);
-        assert_eq!(normalize_target_for_socket(v6, SocketAddressFamily::DualStack), v6);
-        assert_eq!(normalize_target_for_socket(mapped, SocketAddressFamily::Ipv4Only), v4);
-        assert_eq!(normalize_target_for_socket(v4, SocketAddressFamily::Ipv4Only), v4);
-        assert_eq!(normalize_target_for_socket(v6, SocketAddressFamily::Ipv6Only), v6);
+        assert_eq!(
+            normalize_target_for_socket(v4, SocketAddressFamily::DualStack),
+            mapped
+        );
+        assert_eq!(
+            normalize_target_for_socket(v6, SocketAddressFamily::DualStack),
+            v6
+        );
+        assert_eq!(
+            normalize_target_for_socket(mapped, SocketAddressFamily::Ipv4Only),
+            v4
+        );
+        assert_eq!(
+            normalize_target_for_socket(v4, SocketAddressFamily::Ipv4Only),
+            v4
+        );
+        assert_eq!(
+            normalize_target_for_socket(v6, SocketAddressFamily::Ipv6Only),
+            v6
+        );
         assert_eq!(canonical_socket_addr(mapped), v4);
         assert_eq!(canonical_socket_addr(v6), v6);
     }
@@ -4359,7 +4429,10 @@ mod tests {
         // An IPv4-mapped target is unmapped for the IPv4-only socket instead of failing.
         let mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), port);
         let session = client.connect(mapped, PathKind::DirectLan).await.unwrap();
-        assert_eq!(session.remote_addr(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        assert_eq!(
+            session.remote_addr(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+        );
         echo_round_trip(&session, 1).await;
         session.close();
         client.close();
@@ -4379,19 +4452,27 @@ mod tests {
         let ds_port = ds_server.local_addr().unwrap().port();
         let ds_echo = spawn_echo_server(ds_server, 2);
 
-        let v4_client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let v4_client =
+            QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
         let v4_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ds_port);
-        let v4_session = v4_client.connect(v4_target, PathKind::DirectLan).await.unwrap();
+        let v4_session = v4_client
+            .connect(v4_target, PathKind::DirectLan)
+            .await
+            .unwrap();
         echo_round_trip(&v4_session, 1).await;
 
         let v6_client = QuicPeer::bind("[::1]:0".parse().unwrap(), PathKind::DirectLan).unwrap();
         let v6_target = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), ds_port);
-        let v6_session = v6_client.connect(v6_target, PathKind::DirectLan).await.unwrap();
+        let v6_session = v6_client
+            .connect(v6_target, PathKind::DirectLan)
+            .await
+            .unwrap();
         echo_round_trip(&v6_session, 2).await;
 
         // 2. A dual-stack `[::]` dialer reaches an IPv4-only and an IPv6-only listener, passing
         //    plain `SocketAddr::V4` targets straight through `connect`.
-        let v4_server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let v4_server =
+            QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
         let v4_server_addr = v4_server.local_addr().unwrap();
         let v4_echo = spawn_echo_server(v4_server, 1);
         let v6_server = QuicPeer::bind("[::1]:0".parse().unwrap(), PathKind::DirectLan).unwrap();
@@ -4400,10 +4481,20 @@ mod tests {
 
         let ds_client = QuicPeer::bind("[::]:0".parse().unwrap(), PathKind::DirectLan).unwrap();
         assert_eq!(ds_client.socket_family(), SocketAddressFamily::DualStack);
-        let to_v4 = ds_client.connect(v4_server_addr, PathKind::DirectLan).await.unwrap();
-        assert_eq!(to_v4.remote_addr(), v4_server_addr, "IPv4 peer reported canonically");
+        let to_v4 = ds_client
+            .connect(v4_server_addr, PathKind::DirectLan)
+            .await
+            .unwrap();
+        assert_eq!(
+            to_v4.remote_addr(),
+            v4_server_addr,
+            "IPv4 peer reported canonically"
+        );
         assert_eq!(to_v4.network_path(), NetworkPath::DirectLan);
-        let to_v6 = ds_client.connect(v6_server_addr, PathKind::DirectLan).await.unwrap();
+        let to_v6 = ds_client
+            .connect(v6_server_addr, PathKind::DirectLan)
+            .await
+            .unwrap();
         assert_eq!(to_v6.remote_addr(), v6_server_addr);
         echo_round_trip(&to_v4, 3).await;
         echo_round_trip(&to_v6, 4).await;
@@ -4448,16 +4539,27 @@ mod tests {
             let incoming = server.accept_incoming().await.unwrap();
             let incoming_remote = incoming.remote_addr();
             let session = incoming.await.unwrap();
-            (incoming_remote, session.remote_addr(), session.network_path(), server)
+            (
+                incoming_remote,
+                session.remote_addr(),
+                session.network_path(),
+                server,
+            )
         });
         let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
         let client_addr = client.local_addr().unwrap();
         let session = client
-            .connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port), PathKind::DirectLan)
+            .connect(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                PathKind::DirectLan,
+            )
             .await
             .unwrap();
         let (incoming_remote, session_remote, path, server) =
-            tokio::time::timeout(Duration::from_secs(3), accept).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(3), accept)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(incoming_remote, client_addr);
         assert_eq!(session_remote, client_addr);
         assert_eq!(path, NetworkPath::DirectLan);
@@ -4477,7 +4579,11 @@ mod tests {
         assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         assert_eq!(peer.socket_family(), SocketAddressFamily::Ipv4Only);
         peer.rebind_and_flush().await.unwrap();
-        assert_eq!(peer.local_addr().unwrap(), addr, "port preserved on the wildcard");
+        assert_eq!(
+            peer.local_addr().unwrap(),
+            addr,
+            "port preserved on the wildcard"
+        );
         peer.close();
 
         if ipv6_loopback_available() {

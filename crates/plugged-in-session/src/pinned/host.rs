@@ -1,13 +1,15 @@
 //! Dual-channel (`VO` control + `VI` media) mutually-pinned host streamer.
 
 use std::fmt;
-use std::net::IpAddr;
+
 use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering,
 };
 use std::time::{Duration, Instant};
 
+use crate::session_recovery::{cancelled, close_pair, replace_pair};
+use crate::{LegFailureKind, SessionRecoverySupervisor};
 use bytes::Bytes;
 use plugged_in_media::{EncodedFrame, ReceiverVideoCapability, now_monotonic_us};
 use plugged_in_platform::{
@@ -19,8 +21,9 @@ use plugged_in_protocol::{
     CarrierTier, CursorOwner, CursorOwnershipDecision, ReceiverKeyState, ScreenPermission,
 };
 use plugged_in_transport::{
-    BulkPressureFeed, BulkTransferStats, BulkYieldMode, BulkYieldPolicy, NetworkPath,
-    PerPathBulkYielder, QuicPeer, RebindCoordinator, RebindEvent, TransportSession,
+    APP_CLOSE_NORMAL, APP_CLOSE_REVOKED, APP_CLOSE_SUPERSEDED, APP_CLOSE_SYSTEM_SLEEP,
+    APP_CLOSE_USER_STOP, BulkPressureFeed, BulkTransferStats, BulkYieldMode, BulkYieldPolicy,
+    NetworkPath, PerPathBulkYielder, QuicPeer, RebindCoordinator, RebindEvent, TransportSession,
 };
 
 use super::encoder::run_pinned_blocking_encoder;
@@ -60,6 +63,8 @@ pub struct PinnedHostStats {
     /// Count of viewer control/feedback datagrams (`VACK`, `CLKP`, `SYNC`, `RDY0`, `PIIN`, `PIKS`)
     /// received on the `VO` control session.
     pub control_packets_rx: AtomicU64,
+    /// Last pair whose own stream generation received a first-picture VACK.
+    pub confirmed_pair_generation: AtomicU64,
     /// Frames whose remaining slices were aborted because the live media path
     /// `max_datagram_size()` shrank mid-frame (`TransportError::OversizedDatagram`).
     pub oversized_datagram_drops: AtomicU64,
@@ -392,6 +397,7 @@ impl VtDataRateLimitsMode {
 /// Configuration for [`run_pinned_host_streamer`] operating over two already-bound
 /// mutually-pinned sessions: `control_session` (`VO`) and `media_session` (`VI`).
 pub struct PinnedHostConfig {
+    pub recovery: Option<crate::SessionRecoveryConfig>,
     /// `VO` control/input leg (`SessionRole::Input`): `VCFG`, `CLKP`/`CLKR`, `SYNC`, `RDY0`,
     /// `VACK`, `PICR`, and `PIIN` (only when `permissions == Interactive`).
     pub control_session: LegSession,
@@ -465,6 +471,19 @@ pub struct PinnedHostConfig {
 }
 
 impl PinnedHostConfig {
+    /// Headless test source. Exercise the normal sender, feedback and input
+    /// readers with synthetic encoded pictures without a GPU or a seat lease.
+    #[doc(hidden)]
+    pub async fn run_synthetic_frames(
+        self,
+        frames: std::sync::mpsc::Receiver<EncodedFrame>,
+    ) -> Result<(), String> {
+        if self.source != HostSourceMode::Synthetic || !self.use_noop_injector {
+            return Err("synthetic frames require a synthetic source and no OS injector".into());
+        }
+        run_streamer(self, None, None, None, Some(frames)).await
+    }
+
     /// Linux benchmark hook. The caller supplies synthetic NV12 pixels for each frame and
     /// may observe accepted input through a custom in-memory injector.
     #[cfg(target_os = "linux")]
@@ -489,7 +508,7 @@ impl PinnedHostConfig {
         {
             return Err("benchmark requires synthetic source and no OS injection".into());
         }
-        run_streamer(self, None, Some(Box::new(render)), audio).await
+        run_streamer(self, None, Some(Box::new(render)), audio, None).await
     }
 
     /// Rebind the session endpoints (debounced ~75 ms) on network changes from `network`.
@@ -782,6 +801,11 @@ fn record_pinned_frame_host(
                 .with_stage(telemetry::host_stages::QUIC_SLICE_TX, quic_tx_us),
         );
     }
+}
+
+struct ReleasedInjector {
+    lease: Option<SeatLease>,
+    backend: Box<dyn InputInjector>,
 }
 
 fn build_pinned_input_guard(
@@ -1941,7 +1965,7 @@ pub async fn run_pinned_host_streamer_prestarted(
     cfg: PinnedHostConfig,
     prestarted_capture: Option<PrestartedMonitorCapture>,
 ) -> Result<(), String> {
-    run_streamer(cfg, prestarted_capture, None, None).await
+    run_streamer(cfg, prestarted_capture, None, None, None).await
 }
 
 /// Run one pinned host with a separate, single-use grant for an externally
@@ -1950,7 +1974,7 @@ pub async fn run_pinned_host_with_audio(
     cfg: PinnedHostConfig,
     grant: AudioGrant,
 ) -> Result<(), String> {
-    run_streamer(cfg, None, None, Some(grant)).await
+    run_streamer(cfg, None, None, Some(grant), None).await
 }
 
 /// Run a seat session. The seat alone owns the optional local sound grant.
@@ -1959,7 +1983,7 @@ pub async fn run_desktop_host(
     prestarted: Option<PrestartedMonitorCapture>,
     grant: Option<AudioGrant>,
 ) -> Result<(), String> {
-    run_streamer(cfg, prestarted, None, grant).await
+    run_streamer(cfg, prestarted, None, grant, None).await
 }
 
 pub(super) type SyntheticRenderer =
@@ -1970,7 +1994,8 @@ async fn run_streamer(
     mut cfg: PinnedHostConfig,
     mut prestarted_capture: Option<PrestartedMonitorCapture>,
     renderer: Option<SyntheticRenderer>,
-    audio: Option<AudioGrant>,
+    mut audio: Option<AudioGrant>,
+    synthetic_frames: Option<std::sync::mpsc::Receiver<EncodedFrame>>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     plugged_in_media::macos::codec::rearm_hevc_encoder_prewarm();
@@ -1985,14 +2010,24 @@ async fn run_streamer(
     }
     // `0` = primary/default display; the encoder thread stores the virtual display id.
     let active_display_id = Arc::new(AtomicU32::new(0));
-    let control_session = cfg.control_session;
-    let media_session = cfg.media_session;
-    if *cfg.shutdown.borrow() || control_session.is_closed() || media_session.is_closed() {
+    let recovery = cfg.recovery.take().filter(|c| c.enabled);
+    let mut control_session = cfg.control_session;
+    let mut media_session = cfg.media_session;
+    if *cfg.shutdown.borrow()
+        || (recovery.is_none() && (control_session.is_closed() || media_session.is_closed()))
+    {
         if let Some(prestarted) = prestarted_capture {
             prestarted.cancel_in_background();
         }
-        media_session.close();
-        control_session.close();
+        close_pair(
+            &control_session,
+            &media_session,
+            if *cfg.shutdown.borrow() {
+                APP_CLOSE_USER_STOP
+            } else {
+                APP_CLOSE_NORMAL
+            },
+        );
         return Ok(());
     }
 
@@ -2060,7 +2095,7 @@ async fn run_streamer(
     stats
         .relayed_low_bandwidth
         .store(relay_clamp.is_relayed_low_bandwidth(), Ordering::Release);
-    let remote_ip: IpAddr = media_session.remote_addr().ip();
+
     // Strictly per-session bulk pressure feed (caller-supplied, or private when a workload runs).
     let bulk_workload = cfg.bulk_workload.filter(|w| w.payload_bytes > 0);
     let bulk_feed: Option<BulkPressureFeed> = cfg
@@ -2072,7 +2107,7 @@ async fn run_streamer(
     }
 
     let stream_generation = next_stream_generation();
-    let wire_gen = wire_stream_gen(stream_generation);
+    let mut wire_gen = wire_stream_gen(stream_generation);
     // Share the prestart cancel flag as `stop_flag` so post-release shutdown/disconnect also
     // aborts any still-in-flight prestart preparation immediately.
     let stop_flag = prestarted_capture
@@ -2098,723 +2133,887 @@ async fn run_streamer(
     let abr = Arc::new(std::sync::Mutex::new(gate));
     stats.bitrate_kbps.store(initial_kbps, Ordering::Release);
 
-    let (internal_shutdown_tx, internal_shutdown_rx) = tokio::sync::watch::channel(false);
     let input_wake = Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
-    let _host_stop_guard = HostStopGuard {
+    let host_stop_guard = HostStopGuard {
         stop_flag: Arc::clone(&stop_flag),
-        shutdown_tx: internal_shutdown_tx.clone(),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
         input_wake: Arc::clone(&input_wake),
     };
     let mut workers_guard = HostWorkersGuard::new(Arc::clone(&stats));
-    let first_viewer_activity = Arc::new(tokio::sync::Notify::new());
-
-    // Only the two already-bound native legs support this extension.
-    let audio = audio.filter(|_| {
-        media_session.as_quinn().is_some()
-            && control_session.as_quinn().is_some()
-            && !media_session.network_path().is_relayed()
-    });
-    let renew = audio.as_ref().map(AudioGrant::reader);
-    let media_rx_session = media_session.clone();
-    let mut media_rx_shutdown = internal_shutdown_rx.clone();
-    let media_rx_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                changed = media_rx_shutdown.changed() => {
-                    if changed.is_err() || *media_rx_shutdown.borrow() {
-                        break;
-                    }
-                }
-                res = media_rx_session.recv_raw_datagram() => match res {
-                    Ok(d) => {
-                        if !absorb_post_bind_datagram(&media_rx_session, &d, BindLegRole::Media)
-                            && let Some(request) = &renew { request(&d); }
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-    });
-    workers_guard.media_rx = Some(media_rx_task.abort_handle());
-
-    // `VO` control/feedback + optional input-injection reader.
-    let ctrl_session = control_session.clone();
-    let feedback_media = media_session.clone();
-    let carrier_signal = Arc::new(tokio::sync::Notify::new());
-    let ctrl_carrier_signal = Arc::clone(&carrier_signal);
-    let ctrl_abr = Arc::clone(&abr);
-    let ctrl_stats = Arc::clone(&stats);
-    let mut ctrl_shutdown_rx = internal_shutdown_rx.clone();
-    let ctrl_lease = cfg.seat_lease;
-    let ctrl_noop = cfg.use_noop_injector;
-    let ctrl_custom = if allow_input {
-        cfg.custom_injector.take()
-    } else {
-        // ViewOnly: never keep (let alone use) any injector.
-        drop(cfg.custom_injector.take());
-        None
-    };
-    let ctrl_first_rx = Arc::clone(&first_viewer_activity);
-    let last_injected_input_seq = Arc::new(AtomicU64::new(0));
-    let ctrl_input_seq = Arc::clone(&last_injected_input_seq);
-    let ctrl_input_wake = Arc::clone(&input_wake);
-    let ctrl_tele = telemetry.clone();
-    let ctrl_stress = Arc::clone(&stress);
-    let ctrl_bulk_feed = bulk_feed.clone();
-    let forced_idr_throttle = Arc::new(std::sync::Mutex::new(ForcedIdrThrottle::new()));
-    let ctrl_idr_throttle = Arc::clone(&forced_idr_throttle);
-
-    let ctrl_spawned_at = Instant::now();
-    let ctrl_task = tokio::spawn(async move {
-        let ctrl_flight_prod = ctrl_tele.as_deref().map(TelemetryHub::create_producer);
-        // NEVER instantiate an injector when permissions != Interactive.
-        // Build injector off-thread concurrently so the `VO` reader immediately answers initial
-        // `CLKP` probes and wakes `first_viewer_activity` instead of blocking TTFF on injector
-        // setup (SeatLease / uinput / portal prompts).
-        let (initial_guard, mut injector_init_rx) = if !allow_input {
-            (None, None)
-        } else if let Some(injector) = ctrl_custom {
-            (
-                Some(InputInjectorGuard {
-                    _owned_lease: None,
-                    injector,
-                    key_state: ReceiverKeyState::default(),
-                }),
-                None,
-            )
-        } else {
-            let (tx, rx) = tokio::sync::oneshot::channel::<Option<InputInjectorGuard>>();
-            tokio::spawn(async move {
-                let guard = match tokio::time::timeout(
-                    PINNED_INJECTOR_INIT_TIMEOUT,
-                    tokio::task::spawn_blocking(move || {
-                        build_pinned_input_guard(ctrl_lease.as_ref(), ctrl_noop)
-                    }),
-                )
-                .await
-                {
-                    Ok(Ok(guard)) => guard,
-                    Ok(Err(_)) | Err(_) => {
-                        eprintln!(
-                            "[plugged-in-session] pinned host injector init timed out; continuing video-only"
-                        );
-                        None
-                    }
-                };
-                let _ = tx.send(guard);
-            });
-            (None, Some(rx))
-        };
-
-        let mut input_processor = PinnedHostInputProcessor::new_for_host(
-            allow_input,
-            initial_guard,
-            Arc::clone(&ctrl_stats),
-            ctrl_first_rx,
-            ctrl_input_seq,
-            ctrl_input_wake,
-            ctrl_tele,
-            ctrl_flight_prod,
-        );
-        let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
-        deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            let dgram = tokio::select! {
-                biased;
-                changed = ctrl_shutdown_rx.changed() => {
-                    if changed.is_err() || *ctrl_shutdown_rx.borrow() {
-                        break;
-                    }
-                    continue;
-                }
-                init_res = async {
-                    match injector_init_rx.as_mut() {
-                        Some(rx) => rx.await,
-                        None => std::future::pending().await,
-                    }
-                }, if injector_init_rx.is_some() => {
-                    injector_init_rx = None;
-                    if let Ok(guard) = init_res {
-                        input_processor.install_injector_guard(guard);
-                    }
-                    continue;
-                }
-                _ = deadman_tick.tick() => {
-                    let _ = input_processor.tick(now_monotonic_us());
-                    continue;
-                }
-                res = ctrl_session.recv_raw_datagram() => match res {
-                    Ok(d) => d,
-                    Err(_) => break,
-                }
-            };
-
-            // Late `MAGIC_BIND` retransmit on the control leg (dialer missed our `MAGIC_BOK`).
-            if absorb_post_bind_datagram(&ctrl_session, &dgram, BindLegRole::Control) {
-                continue;
-            }
-
-            let rx_us = now_monotonic_us();
-            match input_processor.handle_control_datagram(&ctrl_session, &dgram, rx_us) {
-                PinnedControlDatagramOutcome::Ready0 => {
-                    if let Ok(mut g) = ctrl_abr.lock() {
-                        g.request_manual_keyframe();
-                    }
-                }
-                PinnedControlDatagramOutcome::VideoAck(ack) => {
-                    let ce = media_congestion_events(&feedback_media);
-                    let mut ack_accepted = false;
-                    if let Ok(mut g) = ctrl_abr.lock() {
-                        g.set_quic_congestion_events(ce);
-                        let outcome = g.on_wire_video_ack(rx_us, &ack);
-                        if let GateAckOutcome::Accepted { drain_pause_ms, .. } = outcome {
-                            ack_accepted = true;
-                            if let Some(ref feed) = ctrl_bulk_feed {
-                                publish_abr_pressure(feed, &g, rx_us, drain_pause_ms);
-                            }
-                        }
-                    }
-                    if ack_accepted
-                        && !ack.needs_keyframe
-                        && ack.last_decoded_frame > 0
-                        && let Ok(mut throttle) = ctrl_idr_throttle.lock()
-                    {
-                        throttle.on_idr_acked(ack.last_decoded_frame);
-                    }
-                }
-                PinnedControlDatagramOutcome::StressDirective(directive) => {
-                    match ctrl_stress.apply_directive(
-                        directive,
-                        diagnostics_stress,
-                        now_monotonic_us(),
-                    ) {
-                        Ok(()) => {
-                            ctrl_carrier_signal.notify_one();
-                            ctrl_stats
-                                .stress_directives_applied
-                                .fetch_add(1, Ordering::AcqRel)
-                        }
-                        Err(_) => ctrl_stats
-                            .stress_directives_refused
-                            .fetch_add(1, Ordering::AcqRel),
-                    };
-                }
-                PinnedControlDatagramOutcome::ClockProbe
-                | PinnedControlDatagramOutcome::Sync
-                | PinnedControlDatagramOutcome::KeyStateSnapshot { .. }
-                | PinnedControlDatagramOutcome::InputEvent { .. }
-                | PinnedControlDatagramOutcome::Ignored => {}
-            }
-        }
-        // Explicitly drop `input_processor` (drops its `InputInjectorGuard`, which runs bounded
-        // teardown `release_all` retries).
-        drop(input_processor);
-    });
-    workers_guard.ctrl = Some(TrackedHostWorker {
-        name: CTRL_TASK_NAME,
-        spawned_at: ctrl_spawned_at,
-        teardown_started: None,
-        abort_handle: Some(ctrl_task.abort_handle()),
-    });
-
-    // Both legs have already authenticated. Only now consume the optional
-    // reliable VO bind extension. Legacy viewers still wake via CLKP et al.
-    let mut gate_sleep_ack = None;
-    let active = tokio::select! {
-        biased;
-        changed = cfg.shutdown.changed() => {
-            let _ = changed;
-            false
-        }
-        ack = power.next_will_sleep() => {
-            gate_sleep_ack = Some(ack);
-            false
-        }
-        () = control_session.closed() => false,
-        () = media_session.closed() => false,
-        () = viewer_activity(control_session.as_quinn(), &first_viewer_activity) => true,
-    };
-    if !active {
-        if let Some(prestarted) = prestarted_capture {
-            prestarted.cancel_bounded().await;
-        }
-        if let Some(w) = workers_guard.ctrl.as_mut() {
-            w.teardown_started = Some(Instant::now());
-        }
-        stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task, ctrl_spawned_at, &stats)
-            .await;
-        workers_guard.ctrl = None;
-        stop_flag.store(true, Ordering::SeqCst);
-        media_session.close();
-        control_session.close();
-        media_rx_task.abort();
-        workers_guard.media_rx = None;
-        power.finish(gate_sleep_ack);
-        let faults = stats.abandoned_worker_records();
-        if !faults.is_empty() {
-            let summary = faults
-                .iter()
-                .map(|(_, _, _, _, notice)| notice.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(summary);
-        }
-        return Ok(());
-    }
-
-    let worker = prestarted_capture
-        .as_mut()
-        .and_then(PrestartedMonitorCapture::take_worker_for_release);
 
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(EncodedFrame, usize, u64)>(2);
     let (err_tx, mut err_rx) = tokio::sync::oneshot::channel::<String>();
 
-    let enc_abr = Arc::clone(&abr);
-    let enc_input_seq = Arc::clone(&last_injected_input_seq);
-    let enc_input_wake = Arc::clone(&input_wake);
-    let enc_tele = telemetry.clone();
-    let enc_stop = Arc::clone(&stop_flag);
-    let enc_stats = Arc::clone(&stats);
-    let enc_cursor = cursor.clone();
-    let enc_display_id = Arc::clone(&active_display_id);
-    let enc_bulk_feed = bulk_feed.clone();
-    let enc_wan_hooks =
-        super::encoder::EncoderWanHooks::new(Arc::clone(&relay_clamp), Arc::clone(&stress));
-    #[cfg(target_os = "linux")]
-    let enc_wan_hooks = {
-        let mut hooks = enc_wan_hooks;
-        if source != HostSourceMode::Synthetic && super::encoder::latest_enabled() {
-            hooks.media_queue = media_session.as_quinn().cloned();
-        }
-        hooks
-    };
-
-    let run_encoder = move || {
-        if let Err(err) = run_pinned_blocking_encoder(
-            source,
-            frame_tx,
-            enc_abr,
-            enc_input_seq,
-            enc_input_wake,
-            enc_tele,
-            enc_stop,
-            enc_stats,
-            enc_display_id,
-            enc_cursor,
-            enc_bulk_feed,
-            initial_kbps,
-            high_entropy_synthetic,
-            vt_data_rate_limits_mode,
-            receiver_video_capability,
-            prestarted_capture,
-            enc_wan_hooks,
-            renderer,
-        ) {
-            let _ = err_tx.send(err);
-        }
-    };
-    let had_prestarted = worker.is_some();
-    let enc_spawned_at = worker
-        .as_ref()
-        .map_or_else(Instant::now, EncoderStartup::spawned_at);
-    let spawned = match worker {
-        Some(worker) => worker.release(Box::new(run_encoder)),
-        None => std::thread::Builder::new()
-            .name(ENCODER_THREAD_NAME.into())
-            .spawn(run_encoder),
-    };
-    let enc_thread = match spawned {
-        Ok(t) => t,
-        Err(e) => {
-            let failed_worker = super::AbandonedWorker::new(
-                if had_prestarted {
-                    PRESTART_THREAD_NAME
-                } else {
-                    ENCODER_THREAD_NAME
-                },
-                enc_spawned_at,
-                Duration::ZERO,
-                super::WorkerFaultDisposition::SpawnFailed,
-                Some(e.to_string()),
-            );
-            eprintln!("[plugged-in-session] {}", failed_worker.notice());
-            stats.record_abandoned_worker(&failed_worker);
-            if let Some(w) = workers_guard.ctrl.as_mut() {
-                w.teardown_started = Some(Instant::now());
-            }
-            stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task, ctrl_spawned_at, &stats)
-                .await;
-            workers_guard.ctrl = None;
-            stop_flag.store(true, Ordering::SeqCst);
-            media_session.close();
-            control_session.close();
-            media_rx_task.abort();
-            workers_guard.media_rx = None;
-            power.finish(None);
-            return Err(format!(
-                "failed to spawn plugged-in-screen-host thread: {e}"
-            ));
-        }
-    };
-    workers_guard.encoder = Some(TrackedHostWorker {
-        name: ENCODER_THREAD_NAME,
-        spawned_at: enc_spawned_at,
-        teardown_started: None,
-        abort_handle: None,
-    });
-
-    // Platform-agnostic `PICR` cursor sender over the `VO` control session (single owner).
-    let cursor_spawned_at = Instant::now();
-    let cursor_task = {
-        let cur_session = control_session.clone();
-        let cur_stop = Arc::clone(&stop_flag);
-        let cur_shutdown_rx = internal_shutdown_rx.clone();
-        spawn_cursor_sender(
-            cursor.clone(),
-            Arc::clone(&active_display_id),
-            wire_gen,
-            move |pkt| cur_session.send_raw_datagram(pkt).is_ok(),
-            move || cur_stop.load(Ordering::Relaxed) || *cur_shutdown_rx.borrow(),
-        )
-    };
-    workers_guard.cursor = Some(TrackedHostWorker {
-        name: CURSOR_TASK_NAME,
-        spawned_at: cursor_spawned_at,
-        teardown_started: None,
-        abort_handle: Some(cursor_task.abort_handle()),
-    });
-
-    // Concurrent low-priority bulk workload on `VO`, started only after viewer activity.
-    let bulk_task = bulk_workload
-        .zip(bulk_feed.clone())
-        .map(|(workload, feed)| {
-            let spawned_at = Instant::now();
-            let handle = spawn_bulk_sender(
-                control_session.clone(),
-                Arc::clone(&relay_clamp),
-                workload,
-                feed,
-                Arc::clone(&stats),
-                internal_shutdown_rx.clone(),
-            );
-            workers_guard.bulk = Some(TrackedHostWorker {
-                name: BULK_TASK_NAME,
-                spawned_at,
-                teardown_started: None,
-                abort_handle: Some(handle.abort_handle()),
-            });
-            (handle, spawned_at)
-        });
-    let mut last_media_stats_publish: Option<Instant> = None;
-
-    let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
+    let mut startup = Some((frame_tx, err_tx, renderer, synthetic_frames));
+    let mut encoder = None;
+    let last_injected_input_seq = Arc::new(AtomicU64::new(0));
+    // Only the released backend and lease survive a pair change. The guard
+    // itself must always be dropped on the bounded control worker.
+    let returned_guard = Arc::new(std::sync::Mutex::new(None::<ReleasedInjector>));
+    let release_failed = Arc::new(AtomicBool::new(false));
+    let mut pair_generation = 1_u64;
+    let mut accept_frames_after = 0;
     let mut shutdown_requested = false;
     let mut sleep_ack: Option<SleepAck> = None;
-    let mut last_media_network_path: NetworkPath = media_session.network_path();
-    let mut deferred_parity: Vec<Bytes> = Vec::new();
-    let mut deferred_parity_deadline: Option<tokio::time::Instant> = None;
-    // 10 Hz path/tier observation so relay clamping engages and lifts even on a static screen
-    // (no frames flowing) and time-driven stress presets advance.
-    let mut path_tick = tokio::time::interval(Duration::from_millis(100));
-    path_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut revoked = false;
+    let mut blackout: Option<SessionRecoverySupervisor> = None;
+    let mut revocation = std::pin::pin!(cancelled(recovery.as_ref()));
+
     loop {
-        // A route change (e.g. `DirectLan` 5 ms -> `TailscaleDirect` 30 ms) re-anchors ABR
-        // `min_rtt` at once instead of reading the higher base RTT as a standing queue.
-        if stress.is_armed() {
-            stress.tick(now_monotonic_us());
-        }
-        let current_path = media_session.network_path();
-        let tier = media_session.carrier_tier();
-        if relay_clamp.observe_legs(
-            tier,
-            &current_path,
-            control_session.carrier_tier(),
-            &control_session.network_path(),
-        ) || tier != last_tier
-        {
-            reanchor_abr_on_path_switch(&abr, &stats, true);
-            wake_encoder(&input_wake);
-        } else if current_path != last_media_network_path {
-            reanchor_abr_on_path_switch(&abr, &stats, false);
-        }
-        last_tier = tier;
-        last_media_network_path = current_path;
-        stats
-            .carrier_tier
-            .store(relay_clamp.carrier_tier().to_code(), Ordering::Release);
-        stats
-            .relayed_low_bandwidth
-            .store(relay_clamp.is_relayed_low_bandwidth(), Ordering::Release);
-        // The paired `VI` leg shares the physical link with `VO` bulk: feed its RTT/CE/loss.
-        if let Some(ref feed) = bulk_feed
-            && last_media_stats_publish.is_none_or(|t| t.elapsed() >= PAIRED_MEDIA_STATS_INTERVAL)
-        {
-            feed.update_paired_media_stats_now(&media_session.stats());
-            last_media_stats_publish = Some(Instant::now());
-        }
-        tokio::select! {
-            biased;
-            changed = cfg.shutdown.changed() => {
-                if changed.is_err() || *cfg.shutdown.borrow() {
-                    shutdown_requested = true;
+        let internal_shutdown_tx = &host_stop_guard.shutdown_tx;
+        internal_shutdown_tx.send_replace(false);
+        let internal_shutdown_rx = internal_shutdown_tx.subscribe();
+        let ctrl_release_failed = Arc::clone(&release_failed);
+        let first_viewer_activity = Arc::new(tokio::sync::Notify::new());
+        let remote_ip = media_session.remote_addr().ip();
+        let mut require_idr = pair_generation > 1;
+        let mut disconnected = false;
+        // Only direct native legs support the optional audio grant; drop it if a
+        // replacement pair is relayed or non-Quinn.
+        audio = audio.filter(|_| {
+            media_session.as_quinn().is_some()
+                && control_session.as_quinn().is_some()
+                && !media_session.network_path().is_relayed()
+        });
+        let renew = audio.as_ref().map(AudioGrant::reader);
+        // `VI` media reader: the viewer never sends media-plane data after binding; absorb late
+        // `MAGIC_BIND` retransmits (re-ACK with `MAGIC_BOK`) and forward optional audio renewals.
+        let media_rx_session = media_session.clone();
+        let mut media_rx_shutdown = internal_shutdown_rx.clone();
+        let media_rx_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = media_rx_shutdown.changed() => {
+                        if changed.is_err() || *media_rx_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    res = media_rx_session.recv_raw_datagram() => match res {
+                        Ok(d) => {
+                            if !absorb_post_bind_datagram(&media_rx_session, &d, BindLegRole::Media)
+                                && let Some(request) = &renew
+                            {
+                                request(&d);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        workers_guard.media_rx = Some(media_rx_task.abort_handle());
+
+        // `VO` control/feedback + optional input-injection reader.
+        let ctrl_session = control_session.clone();
+        let feedback_media = media_session.clone();
+        let carrier_signal = Arc::new(tokio::sync::Notify::new());
+        let ctrl_carrier_signal = Arc::clone(&carrier_signal);
+        let ctrl_abr = Arc::clone(&abr);
+        let ctrl_stats = Arc::clone(&stats);
+        let mut ctrl_shutdown_rx = internal_shutdown_rx.clone();
+        let ctrl_lease = cfg.seat_lease.clone();
+        let ctrl_noop = cfg.use_noop_injector;
+        let ctrl_custom = if allow_input {
+            cfg.custom_injector.take()
+        } else {
+            // ViewOnly: never keep (let alone use) any injector.
+            drop(cfg.custom_injector.take());
+            None
+        };
+        let ctrl_first_rx = Arc::clone(&first_viewer_activity);
+
+        let ctrl_input_seq = Arc::clone(&last_injected_input_seq);
+        let ctrl_input_wake = Arc::clone(&input_wake);
+        let ctrl_tele = telemetry.clone();
+        let ctrl_stress = Arc::clone(&stress);
+        let ctrl_bulk_feed = bulk_feed.clone();
+        let forced_idr_throttle = Arc::new(std::sync::Mutex::new(ForcedIdrThrottle::new()));
+        let ctrl_idr_throttle = Arc::clone(&forced_idr_throttle);
+
+        let reusable = Arc::clone(&returned_guard);
+        let can_recover = recovery.is_some();
+        let mut grant_stop = cfg.shutdown.clone();
+        let ctrl_spawned_at = Instant::now();
+        let ctrl_task = tokio::spawn(async move {
+            let ctrl_flight_prod = ctrl_tele.as_deref().map(TelemetryHub::create_producer);
+            // NEVER instantiate an injector when permissions != Interactive.
+            // Build injector off-thread concurrently so the `VO` reader immediately answers initial
+            // `CLKP` probes and wakes `first_viewer_activity` instead of blocking TTFF on injector
+            // setup (SeatLease / uinput / portal prompts).
+            let (initial_guard, mut injector_init_rx) = if !allow_input {
+                (None, None)
+            } else if let Some(guard) = reusable
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                (
+                    Some(InputInjectorGuard {
+                        _owned_lease: guard.lease,
+                        injector: guard.backend,
+                        key_state: ReceiverKeyState::default(),
+                    }),
+                    None,
+                )
+            } else if let Some(injector) = ctrl_custom {
+                (
+                    Some(InputInjectorGuard {
+                        _owned_lease: None,
+                        injector,
+                        key_state: ReceiverKeyState::default(),
+                    }),
+                    None,
+                )
+            } else {
+                let (tx, rx) = tokio::sync::oneshot::channel::<Option<InputInjectorGuard>>();
+                tokio::spawn(async move {
+                    let guard = match tokio::time::timeout(
+                        PINNED_INJECTOR_INIT_TIMEOUT,
+                        tokio::task::spawn_blocking(move || {
+                            build_pinned_input_guard(ctrl_lease.as_ref(), ctrl_noop)
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(guard)) => guard,
+                        Ok(Err(_)) | Err(_) => {
+                            eprintln!(
+                                "[plugged-in-session] pinned host injector init timed out; continuing video-only"
+                            );
+                            None
+                        }
+                    };
+                    let _ = tx.send(guard);
+                });
+                (None, Some(rx))
+            };
+
+            let mut input_processor = PinnedHostInputProcessor::new_for_host(
+                allow_input,
+                initial_guard,
+                Arc::clone(&ctrl_stats),
+                ctrl_first_rx,
+                ctrl_input_seq,
+                ctrl_input_wake,
+                ctrl_tele,
+                ctrl_flight_prod,
+            );
+            let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
+            deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                let dgram = tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut grant_stop), if can_recover => break,
+                    changed = ctrl_shutdown_rx.changed() => {
+                        if changed.is_err() || *ctrl_shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    init_res = async {
+                        match injector_init_rx.as_mut() {
+                            Some(rx) => rx.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if injector_init_rx.is_some() => {
+                        injector_init_rx = None;
+                        if let Ok(guard) = init_res {
+                            input_processor.install_injector_guard(guard);
+                        }
+                        continue;
+                    }
+                    _ = deadman_tick.tick() => {
+                        let _ = input_processor.tick(now_monotonic_us());
+                        continue;
+                    }
+                    res = ctrl_session.recv_raw_datagram() => match res {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    }
+                };
+
+                if can_recover && (ctrl_session.is_closed() || feedback_media.is_closed()) {
                     break;
                 }
-            }
-            ack = power.next_will_sleep() => {
-                sleep_ack = Some(ack);
-                break;
-            }
-            () = control_session.closed() => break,
-            () = media_session.closed() => break,
-            () = AudioGrant::ready(audio.as_ref()), if audio.is_some() => {
-                if let Some(grant) = &audio { grant.drain(&media_session); }
-            }
-            ev = rebind.next_rebind() => {
-                // Tier 3: rebind the active `iroh` rig at once (Wi-Fi <-> cellular / wake).
-                #[cfg(feature = "iroh-wan")]
-                if let Some(rig) = cfg.iroh_rig.as_ref() {
-                    let rig = Arc::clone(rig);
-                    tokio::spawn(async move { rig.network_change().await });
+                // Late `MAGIC_BIND` retransmit on the control leg (dialer missed our `MAGIC_BOK`).
+                if absorb_post_bind_datagram(&ctrl_session, &dgram, BindLegRole::Control) {
+                    continue;
                 }
-                rebind_host_endpoints(
-                    cfg.control_peer.as_deref(),
-                    cfg.media_peer.as_deref(),
-                    &ev,
-                    &abr,
-                    &stats,
-                    telemetry.as_deref(),
-                    network_path_code(&last_media_network_path),
-                )
-                .await;
-                // The rebind already re-anchored ABR for whatever path is current now.
-                last_media_network_path = media_session.network_path();
-            }
-            () = carrier_changed(&carrier_signal, last_tier, || media_session.carrier_tier()) => continue,
-            () = async {
-                if let Some(dl) = deferred_parity_deadline {
-                    tokio::time::sleep_until(dl).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if !deferred_parity.is_empty() => {
-                let slices = std::mem::take(&mut deferred_parity);
-                deferred_parity_deadline = None;
-                flush_deferred_parity(&media_session, slices).await;
-            }
-            _ = path_tick.tick() => {
-                // Drain the lock-free `rtrb` producer rings into the flight recorder every
-                // 100 ms so they never fill (256 KiB) on long sessions.
-                if let Some(ref tele) = telemetry {
-                    tele.drain_producers();
-                }
-            }
-            maybe_frame = frame_rx.recv() => {
-                match maybe_frame {
-                    Some((mut ef, fec_group, enc_start_us)) => {
-                        if !deferred_parity.is_empty() {
-                            let slices = std::mem::take(&mut deferred_parity);
-                            deferred_parity_deadline = None;
-                            flush_deferred_parity(&media_session, slices).await;
+
+                let rx_us = now_monotonic_us();
+                match input_processor.handle_control_datagram(&ctrl_session, &dgram, rx_us) {
+                    PinnedControlDatagramOutcome::Ready0 => {
+                        if let Ok(mut g) = ctrl_abr.lock() {
+                            g.request_manual_keyframe();
                         }
-                        if relay_clamp.video_paused() {
-                            // `DirectOnlyPause`: drop video while relayed; `VO` stays live.
-                            continue;
+                    }
+                    PinnedControlDatagramOutcome::VideoAck(ack) => {
+                        let ce = media_congestion_events(&feedback_media);
+                        let mut ack_accepted = false;
+                        if let Ok(mut g) = ctrl_abr.lock() {
+                            g.set_quic_congestion_events(ce);
+                            let outcome = g.on_wire_video_ack(rx_us, &ack);
+                            if let GateAckOutcome::Accepted { drain_pause_ms, .. } = outcome {
+                                ack_accepted = true;
+                                if can_recover && g.is_first_picture_acknowledged() {
+                                    ctrl_stats
+                                        .confirmed_pair_generation
+                                        .store(pair_generation, Ordering::Release);
+                                }
+                                if let Some(ref feed) = ctrl_bulk_feed {
+                                    publish_abr_pressure(feed, &g, rx_us, drain_pause_ms);
+                                }
+                            }
                         }
-                        let send_us = now_monotonic_us();
-                        ef.send_ts_us = send_us;
-                        let (abr_kbps, need_vcfg_reannounce, current_wire_gen) = abr
-                            .lock()
-                            .map(|g| {
-                                (
-                                    g.current_kbps(),
-                                    ef.is_keyframe && !g.is_first_picture_acknowledged(),
-                                    g.wire_stream_gen(),
-                                )
-                            })
-                            .unwrap_or((0, false, wire_gen));
-                        if need_vcfg_reannounce
-                            && let Some(pkt) = encode_vcfg_datagram(
-                                current_wire_gen,
-                                ef.width,
-                                ef.height,
-                                60,
-                                source == HostSourceMode::Virtual,
-                                cursor.decision().is_some_and(|d| d.cursor_separated),
-                            )
+                        if ack_accepted
+                            && !ack.needs_keyframe
+                            && ack.last_decoded_frame > 0
+                            && let Ok(mut throttle) = ctrl_idr_throttle.lock()
                         {
-                            let _ = control_session.send_raw_datagram(pkt);
+                            throttle.on_idr_acked(ack.last_decoded_frame);
                         }
-                        // Query the live `VI` datagram ceiling per frame (never cached).
-                        let max_dgram = effective_max_dgram(&media_session, remote_ip);
-                        let (outcome, slice_count, wire_with_fec_bytes, frame_deferred) =
-                            send_encoded_frame_pinned_counted(
-                                &media_session,
-                                &ef,
-                                max_dgram,
-                                fec_group,
-                                (abr_kbps > 0).then_some(abr_kbps),
-                                audio.as_ref(),
-                            )
-                            .await;
-                        match outcome {
-                            PinnedSendOutcome::Sent => {
-                                if ef.is_keyframe
-                                    && let Ok(mut throttle) = forced_idr_throttle.lock()
-                                {
-                                    throttle.on_idr_sent(Instant::now(), ef.frame_id);
-                                }
-                                if !frame_deferred.is_empty() {
-                                    deferred_parity = frame_deferred;
-                                    deferred_parity_deadline = Some(
-                                        tokio::time::Instant::now() + DEFERRED_PARITY_IDLE_FLUSH,
-                                    );
-                                }
-                                if ef.frame_id > 0 {
-                                    stats.frames_sent.fetch_add(1, Ordering::Release);
-                                    stats.width.store(ef.width, Ordering::Release);
-                                    stats.height.store(ef.height, Ordering::Release);
-                                    if let Some(ref tele) = telemetry {
-                                        record_pinned_frame_host(
-                                            tele,
-                                            host_tx_prod.as_mut(),
-                                            &ef,
-                                            HostSendTiming {
-                                                enc_start_us,
-                                                send_us,
-                                                tx_done_us: now_monotonic_us(),
-                                                slice_count,
-                                                wire_with_fec_bytes,
-                                                fec_group,
-                                                abr_kbps,
-                                            },
+                    }
+                    PinnedControlDatagramOutcome::StressDirective(directive) => {
+                        match ctrl_stress.apply_directive(
+                            directive,
+                            diagnostics_stress,
+                            now_monotonic_us(),
+                        ) {
+                            Ok(()) => {
+                                ctrl_carrier_signal.notify_one();
+                                ctrl_stats
+                                    .stress_directives_applied
+                                    .fetch_add(1, Ordering::AcqRel)
+                            }
+                            Err(_) => ctrl_stats
+                                .stress_directives_refused
+                                .fetch_add(1, Ordering::AcqRel),
+                        };
+                    }
+                    PinnedControlDatagramOutcome::ClockProbe
+                    | PinnedControlDatagramOutcome::Sync
+                    | PinnedControlDatagramOutcome::KeyStateSnapshot { .. }
+                    | PinnedControlDatagramOutcome::InputEvent { .. }
+                    | PinnedControlDatagramOutcome::Ignored => {}
+                }
+            }
+            // Preserve the seat/injector only after bounded release succeeds. A fresh
+            // processor owns the next sequence window and snapshot ordering state.
+            if can_recover && let Some(mut guard) = input_processor.input_guard.take() {
+                if guard.release_held() {
+                    guard.injector.reset_mouse_accumulator();
+                    let released = ReleasedInjector {
+                        lease: guard._owned_lease.take(),
+                        backend: std::mem::replace(&mut guard.injector, Box::new(NoopInjector)),
+                    };
+                    *reusable
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(released);
+                } else {
+                    ctrl_release_failed.store(true, Ordering::Release);
+                }
+            }
+            drop(input_processor);
+        });
+        workers_guard.ctrl = Some(TrackedHostWorker {
+            name: CTRL_TASK_NAME,
+            spawned_at: ctrl_spawned_at,
+            teardown_started: None,
+            abort_handle: Some(ctrl_task.abort_handle()),
+        });
+
+        let active = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut cfg.shutdown) => { shutdown_requested = true; false }
+            ack = power.next_will_sleep() => { sleep_ack = Some(ack); false }
+            () = &mut revocation => { revoked = true; false }
+            () = control_session.closed() => { disconnected = true; false }
+            () = media_session.closed() => { disconnected = true; false }
+            () = async {
+                if pair_generation == 1 {
+                    viewer_activity(control_session.as_quinn(), &first_viewer_activity).await;
+                }
+            } => true,
+        };
+
+        let mut deferred_parity: Vec<Bytes> = Vec::new();
+        let mut cursor_worker = None;
+        let mut bulk_worker = None;
+        if active {
+            if let Some((frame_tx, err_tx, renderer, synthetic_frames)) = startup.take() {
+                let worker = prestarted_capture
+                    .as_mut()
+                    .and_then(PrestartedMonitorCapture::take_worker_for_release);
+
+                let prestarted_capture = prestarted_capture.take();
+                let enc_abr = Arc::clone(&abr);
+                let enc_input_seq = Arc::clone(&last_injected_input_seq);
+                let enc_input_wake = Arc::clone(&input_wake);
+                let enc_tele = telemetry.clone();
+                let enc_stop = Arc::clone(&stop_flag);
+                let enc_stats = Arc::clone(&stats);
+                let enc_cursor = cursor.clone();
+                let enc_display_id = Arc::clone(&active_display_id);
+                let enc_bulk_feed = bulk_feed.clone();
+                let enc_wan_hooks = super::encoder::EncoderWanHooks::new(
+                    Arc::clone(&relay_clamp),
+                    Arc::clone(&stress),
+                );
+                #[cfg(target_os = "linux")]
+                let enc_wan_hooks = {
+                    let mut hooks = enc_wan_hooks;
+                    if source != HostSourceMode::Synthetic && super::encoder::latest_enabled() {
+                        hooks.media_queue = media_session.as_quinn().cloned();
+                    }
+                    hooks
+                };
+
+                let run_encoder = move || {
+                    if let Some(frames) = synthetic_frames {
+                        while !enc_stop.load(Ordering::Acquire) {
+                            match frames.recv_timeout(Duration::from_millis(20)) {
+                                Ok(frame) => {
+                                    let enc_start = frame.capture_ts_us;
+                                    if let Ok(mut gate) = enc_abr.lock() {
+                                        gate.note_frame_sent(
+                                            enc_start,
+                                            frame.frame_id,
+                                            frame.is_keyframe,
                                         );
                                     }
+                                    if frame_tx.blocking_send((frame, 0, enc_start)).is_err() {
+                                        break;
+                                    }
                                 }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                             }
-                            PinnedSendOutcome::OversizedDatagram {
-                                attempted,
-                                max_allowed,
-                            } => {
-                                handle_pinned_oversized_datagram(
-                                    &stats,
-                                    telemetry.as_deref(),
-                                    &abr,
-                                    &ef,
-                                    attempted,
-                                    max_allowed,
-                                );
-                            }
-                            PinnedSendOutcome::DroppedCongested | PinnedSendOutcome::Rejected => {
-                                if outcome == PinnedSendOutcome::DroppedCongested {
-                                    recover_congested_frame_throttled(
-                                        &abr,
-                                        &input_wake,
-                                        &forced_idr_throttle,
-                                        media_session.rtt(),
-                                    );
-                                }
-                                if ef.frame_id > 0
-                                    && let Some(ref tele) = telemetry
-                                {
-                                    tele.record_drop(
-                                        host_tx_prod.as_mut(),
-                                        telemetry::TraceRole::Host,
-                                        "host_backpressure",
-                                        ef.capture_seq,
-                                        Some(ef.frame_id),
-                                        "Pinned media send backpressure; frame shed",
-                                    );
-                                }
-                            }
-                            PinnedSendOutcome::Closed => {
-                                if ef.frame_id > 0
-                                    && let Some(ref tele) = telemetry
-                                {
-                                    tele.record_drop(
-                                        host_tx_prod.as_mut(),
-                                        telemetry::TraceRole::Host,
-                                        "host_backpressure",
-                                        ef.capture_seq,
-                                        Some(ef.frame_id),
-                                        "Pinned media connection closed during send",
-                                    );
-                                }
+                        }
+                        return;
+                    }
+                    if let Err(err) = run_pinned_blocking_encoder(
+                        source,
+                        frame_tx,
+                        enc_abr,
+                        enc_input_seq,
+                        enc_input_wake,
+                        enc_tele,
+                        enc_stop,
+                        enc_stats,
+                        enc_display_id,
+                        enc_cursor,
+                        enc_bulk_feed,
+                        initial_kbps,
+                        high_entropy_synthetic,
+                        vt_data_rate_limits_mode,
+                        receiver_video_capability,
+                        prestarted_capture,
+                        enc_wan_hooks,
+                        renderer,
+                    ) {
+                        let _ = err_tx.send(err);
+                    }
+                };
+                let had_prestarted = worker.is_some();
+                let enc_spawned_at = worker
+                    .as_ref()
+                    .map_or_else(Instant::now, EncoderStartup::spawned_at);
+                let spawned = match worker {
+                    Some(worker) => worker.release(Box::new(run_encoder)),
+                    None => std::thread::Builder::new()
+                        .name(ENCODER_THREAD_NAME.into())
+                        .spawn(run_encoder),
+                };
+                let enc_thread = match spawned {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let failed_worker = super::AbandonedWorker::new(
+                            if had_prestarted {
+                                PRESTART_THREAD_NAME
+                            } else {
+                                ENCODER_THREAD_NAME
+                            },
+                            enc_spawned_at,
+                            Duration::ZERO,
+                            super::WorkerFaultDisposition::SpawnFailed,
+                            Some(e.to_string()),
+                        );
+                        eprintln!("[plugged-in-session] {}", failed_worker.notice());
+                        stats.record_abandoned_worker(&failed_worker);
+                        if let Some(w) = workers_guard.ctrl.as_mut() {
+                            w.teardown_started = Some(Instant::now());
+                        }
+                        stop_ctrl_and_release_input(
+                            internal_shutdown_tx,
+                            ctrl_task,
+                            ctrl_spawned_at,
+                            &stats,
+                        )
+                        .await;
+                        workers_guard.ctrl = None;
+                        stop_flag.store(true, Ordering::SeqCst);
+                        media_session.close();
+                        control_session.close();
+                        media_rx_task.abort();
+                        workers_guard.media_rx = None;
+                        power.finish(None);
+                        return Err(format!(
+                            "failed to spawn plugged-in-screen-host thread: {e}"
+                        ));
+                    }
+                };
+                workers_guard.encoder = Some(TrackedHostWorker {
+                    name: ENCODER_THREAD_NAME,
+                    spawned_at: enc_spawned_at,
+                    teardown_started: None,
+                    abort_handle: None,
+                });
+
+                encoder = Some((enc_thread, enc_spawned_at));
+            }
+            // Platform-agnostic `PICR` cursor sender over the `VO` control session (single owner).
+            let cursor_spawned_at = Instant::now();
+            let cursor_task = {
+                let cur_session = control_session.clone();
+                let cur_stop = Arc::clone(&stop_flag);
+                let cur_shutdown_rx = internal_shutdown_rx.clone();
+                spawn_cursor_sender(
+                    cursor.clone(),
+                    Arc::clone(&active_display_id),
+                    wire_gen,
+                    move |pkt| cur_session.send_raw_datagram(pkt).is_ok(),
+                    move || cur_stop.load(Ordering::Relaxed) || *cur_shutdown_rx.borrow(),
+                )
+            };
+            workers_guard.cursor = Some(TrackedHostWorker {
+                name: CURSOR_TASK_NAME,
+                spawned_at: cursor_spawned_at,
+                teardown_started: None,
+                abort_handle: Some(cursor_task.abort_handle()),
+            });
+
+            // Concurrent low-priority bulk workload on `VO`, started only after viewer activity.
+            let bulk_task = bulk_workload
+                .zip(bulk_feed.clone())
+                .map(|(workload, feed)| {
+                    let spawned_at = Instant::now();
+                    let handle = spawn_bulk_sender(
+                        control_session.clone(),
+                        Arc::clone(&relay_clamp),
+                        workload,
+                        feed,
+                        Arc::clone(&stats),
+                        internal_shutdown_rx.clone(),
+                    );
+                    workers_guard.bulk = Some(TrackedHostWorker {
+                        name: BULK_TASK_NAME,
+                        spawned_at,
+                        teardown_started: None,
+                        abort_handle: Some(handle.abort_handle()),
+                    });
+                    (handle, spawned_at)
+                });
+            let mut last_media_stats_publish: Option<Instant> = None;
+
+            let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
+
+            let mut last_media_network_path: NetworkPath = media_session.network_path();
+            let mut deferred_parity_deadline: Option<tokio::time::Instant> = None;
+            // 10 Hz path/tier observation so relay clamping engages and lifts even on a static screen
+            // (no frames flowing) and time-driven stress presets advance.
+            let mut path_tick = tokio::time::interval(Duration::from_millis(100));
+            path_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                // A route change (e.g. `DirectLan` 5 ms -> `TailscaleDirect` 30 ms) re-anchors ABR
+                // `min_rtt` at once instead of reading the higher base RTT as a standing queue.
+                if stress.is_armed() {
+                    stress.tick(now_monotonic_us());
+                }
+                let current_path = media_session.network_path();
+                let tier = media_session.carrier_tier();
+                if relay_clamp.observe_legs(
+                    tier,
+                    &current_path,
+                    control_session.carrier_tier(),
+                    &control_session.network_path(),
+                ) || tier != last_tier
+                {
+                    reanchor_abr_on_path_switch(&abr, &stats, true);
+                    wake_encoder(&input_wake);
+                } else if current_path != last_media_network_path {
+                    reanchor_abr_on_path_switch(&abr, &stats, false);
+                }
+                last_tier = tier;
+                last_media_network_path = current_path;
+                stats
+                    .carrier_tier
+                    .store(relay_clamp.carrier_tier().to_code(), Ordering::Release);
+                stats
+                    .relayed_low_bandwidth
+                    .store(relay_clamp.is_relayed_low_bandwidth(), Ordering::Release);
+                // The paired `VI` leg shares the physical link with `VO` bulk: feed its RTT/CE/loss.
+                if let Some(ref feed) = bulk_feed
+                    && last_media_stats_publish
+                        .is_none_or(|t| t.elapsed() >= PAIRED_MEDIA_STATS_INTERVAL)
+                {
+                    feed.update_paired_media_stats_now(&media_session.stats());
+                    last_media_stats_publish = Some(Instant::now());
+                }
+                tokio::select! {
+                    biased;
+                    changed = cfg.shutdown.changed() => {
+                        if changed.is_err() || *cfg.shutdown.borrow() {
+                            shutdown_requested = true;
+                            break;
+                        }
+                    }
+                    ack = power.next_will_sleep() => {
+                        sleep_ack = Some(ack);
+                        break;
+                    }
+                    () = &mut revocation => { revoked = true; break; }
+                    () = control_session.closed() => { disconnected = true; break; }
+                    () = media_session.closed() => { disconnected = true; break; }
+                    () = AudioGrant::ready(audio.as_ref()), if audio.is_some() => {
+                        if let Some(grant) = &audio { grant.drain(&media_session); }
+                    }
+                    ev = rebind.next_rebind() => {
+                        // Tier 3: rebind the active `iroh` rig at once (Wi-Fi <-> cellular / wake).
+                        #[cfg(feature = "iroh-wan")]
+                        if let Some(rig) = cfg.iroh_rig.as_ref() {
+                            let rig = Arc::clone(rig);
+                            tokio::spawn(async move { rig.network_change().await });
+                        }
+                        rebind_host_endpoints(
+                            cfg.control_peer.as_deref(),
+                            cfg.media_peer.as_deref(),
+                            &ev,
+                            &abr,
+                            &stats,
+                            telemetry.as_deref(),
+                            network_path_code(&last_media_network_path),
+                        )
+                        .await;
+                        // The rebind already re-anchored ABR for whatever path is current now.
+                        last_media_network_path = media_session.network_path();
+                    }
+                    () = carrier_changed(&carrier_signal, last_tier, || media_session.carrier_tier()) => continue,
+                    () = async {
+                        if let Some(dl) = deferred_parity_deadline {
+                            tokio::time::sleep_until(dl).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if !deferred_parity.is_empty() => {
+                        let slices = std::mem::take(&mut deferred_parity);
+                        deferred_parity_deadline = None;
+                        flush_deferred_parity(&media_session, slices).await;
+                    }
+                    _ = path_tick.tick() => {
+                        if let Some(ledger) = blackout.as_ref() {
+                            if abr.lock().is_ok_and(|gate| gate.is_first_picture_acknowledged()) {
+                                blackout = None;
+                            } else if ledger.remaining(now_monotonic_us()).is_zero() {
                                 break;
                             }
                         }
+                        // Drain the lock-free `rtrb` producer rings into the flight recorder every
+                        // 100 ms so they never fill (256 KiB) on long sessions.
+                        if let Some(ref tele) = telemetry {
+                            tele.drain_producers();
+                        }
                     }
-                    None => break,
+                    maybe_frame = frame_rx.recv() => {
+                        match maybe_frame {
+                            Some((mut ef, fec_group, enc_start_us)) => {
+                                // Never label a pre-handoff encoder backlog as a new generation.
+                                if enc_start_us < accept_frames_after { continue; }
+                                if require_idr && !ef.is_keyframe { continue; }
+                                if !deferred_parity.is_empty() {
+                                    let slices = std::mem::take(&mut deferred_parity);
+                                    deferred_parity_deadline = None;
+                                    flush_deferred_parity(&media_session, slices).await;
+                                }
+                                if relay_clamp.video_paused() {
+                                    // `DirectOnlyPause`: drop video while relayed; `VO` stays live.
+                                    continue;
+                                }
+                                let send_us = now_monotonic_us();
+                                ef.send_ts_us = send_us;
+                                let (abr_kbps, need_vcfg_reannounce, current_wire_gen) = abr
+                                    .lock()
+                                    .map(|g| {
+                                        (
+                                            g.current_kbps(),
+                                            ef.is_keyframe && !g.is_first_picture_acknowledged(),
+                                            g.wire_stream_gen(),
+                                        )
+                                    })
+                                    .unwrap_or((0, false, wire_gen));
+                                if need_vcfg_reannounce
+                                    && let Some(pkt) = encode_vcfg_datagram(
+                                        current_wire_gen,
+                                        ef.width,
+                                        ef.height,
+                                        60,
+                                        source == HostSourceMode::Virtual,
+                                        cursor.decision().is_some_and(|d| d.cursor_separated),
+                                    )
+                                {
+                                    let _ = control_session.send_raw_datagram(pkt);
+                                }
+                                // Query the live `VI` datagram ceiling per frame (never cached).
+                                let max_dgram = effective_max_dgram(&media_session, remote_ip);
+                                let (outcome, slice_count, wire_with_fec_bytes, frame_deferred) =
+                                    send_encoded_frame_pinned_counted(
+                                        &media_session,
+                                        &ef,
+                                        max_dgram,
+                                        fec_group,
+                                        (abr_kbps > 0).then_some(abr_kbps),
+                                        audio.as_ref(),
+                                    )
+                                    .await;
+                                match outcome {
+                                    PinnedSendOutcome::Sent => {
+                                        require_idr = false;
+                                        if ef.is_keyframe
+                                            && let Ok(mut throttle) = forced_idr_throttle.lock()
+                                        {
+                                            throttle.on_idr_sent(Instant::now(), ef.frame_id);
+                                        }
+                                        if !frame_deferred.is_empty() {
+                                            deferred_parity = frame_deferred;
+                                            deferred_parity_deadline = Some(
+                                                tokio::time::Instant::now() + DEFERRED_PARITY_IDLE_FLUSH,
+                                            );
+                                        }
+                                        if ef.frame_id > 0 {
+                                            stats.frames_sent.fetch_add(1, Ordering::Release);
+                                            stats.width.store(ef.width, Ordering::Release);
+                                            stats.height.store(ef.height, Ordering::Release);
+                                            if let Some(ref tele) = telemetry {
+                                                record_pinned_frame_host(
+                                                    tele,
+                                                    host_tx_prod.as_mut(),
+                                                    &ef,
+                                                    HostSendTiming {
+                                                        enc_start_us,
+                                                        send_us,
+                                                        tx_done_us: now_monotonic_us(),
+                                                        slice_count,
+                                                        wire_with_fec_bytes,
+                                                        fec_group,
+                                                        abr_kbps,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    PinnedSendOutcome::OversizedDatagram {
+                                        attempted,
+                                        max_allowed,
+                                    } => {
+                                        handle_pinned_oversized_datagram(
+                                            &stats,
+                                            telemetry.as_deref(),
+                                            &abr,
+                                            &ef,
+                                            attempted,
+                                            max_allowed,
+                                        );
+                                    }
+                                    PinnedSendOutcome::DroppedCongested | PinnedSendOutcome::Rejected => {
+                                        if outcome == PinnedSendOutcome::DroppedCongested {
+                                            recover_congested_frame_throttled(
+                                                &abr,
+                                                &input_wake,
+                                                &forced_idr_throttle,
+                                                media_session.rtt(),
+                                            );
+                                        }
+                                        if ef.frame_id > 0
+                                            && let Some(ref tele) = telemetry
+                                        {
+                                            tele.record_drop(
+                                                host_tx_prod.as_mut(),
+                                                telemetry::TraceRole::Host,
+                                                "host_backpressure",
+                                                ef.capture_seq,
+                                                Some(ef.frame_id),
+                                                "Pinned media send backpressure; frame shed",
+                                            );
+                                        }
+                                    }
+                                    PinnedSendOutcome::Closed => {
+                                        if ef.frame_id > 0
+                                            && let Some(ref tele) = telemetry
+                                        {
+                                            tele.record_drop(
+                                                host_tx_prod.as_mut(),
+                                                telemetry::TraceRole::Host,
+                                                "host_backpressure",
+                                                ef.capture_seq,
+                                                Some(ef.frame_id),
+                                                "Pinned media connection closed during send",
+                                            );
+                                        }
+                                        disconnected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            None => break,
+                        }
+                    }
                 }
             }
+
+            cursor_worker = Some((cursor_task, cursor_spawned_at));
+            bulk_worker = bulk_task;
         }
+        // Step 1: stop `PIIN` intake and release held input with zero delay (`ctrl_task` exits and
+        // `InputInjectorGuard::drop` runs `release_all()`). F-13: this runs unconditionally
+        // before any media wait (deferred parity flush, drain, encoder join).
+        if let Some(w) = workers_guard.ctrl.as_mut() {
+            w.teardown_started = Some(Instant::now());
+        }
+        stop_ctrl_and_release_input(internal_shutdown_tx, ctrl_task, ctrl_spawned_at, &stats).await;
+        workers_guard.ctrl = None;
+
+        if !disconnected && !deferred_parity.is_empty() && !media_session.is_closed() {
+            flush_deferred_parity(&media_session, deferred_parity).await;
+        }
+        let failure = disconnected
+            .then(|| {
+                LegFailureKind::classify(
+                    control_session.close_disposition(),
+                    media_session.close_disposition(),
+                )
+            })
+            .flatten();
+        let retry = recovery.as_ref().zip(failure);
+        let close_code = if shutdown_requested {
+            APP_CLOSE_USER_STOP
+        } else if sleep_ack.is_some() {
+            APP_CLOSE_SYSTEM_SLEEP
+        } else if revoked {
+            APP_CLOSE_REVOKED
+        } else if retry.is_some() {
+            APP_CLOSE_SUPERSEDED
+        } else {
+            APP_CLOSE_NORMAL
+        };
+        if retry.is_some() {
+            close_pair(&control_session, &media_session, close_code);
+        }
+        if let Some(w) = workers_guard.bulk.as_mut() {
+            w.teardown_started = Some(Instant::now());
+        }
+        stop_bulk_task(bulk_worker, &stats).await;
+        workers_guard.bulk = None;
+        // Only a graceful host-initiated shutdown with a JSONL trace writer gives in-flight
+        // `FrameHost` slices a bounded drain window (covering wireless/AWDL jitter bursts up to
+        // ~350 ms) before `CONNECTION_CLOSE`; exit immediately if the viewer already closed. Sleep,
+        // disconnect, and untraced revocation close at once.
+        let traced_drain = shutdown_requested
+            && sleep_ack.is_none()
+            && telemetry.as_ref().is_some_and(|t| t.has_writer());
+        if traced_drain {
+            tokio::select! {
+                biased;
+                () = control_session.closed() => {}
+                () = media_session.closed() => {}
+                () = tokio::time::sleep(Duration::from_millis(400)) => {}
+            }
+        }
+
+        close_pair(&control_session, &media_session, close_code);
+        media_rx_task.abort();
+        workers_guard.media_rx = None;
+        if let Some((cursor_task, cursor_spawned_at)) = cursor_worker {
+            if let Some(w) = workers_guard.cursor.as_mut() {
+                w.teardown_started = Some(Instant::now());
+            }
+            stop_cursor_task(cursor_task, cursor_spawned_at, &stats).await;
+            workers_guard.cursor = None;
+        }
+        let Some((config, failure)) = retry else {
+            break;
+        };
+        if stats.abandoned_workers() > 0 || release_failed.load(Ordering::Acquire) {
+            break;
+        }
+        let ledger = blackout.get_or_insert_with(|| {
+            SessionRecoverySupervisor::new(
+                now_monotonic_us(),
+                config.overall_budget,
+                config.max_attempts,
+            )
+        });
+        let replacement = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut cfg.shutdown) => { shutdown_requested = true; break; }
+            ack = power.next_will_sleep() => { sleep_ack = Some(ack); break; }
+            () = &mut revocation => break,
+            result = replace_pair(config, pair_generation, failure, &mut rebind, ledger, |_| {}) => {
+                let Ok(pair) = result else { break };
+                pair
+            }
+        };
+        pair_generation = replacement.pair_generation;
+        cfg.control_peer = replacement.control_peer;
+        cfg.media_peer = replacement.media_peer;
+        cfg.iroh_rig = None;
+        control_session = replacement.control.with_stress(Arc::clone(&stress));
+        media_session = replacement.media.with_stress(Arc::clone(&stress));
+        last_injected_input_seq.store(0, Ordering::Release);
+        *input_wake
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+        accept_frames_after = now_monotonic_us();
+        while frame_rx.try_recv().is_ok() {}
+        let generation = next_stream_generation();
+        wire_gen = wire_stream_gen(generation);
+        {
+            let mut gate = abr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gate.advance_generation(generation);
+            gate.request_manual_keyframe();
+        }
+        wake_encoder(&input_wake);
     }
 
     drop(audio);
+    if let Some(config) = recovery.as_ref() {
+        config.provider.cancel();
+    }
     // No rebind may race teardown; also unregisters its power/network listeners.
     drop(rebind);
-    // Step 1: stop `PIIN` intake and release held input with zero delay (`ctrl_task` exits and
-    // `InputInjectorGuard::drop` runs `release_all()`). F-13: this runs unconditionally
-    // before any media wait (deferred parity flush, drain, encoder join).
-    if let Some(w) = workers_guard.ctrl.as_mut() {
-        w.teardown_started = Some(Instant::now());
+    if let Some(prestarted) = prestarted_capture {
+        prestarted.cancel_bounded().await;
     }
-    stop_ctrl_and_release_input(&internal_shutdown_tx, ctrl_task, ctrl_spawned_at, &stats).await;
-    workers_guard.ctrl = None;
-
-    if !deferred_parity.is_empty() && !media_session.is_closed() {
-        let slices = std::mem::take(&mut deferred_parity);
-        flush_deferred_parity(&media_session, slices).await;
-    }
-
     // Step 2: stop capture, cancel the bulk workload, and drop every queued media slice.
     drop(frame_rx);
     stop_flag.store(true, Ordering::SeqCst);
     if let Ok(_guard) = input_wake.0.lock() {
         input_wake.1.notify_all();
     }
-    if let Some(w) = workers_guard.bulk.as_mut() {
-        w.teardown_started = Some(Instant::now());
-    }
-    stop_bulk_task(bulk_task, &stats).await;
-    workers_guard.bulk = None;
-    // Only a graceful host-initiated shutdown with a JSONL trace writer gives in-flight
-    // `FrameHost` slices a bounded drain window (covering wireless/AWDL jitter bursts up to
-    // ~350 ms) before `CONNECTION_CLOSE`; exit immediately if the viewer already closed. Sleep,
-    // disconnect, and untraced revocation close at once.
-    let traced_drain = shutdown_requested
-        && sleep_ack.is_none()
-        && telemetry.as_ref().is_some_and(|t| t.has_writer());
-    if traced_drain {
-        tokio::select! {
-            biased;
-            () = control_session.closed() => {}
-            () = media_session.closed() => {}
-            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+    if let Some((enc_thread, enc_spawned_at)) = encoder {
+        // Join the dedicated OS capture/encode thread (bounded, F-13) so `MacVirtualDisplay` /
+        // `MacScreenCapturer` / `LinuxVaapiHevcEncoder` drop cleanly. A wedged or panicked worker is
+        // recorded as a fault with its actual spawn age; input was already released in step 1 and the
+        // legs are closed.
+        if let Some(w) = workers_guard.encoder.as_mut() {
+            w.teardown_started = Some(Instant::now());
         }
+        let _encoder_faulted = join_encoder_bounded(enc_thread, enc_spawned_at, &stats).await;
+        workers_guard.encoder = None;
     }
-    media_session.close();
-    control_session.close();
-    media_rx_task.abort();
-    workers_guard.media_rx = None;
-
-    if let Some(w) = workers_guard.cursor.as_mut() {
-        w.teardown_started = Some(Instant::now());
-    }
-    stop_cursor_task(cursor_task, cursor_spawned_at, &stats).await;
-    workers_guard.cursor = None;
-
-    // Join the dedicated OS capture/encode thread (bounded, F-13) so `MacVirtualDisplay` /
-    // `MacScreenCapturer` / `LinuxVaapiHevcEncoder` drop cleanly. A wedged or panicked worker is
-    // recorded as a fault with its actual spawn age; input was already released in step 1 and the
-    // legs are closed.
-    if let Some(w) = workers_guard.encoder.as_mut() {
-        w.teardown_started = Some(Instant::now());
-    }
-    let _encoder_faulted = join_encoder_bounded(enc_thread, enc_spawned_at, &stats).await;
-    workers_guard.encoder = None;
-
     if let Some(ref tele) = telemetry {
         tele.drain_producers();
     }

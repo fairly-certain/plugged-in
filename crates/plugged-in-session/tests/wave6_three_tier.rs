@@ -401,7 +401,10 @@ async fn half_open_quinn_vo_never_blocks_tier3_iroh() {
     );
     let h = h.expect("host settles on tier3");
     let v = v.expect("viewer tier3");
-    assert!(h.is_iroh() && v.is_iroh(), "tier3 iroh must win over a half-open quinn VO");
+    assert!(
+        h.is_iroh() && v.is_iroh(),
+        "tier3 iroh must win over a half-open quinn VO"
+    );
     assert!(
         half_open.is_err(),
         "half-open quinn VO must never receive MAGIC_BOK"
@@ -532,6 +535,7 @@ async fn pinned_viewer_streams_over_tier3_iroh_only_grant() {
             assert!(pair.is_iroh());
             let (control, media) = pair.into_legs(&StressController::new_shared());
             let res = run_pinned_host_streamer(PinnedHostConfig {
+                recovery: None,
                 control_session: control,
                 media_session: media,
                 source: HostSourceMode::Synthetic,

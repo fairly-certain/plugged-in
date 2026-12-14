@@ -707,6 +707,7 @@ async fn a05_wedged_host_encoder_releases_os_input_before_encoder_teardown_wait(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let cfg = PinnedHostConfig {
+        recovery: None,
         control_session: LegSession::from(host_ctrl),
         media_session: LegSession::from(host_media),
         source: HostSourceMode::Synthetic,
@@ -1148,6 +1149,7 @@ async fn a05_host_control_and_encoder_abandon_together_with_distinct_names_and_a
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let cfg = PinnedHostConfig {
+        recovery: None,
         control_session: LegSession::from(host_ctrl),
         media_session: LegSession::from(host_media),
         source: HostSourceMode::Synthetic,

@@ -16,6 +16,8 @@
 //!
 //! Everything here is pure and clock-parameterised (`now_us`), so tests are deterministic.
 
+pub use crate::session_recovery::*;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 

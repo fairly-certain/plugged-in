@@ -9,8 +9,13 @@
 //! - `lifecycle`: ~75 ms debounced `RebindCoordinator` over sleep/wake and network changes
 #![forbid(unsafe_code)]
 
-#[cfg(all(feature = "macos-fast-udp", any(target_os = "ios", plugged_in_app_store)))]
-compile_error!("`macos-fast-udp` (`quinn-udp/fast-apple-datapath`) uses private Darwin `sendmsg_x`/`recvmsg_x` symbols and is forbidden on iOS and App Store builds.");
+#[cfg(all(
+    feature = "macos-fast-udp",
+    any(target_os = "ios", plugged_in_app_store)
+))]
+compile_error!(
+    "`macos-fast-udp` (`quinn-udp/fast-apple-datapath`) uses private Darwin `sendmsg_x`/`recvmsg_x` symbols and is forbidden on iOS and App Store builds."
+);
 
 // Linked only behind `macos-fast-udp` to feature-unify `fast-apple-datapath` onto
 // `quinn`'s own `quinn-udp 0.5.16` dependency (see Cargo.toml).
@@ -34,8 +39,7 @@ pub use candidates::{
     MAX_GATHERED_CANDIDATES, TAILSCALE_GATHER_TIMEOUT, build_candidates_from_snapshot,
     expand_dial_candidates, gather_candidates_for_peer, gather_local_candidates,
     is_allowed_direct_lan_ipv4, is_allowed_direct_lan_ipv6, is_link_local_ipv6,
-    is_link_local_socket_addr, is_tailscale_ipv4, is_tailscale_ipv6,
-    normalize_wire_candidate_addr,
+    is_link_local_socket_addr, is_tailscale_ipv4, is_tailscale_ipv6, normalize_wire_candidate_addr,
 };
 #[cfg(unix)]
 pub use identity::FileIdentityStore;
@@ -51,8 +55,8 @@ pub use plugged_in_protocol::{
 };
 pub use quic::{
     ConnectFailure, ConnectionFailure, ControlChannel, ControlReceiver, ControlSender,
-    DatagramSendFailure, IncomingPeer, IncomingPeerFuture, InputSender, LateArmedPinHandle,
-    NodeId, PathKind, PeerSession, QuicPeer, SessionRole, SocketAddressFamily, StreamReadFailure,
+    DatagramSendFailure, IncomingPeer, IncomingPeerFuture, InputSender, LateArmedPinHandle, NodeId,
+    PathKind, PeerSession, QuicPeer, SessionRole, SocketAddressFamily, StreamReadFailure,
     StreamWriteFailure, TransportError, normalize_target_for_socket, preferred_wildcard_bind_ip,
 };
 pub use sim::{InMemoryLink, NetProfile, PacketDelivery, SimSession, SimStats};
@@ -62,8 +66,9 @@ pub use tailscale::{
     TailscaleStatusUpdate, TailscaleWatcherConfig, discover_tailscale,
 };
 pub use traits::{
-    TransportEndpoint, TransportIncoming, TransportPathStats, TransportPeer, TransportSession,
-    TransportStats, TransportUdpStats,
+    APP_CLOSE_NORMAL, APP_CLOSE_REVOKED, APP_CLOSE_SUPERSEDED, APP_CLOSE_SYSTEM_SLEEP,
+    APP_CLOSE_USER_STOP, SessionCloseDisposition, TransportEndpoint, TransportIncoming,
+    TransportPathStats, TransportPeer, TransportSession, TransportStats, TransportUdpStats,
 };
 
 #[cfg(all(test, target_os = "macos", feature = "macos-fast-udp"))]

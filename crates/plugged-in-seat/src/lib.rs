@@ -1882,6 +1882,29 @@ struct SeatState {
 }
 
 impl SeatState {
+    /// U3 only continues an existing host grant. Seat-wide sleep and lockdown
+    /// fence all preceding generations before asynchronous teardown starts.
+    fn verify_same_generation_grant(
+        &self,
+        session_id: &str,
+        custody_gen: u64,
+    ) -> Result<(), String> {
+        if let Some(active) = &self.active_screen
+            && active.role == "host"
+            && active.session_id == session_id
+            && active.custody_gen == custody_gen
+            && custody_gen > self.custody.fenced_through
+            && !self.retired_screen_sessions.contains(session_id)
+            && active.running.load(Ordering::Acquire)
+            && active.connected.load(Ordering::Acquire)
+            && !active.supervisor.cleanup_started.load(Ordering::Acquire)
+            && !*active.supervisor.shutdown_tx.borrow()
+        {
+            return Ok(());
+        }
+        Err("screen host grant is no longer active".into())
+    }
+
     /// Final custody gate, called under the state lock right before a screen session is
     /// spawned and installed. Ends `token`'s reservation and reports whether the install may
     /// go ahead: the reservation must still be live, and no session from a newer generation
@@ -2332,6 +2355,18 @@ impl SeatService {
     #[must_use]
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
+    }
+
+    /// Check host custody under the same lock used for stop and replacement.
+    pub async fn verify_same_generation_grant(
+        &self,
+        session_id: &str,
+        custody_gen: u64,
+    ) -> Result<(), String> {
+        self.state
+            .lock()
+            .await
+            .verify_same_generation_grant(session_id, custody_gen)
     }
 
     /// Gracefully stop any active KVM or screen-sharing session (releasing held keys &
@@ -4204,6 +4239,7 @@ impl SeatService {
                     receiver_video_capability: None,
                     diagnostics_stress,
                     relay_clamp: Some(relay_clamp),
+                    recovery: None,
                     iroh_rig,
                 };
                 #[cfg(target_os = "linux")]
@@ -9940,6 +9976,161 @@ mod tests {
             flight: None,
             supervisor,
         });
+    }
+
+    #[tokio::test]
+    async fn a06_only_the_live_host_grant_can_replace_a_pair() {
+        let dir = std::env::temp_dir().join(format!("pi-a06-{}", std::process::id()));
+        let lease = SeatLease::acquire_in(&dir, "test-a06").expect("seat lease");
+        let svc = SeatService::new(lease, loopback_opts());
+        let (tx, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = rx.changed().await;
+        });
+        install_test_host_screen(
+            &svc,
+            "active",
+            Arc::new(PinnedHostStats::new()),
+            tx.clone(),
+            task,
+            None,
+            None,
+        )
+        .await;
+        {
+            let mut st = svc.state.lock().await;
+            let generation = st.active_screen.as_ref().unwrap().custody_gen;
+            assert!(
+                st.verify_same_generation_grant("active", generation)
+                    .is_ok()
+            );
+            assert!(
+                st.verify_same_generation_grant("other", generation)
+                    .is_err()
+            );
+            assert!(
+                st.verify_same_generation_grant("active", generation + 1)
+                    .is_err()
+            );
+            st.active_screen.as_mut().unwrap().role = "viewer".into();
+            assert!(
+                st.verify_same_generation_grant("active", generation)
+                    .is_err()
+            );
+            st.active_screen.as_mut().unwrap().role = "host".into();
+            // The same watermark is raised for sleep and seat-wide lockdown.
+            st.custody.fence_all();
+            assert!(
+                st.verify_same_generation_grant("active", generation)
+                    .is_err()
+            );
+            tx.send_replace(true);
+            assert!(
+                st.verify_same_generation_grant("active", generation)
+                    .is_err()
+            );
+        }
+        svc.shutdown_active().await;
+        assert!(svc.verify_same_generation_grant("active", 1).await.is_err());
+        drop(svc);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a06_replacement_waits_for_seat_custody_and_lockdown_cancels_both_peers() {
+        use plugged_in_session::{
+            GrantCheckOutcome, LegFailureKind, RecoveryError, ReplacementPairRequest,
+            SameGrantReplacementCoordinator,
+        };
+        use tokio::time::timeout;
+
+        let seat = test_seat("a06-lockdown", None);
+        let (tx, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = rx.changed().await;
+        });
+        install_test_host_screen(
+            &seat.svc,
+            "active",
+            Arc::new(PinnedHostStats::new()),
+            tx,
+            task,
+            None,
+            None,
+        )
+        .await;
+        let state = seat.svc.state.lock().await;
+        let generation = state.active_screen.as_ref().unwrap().custody_gen;
+        let svc = seat.svc.clone();
+        let (events, mut checks) = tokio::sync::mpsc::unbounded_channel();
+        let coordinator = SameGrantReplacementCoordinator::new(
+            "active".into(),
+            generation,
+            move |id, generation| {
+                let svc = svc.clone();
+                let id = id.to_owned();
+                let events = events.clone();
+                async move {
+                    events.send("checking").unwrap();
+                    match svc.verify_same_generation_grant(&id, generation).await {
+                        Ok(()) => {
+                            events.send("valid").unwrap();
+                            GrantCheckOutcome::Valid
+                        }
+                        Err(reason) => {
+                            events.send("revoked").unwrap();
+                            GrantCheckOutcome::Revoked(reason)
+                        }
+                    }
+                }
+            },
+        );
+        let request = ReplacementPairRequest {
+            session_id: "active".into(),
+            custody_generation: generation,
+            next_pair_generation: 2,
+            attempt: 1,
+            max_attempts: 6,
+            deadline: Duration::from_secs(5),
+            failure_kind: LegFailureKind::Both,
+        };
+        let host = coordinator.host_provider();
+        let viewer = coordinator.viewer_provider();
+        let host_request = request.clone();
+        let waiting = tokio::spawn(async move { host.establish_replacement(host_request).await });
+        let budget = Duration::from_secs(1);
+        assert_eq!(
+            timeout(budget, checks.recv()).await.unwrap(),
+            Some("checking")
+        );
+        assert!(!waiting.is_finished());
+        drop(state);
+        assert_eq!(timeout(budget, checks.recv()).await.unwrap(), Some("valid"));
+
+        // The host is parked in rendezvous. Lockdown fences the grant under
+        // the same mutex the viewer is already queued on.
+        let mut state = seat.svc.state.lock().await;
+        let joining = tokio::spawn(async move { viewer.establish_replacement(request).await });
+        assert_eq!(
+            timeout(budget, checks.recv()).await.unwrap(),
+            Some("checking")
+        );
+        state.custody.fence_all();
+        drop(state);
+        timeout(budget, async {
+            assert_eq!(checks.recv().await, Some("revoked"));
+            for peer in [joining, waiting] {
+                assert!(matches!(
+                    peer.await.unwrap(),
+                    Err(RecoveryError::Terminal(_))
+                ));
+            }
+            coordinator.host_provider().cancelled().await;
+        })
+        .await
+        .expect("lockdown must wake both peers without waiting for the dial deadline");
+        assert!(coordinator.last_binding_digest().is_none());
+        seat.svc.shutdown_active().await;
     }
 
     /// Tier A `A05`: a wedged Seat host task (both abortable-on-timeout and truly unabortable /

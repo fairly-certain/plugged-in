@@ -15,6 +15,46 @@ use plugged_in_protocol::{CarrierTier, ControlMessage, InputEvent, NetworkPath};
 use crate::bulk::{BulkTransferStats, PerPathBulkYielder};
 use crate::quic::{NodeId, PathKind, SessionRole, TransportError};
 
+/// Application close codes are stable across carriers. Only SUPR invites a retry.
+pub const APP_CLOSE_NORMAL: u32 = 0;
+pub const APP_CLOSE_USER_STOP: u32 = 0x5354_4F50;
+pub const APP_CLOSE_REVOKED: u32 = 0x5245_564B;
+pub const APP_CLOSE_SYSTEM_SLEEP: u32 = 0x534C_4550;
+pub const APP_CLOSE_SUPERSEDED: u32 = 0x5355_5052;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCloseDisposition {
+    Open,
+    LocalClose,
+    PeerGraceful { code: u32 },
+    Superseded,
+    IdleTimeout,
+    Reset,
+    TransportLost(String),
+}
+
+impl SessionCloseDisposition {
+    #[must_use]
+    pub fn from_application_code(code: u64) -> Self {
+        // Never truncate an unknown 62-bit code into the recovery signal.
+        if code == u64::from(APP_CLOSE_SUPERSEDED) {
+            Self::Superseded
+        } else {
+            Self::PeerGraceful {
+                code: u32::try_from(code).unwrap_or(u32::MAX),
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn is_recoverable_blackout(&self) -> bool {
+        matches!(
+            self,
+            Self::IdleTimeout | Self::Reset | Self::TransportLost(_) | Self::Superseded
+        )
+    }
+}
+
 /// Per-path congestion, RTT, loss, and MTU metrics snapshot.
 ///
 /// Mirrors the telemetry fields needed by SCReAM/GCC ABR (`W1-02`) and per-path bulk

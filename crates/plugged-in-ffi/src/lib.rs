@@ -395,6 +395,7 @@ impl MobileSessionMetaContext {
 pub const fn link_status_str(status: SessionLinkStatus) -> &'static str {
     match status {
         SessionLinkStatus::Waiting => "waiting",
+        SessionLinkStatus::Reconnecting => "reconnecting",
         SessionLinkStatus::Live => "live",
         SessionLinkStatus::IdleSkipping => "idle_skipping",
         SessionLinkStatus::Degraded => "degraded",
@@ -419,14 +420,28 @@ pub fn touch_to_input_events(
             let s1 = seq.fetch_add(1, Ordering::Relaxed) + 1;
             let s2 = seq.fetch_add(1, Ordering::Relaxed) + 1;
             [
-                Some(InputEvent::new(s1, ts_us, InputKind::MouseAbs, 0, abs_x, abs_y)),
+                Some(InputEvent::new(
+                    s1,
+                    ts_us,
+                    InputKind::MouseAbs,
+                    0,
+                    abs_x,
+                    abs_y,
+                )),
                 Some(InputEvent::new(s2, ts_us, InputKind::MouseButton, 0, 1, 0)),
             ]
         }
         TOUCH_ACTION_MOVE => {
             let s1 = seq.fetch_add(1, Ordering::Relaxed) + 1;
             [
-                Some(InputEvent::new(s1, ts_us, InputKind::MouseAbs, 0, abs_x, abs_y)),
+                Some(InputEvent::new(
+                    s1,
+                    ts_us,
+                    InputKind::MouseAbs,
+                    0,
+                    abs_x,
+                    abs_y,
+                )),
                 None,
             ]
         }
@@ -434,7 +449,14 @@ pub fn touch_to_input_events(
             let s1 = seq.fetch_add(1, Ordering::Relaxed) + 1;
             let s2 = seq.fetch_add(1, Ordering::Relaxed) + 1;
             [
-                Some(InputEvent::new(s1, ts_us, InputKind::MouseAbs, 0, abs_x, abs_y)),
+                Some(InputEvent::new(
+                    s1,
+                    ts_us,
+                    InputKind::MouseAbs,
+                    0,
+                    abs_x,
+                    abs_y,
+                )),
                 Some(InputEvent::new(s2, ts_us, InputKind::MouseButton, 0, 0, 0)),
             ]
         }
@@ -465,7 +487,14 @@ pub fn make_mouse_button_event(
     ts_us: u64,
 ) -> InputEvent {
     let s = seq.fetch_add(1, Ordering::Relaxed) + 1;
-    InputEvent::new(s, ts_us, InputKind::MouseButton, button, i32::from(pressed), 0)
+    InputEvent::new(
+        s,
+        ts_us,
+        InputKind::MouseButton,
+        button,
+        i32::from(pressed),
+        0,
+    )
 }
 
 /// Construct a continuous pixel-precision scroll event (`dx_px`, `dy_px` encoded Q8.8 fixed point).

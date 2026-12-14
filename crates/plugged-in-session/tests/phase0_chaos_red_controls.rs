@@ -545,6 +545,7 @@ fn interactive_host_cfg(
     stats: Arc<PinnedHostStats>,
 ) -> PinnedHostConfig {
     PinnedHostConfig {
+        recovery: None,
         control_session: control,
         media_session: media,
         source: HostSourceMode::Synthetic,

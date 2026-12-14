@@ -1053,6 +1053,7 @@ mod tests {
         stats: Arc<PinnedHostStats>,
     ) -> PinnedHostConfig {
         PinnedHostConfig {
+            recovery: None,
             control_session: control_session.into(),
             media_session: media_session.into(),
             source: HostSourceMode::Synthetic,

@@ -174,6 +174,7 @@ fn host_cfg(
     bulk: Option<PinnedBulkWorkloadConfig>,
 ) -> PinnedHostConfig {
     PinnedHostConfig {
+        recovery: None,
         control_session: control,
         media_session: media,
         source: HostSourceMode::Synthetic,
