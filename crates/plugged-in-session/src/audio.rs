@@ -369,7 +369,10 @@ pub trait AudioSink: Send + Sync + 'static {
 pub struct AudioPlayback {
     track: Track,
     sink: Arc<dyn AudioSink>,
+    // Estimate media progress on the viewer clock. Delayed packets must
+    // not buy another full lease just by arriving before the timeout.
     last: Option<Instant>,
+    highest_index: u64,
     waiting_since: Option<Instant>,
     last_hint: Option<Instant>,
     stopped: bool,
@@ -384,6 +387,7 @@ impl AudioPlayback {
             track,
             sink,
             last: None,
+            highest_index: 0,
             waiting_since: None,
             last_hint: None,
             stopped: false,
@@ -510,8 +514,26 @@ impl AudioPlayback {
         {
             self.finish(SoundState::Interrupted);
         }
-        if self.opted_in && !self.stopped && self.track.parse(bytes).is_some() {
-            self.last = Some(now);
+        if self.opted_in
+            && !self.stopped
+            && let Some((index, _)) = self.track.parse(bytes)
+        {
+            // Anchor on first receipt, then advance at most one packet period
+            // per source block, including skipped blocks. Allow 1000 ppm of
+            // clock skew. Never bank future credit after a burst. Reordered
+            // packets may still fill a jitter-buffer hole but cannot renew.
+            let progress = match self.last {
+                None => now,
+                Some(last) => {
+                    let blocks = index.saturating_sub(self.highest_index);
+                    let period = plugged_in_media::audio::PERIOD_US;
+                    let budget =
+                        Duration::from_micros(blocks.saturating_mul(period + period / 1000));
+                    last + budget.min(now.saturating_duration_since(last))
+                }
+            };
+            self.highest_index = self.highest_index.max(index);
+            self.last = Some(progress);
             self.waiting_since = None;
             self.last_hint = None;
             if !self.muted {
@@ -587,6 +609,61 @@ mod tests {
             *sink.0.lock().unwrap(),
             ["resume", "packet", "mute", "stop"]
         );
+    }
+
+    #[test]
+    fn queued_audio_after_host_loss_cannot_extend_playback_at_arrival_rate() {
+        let start = Instant::now();
+        let sink = Arc::new(Sink::default());
+        let mut a = AudioPlayback::new(TRACK, sink.clone());
+        // Samples of the reverse Boat crash trace, on the viewer clock.
+        // Host killed at 3000848 us. Final packet arrived at 4326163 us.
+        for (index, us) in [
+            (189, 2534023),
+            (205, 2650641),
+            (225, 2755086),
+            (242, 2862548),
+            (253, 2973339),
+            (274, 3083952),
+            (291, 3387941),
+            (304, 3522592),
+            (328, 3732605),
+            (360, 3868325),
+            (369, 3968710),
+            (394, 4068762),
+            (411, 4169966),
+        ] {
+            a.receive(&packet(index), start + Duration::from_micros(us));
+        }
+        assert_eq!(a.status.get(), SoundState::Interrupted);
+        let before = sink.0.lock().unwrap().len();
+        a.receive(&packet(460), start + Duration::from_micros(4326163));
+        assert_eq!(sink.0.lock().unwrap().len(), before);
+        assert_eq!(sink.0.lock().unwrap().last(), Some(&"stop"));
+    }
+
+    #[test]
+    fn reordering_duplicates_and_bursts_never_bank_extra_time() {
+        let now = Instant::now();
+        let sink = Arc::new(Sink::default());
+        let mut a = AudioPlayback::new(TRACK, sink);
+        a.receive(&packet(0), now);
+        a.receive(&packet(200), now);
+        a.receive(&packet(199), now + LEASE / 2);
+        a.receive(&packet(200), now + LEASE / 2);
+        assert_eq!(a.last, Some(now));
+        a.receive(&packet(201), now + LEASE);
+        assert_eq!(a.status.get(), SoundState::Interrupted);
+    }
+
+    #[test]
+    fn healthy_audio_with_loss_and_clock_skew_keeps_playing() {
+        let now = Instant::now();
+        let mut a = AudioPlayback::new(TRACK, Arc::new(Sink::default()));
+        for index in (0..240000).step_by(7) {
+            a.receive(&packet(index), now + Duration::from_micros(index * 5004));
+        }
+        assert_eq!(a.status.get(), SoundState::Receiving);
     }
 
     #[test]
