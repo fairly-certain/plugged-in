@@ -96,7 +96,22 @@ pub const kCGScrollWheelEventDeltaAxis2: u32 = 12;
 pub const kCGScrollWheelEventIsContinuous: u32 = 88;
 pub const kCGScrollWheelEventPointDeltaAxis1: u32 = 96;
 pub const kCGScrollWheelEventPointDeltaAxis2: u32 = 97;
+pub const kCGScrollWheelEventScrollPhase: u32 = 99;
+pub const kCGScrollWheelEventMomentumPhase: u32 = 123;
 pub const kCGEventSourceUserData: u32 = 42;
+
+// CGScrollPhase (CF_OPTIONS bitmask from <CoreGraphics/CGEventTypes.h>)
+pub const kCGScrollPhaseBegan: i64 = 1;
+pub const kCGScrollPhaseChanged: i64 = 2;
+pub const kCGScrollPhaseEnded: i64 = 4;
+pub const kCGScrollPhaseCancelled: i64 = 8;
+pub const kCGScrollPhaseMayBegin: i64 = 128;
+
+// CGMomentumScrollPhase (<CoreGraphics/CGEventTypes.h>)
+pub const kCGMomentumScrollPhaseNone: i64 = 0;
+pub const kCGMomentumScrollPhaseBegin: i64 = 1;
+pub const kCGMomentumScrollPhaseContinue: i64 = 2;
+pub const kCGMomentumScrollPhaseEnd: i64 = 3;
 
 // CGEventFlags (device-independent + device-dependent left/right masks from IOLLEvent.h)
 pub const kCGEventFlagMaskAlphaShift: u64 = 0x0001_0000;
@@ -236,9 +251,11 @@ unsafe extern "C" {
         port: CFMachPortRef,
         order: isize,
     ) -> CFRunLoopSourceRef;
+    pub fn CFMachPortInvalidate(port: CFMachPortRef);
     pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     pub fn CFRunLoopGetMain() -> CFRunLoopRef;
     pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    pub fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     pub fn CFRunLoopRun();
     pub fn CFRunLoopRunInMode(
         mode: CFStringRef,
@@ -246,6 +263,7 @@ unsafe extern "C" {
         return_after_source_handled: bool,
     ) -> i32;
     pub fn CFRunLoopStop(rl: CFRunLoopRef);
+    pub fn CFRunLoopWakeUp(rl: CFRunLoopRef);
 }
 
 pub const kCFStringEncodingUTF8: u32 = 0x0800_0100;

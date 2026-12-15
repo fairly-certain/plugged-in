@@ -86,6 +86,11 @@ pub use seat_lease::{
     verify_unix_peer_credentials, verify_unix_peer_uid, verify_unix_peer_with_policy,
 };
 #[cfg(target_os = "macos")]
+pub use macos::viewer_tap::{
+    MacViewerInputTap, MacViewerTapEvent, MacViewerTapMode, is_macos_system_chord,
+    macos_accessibility_trusted, prompt_macos_accessibility_trust,
+};
+#[cfg(target_os = "macos")]
 pub use seat_lease::{inspect_peer_code_identity, query_peer_audit_token};
 pub use traits::{
     CLIPBOARD_MIME_FILE, CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_TEXT_UTF8, CLIPBOARD_MIME_URI_LIST,

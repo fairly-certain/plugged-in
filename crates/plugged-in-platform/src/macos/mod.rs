@@ -9,6 +9,7 @@ pub mod driver;
 pub(crate) mod ffi;
 pub mod inject;
 pub mod power;
+pub mod viewer_tap;
 
 pub use capture::{CaptureControl, MacInputCapture, edge_display_bounds, online_display_rects};
 pub use clipboard::MacClipboard;
@@ -28,4 +29,8 @@ pub use ffi::{
 pub use power::MacPowerBackend;
 pub use inject::{
     MacInputInjector, current_cursor_pos, has_accessibility_permission, main_display_bounds,
+};
+pub use viewer_tap::{
+    MacViewerInputTap, MacViewerTapEvent, MacViewerTapMode, is_macos_system_chord,
+    macos_accessibility_trusted, prompt_macos_accessibility_trust,
 };
