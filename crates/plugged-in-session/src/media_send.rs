@@ -19,12 +19,21 @@ use crate::TAILSCALE_SAFE_MAX_DGRAM;
 /// Floor for the per-frame datagram ceiling: header + minimum payload + slicer QUIC margin.
 pub(crate) const MIN_EFFECTIVE_MAX_DGRAM: usize = VIDEO_SLICE_HDR_LEN + 64 + 16;
 
-/// Shared whole-frame budget for P-frames so stale inter-frames shed promptly under congestion.
-const SLICE_BACKPRESSURE_WAIT: Duration = Duration::from_millis(50);
+/// Shared whole-frame budget for normal P-frames so stale inter-frames shed promptly under
+/// congestion while still spanning a full ~55 ms WAN RTT without false aborts.
+const SLICE_BACKPRESSURE_WAIT: Duration = Duration::from_millis(75);
 /// Extended P-frame budget on Near-3G links (`target_bitrate_kbps < 2_000`) to avoid false shedding.
 const LOW_BITRATE_PFRAME_BACKPRESSURE_WAIT: Duration = Duration::from_millis(100);
+/// Wire-size threshold above which a scene-cut P-frame receives an adaptive drain budget instead
+/// of aborting at the normal P-frame cap and forcing an even larger recovery IDR.
+const GIANT_PFRAME_THRESHOLD_BYTES: usize = 128 * 1024;
+/// Upper bound for giant scene-cut P-frame (`>= 128 KiB`) whole-frame send budget on normal links.
+const GIANT_PFRAME_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_millis(150);
+/// Upper bound for giant scene-cut P-frame (`>= 128 KiB`) whole-frame send budget on Near-3G links
+/// (`target_bitrate_kbps < 2_000`).
+const LOW_BITRATE_GIANT_PFRAME_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_millis(200);
 /// Upper bound for keyframe (IDR) whole-frame send budget so large 4K / high-entropy IDRs finish
-/// draining over WAN instead of aborting at 50 ms and triggering an IDR death spiral.
+/// draining over WAN instead of aborting prematurely and triggering an IDR death spiral.
 const KEYFRAME_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_millis(250);
 /// Extended keyframe ceiling on Near-3G links (`target_bitrate_kbps < 2_000`).
 const LOW_BITRATE_KEYFRAME_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_millis(450);
@@ -57,22 +66,48 @@ const DEFERRED_PARITY_FLUSH_BUDGET: Duration = Duration::from_millis(4);
 
 /// Compute the whole-frame send budget for `frame`.
 ///
-/// - P-frames keep the tight 50 ms budget on normal links, or 100 ms on Near-3G links
-///   (`target_bitrate_kbps < 2_000`).
+/// - Normal P-frames (`< 128 KiB`) keep a tight 75 ms budget on normal links, or 100 ms on
+///   Near-3G links (`target_bitrate_kbps < 2_000`).
+/// - Giant scene-cut P-frames (`>= 128 KiB`) receive an adaptive budget
+///   `clamp(2 * wire_bytes * 8 / max(target_bitrate_kbps * 1000, 750_000), base_wait, max_wait)`
+///   where `base_wait` is `75 ms` (`100 ms` on Near-3G) and `max_wait` is `150 ms` (`200 ms` on
+///   Near-3G), or `max_wait` when `target_bitrate_kbps` is `None`.
 /// - Keyframes receive an adaptive extended budget
-///   `clamp(2 * wire_bytes * 8 / max(target_bitrate_kbps * 1000, 750_000), 50 ms, max_wait)`
+///   `clamp(2 * wire_bytes * 8 / max(target_bitrate_kbps * 1000, 750_000), 75 ms, max_wait)`
 ///   where `max_wait` is `250 ms` normally or `450 ms` when `target_bitrate_kbps < 2_000`
 ///   (or the `250 ms` ceiling when `target_bitrate_kbps` is `None`).
 #[must_use]
 pub fn frame_send_budget(frame: &EncodedFrame, target_bitrate_kbps: Option<u32>) -> Duration {
     let low_bitrate = target_bitrate_kbps.is_some_and(|kbps| kbps < LOW_BITRATE_THRESHOLD_KBPS);
+    let param_bytes = frame
+        .param_sets
+        .as_ref()
+        .map_or(0, |ps| ps.vps.len() + ps.sps.len() + ps.pps.len() + 6);
+    let wire_bytes = frame.hvcc_payload.len() + param_bytes;
+
     if !frame.is_keyframe {
-        return if low_bitrate {
+        let base_wait = if low_bitrate {
             LOW_BITRATE_PFRAME_BACKPRESSURE_WAIT
         } else {
             SLICE_BACKPRESSURE_WAIT
         };
+        if wire_bytes < GIANT_PFRAME_THRESHOLD_BYTES {
+            return base_wait;
+        }
+        let max_wait = if low_bitrate {
+            LOW_BITRATE_GIANT_PFRAME_BACKPRESSURE_MAX_WAIT
+        } else {
+            GIANT_PFRAME_BACKPRESSURE_MAX_WAIT
+        };
+        let Some(kbps) = target_bitrate_kbps else {
+            return max_wait;
+        };
+        let bps = (u128::from(kbps) * 1_000).max(KEYFRAME_BUDGET_MIN_BPS);
+        let budget_us = (2 * (wire_bytes as u128) * 8 * 1_000_000) / bps;
+        let budget = Duration::from_micros(u64::try_from(budget_us).unwrap_or(u64::MAX));
+        return budget.clamp(base_wait, max_wait);
     }
+
     let Some(kbps) = target_bitrate_kbps else {
         return KEYFRAME_BACKPRESSURE_MAX_WAIT;
     };
@@ -81,13 +116,8 @@ pub fn frame_send_budget(frame: &EncodedFrame, target_bitrate_kbps: Option<u32>)
     } else {
         KEYFRAME_BACKPRESSURE_MAX_WAIT
     };
-    let param_bytes = frame
-        .param_sets
-        .as_ref()
-        .map_or(0, |ps| ps.vps.len() + ps.sps.len() + ps.pps.len() + 6);
-    let wire_bytes = (frame.hvcc_payload.len() + param_bytes) as u128;
     let bps = (u128::from(kbps) * 1_000).max(KEYFRAME_BUDGET_MIN_BPS);
-    let budget_us = (2 * wire_bytes * 8 * 1_000_000) / bps;
+    let budget_us = (2 * (wire_bytes as u128) * 8 * 1_000_000) / bps;
     let budget = Duration::from_micros(u64::try_from(budget_us).unwrap_or(u64::MAX));
     budget.clamp(SLICE_BACKPRESSURE_WAIT, max_wait)
 }
@@ -271,9 +301,9 @@ pub struct SlicedSendReport {
 /// Slice `frame` against `max_dgram` (+ interleaved XOR FEC when enabled) and send every
 /// non-deferred slice over `session`.
 ///
-/// Backward-compatible wrapper using the default 250 ms keyframe ceiling (and tight 50 ms
-/// P-frame budget). Call [`send_encoded_frame_sliced_with_bitrate`] when the active ABR target
-/// bitrate is known for adaptive keyframe budgeting.
+/// Backward-compatible wrapper using the default 250 ms keyframe ceiling (and 75 ms normal /
+/// 150 ms giant P-frame budget). Call [`send_encoded_frame_sliced_with_bitrate`] when the active
+/// ABR target bitrate is known for adaptive keyframe and giant P-frame budgeting.
 #[cfg(test)]
 pub(crate) async fn send_encoded_frame_sliced<S: TransportSession>(
     session: &S,
@@ -744,10 +774,10 @@ mod tests {
         let idr_250kb = test_frame(1, 250 * 1024, true);
         let p_frame = test_frame(2, 12 * 1024, false);
 
-        // Verify adaptive keyframe budget formula vs tight 50 ms P-frame budget.
+        // Verify adaptive keyframe budget formula vs 75 ms normal P-frame budget.
         assert_eq!(
             frame_send_budget(&p_frame, Some(20_000)),
-            Duration::from_millis(50)
+            Duration::from_millis(75)
         );
         let idr_budget = frame_send_budget(&idr_250kb, Some(20_000));
         assert!(
@@ -764,16 +794,16 @@ mod tests {
         );
         assert_eq!(
             frame_send_budget(&test_frame(4, 4 * 1024, true), Some(20_000)),
-            Duration::from_millis(50)
+            Duration::from_millis(75)
         );
 
         let (tx, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 78);
 
-        // 250 KB keyframe survives a 110 ms slow-drain stall (> 50 ms P-frame cap, < ~205 ms IDR cap).
+        // 250 KB keyframe survives a 135 ms slow-drain stall (> 75 ms P-frame cap, < ~205 ms IDR cap).
         tx.set_datagram_send_buffer_space(0);
         let tx_unblock = tx.clone();
         let unblock_idr = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(110)).await;
+            tokio::time::sleep(Duration::from_millis(135)).await;
             tx_unblock.set_datagram_send_buffer_space(512 * 1024);
         });
         let idr_report =
@@ -784,25 +814,94 @@ mod tests {
         assert!(idr_report.slice_count > 200);
         assert!(idr_report.deferred_parity.is_empty());
 
-        // P-frame under the exact same 110 ms stall still sheds promptly at 50 ms.
+        // Normal P-frame under a 140 ms stall still sheds promptly at 75 ms.
         tx.set_datagram_send_buffer_space(0);
         let tx_unblock_p = tx.clone();
         let unblock_p = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(110)).await;
+            tokio::time::sleep(Duration::from_millis(140)).await;
             tx_unblock_p.set_datagram_send_buffer_space(512 * 1024);
         });
         let started = Instant::now();
         let err =
             send_encoded_frame_sliced_with_bitrate(&tx, &p_frame, 1200, 16, false, Some(20_000))
                 .await
-                .expect_err("P-frame must shed at 50 ms");
+                .expect_err("P-frame must shed at 75 ms");
         assert_eq!(err, FrameSendError::Backpressure);
         assert!(
-            started.elapsed() < Duration::from_millis(105),
-            "P-frame should shed near 50 ms, elapsed {:?}",
+            started.elapsed() < Duration::from_millis(130),
+            "P-frame should shed near 75 ms, elapsed {:?}",
             started.elapsed()
         );
         unblock_p.await.unwrap();
+    }
+
+    #[test]
+    fn giant_pframe_budget_scales_adaptively_above_threshold() {
+        let normal_p = test_frame(1, 12 * 1024, false);
+        assert_eq!(
+            frame_send_budget(&normal_p, Some(35_000)),
+            Duration::from_millis(75)
+        );
+        assert_eq!(
+            frame_send_budget(&normal_p, None),
+            Duration::from_millis(75)
+        );
+        assert_eq!(
+            frame_send_budget(&normal_p, Some(1_000)),
+            Duration::from_millis(100)
+        );
+
+        // Threshold boundary: 128 KiB - 1 stays at the normal 75 ms P-frame budget, while 128 KiB
+        // enters the adaptive giant scene-cut P-frame path.
+        let below_threshold = test_frame(2, GIANT_PFRAME_THRESHOLD_BYTES - 1, false);
+        let at_threshold = test_frame(3, GIANT_PFRAME_THRESHOLD_BYTES, false);
+        assert_eq!(
+            frame_send_budget(&below_threshold, Some(20_000)),
+            Duration::from_millis(75)
+        );
+        assert_eq!(
+            frame_send_budget(&below_threshold, None),
+            Duration::from_millis(75)
+        );
+        let at_threshold_budget = frame_send_budget(&at_threshold, Some(20_000));
+        assert!(
+            (Duration::from_millis(100)..=Duration::from_millis(110))
+                .contains(&at_threshold_budget),
+            "128 KiB P-frame at 20 Mbps should get ~104.9 ms adaptive budget, got {at_threshold_budget:?}"
+        );
+        assert_eq!(
+            frame_send_budget(&at_threshold, None),
+            Duration::from_millis(150)
+        );
+        // At 35 Mbps, 128 KiB computes ~59.9 ms -> clamped up to the 75 ms floor.
+        assert_eq!(
+            frame_send_budget(&at_threshold, Some(35_000)),
+            Duration::from_millis(75)
+        );
+
+        // Mid-range giant P-frame (300 KiB at 35 Mbps -> ~140.4 ms, strictly below 150 ms cap).
+        let foliage_300kb = test_frame(4, 300 * 1024, false);
+        let foliage_300_budget = frame_send_budget(&foliage_300kb, Some(35_000));
+        assert!(
+            (Duration::from_millis(138)..=Duration::from_millis(143)).contains(&foliage_300_budget),
+            "300 KiB giant P-frame at 35 Mbps should get ~140.4 ms, got {foliage_300_budget:?}"
+        );
+
+        // Giant foliage shock P-frame (600 KiB): capped at 150 ms at 35 Mbps or None, and 200 ms
+        // on Near-3G (< 2 Mbps).
+        let foliage_600kb = test_frame(5, 600 * 1024, false);
+        assert_eq!(
+            frame_send_budget(&foliage_600kb, Some(35_000)),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            frame_send_budget(&foliage_600kb, None),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            frame_send_budget(&foliage_600kb, Some(1_000)),
+            Duration::from_millis(200)
+        );
     }
 
     #[test]
@@ -810,14 +909,15 @@ mod tests {
         let p_frame = test_frame(1, 12 * 1024, false);
         let idr_40kb = test_frame(2, 40 * 1024, true);
 
-        // Near-3G (< 2 Mbps): P-frame gets 100 ms, IDR scales down to 750 kbps up to 450 ms.
+        // Near-3G (< 2 Mbps): P-frame gets 100 ms, normal >= 2 Mbps gets 75 ms, IDR scales down to
+        // 750 kbps up to 450 ms.
         assert_eq!(
             frame_send_budget(&p_frame, Some(1_000)),
             Duration::from_millis(100)
         );
         assert_eq!(
             frame_send_budget(&p_frame, Some(2_000)),
-            Duration::from_millis(50)
+            Duration::from_millis(75)
         );
         assert_eq!(
             frame_send_budget(&idr_40kb, Some(1_000)),
