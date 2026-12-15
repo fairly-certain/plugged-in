@@ -39,6 +39,81 @@ const LEGACY_VAAPI_UPWARD_COOLDOWN_US: u64 = 1_000_000;
 #[cfg(any(target_os = "linux", test))]
 const LEGACY_VAAPI_TERMINAL_CONVERGE_COOLDOWN_US: u64 = 2_000_000;
 
+/// Debounce guard for asynchronous Linux PipeWire `vah265enc` keyframe requests.
+///
+/// A fresh or rebuilt `vah265enc` pipeline emits its first frame as an automatic IDR, and both
+/// `set_bitrate_kbps()` reconfigurations and `force_keyframe()` events take 1–2 frames (~16–35 ms)
+/// to emerge from `appsink`. Without this guard:
+/// - a `20 ms` `recv_timeout` during cold frame #1 encode dispatches a redundant `force_keyframe()`,
+///   producing a ~400 KB double startup IDR on frames 1 and 2;
+/// - polling ABR while an async `force_keyframe()` or VA-API reconfig IDR is still in flight
+///   dispatches a second `force_keyframe()` ~16 ms later, producing 760–890 KB back-to-back IDRs.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+pub(crate) struct PipeWireIdrGuard {
+    awaiting_initial_idr: bool,
+    in_flight_since_us: Option<u64>,
+    pending_recovery: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PipeWireIdrGuard {
+    /// Fallback retry window (150 ms) if a `set_bitrate_kbps()` reconfig or `force_keyframe()`
+    /// never produces an IDR from `appsink`.
+    pub(crate) const IN_FLIGHT_TIMEOUT_US: u64 = 150_000;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            awaiting_initial_idr: true,
+            in_flight_since_us: None,
+            pending_recovery: false,
+        }
+    }
+
+    pub(crate) fn note_encoder_rebuilt(&mut self) {
+        self.awaiting_initial_idr = true;
+        self.in_flight_since_us = None;
+        self.pending_recovery = false;
+    }
+
+    pub(crate) fn note_frame_emitted(&mut self, is_keyframe: bool) {
+        self.awaiting_initial_idr = false;
+        if is_keyframe {
+            self.in_flight_since_us = None;
+            self.pending_recovery = false;
+        }
+    }
+
+    pub(crate) fn note_reconfig(&mut self, now_us: u64) {
+        self.in_flight_since_us = Some(now_us);
+    }
+
+    pub(crate) fn note_dispatched(&mut self, now_us: u64) {
+        self.in_flight_since_us = Some(now_us);
+        self.pending_recovery = false;
+    }
+
+    /// Record any newly requested recovery IDR and return `true` when an explicit
+    /// `force_keyframe()` should be dispatched now.
+    ///
+    /// If a one-shot request arrives while the initial automatic IDR or an in-flight
+    /// reconfiguration/forced IDR suppresses dispatch, `pending_recovery` retains the request
+    /// until either a qualifying IDR emerges from `appsink` or `IN_FLIGHT_TIMEOUT_US` elapses
+    /// and triggers an explicit retry (even if the caller's one-shot flag has already been
+    /// consumed).
+    pub(crate) fn request_or_retry_dispatch(&mut self, requested: bool, now_us: u64) -> bool {
+        if requested {
+            self.pending_recovery = true;
+        }
+        if !self.pending_recovery || self.awaiting_initial_idr {
+            return false;
+        }
+        !self
+            .in_flight_since_us
+            .is_some_and(|since| now_us.saturating_sub(since) < Self::IN_FLIGHT_TIMEOUT_US)
+    }
+}
+
 /// Hard floor / relay clamp threshold below which downward cuts always apply immediately.
 #[cfg(any(target_os = "linux", test))]
 const LEGACY_VAAPI_RELAY_CEILING_KBPS: u32 = 1_500;
@@ -801,6 +876,7 @@ pub(crate) fn run_blocking_host_encoder(
         // Seed cooldown baseline to encoder start (initial IDR) so startup upward probes do not
         // bypass the 1.0 s / 2.0 s coalescing windows while steep downward cuts stay immediate.
         let mut last_vaapi_reconfig_us: u64 = now_monotonic_us().max(1);
+        let mut pw_idr_guard = PipeWireIdrGuard::new();
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !host_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
@@ -850,6 +926,17 @@ pub(crate) fn run_blocking_host_encoder(
                 Ok(frame)
             });
             let now_us = now_monotonic_us();
+            // Account for the newly encoded frame (especially automatic frame #1 IDR and async
+            // PipeWire recovery IDRs) BEFORE polling ABR so `poll_action` never sees a stale
+            // keyframe latch and dispatches a duplicate back-to-back IDR.
+            if let Some(Ok(ref ef)) = encode_attempt {
+                if is_pipewire {
+                    pw_idr_guard.note_frame_emitted(ef.is_keyframe);
+                }
+                if let Ok(mut g) = abr.lock() {
+                    g.note_frame_sent(now_us, ef.frame_id, ef.is_keyframe);
+                }
+            }
             let is_idle = is_pipewire && encode_attempt.is_none();
             let action = abr.lock().map(|mut a| a.poll_action(now_us, is_idle)).ok();
             if let Some(act) = action {
@@ -871,10 +958,19 @@ pub(crate) fn run_blocking_host_encoder(
                 {
                     reconfigured = true;
                     last_vaapi_reconfig_us = now_us;
+                    if is_pipewire {
+                        pw_idr_guard.note_reconfig(now_us);
+                    }
                     host.on_host_abr(encoder.current_bitrate_kbps(), act.fec_group_size);
                 }
-                if act.force_keyframe && (is_pipewire || !reconfigured) {
-                    let _ = encoder.force_keyframe();
+                let dispatch = if is_pipewire {
+                    pw_idr_guard.request_or_retry_dispatch(act.force_keyframe, now_us)
+                } else {
+                    act.force_keyframe && !reconfigured
+                };
+                if dispatch && encoder.force_keyframe().is_ok_and(|accepted| accepted) && is_pipewire
+                {
+                    pw_idr_guard.note_dispatched(now_us);
                 }
             }
             let fec_group = action.map_or(8, |a| a.fec_group_size);
@@ -912,16 +1008,11 @@ pub(crate) fn run_blocking_host_encoder(
                         } else {
                             enc_start_us
                         };
-                        let sent_id = ef.frame_id;
-                        let sent_kf = ef.is_keyframe;
                         if frame_tx
                             .blocking_send((ef, fec_group, frame_enc_start))
                             .is_err()
                         {
                             break;
-                        }
-                        if let Ok(mut g) = abr.lock() {
-                            g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                     }
@@ -968,6 +1059,7 @@ pub(crate) fn run_blocking_host_encoder(
                             };
                             prev_pw_capture_seq = 0;
                             last_vaapi_reconfig_us = now_monotonic_us().max(1);
+                            pw_idr_guard.note_encoder_rebuilt();
                         }
                     }
                 }
@@ -1193,4 +1285,51 @@ fn resolve_capture_video_mode_defaults_to_60_and_honors_up_to_120_fps() {
     };
     let capped_120 = resolve_capture_video_mode(1920, 1080, Some(req_240), None);
     assert_eq!((capped_120.width, capped_120.height, capped_120.fps), (1920, 1080, 120));
+}
+
+#[cfg(test)]
+#[test]
+fn pipewire_idr_guard_prevents_startup_and_async_double_idrs_with_timeout_fallback() {
+    let mut guard = PipeWireIdrGuard::new();
+    // 1. Fresh pipeline emits frame #1 as an automatic IDR: a 20 ms recv_timeout poll before
+    //    frame #1 exits `appsink` must NEVER dispatch a duplicate startup IDR on frame #2.
+    assert!(!guard.request_or_retry_dispatch(true, 20_000));
+    assert!(!guard.request_or_retry_dispatch(false, 200_000));
+
+    // Once frame #1 (IDR) exits `appsink`, the startup request is satisfied and cleared.
+    guard.note_frame_emitted(true);
+    assert!(!guard.request_or_retry_dispatch(false, 220_000));
+    assert!(guard.request_or_retry_dispatch(true, 300_000));
+
+    // 2. Async `force_keyframe()` takes ~16–35 ms to exit `appsink`: intervening P-frame polls
+    //    within 150 ms must not dispatch a second back-to-back IDR.
+    guard.note_dispatched(300_000);
+    assert!(!guard.request_or_retry_dispatch(true, 316_000));
+    guard.note_frame_emitted(false); // pre-queued P-frame exits `appsink`
+    assert!(!guard.request_or_retry_dispatch(false, 333_000));
+    assert!(!guard.request_or_retry_dispatch(false, 449_999));
+
+    // Once the single requested IDR emerges, the in-flight guard and pending request clear.
+    guard.note_frame_emitted(true);
+    assert!(!guard.request_or_retry_dispatch(false, 340_000));
+
+    // 3. One-shot manual recovery request suppressed by an upward reconfig on an idle desktop
+    //    (where `mem::take` already consumed the one-shot request and no IDR emerges): the
+    //    pending request MUST be preserved and trigger an explicit retry once 150 ms elapses.
+    guard.note_reconfig(500_000);
+    assert!(!guard.request_or_retry_dispatch(true, 510_000)); // one-shot arrives and is retained
+    assert!(!guard.request_or_retry_dispatch(false, 649_999)); // still in 150 ms reconfig window
+    assert!(guard.request_or_retry_dispatch(false, 650_000)); // fires retry without re-request!
+    // If encoder accepts the retry, `note_dispatched` clears pending so idle polls don't spam.
+    guard.note_dispatched(650_000);
+    assert!(!guard.request_or_retry_dispatch(false, 900_000));
+
+    // 4. Rebuilt encoder re-arms the initial automatic IDR suppression and clears stale pending.
+    guard.note_reconfig(950_000);
+    assert!(!guard.request_or_retry_dispatch(true, 960_000));
+    guard.note_encoder_rebuilt();
+    assert!(!guard.request_or_retry_dispatch(false, 1_200_000));
+    guard.note_frame_emitted(true);
+    assert!(!guard.request_or_retry_dispatch(false, 1_220_000));
+    assert!(guard.request_or_retry_dispatch(true, 1_220_000));
 }

@@ -1462,6 +1462,7 @@ pub(super) fn run_pinned_blocking_encoder(
         // Seed cooldown baseline to encoder start (initial IDR) so startup upward probes do not
         // bypass the 1.0 s / 2.0 s coalescing windows while steep downward cuts stay immediate.
         let mut last_vaapi_reconfig_us: u64 = now_monotonic_us().max(1);
+        let mut pw_idr_guard = crate::capture_loop::PipeWireIdrGuard::new();
         let mut last_tick_idle = false;
         let mut last_active_frame_us: Option<u64> = None;
 
@@ -1473,6 +1474,7 @@ pub(super) fn run_pinned_blocking_encoder(
                             recent_bytes: usize,
                             desired_abr_kbps: &mut u32,
                             last_vaapi_reconfig_us: &mut u64,
+                            pw_idr_guard: &mut crate::capture_loop::PipeWireIdrGuard,
                             active_fps: &mut u32,
                             adaptive_ceiling: u32,
                             now_us: u64| {
@@ -1497,6 +1499,9 @@ pub(super) fn run_pinned_blocking_encoder(
             ) && encoder.set_bitrate_kbps(target).is_ok();
             if reconfigured {
                 *last_vaapi_reconfig_us = now_us;
+                if is_pipewire {
+                    pw_idr_guard.note_reconfig(now_us);
+                }
                 stats
                     .bitrate_kbps
                     .store(encoder.current_bitrate_kbps(), Ordering::Release);
@@ -1509,15 +1514,29 @@ pub(super) fn run_pinned_blocking_encoder(
                 );
             }
             let stress_idr = wan_hooks.stress_keyframe();
-            let recovery = stress_idr || action.is_some_and(|act| act.force_keyframe);
+            let abr_idr = action.is_some_and(|act| act.force_keyframe);
+            let recovery = stress_idr || abr_idr;
             if recovery {
                 // A reconfiguration IDR still needs pixels on an unchanged desktop.
                 idle.invalidate();
-                if needs_explicit_vaapi_idr(is_pipewire, reconfigured) {
-                    let _ = encoder.force_keyframe();
+            }
+            // Explicit stress keyframes (already counted by `stress_keyframe()`) always dispatch
+            // so the keyframe-storm workload never loses accounted requests; ABR/manual recovery
+            // requests pass through `PipeWireIdrGuard` so suppressed one-shot requests are
+            // retained and retried if an in-flight reconfig produces no IDR within 150 ms.
+            let dispatch = if is_pipewire {
+                let guard_dispatch = pw_idr_guard.request_or_retry_dispatch(abr_idr, now_us);
+                stress_idr || guard_dispatch
+            } else {
+                recovery && needs_explicit_vaapi_idr(false, reconfigured)
+            };
+            if dispatch {
+                idle.invalidate();
+                if encoder.force_keyframe().is_ok_and(|accepted| accepted) && is_pipewire {
+                    pw_idr_guard.note_dispatched(now_us);
                 }
             }
-            recovery
+            recovery || dispatch
         };
 
         while !stop_flag.load(Ordering::Relaxed) {
@@ -1557,6 +1576,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     recent_encoded_sum,
                     &mut desired_abr_kbps,
                     &mut last_vaapi_reconfig_us,
+                    &mut pw_idr_guard,
                     &mut active_fps,
                     adaptive.ceiling(),
                     enc_start_us,
@@ -1705,6 +1725,9 @@ pub(super) fn run_pinned_blocking_encoder(
                         static_refiner.on_content(now_us);
                     }
                 }
+                if is_pipewire {
+                    pw_idr_guard.note_frame_emitted(ef.is_keyframe);
+                }
                 note_encoded(&abr, now_us, ef, replacement);
             }
             while let Some(&(ts, bytes)) = recent_encoded_bytes.front() {
@@ -1734,6 +1757,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     recent_encoded_sum,
                     &mut desired_abr_kbps,
                     &mut last_vaapi_reconfig_us,
+                    &mut pw_idr_guard,
                     &mut active_fps,
                     adaptive.ceiling(),
                     now_us,
@@ -1833,6 +1857,7 @@ pub(super) fn run_pinned_blocking_encoder(
                             recent_encoded_bytes.clear();
                             recent_encoded_sum = 0;
                             last_vaapi_reconfig_us = now_monotonic_us().max(1);
+                            pw_idr_guard.note_encoder_rebuilt();
                             last_tick_idle = false;
                             last_active_frame_us = None;
                             prev_pw_capture_seq = 0;
