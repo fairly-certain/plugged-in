@@ -33,6 +33,17 @@ use crate::{
     PROMPT_VACK_MIN_INTERVAL_US, encode_vack_datagram, ephemeral_bind_for, telemetry,
 };
 
+/// Production viewer reassembler in-flight frame budget (`10` frames = ~83 ms at 120 Hz,
+/// matching the ~100 ms window at 60 Hz so trailing recovery-IDR bursts are not evicted early).
+pub(crate) const REASSEMBLER_MAX_IN_FLIGHT_FRAMES: usize = 10;
+
+/// Construct a production [`FrameReassembler`] with the shared in-flight capacity and canonical
+/// reorder grace window ([`plugged_in_media::DEFAULT_REORDER_GRACE_US`]).
+pub(crate) fn new_viewer_reassembler() -> FrameReassembler {
+    FrameReassembler::new(REASSEMBLER_MAX_IN_FLIGHT_FRAMES)
+        .with_reorder_grace_us(plugged_in_media::DEFAULT_REORDER_GRACE_US)
+}
+
 /// Guards a drained reorder batch against submitting dependent non-keyframes after an
 /// earlier frame in the same batch triggered a decode error or decode-queue overflow.
 ///
@@ -421,8 +432,7 @@ pub(crate) async fn run_receiver_loop(
             }
         });
 
-        let mut reassembler = FrameReassembler::new(10)
-            .with_reorder_grace_us(plugged_in_media::DEFAULT_REORDER_GRACE_US);
+        let mut reassembler = new_viewer_reassembler();
         let dec_notify = Arc::new(tokio::sync::Notify::new());
         let mut decoder: Option<Box<dyn VideoDecoder>> = None;
         let mut decoder_dims: Option<(u32, u32)> = None;

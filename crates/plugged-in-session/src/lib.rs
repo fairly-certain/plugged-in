@@ -115,7 +115,7 @@ pub mod hillclimb_support {
     pub use crate::media_send::{
         DEFERRED_PARITY_IDLE_FLUSH, DEFERRED_PARITY_SECOND_FLUSH, DeferredFlushReport,
         DeferredParityQueue, DeferredStage, FlushStats, FrameSendError, SlicedSendReport,
-        compute_slice_config, compute_tx_pacing_plan, flush_deferred_parity,
+        TX_PACING_QUANTUM_US, compute_slice_config, compute_tx_pacing_plan, flush_deferred_parity,
     };
 
     #[allow(clippy::too_many_arguments)]

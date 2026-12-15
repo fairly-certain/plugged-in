@@ -53,8 +53,10 @@ const HIGH_BITRATE_BURST_FEC_THRESHOLD_KBPS: u32 = 8_000;
 const FAST_WAN_BURST_FEC_THRESHOLD_KBPS: u32 = 12_000;
 /// Minimum assumed link rate (750 kbps) when computing adaptive keyframe send budgets.
 const KEYFRAME_BUDGET_MIN_BPS: u128 = 750_000;
+/// Sub-millisecond WAN TX burst pacing quantum in microseconds (`500 us`).
+pub const TX_PACING_QUANTUM_US: u64 = 500;
 /// Sub-millisecond WAN TX burst pacing quantum (off Tokio's 1 ms timer wheel via [`pace_sleep`]).
-const TX_PACING_QUANTUM: Duration = Duration::from_micros(500);
+const TX_PACING_QUANTUM: Duration = Duration::from_micros(TX_PACING_QUANTUM_US);
 /// Maximum frame slice count that bypasses WAN TX burst pacing (`<= 8` slices incur zero delay;
 /// live 120 Hz WAN telemetry proved `0/1,068` drops on `1..=8` slices vs burst losses on `9..=12`).
 const TX_PACING_BYPASS_SLICES: usize = 8;
@@ -73,6 +75,16 @@ const TX_PACING_MAX_HEAVY_FRAME: Duration = Duration::from_micros(2_500);
 const TX_PACING_MAX_LARGE_FRAME: Duration = Duration::from_millis(4);
 /// Nominal TX pacing cap for giant `> 192`-slice WAN frames (up to 20 gaps = `10.0 ms`).
 const TX_PACING_MAX_GIANT_FRAME: Duration = Duration::from_millis(10);
+
+const _: () = {
+    assert!(TX_PACING_QUANTUM_US > 0);
+    assert!(TX_PACING_BYPASS_SLICES <= TX_PACING_MIN_BURST_SLICES);
+    assert!(TX_PACING_MIN_BURST_SLICES <= TX_PACING_MAX_BURST_SLICES);
+    assert!(TX_PACING_MAX_SMALL_FRAME.as_micros() <= TX_PACING_MAX_MEDIUM_FRAME.as_micros());
+    assert!(TX_PACING_MAX_MEDIUM_FRAME.as_micros() <= TX_PACING_MAX_HEAVY_FRAME.as_micros());
+    assert!(TX_PACING_MAX_HEAVY_FRAME.as_micros() <= TX_PACING_MAX_LARGE_FRAME.as_micros());
+    assert!(TX_PACING_MAX_LARGE_FRAME.as_micros() <= TX_PACING_MAX_GIANT_FRAME.as_micros());
+};
 /// Headroom kept free in the QUIC datagram send buffer before handing over another slice
 /// (~1 MTU margin; avoids stalling tight buffers prematurely while slices actively drain).
 const SEND_BUFFER_HEADROOM: usize = 1536;

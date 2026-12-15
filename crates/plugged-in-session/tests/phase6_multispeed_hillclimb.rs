@@ -34,7 +34,8 @@ use plugged_in_media::wire::{
 use plugged_in_protocol::{ControlMessage, InputEvent, NetworkPath};
 use plugged_in_session::hillclimb_support::{
     DEFERRED_PARITY_IDLE_FLUSH, DEFERRED_PARITY_SECOND_FLUSH, DeferredParityQueue,
-    SlicedSendReport, compute_slice_config, flush_deferred_parity, send_scheduled,
+    SlicedSendReport, TX_PACING_QUANTUM_US, compute_slice_config, compute_tx_pacing_plan,
+    flush_deferred_parity, send_scheduled,
 };
 use plugged_in_transport::{
     BulkTransferStats, NetProfile, PerPathBulkYielder, SimSession, TransportError,
@@ -189,13 +190,25 @@ async fn send_frame_and_capture(
     .await
     .expect("production send_scheduled must succeed");
     let primary_emitted = rec.take_sent();
-    let first_ts = primary_emitted.first().map(|(ts, _)| *ts);
+    let pacing_burst = primary_emitted
+        .first()
+        .and_then(|(_, first)| VideoSliceHeader::decode(first))
+        .and_then(|hdr| {
+            let fec_slices = usize::from(hdr.fec_slices);
+            let total_slices = usize::from(hdr.data_slices) + fec_slices;
+            compute_tx_pacing_plan(max_dgram, total_slices, fec_slices, target_bitrate_kbps)
+        })
+        .map(|(burst_slices, _)| burst_slices);
+    // Derive deterministic relative TX offsets from the exact production `compute_tx_pacing_plan`
+    // schedule rather than wall-clock `Instant::now()` deltas so OS scheduler jitter during
+    // parallel CI runs cannot flake bottleneck admission tests (real timer spacing is covered
+    // directly by `media_send::tests::wan_timer_aligned_burst_pacing_spaces_24_slice_frame`).
     let mut paced_datagrams: Vec<(u64, Bytes)> = primary_emitted
         .into_iter()
-        .map(|(ts, bytes)| {
-            let offset_us = first_ts
-                .map_or(0, |t0| ts.saturating_duration_since(t0).as_micros())
-                .min(u128::from(u64::MAX)) as u64;
+        .enumerate()
+        .map(|(idx, (_, bytes))| {
+            let offset_us = pacing_burst
+                .map_or(0, |burst| ((idx / burst) as u64).saturating_mul(TX_PACING_QUANTUM_US));
             (offset_us, bytes)
         })
         .collect();

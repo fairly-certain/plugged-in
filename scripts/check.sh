@@ -49,7 +49,208 @@ if cargo tree -p plugged-in-transport --no-default-features --edges normal -i ru
   echo "FAIL: plugged-in-transport core QUIC transport must stay TLS 1.3-only (no rustls tls12 feature)" >&2
   exit 1
 fi
-echo "    OK: forbid(unsafe_code), external-types guard, lean core split, zero UI/GPU deps in core+session, aws-lc-rs/TLS1.3-only, clean ReleaseAll seq"
+# Production viewers must build FrameReassembler exclusively via `new_viewer_reassembler()`
+# (which binds REASSEMBLER_MAX_IN_FLIGHT_FRAMES and DEFAULT_REORDER_GRACE_US), keep the decode
+# queue compile-time coupled to the reassembler budget, and keep VideoToolbox rate multiplier
+# in `(1.0, 1.5]`.
+python3 - <<'PY'
+import pathlib, re, sys
+
+def strip_comments_and_strings(src: str) -> str:
+    """Replace Rust comments and string/char literals with spaces (preserving newlines) so
+    brace counting and identifier matching never misfire on comments or literals."""
+    out = []
+    i, n = 0, len(src)
+    block_depth = 0
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+        # Raw strings: r"...", r#"..."#, br"...", cr#"..."#
+        raw_m = re.match(r'(?:b|c)?r(#*)"', src[i:])
+        if raw_m and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            hashes = raw_m.group(1)
+            end_delim = '"' + hashes
+            start_len = len(raw_m.group(0))
+            out.append(" " * start_len)
+            i += start_len
+            while i < n and not src.startswith(end_delim, i):
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+            if i < n:
+                out.append(" " * len(end_delim))
+                i += len(end_delim)
+            continue
+        # Char literals: 'a', '\'', '"', '{', '}' (distinct from lifetimes like 'a / 'static)
+        if ch == "'":
+            if i + 2 < n and src[i + 1] == "\\" and i + 3 < n and src[i + 3] == "'":
+                out.append("    ")
+                i += 4
+                continue
+            if i + 2 < n and src[i + 1] != "'" and src[i + 1] != "\\" and src[i + 2] == "'":
+                out.append("   ")
+                i += 3
+                continue
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    out.append("\n" if src[i + 1] == "\n" else "  ")
+                    i += 2
+                elif src[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+def strip_cfg_test_items(code: str) -> str:
+    """Skip only the individual item (semi-colon terminated or brace-delimited block) following
+    each `#[cfg(test)]` attribute, then resume scanning subsequent production code."""
+    out = []
+    i, n = 0, len(code)
+    cfg_re = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+    while i < n:
+        m = cfg_re.search(code, i)
+        if not m:
+            out.append(code[i:])
+            break
+        out.append(code[i : m.start()])
+        j = m.end()
+        # Skip any stacked outer attributes (#[...]) before the annotated item.
+        while j < n:
+            while j < n and code[j].isspace():
+                j += 1
+            if j + 1 < n and code[j] == "#" and code[j + 1] == "[":
+                depth = 0
+                while j < n:
+                    if code[j] == "[":
+                        depth += 1
+                    elif code[j] == "]":
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                    j += 1
+            else:
+                break
+        # Advance past the single item: either to top-level `;` or matching `{ ... }`.
+        paren_depth = 0
+        bracket_depth = 0
+        brace_depth = 0
+        seen_brace = False
+        while j < n:
+            c = code[j]
+            if c == "(":
+                paren_depth += 1
+            elif c == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif c == "[":
+                bracket_depth += 1
+            elif c == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+            elif c == "{":
+                brace_depth += 1
+                seen_brace = True
+            elif c == "}":
+                brace_depth = max(0, brace_depth - 1)
+                if seen_brace and brace_depth == 0:
+                    j += 1
+                    break
+            elif c == ";" and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                j += 1
+                break
+            j += 1
+        i = j
+    return "".join(out)
+
+def prod_code(src: str) -> str:
+    return strip_cfg_test_items(strip_comments_and_strings(src))
+
+# Self-test: a top-of-file `#[cfg(test)] use ...;` must NOT mask later production code, while
+# `#[cfg(test)] mod tests { ... }` IS excluded even when char/string literals contain braces.
+_probe = prod_code(
+    "#[cfg(test)]\nuse foo::bar;\nfn prod() { let _c = '\"'; FrameReassembler::new(1); }\n"
+    "#[cfg(test)]\nmod tests { fn t() { let _b = '}'; FrameReassembler::new(2); } }\n"
+    "fn after() { let _x = 1; }\n"
+)
+assert "FrameReassembler::new(1)" in _probe, "self-test failed: masked production code after cfg(test) use"
+assert "FrameReassembler::new(2)" not in _probe, "self-test failed: leaked cfg(test) mod body"
+assert "fn after()" in _probe, "self-test failed: stopped scanning after cfg(test) mod"
+
+viewer_src = prod_code(
+    pathlib.Path("crates/plugged-in-session/src/viewer.rs").read_text(encoding="utf-8")
+)
+fn_match = re.search(
+    r"pub\(crate\)\s+fn\s+new_viewer_reassembler\s*\(\s*\)\s*->\s*FrameReassembler\s*\{([^}]*)\}",
+    viewer_src,
+    re.S,
+)
+if not fn_match:
+    sys.exit("FAIL: new_viewer_reassembler() constructor not found in viewer.rs")
+fn_body = re.sub(r"\s+", "", fn_match.group(1))
+expected_body = (
+    "FrameReassembler::new(REASSEMBLER_MAX_IN_FLIGHT_FRAMES)"
+    ".with_reorder_grace_us(plugged_in_media::DEFAULT_REORDER_GRACE_US)"
+)
+if fn_body != expected_body:
+    sys.exit(f"FAIL: new_viewer_reassembler() body drifted: {fn_body!r} != {expected_body!r}")
+
+for rs in sorted(pathlib.Path("crates/plugged-in-session/src").rglob("*.rs")):
+    prod = prod_code(rs.read_text(encoding="utf-8"))
+    if rs.name == "viewer.rs" and rs.parent.name == "src":
+        prod = prod[: fn_match.start()] + prod[fn_match.end() :]
+    if re.search(r"\bwith_reorder_grace_us\s*\(", prod):
+        sys.exit(f"FAIL: direct with_reorder_grace_us(...) in production code {rs}; use new_viewer_reassembler()")
+    if re.search(r"\bFrameReassembler::new\s*\(", prod):
+        sys.exit(f"FAIL: direct FrameReassembler::new(...) in production code {rs}; use new_viewer_reassembler()")
+
+pinned_viewer = prod_code(
+    pathlib.Path("crates/plugged-in-session/src/pinned/viewer.rs").read_text(encoding="utf-8")
+)
+if not re.search(
+    r"assert!\(\s*MAX_DECODE_QUEUE_FRAMES\s*>=\s*crate::viewer::REASSEMBLER_MAX_IN_FLIGHT_FRAMES\s*\)",
+    pinned_viewer,
+):
+    sys.exit("FAIL: pinned/viewer.rs missing compile-time MAX_DECODE_QUEUE_FRAMES >= REASSEMBLER_MAX_IN_FLIGHT_FRAMES assert")
+
+types_src = pathlib.Path("crates/plugged-in-media/src/types.rs").read_text(encoding="utf-8")
+m = re.search(r"pub const VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER:\s*f64\s*=\s*([0-9.]+);", types_src)
+if not m:
+    sys.exit("FAIL: VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER constant not found")
+val = float(m.group(1))
+if not (1.0 < val <= 1.5):
+    sys.exit(f"FAIL: VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER={val} must stay in (1.0, 1.5]")
+PY
+echo "    OK: forbid(unsafe_code), external-types guard, lean core split, zero UI/GPU deps in core+session, aws-lc-rs/TLS1.3-only, clean ReleaseAll seq, hill-climb invariants"
 
 echo "==> [2/7] License & advisory hygiene (cargo-deny)"
 if command -v cargo-deny >/dev/null 2>&1; then
@@ -61,8 +262,11 @@ fi
 echo "==> [3/7] Clippy (all targets, all features, -D warnings)"
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-echo "==> [4/7] Unit & integration tests (all features)"
+echo "==> [4/7] Unit & integration tests (all features + 4-tier multi-speed matrix)"
 bash scripts/test-workspace.sh --all-features
+cargo test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2 | tee /tmp/plugged-in-phase6-check.log
+grep -F "test result: ok. 4 passed; 0 failed;" /tmp/plugged-in-phase6-check.log
+rm -f /tmp/plugged-in-phase6-check.log
 
 if [[ "${1:-}" == "--fast" ]]; then
   echo "Fast check complete."

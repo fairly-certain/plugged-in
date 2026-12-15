@@ -9,15 +9,24 @@
 ## Architecture & Performance Invariants
 Before modifying transport, protocol, or media code, read [the measured invariants](https://github.com/fairly-certain/fairly-certain-internal/blob/main/products/plugged-in/docs/LESSONS_AND_INVARIANTS.md). Key non-negotiables:
 - `plugged-in-protocol` and `plugged-in-core` public APIs stay `#![forbid(unsafe_code)]`; isolate all `unsafe` in `plugged-in-platform`, `plugged-in-media`, `plugged-in-ffi`, and `plugged-in-uniffi`.
-- Never add `wgpu`, `winit`, or `rune` dependencies to `plugged-in-core` (keeps embedding into `somewhere-desktop` conflict-free).
-- Keep Input and Media on **separate QUIC connections** (`SessionRole::Input` vs `SessionRole::Media` with 48 KB send buffer).
+- Never add `wgpu`, `winit`, or `rune` dependencies to `plugged-in-core` or `plugged-in-session` (keeps embedding into `somewhere-desktop` conflict-free).
+- Keep Input and Media on **separate QUIC connections** (`SessionRole::Input` vs `SessionRole::Media`).
 - Zero heap allocations on the input hot path (`rtrb` SPSC rings, 32B `InputEvent`, `SeqWindow`, `PressedKeys`).
 
+## Multi-Speed Media & 120 Hz Hill-Climb Invariants (Cycles 1–10)
+- **All 4 network tiers must stay green together:** Every ABR, FEC, reassembler, or TX-pacing change must keep `cargo test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2` (`4/4` passing: Gigabit LAN 120 Hz zero-FEC, Fast WAN 55 ms burst-FEC matched `burst <= fec`, Constrained 4G/LTE 20 ms jitter `60 fps`, Near-3G `< 1.2 Mbps` actual emitted wire+FEC budget with `<= 5 s` recovery).
+- **Single source of truth for sender/receiver predicates:** Keep `uses_deferred_parity` and `DEFAULT_REORDER_GRACE_US` in `plugged-in-media::wire` (never duplicate thresholds or hardcode numeric grace values in `plugged-in-session`).
+- **Recovery-IDR protection & eviction deduplication:** `FrameReassembler` must protect in-flight keyframes against eviction by dependent P-frames (including while `needs_keyframe == true`), allow FEC-aware reorder grace up to `fec_slices.max(2)`, and keep monotonic `evicted_through` accounting so late slices never inflate VACK loss.
+- **Buffer alignment:** Keep `MAX_DECODE_QUEUE_FRAMES >= REASSEMBLER_MAX_IN_FLIGHT_FRAMES` (`10` at 120 Hz) so a recovered IDR plus buffered dependent P-frames never overflows the decode queue.
+- **Platform encoder defaults:** Keep Linux physical PipeWire monitors on `max-framerate=0/1` DMA-BUF (explicit `{fps}/1` for `PipeWireVirtual`) and macOS VideoToolbox `VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER <= 1.5`. Never reintroduce hardcoded `60 fps` ceilings on negotiated paths (legacy fallback only when receiver omits `max_fps`).
+
 ## Required Verification Before Committing
+On Linux hosts with AMD/Intel VA-API, export `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu`, `RUST_MIN_STACK=8388608`, and a temporary `GST_REGISTRY` (removed on exit), and pass `--test-threads=4` for `plugged-in-session --lib` to avoid parallel VCN teardown contention:
 ```sh
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+bash scripts/check.sh --fast
+cargo test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2
 cargo run --release -p plugged-in-bench -- suite
 cargo run --release -p plugged-in-bench -- diagnose
 ```
+For live hardware traces, verify with `plugged-in-bench analyze-trace <host.jsonl> <viewer.jsonl> --gate <loopback-120|wan-120|wan-60>`. After macOS app bundle installs, run `python3 scripts/check-macos-codesign-contract.py --verify-installed`.
 Every hard regression gate (`hot_allocs == 0`, `stuck_keys == 0`, `mouse_drift == (0, 0)`, `roam_rebind_ms < 250ms`, and tightened `diagnose` loss/P99 budgets) must pass with zero warnings.

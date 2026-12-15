@@ -441,6 +441,9 @@ pub struct Scorecard {
     /// Optional VideoToolbox rate-control diagnostics from host `SessionMeta`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vt_encoder: Option<VtEncoderMeta>,
+    /// Active (non-keepalive) delivered viewer frame rate over the observed presentation span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_delivered_fps: Option<f64>,
 }
 
 /// Tag keys that carry `env_state` fields on `SessionMeta` / `DeviceWindow` events.
@@ -1454,6 +1457,38 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         movie_continuity,
     );
 
+    let mut active_present_by_frame: BTreeMap<u32, u64> = BTreeMap::new();
+    for vf in &viewer_frames {
+        if host_keepalives.contains(&vf.frame_id) {
+            continue;
+        }
+        let disp_ts = frame_present_ts
+            .get(&vf.frame_id)
+            .copied()
+            .unwrap_or(vf.viewer_present_call_us);
+        if disp_ts > 0 {
+            active_present_by_frame.entry(vf.frame_id).or_insert(disp_ts);
+        }
+    }
+    let active_delivered_fps = if active_present_by_frame.len() >= 2 {
+        let min_ts = active_present_by_frame
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(0);
+        let max_ts = active_present_by_frame
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let span_us = max_ts.saturating_sub(min_ts);
+        (span_us > 0).then(|| {
+            ((active_present_by_frame.len() - 1) as f64) * 1_000_000.0 / (span_us as f64)
+        })
+    } else {
+        None
+    };
+
     Scorecard {
         schema_version: SCHEMA_VERSION,
         wire_asymmetry_bound_ms: clock_fit.asymmetry_bound_ms(),
@@ -1485,6 +1520,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         bulk_transfer: extract_bulk_transfer(host_events, viewer_events),
         bitrate_peaks: compute_bitrate_peaks(&mut host_frame_sizes),
         vt_encoder: extract_vt_encoder_meta(host_events),
+        active_delivered_fps,
     }
 }
 
@@ -1958,14 +1994,18 @@ pub fn format_scorecard_report(sc: &Scorecard) -> String {
         out.push_str("Static Visual Quality: n/a (no golden-pair visual_* tags traced)\n");
     }
     let mc = &sc.motion_cadence;
+    let fps_suffix = sc
+        .active_delivered_fps
+        .map_or_else(String::new, |fps| format!(", delivered_fps={fps:.1}"));
     out.push_str(&format!(
-        "Motion & Cadence:      {} jitter P50/P95/P99={:.2}/{:.2}/{:.2} ms, drops={:.2}%, max_freeze={:.1} ms",
+        "Motion & Cadence:      {} jitter P50/P95/P99={:.2}/{:.2}/{:.2} ms, drops={:.2}%, max_freeze={:.1} ms{}",
         if mc.passes_lan_gate { "PASS" } else { "FAIL" },
         mc.pacing_jitter_p50_ms,
         mc.pacing_jitter_p95_ms,
         mc.pacing_jitter_p99_ms,
         mc.frame_drop_pct,
         mc.max_freeze_ms,
+        fps_suffix,
     ));
     if let Some(m) = &mc.movie_continuity {
         out.push_str(&format!(
@@ -2064,18 +2104,179 @@ pub fn format_diff_report(diff: &ScorecardDiff) -> String {
     out
 }
 
+/// Named hardware regression gate profiles for `plugged-in-bench analyze-trace --gate <profile>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateProfile {
+    /// 120 Hz local/LAN hardware loopback (`<= 0.1%` drops, `<= 25 ms` freeze, `P95 <= 12 ms`).
+    Loopback120,
+    /// Real 55 ms WAN 120 Hz session (`<= 5.0%` drops, `0` freezes `> 200 ms`, `P50 <= 42 ms`).
+    Wan120,
+    /// Real 55 ms WAN 60 Hz session (`<= 2.0%` drops, `0` freezes `> 200 ms`, `P50 <= 48 ms`).
+    Wan60,
+}
+
+impl GateProfile {
+    /// Parse a CLI `--gate` profile name.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "loopback-120" => Ok(Self::Loopback120),
+            "wan-120" => Ok(Self::Wan120),
+            "wan-60" => Ok(Self::Wan60),
+            other => Err(format!(
+                "unknown --gate profile '{other}' (expected loopback-120, wan-120, or wan-60)"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loopback120 => "loopback-120",
+            Self::Wan120 => "wan-120",
+            Self::Wan60 => "wan-60",
+        }
+    }
+
+    /// Evaluate `scorecard` against this profile and return every failing threshold message.
+    #[must_use]
+    pub fn evaluate(self, scorecard: &Scorecard) -> Vec<String> {
+        let mut failures = Vec::new();
+        if scorecard.domain_audit.host_active_frames == 0 {
+            failures.push("no active host frames recorded (idle-only trace)".to_owned());
+        }
+        if scorecard.domain_audit.viewer_received_frames == 0 {
+            failures.push("no active viewer frames received (idle-only trace)".to_owned());
+        }
+        if scorecard.to_present_call_ms.samples == 0 {
+            failures.push("no presented video frames recorded".to_owned());
+        }
+        if !failures.is_empty() {
+            return failures;
+        }
+        if scorecard.stuck_keys > 0 {
+            failures.push(format!("stuck_keys={} > 0", scorecard.stuck_keys));
+        }
+        if scorecard.domain_audit.unattributed_drops > 0 {
+            failures.push(format!(
+                "unattributed_drops={} > 0",
+                scorecard.domain_audit.unattributed_drops
+            ));
+        }
+        if scorecard.zero_copy_pct < 99.0 {
+            failures.push(format!(
+                "zero_copy_pct={:.1}% < 99.0%",
+                scorecard.zero_copy_pct
+            ));
+        }
+        let min_fps = match self {
+            Self::Loopback120 => 100.0,
+            Self::Wan120 => 85.0,
+            Self::Wan60 => 45.0,
+        };
+        match scorecard.active_delivered_fps {
+            Some(fps) if fps >= min_fps => {}
+            Some(fps) => failures.push(format!(
+                "active_delivered_fps={fps:.1} < {min_fps:.1} ({})",
+                self.as_str()
+            )),
+            None => failures.push(format!(
+                "active_delivered_fps missing (need >= {min_fps:.1} for {})",
+                self.as_str()
+            )),
+        }
+        match self {
+            Self::Loopback120 => {
+                if scorecard.true_drop_rate_pct > 0.1 {
+                    failures.push(format!(
+                        "drop_rate={:.2}% > 0.10%",
+                        scorecard.true_drop_rate_pct
+                    ));
+                }
+                if scorecard.max_freeze_ms > 25.0 {
+                    failures.push(format!("max_freeze={:.1} ms > 25.0 ms", scorecard.max_freeze_ms));
+                }
+                if scorecard.to_present_call_ms.p95_ms > 12.0 {
+                    failures.push(format!(
+                        "to_present_call_p95={:.2} ms > 12.00 ms",
+                        scorecard.to_present_call_ms.p95_ms
+                    ));
+                }
+                if scorecard.pacing_jitter_ms.p95_ms > 4.5 {
+                    failures.push(format!(
+                        "pacing_jitter_p95={:.2} ms > 4.50 ms",
+                        scorecard.pacing_jitter_ms.p95_ms
+                    ));
+                }
+            }
+            Self::Wan120 => {
+                if scorecard.true_drop_rate_pct > 5.0 {
+                    failures.push(format!(
+                        "drop_rate={:.2}% > 5.00%",
+                        scorecard.true_drop_rate_pct
+                    ));
+                }
+                if scorecard.max_freeze_ms > 200.0 {
+                    failures.push(format!(
+                        "max_freeze={:.1} ms > 200.0 ms",
+                        scorecard.max_freeze_ms
+                    ));
+                }
+                if scorecard.to_present_call_ms.p50_ms > 42.0 {
+                    failures.push(format!(
+                        "to_present_call_p50={:.2} ms > 42.00 ms",
+                        scorecard.to_present_call_ms.p50_ms
+                    ));
+                }
+                if scorecard.pacing_jitter_ms.p95_ms > 10.0 {
+                    failures.push(format!(
+                        "pacing_jitter_p95={:.2} ms > 10.00 ms",
+                        scorecard.pacing_jitter_ms.p95_ms
+                    ));
+                }
+            }
+            Self::Wan60 => {
+                if scorecard.true_drop_rate_pct > 2.0 {
+                    failures.push(format!(
+                        "drop_rate={:.2}% > 2.00%",
+                        scorecard.true_drop_rate_pct
+                    ));
+                }
+                if scorecard.max_freeze_ms > 200.0 {
+                    failures.push(format!(
+                        "max_freeze={:.1} ms > 200.0 ms",
+                        scorecard.max_freeze_ms
+                    ));
+                }
+                if scorecard.to_present_call_ms.p50_ms > 48.0 {
+                    failures.push(format!(
+                        "to_present_call_p50={:.2} ms > 48.00 ms",
+                        scorecard.to_present_call_ms.p50_ms
+                    ));
+                }
+                if scorecard.pacing_jitter_ms.p95_ms > 12.0 {
+                    failures.push(format!(
+                        "pacing_jitter_p95={:.2} ms > 12.00 ms",
+                        scorecard.pacing_jitter_ms.p95_ms
+                    ));
+                }
+            }
+        }
+        failures
+    }
+}
+
 /// CLI entrypoint for `plugged-in-bench analyze-trace`.
 ///
 /// Usage:
-/// `analyze-trace <host.trace.jsonl> <viewer.trace.jsonl> [--baseline <prev.json>] [--json-out <scorecard.json>] [--allow-gap]`
+/// `analyze-trace <host.trace.jsonl> <viewer.trace.jsonl> [--baseline <prev.json>] [--json-out <scorecard.json>] [--gate <loopback-120|wan-120|wan-60>] [--allow-gap]`
 ///
-/// Returns `Ok(0)` on pass, `Ok(1)` on regression / telemetry gap / stuck keys / hover-oracle gate
-/// failure (any wrong stimulus match, or hover P95 censored by misses), or `Err(msg)` on
-/// usage/IO errors.
+/// Returns `Ok(0)` on pass, `Ok(1)` on regression / telemetry gap / stuck keys / hover-oracle or
+/// profile gate failure, or `Err(msg)` on usage/IO errors.
 pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut baseline_path: Option<&str> = None;
     let mut json_out_path: Option<&str> = None;
+    let mut gate_profile: Option<GateProfile> = None;
     let mut allow_gap = false;
 
     let mut i = 0usize;
@@ -2097,6 +2298,13 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
                         .as_str(),
                 );
             }
+            "--gate" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--gate requires a profile (loopback-120, wan-120, wan-60)".to_owned())?;
+                gate_profile = Some(GateProfile::parse(raw)?);
+            }
             "--allow-gap" => {
                 allow_gap = true;
             }
@@ -2110,7 +2318,7 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
 
     if positional.len() != 2 {
         return Err(
-            "usage: analyze-trace <host.trace.jsonl> <viewer.trace.jsonl> [--baseline <prev.json>] [--json-out <scorecard.json>] [--allow-gap]".to_owned(),
+            "usage: analyze-trace <host.trace.jsonl> <viewer.trace.jsonl> [--baseline <prev.json>] [--json-out <scorecard.json>] [--gate <loopback-120|wan-120|wan-60>] [--allow-gap]".to_owned(),
         );
     }
 
@@ -2141,6 +2349,20 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
     let mut failed =
         scorecard.stuck_keys > 0 || (scorecard.telemetry_gap && !allow_gap) || hover_failed
             || scorecard.static_visual.as_ref().is_some_and(|v| !v.lan_gate());
+
+    if let Some(profile) = gate_profile {
+        let gate_failures = profile.evaluate(&scorecard);
+        if gate_failures.is_empty() {
+            println!("PROFILE_GATE ({}): PASS", profile.as_str());
+        } else {
+            println!(
+                "PROFILE_GATE ({}): FAIL ({})",
+                profile.as_str(),
+                gate_failures.join(", ")
+            );
+            failed = true;
+        }
+    }
 
     if let Some(base_str) = baseline_path {
         let raw = fs::read_to_string(base_str)
@@ -3326,5 +3548,350 @@ mod tests {
         assert!(!host_only.bulk_digest_ok);
         assert_eq!(host_only.bulk_bytes_completed, 0);
         assert_eq!(host_only.bulk_target_bytes, TARGET);
+    }
+
+    #[test]
+    fn scorecard_gate_profiles_accept_passing_metrics_and_flag_regressions() {
+        assert_eq!(GateProfile::parse("loopback-120"), Ok(GateProfile::Loopback120));
+        assert_eq!(GateProfile::parse("wan-120"), Ok(GateProfile::Wan120));
+        assert_eq!(GateProfile::parse("wan-60"), Ok(GateProfile::Wan60));
+        assert!(GateProfile::parse("unknown").is_err());
+
+        let base = Scorecard {
+            schema_version: SCHEMA_VERSION,
+            clock_fit: ClockFit::default(),
+            wire_asymmetry_bound_ms: 0.0,
+            to_present_call_ms: LatencyStats {
+                p50_ms: 6.8,
+                p95_ms: 7.8,
+                p99_ms: 8.1,
+                mean_ms: 6.9,
+                max_ms: 9.0,
+                samples: 1200,
+            },
+            to_vsync_ms: None,
+            present_call_to_vsync_ms: None,
+            wire_span_ms: None,
+            pacing_jitter_ms: LatencyStats {
+                p50_ms: 0.15,
+                p95_ms: 1.1,
+                p99_ms: 1.3,
+                mean_ms: 0.2,
+                max_ms: 2.0,
+                samples: 1199,
+            },
+            passive_input_to_display_ms: None,
+            cursor_plane_ms: None,
+            true_drop_rate_pct: 0.0,
+            max_freeze_ms: 2.0,
+            zero_copy_pct: 100.0,
+            idle_mbps: 0.0,
+            stuck_keys: 0,
+            domain_audit: DomainAudit {
+                host_active_frames: 1200,
+                viewer_received_frames: 1200,
+                viewer_presented_frames: 1200,
+                ..DomainAudit::default()
+            },
+            bottlenecks: BottleneckReport::default(),
+            telemetry_gap: false,
+            gap_reasons: Vec::new(),
+            network_path: NetworkPath::Unavailable,
+            handshake_ms: None,
+            time_to_first_frame_ms: None,
+            hover_oracle: None,
+            pixel_hover_required: false,
+            static_visual: None,
+            motion_cadence: MotionCadenceScore::default(),
+            env_state: None,
+            bulk_transfer: None,
+            bitrate_peaks: None,
+            vt_encoder: None,
+            active_delivered_fps: Some(119.5),
+        };
+        assert!(GateProfile::Loopback120.evaluate(&base).is_empty());
+
+        // Idle-only trace (keepalives populate latency & zero_copy, but zero active frames)
+        // must fail every hardware gate profile.
+        let mut idle_only = base.clone();
+        idle_only.domain_audit.host_active_frames = 0;
+        idle_only.domain_audit.viewer_received_frames = 0;
+        idle_only.domain_audit.viewer_presented_frames = 0;
+        idle_only.domain_audit.host_idle_keepalives = 60;
+        idle_only.active_delivered_fps = None;
+        for profile in [GateProfile::Loopback120, GateProfile::Wan120, GateProfile::Wan60] {
+            let idle_reasons = profile.evaluate(&idle_only);
+            assert!(
+                idle_reasons.iter().any(|r| r.contains("idle-only")),
+                "{profile:?} must reject idle-only trace: {idle_reasons:?}"
+            );
+        }
+
+        // End-to-end keepalive-only trace through `analyze_traces` must also fail gates.
+        let keepalive_host = vec![
+            TraceEvent::new(
+                1_000_000,
+                TraceRole::Host,
+                TraceEventKind::FrameHost {
+                    capture_seq: 1,
+                    frame_id: 1,
+                    is_keyframe: false,
+                    is_idle_keepalive: true,
+                    wire_bytes: 64,
+                    wire_with_fec_bytes: 96,
+                    slice_count: 1,
+                    fec_group: 1,
+                    abr_kbps: 750,
+                    last_injected_input_seq: 0,
+                    source_pts_us: 1_000_000,
+                    host_total_us: 1_000,
+                },
+            ),
+            TraceEvent::new(
+                2_000_000,
+                TraceRole::Host,
+                TraceEventKind::FrameHost {
+                    capture_seq: 2,
+                    frame_id: 2,
+                    is_keyframe: false,
+                    is_idle_keepalive: true,
+                    wire_bytes: 64,
+                    wire_with_fec_bytes: 96,
+                    slice_count: 1,
+                    fec_group: 2,
+                    abr_kbps: 750,
+                    last_injected_input_seq: 0,
+                    source_pts_us: 2_000_000,
+                    host_total_us: 1_000,
+                },
+            ),
+        ];
+        let keepalive_viewer = vec![
+            TraceEvent::new(
+                1_005_000,
+                TraceRole::Viewer,
+                TraceEventKind::ClockSync {
+                    seq: 1,
+                    t1_tx_us: 1_000_000,
+                    t2_rx_us: 1_000_500,
+                    t3_tx_us: 1_000_500,
+                    t4_rx_us: 1_001_000,
+                    usb_side_channel: false,
+                },
+            ),
+            TraceEvent::new(
+                1_006_000,
+                TraceRole::Viewer,
+                TraceEventKind::FrameViewer {
+                    frame_id: 1,
+                    last_injected_input_seq: 0,
+                    zero_copy: true,
+                    fec_recovered: false,
+                    fec_wasted_bytes: 0,
+                    inter_frame_gap_us: 1_000_000,
+                    pacing_error_us: 0,
+                    viewer_total_us: 2_000,
+                    host_capture_ts_us: 1_000_000,
+                    viewer_first_slice_us: 1_002_000,
+                    viewer_present_call_us: 1_006_000,
+                },
+            ),
+            TraceEvent::new(
+                2_006_000,
+                TraceRole::Viewer,
+                TraceEventKind::FrameViewer {
+                    frame_id: 2,
+                    last_injected_input_seq: 0,
+                    zero_copy: true,
+                    fec_recovered: false,
+                    fec_wasted_bytes: 0,
+                    inter_frame_gap_us: 1_000_000,
+                    pacing_error_us: 0,
+                    viewer_total_us: 2_000,
+                    host_capture_ts_us: 2_000_000,
+                    viewer_first_slice_us: 2_002_000,
+                    viewer_present_call_us: 2_006_000,
+                },
+            ),
+        ];
+        let keepalive_sc = analyze_traces(&keepalive_host, &keepalive_viewer);
+        assert_eq!(keepalive_sc.to_present_call_ms.samples, 2);
+        assert_eq!(keepalive_sc.active_delivered_fps, None);
+        assert!(!GateProfile::Loopback120.evaluate(&keepalive_sc).is_empty());
+        assert!(!GateProfile::Wan120.evaluate(&keepalive_sc).is_empty());
+        assert!(!GateProfile::Wan60.evaluate(&keepalive_sc).is_empty());
+
+        // Active 120 Hz frames through `analyze_traces` compute `active_delivered_fps ~ 120.0`.
+        let mut active_host = Vec::new();
+        let mut active_viewer = vec![TraceEvent::new(
+            1_005_000,
+            TraceRole::Viewer,
+            TraceEventKind::ClockSync {
+                seq: 1,
+                t1_tx_us: 1_000_000,
+                t2_rx_us: 1_000_500,
+                t3_tx_us: 1_000_500,
+                t4_rx_us: 1_001_000,
+                usb_side_channel: false,
+            },
+        )];
+        for idx in 1u32..=121 {
+            let cap_us = 1_000_000u64 + u64::from(idx - 1) * 8_333;
+            active_host.push(TraceEvent::new(
+                cap_us + 2_000,
+                TraceRole::Host,
+                TraceEventKind::FrameHost {
+                    capture_seq: u64::from(idx),
+                    frame_id: idx,
+                    is_keyframe: idx == 1,
+                    is_idle_keepalive: false,
+                    wire_bytes: 12_000,
+                    wire_with_fec_bytes: 14_000,
+                    slice_count: 10,
+                    fec_group: idx,
+                    abr_kbps: 25_000,
+                    last_injected_input_seq: 0,
+                    source_pts_us: cap_us,
+                    host_total_us: 2_000,
+                },
+            ));
+            active_viewer.push(TraceEvent::new(
+                cap_us + 5_000,
+                TraceRole::Viewer,
+                TraceEventKind::FrameViewer {
+                    frame_id: idx,
+                    last_injected_input_seq: 0,
+                    zero_copy: true,
+                    fec_recovered: false,
+                    fec_wasted_bytes: 0,
+                    inter_frame_gap_us: 8_333,
+                    pacing_error_us: 200,
+                    viewer_total_us: 2_000,
+                    host_capture_ts_us: cap_us,
+                    viewer_first_slice_us: cap_us + 3_000,
+                    viewer_present_call_us: cap_us + 5_000,
+                },
+            ));
+        }
+        let active_sc = analyze_traces(&active_host, &active_viewer);
+        let fps = active_sc.active_delivered_fps.expect("active fps");
+        assert!((fps - 120.0).abs() < 0.2, "expected ~120 fps, got {fps}");
+        assert!(
+            GateProfile::Loopback120.evaluate(&active_sc).is_empty(),
+            "active 120 Hz trace should pass Loopback120: {:?}",
+            GateProfile::Loopback120.evaluate(&active_sc)
+        );
+
+        // Duplicate FrameViewer records for the same frame_id must not inflate a 60 Hz trace
+        // into passing a 120 Hz gate.
+        let mut dup60_host = Vec::new();
+        let mut dup60_viewer = vec![TraceEvent::new(
+            1_005_000,
+            TraceRole::Viewer,
+            TraceEventKind::ClockSync {
+                seq: 1,
+                t1_tx_us: 1_000_000,
+                t2_rx_us: 1_000_500,
+                t3_tx_us: 1_000_500,
+                t4_rx_us: 1_001_000,
+                usb_side_channel: false,
+            },
+        )];
+        for idx in 1u32..=61 {
+            let cap_us = 1_000_000u64 + u64::from(idx - 1) * 16_667;
+            dup60_host.push(TraceEvent::new(
+                cap_us + 2_000,
+                TraceRole::Host,
+                TraceEventKind::FrameHost {
+                    capture_seq: u64::from(idx),
+                    frame_id: idx,
+                    is_keyframe: idx == 1,
+                    is_idle_keepalive: false,
+                    wire_bytes: 12_000,
+                    wire_with_fec_bytes: 14_000,
+                    slice_count: 10,
+                    fec_group: idx,
+                    abr_kbps: 25_000,
+                    last_injected_input_seq: 0,
+                    source_pts_us: cap_us,
+                    host_total_us: 2_000,
+                },
+            ));
+            for dup_offset in [0u64, 500] {
+                dup60_viewer.push(TraceEvent::new(
+                    cap_us + 5_000 + dup_offset,
+                    TraceRole::Viewer,
+                    TraceEventKind::FrameViewer {
+                        frame_id: idx,
+                        last_injected_input_seq: 0,
+                        zero_copy: true,
+                        fec_recovered: false,
+                        fec_wasted_bytes: 0,
+                        inter_frame_gap_us: 16_667,
+                        pacing_error_us: 200,
+                        viewer_total_us: 2_000,
+                        host_capture_ts_us: cap_us,
+                        viewer_first_slice_us: cap_us + 3_000,
+                        viewer_present_call_us: cap_us + 5_000 + dup_offset,
+                    },
+                ));
+            }
+        }
+        let dup60_sc = analyze_traces(&dup60_host, &dup60_viewer);
+        let dup_fps = dup60_sc.active_delivered_fps.expect("dup60 fps");
+        assert!(
+            (dup_fps - 60.0).abs() < 0.2,
+            "duplicate FrameViewer records must not inflate 60 Hz fps: got {dup_fps}"
+        );
+        assert!(
+            GateProfile::Loopback120
+                .evaluate(&dup60_sc)
+                .iter()
+                .any(|r| r.contains("active_delivered_fps"))
+        );
+        assert!(
+            GateProfile::Wan120
+                .evaluate(&dup60_sc)
+                .iter()
+                .any(|r| r.contains("active_delivered_fps"))
+        );
+
+        let mut wan120 = base.clone();
+        wan120.to_present_call_ms.p50_ms = 34.5;
+        wan120.to_present_call_ms.p95_ms = 42.3;
+        wan120.pacing_jitter_ms.p95_ms = 6.9;
+        wan120.true_drop_rate_pct = 3.1;
+        wan120.max_freeze_ms = 111.4;
+        wan120.active_delivered_fps = Some(105.0);
+        assert!(GateProfile::Wan120.evaluate(&wan120).is_empty());
+        assert!(!GateProfile::Loopback120.evaluate(&wan120).is_empty());
+        assert!(!GateProfile::Wan60.evaluate(&wan120).is_empty());
+
+        // A 60 Hz trace must pass `wan-60` and fail both 120 Hz profiles.
+        let mut wan60 = wan120.clone();
+        wan60.true_drop_rate_pct = 0.5;
+        wan60.active_delivered_fps = Some(59.4);
+        assert!(GateProfile::Wan60.evaluate(&wan60).is_empty());
+        assert!(
+            GateProfile::Wan120
+                .evaluate(&wan60)
+                .iter()
+                .any(|r| r.contains("active_delivered_fps"))
+        );
+        let mut loopback60 = base.clone();
+        loopback60.active_delivered_fps = Some(60.0);
+        assert!(
+            GateProfile::Loopback120
+                .evaluate(&loopback60)
+                .iter()
+                .any(|r| r.contains("active_delivered_fps"))
+        );
+
+        let mut regressed = wan120.clone();
+        regressed.max_freeze_ms = 240.0;
+        regressed.zero_copy_pct = 90.0;
+        let reasons = GateProfile::Wan120.evaluate(&regressed);
+        assert!(reasons.iter().any(|r| r.contains("max_freeze")));
+        assert!(reasons.iter().any(|r| r.contains("zero_copy_pct")));
     }
 }

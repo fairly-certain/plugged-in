@@ -2021,18 +2021,14 @@ async fn rebind_viewer_endpoints(
     host.on_notice(rebind_notice(ev, elapsed_us, &failures));
 }
 
-/// In-flight capacity of the pinned viewer's [`FrameReassembler`] (`10` frames = ~83 ms at 120 Hz,
-/// matching the ~100 ms window at 60 Hz so trailing recovery-IDR bursts are not evicted early).
-const REASSEMBLER_MAX_IN_FLIGHT_FRAMES: usize = 10;
-
 /// Bound on frames queued for the decode thread (D-009).
 ///
 /// Must stay `>= REASSEMBLER_MAX_IN_FLIGHT_FRAMES` (`10` frames = ~83 ms at 120 fps) so a
 /// recovered IDR followed by up to `REASSEMBLER_MAX_IN_FLIGHT_FRAMES - 1` buffered dependent
 /// P-frames never overflows an empty decode queue and forces another IDR, while an IDR still
 /// flushes every stale queued frame at once.
-const MAX_DECODE_QUEUE_FRAMES: usize = REASSEMBLER_MAX_IN_FLIGHT_FRAMES;
-const _: () = assert!(MAX_DECODE_QUEUE_FRAMES >= REASSEMBLER_MAX_IN_FLIGHT_FRAMES);
+const MAX_DECODE_QUEUE_FRAMES: usize = crate::viewer::REASSEMBLER_MAX_IN_FLIGHT_FRAMES;
+const _: () = assert!(MAX_DECODE_QUEUE_FRAMES >= crate::viewer::REASSEMBLER_MAX_IN_FLIGHT_FRAMES);
 
 struct DecodeAdmission {
     dropped: Vec<(u64, u32)>,
@@ -2890,8 +2886,7 @@ async fn run_pinned_viewer(
         |f| Arc::new(plugged_in_media::RecoveringDecoderFactory(f)) as Arc<dyn DecoderFactory>,
     );
     let mut flight_prod = telemetry.create_producer();
-    let mut reassembler = FrameReassembler::new(REASSEMBLER_MAX_IN_FLIGHT_FRAMES)
-        .with_reorder_grace_us(plugged_in_media::DEFAULT_REORDER_GRACE_US);
+    let mut reassembler = crate::viewer::new_viewer_reassembler();
     let mut cursor_filter = CursorDatagramFilter::default();
 
     // Dedicated decode + presentation OS thread so `ForwardInput`, `PICR`/`CLKR`, and
@@ -3153,8 +3148,7 @@ async fn run_pinned_viewer(
                 task.abort();
             }
             early = EarlyViewerData::default();
-            reassembler = FrameReassembler::new(REASSEMBLER_MAX_IN_FLIGHT_FRAMES)
-                .with_reorder_grace_us(plugged_in_media::DEFAULT_REORDER_GRACE_US);
+            reassembler = crate::viewer::new_viewer_reassembler();
             cursor_filter = CursorDatagramFilter::default();
             let ledger = blackout.get_or_insert_with(|| {
                 SessionRecoverySupervisor::new(
@@ -3821,6 +3815,7 @@ async fn run_pinned_viewer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::viewer::REASSEMBLER_MAX_IN_FLIGHT_FRAMES;
     use std::net::Ipv4Addr;
 
     const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
