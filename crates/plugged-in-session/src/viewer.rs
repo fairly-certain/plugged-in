@@ -421,7 +421,8 @@ pub(crate) async fn run_receiver_loop(
             }
         });
 
-        let mut reassembler = FrameReassembler::new(6).with_reorder_grace_us(4_000);
+        let mut reassembler = FrameReassembler::new(10)
+            .with_reorder_grace_us(plugged_in_media::DEFAULT_REORDER_GRACE_US);
         let dec_notify = Arc::new(tokio::sync::Notify::new());
         let mut decoder: Option<Box<dyn VideoDecoder>> = None;
         let mut decoder_dims: Option<(u32, u32)> = None;

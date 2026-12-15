@@ -1158,6 +1158,7 @@ impl InFlightFrame {
 pub struct FrameReassembler {
     in_flight: BTreeMap<u32, InFlightFrame>,
     last_completed_frame: Option<u32>,
+    evicted_through: Option<u32>,
     max_in_flight: usize,
     reorder_grace_us: u64,
     needs_keyframe: bool,
@@ -1180,6 +1181,7 @@ impl FrameReassembler {
         Self {
             in_flight: BTreeMap::new(),
             last_completed_frame: None,
+            evicted_through: None,
             max_in_flight: max_in_flight.max(2),
             reorder_grace_us: 0,
             needs_keyframe: false,
@@ -1189,11 +1191,51 @@ impl FrameReassembler {
     }
 
     /// Enable a brief reorder grace window (microseconds) before evicting an older incomplete
-    /// frame that is missing `<= 2` slices when a newer non-keyframe completes.
+    /// frame (FEC-recoverable P-frames or in-flight keyframes) when a newer non-keyframe completes.
     #[must_use]
     pub fn with_reorder_grace_us(mut self, grace_us: u64) -> Self {
         self.reorder_grace_us = grace_us;
         self
+    }
+
+    /// Highest frame ID already settled (completed, finalized, or capacity-evicted) so late
+    /// slices for evicted frames cannot re-enter `in_flight` and inflate drop counters.
+    #[inline]
+    fn accounted_through(&self) -> Option<u32> {
+        match (self.last_completed_frame, self.evicted_through) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Capacity-evict the oldest in-flight frame while recording any preceding whole-frame gaps
+    /// once and advancing `evicted_through` so repeated late slices never inflate VACK loss.
+    fn evict_oldest_incomplete(&mut self, oldest: u32) {
+        if let Some(prev) = self.accounted_through()
+            && oldest > prev.saturating_add(1)
+        {
+            let span = (oldest - prev - 1).min(64);
+            for offset in 1..=span {
+                let missing_id = prev.saturating_add(offset);
+                if !self.in_flight.contains_key(&missing_id) {
+                    self.stats.frames_lost_whole += 1;
+                    self.pending_drops.push(ReassemblerDrop {
+                        frame_id: missing_id,
+                        reason: ReassemblerDropReason::WholeFrameLost,
+                    });
+                }
+            }
+        }
+        self.in_flight.remove(&oldest);
+        self.evicted_through = Some(self.evicted_through.map_or(oldest, |p| p.max(oldest)));
+        self.stats.frames_dropped_incomplete += 1;
+        self.needs_keyframe = true;
+        self.pending_drops.push(ReassemblerDrop {
+            frame_id: oldest,
+            reason: ReassemblerDropReason::IncompleteEvicted,
+        });
     }
 
     /// Whether `ready_id` sits immediately across a single-frame missing gap (`prev + 1` has
@@ -1201,15 +1243,32 @@ impl FrameReassembler {
     /// deferred parity slice is still in flight.
     #[inline]
     fn has_single_frame_gap(&self, ready_id: u32) -> bool {
-        self.last_completed_frame
-            .is_some_and(|prev| prev.checked_add(2) == Some(ready_id))
+        self.last_completed_frame.is_some_and(|prev| {
+            prev.checked_add(2) == Some(ready_id)
+                && self.evicted_through.is_none_or(|ev| ev < prev.saturating_add(1))
+        })
     }
 
     /// Compute the grace expiration deadline for an older incomplete frame `older` relative to a
-    /// newer complete frame whose own grace ends at `ready_deadline`. Returns `None` if `older`
-    /// has too many missing slices to be eligible for reorder grace.
+    /// newer complete non-keyframe that completed at `ready_completed_at`. Returns `None` if
+    /// `older` has too many missing data slices to be eligible for reorder grace.
     #[inline]
-    fn older_grace_deadline_us(&self, older: &InFlightFrame, ready_deadline: u64) -> Option<u64> {
+    fn older_grace_deadline_us(
+        &self,
+        older: &InFlightFrame,
+        ready_completed_at: u64,
+    ) -> Option<u64> {
+        if (older.header.flags & FLAG_KEYFRAME) != 0 {
+            let kf_grace = self
+                .reorder_grace_us
+                .saturating_mul(InFlightFrame::DEFERRED_PARITY_MAX_AGE_MULT);
+            return Some(
+                ready_completed_at
+                    .saturating_add(kf_grace)
+                    .min(older.last_slice_rx_us.saturating_add(kf_grace)),
+            );
+        }
+        let ready_deadline = ready_completed_at.saturating_add(self.reorder_grace_us);
         if older.awaiting_deferred_parity() {
             if older.missing_data_slices() > usize::from(older.header.fec_slices) {
                 return None;
@@ -1219,37 +1278,61 @@ impl FrameReassembler {
                 .saturating_mul(InFlightFrame::DEFERRED_PARITY_MAX_AGE_MULT);
             Some(ready_deadline.min(older.last_slice_rx_us.saturating_add(max_age)))
         } else {
-            if older.missing_data_slices() > 2 {
+            let max_recoverable = usize::from(older.header.fec_slices).max(2);
+            if older.missing_data_slices() > max_recoverable {
                 return None;
             }
             Some(ready_deadline.min(older.last_slice_rx_us.saturating_add(self.reorder_grace_us)))
         }
     }
 
+    /// Compute the reorder-grace deadline for a completed non-keyframe `ready_id` (or `None` when
+    /// it should finalize immediately). Shared by [`Self::next_grace_deadline_us`] and
+    /// [`Self::try_emit_ready`] so timer scheduling and eviction decisions never diverge.
+    #[inline]
+    fn defer_deadline_for_ready(&self, ready_id: u32, ready_completed_at: u64) -> Option<u64> {
+        if self.reorder_grace_us == 0 {
+            return None;
+        }
+        // Always protect an older in-flight keyframe (including while `needs_keyframe == true`)
+        // so a fast dependent P-frame cannot evict a recovery IDR whose trailing paced bursts are
+        // still arriving over WAN. Older incomplete P-frames `< kf_id` are ignored because the
+        // keyframe resets the reference chain.
+        if let Some((_, older_kf)) = self
+            .in_flight
+            .range(..ready_id)
+            .rev()
+            .find(|(_, f)| (f.header.flags & FLAG_KEYFRAME) != 0)
+        {
+            return self.older_grace_deadline_us(older_kf, ready_completed_at);
+        }
+        if self.needs_keyframe {
+            return None;
+        }
+        let mut deadline = ready_completed_at.saturating_add(self.reorder_grace_us);
+        let mut has_older = false;
+        for (_, older) in self.in_flight.range(..ready_id) {
+            has_older = true;
+            let older_dl = self.older_grace_deadline_us(older, ready_completed_at)?;
+            deadline = deadline.min(older_dl);
+        }
+        let has_gap = !has_older && self.has_single_frame_gap(ready_id);
+        (has_older || has_gap).then_some(deadline)
+    }
+
     /// Monotonic microsecond deadline when a currently deferred completed frame should expire
     /// its reorder grace window and evict older incomplete frames (`None` when nothing is deferred).
     #[must_use]
     pub fn next_grace_deadline_us(&self) -> Option<u64> {
-        if self.reorder_grace_us == 0 || self.needs_keyframe {
+        if self.reorder_grace_us == 0 {
             return None;
         }
         let (&ready_id, ready) = self.in_flight.iter().find(|(_, f)| f.is_complete())?;
         if (ready.header.flags & FLAG_KEYFRAME) != 0 {
             return None;
         }
-        let ready_deadline = ready
-            .completed_at_us
-            .map(|t| t.saturating_add(self.reorder_grace_us))?;
-        let mut deadline = ready_deadline;
-        let mut has_older = false;
-        for (&older_id, older) in self.in_flight.range(..ready_id) {
-            let _ = older_id;
-            has_older = true;
-            let older_dl = self.older_grace_deadline_us(older, ready_deadline)?;
-            deadline = deadline.min(older_dl);
-        }
-        let has_gap = !has_older && self.has_single_frame_gap(ready_id);
-        (has_older || has_gap).then_some(deadline)
+        let ready_completed_at = ready.completed_at_us?;
+        self.defer_deadline_for_ready(ready_id, ready_completed_at)
     }
 
     pub fn stats(&self) -> ReassemblerStats {
@@ -1291,6 +1374,7 @@ impl FrameReassembler {
 
         // Detect entire-frame gaps (e.g., all slices of an intervening P-frame lost).
         let prev_completed = self.last_completed_frame;
+        let prev_floor = self.accounted_through();
         let had_gap = prev_completed.is_some_and(|prev| frame_id > prev.saturating_add(1));
 
         // Evict any older frames so decoder latency never snowballs. A complete P-frame that was
@@ -1324,8 +1408,8 @@ impl FrameReassembler {
         }
 
         // Record any completely missing frame IDs (zero slices received) between
-        // `prev_completed` and `frame_id` that were not already accounted for as stale.
-        if let Some(prev) = prev_completed
+        // `prev_floor` and `frame_id` that were not already accounted for as stale or evicted.
+        if let Some(prev) = prev_floor
             && frame_id > prev.saturating_add(1)
         {
             let span = (frame_id - prev - 1).min(64);
@@ -1362,7 +1446,7 @@ impl FrameReassembler {
     }
 
     /// Emit the next ready frame from `self.in_flight` at timestamp `now_us`, honoring
-    /// `reorder_grace_us` for older incomplete frames missing `<= 2` slices.
+    /// `reorder_grace_us` for older FEC-recoverable frames and in-flight keyframes.
     fn try_emit_ready(&mut self, now_us: u64) -> Result<Option<EncodedFrame>, MediaError> {
         loop {
             // A completed keyframe resets the reference chain and never waits for older P-frames.
@@ -1385,54 +1469,33 @@ impl FrameReassembler {
                 // Bound in-flight memory by evicting oldest frames if buffer exceeds limit.
                 while self.in_flight.len() > self.max_in_flight {
                     if let Some((&oldest, _)) = self.in_flight.iter().next() {
-                        self.in_flight.remove(&oldest);
-                        self.stats.frames_dropped_incomplete += 1;
-                        self.needs_keyframe = true;
-                        self.pending_drops.push(ReassemblerDrop {
-                            frame_id: oldest,
-                            reason: ReassemblerDropReason::IncompleteEvicted,
-                        });
+                        self.evict_oldest_incomplete(oldest);
                     }
                 }
                 return Ok(None);
             };
 
-            let has_older = self.in_flight.range(..ready_id).next().is_some();
-            let has_single_gap = !has_older && self.has_single_frame_gap(ready_id);
-            if (has_older || has_single_gap) && self.reorder_grace_us > 0 && !self.needs_keyframe {
-                let ready_completed_at = self
-                    .in_flight
-                    .get(&ready_id)
-                    .and_then(|f| f.completed_at_us)
-                    .unwrap_or(now_us);
-                let ready_deadline = ready_completed_at.saturating_add(self.reorder_grace_us);
-                let ready_within_grace = now_us < ready_deadline;
-                let can_defer = ready_within_grace
-                    && (!has_older
-                        || self.in_flight.range(..ready_id).all(|(_, older)| {
-                            self.older_grace_deadline_us(older, ready_deadline)
-                                .is_some_and(|dl| now_us < dl)
-                        }));
-                if can_defer {
-                    // Still bound in-flight memory if many frames pile up while deferring.
-                    if self.in_flight.len() > self.max_in_flight {
-                        if let Some((&oldest, _)) = self.in_flight.iter().next()
-                            && oldest < ready_id
-                        {
-                            self.in_flight.remove(&oldest);
-                            self.stats.frames_dropped_incomplete += 1;
-                            self.needs_keyframe = true;
-                            self.pending_drops.push(ReassemblerDrop {
-                                frame_id: oldest,
-                                reason: ReassemblerDropReason::IncompleteEvicted,
-                            });
-                            continue;
-                        }
-                        // Only `ready_id` and newer frames are in flight (`has_single_gap`), so
-                        // fall through and finalize `ready_id` cleanly instead of evicting it.
-                    } else {
-                        return Ok(None);
+            let ready_completed_at = self
+                .in_flight
+                .get(&ready_id)
+                .and_then(|f| f.completed_at_us)
+                .unwrap_or(now_us);
+            if self
+                .defer_deadline_for_ready(ready_id, ready_completed_at)
+                .is_some_and(|dl| now_us < dl)
+            {
+                // Still bound in-flight memory if many frames pile up while deferring.
+                if self.in_flight.len() > self.max_in_flight {
+                    if let Some((&oldest, _)) = self.in_flight.iter().next()
+                        && oldest < ready_id
+                    {
+                        self.evict_oldest_incomplete(oldest);
+                        continue;
                     }
+                    // Only `ready_id` and newer frames are in flight (`has_single_gap`), so
+                    // fall through and finalize `ready_id` cleanly instead of evicting it.
+                } else {
+                    return Ok(None);
                 }
             }
 
@@ -1480,8 +1543,8 @@ impl FrameReassembler {
         {
             return Ok(None);
         }
-        if let Some(last) = self.last_completed_frame
-            && hdr.frame_id <= last
+        if let Some(floor) = self.accounted_through()
+            && hdr.frame_id <= floor
         {
             return self.try_emit_ready(now_us);
         }
@@ -3336,5 +3399,220 @@ mod tests {
         assert_eq!(rx5.stats().slices_received, rx_before);
         assert!(!rx5.needs_keyframe());
         assert!(rx5.drain_drops().is_empty());
+    }
+
+    #[test]
+    fn reorder_grace_protects_recovery_keyframe_and_fec_recoverable_pframes() {
+        let strided_cfg = SliceConfig {
+            fec_group_size: 4,
+            min_parity_groups: 4,
+            interleave: false,
+            strided_fec: true,
+        };
+        let large_cfg = SliceConfig {
+            fec_group_size: 4,
+            min_parity_groups: 6,
+            interleave: false,
+            strided_fec: true,
+        };
+        let s1 = slice_encoded_frame(&sample_frame(1, 500, true), 1_200, strided_cfg);
+        let s2_dead = slice_encoded_frame(&sample_frame(2, 9_000, false), 1_200, strided_cfg);
+        // Recovery keyframe (8 data + 4 strided parity = 12 slices).
+        let s3_kf = slice_encoded_frame(&sample_frame(3, 9_000, true), 1_200, strided_cfg);
+        let kf_hdr = VideoSliceHeader::decode(&s3_kf[0]).unwrap();
+        assert_eq!(kf_hdr.data_slices, 8);
+        assert_eq!(kf_hdr.fec_slices, 4);
+        // Fast dependent P-frame right after the recovery keyframe (1 data + 1 parity).
+        let s4_p = slice_encoded_frame(&sample_frame(4, 500, false), 1_200, strided_cfg);
+
+        // Case 1: While `needs_keyframe == true`, a fast completed dependent P-frame (frame 4)
+        // must NOT evict an in-flight recovery keyframe (frame 3) missing 3 data slices whose
+        // trailing parity slices arrive 15 ms later (within the 20 ms keyframe grace).
+        let mut rx1 = FrameReassembler::new(10).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert_eq!(rx1.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().unwrap().frame_id, 1);
+        rx1.mark_decode_error();
+        assert!(rx1.needs_keyframe());
+        // Deliver 5 of 8 data slices of recovery keyframe 3 (missing 3 data + 4 parity).
+        for slice in &s3_kf[..5] {
+            assert!(rx1.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+        }
+        // Dependent P-frame 4 arrives completely at t = 20 ms.
+        assert!(
+            rx1.push_datagram_bytes_at(s4_p[0].clone(), 20_000).unwrap().is_none(),
+            "dependent P-frame must defer for an in-flight recovery keyframe instead of evicting it"
+        );
+        let expected_kf_dl = 18_000 + DEFAULT_REORDER_GRACE_US * 5;
+        assert_eq!(rx1.next_grace_deadline_us(), Some(expected_kf_dl));
+        assert!(rx1.poll_ready_at(34_000).unwrap().is_none());
+        assert_eq!(rx1.stats().frames_dropped_incomplete, 0);
+        // Trailing strided parity slices for frame 3 arrive at t = 35 ms -> rescues IDR 3 via FEC,
+        // clears `needs_keyframe`, and immediately drains frame 4 with zero drops.
+        let mut got_kf = None;
+        for slice in &s3_kf[8..] {
+            if let Some(f) = rx1.push_datagram_bytes_at(slice.clone(), 35_000).unwrap() {
+                got_kf = Some(f);
+                break;
+            }
+        }
+        let kf = got_kf.expect("recovery keyframe 3 completes via strided FEC");
+        assert_eq!(kf.frame_id, 3);
+        assert!(kf.is_keyframe);
+        assert!(kf.fec_recovered);
+        assert!(!rx1.needs_keyframe());
+        let f4 = rx1
+            .poll_ready_at(35_000)
+            .unwrap()
+            .expect("frame 4 drains cleanly right behind recovered keyframe 3");
+        assert_eq!(f4.frame_id, 4);
+        assert_eq!(
+            rx1.drain_drops(),
+            vec![ReassemblerDrop {
+                frame_id: 2,
+                reason: ReassemblerDropReason::WholeFrameLost,
+            }]
+        );
+
+        // Case 2: A genuinely dead recovery keyframe still evicts once its 20 ms grace expires.
+        let mut rx2 = FrameReassembler::new(10).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx2.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        rx2.mark_decode_error();
+        for slice in &s3_kf[..5] {
+            assert!(rx2.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+        }
+        assert!(rx2.push_datagram_bytes_at(s4_p[0].clone(), 20_000).unwrap().is_none());
+        assert!(rx2.poll_ready_at(expected_kf_dl - 1).unwrap().is_none());
+        assert!(rx2.poll_ready_at(expected_kf_dl).unwrap().is_none());
+        assert!(rx2.needs_keyframe());
+        assert_eq!(rx2.next_grace_deadline_us(), None);
+        assert_eq!(rx2.stats().frames_dropped_incomplete, 1);
+        assert_eq!(
+            rx2.drain_drops(),
+            vec![
+                ReassemblerDrop {
+                    frame_id: 3,
+                    reason: ReassemblerDropReason::IncompleteEvicted,
+                },
+                ReassemblerDrop {
+                    frame_id: 2,
+                    reason: ReassemblerDropReason::WholeFrameLost,
+                },
+                ReassemblerDrop {
+                    frame_id: 4,
+                    reason: ReassemblerDropReason::SuppressedAwaitingKeyframe,
+                },
+            ]
+        );
+
+        // Case 3: A dead pre-keyframe P-frame (frame 2) sitting before an in-flight recovery
+        // keyframe (frame 3) must not cause frame 4 to evict frame 3 early.
+        let mut rx3 = FrameReassembler::new(10).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx3.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        // Frame 2 receives only 1 of 8 data slices (unrecoverable).
+        assert!(rx3.push_datagram_bytes_at(s2_dead[0].clone(), 10_000).unwrap().is_none());
+        for slice in &s3_kf[..5] {
+            assert!(rx3.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+        }
+        assert!(
+            rx3.push_datagram_bytes_at(s4_p[0].clone(), 20_000).unwrap().is_none(),
+            "dead pre-keyframe P-frame 2 must not block grace for recovery keyframe 3"
+        );
+        assert_eq!(rx3.next_grace_deadline_us(), Some(expected_kf_dl));
+        let mut got_kf3 = None;
+        for slice in &s3_kf[8..] {
+            if let Some(f) = rx3.push_datagram_bytes_at(slice.clone(), 25_000).unwrap() {
+                got_kf3 = Some(f);
+                break;
+            }
+        }
+        assert_eq!(got_kf3.expect("keyframe 3 completes").frame_id, 3);
+        assert!(!rx3.needs_keyframe());
+        assert_eq!(rx3.poll_ready_at(25_000).unwrap().unwrap().frame_id, 4);
+
+        // Case 4: FEC-aware reorder grace on large P-frames (`18` data + `6` parity):
+        // missing `4` data slices (`> 2` AND `<= fec_slices = 6`) stays in 4 ms reorder grace and
+        // recovers via trailing parity, whereas missing `7 > 6` data slices evicts immediately.
+        let s2_large = slice_encoded_frame(&sample_frame(2, 20_000, false), 1_200, large_cfg);
+        let lhdr = VideoSliceHeader::decode(&s2_large[0]).unwrap();
+        assert!(lhdr.data_slices >= 16);
+        assert_eq!(lhdr.fec_slices, 6);
+        let data_n = usize::from(lhdr.data_slices);
+        let s3_next = slice_encoded_frame(&sample_frame(3, 500, false), 1_200, large_cfg);
+
+        // (a) Missing 4 data slices (<= fec_slices = 6) -> 4 ms grace -> rescued by parity.
+        let mut rx4a = FrameReassembler::new(10).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx4a.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        for slice in &s2_large[..(data_n - 4)] {
+            assert!(rx4a.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+        }
+        assert!(
+            rx4a.push_datagram_bytes_at(s3_next[0].clone(), 20_000).unwrap().is_none(),
+            "P-frame missing 4 <= 6 parity slices must wait in 4 ms reorder grace"
+        );
+        assert_eq!(rx4a.next_grace_deadline_us(), Some(18_000 + DEFAULT_REORDER_GRACE_US));
+        let mut got_p2 = None;
+        for slice in &s2_large[data_n..] {
+            if let Some(f) = rx4a.push_datagram_bytes_at(slice.clone(), 21_500).unwrap() {
+                got_p2 = Some(f);
+                break;
+            }
+        }
+        let p2 = got_p2.expect("large P-frame 2 rescues via 4 trailing strided parity slices");
+        assert_eq!(p2.frame_id, 2);
+        assert!(p2.fec_recovered);
+        assert_eq!(rx4a.poll_ready_at(21_500).unwrap().unwrap().frame_id, 3);
+        assert!(rx4a.drain_drops().is_empty());
+
+        // (b) Missing 7 data slices (> fec_slices = 6) -> evicts immediately with zero grace.
+        let mut rx4b = FrameReassembler::new(10).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx4b.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        for slice in &s2_large[..(data_n - 7)] {
+            assert!(rx4b.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+        }
+        assert!(rx4b.push_datagram_bytes_at(s3_next[0].clone(), 20_000).unwrap().is_none());
+        assert!(rx4b.needs_keyframe());
+        assert_eq!(rx4b.stats().frames_dropped_incomplete, 1);
+
+        // Case 5: Capacity eviction while deferring for a protected recovery keyframe must
+        // deduplicate late slices of the evicted frame so VACK loss is never inflated and the
+        // evicted frame is not double-counted as WholeFrameLost once the keyframe completes.
+        let s4_p = slice_encoded_frame(&sample_frame(4, 500, false), 1_200, strided_cfg);
+        let s5_p = slice_encoded_frame(&sample_frame(5, 500, false), 1_200, strided_cfg);
+        let mut rx5 = FrameReassembler::new(3).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert_eq!(rx5.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().unwrap().frame_id, 1);
+        assert!(rx5.push_datagram_bytes_at(s2_dead[0].clone(), 10_000).unwrap().is_none());
+        for slice in &s3_kf[..5] {
+            assert!(rx5.push_datagram_bytes_at(slice.clone(), 15_000).unwrap().is_none());
+        }
+        assert!(rx5.push_datagram_bytes_at(s4_p[0].clone(), 16_000).unwrap().is_none());
+        // Pushing frame 5 pushes `in_flight` to 4 > max_in_flight(3) -> evicts frame 2 once.
+        assert!(rx5.push_datagram_bytes_at(s5_p[0].clone(), 17_000).unwrap().is_none());
+        assert_eq!(rx5.stats().frames_dropped_incomplete, 1);
+        assert_eq!(
+            rx5.drain_drops(),
+            vec![ReassemblerDrop {
+                frame_id: 2,
+                reason: ReassemblerDropReason::IncompleteEvicted,
+            }]
+        );
+        // Repeated late slices of evicted frame 2 must be ignored without recreating frame 2 or
+        // incrementing `frames_dropped_incomplete` again.
+        for slice in &s2_dead[1..4] {
+            assert!(rx5.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+        }
+        assert_eq!(rx5.stats().frames_dropped_incomplete, 1);
+        assert!(rx5.drain_drops().is_empty());
+        // Completing recovery keyframe 3 drains frames 4 and 5 cleanly without double-counting 2.
+        let mut got_kf5 = None;
+        for slice in &s3_kf[8..] {
+            if let Some(f) = rx5.push_datagram_bytes_at(slice.clone(), 19_000).unwrap() {
+                got_kf5 = Some(f);
+                break;
+            }
+        }
+        assert_eq!(got_kf5.expect("keyframe 3 completes").frame_id, 3);
+        assert_eq!(rx5.poll_ready_at(19_000).unwrap().unwrap().frame_id, 4);
+        assert_eq!(rx5.poll_ready_at(19_000).unwrap().unwrap().frame_id, 5);
+        assert!(rx5.drain_drops().is_empty());
+        assert_eq!(rx5.stats().frames_lost_whole, 0);
     }
 }

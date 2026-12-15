@@ -55,13 +55,16 @@ const FAST_WAN_BURST_FEC_THRESHOLD_KBPS: u32 = 12_000;
 const KEYFRAME_BUDGET_MIN_BPS: u128 = 750_000;
 /// Sub-millisecond WAN TX burst pacing quantum (off Tokio's 1 ms timer wheel via [`pace_sleep`]).
 const TX_PACING_QUANTUM: Duration = Duration::from_micros(500);
-/// Maximum frame slice count that bypasses WAN TX burst pacing (`<= 12` slices incur zero delay).
-const TX_PACING_BYPASS_SLICES: usize = 12;
+/// Maximum frame slice count that bypasses WAN TX burst pacing (`<= 8` slices incur zero delay;
+/// live 120 Hz WAN telemetry proved `0/1,068` drops on `1..=8` slices vs burst losses on `9..=12`).
+const TX_PACING_BYPASS_SLICES: usize = 8;
 /// Minimum adaptive base slices per WAN TX burst before FEC matching and delay-cap clamping.
 const TX_PACING_MIN_BURST_SLICES: usize = 8;
 /// Maximum base slices per WAN TX burst at high fiber WAN rates (`>= 80 Mbps`) before large-frame
 /// cap scaling.
 const TX_PACING_MAX_BURST_SLICES: usize = 12;
+/// Nominal TX pacing cap for `9..=12`-slice WAN frames (up to 2 gaps = `1.0 ms`, `4`-slice bursts).
+const TX_PACING_MAX_SMALL_FRAME: Duration = Duration::from_millis(1);
 /// Nominal TX pacing cap for `13..=35`-slice WAN frames (up to 4 gaps = `2.0 ms`).
 const TX_PACING_MAX_MEDIUM_FRAME: Duration = Duration::from_millis(2);
 /// Nominal TX pacing cap for `36..=64`-slice WAN frames (up to 5 gaps = `2.5 ms`).
@@ -561,9 +564,10 @@ pub fn compute_slice_config(
 /// (`total_slices <= TX_PACING_BYPASS_SLICES`) so LAN and small frames incur zero pacing delay.
 ///
 /// For larger WAN frames, selects the nominal delay cap strictly by `total_slices` for both
-/// P-frames and keyframes (`13..=35 -> 2.0 ms`, `36..=64 -> 2.5 ms`, `65..=192 -> 4.0 ms`,
-/// `> 192 -> 10.0 ms`). When FEC is active (`fec_slices > 0`), clamps the adaptive burst size to
-/// `<= fec_slices` so losing an entire `500 us` micro-burst stays 100% strided-FEC recoverable.
+/// P-frames and keyframes (`9..=12 -> 1.0 ms`, `13..=35 -> 2.0 ms`, `36..=64 -> 2.5 ms`,
+/// `65..=192 -> 4.0 ms`, `> 192 -> 10.0 ms`). When FEC is active (`fec_slices > 0`), clamps the
+/// adaptive burst size to `<= fec_slices` so losing an entire `500 us` micro-burst stays 100%
+/// strided-FEC recoverable.
 /// If `fec_slices` is smaller than the minimum burst required to stay within `max_total`
 /// (`cap_floor = ceil(total_slices / (max_gaps + 1))`, e.g. low-FEC 4G frames with 2 parity
 /// slices), `cap_floor` takes precedence so the frame never exceeds its pacing delay cap while
@@ -584,8 +588,10 @@ pub fn compute_tx_pacing_plan(
         TX_PACING_MAX_LARGE_FRAME
     } else if total_slices > 35 {
         TX_PACING_MAX_HEAVY_FRAME
-    } else {
+    } else if total_slices > 12 {
         TX_PACING_MAX_MEDIUM_FRAME
+    } else {
+        TX_PACING_MAX_SMALL_FRAME
     };
     let clamped_dgram = max_dgram
         .saturating_sub(16)
@@ -1363,12 +1369,30 @@ mod tests {
         );
 
         // Sub-millisecond burst-FEC-matched WAN TX pacing: zero delay on LAN
-        // (> TAILSCALE_SAFE_MAX_DGRAM) or small frames (<= 12 slices).
+        // (> TAILSCALE_SAFE_MAX_DGRAM) or small frames (<= 8 slices).
         assert!(compute_tx_pacing_plan(1452, 40, 8, Some(10_000)).is_none());
         assert!(compute_tx_pacing_plan(1200, 40, 8, Some(10_000)).is_none());
+        assert!(compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 6, 2, Some(10_000)).is_none());
         assert!(compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 8, 2, Some(10_000)).is_none());
-        assert!(compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 12, 4, Some(10_000)).is_none());
-        assert!(compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 12, 4, Some(100_000)).is_none());
+        assert!(compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 8, 4, Some(100_000)).is_none());
+
+        // Tier 0 (9..=12 slices -> 1.0 ms cap): 4-slice bursts matched to K=4 parity groups
+        // even at 100 Mbps, while low-FEC 4G frames (2 parity) shrink to cap_floor (3..=4).
+        for kbps in [10_000u32, 100_000] {
+            for total in [9usize, 10, 12] {
+                let (burst, cap) =
+                    compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, total, 4, Some(kbps))
+                        .expect("WAN 9..=12-slice frame paces");
+                assert_eq!(burst, 4);
+                assert_eq!(cap, Duration::from_millis(1));
+            }
+        }
+        let (burst_4g_small, cap_4g_small) =
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 9, 2, Some(5_000))
+                .expect("4G 7+2 slice frame paces under 1.0 ms cap");
+        assert_eq!(burst_4g_small, 3);
+        assert_eq!(cap_4g_small, Duration::from_millis(1));
+        assert_eq!(9usize.div_ceil(burst_4g_small) - 1, 2);
 
         // Tier 1 (13..=35 slices -> 2.0 ms cap): actual parity count `fec_slices` clamps the
         // burst size even at 100 Mbps, while `cap_floor` wins when `fec_slices` is too small
@@ -2112,8 +2136,8 @@ mod tests {
     async fn fast_wan_burst_size_stays_within_strided_fec_tolerance() {
         let (tx, rx) = SimSession::pair(NetProfile::LAN_CLEAN, 85);
         let max_payload = (TAILSCALE_SAFE_MAX_DGRAM - 16) - VIDEO_SLICE_HDR_LEN;
-        // 1. Exhaustive sweep across every `data_slices` in `9..=170`, both P-frames and IDRs,
-        //    and every bitrate tier from 5 Mbps 4G through 150 Mbps fiber WAN:
+        // 1. Exhaustive sweep across every `data_slices` in `5..=170` (covering `total >= 9`),
+        //    both P-frames and IDRs, and every bitrate tier from 5 Mbps 4G through 150 Mbps WAN:
         //    - Every paced frame must strictly respect its `cap` (`gaps * 500 us <= cap`).
         //    - Whenever `fec_slices >= cap_floor` (including every fast-WAN rate `>= 12 Mbps`),
         //      `burst_slices <= fec_slices` holds so losing a full 500 us burst is recoverable.
@@ -2121,7 +2145,7 @@ mod tests {
         //      equals `cap_floor` so the delay cap is preserved with minimal burst exposure.
         for kbps in [5_000u32, 10_000, 12_000, 30_000, 60_000, 100_000, 150_000] {
             for is_keyframe in [false, true] {
-                for data_slices in 9usize..=170 {
+                for data_slices in 5usize..=170 {
                     let cfg = compute_slice_config(8, data_slices, is_keyframe, true, Some(kbps));
                     let fec_slices = data_slices
                         .div_ceil(cfg.fec_group_size)
@@ -2164,16 +2188,18 @@ mod tests {
         //    representative bitrates (5 Mbps, 30 Mbps, 100 Mbps) and frame sizes including
         //    32 data + 8 parity at 100 Mbps and a 64-slice IDR at 30 Mbps.
         for (fid, data_slices, is_keyframe, kbps) in [
-            (1u32, 11usize, false, 5_000u32),
-            (2, 11, false, 30_000),
-            (3, 15, false, 30_000),
-            (4, 16, false, 30_000),
-            (5, 24, false, 30_000),
-            (6, 25, false, 30_000),
-            (7, 28, false, 30_000),
-            (8, 32, false, 100_000),
-            (9, 51, true, 30_000),
-            (10, 56, true, 100_000),
+            (1u32, 5usize, false, 30_000u32),
+            (2, 8, false, 100_000),
+            (3, 11, false, 5_000),
+            (4, 11, false, 30_000),
+            (5, 15, false, 30_000),
+            (6, 16, false, 30_000),
+            (7, 24, false, 30_000),
+            (8, 25, false, 30_000),
+            (9, 28, false, 30_000),
+            (10, 32, false, 100_000),
+            (11, 51, true, 30_000),
+            (12, 56, true, 100_000),
         ] {
             let frame = test_frame(fid, data_slices * max_payload, is_keyframe);
             let rep = send_scheduled(
