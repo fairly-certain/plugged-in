@@ -609,12 +609,14 @@ pub struct EncoderConfig {
     pub data_rate_limit_multiplier: Option<f64>,
 }
 
-/// Default macOS VideoToolbox `DataRateLimits` 1-second headroom multiplier (`2.0×` proven in
-/// `WX-02b` to cut M3 Pro HEVC encode latency by ~1.5–2.0 ms with 0% drops and >= 40 dB PSNR).
-pub const VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER: f64 = 2.0;
+/// Default macOS VideoToolbox `DataRateLimits` 1-second headroom multiplier (`1.5×` proven in
+/// `WX-02b` on Apple Silicon to keep 1 s average within `+1.4%` of `AverageBitRate`, reduce
+/// `peak1s` overshoots by `1.5 Mbps`, cut encode latency vs unconstrained, with `0%` drops and
+/// higher PSNR than `2.0×`).
+pub const VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER: f64 = 1.5;
 
 impl EncoderConfig {
-    /// Returns the default macOS VideoToolbox `DataRateLimits` headroom multiplier (`2.0×`).
+    /// Returns the default macOS VideoToolbox `DataRateLimits` headroom multiplier (`1.5×`).
     /// Individual sessions can still opt out explicitly via `VtDataRateLimitsMode::Off`.
     #[inline]
     #[must_use]
