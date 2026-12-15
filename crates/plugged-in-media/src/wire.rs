@@ -976,13 +976,15 @@ struct InFlightFrame {
 }
 
 /// Whether a non-keyframe with `(data_slices, fec_slices)` uses host-side deferred parity
-/// (`1–2` data slices with any parity, or `3` data slices with full 3-slice parity).
+/// (`1–2` data slices with any parity, or `3–4` data slices with full 1:1 parity).
 /// Shared between host slicing (`media_send`) and receiver reorder grace (`FrameReassembler`)
 /// so sender and receiver classification can never diverge.
 #[inline]
 #[must_use]
 pub const fn uses_deferred_parity(is_keyframe: bool, data_slices: u16, fec_slices: u16) -> bool {
-    !is_keyframe && fec_slices > 0 && (data_slices <= 2 || (data_slices == 3 && fec_slices == 3))
+    !is_keyframe
+        && fec_slices > 0
+        && (data_slices <= 2 || (data_slices <= 4 && fec_slices == data_slices))
 }
 
 impl InFlightFrame {
@@ -3398,6 +3400,82 @@ mod tests {
         assert_eq!(rx5.stats().duplicate_slices, dup_before);
         assert_eq!(rx5.stats().slices_received, rx_before);
         assert!(!rx5.needs_keyframe());
+
+        // Case 6 (Cycle 11): 4-data-slice P-frame with full 4-slice parity (`4+4` fast WAN) uses
+        // deferred parity (`+4 ms`), whereas partial parity (`4+1` Near-3G, `4+2` 4G, `4+3`) stays
+        // inline with normal 4 ms grace.
+        assert!(uses_deferred_parity(false, 4, 4));
+        assert!(!uses_deferred_parity(true, 4, 4));
+        for partial_fec in [1u16, 2, 3] {
+            assert!(!uses_deferred_parity(false, 4, partial_fec));
+        }
+
+        let cfg_4x4 = SliceConfig {
+            fec_group_size: 4,
+            min_parity_groups: 4,
+            interleave: false,
+            strided_fec: true,
+        };
+        let s2_4 = slice_encoded_frame(&sample_frame(2, 4_000, false), 1_200, cfg_4x4);
+        assert_eq!(s2_4.len(), 8);
+        // (a) 1 of 4 data slices arrives at 10 ms (3 missing <= 4 deferred parity); frame 3
+        //     completes at 18.33 ms -> stays in extended grace and recovers when deferred parity
+        //     slices 1..4 arrive at 19 ms.
+        let mut rx6a = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx6a.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(rx6a.push_datagram_bytes_at(s2_4[0].clone(), 10_000).unwrap().is_none());
+        assert!(rx6a.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none());
+        assert!(!rx6a.needs_keyframe());
+        assert_eq!(rx6a.next_grace_deadline_us(), Some(18_330 + DEFAULT_REORDER_GRACE_US));
+        assert!(rx6a.push_datagram_bytes_at(s2_4[5].clone(), 19_000).unwrap().is_none());
+        assert!(rx6a.push_datagram_bytes_at(s2_4[6].clone(), 19_000).unwrap().is_none());
+        let f2_6a = rx6a
+            .push_datagram_bytes_at(s2_4[7].clone(), 19_000)
+            .unwrap()
+            .expect("4-slice deferred parity must rescue 3 lost data slices");
+        assert_eq!(f2_6a.frame_id, 2);
+        assert!(f2_6a.fec_recovered);
+        assert_eq!(rx6a.poll_ready_at(19_000).unwrap().unwrap().frame_id, 3);
+        assert!(!rx6a.needs_keyframe());
+
+        // (b) All 4 data slices wiped out at t = 10 ms; all 4 deferred parity slices arrive at
+        //     t = 14 ms -> reconstructs the complete 4-slice frame with zero IDR stall.
+        let mut rx6b = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx6b.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(rx6b.push_datagram_bytes_at(s2_4[4].clone(), 14_000).unwrap().is_none());
+        assert!(rx6b.push_datagram_bytes_at(s2_4[5].clone(), 14_000).unwrap().is_none());
+        assert!(rx6b.push_datagram_bytes_at(s2_4[6].clone(), 14_000).unwrap().is_none());
+        let f2_6b = rx6b
+            .push_datagram_bytes_at(s2_4[7].clone(), 14_000)
+            .unwrap()
+            .expect("all 4 deferred parity slices must reconstruct a wiped 4-slice data burst");
+        assert_eq!(f2_6b.frame_id, 2);
+        assert!(f2_6b.fec_recovered);
+        assert_eq!(rx6b.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().unwrap().frame_id, 3);
+        assert!(!rx6b.needs_keyframe());
+
+        // (c) 4-slice inline parity on Near-3G (4+1) and 4G (4+2) must NOT get extended deferred
+        //     grace after 4 ms.
+        for (fec_group_size, min_parity_groups, expected_fec) in [(4usize, 1u8, 1usize), (2, 2, 2)] {
+            let inline4_cfg = SliceConfig {
+                fec_group_size,
+                min_parity_groups,
+                interleave: false,
+                strided_fec: true,
+            };
+            let s2_4_inline = slice_encoded_frame(&sample_frame(2, 4_000, false), 1_200, inline4_cfg);
+            assert_eq!(s2_4_inline.len(), 4 + expected_fec);
+            let mut rx6c = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+            assert!(rx6c.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+            assert!(rx6c.push_datagram_bytes_at(s2_4_inline[0].clone(), 10_000).unwrap().is_none());
+            assert!(rx6c.push_datagram_bytes_at(s2_4_inline[1].clone(), 10_000).unwrap().is_none());
+            assert!(rx6c.push_datagram_bytes_at(s2_4_inline[2].clone(), 10_000).unwrap().is_none());
+            assert!(rx6c.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none());
+            assert!(
+                rx6c.needs_keyframe(),
+                "4-slice inline-parity frame (fec={expected_fec}) must not receive extended deferred grace"
+            );
+        }
         assert!(rx5.drain_drops().is_empty());
     }
 

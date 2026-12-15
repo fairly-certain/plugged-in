@@ -13,9 +13,9 @@ Before modifying transport, protocol, or media code, read [the measured invarian
 - Keep Input and Media on **separate QUIC connections** (`SessionRole::Input` vs `SessionRole::Media`).
 - Zero heap allocations on the input hot path (`rtrb` SPSC rings, 32B `InputEvent`, `SeqWindow`, `PressedKeys`).
 
-## Multi-Speed Media & 120 Hz Hill-Climb Invariants (Cycles 1–10)
+## Multi-Speed Media & 120 Hz Hill-Climb Invariants (Cycles 1–11)
 - **All 4 network tiers must stay green together:** Every ABR, FEC, reassembler, or TX-pacing change must keep `cargo test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2` (`4/4` passing: Gigabit LAN 120 Hz zero-FEC, Fast WAN 55 ms burst-FEC matched `burst <= fec`, Constrained 4G/LTE 20 ms jitter `60 fps`, Near-3G `< 1.2 Mbps` actual emitted wire+FEC budget with `<= 5 s` recovery).
-- **Single source of truth for sender/receiver predicates:** Keep `uses_deferred_parity` and `DEFAULT_REORDER_GRACE_US` in `plugged-in-media::wire` (never duplicate thresholds or hardcode numeric grace values in `plugged-in-session`).
+- **Single source of truth for sender/receiver predicates:** Keep `uses_deferred_parity` (`1–2` data slices with any parity, `3–4` data slices with full 1:1 parity) and `DEFAULT_REORDER_GRACE_US` in `plugged-in-media::wire` (never duplicate thresholds or hardcode numeric grace values in `plugged-in-session`).
 - **Recovery-IDR protection & eviction deduplication:** `FrameReassembler` must protect in-flight keyframes against eviction by dependent P-frames (including while `needs_keyframe == true`), allow FEC-aware reorder grace up to `fec_slices.max(2)`, and keep monotonic `evicted_through` accounting so late slices never inflate VACK loss.
 - **Buffer alignment:** Keep `MAX_DECODE_QUEUE_FRAMES >= REASSEMBLER_MAX_IN_FLIGHT_FRAMES` (`10` at 120 Hz) so a recovered IDR plus buffered dependent P-frames never overflows the decode queue.
 - **Platform encoder defaults:** Keep Linux physical PipeWire monitors on `max-framerate=0/1` DMA-BUF (explicit `{fps}/1` for `PipeWireVirtual`) and macOS VideoToolbox `VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER <= 1.5`. Never reintroduce hardcoded `60 fps` ceilings on negotiated paths (legacy fallback only when receiver omits `max_fps`).

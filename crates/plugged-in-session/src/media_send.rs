@@ -758,7 +758,8 @@ pub(crate) async fn send_encoded_frame_sliced<S: TransportSession>(
 ///   `< 2 Mbps`, 2 on small frames `< 16` slices or `2–4 Mbps`, 4 on larger `>= 4 Mbps` frames
 ///   with `fec_group_size <= 8` on keyframes or `> 32` slices), using `strided_fec: true` for
 ///   `SFEC`-capable peers or `interleave: true` fallback for legacy peers.
-/// - For 1- and 2-slice non-keyframe frames with FEC enabled, collects parity datagrams in
+/// - For `1–2`-slice non-keyframe frames with FEC enabled and `3–4`-slice non-keyframe frames with
+///   full 1:1 parity (`uses_deferred_parity`), collects parity datagrams in
 ///   [`SlicedSendReport::deferred_parity`] for delayed transmission via [`flush_deferred_parity`].
 /// - Any send error immediately aborts the remaining slices of this frame, both inside the
 ///   slicer callback and in the backpressured `pending` drain loop.
@@ -927,7 +928,7 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
     })
 }
 
-/// Best-effort flush of deferred parity slices from the preceding 1- to 3-slice P-frame.
+/// Best-effort flush of deferred parity slices from the preceding 1- to 4-slice P-frame.
 ///
 /// Intended to run right before the next frame's first slice or after
 /// [`DEFERRED_PARITY_IDLE_FLUSH`] if the stream goes idle. Uses a short bounded wait and ignores
@@ -1877,6 +1878,75 @@ mod tests {
         .expect("3-slice Near-3G frame sends");
         assert_eq!(rep3_3g.slice_count, 4);
         assert!(rep3_3g.deferred_parity.is_empty());
+
+        // 4-slice P-frame at 35 Mbps (fast WAN) gets 4 parity slices (`4+4 = 8`), defers all 4
+        // to `+4 ms` stage 1 (eliminating the unpaced 8-slice blast), and does NOT arm stage-2
+        // repeat (zero extra wire bytes).
+        let f4 = test_frame(4, 4 * max_payload, false);
+        let rep4_wan = send_scheduled(
+            &tx,
+            &f4,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            4,
+            false,
+            true,
+            Some(35_000),
+            None,
+        )
+        .await
+        .expect("4-slice fast WAN frame sends");
+        assert_eq!(rep4_wan.slice_count, 8);
+        assert_eq!(rep4_wan.deferred_parity.len(), 4);
+        assert!(!rep4_wan.deferred_parity_repeat);
+        assert_eq!(rep4_wan.deferred_parity_repeat_bytes, 0);
+
+        // Same 4-slice P-frame on 4G (6 Mbps) gets 2 parity slices (`4+2`) sent inline, and on
+        // Near-3G (750 kbps) gets 1 parity slice (`4+1`) sent inline.
+        let rep4_4g = send_scheduled(
+            &tx,
+            &f4,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            4,
+            false,
+            true,
+            Some(6_000),
+            None,
+        )
+        .await
+        .expect("4-slice 4G frame sends");
+        assert_eq!(rep4_4g.slice_count, 6);
+        assert!(rep4_4g.deferred_parity.is_empty());
+
+        let rep4_3g = send_scheduled(
+            &tx,
+            &f4,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            4,
+            false,
+            true,
+            Some(750),
+            None,
+        )
+        .await
+        .expect("4-slice Near-3G frame sends");
+        assert_eq!(rep4_3g.slice_count, 5);
+        assert!(rep4_3g.deferred_parity.is_empty());
+
+        // 4-slice keyframe at 35 Mbps never defers parity.
+        let f4_kf = test_frame(5, 4 * max_payload, true);
+        let rep4_kf = send_scheduled(
+            &tx,
+            &f4_kf,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            4,
+            false,
+            true,
+            Some(35_000),
+            None,
+        )
+        .await
+        .expect("4-slice keyframe sends");
+        assert_eq!(rep4_kf.deferred_parity.len(), 0);
 
         // 6-slice P-frame at 35 Mbps gets 4 strided parity slices (10 total) sent inline.
         let f6 = test_frame(2, 6 * max_payload, false);

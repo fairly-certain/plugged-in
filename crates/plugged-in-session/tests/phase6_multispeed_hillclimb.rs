@@ -732,10 +732,13 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
         let is_burst_frame = frame_id == 30 || frame_id == 90;
         let is_reorder_frame = frame_id == 120;
         let is_micro_fade_frame = frame_id == 150;
+        let is_four_slice_fade_frame = frame_id == 180;
         let payload_len = if is_burst_frame || is_reorder_frame {
             40 * TAILSCALE_MAX_SLICE_PAYLOAD
         } else if is_micro_fade_frame {
             500
+        } else if is_four_slice_fade_frame {
+            4 * TAILSCALE_MAX_SLICE_PAYLOAD
         } else {
             16 * TAILSCALE_MAX_SLICE_PAYLOAD
         };
@@ -772,6 +775,29 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
                 paced_slices.len(),
                 3,
                 "1-slice fast-WAN frame 150 must emit data (0 ms) + stage1 (+4 ms) + stage2 (+8 ms)"
+            );
+        } else if is_four_slice_fade_frame {
+            assert_eq!(first_hdr.data_slices, 4);
+            assert_eq!(first_hdr.fec_slices, 4);
+            assert!(
+                !rep.deferred_parity_repeat,
+                "4-slice fast-WAN frame 180 must use stage-1 deferred parity only (zero extra repeat bytes)"
+            );
+            assert_eq!(
+                paced_slices.len(),
+                8,
+                "4-slice fast-WAN frame 180 must emit 4 data (0 ms) + 4 deferred parity (+4 ms)"
+            );
+            assert_eq!(
+                paced_slices.iter().filter(|(off, _)| *off == 0).count(),
+                4
+            );
+            assert_eq!(
+                paced_slices
+                    .iter()
+                    .filter(|(off, _)| *off == DEFERRED_PARITY_IDLE_FLUSH.as_micros() as u64)
+                    .count(),
+                4
             );
         } else {
             assert!(
@@ -838,6 +864,11 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
             if is_micro_fade_frame && offset_us < 6_000 {
                 continue;
             }
+            // Frame 180 (Cycle 11): simulate a 3 ms Wi-Fi burst wiping ALL 4 initial data slices
+            // of a 4-slice WAN frame; only the +4 ms deferred 1:1 parity slices survive and rescue.
+            if is_four_slice_fade_frame && offset_us < 3_000 {
+                continue;
+            }
             // Frame 121 completes cleanly at `send_us + fwd_prop_us` so it lands exactly 1 ms after
             // frame 120's main slices and 1 ms before frame 120's delayed slice inside reorder grace.
             let rx_us = if frame_id == 121 {
@@ -881,7 +912,7 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
             fid, expected_id,
             "all Fast WAN frames must complete in strict order (including deferred 120 -> 121)"
         );
-        if expected_id == 30 || expected_id == 90 || expected_id == 150 {
+        if expected_id == 30 || expected_id == 90 || expected_id == 150 || expected_id == 180 {
             assert!(
                 fec_recovered,
                 "burst/micro-fade frame {expected_id} must report fec_recovered == true"
@@ -912,8 +943,8 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
         "55 ms Fast WAN end bitrate must stay >= 15 Mbps (got {} kbps)",
         abr.current_kbps()
     );
-    assert_eq!(burst_recovered_frames, 3);
-    assert_eq!(stats.frames_fec_recovered, 3);
+    assert_eq!(burst_recovered_frames, 4);
+    assert_eq!(stats.frames_fec_recovered, 4);
     assert!(reorder_rescued);
     assert_eq!(stats.frames_completed, u64::from(total_frames));
     assert_eq!(stats.frames_dropped_incomplete, 0);
