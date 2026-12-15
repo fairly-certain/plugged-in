@@ -24,6 +24,54 @@ use crate::telemetry_hub::TelemetryHub;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use plugged_in_media::decoder::CodecHealBudget;
 
+/// Decide whether to apply a live VA-API `set_bitrate_kbps` reconfiguration in the legacy
+/// capture loop. Downward cuts apply immediately (congestion protection); upward ramps are
+/// coalesced when already at or above 50% of `initial_kbps` so tiny `< 15%` / `< 500 kbps`
+/// ticks do not trigger unnecessary `vah265enc` reconfig IDRs.
+#[cfg(any(target_os = "linux", test))]
+fn should_reconfigure_legacy_vaapi_bitrate(
+    cur_kbps: u32,
+    target_kbps: u32,
+    initial_kbps: u32,
+) -> bool {
+    if target_kbps == cur_kbps {
+        return false;
+    }
+    if target_kbps < cur_kbps {
+        return true;
+    }
+    if cur_kbps < initial_kbps / 2 {
+        return target_kbps >= initial_kbps / 2
+            || target_kbps.saturating_mul(2) >= cur_kbps.saturating_mul(3);
+    }
+    let delta = target_kbps.saturating_sub(cur_kbps);
+    (delta >= 500 && target_kbps.saturating_mul(100) >= cur_kbps.saturating_mul(115))
+        || (cur_kbps < initial_kbps && target_kbps >= initial_kbps && delta >= 500)
+}
+
+/// Resolve the negotiated video mode for the legacy capture loop: keep 60 fps by default when
+/// `requested_video_mode` is `None`, and honor requested modes up to 120 fps cleanly.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn resolve_capture_video_mode(
+    default_width: u32,
+    default_height: u32,
+    requested_video_mode: Option<VideoModeRequest>,
+    receiver_video_capability: Option<ReceiverVideoCapability>,
+) -> plugged_in_media::ClampedVideoMode {
+    let req_mode = match requested_video_mode {
+        Some(mut mode) => {
+            mode.fps = mode.fps.min(120);
+            mode
+        }
+        None => VideoModeRequest {
+            width: default_width,
+            height: default_height,
+            fps: 60,
+        },
+    };
+    clamp_negotiated_video_mode(req_mode, receiver_video_capability.unwrap_or_default())
+}
+
 /// Validate before publishing a generation. The legacy sender keeps its negotiated
 /// wire epoch and monotonically increasing frame IDs across local codec changes.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -279,13 +327,12 @@ pub(crate) fn run_blocking_host_encoder(
         };
         use plugged_in_media::{EncoderConfig, FastTestCardNv12Generator, VideoCodec};
 
-        let req_mode = requested_video_mode.unwrap_or(VideoModeRequest {
-            width: 1920,
-            height: 1080,
-            fps: 60,
-        });
-        let clamped_mode =
-            clamp_negotiated_video_mode(req_mode, receiver_video_capability.unwrap_or_default());
+        let clamped_mode = resolve_capture_video_mode(
+            1920,
+            1080,
+            requested_video_mode,
+            receiver_video_capability,
+        );
         let width = clamped_mode.width;
         let height = clamped_mode.height;
         let fps = clamped_mode.fps;
@@ -634,21 +681,21 @@ pub(crate) fn run_blocking_host_encoder(
         };
 
         let is_pipewire = matches!(enc_source, LinuxEncoderSource::PipeWire { .. });
-        let req_mode = requested_video_mode.unwrap_or(VideoModeRequest {
+        let clamped_mode = resolve_capture_video_mode(
             width,
             height,
-            fps: 60,
-        });
-        let clamped_mode =
-            clamp_negotiated_video_mode(req_mode, receiver_video_capability.unwrap_or_default());
+            requested_video_mode,
+            receiver_video_capability,
+        );
         let width = clamped_mode.width;
         let height = clamped_mode.height;
         let fps = clamped_mode.fps;
+        let initial_bitrate_kbps: u32 = 20_000;
         let enc_cfg = EncoderConfig {
             width,
             height,
             fps,
-            target_bitrate_bps: 20_000_000,
+            target_bitrate_bps: initial_bitrate_kbps.saturating_mul(1_000),
             codec: VideoCodec::Hevc,
             pixel_format: PixelFormat::Nv12,
             matrix: ColorMatrix::Bt709Full,
@@ -701,6 +748,7 @@ pub(crate) fn run_blocking_host_encoder(
             }
             let loop_start = Instant::now();
             let input_seq = last_injected_input_seq.load(Ordering::Acquire);
+            let mut enc_start_us = now_monotonic_us();
             let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
                 encoder.recv_timeout(Duration::from_millis(20))
             } else {
@@ -708,11 +756,12 @@ pub(crate) fn run_blocking_host_encoder(
                     let _ = encoder.force_keyframe();
                 }
                 synth_capture_seq = synth_capture_seq.wrapping_add(1);
-                let cap_ts = now_monotonic_us();
                 let planes = fast_test_card
                     .as_mut()
                     .expect("fast test card initialized for synthetic mode")
                     .render(frame_id);
+                let cap_ts = now_monotonic_us();
+                enc_start_us = cap_ts;
                 Some(encoder.encode_nv12_with_meta(
                     planes,
                     frame_id,
@@ -734,17 +783,24 @@ pub(crate) fn run_blocking_host_encoder(
             let is_idle = is_pipewire && encode_attempt.is_none();
             let action = abr.lock().map(|mut a| a.poll_action(now_us, is_idle)).ok();
             if let Some(act) = action {
-                if let Some(kbps) = act.set_bitrate_kbps {
-                    let _ = encoder.set_bitrate_kbps(kbps);
-                    host.on_host_abr(kbps, act.fec_group_size);
+                let mut reconfigured = false;
+                if let Some(kbps) = act.set_bitrate_kbps
+                    && should_reconfigure_legacy_vaapi_bitrate(
+                        encoder.current_bitrate_kbps(),
+                        kbps,
+                        initial_bitrate_kbps,
+                    )
+                    && encoder.set_bitrate_kbps(kbps).is_ok()
+                {
+                    reconfigured = true;
+                    host.on_host_abr(encoder.current_bitrate_kbps(), act.fec_group_size);
                 }
-                if act.force_keyframe {
+                if act.force_keyframe && (is_pipewire || !reconfigured) {
                     let _ = encoder.force_keyframe();
                 }
             }
             let fec_group = action.map_or(8, |a| a.fec_group_size);
 
-            let enc_start_us = now_monotonic_us();
             if let Some(res) = encode_attempt {
                 match res {
                     Ok(ef) => {
@@ -900,4 +956,58 @@ fn stop_during_blocked_constructor_finishes_within_join_budget() {
     let _ = release.send(());
     assert_eq!(outcome, Ok(None));
     assert!(elapsed < Duration::from_secs(1), "stop took {elapsed:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_vaapi_bitrate_reconfig_is_immediate_down_and_coalesced_up() {
+    let init = 20_000;
+    // Unchanged bitrate never reconfigures.
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(init, init, init));
+    // Any downward cut applies immediately for congestion protection.
+    assert!(should_reconfigure_legacy_vaapi_bitrate(init, 19_900, init));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(init, 750, init));
+    // When >= 50% of initial bitrate, tiny upward ticks (< 15% or < 500 kbps) are coalesced.
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(12_000, 12_400, init));
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(12_000, 13_500, init));
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(19_700, 20_000, init));
+    // Significant upward jumps (>= 15% and >= 500 kbps) apply.
+    assert!(should_reconfigure_legacy_vaapi_bitrate(12_000, 13_800, init));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(20_000, 23_000, init));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(19_000, 20_000, init));
+    // Deep congestion recovery (< 50% of initial) coalesces tiny ticks and accepts rung jumps.
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(750, 900, init));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(750, 1_200, init));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(7_000, 10_000, init));
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_capture_video_mode_defaults_to_60_and_honors_up_to_120_fps() {
+    let default_mode = resolve_capture_video_mode(1920, 1080, None, None);
+    assert_eq!((default_mode.width, default_mode.height, default_mode.fps), (1920, 1080, 60));
+
+    let req_120 = VideoModeRequest {
+        width: 1920,
+        height: 1080,
+        fps: 120,
+    };
+    let mode_120 = resolve_capture_video_mode(1920, 1080, Some(req_120), None);
+    assert_eq!((mode_120.width, mode_120.height, mode_120.fps), (1920, 1080, 120));
+
+    let clamped_60 = resolve_capture_video_mode(
+        1920,
+        1080,
+        Some(req_120),
+        Some(ReceiverVideoCapability::hevc_1080p60()),
+    );
+    assert_eq!((clamped_60.width, clamped_60.height, clamped_60.fps), (1920, 1080, 60));
+
+    let req_240 = VideoModeRequest {
+        width: 1920,
+        height: 1080,
+        fps: 240,
+    };
+    let capped_120 = resolve_capture_video_mode(1920, 1080, Some(req_240), None);
+    assert_eq!((capped_120.width, capped_120.height, capped_120.fps), (1920, 1080, 120));
 }

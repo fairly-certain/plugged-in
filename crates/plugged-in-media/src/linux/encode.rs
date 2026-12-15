@@ -143,17 +143,24 @@ impl PreEncodeAdmissionGate {
     }
 }
 
-/// Metadata for the single waiting raw image. GStreamer's leaky queue owns the
-/// actual buffer. Its address is compared only while the queue holds a ref.
+/// Metadata for a waiting raw image. GStreamer's leaky queue owns the actual
+/// buffer; matching prefers monotonic PTS when valid (surviving
+/// `gst_buffer_make_writable()` copies on `DISCONT` after leakage) and falls
+/// back to the buffer address only when PTS is unset (`GST_CLOCK_TIME_NONE`).
 struct WaitingImage {
     buffer: usize,
+    pts: u64,
     ingress_us: u64,
     input_seq: u64,
 }
 
 #[derive(Default)]
 struct RawSlot {
-    latest: Option<WaitingImage>,
+    /// Offered raw buffers in arrival order. Tracking a small FIFO instead of a single
+    /// `Option` prevents a race where `raw_latest`'s worker thread has already popped buffer `N`
+    /// for encode right as `pipewiresrc` offers `N+1`: under unpressured, unclamped streaming
+    /// `N` is still admitted with its own ingress metadata rather than being spuriously dropped.
+    queued: VecDeque<WaitingImage>,
     pressured: bool,
     recovery: bool,
     stopping: bool,
@@ -161,16 +168,34 @@ struct RawSlot {
     replaced: u64,
 }
 
-#[derive(Default)]
 struct RawQueue {
+    slot_us: u64,
     slot: Mutex<RawSlot>,
     changed: std::sync::Condvar,
 }
 
+impl Default for RawQueue {
+    fn default() -> Self {
+        Self::new(60)
+    }
+}
+
 impl RawQueue {
-    // Allow a little over two 59.94 Hz periods so the newer image can arrive.
-    // Anchor to the selected source timestamp, not each new arrival.
-    const SLOT_US: u64 = 34_500;
+    /// Allow a little over two source frame periods (`2 * frame_period + 1_200 us`) so a
+    /// fresher image can supersede the waiting one during congestion without collapsing
+    /// 120 Hz streams down to 30 fps.
+    fn slot_us_for_fps(fps: u32) -> u64 {
+        let frame_period_us = 1_000_000 / u64::from(fps.max(1));
+        frame_period_us.saturating_mul(2).saturating_add(1_200)
+    }
+
+    fn new(fps: u32) -> Self {
+        Self {
+            slot_us: Self::slot_us_for_fps(fps),
+            slot: Mutex::new(RawSlot::default()),
+            changed: std::sync::Condvar::new(),
+        }
+    }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RawSlot> {
         self.slot
@@ -180,9 +205,14 @@ impl RawQueue {
 
     fn offer(&self, image: WaitingImage) {
         let mut slot = self.lock();
-        if slot.latest.replace(image).is_some() {
+        let had_waiting = !slot.queued.is_empty();
+        while slot.queued.len() >= CAPTURE_HISTORY {
+            slot.queued.pop_front();
             slot.replaced += 1;
-            // Release a superseded DMA-BUF immediately, even during a pacing wait.
+        }
+        slot.queued.push_back(image);
+        if had_waiting {
+            // Wake any pacing wait immediately so a superseded DMA-BUF is released.
             self.changed.notify_one();
         }
     }
@@ -204,12 +234,31 @@ impl RawQueue {
     fn admit_latest(&self, state: &PipeWireIngressState, buffer: usize, pts: u64) -> bool {
         let mut slot = self.lock();
         loop {
-            if slot.stopping || slot.latest.as_ref().is_none_or(|i| i.buffer != buffer) {
+            if slot.stopping {
                 return false;
             }
+            let pos = if pts != GST_CLOCK_TIME_NONE {
+                slot.queued
+                    .iter()
+                    .rposition(|i| i.pts == pts && i.buffer == buffer)
+                    .or_else(|| slot.queued.iter().rposition(|i| i.pts == pts))
+            } else {
+                slot.queued.iter().rposition(|i| i.buffer == buffer)
+            };
+            let Some(pos) = pos else {
+                return false;
+            };
+            // Any entries older than `pos` were leaked by GStreamer's `raw_latest` queue
+            // before this buffer was popped. Retire and account for them once.
+            if pos > 0 {
+                slot.queued.drain(..pos);
+                slot.replaced += pos as u64;
+            }
+            let has_newer = slot.queued.len() > 1;
             let now = now_monotonic_us();
             let gate = &state.pre_encode_gate;
             let interval = gate.min_interval_ns();
+            let pacing_active = slot.pressured || (interval != 0 && interval != u64::MAX);
             let mut deadline = if slot.pressured { slot.next_us } else { 0 };
             // A pre-existing relay/refresh cap must not discard the final update.
             // A hard pause still wins, even during recovery.
@@ -221,6 +270,15 @@ impl RawQueue {
                     deadline = deadline.max(cap.saturating_add(PRE_ENCODE_PACING_SLACK_NS / 1_000));
                 }
             }
+            // Under active pacing/pressure, a fresher buffer already queued supersedes this
+            // one immediately (releasing its DMA-BUF). Without pacing/pressure, a buffer
+            // already popped for encode is NOT dropped just because `N+1` arrived concurrently
+            // on `pipewiresrc`'s thread.
+            if has_newer && pacing_active {
+                slot.queued.pop_front();
+                slot.replaced += 1;
+                return false;
+            }
             if !slot.recovery && interval != u64::MAX && now < deadline {
                 (slot, _) = self
                     .changed
@@ -228,17 +286,31 @@ impl RawQueue {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 continue;
             }
-            let Some(image) = slot.latest.take() else {
+            let Some(image) = slot.queued.pop_front() else {
                 return false;
             };
             if !state.admit(now, image.ingress_us, pts, Some(image.input_seq)) {
                 return false;
             }
             slot.recovery = false;
-            slot.next_us = image.ingress_us.saturating_add(Self::SLOT_US);
+            slot.next_us = image.ingress_us.saturating_add(self.slot_us);
             return true;
         }
     }
+}
+
+/// Bounded VA-API VBV / CPB buffer size in kilobits.
+///
+/// GStreamer's `vah265enc` (`_h265_calculate_bitrate_hrd`) silently rejects any
+/// `cpb-size < max_bitrate / 2` (with `target-percentage=90`, `max_bitrate = bitrate / 0.9`)
+/// and falls back to `2 * max_bitrate` (2 s VBV = 77.8 Mb at 35 Mbps, causing >800 KB spikes).
+/// Using the exact accepted 0.5 s floor (`ceil(bitrate * 100 / 90 / 2) + 1`) shrinks VBV by 4x
+/// at every bitrate (`418` kb at 750 kbps -> `1_681` kb at 3,024 kbps -> `11_113` kb at 20 Mbps
+/// -> `19_446` kb at 35 Mbps) so low-bitrate congestion cuts scale CPB down cleanly and
+/// post-750 kbps recovery IDRs stay crisp without triggering GStreamer's 2 s fallback.
+fn vaapi_cpb_size_kb(bitrate_kbps: u32) -> u32 {
+    let max_bitrate_kbps = bitrate_kbps.saturating_mul(100).div_ceil(90);
+    max_bitrate_kbps.div_ceil(2).saturating_add(1)
 }
 
 struct PipeWireIngressState {
@@ -418,17 +490,18 @@ unsafe extern "C" fn pipewire_ingress_probe(
     if data.is_null() {
         return GST_PAD_PROBE_DROP;
     }
+    // SAFETY: non-null buffer owned by this pad for this callback.
+    let buf_pts = unsafe { (*data).pts };
     if let Some(raw) = &state.raw {
         let buffer = data as usize;
         raw.offer(WaitingImage {
             buffer,
+            pts: buf_pts,
             ingress_us,
             input_seq: state.current_input_seq(),
         });
         return GST_PAD_PROBE_OK;
     }
-    // SAFETY: non-null buffer owned by this pad for this callback.
-    let buf_pts = unsafe { (*data).pts };
     if state.on_raw_buffer(ingress_us, buf_pts) {
         GST_PAD_PROBE_OK
     } else {
@@ -491,6 +564,7 @@ pub struct LinuxVaapiHevcEncoder {
     appsrc_capture_seq: u64,
     width: u32,
     height: u32,
+    fps: u32,
     bitrate_kbps: u32,
     pending_reconfig: bool,
     hw_accelerated: bool,
@@ -584,7 +658,9 @@ impl LinuxVaapiHevcEncoder {
         }
 
         let api = GstApi::get().map_err(MediaError::Unavailable)?;
+        let fps = cfg.fps.max(1);
         let bitrate_kbps = (cfg.target_bitrate_bps / 1_000).clamp(750, 120_000);
+        let cpb_kb = vaapi_cpb_size_kb(bitrate_kbps);
         // Max allowed by `vah265enc`'s `GParamSpecUInt` (`1024`); avoids unforced periodic
         // 2-second 235 KB IDRs while on-demand `force_keyframe()` still handles instant recovery.
         let gop = 1024u32;
@@ -593,18 +669,28 @@ impl LinuxVaapiHevcEncoder {
             crate::types::ColorMatrix::Bt709Full => "1:3:5:1",
             crate::types::ColorMatrix::Bt709Video => "bt709",
         };
+        let is_pipewire = matches!(source, LinuxEncoderSource::PipeWire { .. });
         let queue = if use_raw_queue {
             " ! queue name=raw_latest leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0"
+        } else if is_pipewire {
+            // Always decouple `pipewiresrc`'s streaming thread from `vapostproc ! vah265enc`
+            // so PipeWire never blocks synchronously on encode.
+            " ! queue name=pw_decouple leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0"
         } else {
             ""
         };
         let live_pipeline = |src: &str| {
+            // Keep DMA-BUF -> `vapostproc` -> `vah265enc` 100% in VRAM via `memory:VAMemory`,
+            // and hint the target framerate via `capssetter` after `vapostproc` (preserving
+            // upstream `memory:DMABuf` negotiation) so `vah265enc` does not fall back to 30 fps
+            // when PipeWire negotiates variable `framerate=0/1`.
             // Apply backpressure before encoding. Discarding an encoded P-frame
             // at appsink would invalidate later references until the next IDR.
             format!(
                 "{src}{queue} ! vapostproc \
-                 ! video/x-raw,format=NV12,width={},height={},colorimetry=bt709 \
-                 ! vah265enc name=vaenc b-frames=0 rate-control=vbr target-percentage=90 bitrate={bitrate_kbps} key-int-max={gop} ref-frames=1 aud=true \
+                 ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},colorimetry=bt709 \
+                 ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
+                 ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 bitrate={bitrate_kbps} cpb-size={cpb_kb} key-int-max={gop} ref-frames=1 aud=true \
                  ! h265parse config-interval=-1 \
                  ! video/x-h265,stream-format=byte-stream,alignment=au \
                  ! appsink name=sink sync=false drop=false max-buffers=2",
@@ -621,11 +707,11 @@ impl LinuxVaapiHevcEncoder {
                      caps=video/x-raw,format=NV12,width={},height={},framerate={}/1,colorimetry={} \
                      ! vapostproc \
                      ! video/x-raw,format=NV12,colorimetry=bt709 \
-                     ! vah265enc name=vaenc b-frames=0 rate-control=vbr target-percentage=90 bitrate={} key-int-max={} ref-frames=1 aud=true \
+                     ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 bitrate={} cpb-size={} key-int-max={} ref-frames=1 aud=true \
                      ! h265parse config-interval=-1 \
                      ! video/x-h265,stream-format=byte-stream,alignment=au \
                      ! appsink name=sink sync=false drop=false max-buffers=4",
-                    cfg.width, cfg.height, cfg.fps, colorimetry, bitrate_kbps, gop
+                    cfg.width, cfg.height, fps, colorimetry, bitrate_kbps, cpb_kb, gop
                 ),
                 true,
                 None,
@@ -641,7 +727,7 @@ impl LinuxVaapiHevcEncoder {
                 let src = format!(
                     "pipewiresrc name=pwsrc fd={raw_fd} path={node_id} \
                      stream-properties=\"props,media.type=(string)Video,media.category=(string)Capture\" \
-                     do-timestamp=true keepalive-time=1000"
+                     min-buffers=4 max-buffers=8 do-timestamp=true keepalive-time=1000"
                 );
                 (live_pipeline(&src), false, Some(fd))
             }
@@ -712,7 +798,7 @@ impl LinuxVaapiHevcEncoder {
         })?;
 
         let mut ingress = PipeWireIngressState::new_with_hold(hold_after_first);
-        ingress.raw = use_raw_queue.then(RawQueue::default);
+        ingress.raw = use_raw_queue.then(|| RawQueue::new(fps));
         let pw_ingress = Arc::new(ingress);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let native = EncoderPipeline {
@@ -780,9 +866,10 @@ impl LinuxVaapiHevcEncoder {
                             }
                             probe_installed
                         };
-                    let installed = install("pwsrc", pipewire_ingress_probe)
+                    let ingress_element = ingress_probe_element_name(use_raw_queue, is_pipewire);
+                    let installed = install(ingress_element, pipewire_ingress_probe)
                         && (!use_raw_queue || install("raw_latest", queued_image_probe));
-                    if (hold_after_first || use_raw_queue) && !installed {
+                    if (hold_after_first || use_raw_queue || is_pipewire) && !installed {
                         return Err(MediaError::Unavailable(
                             "failed to attach PipeWire admission pad probe".into(),
                         ));
@@ -954,6 +1041,7 @@ impl LinuxVaapiHevcEncoder {
             appsrc_capture_seq: 0,
             width,
             height,
+            fps,
             bitrate_kbps,
             pending_reconfig: false,
             hw_accelerated: true,
@@ -1033,21 +1121,20 @@ impl LinuxVaapiHevcEncoder {
     /// Dynamically adjust `vah265enc` target VBR max bitrate (kbps) in PLAYING state without
     /// restarting the VA-API pipeline (aligned with `VirtualAbrV4`'s `750 kbps` floor).
     ///
-    /// Also resets `cpb-size` to `0` (auto-calculate) after updating `bitrate`: GStreamer's
-    /// `vah265enc` overwrites its own `cpb-size` property with `2 * max_bitrate` on initial
-    /// negotiation and never shrinks it on later `bitrate` changes unless reset. Keeping a
-    /// stale 20–44 Mb CPB after a congestion cut to `750 kbps` causes AMD VCN VBR rate control
-    /// to collapse recovery keyframes to ~49 KB (QP ~51, ~18 dB) until bitrate nears the
-    /// initial ceiling. In `AppSrcNv12` mode the caller owns frame submission, so the two
+    /// Also updates `cpb-size` via [`vaapi_cpb_size_kb`] after updating `bitrate`: GStreamer's
+    /// `vah265enc` never shrinks `cpb-size` on later `bitrate` changes unless explicitly updated,
+    /// and keeping a stale 20–44 Mb CPB after a congestion cut to `750 kbps` causes AMD VCN VBR
+    /// rate control to collapse recovery keyframes to ~49 KB (QP ~51, ~18 dB) until bitrate nears
+    /// the initial ceiling. In `AppSrcNv12` mode the caller owns frame submission, so the two
     /// property writes occur at a clean frame boundary and arm [`Self::has_pending_reconfig`].
-    /// In live `PipeWire` mode, writing `bitrate` before `cpb-size = 0` ensures any frame that
-    /// crosses between the two writes self-heals on the immediately following `cpb-size = 0`
-    /// reconfiguration.
+    /// In live `PipeWire` mode, writing `bitrate` before `cpb-size` ensures any frame that crosses
+    /// between the two writes self-heals on the immediately following `cpb-size` reconfiguration.
     pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), MediaError> {
         let clamped = kbps.clamp(750, 120_000);
         if clamped == self.bitrate_kbps {
             return Ok(());
         }
+        let cpb_kb = vaapi_cpb_size_kb(clamped);
         // SAFETY: `self.vaenc` is an owned live `vah265enc` element with writable `guint`
         // `bitrate` and `cpb-size` properties.
         unsafe {
@@ -1055,7 +1142,7 @@ impl LinuxVaapiHevcEncoder {
                 .set_uint_property(self.vaenc, "bitrate", clamped)
                 .map_err(MediaError::Unavailable)?;
             self.api
-                .set_uint_property(self.vaenc, "cpb-size", 0)
+                .set_uint_property(self.vaenc, "cpb-size", cpb_kb)
                 .map_err(MediaError::Unavailable)?;
         }
         self.bitrate_kbps = clamped;
@@ -1156,7 +1243,8 @@ impl LinuxVaapiHevcEncoder {
         let uv_bytes = stride * uv_h;
         let frame_bytes = y_bytes + uv_bytes;
 
-        let pts = (frame_id as u64).saturating_mul(16_666_667);
+        let frame_step_ns = 1_000_000_000 / u64::from(self.fps.max(1));
+        let pts = (frame_id as u64).saturating_mul(frame_step_ns);
         if let Ok(mut q) = self.pending_fifo.lock() {
             q.push_back(SubmittedEncMeta {
                 frame_id,
@@ -1395,6 +1483,16 @@ pub fn prewarm_vaapi_encoder_plugins() {
     });
 }
 
+fn ingress_probe_element_name(use_raw_queue: bool, is_pipewire: bool) -> &'static str {
+    if !use_raw_queue && is_pipewire {
+        // Install downstream of the leaky `pw_decouple` queue so buffers dropped by
+        // `pw_decouple` never push stale entries into `pw_ingress.pending`.
+        "pw_decouple"
+    } else {
+        "pwsrc"
+    }
+}
+
 fn copy_nv12_rows(dst: &mut [u8], stride: usize, src: &[u8], src_stride: usize, width: usize) {
     if stride == width && src_stride == width {
         dst.copy_from_slice(&src[..dst.len()]);
@@ -1449,9 +1547,132 @@ mod tests {
     fn image(buffer: usize) -> WaitingImage {
         WaitingImage {
             buffer,
+            pts: buffer as u64,
             ingress_us: now_monotonic_us(),
             input_seq: buffer as u64,
         }
+    }
+
+    #[test]
+    fn raw_admission_does_not_drop_popped_buffer_when_next_arrives_unpaced() {
+        let state = raw_state();
+        let q = state.raw.as_ref().unwrap();
+        let img1 = WaitingImage {
+            buffer: 101,
+            pts: 101,
+            ingress_us: 1_000_000,
+            input_seq: 10,
+        };
+        let img2 = WaitingImage {
+            buffer: 102,
+            pts: 102,
+            ingress_us: 1_008_333,
+            input_seq: 11,
+        };
+        // Simulate `raw_latest` popping buffer 101 right as PipeWire offers buffer 102.
+        q.offer(img1);
+        q.offer(img2);
+        assert!(
+            q.admit_latest(&state, 101, 101),
+            "already-popped buffer must not be spuriously dropped when unpaced"
+        );
+        assert!(
+            q.admit_latest(&state, 102, 102),
+            "concurrently offered next buffer must still be admitted"
+        );
+        assert_eq!(q.lock().replaced, 0);
+        let m1 = state.take_for_pts(101).expect("meta for buffer 101");
+        let m2 = state.take_for_pts(102).expect("meta for buffer 102");
+        assert_eq!((m1.capture_seq, m1.source_pts_us, m1.last_injected_input_seq), (1, 1_000_000, 10));
+        assert_eq!((m2.capture_seq, m2.source_pts_us, m2.last_injected_input_seq), (2, 1_008_333, 11));
+
+        // When GStreamer's leaky queue actually drops 103 before 104 is popped, account for it once.
+        q.offer(image(103));
+        q.offer(image(104));
+        assert!(q.admit_latest(&state, 104, 104));
+        assert_eq!(q.lock().replaced, 1);
+        assert!(q.lock().queued.is_empty());
+    }
+
+    #[test]
+    fn raw_admission_matches_by_pts_across_gst_buffer_make_writable_copy() {
+        let state = raw_state();
+        let q = state.raw.as_ref().unwrap();
+        let leaked = WaitingImage {
+            buffer: 0x1000,
+            pts: 10_000_000,
+            ingress_us: 1_000_000,
+            input_seq: 41,
+        };
+        let survivor = WaitingImage {
+            buffer: 0x2000,
+            pts: 26_666_667,
+            ingress_us: 1_016_667,
+            input_seq: 42,
+        };
+        q.offer(leaked);
+        q.offer(survivor);
+
+        // Simulate `raw_latest` leaking buffer `N` and calling `gst_buffer_make_writable()` to
+        // stamp `DISCONT` on `N+1`, yielding a different `GstBuffer*` address with the same PTS.
+        assert!(
+            q.admit_latest(&state, 0x9999, 26_666_667),
+            "copied buffer with matching PTS must be admitted cleanly"
+        );
+        assert_eq!(q.lock().replaced, 1);
+        assert!(q.lock().queued.is_empty());
+        let meta = state
+            .take_for_pts(26_666_667)
+            .expect("final update metadata preserved");
+        assert_eq!(
+            (meta.capture_seq, meta.source_pts_us, meta.last_injected_input_seq),
+            (1, 1_016_667, 42)
+        );
+
+        // When PTS is unset (`GST_CLOCK_TIME_NONE`), matching falls back to buffer address.
+        q.offer(WaitingImage {
+            buffer: 0x3000,
+            pts: GST_CLOCK_TIME_NONE,
+            ingress_us: 1_033_333,
+            input_seq: 43,
+        });
+        assert!(!q.admit_latest(&state, 0x3001, GST_CLOCK_TIME_NONE));
+        assert!(q.admit_latest(&state, 0x3000, GST_CLOCK_TIME_NONE));
+        assert!(q.lock().queued.is_empty());
+    }
+
+    #[test]
+    fn pipewire_ingress_probe_targets_pw_decouple_when_raw_queue_disabled() {
+        assert_eq!(ingress_probe_element_name(false, true), "pw_decouple");
+        assert_eq!(ingress_probe_element_name(true, true), "pwsrc");
+        assert_eq!(ingress_probe_element_name(false, false), "pwsrc");
+        assert_eq!(ingress_probe_element_name(true, false), "pwsrc");
+    }
+
+    #[test]
+    fn raw_queue_scales_slot_us_with_source_fps() {
+        assert_eq!(RawQueue::slot_us_for_fps(60), 34_532);
+        assert_eq!(RawQueue::slot_us_for_fps(120), 17_866);
+        assert_eq!(RawQueue::slot_us_for_fps(30), 67_866);
+    }
+
+    #[test]
+    fn vaapi_cpb_size_matches_gst_half_second_floor_across_bitrate_range() {
+        for bitrate_kbps in [750u32, 3_024, 6_216, 10_000, 20_000, 35_000, 120_000] {
+            let max_bitrate_kbps = bitrate_kbps * 100 / 90;
+            let cpb = vaapi_cpb_size_kb(bitrate_kbps);
+            assert!(
+                cpb > max_bitrate_kbps / 2,
+                "cpb={cpb} must exceed GStreamer HRD floor for {bitrate_kbps} kbps"
+            );
+            assert!(
+                cpb < max_bitrate_kbps,
+                "cpb={cpb} must stay well below 2x default for {bitrate_kbps} kbps"
+            );
+        }
+        assert!(vaapi_cpb_size_kb(750) < vaapi_cpb_size_kb(3_024));
+        assert!(vaapi_cpb_size_kb(3_024) < vaapi_cpb_size_kb(6_216));
+        assert!(vaapi_cpb_size_kb(6_216) < vaapi_cpb_size_kb(10_000));
     }
 
     #[test]
@@ -1532,7 +1753,15 @@ mod tests {
             assert!(enc.raw_replaced_count() > 0);
             assert_eq!(last.capture_seq + enc.raw_replaced_count(), 20);
             assert_eq!(frames.len() as u64, last.capture_seq);
-            assert!(enc.pw_ingress.raw.as_ref().unwrap().lock().latest.is_none());
+            assert!(
+                enc.pw_ingress
+                    .raw
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .queued
+                    .is_empty()
+            );
             assert_eq!(enc.pre_encode_dropped_count(), 0);
             eprintln!(
                 "pressured={pressured} retained={} replaced={} final_dwell_us={}",

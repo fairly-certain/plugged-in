@@ -521,6 +521,12 @@ pub type AppleHevcDecoder = MacHevcDecoder;
 // shared `DecodeContext` only through its registry token, and `Drop` retires that token).
 unsafe impl Send for MacHevcDecoder {}
 
+#[link(name = "VideoToolbox", kind = "framework")]
+unsafe extern "C" {
+    #[allow(non_upper_case_globals)]
+    static kVTDecompressionPropertyKey_MaximizePowerEfficiency: ffi::CFStringRef;
+}
+
 impl MacHevcDecoder {
     pub fn new(matrix: ColorMatrix) -> Self {
         Self::with_format(PixelFormat::Nv12, matrix)
@@ -661,13 +667,20 @@ impl MacHevcDecoder {
             });
         }
 
-        // Explicitly request real-time QoS on the VideoToolbox decompression session.
+        // Explicitly request real-time QoS and disable power-efficiency downclocking on the
+        // VideoToolbox decompression session so Apple Silicon's Media Engine stays at low-latency
+        // clock between frames (matching `MacHevcEncoder::new`).
         // SAFETY: `session` is a live `VTDecompressionSessionRef` and key/value are SDK constants.
         unsafe {
             let _ = ffi::VTSessionSetProperty(
                 session.cast(),
                 ffi::kVTDecompressionPropertyKey_RealTime,
                 ffi::kCFBooleanTrue,
+            );
+            let _ = ffi::VTSessionSetProperty(
+                session.cast(),
+                kVTDecompressionPropertyKey_MaximizePowerEfficiency,
+                ffi::kCFBooleanFalse,
             );
         }
 
