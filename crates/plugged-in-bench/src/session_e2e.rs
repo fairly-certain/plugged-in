@@ -20,6 +20,7 @@
 //! `plugged-in-bench --no-default-features` cross-compiles cleanly to `aarch64-linux-android`
 //! (Stage M0/M1 headless CLI) with a CPU NV12 readback fallback.
 
+mod mp4_recorder;
 mod pixel_hover;
 
 use std::fs;
@@ -68,7 +69,7 @@ Usage: plugged-in-bench session-e2e --role <host|viewer|loopback>
   [--bind-ip <ip>] [--peer-control-node-id <64-hex>] [--peer-media-node-id <64-hex>]
   [--peer-control-addr <ip:port>] [--peer-media-addr <ip:port>]
   [--session-id <str>] [--binding-token <32-hex>]
-  [--readback-mode <final_frame_only|periodic_golden|off>]
+  [--readback-mode <final_frame_only|periodic_golden|off>] [--record-mp4 <path>]
   [--target-fps <30..=120>] (default 60, motion_120 defaults to 120)
   [--pixel-hover] [--hover-interval-ms <N>] [--hover-timeout-ms <ms>]
   Concurrent bulk clipboard workload over the VO leg (W3-05, pinned only):
@@ -238,6 +239,8 @@ pub struct SessionE2eConfig {
     pub vt_data_rate_limits_mode: VtDataRateLimitsMode,
     /// Optional mobile/receiver capability ceiling (`--receiver-cap <1080p60|4k120>`).
     pub receiver_video_capability: Option<plugged_in_media::ReceiverVideoCapability>,
+    /// Optional 60 Hz wall-clock MP4 recording of decoded viewer frames (`--record-mp4 <path>`).
+    pub record_mp4: Option<PathBuf>,
 }
 
 fn take_value<'a>(
@@ -302,6 +305,7 @@ impl SessionE2eConfig {
             high_entropy_synthetic: false,
             vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
             receiver_video_capability: None,
+            record_mp4: None,
         }
     }
 
@@ -540,6 +544,10 @@ impl SessionE2eConfig {
                 "--high-entropy-synthetic" => {
                     cfg.high_entropy_synthetic = true;
                 }
+                "--record-mp4" => {
+                    let val = take_value(args, &mut i, "--record-mp4", "a file path")?;
+                    cfg.record_mp4 = Some(PathBuf::from(val));
+                }
                 "--vt-data-rate-limit-mult" => {
                     let val = take_value(
                         args,
@@ -776,6 +784,7 @@ struct HeadlessSessionSink {
     visual_score: Mutex<Option<StaticVisualScore>>,
     readback_error: Mutex<Option<String>>,
     golden_stash: Mutex<GoldenStash>,
+    recorder: Option<mp4_recorder::Mp4Recorder>,
     #[cfg(feature = "gpu-bench")]
     gpu: Option<Mutex<plugged_in_wgpu::HeadlessVideoRenderer>>,
 }
@@ -891,6 +900,7 @@ impl HeadlessSessionSink {
             visual_score: Mutex::new(None),
             readback_error: Mutex::new(None),
             golden_stash: Mutex::new(GoldenStash::default()),
+            recorder: None,
             #[cfg(feature = "gpu-bench")]
             gpu: None,
         }
@@ -910,6 +920,13 @@ impl HeadlessSessionSink {
 
     fn with_code_scroll_hold(mut self, enabled: bool) -> Self {
         self.code_scroll_hold = enabled;
+        self
+    }
+
+    fn with_mp4_recorder(mut self, path: Option<PathBuf>, target_fps: u32) -> Self {
+        if let Some(path) = path {
+            self.recorder = Some(mp4_recorder::Mp4Recorder::start(path, target_fps));
+        }
         self
     }
 
@@ -1027,6 +1044,19 @@ impl HeadlessSessionSink {
     /// Score every stashed golden frame. Call only after the viewer decode loop has exited and
     /// before viewer `SessionMeta` is emitted. Idempotent: the stash is drained.
     fn finalize_goldens(&self) {
+        if let Some(rec) = &self.recorder {
+            match rec.finish() {
+                Ok(summary) => eprintln!(
+                    "session-e2e: recorded {} ({}x{}, {} frames / {} unique)",
+                    summary.path.display(),
+                    summary.width,
+                    summary.height,
+                    summary.frames_written,
+                    summary.unique_frames
+                ),
+                Err(err) => eprintln!("session-e2e: --record-mp4 error: {err}"),
+            }
+        }
         let frames = match self.golden_stash.lock() {
             Ok(mut stash) => stash.take_all(),
             Err(_) => return,
@@ -1119,6 +1149,9 @@ impl ScreenShareHost for HeadlessSessionSink {
                 }
             }
             self.report_presented(frame.frame_id, now_monotonic_us());
+            if let Some(rec) = &self.recorder {
+                rec.submit(clone_golden_frame(frame));
+            }
             if self.code_scroll_hold
                 && self.readback_mode != ReadbackMode::Off
                 && let Ok(mut stash) = self.golden_stash.lock()
@@ -2707,7 +2740,8 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
 
     let mut sink = HeadlessSessionSink::new_viewer(cfg.readback_mode)
         .with_high_entropy_synthetic(cfg.high_entropy_synthetic)
-        .with_code_scroll_hold(cfg.workload == CODE_SCROLL_HOLD_WORKLOAD);
+        .with_code_scroll_hold(cfg.workload == CODE_SCROLL_HOLD_WORKLOAD)
+        .with_mp4_recorder(cfg.record_mp4.clone(), cfg.target_fps.unwrap_or(60));
     sink.pixel_hover = cfg.pixel_hover.then(pixel_hover::Evidence::default);
     #[cfg(feature = "gpu-bench")]
     let sink = if cfg.wants_gpu_readback() {
@@ -3319,9 +3353,9 @@ fn combine_loopback_outcomes<P, V>(
 ) -> Result<V, String> {
     match (host_res, phase) {
         (Ok(()), Ok(_)) => viewer_finish,
-        (Err(host_err), Err(phase_err)) => {
-            Err(format!("host error: {host_err}; viewer phase error: {phase_err}"))
-        }
+        (Err(host_err), Err(phase_err)) => Err(format!(
+            "host error: {host_err}; viewer phase error: {phase_err}"
+        )),
         (Err(host_err), Ok(_)) => Err(host_err),
         (Ok(()), Err(phase_err)) => Err(phase_err),
     }
@@ -3349,7 +3383,8 @@ fn run_viewer_role_pinned(cfg: &SessionE2eConfig) -> Result<i32, String> {
 
     let sink = HeadlessSessionSink::new_viewer(cfg.readback_mode)
         .with_high_entropy_synthetic(cfg.high_entropy_synthetic)
-        .with_code_scroll_hold(cfg.workload == CODE_SCROLL_HOLD_WORKLOAD);
+        .with_code_scroll_hold(cfg.workload == CODE_SCROLL_HOLD_WORKLOAD)
+        .with_mp4_recorder(cfg.record_mp4.clone(), cfg.target_fps.unwrap_or(60));
     #[cfg(feature = "gpu-bench")]
     let sink = if cfg.wants_gpu_readback() {
         sink.with_gpu(&rt)
@@ -4734,7 +4769,10 @@ mod tests {
 
     #[test]
     fn loopback_outcome_combiner_preserves_both_host_and_viewer_errors() {
-        assert_eq!(combine_loopback_outcomes(Ok(()), Ok(1u8), Ok(42u32)), Ok(42));
+        assert_eq!(
+            combine_loopback_outcomes(Ok(()), Ok(1u8), Ok(42u32)),
+            Ok(42)
+        );
         assert_eq!(
             combine_loopback_outcomes(Err("host unsupported".into()), Ok(1u8), Ok(42u32)),
             Err("host unsupported".to_owned()),
@@ -4753,7 +4791,10 @@ mod tests {
                 Err("viewer decode failed".into()),
                 Ok(42u32),
             ),
-            Err("host error: host shutdown failed; viewer phase error: viewer decode failed".to_owned()),
+            Err(
+                "host error: host shutdown failed; viewer phase error: viewer decode failed"
+                    .to_owned()
+            ),
         );
     }
 }
