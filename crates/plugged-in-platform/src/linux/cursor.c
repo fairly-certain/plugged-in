@@ -1,13 +1,24 @@
-// Public PipeWire stream and SPA metadata APIs. No pixel planes are mapped.
+// Public PipeWire stream and SPA metadata APIs. No video pixel planes are mapped;
+// inline SPA_META_Cursor bitmaps are bounds-checked and hashed for shape matching.
 // All functions and callbacks run on one worker, without PW_STREAM_FLAG_RT_PROCESS.
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
+#include <spa/param/video/raw.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 #include <unistd.h>
+
+#define PI_CURSOR_MAX_DIM 512u
+#define PI_FNV1A_OFFSET UINT64_C(0xcbf29ce484222325)
+#define PI_FNV1A_PRIME UINT64_C(0x100000001b3)
 
 struct cursor_sample {
     uint32_t width, height, id;
     int32_t x, y, hotspot_x, hotspot_y;
     uint32_t visible;
+    uint64_t bitmap_hash;
+    uint32_t bitmap_serial;
 };
 
 struct observer {
@@ -60,18 +71,114 @@ static void format_changed(void *data, uint32_t id, const struct spa_pod *param)
         o->status = -1;
 }
 
-// Consumes only headers. Return 0 for stale or malformed updates, leaving
-// the previous position, visibility and hotspot intact.
+static inline uint64_t fnv1a_bytes(uint64_t h, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= PI_FNV1A_PRIME;
+    }
+    return h;
+}
+
+static inline uint64_t fnv1a_u32_le(uint64_t h, uint32_t v) {
+    uint8_t b[4] = {
+        (uint8_t)(v & 0xffu),
+        (uint8_t)((v >> 8) & 0xffu),
+        (uint8_t)((v >> 16) & 0xffu),
+        (uint8_t)((v >> 24) & 0xffu),
+    };
+    return fnv1a_bytes(h, b, sizeof(b));
+}
+
+static int pi_cursor_format_supported(uint32_t format) {
+    switch (format) {
+    case SPA_VIDEO_FORMAT_BGRA:
+    case SPA_VIDEO_FORMAT_RGBA:
+    case SPA_VIDEO_FORMAT_ARGB:
+    case SPA_VIDEO_FORMAT_ABGR:
+    case SPA_VIDEO_FORMAT_BGRx:
+    case SPA_VIDEO_FORMAT_RGBx:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static uint64_t pi_cursor_hash_bitmap(
+    const uint8_t *pixels,
+    uint32_t format,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    int32_t hotspot_x,
+    int32_t hotspot_y
+) {
+    uint64_t h = PI_FNV1A_OFFSET;
+    h = fnv1a_u32_le(h, width);
+    h = fnv1a_u32_le(h, height);
+    h = fnv1a_u32_le(h, (uint32_t)hotspot_x);
+    h = fnv1a_u32_le(h, (uint32_t)hotspot_y);
+
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t *row = pixels + (size_t)y * (size_t)stride;
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint8_t *s = row + (size_t)x * 4u;
+            uint8_t b = 0, g = 0, r = 0, a = 0;
+            switch (format) {
+            case SPA_VIDEO_FORMAT_BGRA:
+                b = s[0]; g = s[1]; r = s[2]; a = s[3];
+                break;
+            case SPA_VIDEO_FORMAT_RGBA:
+                r = s[0]; g = s[1]; b = s[2]; a = s[3];
+                break;
+            case SPA_VIDEO_FORMAT_ARGB:
+                a = s[0]; r = s[1]; g = s[2]; b = s[3];
+                break;
+            case SPA_VIDEO_FORMAT_ABGR:
+                a = s[0]; b = s[1]; g = s[2]; r = s[3];
+                break;
+            case SPA_VIDEO_FORMAT_BGRx:
+                b = s[0]; g = s[1]; r = s[2]; a = 0xffu;
+                break;
+            case SPA_VIDEO_FORMAT_RGBx:
+                r = s[0]; g = s[1]; b = s[2]; a = 0xffu;
+                break;
+            default:
+                break;
+            }
+            uint8_t px[4];
+            if (a == 0u) {
+                px[0] = 0u;
+                px[1] = 0u;
+                px[2] = 0u;
+                px[3] = 0u;
+            } else {
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                px[3] = a;
+            }
+            h = fnv1a_bytes(h, px, sizeof(px));
+        }
+    }
+    return h;
+}
+
+// Validates headers and hashes inline cursor bitmaps when present. Return 0 for
+// stale or malformed updates, leaving the previous position, visibility, hotspot
+// and bitmap hash intact.
 int pi_cursor_update(struct cursor_sample *sample, const void *data, uint32_t size) {
     struct spa_meta_cursor c;
-    if (!data || size < sizeof(c)) return 0;
+    if (!sample || !data || size < sizeof(c)) return 0;
     memcpy(&c, data, sizeof(c));
     if (!c.id) return 0;
 
     struct cursor_sample next = *sample;
+    int bitmap_updated = 0;
     if (c.id != next.id) {
-        next.visible = 1;
+        next.visible = 1u;
         next.hotspot_x = next.hotspot_y = 0;
+        next.bitmap_hash = 0;
+        bitmap_updated = 1;
     }
     next.id = c.id;
     next.x = c.position.x;
@@ -84,11 +191,42 @@ int pi_cursor_update(struct cursor_sample *sample, const void *data, uint32_t si
         if (bitmap.format) {
             if (bitmap.offset && (bitmap.offset < sizeof(bitmap) ||
                 bitmap.offset >= size - c.bitmap_offset)) return 0;
-            next.visible = bitmap.offset && bitmap.size.width && bitmap.size.height;
+            next.visible = (bitmap.offset && bitmap.size.width && bitmap.size.height) ? 1u : 0u;
             next.hotspot_x = c.hotspot.x;
             next.hotspot_y = c.hotspot.y;
+            if (next.visible == 1u) {
+                if (pi_cursor_format_supported(bitmap.format)) {
+                    if (bitmap.size.width > PI_CURSOR_MAX_DIM ||
+                        bitmap.size.height > PI_CURSOR_MAX_DIM) return 0;
+                    uint64_t row_bytes = (uint64_t)bitmap.size.width * 4ULL;
+                    if (bitmap.stride < 0 ||
+                        (uint64_t)(uint32_t)bitmap.stride < row_bytes) return 0;
+                    uint64_t pixel_offset =
+                        (uint64_t)c.bitmap_offset + (uint64_t)bitmap.offset;
+                    uint64_t needed =
+                        (uint64_t)(bitmap.size.height - 1u) * (uint64_t)(uint32_t)bitmap.stride +
+                        row_bytes;
+                    if (pixel_offset > (uint64_t)size ||
+                        needed > (uint64_t)size - pixel_offset) return 0;
+                    next.bitmap_hash = pi_cursor_hash_bitmap(
+                        (const uint8_t *)data + (size_t)pixel_offset,
+                        bitmap.format,
+                        bitmap.size.width,
+                        bitmap.size.height,
+                        (uint32_t)bitmap.stride,
+                        c.hotspot.x,
+                        c.hotspot.y
+                    );
+                } else {
+                    next.bitmap_hash = 0;
+                }
+            } else {
+                next.bitmap_hash = 0;
+            }
+            bitmap_updated = 1;
         }
     }
+    if (bitmap_updated) next.bitmap_serial += 1u;
     *sample = next;
     return 1;
 }
