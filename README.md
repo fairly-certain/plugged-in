@@ -1,6 +1,9 @@
 # plugged-in
 
-An embeddable, ultra-low-latency, clean-room personal device fabric in Rust (`Apache-2.0 OR MIT`) for seamless input sharing, clipboard sync, zero-copy screen/window streaming, and first-class phone control across macOS, Linux (Wayland-first), iOS, and Android.
+> [!NOTE]
+> **Very early alpha software.** `plugged-in` is in active development and is heavily tailored to the author's own setup and workflows while being made more general. Expect rough edges, breaking changes, and parts that assume a specific environment. Feedback, questions, and issues are very welcome.
+
+An embeddable, ultra-low-latency, clean-room personal device fabric in Rust (`Apache-2.0`) for seamless input sharing, clipboard sync, zero-copy screen/window streaming, and first-class phone control across macOS, Linux (Wayland-first), iOS, and Android.
 
 Designed on the **`libghostty` model**: the core library owns zero UI and zero windowing, exposing a safe Rust API (for direct Cargo embedding into apps like `somewhere-desktop` and `plugged-in-desktop`), a C11 ABI (`plugged-in-ffi`), and Swift/Kotlin bindings (`plugged-in-uniffi`).
 

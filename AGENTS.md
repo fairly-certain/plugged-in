@@ -1,7 +1,7 @@
 # Agent Guidelines for `plugged-in`
 
 ## Clean-Room IP Hygiene (Non-Negotiable)
-- This repository is dual-licensed **`Apache-2.0 OR MIT`**.
+- This repository is licensed under **`Apache-2.0`** (see `LICENSE`).
 - **NEVER** copy, translate, or reference source code, struct names, wire opcodes, or lookup tables from GPL/LGPL projects (Deskflow, Synergy, Input Leap, Lan Mouse).
 - Derive OS integrations solely from official SDK documentation (Apple Quartz/ScreenCaptureKit/VideoToolbox, Wayland `libei`/`xdg-desktop-portal`, USB HID Usage Tables 1.4, IETF QUIC RFC 9000/9221).
 - All dependencies must pass `deny.toml` (permissive licenses only; zero GPL/LGPL/AGPL).
