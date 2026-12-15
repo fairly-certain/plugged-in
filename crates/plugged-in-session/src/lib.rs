@@ -110,6 +110,37 @@ pub use recovery::{
     MAX_FIRST_PICTURE_RETRY_CADENCE_US, next_stream_generation, wire_stream_gen,
 };
 
+#[doc(hidden)]
+pub mod hillclimb_support {
+    pub use crate::media_send::{
+        DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, SlicedSendReport, compute_slice_config,
+        compute_tx_pacing_plan, flush_deferred_parity,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_scheduled<S: plugged_in_transport::TransportSession>(
+        session: &S,
+        frame: &plugged_in_media::EncodedFrame,
+        max_dgram: usize,
+        fec_group_size: usize,
+        include_ext_meta: bool,
+        strided_fec: bool,
+        target_bitrate_kbps: Option<u32>,
+    ) -> Result<SlicedSendReport, FrameSendError> {
+        crate::media_send::send_scheduled(
+            session,
+            frame,
+            max_dgram,
+            fec_group_size,
+            include_ext_meta,
+            strided_fec,
+            target_bitrate_kbps,
+            None,
+        )
+        .await
+    }
+}
+
 use std::net::SocketAddr;
 
 use bytes::Bytes;
