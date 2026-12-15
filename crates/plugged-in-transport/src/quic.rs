@@ -483,9 +483,21 @@ fn ensure_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+const MEDIA_SEND_BUF_DIRECT_LAN: usize = 512 * 1024;
+const MEDIA_SEND_BUF_TAILSCALE: usize = 256 * 1024;
+
+fn media_datagram_send_buffer_size(path: PathKind) -> usize {
+    match path {
+        PathKind::DirectLan => MEDIA_SEND_BUF_DIRECT_LAN,
+        PathKind::Tailscale => MEDIA_SEND_BUF_TAILSCALE,
+    }
+}
+
 fn build_transport_config(path: PathKind, role: SessionRole) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     // BBR avoids Cubic bufferbloat starving mouse/touch datagrams during bulk clipboard transfers.
+    // Preserve Quinn's default BBR initial window (200 * 1200 = 240 KB in quinn-proto 0.11) so
+    // ~200 KB startup IDRs are never throttled by an artificially shrunk cwnd.
     cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
     // Path-aware initial_rtt: 5ms on Direct LAN, 25ms on Tailscale (avoids premature WAN PTOs).
     let init_rtt = match path {
@@ -505,14 +517,12 @@ fn build_transport_config(path: PathKind, role: SessionRole) -> Arc<TransportCon
             cfg.ack_frequency_config(Some(ack));
         }
         SessionRole::Media => {
-            // Path-aware send buffer: 512 KB on Direct LAN absorbs 4K / high-entropy VideoToolbox
-            // IDRs (255–380 KB) without overflowing localhost/LAN send buffers, while 128 KB on
-            // Tailscale/WAN absorbs 66–128 KB high-entropy IDRs without deadlocking `media_send`
-            // (stale P-frames stay bounded by `media_send`'s 50 ms deadline and ABR queue control).
-            let media_send_buf = match path {
-                PathKind::DirectLan => 512 * 1024,
-                PathKind::Tailscale => 128 * 1024,
-            };
+            // Path-aware send buffer: 512 KiB on Direct LAN absorbs 4K / high-entropy VideoToolbox
+            // IDRs (255–380 KB) without overflowing localhost/LAN send buffers, while 256 KiB on
+            // Tailscale/WAN covers 1 BDP at 35 Mbps x 55 ms (~241 KiB) and absorbs ~205 KB startup
+            // IDRs without stalling `media_send` (stale P-frames stay bounded by `media_send`'s
+            // adaptive deadline and ABR queue control).
+            let media_send_buf = media_datagram_send_buffer_size(path);
             cfg.datagram_send_buffer_size(media_send_buf);
             // Unreliable video datagrams are never retransmitted: relax reorder thresholds so
             // wireless jitter does not trigger false BBR loss/Conservation, and cut reverse ACK
@@ -4614,5 +4624,55 @@ mod tests {
         session.close();
         client.close();
         echo.abort();
+    }
+
+    #[tokio::test]
+    async fn media_transport_config_sets_tailscale_send_buf_and_preserves_bbr_default() {
+        use quinn::congestion::ControllerFactory;
+
+        assert_eq!(
+            media_datagram_send_buffer_size(PathKind::DirectLan),
+            512 * 1024
+        );
+        assert_eq!(
+            media_datagram_send_buffer_size(PathKind::Tailscale),
+            256 * 1024
+        );
+
+        // Guard against accidentally shrinking Quinn's default BBR initial window (200 * 1200 B).
+        let now = std::time::Instant::now();
+        let default_cc = Arc::new(BbrConfig::default()).build(now, 1200);
+        assert!(
+            default_cc.initial_window() >= 200 * 1200,
+            "expected Quinn BBR default initial window >= 240_000 B, got {}",
+            default_cc.initial_window()
+        );
+
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
+        let addr = server.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let session = server.accept().await.unwrap().unwrap();
+            (session, server)
+        });
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
+        let media_session = client
+            .connect_with_role(addr, PathKind::Tailscale, SessionRole::Media)
+            .await
+            .unwrap();
+        let (server_session, server) = tokio::time::timeout(Duration::from_secs(2), accept)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let space = media_session.datagram_send_buffer_space();
+        assert!(
+            (256 * 1024 - 128..=256 * 1024).contains(&space),
+            "Tailscale Media session should expose ~256 KiB datagram send buffer space, got {space}"
+        );
+
+        media_session.close();
+        server_session.close();
+        client.close();
+        server.close();
     }
 }
