@@ -39,7 +39,7 @@ pub struct VirtualAbrV4 {
     clean_ticks: u32,
     prev_ce: u64,
     elevated_since_us: Option<u64>,
-    last_cliff_cut_us: u64,
+    last_queue_cut_us: Option<u64>,
     stress_until_us: u64,
     jitter_until_us: u64,
 }
@@ -66,7 +66,7 @@ impl VirtualAbrV4 {
             clean_ticks: 0,
             prev_ce: 0,
             elevated_since_us: None,
-            last_cliff_cut_us: 0,
+            last_queue_cut_us: None,
             stress_until_us: 0,
             jitter_until_us: 0,
         }
@@ -160,6 +160,7 @@ impl VirtualAbrV4 {
         self.loss_frames_seen = 0;
         self.elevated_since_us = None;
         self.clean_ticks = 0;
+        self.last_queue_cut_us = None;
         self.hold_until_us = self.hold_until_us.min(now_us);
         self.jitter_until_us = self.jitter_until_us.min(now_us);
     }
@@ -181,6 +182,17 @@ impl VirtualAbrV4 {
             .max(now_us.saturating_add(hold_ms * 1_000));
     }
 
+    // Both detectors observe the same queue. Allow two round trips for a cut
+    // to reach the bottleneck and return feedback before cutting again.
+    fn queue_cut_delay_us(min_rtt: f64) -> u64 {
+        ((2.0 * min_rtt).clamp(180.0, 400.0) * 1_000.0) as u64
+    }
+
+    fn queue_cut_pending(&self, now_us: u64, min_rtt: f64) -> bool {
+        self.last_queue_cut_us
+            .is_some_and(|cut| now_us.saturating_sub(cut) < Self::queue_cut_delay_us(min_rtt))
+    }
+
     /// 10 ms fast cliff detector shared by `diagnose.rs::VideoAbrV4`, `sim_gen`, and live video.
     pub fn check_fast_cliff(
         &mut self,
@@ -192,15 +204,17 @@ impl VirtualAbrV4 {
         if !min_rtt.is_finite() {
             return None;
         }
-        let cliff_cooldown_us = ((1.5 * min_rtt).clamp(100.0, 400.0) * 1_000.0) as u64;
-        if self.last_cliff_cut_us != 0
-            && now_us.saturating_sub(self.last_cliff_cut_us) < cliff_cooldown_us
-        {
+        if self.queue_cut_pending(now_us, min_rtt) {
             return None;
         }
         // Subtract measured radio jitter spread from instantaneous spike so single-packet
         // Wi-Fi/LTE jitter does not false-trigger a 65% emergency cliff cut.
         let q_inst = latest_rtt_ms
+            // A delayed reply may still describe a probe sent before the cut.
+            .filter(|r| {
+                self.last_queue_cut_us
+                    .is_none_or(|cut| now_us.saturating_sub(cut) > (*r * 1_000.0) as u64)
+            })
             .map(|r| (r - min_rtt - self.ema_jitter_ms).max(0.0))
             .unwrap_or(0.0);
         let cliff_q = (0.8 * min_rtt).max(35.0);
@@ -211,7 +225,7 @@ impl VirtualAbrV4 {
         if q_inst > cliff_q || silence_tripped {
             self.in_startup = false;
             self.clean_ticks = 0;
-            self.last_cliff_cut_us = now_us;
+            self.last_queue_cut_us = Some(now_us);
             self.stress_until_us = now_us.saturating_add(1_500_000);
             let eff_q = q_inst.max(silence_ms - min_rtt).max(35.0);
             let severe = q_inst > cliff_q * 1.4 || silence_tripped;
@@ -312,14 +326,20 @@ impl VirtualAbrV4 {
             let ce_queue_ms = (15.0 + 0.25 * self.ema_jitter_ms).min(28.0);
             let recovery_ms = (8.0 + 0.2 * self.ema_jitter_ms).min(15.0);
 
-            if excess_q > queue_cut_ms || (delta_ce > 0 && excess_q > ce_queue_ms) {
+            // Do not cut on the tail of the EMA once the batch floor has recovered.
+            if q > recovery_ms
+                && (excess_q > queue_cut_ms || (delta_ce > 0 && excess_q > ce_queue_ms))
+                && !self.queue_cut_pending(now_us, min_rtt)
+            {
+                self.last_queue_cut_us = Some(now_us);
                 self.in_startup = false;
                 self.clean_ticks = 0;
                 self.stress_until_us = now_us.saturating_add(1_200_000);
                 let beta = if excess_q > 40.0 { 0.50 } else { 0.78 };
                 self.current_mbps = (self.current_mbps * beta).max(self.min_mbps);
-                let hold_ms = (2.0 * min_rtt).clamp(180.0, 400.0) as u64;
-                self.hold_until_us = now_us.saturating_add(hold_ms * 1_000);
+                self.hold_until_us = self
+                    .hold_until_us
+                    .max(now_us.saturating_add(Self::queue_cut_delay_us(min_rtt)));
             } else if now_us >= self.hold_until_us && excess_q < recovery_ms {
                 self.clean_ticks = self.clean_ticks.saturating_add(1);
                 // On heavily jittery cellular links (`ema_jitter_ms > 20 ms`), stay in gentle
@@ -327,9 +347,12 @@ impl VirtualAbrV4 {
                 // bottleneck stays below wire saturation without sawtooth tail-drop bursts.
                 // Once jitter clears, allow multiplicative recovery to rebound <= 5 s.
                 let fast_recovery_ticks = if min_rtt > 150.0 { 10 } else { 6 };
+                // Probes are spaced 100 ms apart. Scale the step down when two
+                // round trips no longer fit, retaining at least 10% recovery.
+                let gain = 1.0 + 0.25 * (50.0 / self.ema_rtt_ms).clamp(0.4, 1.0);
                 if self.in_startup {
                     if self.clean_ticks.is_multiple_of(2) {
-                        self.current_mbps = (self.current_mbps * 1.25).min(self.max_mbps);
+                        self.current_mbps = (self.current_mbps * gain).min(self.max_mbps);
                     }
                 } else if self.ema_jitter_ms > 20.0 {
                     if self.clean_ticks >= 4 && self.clean_ticks.is_multiple_of(4) {
@@ -340,7 +363,7 @@ impl VirtualAbrV4 {
                     // Rapid multiplicative recovery after >= 300-500 ms below recovery threshold
                     // so transient congestion rebounds to 15-35 Mbps <= 5 s.
                     if (self.clean_ticks - fast_recovery_ticks).is_multiple_of(2) {
-                        self.current_mbps = (self.current_mbps * 1.25).min(self.max_mbps);
+                        self.current_mbps = (self.current_mbps * gain).min(self.max_mbps);
                     }
                 } else if self.clean_ticks == 3 {
                     let step = (0.12 * self.current_mbps).clamp(0.15, 1.5);
@@ -356,14 +379,7 @@ impl VirtualAbrV4 {
             } else {
                 160.0
             };
-            let recent_cliff_us = if min_rtt.is_finite() {
-                ((1.5 * min_rtt).clamp(100.0, 400.0) * 1_000.0) as u64
-            } else {
-                100_000
-            };
-            let in_hold = now_us < self.hold_until_us
-                || (self.last_cliff_cut_us != 0
-                    && now_us.saturating_sub(self.last_cliff_cut_us) < recent_cliff_us);
+            let in_hold = now_us < self.hold_until_us || self.queue_cut_pending(now_us, min_rtt);
             if !in_hold && silence_ms > grace_ms {
                 self.in_startup = false;
                 self.clean_ticks = 0;
@@ -1136,6 +1152,46 @@ impl AdaptiveFps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_and_batched_feedback_share_one_queue_cut() {
+        let mut abr = VirtualAbrV4::new(0.75, 30.0);
+        abr.on_tick(50_000, &[30.0], 0.0, 0);
+        assert!(abr.check_fast_cliff(100_000, Some(90.0), 0.0).is_some());
+        let cut = abr.current_mbps;
+        for t in [150_000, 200_000, 250_000] {
+            abr.on_tick(t, &[120.0], 0.0, 1);
+            assert_eq!(abr.current_mbps, cut);
+        }
+        // The queue estimate still lags behind the now clear link.
+        abr.on_tick(300_000, &[30.0], 0.0, 2);
+        assert!(abr.excess_queue_ms() > 25.0);
+        assert_eq!(abr.current_mbps, cut);
+        // The first reply was sent before the cut. The second proves fresh congestion.
+        assert!(abr.check_fast_cliff(310_000, Some(220.0), 0.0).is_none());
+        assert!(abr.check_fast_cliff(320_000, Some(90.0), 0.0).is_some());
+        assert!(abr.current_mbps < cut);
+    }
+
+    #[test]
+    fn batch_cut_suppresses_duplicate_cliff_until_path_change() {
+        let mut abr = VirtualAbrV4::new(0.75, 30.0);
+        abr.on_tick(50_000, &[30.0], 0.0, 0);
+        assert!(abr.on_tick(100_000, &[120.0], 0.0, 1) < 6.0);
+        assert!(abr.check_fast_cliff(120_000, Some(90.0), 0.0).is_none());
+        abr.on_path_switch(130_000, Some(30.0));
+        assert!(abr.check_fast_cliff(140_000, Some(90.0), 0.0).is_some());
+    }
+
+    #[test]
+    fn long_rtt_probes_grow_more_gently_than_lan_probes() {
+        for (rtt, expected) in [(10.0, 7.5), (100.0, 6.75), (250.0, 6.6)] {
+            let mut abr = VirtualAbrV4::new(0.75, 30.0);
+            abr.on_tick(50_000, &[rtt], 0.0, 0);
+            let rate = abr.on_tick(100_000, &[rtt], 0.0, 0);
+            assert!((rate - expected).abs() < 1e-6);
+        }
+    }
 
     fn sample_fps(fps: &mut AdaptiveFps, abr: &mut LiveVideoAbr, now: u64) -> u32 {
         abr.last_valid_rtt_us = Some(now);
