@@ -9,14 +9,108 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 1
 fi
 
-case "${1:-}" in
-  --arm-display) setup=now ;;
-  "") setup=ask ;;
-  *) echo "Usage: $0 [--arm-display]" >&2; exit 2 ;;
-esac
+setup=ask
+install_deps=1
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --arm-display)
+      setup=now
+      shift
+      ;;
+    --no-deps)
+      install_deps=0
+      shift
+      ;;
+    -h | --help)
+      echo "Usage: $0 [--arm-display] [--no-deps]"
+      exit 0
+      ;;
+    *)
+      echo "Usage: $0 [--arm-display] [--no-deps]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+ensure_pipewire_sdk() {
+  if command -v pkg-config >/dev/null 2>&1 &&
+    pkg-config --atleast-version=0.3.40 libpipewire-0.3 2>/dev/null; then
+    return 0
+  fi
+
+  local pm="" hint=""
+  if command -v apt-get >/dev/null 2>&1; then
+    pm="apt"
+    hint="sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev pkg-config"
+  elif command -v dnf >/dev/null 2>&1; then
+    pm="dnf"
+    hint="sudo dnf install -y pipewire-devel pkgconf-pkg-config"
+  elif command -v pacman >/dev/null 2>&1; then
+    pm="pacman"
+    hint="sudo pacman -S --needed --noconfirm pipewire pkgconf"
+  elif command -v zypper >/dev/null 2>&1; then
+    pm="zypper"
+    hint="sudo zypper install -y pipewire-devel pkg-config"
+  else
+    echo "Warning: PipeWire development headers (libpipewire-0.3 >= 0.3.40) and pkg-config were not found." >&2
+    echo "Install your distro's PipeWire development package for native remote cursor shapes; continuing with embedded cursors." >&2
+    return 0
+  fi
+
+  local can_elevate=0
+  if [[ "$(id -u)" -eq 0 ]]; then
+    can_elevate=1
+  elif command -v sudo >/dev/null 2>&1 && (sudo -n true 2>/dev/null || [[ -t 0 ]]); then
+    can_elevate=1
+  fi
+
+  if [[ "$can_elevate" -ne 1 ]]; then
+    echo "Warning: PipeWire development headers (libpipewire-0.3 >= 0.3.40) are not installed." >&2
+    echo "Run: $hint" >&2
+    echo "Continuing with embedded cursor fallback." >&2
+    return 0
+  fi
+
+  run_root() {
+    if [[ "$(id -u)" -eq 0 ]]; then
+      "$@"
+    else
+      sudo "$@"
+    fi
+  }
+
+  echo "Installing PipeWire development headers (libpipewire-0.3 >= 0.3.40) for native remote cursor shapes..."
+  local ok=0
+  case "$pm" in
+    apt)
+      run_root apt-get update && run_root apt-get install -y libpipewire-0.3-dev pkg-config && ok=1 || true
+      ;;
+    dnf)
+      run_root dnf install -y pipewire-devel pkgconf-pkg-config && ok=1 || true
+      ;;
+    pacman)
+      run_root pacman -S --needed --noconfirm pipewire pkgconf && ok=1 || true
+      ;;
+    zypper)
+      run_root zypper install -y pipewire-devel pkg-config && ok=1 || true
+      ;;
+  esac
+
+  if [[ "$ok" -ne 1 ]] || ! (command -v pkg-config >/dev/null 2>&1 &&
+    pkg-config --atleast-version=0.3.40 libpipewire-0.3 2>/dev/null); then
+    echo "Warning: could not install PipeWire development headers automatically ($hint)." >&2
+    echo "Continuing with embedded cursor fallback." >&2
+  fi
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
+
+if [[ "$install_deps" == 1 ]]; then
+  ensure_pipewire_sdk
+fi
 
 echo "Building plugged-in-agent (release)..."
 cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p plugged-in-agent --release
@@ -26,7 +120,7 @@ UNIT_DIR="$HOME/.config/systemd/user"
 mkdir -p "$BIN_DIR" "$UNIT_DIR"
 
 systemctl --user stop plugged-in-agent.service plugged-in-agent.socket >/dev/null 2>&1 || true
-cp "$REPO_DIR/target/release/plugged-in-agent" "$BIN_DIR/plugged-in-agent"
+cp "$TARGET_DIR/release/plugged-in-agent" "$BIN_DIR/plugged-in-agent"
 chmod 755 "$BIN_DIR/plugged-in-agent"
 
 cat >"$UNIT_DIR/plugged-in-agent.socket" <<'EOF'

@@ -41,8 +41,11 @@ to check a saved grant over SSH. Use the SSH alias of the signed-in desktop user
 ## Separate the pointer from Linux screen video
 
 Build the Linux host with `pkg-config` and the PipeWire development headers
-(`libpipewire-0.3-dev` on Ubuntu). Without the SDK, the default host requests
-a cursor embedded in the video. A viewer needs no new protocol support.
+(`libpipewire-0.3-dev` on Debian/Ubuntu, `pipewire-devel` on Fedora/openSUSE,
+or `pipewire` on Arch). `scripts/install-agent-linux.sh` checks for and installs
+these automatically (pass `--no-deps` to skip). Without the SDK, the default
+host requests a cursor embedded in the video. A viewer needs no new protocol
+support.
 
 Monitor and virtual captures request cursor metadata when supported. A second
 PipeWire connection reads only metadata from the same authorised portal source.
