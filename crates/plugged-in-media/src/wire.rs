@@ -511,6 +511,13 @@ pub const FLAG_IDLE_HEARTBEAT: u16 = 1 << 2;
 /// Indicates the assembled frame payload begins with a 24-byte extended metadata prefix
 /// (`capture_seq: u64`, `source_pts_us: u64`, `last_injected_input_seq: u64`, little-endian).
 pub const FLAG_HAS_EXT_META: u16 = 1 << 3;
+/// Indicates parity groups use modulo-stride membership (`idx % fec_slices == g`) instead of
+/// contiguous blocks, with sequential data slices followed by rotated parity slices.
+pub const FLAG_FEC_STRIDED: u16 = 1 << 4;
+
+/// Default brief reorder grace window (4 ms) when enabled on live viewers so a single
+/// slightly delayed slice of frame `N` does not trigger immediate eviction when `N+1` completes.
+pub const DEFAULT_REORDER_GRACE_US: u64 = 4_000;
 
 /// Upper 8 bits of `VideoSliceHeader::flags` carry the exact `fec_group_size` (`0..=255`)
 /// used by the sender so non-multiple slice counts (e.g. `11` slices with `group = 8`)
@@ -600,6 +607,11 @@ pub struct SliceConfig {
     /// Group membership stays contiguous `[g*eff_group .. min((g+1)*eff_group, data_slices))`
     /// with `eff_group` packed into `flags[15:8]`, so unmodified legacy receivers decode natively.
     pub interleave: bool,
+    /// Use modulo-stride XOR parity (`FLAG_FEC_STRIDED`): emit data slices sequentially
+    /// `0..data_slices`, then emit parity slices in rotated order starting at
+    /// `g = data_slices % fec_slices` so every pair of packets in the same XOR group is
+    /// strictly `>= fec_slices` packets apart on the wire.
+    pub strided_fec: bool,
 }
 
 impl Default for SliceConfig {
@@ -608,6 +620,7 @@ impl Default for SliceConfig {
             fec_group_size: 8,
             min_parity_groups: 1,
             interleave: false,
+            strided_fec: false,
         }
     }
 }
@@ -666,7 +679,7 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
 
     // Legacy contiguous emission (also used whenever FEC is disabled): byte-identical to
     // original slicing output and zero extra state.
-    if group == 0 || (!cfg.interleave && cfg.min_parity_groups <= 1) {
+    if group == 0 || (!cfg.interleave && cfg.min_parity_groups <= 1 && !cfg.strided_fec) {
         let fec_slices = if group > 0 {
             data_slices.div_ceil(group)
         } else {
@@ -737,12 +750,80 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
         return;
     }
 
+    let min_groups = usize::from(cfg.min_parity_groups.max(1));
+    let k_target = data_slices.div_ceil(group).max(data_slices.min(min_groups));
+
+    // Modulo-stride FEC (`FLAG_FEC_STRIDED`):
+    // - Data slices emit sequentially `0..data_slices` (zero data reordering).
+    // - Group `g` (`0..K`, `K = fec_slices`) covers `{ idx in 0..data_slices : idx % K == g }`.
+    // - Parity slices emit in rotated order `(data_slices % K)..K` then `0..(data_slices % K)` so
+    //   every two packets in the same XOR group are strictly `K` packets apart on the wire.
+    if cfg.strided_fec {
+        let fec_slices = k_target;
+        let eff_group = data_slices.div_ceil(fec_slices).clamp(1, 255);
+        let flags = pack_fec_group_flag(base_flags | FLAG_FEC_STRIDED, eff_group);
+
+        for idx in 0..data_slices {
+            let start = idx * max_payload;
+            let end = (start + max_payload).min(wire.len());
+            let chunk = &wire[start..end];
+            let hdr = VideoSliceHeader {
+                frame_id: frame.frame_id,
+                capture_ts_us: frame.capture_ts_us,
+                slice_idx: idx as u16,
+                data_slices: data_slices as u16,
+                fec_slices: fec_slices as u16,
+                flags,
+                frame_byte_len: wire.len() as u32,
+                width: frame.width as u16,
+                height: frame.height as u16,
+            };
+            hdr.encode(&mut hdr_bytes);
+            let mut buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + chunk.len());
+            buf.extend_from_slice(&hdr_bytes);
+            buf.extend_from_slice(chunk);
+            emit(buf.freeze());
+        }
+
+        let mut parity = vec![0u8; max_payload];
+        let rot = data_slices % fec_slices;
+        for step in 0..fec_slices {
+            let g = (rot + step) % fec_slices;
+            let mut group_max_len = 0usize;
+            for idx in (g..data_slices).step_by(fec_slices) {
+                let start = idx * max_payload;
+                let end = (start + max_payload).min(wire.len());
+                let chunk = &wire[start..end];
+                group_max_len = group_max_len.max(chunk.len());
+                for (dst, &src) in parity.iter_mut().zip(chunk.iter()) {
+                    *dst ^= src;
+                }
+            }
+            let p_hdr = VideoSliceHeader {
+                frame_id: frame.frame_id,
+                capture_ts_us: frame.capture_ts_us,
+                slice_idx: (data_slices + g) as u16,
+                data_slices: data_slices as u16,
+                fec_slices: fec_slices as u16,
+                flags,
+                frame_byte_len: wire.len() as u32,
+                width: frame.width as u16,
+                height: frame.height as u16,
+            };
+            p_hdr.encode(&mut hdr_bytes);
+            let mut p_buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + group_max_len);
+            p_buf.extend_from_slice(&hdr_bytes);
+            p_buf.extend_from_slice(&parity[..group_max_len]);
+            emit(p_buf.freeze());
+            parity[..group_max_len].fill(0);
+        }
+        return;
+    }
+
     // Balanced parity groups + round-robin interleaved emission:
     // Group membership remains contiguous `[g * eff_group .. min((g + 1) * eff_group, data_slices))`
     // with `eff_group` packed identically into `flags[15:8]` on every slice so unmodified legacy
     // receivers recover natively regardless of arrival order.
-    let min_groups = usize::from(cfg.min_parity_groups.max(1));
-    let k_target = data_slices.div_ceil(group).max(data_slices.min(min_groups));
     let mut eff_group = data_slices.div_ceil(k_target).clamp(1, 255);
     if data_slices.div_ceil(eff_group) < k_target {
         eff_group = (data_slices / k_target).clamp(1, 255);
@@ -881,6 +962,10 @@ struct InFlightFrame {
     header: VideoSliceHeader,
     /// Local monotonic timestamp when the first slice of this frame arrived.
     first_slice_rx_us: u64,
+    /// Local monotonic timestamp when the most recent non-duplicate slice of this frame arrived.
+    last_slice_rx_us: u64,
+    /// Local monotonic timestamp when this frame first became complete (used to bound reorder grace).
+    completed_at_us: Option<u64>,
     /// Inferred uniform slice capacity from slice 0 (or parity slice length).
     slot_len: usize,
     data: Vec<Option<Bytes>>,
@@ -890,16 +975,28 @@ struct InFlightFrame {
 }
 
 impl InFlightFrame {
-    fn new(header: VideoSliceHeader, slot_len: usize) -> Self {
+    fn new(header: VideoSliceHeader, slot_len: usize, now_us: u64) -> Self {
         Self {
             header,
-            first_slice_rx_us: crate::now_monotonic_us(),
+            first_slice_rx_us: now_us,
+            last_slice_rx_us: now_us,
+            completed_at_us: None,
             slot_len,
             data: vec![None; header.data_slices as usize],
             received_data: 0,
             parity: vec![None; header.fec_slices as usize],
             fec_recovered: false,
         }
+    }
+
+    #[inline]
+    fn is_complete(&self) -> bool {
+        self.received_data == self.header.data_slices as usize
+    }
+
+    #[inline]
+    fn missing_data_slices(&self) -> usize {
+        (self.header.data_slices as usize).saturating_sub(self.received_data)
     }
 
     fn expected_slice_len(&self, idx: usize) -> usize {
@@ -919,6 +1016,7 @@ impl InFlightFrame {
         if fec_slices == 0 || self.received_data == data_slices || self.slot_len == 0 {
             return false;
         }
+        let is_strided = (self.header.flags & FLAG_FEC_STRIDED) != 0;
         let group = {
             let g = unpack_fec_group_flag(self.header.flags);
             if g > 0 {
@@ -933,14 +1031,23 @@ impl InFlightFrame {
             let Some(parity_bytes) = self.parity[g].as_ref() else {
                 continue;
             };
-            let first = g * group;
-            let last = ((g + 1) * group).min(data_slices);
             let mut missing_idx = None;
             let mut missing_count = 0usize;
-            for (idx, slot) in self.data.iter().enumerate().take(last).skip(first) {
-                if slot.is_none() {
-                    missing_idx = Some(idx);
-                    missing_count += 1;
+            if is_strided {
+                for idx in (g..data_slices).step_by(fec_slices) {
+                    if self.data[idx].is_none() {
+                        missing_idx = Some(idx);
+                        missing_count += 1;
+                    }
+                }
+            } else {
+                let first = g * group;
+                let last = ((g + 1) * group).min(data_slices);
+                for (idx, slot) in self.data.iter().enumerate().take(last).skip(first) {
+                    if slot.is_none() {
+                        missing_idx = Some(idx);
+                        missing_count += 1;
+                    }
                 }
             }
             if missing_count == 1
@@ -948,13 +1055,28 @@ impl InFlightFrame {
             {
                 let mut rec = vec![0u8; parity_bytes.len()];
                 rec.copy_from_slice(parity_bytes);
-                for (idx, slot) in self.data.iter().enumerate().take(last).skip(first) {
-                    if idx == miss {
-                        continue;
+                if is_strided {
+                    for idx in (g..data_slices).step_by(fec_slices) {
+                        if idx == miss {
+                            continue;
+                        }
+                        if let Some(other) = self.data[idx].as_ref() {
+                            for (d, &s) in rec.iter_mut().zip(other.iter()) {
+                                *d ^= s;
+                            }
+                        }
                     }
-                    if let Some(other) = slot.as_ref() {
-                        for (d, &s) in rec.iter_mut().zip(other.iter()) {
-                            *d ^= s;
+                } else {
+                    let first = g * group;
+                    let last = ((g + 1) * group).min(data_slices);
+                    for (idx, slot) in self.data.iter().enumerate().take(last).skip(first) {
+                        if idx == miss {
+                            continue;
+                        }
+                        if let Some(other) = slot.as_ref() {
+                            for (d, &s) in rec.iter_mut().zip(other.iter()) {
+                                *d ^= s;
+                            }
                         }
                     }
                 }
@@ -1009,6 +1131,7 @@ pub struct FrameReassembler {
     in_flight: BTreeMap<u32, InFlightFrame>,
     last_completed_frame: Option<u32>,
     max_in_flight: usize,
+    reorder_grace_us: u64,
     needs_keyframe: bool,
     stats: ReassemblerStats,
     pending_drops: Vec<ReassemblerDrop>,
@@ -1030,10 +1153,42 @@ impl FrameReassembler {
             in_flight: BTreeMap::new(),
             last_completed_frame: None,
             max_in_flight: max_in_flight.max(2),
+            reorder_grace_us: 0,
             needs_keyframe: false,
             stats: ReassemblerStats::default(),
             pending_drops: Vec::new(),
         }
+    }
+
+    /// Enable a brief reorder grace window (microseconds) before evicting an older incomplete
+    /// frame that is missing `<= 2` slices when a newer non-keyframe completes.
+    #[must_use]
+    pub fn with_reorder_grace_us(mut self, grace_us: u64) -> Self {
+        self.reorder_grace_us = grace_us;
+        self
+    }
+
+    /// Monotonic microsecond deadline when a currently deferred completed frame should expire
+    /// its reorder grace window and evict older incomplete frames (`None` when nothing is deferred).
+    #[must_use]
+    pub fn next_grace_deadline_us(&self) -> Option<u64> {
+        if self.reorder_grace_us == 0 || self.needs_keyframe {
+            return None;
+        }
+        let (&ready_id, ready) = self.in_flight.iter().find(|(_, f)| f.is_complete())?;
+        if (ready.header.flags & FLAG_KEYFRAME) != 0 {
+            return None;
+        }
+        let mut deadline = ready
+            .completed_at_us
+            .map(|t| t.saturating_add(self.reorder_grace_us))?;
+        let mut has_older = false;
+        for (&older_id, older) in self.in_flight.range(..ready_id) {
+            let _ = older_id;
+            has_older = true;
+            deadline = deadline.min(older.last_slice_rx_us.saturating_add(self.reorder_grace_us));
+        }
+        has_older.then_some(deadline)
     }
 
     pub fn stats(&self) -> ReassemblerStats {
@@ -1060,10 +1215,177 @@ impl FrameReassembler {
         self.needs_keyframe = true;
     }
 
+    /// Finalize a completed frame `frame_id` currently in `self.in_flight`, evicting any older
+    /// incomplete frames and updating `last_completed_frame` / `needs_keyframe`.
+    fn finalize_completed_frame(
+        &mut self,
+        frame_id: u32,
+    ) -> Result<Option<EncodedFrame>, MediaError> {
+        let finished = self.in_flight.remove(&frame_id).expect("entry exists");
+        let assembled = finished.assemble()?;
+        self.stats.frames_completed += 1;
+        if finished.fec_recovered {
+            self.stats.frames_fec_recovered += 1;
+        }
+
+        // Detect entire-frame gaps (e.g., all slices of an intervening P-frame lost).
+        let prev_completed = self.last_completed_frame;
+        let had_gap = prev_completed.is_some_and(|prev| frame_id > prev.saturating_add(1));
+
+        // Evict any older incomplete frames so decoder latency never snowballs.
+        let stale_ids: Vec<u32> = self
+            .in_flight
+            .keys()
+            .copied()
+            .filter(|&id| id < frame_id)
+            .collect();
+        let had_evictions = !stale_ids.is_empty();
+        for &stale in &stale_ids {
+            self.in_flight.remove(&stale);
+            self.stats.frames_dropped_incomplete += 1;
+            self.pending_drops.push(ReassemblerDrop {
+                frame_id: stale,
+                reason: ReassemblerDropReason::IncompleteEvicted,
+            });
+        }
+
+        // Record any completely missing frame IDs (zero slices received) between
+        // `prev_completed` and `frame_id` that were not already accounted for as stale.
+        if let Some(prev) = prev_completed
+            && frame_id > prev.saturating_add(1)
+        {
+            let span = (frame_id - prev - 1).min(64);
+            for offset in 1..=span {
+                let missing_id = prev.saturating_add(offset);
+                if !stale_ids.contains(&missing_id) {
+                    self.stats.frames_lost_whole += 1;
+                    self.pending_drops.push(ReassemblerDrop {
+                        frame_id: missing_id,
+                        reason: ReassemblerDropReason::WholeFrameLost,
+                    });
+                }
+            }
+        }
+
+        self.last_completed_frame = Some(frame_id);
+
+        if assembled.is_keyframe {
+            self.needs_keyframe = false;
+            Ok(Some(assembled))
+        } else if self.needs_keyframe || had_gap || had_evictions {
+            // Reference chain broken: latch IDR request and suppress dependent P-frames
+            // until a fresh keyframe arrives.
+            self.needs_keyframe = true;
+            self.stats.frames_suppressed_awaiting_keyframe += 1;
+            self.pending_drops.push(ReassemblerDrop {
+                frame_id,
+                reason: ReassemblerDropReason::SuppressedAwaitingKeyframe,
+            });
+            Ok(None)
+        } else {
+            Ok(Some(assembled))
+        }
+    }
+
+    /// Emit the next ready frame from `self.in_flight` at timestamp `now_us`, honoring
+    /// `reorder_grace_us` for older incomplete frames missing `<= 2` slices.
+    fn try_emit_ready(&mut self, now_us: u64) -> Result<Option<EncodedFrame>, MediaError> {
+        loop {
+            // A completed keyframe resets the reference chain and never waits for older P-frames.
+            if let Some(&kf_id) = self
+                .in_flight
+                .iter()
+                .rev()
+                .find(|(_, f)| f.is_complete() && (f.header.flags & FLAG_KEYFRAME) != 0)
+                .map(|(id, _)| id)
+            {
+                return self.finalize_completed_frame(kf_id);
+            }
+
+            let Some(&ready_id) = self
+                .in_flight
+                .iter()
+                .find(|(_, f)| f.is_complete())
+                .map(|(id, _)| id)
+            else {
+                // Bound in-flight memory by evicting oldest frames if buffer exceeds limit.
+                while self.in_flight.len() > self.max_in_flight {
+                    if let Some((&oldest, _)) = self.in_flight.iter().next() {
+                        self.in_flight.remove(&oldest);
+                        self.stats.frames_dropped_incomplete += 1;
+                        self.needs_keyframe = true;
+                        self.pending_drops.push(ReassemblerDrop {
+                            frame_id: oldest,
+                            reason: ReassemblerDropReason::IncompleteEvicted,
+                        });
+                    }
+                }
+                return Ok(None);
+            };
+
+            let has_older = self.in_flight.range(..ready_id).next().is_some();
+            if has_older && self.reorder_grace_us > 0 && !self.needs_keyframe {
+                let ready_completed_at = self
+                    .in_flight
+                    .get(&ready_id)
+                    .and_then(|f| f.completed_at_us)
+                    .unwrap_or(now_us);
+                let ready_within_grace =
+                    now_us.saturating_sub(ready_completed_at) < self.reorder_grace_us;
+                let all_older_within_grace = ready_within_grace
+                    && self.in_flight.range(..ready_id).all(|(_, older)| {
+                        older.missing_data_slices() <= 2
+                            && now_us.saturating_sub(older.last_slice_rx_us) < self.reorder_grace_us
+                    });
+                if all_older_within_grace {
+                    // Still bound in-flight memory if many frames pile up while deferring.
+                    if self.in_flight.len() > self.max_in_flight
+                        && let Some((&oldest, _)) = self.in_flight.iter().next()
+                    {
+                        self.in_flight.remove(&oldest);
+                        self.stats.frames_dropped_incomplete += 1;
+                        self.needs_keyframe = true;
+                        self.pending_drops.push(ReassemblerDrop {
+                            frame_id: oldest,
+                            reason: ReassemblerDropReason::IncompleteEvicted,
+                        });
+                        continue;
+                    }
+                    return Ok(None);
+                }
+            }
+
+            if let Some(frame) = self.finalize_completed_frame(ready_id)? {
+                return Ok(Some(frame));
+            }
+        }
+    }
+
+    /// Poll for any buffered completed frame that is now unblocked (after an older frame
+    /// completed or after `reorder_grace_us` elapsed) using an explicit monotonic timestamp.
+    pub fn poll_ready_at(&mut self, now_us: u64) -> Result<Option<EncodedFrame>, MediaError> {
+        self.try_emit_ready(now_us)
+    }
+
+    /// Poll for any buffered completed frame that is now unblocked using the monotonic clock.
+    pub fn poll_ready(&mut self) -> Result<Option<EncodedFrame>, MediaError> {
+        self.poll_ready_at(crate::now_monotonic_us())
+    }
+
     /// Zero-copy [`Bytes`] datagram ingress (avoids per-slice `to_vec()` heap copies).
     pub fn push_datagram_bytes(
         &mut self,
         datagram: Bytes,
+    ) -> Result<Option<EncodedFrame>, MediaError> {
+        self.push_datagram_bytes_at(datagram, crate::now_monotonic_us())
+    }
+
+    /// Zero-copy [`Bytes`] datagram ingress with an explicit monotonic timestamp (microseconds),
+    /// enabling deterministic reorder-grace testing.
+    pub fn push_datagram_bytes_at(
+        &mut self,
+        datagram: Bytes,
+        now_us: u64,
     ) -> Result<Option<EncodedFrame>, MediaError> {
         let Some(hdr) = VideoSliceHeader::decode(&datagram) else {
             return Ok(None);
@@ -1080,7 +1402,7 @@ impl FrameReassembler {
         if let Some(last) = self.last_completed_frame
             && hdr.frame_id <= last
         {
-            return Ok(None);
+            return self.try_emit_ready(now_us);
         }
 
         let payload = datagram.slice(VIDEO_SLICE_HDR_LEN..);
@@ -1092,17 +1414,30 @@ impl FrameReassembler {
         // Infer uniform slot length ONLY from a guaranteed full-size slice:
         // - single-slice frame -> exact `frame_byte_len`
         // - any non-final data slice (`slice_idx < data_slices - 1`)
-        // - any non-final parity group, or the only parity group of a multi-slice
-        //   frame. That group includes slice zero, so its XOR is full width even
-        //   when the first of two data slices is lost. A separate tail group
-        //   may cover just one short slice and cannot establish the width.
+        // - for strided FEC (`FLAG_FEC_STRIDED`): when `data_slices > fec_slices`, every parity
+        //   group contains at least one full-width slice `< data_slices - 1`; when
+        //   `data_slices == fec_slices`, every group except the last (`p_idx + 1 < fec_slices`)
+        //   is full-width.
+        // - for contiguous FEC: any non-final parity group, or the only parity group of a
+        //   multi-slice frame (includes slice 0).
+        let is_strided = (hdr.flags & FLAG_FEC_STRIDED) != 0;
         let inferred_slot_len = if hdr.data_slices == 1 {
             hdr.frame_byte_len as usize
-        } else if (!hdr.is_parity() && hdr.slice_idx < hdr.data_slices - 1)
-            || (hdr.is_parity()
-                && (hdr.fec_slices == 1 || (hdr.slice_idx - hdr.data_slices) + 1 < hdr.fec_slices))
-        {
+        } else if !hdr.is_parity() && hdr.slice_idx < hdr.data_slices - 1 {
             payload.len()
+        } else if hdr.is_parity() {
+            let p_idx = hdr.slice_idx - hdr.data_slices;
+            if is_strided {
+                if hdr.data_slices > hdr.fec_slices || p_idx + 1 < hdr.fec_slices {
+                    payload.len()
+                } else {
+                    0
+                }
+            } else if hdr.fec_slices == 1 || p_idx + 1 < hdr.fec_slices {
+                payload.len()
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -1110,7 +1445,7 @@ impl FrameReassembler {
         let entry = self
             .in_flight
             .entry(hdr.frame_id)
-            .or_insert_with(|| InFlightFrame::new(hdr, inferred_slot_len));
+            .or_insert_with(|| InFlightFrame::new(hdr, inferred_slot_len, now_us));
 
         // Require frame-wide header invariants to match the first accepted slice before indexing.
         if entry.header.data_slices != hdr.data_slices
@@ -1133,6 +1468,7 @@ impl FrameReassembler {
                 self.stats.duplicate_slices += 1;
             } else {
                 entry.parity[p_idx] = Some(payload);
+                entry.last_slice_rx_us = now_us;
             }
         } else {
             let d_idx = hdr.slice_idx as usize;
@@ -1141,96 +1477,18 @@ impl FrameReassembler {
             } else {
                 entry.data[d_idx] = Some(payload);
                 entry.received_data += 1;
+                entry.last_slice_rx_us = now_us;
             }
         }
 
         if entry.received_data < hdr.data_slices as usize {
             entry.try_fec_recover();
         }
+        if entry.is_complete() && entry.completed_at_us.is_none() {
+            entry.completed_at_us = Some(now_us);
+        }
 
-        let completed = if entry.received_data == hdr.data_slices as usize {
-            let frame_id = hdr.frame_id;
-            let finished = self.in_flight.remove(&frame_id).expect("entry exists");
-            let assembled = finished.assemble()?;
-            self.stats.frames_completed += 1;
-            if finished.fec_recovered {
-                self.stats.frames_fec_recovered += 1;
-            }
-
-            // Detect entire-frame gaps (e.g., all slices of an intervening P-frame lost).
-            let prev_completed = self.last_completed_frame;
-            let had_gap = prev_completed.is_some_and(|prev| frame_id > prev.saturating_add(1));
-
-            // Evict any older incomplete frames so decoder latency never snowballs.
-            let stale_ids: Vec<u32> = self
-                .in_flight
-                .keys()
-                .copied()
-                .filter(|&id| id < frame_id)
-                .collect();
-            let had_evictions = !stale_ids.is_empty();
-            for &stale in &stale_ids {
-                self.in_flight.remove(&stale);
-                self.stats.frames_dropped_incomplete += 1;
-                self.pending_drops.push(ReassemblerDrop {
-                    frame_id: stale,
-                    reason: ReassemblerDropReason::IncompleteEvicted,
-                });
-            }
-
-            // Record any completely missing frame IDs (zero slices received) between
-            // `prev_completed` and `frame_id` that were not already accounted for as stale.
-            if let Some(prev) = prev_completed
-                && frame_id > prev.saturating_add(1)
-            {
-                let span = (frame_id - prev - 1).min(64);
-                for offset in 1..=span {
-                    let missing_id = prev.saturating_add(offset);
-                    if !stale_ids.contains(&missing_id) {
-                        self.stats.frames_lost_whole += 1;
-                        self.pending_drops.push(ReassemblerDrop {
-                            frame_id: missing_id,
-                            reason: ReassemblerDropReason::WholeFrameLost,
-                        });
-                    }
-                }
-            }
-
-            self.last_completed_frame = Some(frame_id);
-
-            if assembled.is_keyframe {
-                self.needs_keyframe = false;
-                Some(assembled)
-            } else if self.needs_keyframe || had_gap || had_evictions {
-                // Reference chain broken: latch IDR request and suppress dependent P-frames
-                // until a fresh keyframe arrives.
-                self.needs_keyframe = true;
-                self.stats.frames_suppressed_awaiting_keyframe += 1;
-                self.pending_drops.push(ReassemblerDrop {
-                    frame_id,
-                    reason: ReassemblerDropReason::SuppressedAwaitingKeyframe,
-                });
-                None
-            } else {
-                Some(assembled)
-            }
-        } else {
-            // Bound in-flight memory by evicting oldest frames if buffer exceeds limit.
-            while self.in_flight.len() > self.max_in_flight {
-                if let Some((&oldest, _)) = self.in_flight.iter().next() {
-                    self.in_flight.remove(&oldest);
-                    self.stats.frames_dropped_incomplete += 1;
-                    self.needs_keyframe = true;
-                    self.pending_drops.push(ReassemblerDrop {
-                        frame_id: oldest,
-                        reason: ReassemblerDropReason::IncompleteEvicted,
-                    });
-                }
-            }
-            None
-        };
-
-        Ok(completed)
+        self.try_emit_ready(now_us)
     }
 
     /// Feed a raw QUIC datagram slice. Returns `Ok(Some(EncodedFrame))` the moment
@@ -2051,6 +2309,7 @@ mod tests {
             fec_group_size: 16,
             min_parity_groups: 2,
             interleave: true,
+            ..SliceConfig::default()
         };
         let anchor_cfg = SliceConfig {
             fec_group_size: 0,
@@ -2132,6 +2391,7 @@ mod tests {
             fec_group_size: 16,
             min_parity_groups: 2,
             interleave: true,
+            ..SliceConfig::default()
         };
         let frame = frame_with_exact_slices(1, 207, true);
         let slices = slice_encoded_frame(&frame, 1200, cfg);
@@ -2170,6 +2430,7 @@ mod tests {
             fec_group_size: 16,
             min_parity_groups: 2,
             interleave: true,
+            ..SliceConfig::default()
         };
         for n in [2, 3, 11, 16, 17, 33, 207] {
             let frame = frame_with_exact_slices(7, n, n == 207);
@@ -2279,6 +2540,7 @@ mod tests {
                 fec_group_size: 0,
                 min_parity_groups: 2,
                 interleave: true,
+                ..SliceConfig::default()
             },
         );
         let no_fec_idxs: Vec<u16> = no_fec
@@ -2298,11 +2560,13 @@ mod tests {
             fec_group_size: 16,
             min_parity_groups: 2,
             interleave: true,
+            ..SliceConfig::default()
         };
         let disabled = SliceConfig {
             fec_group_size: 0,
             min_parity_groups: 2,
             interleave: true,
+            ..SliceConfig::default()
         };
 
         // 1-slice frame still has 1 parity slice.
@@ -2406,11 +2670,13 @@ mod tests {
             fec_group_size: 16,
             min_parity_groups: 1,
             interleave: false,
+            ..SliceConfig::default()
         };
         let interleaved = SliceConfig {
             fec_group_size: 16,
             min_parity_groups: 2,
             interleave: true,
+            ..SliceConfig::default()
         };
 
         for n in [8, 16] {
@@ -2460,5 +2726,249 @@ mod tests {
                 assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
             }
         }
+    }
+
+    #[test]
+    fn strided_fec_recovers_any_four_packet_burst() {
+        let cfg = SliceConfig {
+            fec_group_size: 8,
+            min_parity_groups: 4,
+            interleave: false,
+            strided_fec: true,
+        };
+        let anchor_cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+
+        // Test both aligned (4, 8, 16, 32) and unaligned (5, 7, 10, 11, 13, 17, 25, 31)
+        // `data_slices` counts (with short last data slice from `frame_with_exact_slices`).
+        for n in [4, 5, 7, 8, 10, 11, 13, 16, 17, 25, 31, 32] {
+            let frame = frame_with_exact_slices(2, n, n == 31);
+            let slices = slice_encoded_frame(&frame, 1200, cfg);
+            let hdr0 = VideoSliceHeader::decode(&slices[0]).unwrap();
+            assert_eq!(usize::from(hdr0.data_slices), n, "n={n}");
+            assert_eq!(hdr0.fec_slices, 4, "n={n} must produce K=4 parity slices");
+            assert_ne!(hdr0.flags & FLAG_FEC_STRIDED, 0, "n={n} must set FLAG_FEC_STRIDED");
+            assert_eq!(slices.len(), n + 4, "n={n}");
+
+            // Verify zero data reordering: first `n` emitted packets are sequential `0..n`.
+            for (i, slice) in slices.iter().enumerate().take(n) {
+                let h = VideoSliceHeader::decode(slice).unwrap();
+                assert_eq!(usize::from(h.slice_idx), i, "n={n}: data must be sequential");
+            }
+            // Verify rotated parity order `(n % 4)..4` then `0..(n % 4)`.
+            let rot = n % 4;
+            for step in 0..4 {
+                let expected_g = (rot + step) % 4;
+                let h = VideoSliceHeader::decode(&slices[n + step]).unwrap();
+                assert_eq!(
+                    usize::from(h.slice_idx),
+                    n + expected_g,
+                    "n={n}, step={step}: rotated parity order"
+                );
+            }
+
+            let anchor = slice_encoded_frame(&sample_frame(1, 200, true), 1200, anchor_cfg);
+            let next = slice_encoded_frame(&sample_frame(3, 200, false), 1200, anchor_cfg);
+
+            // Drop EVERY possible 4-consecutive-packet window (start, middle, data/parity boundary, tail).
+            for burst_start in 0..=(slices.len() - 4) {
+                for reverse in [false, true] {
+                    let mut rx = FrameReassembler::default();
+                    assert_eq!(rx.push_datagram(&anchor[0]).unwrap().unwrap().frame_id, 1);
+
+                    let mut out = None;
+                    for step in 0..slices.len() {
+                        let idx = if reverse {
+                            slices.len() - 1 - step
+                        } else {
+                            step
+                        };
+                        if (burst_start..burst_start + 4).contains(&idx) {
+                            continue;
+                        }
+                        if let Some(decoded) = rx.push_datagram(&slices[idx]).unwrap() {
+                            assert!(out.replace(decoded).is_none());
+                        }
+                    }
+                    let recovered = out.unwrap_or_else(|| {
+                        panic!("n={n}, burst_start={burst_start}, reverse={reverse} failed")
+                    });
+                    assert_eq!(recovered.frame_id, 2);
+                    assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
+                    assert_eq!(recovered.param_sets, frame.param_sets);
+                    assert!(!rx.needs_keyframe());
+                    let next_out = rx.push_datagram(&next[0]).unwrap().unwrap();
+                    assert_eq!(next_out.frame_id, 3);
+                    assert!(!rx.needs_keyframe());
+                }
+            }
+        }
+
+        // Also test small frames `n < 4` (1, 2, 3) with short tail slice: K = n, survives K-burst.
+        for n in [1, 2, 3] {
+            let frame = frame_with_exact_slices(2, n, false);
+            let slices = slice_encoded_frame(&frame, 1200, cfg);
+            let hdr0 = VideoSliceHeader::decode(&slices[0]).unwrap();
+            assert_eq!(usize::from(hdr0.data_slices), n);
+            assert_eq!(usize::from(hdr0.fec_slices), n);
+            assert_ne!(hdr0.flags & FLAG_FEC_STRIDED, 0);
+
+            for burst_start in 0..=(slices.len() - n) {
+                let mut rx = FrameReassembler::default();
+                let mut out = None;
+                for (idx, s) in slices.iter().enumerate() {
+                    if (burst_start..burst_start + n).contains(&idx) {
+                        continue;
+                    }
+                    if let Some(decoded) = rx.push_datagram(s).unwrap() {
+                        assert!(out.replace(decoded).is_none());
+                    }
+                }
+                let recovered = out.unwrap_or_else(|| {
+                    panic!("small n={n}, burst_start={burst_start} failed")
+                });
+                assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_non_strided_fec_continues_unchanged() {
+        let cfg = SliceConfig {
+            fec_group_size: 8,
+            min_parity_groups: 4,
+            interleave: true,
+            strided_fec: false,
+        };
+        let frame = frame_with_exact_slices(4, 15, false);
+        let slices = slice_encoded_frame(&frame, 1200, cfg);
+        let hdr0 = VideoSliceHeader::decode(&slices[0]).unwrap();
+        assert_eq!(hdr0.flags & FLAG_FEC_STRIDED, 0);
+        assert_eq!(hdr0.fec_slices, 4);
+
+        // Drop one slice per contiguous group and verify legacy recovery.
+        let eff_group = unpack_fec_group_flag(hdr0.flags);
+        let dropped: Vec<u16> = (0..4).map(|g| (g * eff_group) as u16).collect();
+        let mut rx = FrameReassembler::default();
+        let mut out = None;
+        for s in &slices {
+            let h = VideoSliceHeader::decode(s).unwrap();
+            if dropped.contains(&h.slice_idx) {
+                continue;
+            }
+            if let Some(decoded) = rx.push_datagram(s).unwrap() {
+                assert!(out.replace(decoded).is_none());
+            }
+        }
+        let recovered = out.expect("legacy contiguous FEC must recover 1 loss per group");
+        assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
+        assert_eq!(rx.stats().frames_fec_recovered, 1);
+    }
+
+    #[test]
+    fn reorder_grace_rescues_late_slice_and_evicts_after_grace() {
+        let no_fec = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+        let f1 = sample_frame(1, 200, true);
+        let f2 = frame_with_exact_slices(2, 4, false);
+        let f3 = frame_with_exact_slices(3, 4, false);
+        let s1 = slice_encoded_frame(&f1, 1200, no_fec);
+        let s2 = slice_encoded_frame(&f2, 1200, no_fec);
+        let s3 = slice_encoded_frame(&f3, 1200, no_fec);
+
+        // Case 1: Late slice of frame 2 arrives 2 ms after frame 3 completes -> both rescued,
+        // zero drops, `needs_keyframe` stays false!
+        let mut rx = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert_eq!(
+            rx.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            1
+        );
+        // Frame 2 slices 0, 1, 2 arrive at t = 10_000 us (missing slice 3).
+        for slice in &s2[..3] {
+            assert!(rx.push_datagram_bytes_at(slice.clone(), 10_000).unwrap().is_none());
+        }
+        // All 4 slices of Frame 3 arrive at t = 11_000 us -> deferred inside 4 ms grace!
+        for slice in &s3 {
+            assert!(rx.push_datagram_bytes_at(slice.clone(), 11_000).unwrap().is_none());
+        }
+        assert!(!rx.needs_keyframe());
+        assert_eq!(rx.stats().frames_dropped_incomplete, 0);
+        assert!(rx.next_grace_deadline_us().is_some());
+
+        // Late slice 3 of Frame 2 arrives 2 ms after Frame 3 completed (t = 13_000 us < 14_000 us).
+        let out2 = rx
+            .push_datagram_bytes_at(s2[3].clone(), 13_000)
+            .unwrap()
+            .expect("frame 2 must complete when late slice arrives within grace");
+        assert_eq!(out2.frame_id, 2);
+        assert_eq!(out2.hvcc_payload, f2.hvcc_payload);
+        assert!(!rx.needs_keyframe());
+
+        // Frame 3 is immediately unblocked via `poll_ready_at`.
+        let out3 = rx
+            .poll_ready_at(13_000)
+            .unwrap()
+            .expect("frame 3 must immediately drain after frame 2 completes");
+        assert_eq!(out3.frame_id, 3);
+        assert_eq!(out3.hvcc_payload, f3.hvcc_payload);
+        assert!(!rx.needs_keyframe());
+        assert_eq!(rx.stats().frames_dropped_incomplete, 0);
+        assert!(rx.drain_drops().is_empty());
+
+        // Case 2: Late slice NEVER arrives -> still deferred at 3.9 ms, evicted cleanly at 4.0 ms!
+        let mut rx2 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert_eq!(
+            rx2.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            1
+        );
+        for slice in &s2[..3] {
+            assert!(rx2.push_datagram_bytes_at(slice.clone(), 10_000).unwrap().is_none());
+        }
+        for slice in &s3 {
+            assert!(rx2.push_datagram_bytes_at(slice.clone(), 11_000).unwrap().is_none());
+        }
+        // At t = 13_999 us (< 10_000 + 4_000), still within grace.
+        assert!(rx2.poll_ready_at(13_999).unwrap().is_none());
+        assert!(!rx2.needs_keyframe());
+        // At t = 14_000 us (4 ms since frame 2's last slice), grace expires -> evict frame 2,
+        // suppress frame 3, latch `needs_keyframe`.
+        assert!(rx2.poll_ready_at(14_000).unwrap().is_none());
+        assert!(rx2.needs_keyframe());
+        assert_eq!(rx2.stats().frames_dropped_incomplete, 1);
+        assert_eq!(rx2.stats().frames_suppressed_awaiting_keyframe, 1);
+        let drops = rx2.drain_drops();
+        assert_eq!(
+            drops,
+            vec![
+                ReassemblerDrop {
+                    frame_id: 2,
+                    reason: ReassemblerDropReason::IncompleteEvicted,
+                },
+                ReassemblerDrop {
+                    frame_id: 3,
+                    reason: ReassemblerDropReason::SuppressedAwaitingKeyframe,
+                },
+            ]
+        );
+
+        // Case 3: Missing > 2 slices (e.g. 3 missing out of 4) evicts immediately without grace.
+        let mut rx3 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx3.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(rx3.push_datagram_bytes_at(s2[0].clone(), 10_000).unwrap().is_none());
+        for slice in &s3 {
+            assert!(rx3.push_datagram_bytes_at(slice.clone(), 11_000).unwrap().is_none());
+        }
+        assert!(rx3.needs_keyframe());
+        assert_eq!(rx3.stats().frames_dropped_incomplete, 1);
     }
 }

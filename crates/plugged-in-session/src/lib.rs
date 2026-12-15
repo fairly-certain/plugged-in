@@ -128,6 +128,10 @@ pub(crate) const MAGIC_VCFG: [u8; 4] = *b"VCFG";
 /// opt into `FLAG_HAS_EXT_META` (32-byte extended frame metadata). Legacy viewers never send
 /// `EXTM` and continue receiving legacy frames without breakage.
 pub(crate) const MAGIC_EXTM: [u8; 4] = *b"EXTM";
+/// 4-byte capability datagram sent by modern viewers on `ctrl_session` right after connect to
+/// opt into `FLAG_FEC_STRIDED` (modulo-stride XOR FEC). Legacy viewers never send `SFEC` and
+/// continue receiving legacy contiguous/interleaved FEC without breakage.
+pub const MAGIC_SFEC: [u8; 4] = *b"SFEC";
 /// Authorized stress directive datagram (`VO`, viewer -> host): `STRS` + JSON
 /// [`plugged_in_protocol::StressDirective`]. Applied only with the host-side
 /// `diagnostics_stress` / owner permission.

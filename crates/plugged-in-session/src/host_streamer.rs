@@ -17,9 +17,9 @@ use plugged_in_protocol::{
     ControlMessage, CursorOwner, CursorOwnershipDecision, INPUT_EVENT_WIRE_LEN, InputEvent,
     InputKind, ReceiverKeyState, resolve_cursor_ownership,
 };
+use plugged_in_transport::{NetworkPath, NodeId, PathKind, QuicPeer, SessionRole, TrafficClass};
 #[cfg(test)]
 use plugged_in_transport::TransportSession;
-use plugged_in_transport::{NetworkPath, NodeId, PathKind, QuicPeer, SessionRole, TrafficClass};
 
 use crate::capture_loop::run_blocking_host_encoder;
 use crate::config::{HostSourceMode, ScreenShareHost};
@@ -30,7 +30,7 @@ use crate::recovery::{
 };
 use crate::media_send::{
     DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, effective_max_dgram, flush_deferred_parity,
-    send_encoded_frame_sliced_with_bitrate,
+    send_scheduled,
 };
 #[cfg(test)]
 use crate::media_send::{SlicedSendReport, send_encoded_frame_sliced};
@@ -41,8 +41,8 @@ use crate::runtime::{
 };
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::{
-    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_VACK, encode_vcfg_datagram, ephemeral_bind_for,
-    telemetry,
+    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_SFEC, MAGIC_VACK, encode_vcfg_datagram,
+    ephemeral_bind_for, telemetry,
 };
 
 /// Shared backpressured frame slicer + QUIC datagram sender used by BOTH macOS and Linux hosts,
@@ -512,15 +512,24 @@ pub(crate) async fn run_host_streamer_with_cursor(
         let _ = ctrl_session.send_raw_datagram(pkt);
     }
 
-    let abr = Arc::new(std::sync::Mutex::new(GenerationFencedAbrGate::new(
+    let mut abr_gate = GenerationFencedAbrGate::new(
         stream_generation,
         20_000,
         750,
         35_000,
         recovery_cfg,
-    )));
+    );
+    let initial_rtt = media_session.rtt();
+    if !initial_rtt.is_zero() {
+        abr_gate.on_path_switch(
+            now_monotonic_us(),
+            Some(initial_rtt.as_secs_f64() * 1_000.0),
+        );
+    }
+    let abr = Arc::new(std::sync::Mutex::new(abr_gate));
     let last_injected_input_seq = Arc::new(AtomicU64::new(0));
     let peer_supports_ext_meta = Arc::new(AtomicBool::new(false));
+    let peer_supports_strided_fec = Arc::new(AtomicBool::new(false));
     let forced_idr_throttle = Arc::new(std::sync::Mutex::new(ForcedIdrThrottle::new()));
 
     let kf_gate_fwd = Arc::clone(&abr);
@@ -532,14 +541,16 @@ pub(crate) async fn run_host_streamer_with_cursor(
         }
     });
 
-    // Host control receiver: VACK ABR feedback, CLKP RTT replies, EXTM capability opt-in,
+    // Host control receiver: VACK ABR feedback, CLKP RTT replies, EXTM/SFEC capability opt-in,
     // and 32-byte InputEvent injection.
     let abr_rx = Arc::clone(&abr);
     let ctrl_watch = ctrl_session.clone();
+    let feedback_media = media_session.clone();
     let ctrl_host = Arc::clone(&host);
     let ctrl_tele = Arc::clone(&telemetry);
     let input_seq_rx = Arc::clone(&last_injected_input_seq);
     let ext_meta_rx = Arc::clone(&peer_supports_ext_meta);
+    let strided_fec_rx = Arc::clone(&peer_supports_strided_fec);
     let idr_throttle_rx = Arc::clone(&forced_idr_throttle);
     let mut ack_flight_prod = telemetry.create_producer();
     let ack_task = tokio::spawn(async move {
@@ -562,6 +573,8 @@ pub(crate) async fn run_host_streamer_with_cursor(
         while let Ok(dgram) = ctrl_watch.recv_raw_datagram().await {
             if dgram.len() >= 4 && dgram[0..4] == MAGIC_EXTM {
                 ext_meta_rx.store(true, Ordering::Release);
+            } else if dgram.len() >= 4 && dgram[0..4] == MAGIC_SFEC {
+                strided_fec_rx.store(true, Ordering::Release);
             } else if dgram.len() >= 12 && dgram[0..4] == MAGIC_CLKP {
                 let t2_rx = now_monotonic_us();
                 let mut reply = [0u8; 28];
@@ -575,7 +588,9 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 && dgram[0..4] == MAGIC_VACK
                 && let Ok(ControlMessage::VideoAck(ack)) = ControlMessage::from_bytes(&dgram[4..])
             {
+                let ce = feedback_media.stats().path.congestion_events;
                 let accepted = abr_rx.lock().is_ok_and(|mut g| {
+                    g.set_quic_congestion_events(ce);
                     matches!(
                         g.on_wire_video_ack(now_monotonic_us(), &ack),
                         GateAckOutcome::Accepted { .. }
@@ -803,16 +818,19 @@ pub(crate) async fn run_host_streamer_with_cursor(
                     let _ = ctrl_session.send_raw_datagram(pkt);
                 }
                 let include_ext = peer_supports_ext_meta.load(Ordering::Acquire);
+                let strided_fec = peer_supports_strided_fec.load(Ordering::Acquire);
                 // Query the live path datagram ceiling per frame (never cached at startup) so a
                 // mid-session PMTU shrink is honoured on the very next frame.
                 let max_dgram = effective_max_dgram(&media_session, peer_addr.ip());
-                match send_encoded_frame_sliced_with_bitrate(
+                match send_scheduled(
                     &media_session,
                     &ef,
                     max_dgram,
                     fec_group,
                     include_ext,
+                    strided_fec,
                     (abr_kbps > 0).then_some(abr_kbps),
+                    None,
                 )
                 .await
                 {

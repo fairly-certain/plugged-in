@@ -43,7 +43,7 @@ use crate::leg_pair::LegSession;
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints, rebind_notice};
 use crate::session_recovery::{cancelled, close_pair, replace_pair};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
-use crate::viewer::maybe_send_vack;
+use crate::viewer::{BatchDecodeGuard, maybe_send_vack};
 use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs_core};
 use crate::{LegFailureKind, RecoveryPhase, RecoveryStatus, SessionRecoverySupervisor};
 use crate::{
@@ -2163,6 +2163,85 @@ impl DecodeQueue {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn submit_ready_frames_to_decode_queue(
+    ready_frames: Vec<EncodedFrame>,
+    decode_queue: &DecodeQueue,
+    reassembler: &mut FrameReassembler,
+    host: &dyn ScreenShareHost,
+    telemetry: &TelemetryHub,
+    flight_prod: &mut telemetry::FlightRecorderProducer,
+    last_probe_ts_us: &mut u64,
+    last_probe_rx_us: &mut u64,
+) {
+    let mut batch_decode_failed = BatchDecodeGuard::default();
+    for encoded in ready_frames {
+        if !batch_decode_failed.admit(encoded.is_keyframe) {
+            let detail =
+                "dependent P-frame suppressed after decode queue overflow awaiting recovery IDR";
+            host.on_drop_event(
+                "viewer_keyframe_wait_suppressed",
+                encoded.capture_seq,
+                Some(encoded.frame_id),
+                detail,
+            );
+            telemetry.record_drop(
+                Some(&mut *flight_prod),
+                telemetry::TraceRole::Viewer,
+                "viewer_keyframe_wait_suppressed",
+                encoded.capture_seq,
+                Some(encoded.frame_id),
+                detail,
+            );
+            decode_queue.push_control(DecodeControlMsg::DropPendingMeta(encoded.frame_id));
+            continue;
+        }
+        let reasm_us = now_monotonic_us();
+        *last_probe_ts_us = if encoded.send_ts_us > 0 {
+            encoded.send_ts_us
+        } else {
+            encoded.capture_ts_us
+        };
+        *last_probe_rx_us = reasm_us;
+        host.on_frame_meta(
+            encoded.frame_id,
+            encoded.capture_seq,
+            encoded.source_pts_us,
+            encoded.last_injected_input_seq,
+        );
+        let admission = decode_queue.push_frame(DecodeFrameJob { encoded, reasm_us });
+        // D-009: a queue overflow is bounded recovery (chain discarded, IDR
+        // requested), not a decoder failure. Use the existing recovery stage:
+        // `viewer_decode_err` makes desktop hosts raise a "Video decode error"
+        // banner, and a new stage name would be mis-mapped by
+        // `TelemetryHub::record_drop` and the bench `DropStage` schema.
+        let (stage, detail) = if admission.overflow {
+            reassembler.mark_decode_error();
+            batch_decode_failed.mark_failed();
+            (
+                "viewer_keyframe_wait_suppressed",
+                "decode queue overflow, dependent chain discarded pending recovery IDR",
+            )
+        } else {
+            (
+                "viewer_keyframe_wait_suppressed",
+                "queued frame superseded by IDR",
+            )
+        };
+        for (capture_seq, frame_id) in admission.dropped {
+            host.on_drop_event(stage, capture_seq, Some(frame_id), detail);
+            telemetry.record_drop(
+                Some(&mut *flight_prod),
+                telemetry::TraceRole::Viewer,
+                stage,
+                capture_seq,
+                Some(frame_id),
+                detail,
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct SharedDecodeStats {
     decoder_generation: AtomicU64,
@@ -2805,7 +2884,7 @@ async fn run_pinned_viewer(
         |f| Arc::new(plugged_in_media::RecoveringDecoderFactory(f)) as Arc<dyn DecoderFactory>,
     );
     let mut flight_prod = telemetry.create_producer();
-    let mut reassembler = FrameReassembler::new(6);
+    let mut reassembler = FrameReassembler::new(6).with_reorder_grace_us(4_000);
     let mut cursor_filter = CursorDatagramFilter::default();
 
     // Dedicated decode + presentation OS thread so `ForwardInput`, `PICR`/`CLKR`, and
@@ -2896,6 +2975,8 @@ async fn run_pinned_viewer(
     let _ = control_tx.send(control.clone());
     // Still required for legacy hosts and clock sync. Send before callbacks.
     send_clkp_probe(&control);
+    // Announce strided FEC (`FLAG_FEC_STRIDED`) capability; legacy hosts ignore unknown 4-byte datagrams.
+    let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
 
     let describe = |carrier, path, label_addr: SocketAddr| match (carrier, path) {
         (plugged_in_protocol::CarrierTier::IrohRelay { .. }, _) => (
@@ -3065,7 +3146,7 @@ async fn run_pinned_viewer(
                 task.abort();
             }
             early = EarlyViewerData::default();
-            reassembler = FrameReassembler::new(6);
+            reassembler = FrameReassembler::new(6).with_reorder_grace_us(4_000);
             cursor_filter = CursorDatagramFilter::default();
             let ledger = blackout.get_or_insert_with(|| {
                 SessionRecoverySupervisor::new(
@@ -3168,6 +3249,7 @@ async fn run_pinned_viewer(
             prev_fec_recovered = 0;
             last_hud = Instant::now();
             let _ = control.send_raw_datagram(Bytes::copy_from_slice(&crate::MAGIC_RDY0));
+            let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
             send_clkp_probe(&control);
             status.phase = RecoveryPhase::AwaitingFirstFrame;
             status.pair_generation = pair_generation;
@@ -3209,6 +3291,10 @@ async fn run_pinned_viewer(
         }
         let was_waiting = reassembler.needs_keyframe();
         let mut scheduled_vack = None;
+        let mut ready_frames = Vec::new();
+        let grace_wait = reassembler
+            .next_grace_deadline_us()
+            .map(|deadline_us| Duration::from_micros(deadline_us.saturating_sub(now_monotonic_us())));
         tokio::select! {
             () = &mut revocation => { close_code = APP_CLOSE_REVOKED; break; }
             cmd = cmd_rx.recv() => match cmd {
@@ -3314,6 +3400,7 @@ async fn run_pinned_viewer(
             _ = startup_clkp_tick.tick(), if !startup_clkr_seen && decode_stats.frames_rendered.load(Ordering::Acquire) == 0 && startup_clkp_retries < 20 => {
                 startup_clkp_retries = startup_clkp_retries.saturating_add(1);
                 send_clkp_probe(&control);
+                let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
             }
             _ = ack_tick.tick() => {
                 if decode_stats.decode_error_flag.swap(false, Ordering::AcqRel) {
@@ -3532,6 +3619,16 @@ async fn run_pinned_viewer(
             _ = renew.tick(), if audio.is_some() => {
                 if let Some(a) = &mut audio { a.tick(&media, Instant::now()); }
             }
+            () = async {
+                match grace_wait {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if grace_wait.is_some() => {
+                while let Ok(Some(ef)) = reassembler.poll_ready() {
+                    ready_frames.push(ef);
+                }
+            }
             // One media reader routes negotiated sound before video reassembly.
             res = async {
                 match early.media.pop_front() {
@@ -3547,76 +3644,50 @@ async fn run_pinned_viewer(
                 if let Some(a) = &mut audio && a.receive(&dgram, Instant::now()) {
                     continue;
                 }
-                let reasm_res = reassembler.push_datagram_bytes(dgram);
-                for drop_rec in reassembler.drain_drops() {
-                    let (stage, detail) = match drop_rec.reason {
-                        ReassemblerDropReason::IncompleteEvicted => (
-                            "wire_reasm_incomplete",
-                            "incomplete frame evicted by reassembler",
-                        ),
-                        ReassemblerDropReason::WholeFrameLost => (
-                            "wire_whole_frame_lost",
-                            "all slices of intervening frame lost on wire",
-                        ),
-                        ReassemblerDropReason::SuppressedAwaitingKeyframe => (
-                            "viewer_keyframe_wait_suppressed",
-                            "dependent P-frame suppressed while awaiting recovery IDR",
-                        ),
-                    };
-                    host.on_drop_event(stage, 0, Some(drop_rec.frame_id), detail);
-                    telemetry.record_drop(
-                        Some(&mut flight_prod),
-                        telemetry::TraceRole::Viewer,
-                        stage,
-                        0,
-                        Some(drop_rec.frame_id),
-                        detail,
-                    );
-                    decode_queue.push_control(DecodeControlMsg::DropPendingMeta(drop_rec.frame_id));
-                }
-                if let Ok(Some(encoded)) = reasm_res {
-                    let reasm_us = now_monotonic_us();
-                    last_probe_ts_us = if encoded.send_ts_us > 0 {
-                        encoded.send_ts_us
-                    } else {
-                        encoded.capture_ts_us
-                    };
-                    last_probe_rx_us = reasm_us;
-                    host.on_frame_meta(
-                        encoded.frame_id,
-                        encoded.capture_seq,
-                        encoded.source_pts_us,
-                        encoded.last_injected_input_seq,
-                    );
-                    let admission = decode_queue.push_frame(DecodeFrameJob { encoded, reasm_us });
-                    // D-009: a queue overflow is bounded recovery (chain discarded, IDR
-                    // requested), not a decoder failure. Use the existing recovery stage:
-                    // `viewer_decode_err` makes desktop hosts raise a "Video decode error"
-                    // banner, and a new stage name would be mis-mapped by
-                    // `TelemetryHub::record_drop` and the bench `DropStage` schema.
-                    let (stage, detail) = if admission.overflow {
-                        reassembler.mark_decode_error();
-                        (
-                            "viewer_keyframe_wait_suppressed",
-                            "decode queue overflow, dependent chain discarded pending recovery IDR",
-                        )
-                    } else {
-                        ("viewer_keyframe_wait_suppressed", "queued frame superseded by IDR")
-                    };
-                    for (capture_seq, frame_id) in admission.dropped {
-                        host.on_drop_event(stage, capture_seq, Some(frame_id), detail);
-                        telemetry.record_drop(
-                            Some(&mut flight_prod),
-                            telemetry::TraceRole::Viewer,
-                            stage,
-                            capture_seq,
-                            Some(frame_id),
-                            detail,
-                        );
+                if let Ok(Some(encoded)) = reassembler.push_datagram_bytes(dgram) {
+                    ready_frames.push(encoded);
+                    while let Ok(Some(next_ef)) = reassembler.poll_ready() {
+                        ready_frames.push(next_ef);
                     }
                 }
             }
         }
+        for drop_rec in reassembler.drain_drops() {
+            let (stage, detail) = match drop_rec.reason {
+                ReassemblerDropReason::IncompleteEvicted => (
+                    "wire_reasm_incomplete",
+                    "incomplete frame evicted by reassembler",
+                ),
+                ReassemblerDropReason::WholeFrameLost => (
+                    "wire_whole_frame_lost",
+                    "all slices of intervening frame lost on wire",
+                ),
+                ReassemblerDropReason::SuppressedAwaitingKeyframe => (
+                    "viewer_keyframe_wait_suppressed",
+                    "dependent P-frame suppressed while awaiting recovery IDR",
+                ),
+            };
+            host.on_drop_event(stage, 0, Some(drop_rec.frame_id), detail);
+            telemetry.record_drop(
+                Some(&mut flight_prod),
+                telemetry::TraceRole::Viewer,
+                stage,
+                0,
+                Some(drop_rec.frame_id),
+                detail,
+            );
+            decode_queue.push_control(DecodeControlMsg::DropPendingMeta(drop_rec.frame_id));
+        }
+        submit_ready_frames_to_decode_queue(
+            ready_frames,
+            decode_queue.as_ref(),
+            &mut reassembler,
+            host.as_ref(),
+            telemetry.as_ref(),
+            &mut flight_prod,
+            &mut last_probe_ts_us,
+            &mut last_probe_rx_us,
+        );
         if active_stream_gen != 0
             && (pair_generation == 1
                 || decode_stats.decoder_generation.load(Ordering::Acquire) == pair_generation)
@@ -4002,6 +4073,86 @@ mod tests {
         let state = queue.state.lock().unwrap();
         assert_eq!(pending_removals(&state), ids);
         assert!(state.frames.is_empty());
+    }
+
+    #[test]
+    fn drained_batch_overflow_suppresses_dependent_p_frame_and_admits_subsequent_idr() {
+        #[derive(Default)]
+        struct DropRecorder {
+            drops: Mutex<Vec<(&'static str, Option<u32>)>>,
+        }
+        impl ScreenShareHost for DropRecorder {
+            fn on_video_frame(
+                &self,
+                _frame: &plugged_in_media::VideoFrame,
+                _is_warmup: bool,
+            ) -> crate::FramePresentation {
+                crate::FramePresentation::default()
+            }
+            fn on_drop_event(
+                &self,
+                stage: &'static str,
+                _capture_seq: u64,
+                frame_id: Option<u32>,
+                _detail: &str,
+            ) {
+                self.drops.lock().unwrap().push((stage, frame_id));
+            }
+        }
+
+        // Fill the decode queue to capacity with prior frames 101..=108 so the drained
+        // batch [P(1), P(2), I(3)] triggers overflow on P(1).
+        let queue = DecodeQueue::new();
+        for fid in 101..=(100 + u32::try_from(MAX_DECODE_QUEUE_FRAMES).unwrap()) {
+            let admission = queue.push_frame(decode_job(fid, false));
+            assert!(!admission.overflow);
+        }
+
+        let batch = vec![
+            decode_job(1, false).encoded, // P(1): overflows queue -> mark_decode_error
+            decode_job(2, false).encoded, // P(2): must be suppressed, never pushed to queue
+            decode_job(3, true).encoded,  // I(3): independent IDR -> clears latch and queues
+        ];
+
+        let mut reassembler = FrameReassembler::default();
+        let host = DropRecorder::default();
+        let telemetry = TelemetryHub::in_memory();
+        let mut flight_prod = telemetry.create_producer();
+        let mut last_probe_ts_us = 0u64;
+        let mut last_probe_rx_us = 0u64;
+
+        submit_ready_frames_to_decode_queue(
+            batch,
+            &queue,
+            &mut reassembler,
+            &host,
+            &telemetry,
+            &mut flight_prod,
+            &mut last_probe_ts_us,
+            &mut last_probe_rx_us,
+        );
+
+        assert!(reassembler.needs_keyframe());
+        let state = queue.state.lock().unwrap();
+        let queued_ids: Vec<u32> = state.frames.iter().map(|j| j.encoded.frame_id).collect();
+        assert_eq!(
+            queued_ids,
+            vec![3],
+            "P(2) must be suppressed after P(1) overflow while independent I(3) is queued"
+        );
+        assert!(state.frames[0].encoded.is_keyframe);
+        let removed = pending_removals(&state);
+        assert!(removed.contains(&1));
+        assert!(removed.contains(&2));
+        assert!(!removed.contains(&3));
+
+        let drops = host.drops.lock().unwrap();
+        assert!(
+            drops
+                .iter()
+                .any(|&(stage, fid)| stage == "viewer_keyframe_wait_suppressed" && fid == Some(2)),
+            "suppressed P(2) must emit viewer_keyframe_wait_suppressed drop event"
+        );
     }
 
     /// D-009: a burst shorter than the cap (the old 4-frame cap, ~33 ms at 120 fps) must not

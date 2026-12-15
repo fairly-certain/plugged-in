@@ -646,18 +646,28 @@ pub(crate) async fn send_encoded_frame_pinned<S: TransportSession>(
     max_dgram: usize,
     fec_group_size: usize,
 ) -> PinnedSendOutcome {
-    send_encoded_frame_pinned_counted(media_session, frame, max_dgram, fec_group_size, None, None)
-        .await
-        .0
+    send_encoded_frame_pinned_counted(
+        media_session,
+        frame,
+        max_dgram,
+        fec_group_size,
+        false,
+        None,
+        None,
+    )
+    .await
+    .0
 }
 
 /// [`send_encoded_frame_pinned`] plus the slice count, total wire-with-FEC bytes handed to
 /// QUIC (`0` unless `Sent`), and any deferred parity slices for 1–2 slice non-keyframe frames.
+#[allow(clippy::too_many_arguments)]
 async fn send_encoded_frame_pinned_counted<S: TransportSession>(
     media_session: &S,
     frame: &EncodedFrame,
     max_dgram: usize,
     fec_group_size: usize,
+    strided_fec: bool,
     target_bitrate_kbps: Option<u32>,
     audio: Option<&AudioGrant>,
 ) -> (PinnedSendOutcome, u16, u32, Vec<Bytes>) {
@@ -667,6 +677,7 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
         max_dgram,
         fec_group_size,
         true,
+        strided_fec,
         target_bitrate_kbps,
         audio,
     )
@@ -2247,6 +2258,8 @@ async fn run_streamer(
         let ctrl_bulk_feed = bulk_feed.clone();
         let forced_idr_throttle = Arc::new(std::sync::Mutex::new(ForcedIdrThrottle::new()));
         let ctrl_idr_throttle = Arc::clone(&forced_idr_throttle);
+        let peer_supports_strided_fec = Arc::new(AtomicBool::new(false));
+        let ctrl_strided_fec = Arc::clone(&peer_supports_strided_fec);
 
         let reusable = Arc::clone(&returned_guard);
         let can_recover = recovery.is_some();
@@ -2356,6 +2369,10 @@ async fn run_streamer(
                 }
                 // Late `MAGIC_BIND` retransmit on the control leg (dialer missed our `MAGIC_BOK`).
                 if absorb_post_bind_datagram(&ctrl_session, &dgram, BindLegRole::Control) {
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_SFEC {
+                    ctrl_strided_fec.store(true, Ordering::Release);
                     continue;
                 }
 
@@ -2793,12 +2810,14 @@ async fn run_streamer(
                                 }
                                 // Query the live `VI` datagram ceiling per frame (never cached).
                                 let max_dgram = effective_max_dgram(&media_session, remote_ip);
+                                let strided_fec = peer_supports_strided_fec.load(Ordering::Acquire);
                                 let (outcome, slice_count, wire_with_fec_bytes, frame_deferred) =
                                     send_encoded_frame_pinned_counted(
                                         &media_session,
                                         &ef,
                                         max_dgram,
                                         fec_group,
+                                        strided_fec,
                                         (abr_kbps > 0).then_some(abr_kbps),
                                         audio.as_ref(),
                                     )

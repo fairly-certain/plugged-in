@@ -74,8 +74,8 @@ pub use types::{
 pub use wire::{
     CURSOR_DATAGRAM_LEGACY_LEN, CURSOR_DATAGRAM_LEN, CURSOR_DATAGRAM_MAGIC,
     CURSOR_FLAG_EMBEDDED_IN_VIDEO, CURSOR_FLAG_EXTENDED_META, CURSOR_FLAG_VISIBLE, CursorDatagram,
-    CursorDatagramFilter, FLAG_HAS_EXT_META, FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT,
-    FLAG_KEYFRAME, FrameReassembler, ReassemblerDrop, ReassemblerDropReason, ReassemblerStats,
-    SliceConfig, VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC, VideoSliceHeader, slice_encoded_frame,
-    slice_encoded_frame_cb, slice_encoded_frame_cb_with_ext,
+    CursorDatagramFilter, DEFAULT_REORDER_GRACE_US, FLAG_FEC_STRIDED, FLAG_HAS_EXT_META,
+    FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT, FLAG_KEYFRAME, FrameReassembler, ReassemblerDrop,
+    ReassemblerDropReason, ReassemblerStats, SliceConfig, VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC,
+    VideoSliceHeader, slice_encoded_frame, slice_encoded_frame_cb, slice_encoded_frame_cb_with_ext,
 };

@@ -21,11 +21,29 @@ pub(crate) const MIN_EFFECTIVE_MAX_DGRAM: usize = VIDEO_SLICE_HDR_LEN + 64 + 16;
 
 /// Shared whole-frame budget for P-frames so stale inter-frames shed promptly under congestion.
 const SLICE_BACKPRESSURE_WAIT: Duration = Duration::from_millis(50);
+/// Extended P-frame budget on Near-3G links (`target_bitrate_kbps < 2_000`) to avoid false shedding.
+const LOW_BITRATE_PFRAME_BACKPRESSURE_WAIT: Duration = Duration::from_millis(100);
 /// Upper bound for keyframe (IDR) whole-frame send budget so large 4K / high-entropy IDRs finish
 /// draining over WAN instead of aborting at 50 ms and triggering an IDR death spiral.
 const KEYFRAME_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_millis(250);
-/// Minimum assumed link rate (5 Mbps) when computing adaptive keyframe send budgets.
-const KEYFRAME_BUDGET_MIN_BPS: u128 = 5_000_000;
+/// Extended keyframe ceiling on Near-3G links (`target_bitrate_kbps < 2_000`).
+const LOW_BITRATE_KEYFRAME_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_millis(450);
+/// Bitrate threshold below which Near-3G extended backpressure budgets and low-overhead FEC apply.
+const LOW_BITRATE_THRESHOLD_KBPS: u32 = 2_000;
+/// Bitrate threshold below which mid-tier 2-group FEC applies instead of 4-group WAN FEC.
+const MID_BITRATE_THRESHOLD_KBPS: u32 = 4_000;
+/// Minimum assumed link rate (750 kbps) when computing adaptive keyframe send budgets.
+const KEYFRAME_BUDGET_MIN_BPS: u128 = 750_000;
+/// Timer-aligned burst pacing quantum matching Tokio's 1 ms timer wheel granularity.
+const TX_PACING_QUANTUM: Duration = Duration::from_millis(1);
+/// Minimum slices per 1 ms WAN TX burst.
+const TX_PACING_MIN_BURST_SLICES: usize = 4;
+/// Maximum slices per 1 ms WAN TX burst.
+const TX_PACING_MAX_BURST_SLICES: usize = 16;
+/// Total TX pacing cap for a single P-frame.
+const TX_PACING_MAX_PFRAME: Duration = Duration::from_millis(4);
+/// Total TX pacing cap for a single keyframe (IDR).
+const TX_PACING_MAX_KEYFRAME: Duration = Duration::from_millis(10);
 /// Headroom kept free in the QUIC datagram send buffer before handing over another slice
 /// (~1 MTU margin; avoids stalling tight buffers prematurely while slices actively drain).
 const SEND_BUFFER_HEADROOM: usize = 1536;
@@ -37,17 +55,29 @@ const DEFERRED_PARITY_FLUSH_BUDGET: Duration = Duration::from_millis(4);
 
 /// Compute the whole-frame send budget for `frame`.
 ///
-/// - P-frames always keep the tight 50 ms budget so stale inter-frames shed promptly.
+/// - P-frames keep the tight 50 ms budget on normal links, or 100 ms on Near-3G links
+///   (`target_bitrate_kbps < 2_000`).
 /// - Keyframes receive an adaptive extended budget
-///   `clamp(2 * wire_bytes * 8 / max(target_bitrate_kbps * 1000, 5_000_000), 50 ms, 250 ms)`,
-///   or the 250 ms ceiling when `target_bitrate_kbps` is `None`.
+///   `clamp(2 * wire_bytes * 8 / max(target_bitrate_kbps * 1000, 750_000), 50 ms, max_wait)`
+///   where `max_wait` is `250 ms` normally or `450 ms` when `target_bitrate_kbps < 2_000`
+///   (or the `250 ms` ceiling when `target_bitrate_kbps` is `None`).
 #[must_use]
 pub fn frame_send_budget(frame: &EncodedFrame, target_bitrate_kbps: Option<u32>) -> Duration {
+    let low_bitrate = target_bitrate_kbps.is_some_and(|kbps| kbps < LOW_BITRATE_THRESHOLD_KBPS);
     if !frame.is_keyframe {
-        return SLICE_BACKPRESSURE_WAIT;
+        return if low_bitrate {
+            LOW_BITRATE_PFRAME_BACKPRESSURE_WAIT
+        } else {
+            SLICE_BACKPRESSURE_WAIT
+        };
     }
     let Some(kbps) = target_bitrate_kbps else {
         return KEYFRAME_BACKPRESSURE_MAX_WAIT;
+    };
+    let max_wait = if low_bitrate {
+        LOW_BITRATE_KEYFRAME_BACKPRESSURE_MAX_WAIT
+    } else {
+        KEYFRAME_BACKPRESSURE_MAX_WAIT
     };
     let param_bytes = frame
         .param_sets
@@ -57,7 +87,91 @@ pub fn frame_send_budget(frame: &EncodedFrame, target_bitrate_kbps: Option<u32>)
     let bps = (u128::from(kbps) * 1_000).max(KEYFRAME_BUDGET_MIN_BPS);
     let budget_us = (2 * wire_bytes * 8 * 1_000_000) / bps;
     let budget = Duration::from_micros(u64::try_from(budget_us).unwrap_or(u64::MAX));
-    budget.clamp(SLICE_BACKPRESSURE_WAIT, KEYFRAME_BACKPRESSURE_MAX_WAIT)
+    budget.clamp(SLICE_BACKPRESSURE_WAIT, max_wait)
+}
+
+/// Compute a budget-aware [`SliceConfig`] so proactive XOR FEC stays within Near-3G link
+/// capacity while preserving 4-packet burst immunity on larger high-bitrate WAN frames.
+#[must_use]
+pub(crate) fn compute_slice_config(
+    fec_group_size: usize,
+    est_data_slices: usize,
+    is_keyframe: bool,
+    strided_fec: bool,
+    target_bitrate_kbps: Option<u32>,
+) -> SliceConfig {
+    if fec_group_size == 0 {
+        return SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+    }
+    let (eff_fec_group, min_parity_groups) =
+        if target_bitrate_kbps.is_some_and(|k| k < LOW_BITRATE_THRESHOLD_KBPS) {
+            let mut g = fec_group_size.max(4);
+            if est_data_slices <= 6 {
+                g = g.max(est_data_slices);
+            }
+            (g, 1)
+        } else if est_data_slices < 16
+            || target_bitrate_kbps.is_some_and(|k| k < MID_BITRATE_THRESHOLD_KBPS)
+        {
+            (fec_group_size, 2)
+        } else {
+            let g = if is_keyframe || est_data_slices > 32 {
+                fec_group_size.min(8)
+            } else {
+                fec_group_size
+            };
+            (g, 4)
+        };
+    SliceConfig {
+        fec_group_size: eff_fec_group,
+        min_parity_groups,
+        interleave: !strided_fec,
+        strided_fec,
+    }
+}
+
+/// Compute `(burst_slices, max_total_delay)` for 1 ms timer-aligned WAN TX burst pacing.
+///
+/// Returns `None` on LAN (`max_dgram > TAILSCALE_SAFE_MAX_DGRAM`) or small frames
+/// (`total_slices <= burst_slices`) so LAN and small frames incur zero pacing delay.
+#[must_use]
+pub(crate) fn compute_tx_pacing_plan(
+    max_dgram: usize,
+    total_slices: usize,
+    is_keyframe: bool,
+    target_bitrate_kbps: Option<u32>,
+) -> Option<(usize, Duration)> {
+    if max_dgram > TAILSCALE_SAFE_MAX_DGRAM {
+        return None;
+    }
+    let clamped_dgram = max_dgram
+        .saturating_sub(16)
+        .max(VIDEO_SLICE_HDR_LEN + 64);
+    let pacing_bps = u64::from(target_bitrate_kbps.unwrap_or(25_000)).max(25_000) * 1_500;
+    let base_burst = usize::try_from((pacing_bps / 8) / (clamped_dgram as u64 * 1_000))
+        .unwrap_or(TX_PACING_MAX_BURST_SLICES)
+        .clamp(TX_PACING_MIN_BURST_SLICES, TX_PACING_MAX_BURST_SLICES);
+    if total_slices <= base_burst {
+        return None;
+    }
+    let max_total = if is_keyframe {
+        TX_PACING_MAX_KEYFRAME
+    } else {
+        TX_PACING_MAX_PFRAME
+    };
+    // Size bursts so nominal pacing gaps stay within `max_total` without needing a wall-clock
+    // cutoff that would dump remaining slices back-to-back after an OS timer oversleep.
+    let max_gaps = usize::try_from(max_total.as_millis() / TX_PACING_QUANTUM.as_millis().max(1))
+        .unwrap_or(4)
+        .max(1);
+    let burst_slices = base_burst.max(total_slices.div_ceil(max_gaps + 1));
+    if total_slices <= burst_slices {
+        return None;
+    }
+    Some((burst_slices, max_total))
 }
 
 /// Why a frame could not be fully sent.
@@ -175,13 +289,15 @@ pub(crate) async fn send_encoded_frame_sliced<S: TransportSession>(
 /// Slice `frame` against `max_dgram` (+ interleaved XOR FEC when `fec_group_size > 0`) and send
 /// every non-deferred slice over `session` with a keyframe-aware send budget.
 ///
-/// - When `fec_group_size > 0`, enables `SliceConfig { min_parity_groups: 2, interleave: true }`
-///   so multi-slice frames survive 2-packet Wi-Fi burst losses without extra overhead on clean LAN
-///   (`fec_group_size == 0`).
+/// - When `fec_group_size > 0`, chooses a budget-aware `min_parity_groups` (1 on Near-3G
+///   `< 2 Mbps`, 2 on small frames `< 16` slices or `2–4 Mbps`, 4 on larger `>= 4 Mbps` frames
+///   with `fec_group_size <= 8` on keyframes or `> 32` slices), using `strided_fec: true` for
+///   `SFEC`-capable peers or `interleave: true` fallback for legacy peers.
 /// - For 1- and 2-slice non-keyframe frames with FEC enabled, collects parity datagrams in
 ///   [`SlicedSendReport::deferred_parity`] for delayed transmission via [`flush_deferred_parity`].
 /// - Any send error immediately aborts the remaining slices of this frame, both inside the
 ///   slicer callback and in the backpressured `pending` drain loop.
+#[cfg(test)]
 pub async fn send_encoded_frame_sliced_with_bitrate<S: TransportSession>(
     session: &S,
     frame: &EncodedFrame,
@@ -196,6 +312,7 @@ pub async fn send_encoded_frame_sliced_with_bitrate<S: TransportSession>(
         max_dgram,
         fec_group_size,
         include_ext_meta,
+        false,
         target_bitrate_kbps,
         None,
     )
@@ -204,33 +321,49 @@ pub async fn send_encoded_frame_sliced_with_bitrate<S: TransportSession>(
 
 /// Keep the existing video headroom available to short audio packets.
 /// Service the same bounded queue while slicing and waiting on QUIC.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_scheduled<S: TransportSession>(
     session: &S,
     frame: &EncodedFrame,
     max_dgram: usize,
     fec_group_size: usize,
     include_ext_meta: bool,
+    strided_fec: bool,
     target_bitrate_kbps: Option<u32>,
     audio: Option<&crate::audio::AudioGrant>,
 ) -> Result<SlicedSendReport, FrameSendError> {
     let frame_deadline = Instant::now() + frame_send_budget(frame, target_bitrate_kbps);
-    let slice_cfg = if fec_group_size > 0 {
-        SliceConfig {
-            fec_group_size,
-            min_parity_groups: 2,
-            interleave: true,
-        }
+    let clamped_dgram = max_dgram
+        .saturating_sub(16)
+        .max(VIDEO_SLICE_HDR_LEN + 64);
+    let max_payload = clamped_dgram - VIDEO_SLICE_HDR_LEN;
+    let param_bytes = frame
+        .param_sets
+        .as_ref()
+        .map_or(0, |ps| ps.vps.len() + ps.sps.len() + ps.pps.len() + 6);
+    let ext_bytes = if include_ext_meta && frame.has_ext_meta() {
+        plugged_in_media::EXT_META_WIRE_LEN
     } else {
-        SliceConfig {
-            fec_group_size: 0,
-            ..SliceConfig::default()
-        }
+        0
     };
+    let est_data_slices = (ext_bytes + param_bytes + frame.hvcc_payload.len())
+        .div_ceil(max_payload)
+        .max(1);
+    let slice_cfg = compute_slice_config(
+        fec_group_size,
+        est_data_slices,
+        frame.is_keyframe,
+        strided_fec,
+        target_bitrate_kbps,
+    );
     let mut pending = Vec::new();
     let mut deferred_parity = Vec::new();
     let mut aborted: Option<FrameSendError> = None;
     let mut slice_count: u16 = 0;
     let mut wire_with_fec_bytes: u32 = 0;
+    let mut sent_in_cb: usize = 0;
+    let mut pacing_plan: Option<(usize, Duration)> = None;
+    let mut checked_pacing = false;
     slice_encoded_frame_cb_with_ext(frame, max_dgram, slice_cfg, include_ext_meta, |slice| {
         if aborted.is_some() {
             return;
@@ -238,6 +371,20 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
         if Instant::now() >= frame_deadline {
             aborted = Some(FrameSendError::Backpressure);
             return;
+        }
+        if !checked_pacing {
+            checked_pacing = true;
+            if max_dgram <= TAILSCALE_SAFE_MAX_DGRAM
+                && let Some(hdr) = VideoSliceHeader::decode(&slice)
+            {
+                let total_slices = usize::from(hdr.data_slices) + usize::from(hdr.fec_slices);
+                pacing_plan = compute_tx_pacing_plan(
+                    max_dgram,
+                    total_slices,
+                    frame.is_keyframe,
+                    target_bitrate_kbps,
+                );
+            }
         }
         slice_count = slice_count.saturating_add(1);
         wire_with_fec_bytes =
@@ -254,11 +401,17 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
         if let Some(grant) = audio {
             grant.drain(session);
         }
-        if pending.is_empty()
+        // When 1 ms timer-aligned WAN TX pacing is active, transmit at most the initial burst
+        // inline and pace the remaining bursts in the async loop below.
+        let allow_inline = pacing_plan.is_none_or(|(burst_slices, _)| sent_in_cb < burst_slices);
+        if allow_inline
+            && pending.is_empty()
             && session.datagram_send_buffer_space() >= slice.len() + SEND_BUFFER_HEADROOM
         {
             if let Err(e) = session.send_raw_datagram(slice) {
                 aborted = Some(classify_send_error(session, &e));
+            } else {
+                sent_in_cb += 1;
             }
         } else {
             pending.push(slice);
@@ -267,7 +420,22 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
     if let Some(err) = aborted {
         return Err(err);
     }
-    for slice in pending {
+    for (sent_total, slice) in (sent_in_cb..).zip(pending) {
+        if let Some((burst_slices, _)) = pacing_plan
+            && sent_total > 0
+            && sent_total.is_multiple_of(burst_slices)
+        {
+            if let Some(grant) = audio {
+                grant.drain(session);
+            }
+            let now = Instant::now();
+            if now < frame_deadline {
+                let sleep_dur = TX_PACING_QUANTUM.min(frame_deadline.saturating_duration_since(now));
+                if !sleep_dur.is_zero() {
+                    tokio::time::sleep(sleep_dur).await;
+                }
+            }
+        }
         wait_for_slice_space(session, slice.len(), frame_deadline, audio).await?;
         if let Err(e) = session.send_raw_datagram(slice) {
             return Err(classify_send_error(session, &e));
@@ -612,5 +780,292 @@ mod tests {
             started.elapsed()
         );
         unblock_p.await.unwrap();
+    }
+
+    #[test]
+    fn near_3g_budgets_and_wan_micro_pacing_bounds() {
+        let p_frame = test_frame(1, 12 * 1024, false);
+        let idr_40kb = test_frame(2, 40 * 1024, true);
+
+        // Near-3G (< 2 Mbps): P-frame gets 100 ms, IDR scales down to 750 kbps up to 450 ms.
+        assert_eq!(
+            frame_send_budget(&p_frame, Some(1_000)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            frame_send_budget(&p_frame, Some(2_000)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            frame_send_budget(&idr_40kb, Some(1_000)),
+            Duration::from_millis(450)
+        );
+        let idr_20kb_750 = frame_send_budget(&test_frame(3, 20 * 1024, true), Some(750));
+        assert!(
+            idr_20kb_750 >= Duration::from_millis(430)
+                && idr_20kb_750 <= Duration::from_millis(450),
+            "20 KB IDR at 750 kbps should be ~437 ms, got {idr_20kb_750:?}"
+        );
+
+        // Timer-aligned burst pacing: zero delay on LAN (> TAILSCALE_SAFE_MAX_DGRAM) or <= burst_slices.
+        assert!(compute_tx_pacing_plan(1452, 40, false, Some(10_000)).is_none());
+        assert!(compute_tx_pacing_plan(1200, 40, true, Some(10_000)).is_none());
+        assert!(
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 4, false, Some(10_000)).is_none()
+        );
+
+        // WAN > burst_slices: 4 slices/ms at <= 35 Mbps, scaling up to 16 slices/ms at high rates,
+        // with total pacing capped at <= 4 ms (P) / <= 10 ms (I).
+        let (burst_p, cap_p) =
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 20, false, Some(10_000))
+                .expect("WAN 20-slice P-frame paces");
+        assert_eq!(burst_p, 4);
+        assert_eq!(cap_p, Duration::from_millis(4));
+
+        let (burst_mid, cap_mid) =
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 64, false, Some(60_000))
+                .expect("WAN 64-slice 60 Mbps P-frame paces");
+        assert!(
+            burst_mid > 4 && burst_mid < 16,
+            "60 Mbps should scale burst size smoothly, got {burst_mid}"
+        );
+        assert_eq!(cap_mid, Duration::from_millis(4));
+
+        let (burst_hi, cap_i) =
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 120, true, Some(150_000))
+                .expect("WAN 120-slice IDR paces");
+        assert_eq!(burst_hi, 16);
+        assert_eq!(cap_i, Duration::from_millis(10));
+    }
+
+    #[tokio::test]
+    async fn near_3g_fec_stays_under_link_capacity_at_750kbps_20fps() {
+        for strided_fec in [false, true] {
+            let (tx, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 80);
+            let mut total_wire_bytes: u64 = 0;
+            for frame_id in 1..=20u32 {
+                let frame = test_frame(frame_id, 4_688, false);
+                let rep = send_scheduled(
+                    &tx,
+                    &frame,
+                    TAILSCALE_SAFE_MAX_DGRAM,
+                    4,
+                    false,
+                    strided_fec,
+                    Some(750),
+                    None,
+                )
+                .await
+                .expect("Near-3G 750 kbps P-frame sends");
+                assert_eq!(
+                    rep.slice_count, 6,
+                    "5-slice 3G frame must emit exactly 1 parity slice (strided={strided_fec})"
+                );
+                total_wire_bytes += u64::from(rep.wire_with_fec_bytes);
+            }
+            // 20 frames = 1 second at 20 fps; actual wire throughput must stay < 1.15 Mbps
+            // (strictly below the 1.2 Mbps Near-3G link bottleneck).
+            let wire_bps = total_wire_bytes * 8;
+            assert!(
+                wire_bps < 1_150_000,
+                "Near-3G 750 kbps @ 20 fps wire rate with FEC must stay < 1.15 Mbps, got {wire_bps} bps (strided={strided_fec})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wan_timer_aligned_burst_pacing_spaces_20_slice_frame() {
+        use plugged_in_protocol::{ControlMessage, InputEvent, NetworkPath};
+        use plugged_in_transport::{BulkTransferStats, PerPathBulkYielder, TransportStats};
+        use std::net::SocketAddr;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct RecordingSession {
+            inner: SimSession,
+            send_times: Arc<Mutex<Vec<Instant>>>,
+            oversleep_on_slice: Option<(usize, Duration)>,
+        }
+
+        impl TransportSession for RecordingSession {
+            fn remote_addr(&self) -> SocketAddr {
+                self.inner.remote_addr()
+            }
+            fn rtt(&self) -> Duration {
+                self.inner.rtt()
+            }
+            fn max_datagram_size(&self) -> Option<usize> {
+                Some(TAILSCALE_SAFE_MAX_DGRAM)
+            }
+            fn datagram_send_buffer_space(&self) -> usize {
+                self.inner.datagram_send_buffer_space()
+            }
+            fn stats(&self) -> TransportStats {
+                self.inner.stats()
+            }
+            fn network_path(&self) -> NetworkPath {
+                self.inner.network_path()
+            }
+            fn send_raw_datagram(&self, payload: Bytes) -> Result<(), TransportError> {
+                let idx = {
+                    let mut times = self.send_times.lock().unwrap();
+                    let idx = times.len();
+                    times.push(Instant::now());
+                    idx
+                };
+                let res = self.inner.send_raw_datagram(payload);
+                if let Some((target_idx, delay)) = self.oversleep_on_slice
+                    && idx == target_idx
+                {
+                    std::thread::sleep(delay);
+                }
+                res
+            }
+            fn recv_raw_datagram(
+                &self,
+            ) -> impl std::future::Future<Output = Result<Bytes, TransportError>> + Send {
+                self.inner.recv_raw_datagram()
+            }
+            fn send_input_datagram(&self, event: &InputEvent) -> Result<(), TransportError> {
+                self.inner.send_input_datagram(event)
+            }
+            fn recv_input_datagram(
+                &self,
+            ) -> impl std::future::Future<Output = Result<InputEvent, TransportError>> + Send {
+                self.inner.recv_input_datagram()
+            }
+            fn send_control<'a>(
+                &'a self,
+                msg: &'a ControlMessage,
+            ) -> impl std::future::Future<Output = Result<(), TransportError>> + Send + 'a {
+                self.inner.send_control(msg)
+            }
+            fn recv_control(
+                &self,
+            ) -> impl std::future::Future<Output = Result<ControlMessage, TransportError>> + Send
+            {
+                self.inner.recv_control()
+            }
+            fn send_clipboard_bulk<'a>(
+                &'a self,
+                offer_id: u64,
+                mime_type: &'a str,
+                data: &'a [u8],
+            ) -> impl std::future::Future<Output = Result<(), TransportError>> + Send + 'a {
+                self.inner.send_clipboard_bulk(offer_id, mime_type, data)
+            }
+            fn send_clipboard_bulk_paced<'a>(
+                &'a self,
+                offer_id: u64,
+                mime_type: &'a str,
+                data: &'a [u8],
+                yielder: &'a mut PerPathBulkYielder,
+            ) -> impl std::future::Future<
+                Output = Result<BulkTransferStats, TransportError>,
+            > + Send
+                   + 'a {
+                self.inner
+                    .send_clipboard_bulk_paced(offer_id, mime_type, data, yielder)
+            }
+            fn recv_clipboard_bulk(
+                &self,
+            ) -> impl std::future::Future<Output = Result<(u64, String, Vec<u8>), TransportError>> + Send
+            {
+                self.inner.recv_clipboard_bulk()
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+            fn closed(&self) -> impl std::future::Future<Output = ()> + Send {
+                self.inner.closed()
+            }
+            fn is_closed(&self) -> bool {
+                self.inner.is_closed()
+            }
+        }
+
+        for (label, oversleep_on_slice) in [
+            ("normal", None),
+            ("with_5ms_oversleep", Some((3usize, Duration::from_millis(5)))),
+        ] {
+            let (tx_inner, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 81);
+            let send_times = Arc::new(Mutex::new(Vec::new()));
+            let rec = RecordingSession {
+                inner: tx_inner,
+                send_times: Arc::clone(&send_times),
+                oversleep_on_slice,
+            };
+            let max_payload = (TAILSCALE_SAFE_MAX_DGRAM - 16) - VIDEO_SLICE_HDR_LEN;
+            let frame_20_slices = test_frame(1, 20 * max_payload, false);
+
+            let started = Instant::now();
+            let rep = send_scheduled(
+                &rec,
+                &frame_20_slices,
+                TAILSCALE_SAFE_MAX_DGRAM,
+                0,
+                false,
+                false,
+                Some(10_000),
+                None,
+            )
+            .await
+            .expect("20-slice WAN P-frame sends");
+            let total_elapsed = started.elapsed();
+
+            let times = send_times.lock().unwrap();
+            assert_eq!(rep.slice_count, 20);
+            assert_eq!(times.len(), 20);
+
+            // Every burst boundary (4, 8, 12, 16) must enforce >= 1 ms spacing even after an
+            // earlier timer oversleep exceeds the nominal 4 ms spread.
+            for boundary in [4usize, 8, 12, 16] {
+                let gap = times[boundary].saturating_duration_since(times[boundary - 1]);
+                assert!(
+                    gap >= TX_PACING_QUANTUM,
+                    "{label}: burst boundary {boundary} must space by >= 1 ms without catch-up clumping, got {gap:?}"
+                );
+            }
+            assert!(
+                total_elapsed < Duration::from_millis(45),
+                "{label}: 20-slice WAN P-frame must remain bounded, elapsed {total_elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn strided_and_legacy_min_four_groups_and_large_frame_cap() {
+        let (tx, rx) = SimSession::pair(NetProfile::LAN_CLEAN, 79);
+        // 40-slice frame (> 32 slices) with fec_group_size=16 must cap effective group <= 8.
+        let big_p = test_frame(1, 45_000, false);
+        let rep = send_scheduled(
+            &tx,
+            &big_p,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            16,
+            false,
+            true,
+            Some(20_000),
+            None,
+        )
+        .await
+        .expect("strided big frame sends");
+        let first = tokio::time::timeout(Duration::from_millis(50), rx.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let h = VideoSliceHeader::decode(&first).unwrap();
+        assert_ne!(h.flags & plugged_in_media::FLAG_FEC_STRIDED, 0);
+        assert!(h.data_slices > 32);
+        assert!(
+            usize::from(h.fec_slices) >= usize::from(h.data_slices).div_ceil(8),
+            "large WAN frame (>32 slices) must cap fec_group_size <= 8: data={} fec={}",
+            h.data_slices,
+            h.fec_slices
+        );
+        assert_eq!(
+            usize::from(rep.slice_count),
+            usize::from(h.data_slices) + usize::from(h.fec_slices)
+        );
     }
 }

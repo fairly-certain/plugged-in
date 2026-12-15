@@ -25,11 +25,58 @@ use crate::runtime::{
     RebindSources, emit_rebind_trace, network_path_code, rebind_endpoints, rebind_notice,
 };
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
-use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs};
+use crate::viewer_decode::{
+    PendingViewerFrameMeta, drain_decoder_outputs, drain_decoder_outputs_core,
+};
 use crate::{
-    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_SYNC, MAGIC_VCFG, MAX_HOLD_US,
+    MAGIC_CLKP, MAGIC_CLKR, MAGIC_EXTM, MAGIC_SFEC, MAGIC_SYNC, MAGIC_VCFG, MAX_HOLD_US,
     PROMPT_VACK_MIN_INTERVAL_US, encode_vack_datagram, ephemeral_bind_for, telemetry,
 };
+
+/// Guards a drained reorder batch against submitting dependent non-keyframes after an
+/// earlier frame in the same batch triggered a decode error or decode-queue overflow.
+///
+/// Only an independent keyframe (`is_keyframe == true`) clears the failure latch within
+/// the same batch.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchDecodeGuard {
+    failed: bool,
+}
+
+impl BatchDecodeGuard {
+    /// Returns `true` if the frame may be submitted; returns `false` if a prior frame in
+    /// this batch failed/overflowed and this frame is a dependent non-keyframe.
+    /// An independent keyframe clears the failure latch and is always admitted.
+    #[inline]
+    pub(crate) fn admit(&mut self, is_keyframe: bool) -> bool {
+        if self.failed {
+            if is_keyframe {
+                self.failed = false;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    }
+
+    /// Latch decode failure / queue overflow for remaining non-keyframes in this batch.
+    #[inline]
+    pub(crate) fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+}
+
+// A media loss may suppress the entire frame, leaving no decoder notification.
+// Only the rising edge bypasses pacing. Subsequent packets alone never retry.
+fn vack_interval_us(was_waiting: bool, waiting: bool, scheduled: Option<u64>) -> Option<u64> {
+    if waiting && !was_waiting {
+        Some(0)
+    } else {
+        scheduled
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_send_vack<S: plugged_in_transport::TransportSession>(
@@ -154,6 +201,10 @@ pub(crate) async fn run_receiver_loop(
     shutdown_notify: Arc<tokio::sync::Notify>,
     rebind_sources: RebindSources,
 ) {
+    // Pre-warm platform hardware decoder services (e.g. macOS `VTDecoderXPCService`) in
+    // parallel with socket setup and QUIC handshake so Frame #1 avoids cold decoder init spikes.
+    plugged_in_media::prewarm_platform_decoder_async();
+
     // ~75 ms debounced wake / network-change rebind of both viewer endpoints (`W3-03`).
     let mut rebind = rebind_sources.coordinator();
     let (ctrl_peer, media_peer, disconnect_label_addr) =
@@ -287,9 +338,11 @@ pub(crate) async fn run_receiver_loop(
 
         let remote_addr = media_session.remote_addr();
         host.on_peer_connected(remote_addr);
-        // Announce extended metadata support immediately on connect so modern hosts opt into
-        // 32-byte `FLAG_HAS_EXT_META` while legacy pinned desktop viewers stay 100% compatible.
+        // Announce extended metadata and strided FEC support immediately on connect so modern
+        // hosts opt into 32-byte `FLAG_HAS_EXT_META` and `FLAG_FEC_STRIDED` while legacy peers
+        // stay 100% compatible.
         let _ = ctrl_session.send_raw_datagram(Bytes::from_static(&MAGIC_EXTM));
+        let _ = ctrl_session.send_raw_datagram(Bytes::from_static(&MAGIC_SFEC));
         spawn_transport_probe(
             Arc::clone(&peer_directory),
             Arc::clone(&host),
@@ -368,7 +421,7 @@ pub(crate) async fn run_receiver_loop(
             }
         });
 
-        let mut reassembler = FrameReassembler::new(6);
+        let mut reassembler = FrameReassembler::new(6).with_reorder_grace_us(4_000);
         let dec_notify = Arc::new(tokio::sync::Notify::new());
         let mut decoder: Option<Box<dyn VideoDecoder>> = None;
         let mut decoder_dims: Option<(u32, u32)> = None;
@@ -406,6 +459,12 @@ pub(crate) async fn run_receiver_loop(
             if let Some(reason) = viewer_decoder_failure(decoder.as_deref()) {
                 break Some(reason);
             }
+            let was_waiting = reassembler.needs_keyframe();
+            let mut scheduled_vack: Option<u64> = None;
+            let mut ready_frames = Vec::new();
+            let grace_wait = reassembler
+                .next_grace_deadline_us()
+                .map(|deadline_us| Duration::from_micros(deadline_us.saturating_sub(now_monotonic_us())));
             tokio::select! {
                 _ = shutdown_notify.notified() => {
                     send_redundant_release_all(&ctrl_for_input);
@@ -439,6 +498,7 @@ pub(crate) async fn run_receiver_loop(
                 Some(()) = force_kf_rx.recv() => {
                     manual_keyframe_req = true;
                     reassembler.mark_decode_error();
+                    scheduled_vack = Some(0);
                 }
                 Some((presented_id, present_ts_us)) = presented_rx.recv() => {
                     if presented_id > last_presented_frame {
@@ -467,26 +527,11 @@ pub(crate) async fn run_receiver_loop(
                 _ = ack_tick.tick() => {
                     // 50 ms idle fallback timer: fires immediately if keyframe recovery is needed
                     // or whenever no prompt per-frame VACK has been sent in the last ~45 ms.
-                    let min_interval = if reassembler.needs_keyframe() || manual_keyframe_req {
+                    scheduled_vack = Some(if reassembler.needs_keyframe() || manual_keyframe_req {
                         0
                     } else {
                         45_000
-                    };
-                    let _ = maybe_send_vack(
-                        &ctrl_for_ack,
-                        &reassembler,
-                        active_stream_gen.load(Ordering::Acquire),
-                        &mut manual_keyframe_req,
-                        &mut ack_seq,
-                        &mut last_vack_sent_us,
-                        last_decoded_frame,
-                        last_presented_frame,
-                        last_probe_ts_us,
-                        last_probe_rx_us,
-                        win_bytes,
-                        last_hud,
-                        min_interval,
-                    );
+                    });
                 }
                 ev = rebind.next_rebind() => {
                     // Port-preserving rebind of both legs, then an immediate `CLKP` so the
@@ -607,21 +652,33 @@ pub(crate) async fn run_receiver_loop(
                             &mut prev_host_capture_us,
                         )
                     {
-                        let _ = maybe_send_vack(
-                            &ctrl_for_ack,
-                            &reassembler,
-                            active_stream_gen.load(Ordering::Acquire),
-                            &mut manual_keyframe_req,
-                            &mut ack_seq,
-                            &mut last_vack_sent_us,
-                            last_decoded_frame,
-                            last_presented_frame,
-                            last_probe_ts_us,
-                            last_probe_rx_us,
-                            win_bytes,
-                            last_hud,
-                            PROMPT_VACK_MIN_INTERVAL_US,
-                        );
+                        scheduled_vack = Some(PROMPT_VACK_MIN_INTERVAL_US);
+                    }
+                }
+                () = async {
+                    match grace_wait {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if grace_wait.is_some() => {
+                    loop {
+                        match reassembler.poll_ready() {
+                            Ok(Some(ef)) => ready_frames.push(ef),
+                            Ok(None) => break,
+                            Err(e) => {
+                                let msg = e.to_string();
+                                host.on_drop_event("wire_reasm_incomplete", 0, None, &msg);
+                                telemetry.record_drop(
+                                    Some(&mut viewer_flight_prod),
+                                    telemetry::TraceRole::Viewer,
+                                    "wire_reasm_incomplete",
+                                    0,
+                                    None,
+                                    &msg,
+                                );
+                                break;
+                            }
+                        }
                     }
                 }
                 res = media_session.recv_raw_datagram() => {
@@ -643,36 +700,14 @@ pub(crate) async fn run_receiver_loop(
                         continue;
                     }
                     win_bytes += dgram.len() as u64;
-                    let reasm_res = reassembler.push_datagram_bytes(dgram);
-                    for drop_rec in reassembler.drain_drops() {
-                        let (stage, detail) = match drop_rec.reason {
-                            ReassemblerDropReason::IncompleteEvicted => (
-                                "wire_reasm_incomplete",
-                                "incomplete frame evicted by reassembler",
-                            ),
-                            ReassemblerDropReason::WholeFrameLost => (
-                                "wire_whole_frame_lost",
-                                "all slices of intervening frame lost on wire",
-                            ),
-                            ReassemblerDropReason::SuppressedAwaitingKeyframe => (
-                                "viewer_keyframe_wait_suppressed",
-                                "dependent P-frame suppressed while awaiting recovery IDR",
-                            ),
-                        };
-                        host.on_drop_event(stage, 0, Some(drop_rec.frame_id), detail);
-                        telemetry.record_drop(
-                            Some(&mut viewer_flight_prod),
-                            telemetry::TraceRole::Viewer,
-                            stage,
-                            0,
-                            Some(drop_rec.frame_id),
-                            detail,
-                        );
-                        pending_meta.remove(&drop_rec.frame_id);
-                    }
-                    let encoded = match reasm_res {
-                        Ok(Some(ef)) => ef,
-                        Ok(None) => continue,
+                    match reassembler.push_datagram_bytes(dgram) {
+                        Ok(Some(ef)) => {
+                            ready_frames.push(ef);
+                            while let Ok(Some(next_ef)) = reassembler.poll_ready() {
+                                ready_frames.push(next_ef);
+                            }
+                        }
+                        Ok(None) => {}
                         Err(e) => {
                             let msg = e.to_string();
                             host.on_drop_event("wire_reasm_incomplete", 0, None, &msg);
@@ -684,147 +719,210 @@ pub(crate) async fn run_receiver_loop(
                                 None,
                                 &msg,
                             );
-                            continue;
-                        }
-                    };
-
-                    let reasm_us = now_monotonic_us();
-                    // Echo dedicated send-time probe when present so encode/queue jitter never
-                    // pollutes ABR RTT estimates (falling back to `capture_ts_us` for legacy hosts).
-                    last_probe_ts_us = if encoded.send_ts_us > 0 {
-                        encoded.send_ts_us
-                    } else {
-                        encoded.capture_ts_us
-                    };
-                    last_probe_rx_us = reasm_us;
-                    host.on_frame_meta(
-                        encoded.frame_id,
-                        encoded.capture_seq,
-                        encoded.source_pts_us,
-                        encoded.last_injected_input_seq,
-                    );
-
-                    let dims = (encoded.width.max(16), encoded.height.max(16));
-                    if decoder.is_none() || decoder_dims != Some(dims) {
-                        let cb = Arc::clone(&dec_notify);
-                        match decoder_factory.create(
-                            dims.0,
-                            dims.1,
-                            PixelFormat::Nv12,
-                            crate::HEVC_DECODE_FALLBACK,
-                            Some(Arc::new(move || cb.notify_one())),
-                        ) {
-                            Ok(d) => {
-                                decoder = Some(d);
-                                decoder_dims = Some(dims);
-                            }
-                            Err(e) => {
-                                let msg = format!(
-                                    "Video decoder init failed ({}x{}): {e}",
-                                    dims.0, dims.1
-                                );
-                                host.on_drop_event(
-                                    "viewer_decode_err",
-                                    encoded.capture_seq,
-                                    Some(encoded.frame_id),
-                                    &msg,
-                                );
-                                telemetry.record_drop(
-                                    Some(&mut viewer_flight_prod),
-                                    telemetry::TraceRole::Viewer,
-                                    "viewer_decode_err",
-                                    encoded.capture_seq,
-                                    Some(encoded.frame_id),
-                                    &msg,
-                                );
-                                break Some(msg);
-                            }
-                        }
-                    }
-
-                    if let Some(ref mut dec) = decoder {
-                        let dec_submit_us = now_monotonic_us();
-                        if pending_meta.len() >= 128 {
-                            let min_keep = encoded.frame_id.saturating_sub(64);
-                            pending_meta.retain(|&fid, _| fid >= min_keep);
-                        }
-                        pending_meta.insert(
-                            encoded.frame_id,
-                            PendingViewerFrameMeta {
-                                last_injected_input_seq: encoded.last_injected_input_seq,
-                                host_capture_ts_us: if encoded.source_pts_us > 0 {
-                                    encoded.source_pts_us
-                                } else {
-                                    encoded.capture_ts_us
-                                },
-                                first_slice_rx_us: encoded.first_slice_rx_us,
-                                dec_submit_us,
-                                fec_recovered: encoded.fec_recovered,
-                                present_call_us: 0,
-                            },
-                        );
-                        match dec.submit(&encoded, reasm_us) {
-                            Ok(()) => {
-                                if drain_decoder_outputs(
-                                    dec.as_mut(),
-                                    host.as_ref(),
-                                    telemetry.as_ref(),
-                                    &mut viewer_flight_prod,
-                                    &mut anomaly_detector,
-                                    &mut pending_meta,
-                                    &ctrl_for_ack,
-                                    &mut reassembler,
-                                    &mut last_decoded_frame,
-                                    &mut last_presented_frame,
-                                    &mut frames_rendered,
-                                    &mut win_frames,
-                                    &mut last_dec_ms,
-                                    &mut last_gpu_ms,
-                                    &mut last_zero_copy,
-                                    &mut last_nv12_renderer,
-                                    &mut last_dims,
-                                    &mut prev_viewer_present_us,
-                                    &mut prev_host_capture_us,
-                                ) {
-                                    let _ = maybe_send_vack(
-                                        &ctrl_for_ack,
-                                        &reassembler,
-                                        active_stream_gen.load(Ordering::Acquire),
-                                        &mut manual_keyframe_req,
-                                        &mut ack_seq,
-                                        &mut last_vack_sent_us,
-                                        last_decoded_frame,
-                                        last_presented_frame,
-                                        last_probe_ts_us,
-                                        last_probe_rx_us,
-                                        win_bytes,
-                                        last_hud,
-                                        PROMPT_VACK_MIN_INTERVAL_US,
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                let msg = e.to_string();
-                                reassembler.mark_decode_error();
-                                pending_meta.remove(&encoded.frame_id);
-                                host.on_drop_event(
-                                    "viewer_decode_err",
-                                    encoded.capture_seq,
-                                    Some(encoded.frame_id),
-                                    &msg,
-                                );
-                                telemetry.record_drop(
-                                    Some(&mut viewer_flight_prod),
-                                    telemetry::TraceRole::Viewer,
-                                    "viewer_decode_err",
-                                    encoded.capture_seq,
-                                    Some(encoded.frame_id),
-                                    &msg,
-                                );
-                            }
                         }
                     }
                 }
+            }
+
+            for drop_rec in reassembler.drain_drops() {
+                let (stage, detail) = match drop_rec.reason {
+                    ReassemblerDropReason::IncompleteEvicted => (
+                        "wire_reasm_incomplete",
+                        "incomplete frame evicted by reassembler",
+                    ),
+                    ReassemblerDropReason::WholeFrameLost => (
+                        "wire_whole_frame_lost",
+                        "all slices of intervening frame lost on wire",
+                    ),
+                    ReassemblerDropReason::SuppressedAwaitingKeyframe => (
+                        "viewer_keyframe_wait_suppressed",
+                        "dependent P-frame suppressed while awaiting recovery IDR",
+                    ),
+                };
+                host.on_drop_event(stage, 0, Some(drop_rec.frame_id), detail);
+                telemetry.record_drop(
+                    Some(&mut viewer_flight_prod),
+                    telemetry::TraceRole::Viewer,
+                    stage,
+                    0,
+                    Some(drop_rec.frame_id),
+                    detail,
+                );
+                pending_meta.remove(&drop_rec.frame_id);
+            }
+
+            let mut fatal_decode_err = None;
+            let mut batch_decode_failed = BatchDecodeGuard::default();
+            for encoded in ready_frames {
+                if !batch_decode_failed.admit(encoded.is_keyframe) {
+                    let detail = "dependent P-frame suppressed after batch decode failure awaiting recovery IDR";
+                    host.on_drop_event(
+                        "viewer_keyframe_wait_suppressed",
+                        encoded.capture_seq,
+                        Some(encoded.frame_id),
+                        detail,
+                    );
+                    telemetry.record_drop(
+                        Some(&mut viewer_flight_prod),
+                        telemetry::TraceRole::Viewer,
+                        "viewer_keyframe_wait_suppressed",
+                        encoded.capture_seq,
+                        Some(encoded.frame_id),
+                        detail,
+                    );
+                    pending_meta.remove(&encoded.frame_id);
+                    continue;
+                }
+                let reasm_us = now_monotonic_us();
+                // Echo dedicated send-time probe when present so encode/queue jitter never
+                // pollutes ABR RTT estimates (falling back to `capture_ts_us` for legacy hosts).
+                last_probe_ts_us = if encoded.send_ts_us > 0 {
+                    encoded.send_ts_us
+                } else {
+                    encoded.capture_ts_us
+                };
+                last_probe_rx_us = reasm_us;
+                host.on_frame_meta(
+                    encoded.frame_id,
+                    encoded.capture_seq,
+                    encoded.source_pts_us,
+                    encoded.last_injected_input_seq,
+                );
+
+                let dims = (encoded.width.max(16), encoded.height.max(16));
+                if decoder.is_none() || decoder_dims != Some(dims) {
+                    let cb = Arc::clone(&dec_notify);
+                    match decoder_factory.create(
+                        dims.0,
+                        dims.1,
+                        PixelFormat::Nv12,
+                        crate::HEVC_DECODE_FALLBACK,
+                        Some(Arc::new(move || cb.notify_one())),
+                    ) {
+                        Ok(d) => {
+                            decoder = Some(d);
+                            decoder_dims = Some(dims);
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "Video decoder init failed ({}x{}): {e}",
+                                dims.0, dims.1
+                            );
+                            host.on_drop_event(
+                                "viewer_decode_err",
+                                encoded.capture_seq,
+                                Some(encoded.frame_id),
+                                &msg,
+                            );
+                            telemetry.record_drop(
+                                Some(&mut viewer_flight_prod),
+                                telemetry::TraceRole::Viewer,
+                                "viewer_decode_err",
+                                encoded.capture_seq,
+                                Some(encoded.frame_id),
+                                &msg,
+                            );
+                            fatal_decode_err = Some(msg);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(ref mut dec) = decoder {
+                    let dec_submit_us = now_monotonic_us();
+                    if pending_meta.len() >= 128 {
+                        let min_keep = encoded.frame_id.saturating_sub(64);
+                        pending_meta.retain(|&fid, _| fid >= min_keep);
+                    }
+                    pending_meta.insert(
+                        encoded.frame_id,
+                        PendingViewerFrameMeta {
+                            last_injected_input_seq: encoded.last_injected_input_seq,
+                            host_capture_ts_us: if encoded.source_pts_us > 0 {
+                                encoded.source_pts_us
+                            } else {
+                                encoded.capture_ts_us
+                            },
+                            first_slice_rx_us: encoded.first_slice_rx_us,
+                            dec_submit_us,
+                            fec_recovered: encoded.fec_recovered,
+                            present_call_us: 0,
+                        },
+                    );
+                    match dec.submit(&encoded, reasm_us) {
+                        Ok(()) => {
+                            let (decoded_any, had_error) = drain_decoder_outputs_core(
+                                dec.as_mut(),
+                                host.as_ref(),
+                                telemetry.as_ref(),
+                                &mut viewer_flight_prod,
+                                &mut anomaly_detector,
+                                &mut pending_meta,
+                                &ctrl_for_ack,
+                                &mut last_decoded_frame,
+                                &mut last_presented_frame,
+                                &mut frames_rendered,
+                                &mut win_frames,
+                                &mut last_dec_ms,
+                                &mut last_gpu_ms,
+                                &mut last_zero_copy,
+                                &mut last_nv12_renderer,
+                                &mut last_dims,
+                                &mut prev_viewer_present_us,
+                                &mut prev_host_capture_us,
+                            );
+                            if had_error {
+                                reassembler.mark_decode_error();
+                                batch_decode_failed.mark_failed();
+                            }
+                            if decoded_any {
+                                scheduled_vack = Some(PROMPT_VACK_MIN_INTERVAL_US);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            reassembler.mark_decode_error();
+                            batch_decode_failed.mark_failed();
+                            pending_meta.remove(&encoded.frame_id);
+                            host.on_drop_event(
+                                "viewer_decode_err",
+                                encoded.capture_seq,
+                                Some(encoded.frame_id),
+                                &msg,
+                            );
+                            telemetry.record_drop(
+                                Some(&mut viewer_flight_prod),
+                                telemetry::TraceRole::Viewer,
+                                "viewer_decode_err",
+                                encoded.capture_seq,
+                                Some(encoded.frame_id),
+                                &msg,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(msg) = fatal_decode_err {
+                break Some(msg);
+            }
+            if let Some(interval) =
+                vack_interval_us(was_waiting, reassembler.needs_keyframe(), scheduled_vack)
+            {
+                let _ = maybe_send_vack(
+                    &ctrl_for_ack,
+                    &reassembler,
+                    active_stream_gen.load(Ordering::Acquire),
+                    &mut manual_keyframe_req,
+                    &mut ack_seq,
+                    &mut last_vack_sent_us,
+                    last_decoded_frame,
+                    last_presented_frame,
+                    last_probe_ts_us,
+                    last_probe_rx_us,
+                    win_bytes,
+                    last_hud,
+                    interval,
+                );
             }
         };
 
@@ -888,4 +986,60 @@ fn legacy_viewer_exits_when_decoder_factory_cannot_recover() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[0], "disconnected");
     assert!(events[1].contains("GPU offline"));
+}
+
+#[cfg(test)]
+#[test]
+fn drained_batch_suppresses_dependent_p_frames_after_failure_until_keyframe() {
+    use plugged_in_media::{EncodedFrame, VideoCodec};
+
+    let make_frame = |frame_id: u32, is_keyframe: bool| EncodedFrame {
+        frame_id,
+        capture_seq: u64::from(frame_id),
+        capture_ts_us: u64::from(frame_id) * 16_666,
+        source_pts_us: 0,
+        encode_done_us: 0,
+        last_injected_input_seq: 0,
+        send_ts_us: 0,
+        first_slice_rx_us: 0,
+        fec_recovered: false,
+        width: 1920,
+        height: 1080,
+        codec: VideoCodec::Hevc,
+        is_keyframe,
+        param_sets: None,
+        hvcc_payload: vec![0u8; 32],
+    };
+
+    let batch = vec![
+        make_frame(1, false), // P(1): triggers decode failure
+        make_frame(2, false), // P(2): dependent P-frame, must be suppressed
+        make_frame(3, true),  // I(3): independent keyframe, must resume submission
+        make_frame(4, false), // P(4): depends on I(3), must be submitted
+    ];
+
+    let mut guard = BatchDecodeGuard::default();
+    let mut reassembler = FrameReassembler::default();
+    let mut submitted = Vec::new();
+    let mut suppressed = Vec::new();
+
+    for frame in batch {
+        if !guard.admit(frame.is_keyframe) {
+            suppressed.push(frame.frame_id);
+            continue;
+        }
+        submitted.push(frame.frame_id);
+        if frame.frame_id == 1 {
+            reassembler.mark_decode_error();
+            guard.mark_failed();
+        }
+    }
+
+    assert!(reassembler.needs_keyframe());
+    assert_eq!(
+        submitted,
+        vec![1, 3, 4],
+        "P(2) must not be submitted after P(1) failed, while I(3) and following P(4) resume"
+    );
+    assert_eq!(suppressed, vec![2]);
 }

@@ -276,6 +276,7 @@ fn synthetic_keyframe_slices() -> Vec<Bytes> {
             fec_group_size: 0,
             min_parity_groups: 1,
             interleave: false,
+            strided_fec: false,
         },
     )
 }
