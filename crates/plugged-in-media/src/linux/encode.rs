@@ -546,6 +546,19 @@ unsafe extern "C" fn pipewire_ingress_destroy(user_data: *mut c_void) {
     }
 }
 
+/// Optional capsfilter placed after `pipewiresrc` when `fps > 60` so Mutter `RecordVirtual`
+/// sees a high-refresh framerate range (`[0/1,{fps}/1]`) while keeping `memory:DMABuf` preferred
+/// before system-memory fallback. Returns `None` for `<= 60 fps` so 60 Hz DMABuf negotiation stays
+/// completely untouched.
+fn pipewire_high_fps_caps(fps: u32) -> Option<String> {
+    (fps > 60).then(|| {
+        format!(
+            "video/x-raw(memory:DMABuf),framerate=[0/1,{fps}/1];\
+             video/x-raw,framerate=[0/1,{fps}/1]"
+        )
+    })
+}
+
 /// Persistent low-latency Linux VA-API hardware HEVC encoder (`vah265enc`) emitting HVCC
 /// [`EncodedFrame`]s ready for `slice_encoded_frame` -> QUIC Media -> macOS `VideoToolbox`.
 pub struct LinuxVaapiHevcEncoder {
@@ -684,13 +697,15 @@ impl LinuxVaapiHevcEncoder {
             // and hint the target framerate via `capssetter` after `vapostproc` (preserving
             // upstream `memory:DMABuf` negotiation) so `vah265enc` does not fall back to 30 fps
             // when PipeWire negotiates variable `framerate=0/1`.
+            // Clamp `min-qp=18` (visually lossless >48 dB / 0.999 SSIM) so high-frequency foliage
+            // P-frames never explode to ~1 MB / 870 slices under VBR's default `min-qp=1`.
             // Apply backpressure before encoding. Discarding an encoded P-frame
             // at appsink would invalidate later references until the next IDR.
             format!(
                 "{src}{queue} ! vapostproc \
                  ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},colorimetry=bt709 \
                  ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
-                 ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 bitrate={bitrate_kbps} cpb-size={cpb_kb} key-int-max={gop} ref-frames=1 aud=true \
+                 ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate={bitrate_kbps} cpb-size={cpb_kb} key-int-max={gop} ref-frames=1 aud=true \
                  ! h265parse config-interval=-1 \
                  ! video/x-h265,stream-format=byte-stream,alignment=au \
                  ! appsink name=sink sync=false drop=false max-buffers=2",
@@ -707,7 +722,7 @@ impl LinuxVaapiHevcEncoder {
                      caps=video/x-raw,format=NV12,width={},height={},framerate={}/1,colorimetry={} \
                      ! vapostproc \
                      ! video/x-raw,format=NV12,colorimetry=bt709 \
-                     ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 bitrate={} cpb-size={} key-int-max={} ref-frames=1 aud=true \
+                     ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate={} cpb-size={} key-int-max={} ref-frames=1 aud=true \
                      ! h265parse config-interval=-1 \
                      ! video/x-h265,stream-format=byte-stream,alignment=au \
                      ! appsink name=sink sync=false drop=false max-buffers=4",
@@ -724,10 +739,13 @@ impl LinuxVaapiHevcEncoder {
                 let raw_fd = fd.as_raw_fd();
                 // WirePlumber needs an explicit media type when the cursor stream
                 // is already linked to this portal node.
+                let pw_caps = pipewire_high_fps_caps(fps)
+                    .map(|caps| format!(" ! {caps}"))
+                    .unwrap_or_default();
                 let src = format!(
                     "pipewiresrc name=pwsrc fd={raw_fd} path={node_id} \
                      stream-properties=\"props,media.type=(string)Video,media.category=(string)Capture\" \
-                     min-buffers=4 max-buffers=8 do-timestamp=true keepalive-time=1000"
+                     min-buffers=4 max-buffers=8 do-timestamp=true keepalive-time=1000{pw_caps}"
                 );
                 (live_pipeline(&src), false, Some(fd))
             }
@@ -2398,5 +2416,37 @@ mod tests {
             (api.gst_object_unref)(dsink);
             (api.gst_object_unref)(dec_pipe);
         }
+    }
+
+    #[test]
+    fn pipewire_high_fps_caps_preserves_dmabuf_and_parses_in_gstreamer() {
+        assert_eq!(pipewire_high_fps_caps(60), None);
+        let caps_120 = pipewire_high_fps_caps(120).expect("120 fps PipeWire caps");
+        assert!(caps_120.starts_with("video/x-raw(memory:DMABuf),framerate=[0/1,120/1];"));
+        assert!(caps_120.ends_with("video/x-raw,framerate=[0/1,120/1]"));
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return;
+        }
+        let Ok(api) = GstApi::get() else {
+            return;
+        };
+        let Ok(probe_va) = api.parse_launch("vah265enc ! fakesink") else {
+            return;
+        };
+        // SAFETY: `probe_va` is a freshly-parsed probe pipeline; unref immediately.
+        unsafe { (api.gst_object_unref)(probe_va) };
+        let desc = format!(
+            "videotestsrc num-buffers=2 ! {caps_120} ! vapostproc \
+             ! video/x-raw(memory:VAMemory),format=NV12,width=640,height=360,colorimetry=bt709 \
+             ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate=120/1\" \
+             ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate=10000 cpb-size=5000 key-int-max=1024 ref-frames=1 aud=true \
+             ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au \
+             ! fakesink"
+        );
+        let pipeline = api
+            .parse_launch(&desc)
+            .expect("120 fps PipeWire DMABuf capsfilter + min-qp=18 pipeline must parse");
+        // SAFETY: `pipeline` is a valid freshly-parsed `GstPipeline`; unref once.
+        unsafe { (api.gst_object_unref)(pipeline) };
     }
 }

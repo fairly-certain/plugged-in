@@ -322,18 +322,28 @@ impl VirtualAbrV4 {
                 self.hold_until_us = now_us.saturating_add(hold_ms * 1_000);
             } else if now_us >= self.hold_until_us && excess_q < recovery_ms {
                 self.clean_ticks = self.clean_ticks.saturating_add(1);
+                // On heavily jittery cellular links (`ema_jitter_ms > 20 ms`), stay in gentle
+                // additive probing rather than multiplicative jumps so a narrow ~1.2 Mbps
+                // bottleneck stays below wire saturation without sawtooth tail-drop bursts.
+                // Once jitter clears, allow multiplicative recovery to rebound <= 5 s.
+                let fast_recovery_ticks = if min_rtt > 150.0 { 10 } else { 6 };
                 if self.in_startup {
                     if self.clean_ticks.is_multiple_of(2) {
                         self.current_mbps = (self.current_mbps * 1.25).min(self.max_mbps);
                     }
-                } else if self.clean_ticks >= 6 {
-                    // Rapid multiplicative recovery after >= 300 ms (6 clean ticks) below
-                    // recovery threshold so transient congestion rebounds to 15-35 Mbps <= 5 s.
-                    if (self.clean_ticks - 6).is_multiple_of(2) {
+                } else if self.ema_jitter_ms > 20.0 {
+                    if self.clean_ticks >= 4 && self.clean_ticks.is_multiple_of(4) {
+                        let step = (0.08 * self.current_mbps).clamp(0.08, 0.5);
+                        self.current_mbps = (self.current_mbps + step).min(self.max_mbps);
+                    }
+                } else if self.clean_ticks >= fast_recovery_ticks {
+                    // Rapid multiplicative recovery after >= 300-500 ms below recovery threshold
+                    // so transient congestion rebounds to 15-35 Mbps <= 5 s.
+                    if (self.clean_ticks - fast_recovery_ticks).is_multiple_of(2) {
                         self.current_mbps = (self.current_mbps * 1.25).min(self.max_mbps);
                     }
                 } else if self.clean_ticks == 3 {
-                    let step = (0.12 * self.current_mbps).clamp(0.6, 1.5);
+                    let step = (0.12 * self.current_mbps).clamp(0.15, 1.5);
                     self.current_mbps = (self.current_mbps + step).min(self.max_mbps);
                 }
             } else if excess_q >= recovery_ms {
@@ -967,12 +977,13 @@ pub struct AdaptiveFps {
     active: u32,
     clean_since_us: Option<u64>,
     last_mild_loss_us: Option<u64>,
+    last_fec_recovery_us: Option<u64>,
     previous_kbps: u32,
     loss_counters: (u64, u32, u32),
 }
 
 impl AdaptiveFps {
-    const HOLD_US: u64 = 1_500_000;
+    const HOLD_US: u64 = 500_000;
 
     pub fn new(negotiated_max_fps: u32) -> Self {
         let max = negotiated_max_fps.clamp(30, 120);
@@ -981,6 +992,7 @@ impl AdaptiveFps {
             active: max.min(60),
             clean_since_us: None,
             last_mild_loss_us: None,
+            last_fec_recovery_us: None,
             previous_kbps: 0,
             loss_counters: (0, 0, 0),
         }
@@ -1006,7 +1018,20 @@ impl AdaptiveFps {
             .congestion_events
             .saturating_sub(ce)
             .max(u64::from(abr.prev_dropped.saturating_sub(dropped)));
-        let fec = abr.prev_fec_recovered > recovered;
+        let delta_fec = abr.prev_fec_recovered.saturating_sub(recovered);
+        let fec = delta_fec > 0;
+        // Allow at most one isolated FEC-recovered frame per second (with zero unrecovered
+        // frame drops) to hold an already-active >60 fps stream; a second FEC recovery within
+        // 1.0 s, a burst (`delta_fec >= 2`), or any unrecovered loss immediately demotes to 60.
+        let isolated_fec_hold = delta_fec == 1
+            && losses == 0
+            && self
+                .last_fec_recovery_us
+                .is_none_or(|prev| now_us.saturating_sub(prev) >= 1_000_000);
+        let fec_demotes_high_fps = fec && !isolated_fec_hold;
+        if fec {
+            self.last_fec_recovery_us = Some(now_us);
+        }
         // Count a loss at 120 too, so another on the next sample steps down again.
         let repeated = losses > 1
             || self
@@ -1073,7 +1098,7 @@ impl AdaptiveFps {
             } else {
                 self.active.min(30)
             };
-        } else if (fec && self.active >= 60)
+        } else if (fec && (self.active == 60 || (self.active > 60 && fec_demotes_high_fps)))
             || losses > 0
             || !fresh
             || (kbps < 12_000 && self.active >= 60)
@@ -1113,25 +1138,69 @@ mod tests {
         let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
         let mut fps = AdaptiveFps::new(120);
         assert_eq!(sample_fps(&mut fps, &mut abr, 1), 60);
-        abr.on_video_ack(1_500_001, 1, 1, 1, 1, 0, false, 1_495_001, 0);
-        assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_001), 60);
-        assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_002), 60);
-        assert_eq!(sample_fps(&mut fps, &mut abr, 3_000_002), 120);
+        abr.on_video_ack(500_001, 1, 1, 1, 1, 0, false, 495_001, 0);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 500_001), 60);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 500_002), 60);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 1_000_002), 120);
     }
 
     #[test]
     fn either_fec_or_loss_immediately_ends_120() {
-        for fec in [true, false] {
+        // Real `on_video_ack`: a single isolated FEC-recovered frame (even though `on_video_ack`
+        // bumps `ema_loss_rate` on a 1-frame ACK) holds 120 fps, a subsequent isolated FEC
+        // recovery >= 1.0 s later still holds 120 fps, and a second FEC recovery within 1.0 s
+        // immediately demotes 120 -> 60.
+        {
             let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
             let mut fps = AdaptiveFps::new(120);
-            assert_eq!(sample_fps(&mut fps, &mut abr, 1), 60);
-            assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_001), 120);
-            if fec {
-                abr.prev_fec_recovered += 1;
-            } else {
-                abr.prev_dropped += 1;
+            abr.on_video_ack(10_000, 1, 1, 1, 0, 0, false, 5_000, 0);
+            fps.update(&abr, 10_000, false, false);
+            assert_eq!(fps.ceiling(), 60);
+            abr.on_video_ack(510_000, 1, 2, 31, 0, 0, false, 505_000, 0);
+            fps.update(&abr, 510_000, false, false);
+            assert_eq!(fps.ceiling(), 120);
+
+            // 1st isolated FEC-recovered frame via `on_video_ack` holds 120 fps.
+            abr.on_video_ack(600_000, 1, 3, 32, 1, 0, false, 595_000, 0);
+            assert!(
+                abr.inner.ema_loss_rate() > 0.005,
+                "single-frame ACK raises ema_loss_rate above 0.5%"
+            );
+            fps.update(&abr, 600_000, false, false);
+            assert_eq!(fps.ceiling(), 120);
+
+            // Another isolated FEC recovery >= 1.0 s later also holds 120 fps.
+            abr.on_video_ack(1_600_000, 1, 4, 152, 2, 0, false, 1_595_000, 0);
+            fps.update(&abr, 1_600_000, false, false);
+            assert_eq!(fps.ceiling(), 120);
+
+            // A 2nd FEC recovery within 1.0 s (999_999 us later) immediately demotes 120 -> 60.
+            abr.on_video_ack(2_599_999, 1, 5, 271, 3, 0, false, 2_594_999, 0);
+            fps.update(&abr, 2_599_999, false, false);
+            assert_eq!(fps.ceiling(), 60);
+        }
+
+        // Burst FEC recovery (>= 2 frames) or any unrecovered frame drop via `on_video_ack`
+        // immediately ends 120 fps.
+        for case in ["fec_burst", "loss"] {
+            let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+            let mut fps = AdaptiveFps::new(120);
+            abr.on_video_ack(10_000, 1, 1, 1, 0, 0, false, 5_000, 0);
+            fps.update(&abr, 10_000, false, false);
+            assert_eq!(fps.ceiling(), 60);
+            abr.on_video_ack(510_000, 1, 2, 31, 0, 0, false, 505_000, 0);
+            fps.update(&abr, 510_000, false, false);
+            assert_eq!(fps.ceiling(), 120);
+            match case {
+                "fec_burst" => {
+                    abr.on_video_ack(520_000, 1, 3, 33, 2, 0, false, 515_000, 0);
+                }
+                _ => {
+                    abr.on_video_ack(520_000, 1, 3, 32, 0, 1, true, 515_000, 0);
+                }
             }
-            assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_002), 60);
+            fps.update(&abr, 520_000, false, false);
+            assert_eq!(fps.ceiling(), 60, "case={case}");
         }
     }
 
@@ -1143,10 +1212,10 @@ mod tests {
             assert_eq!(sample_fps(&mut fps, &mut abr, 1), 60);
             // Isolate pacing from the independent bitrate cut in on_video_ack.
             abr.prev_dropped += 1;
-            assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_001), 60);
-            assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_002), 60);
+            assert_eq!(sample_fps(&mut fps, &mut abr, 500_001), 60);
+            assert_eq!(sample_fps(&mut fps, &mut abr, 500_002), 60);
             abr.set_quic_congestion_events(1);
-            assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_001 + gap), expected);
+            assert_eq!(sample_fps(&mut fps, &mut abr, 500_001 + gap), expected);
         }
     }
 
@@ -1156,11 +1225,11 @@ mod tests {
         let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
         let mut fps = AdaptiveFps::new(120);
         assert_eq!(sample_fps(&mut fps, &mut abr, 1), 60);
-        abr.on_video_ack(1_500_001, 1, 1, 1, 0, 1, false, 1_495_001, 0);
-        assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_001), 60);
-        assert_eq!(sample_fps(&mut fps, &mut abr, 1_500_002), 60);
-        assert_eq!(sample_fps(&mut fps, &mut abr, 3_000_001), 60);
-        assert_eq!(sample_fps(&mut fps, &mut abr, 3_000_002), 120);
+        abr.on_video_ack(500_001, 1, 1, 1, 0, 1, false, 495_001, 0);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 500_001), 60);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 500_002), 60);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 1_000_001), 60);
+        assert_eq!(sample_fps(&mut fps, &mut abr, 1_000_002), 120);
 
         // Clean 6 Mbps WAN link stays at 60 fps (does not collapse to 30 fps).
         let mut clean_6m = LiveVideoAbr::new(1, 6_000, 750, 35_000);
@@ -1218,16 +1287,16 @@ mod tests {
             fps.ceiling()
         };
         assert_eq!(sample(10, 0, false), 60);
-        assert_eq!(sample(1_500_009, 0, false), 60);
-        assert_eq!(sample(1_500_010, 0, false), 120);
-        assert_eq!(sample(1_500_011, 1, false), 60);
-        assert_eq!(sample(1_500_012, 2, false), 30);
-        assert_eq!(sample(2_000_000, 2, false), 30);
-        assert_eq!(sample(3_500_000, 2, false), 60);
-        assert_eq!(sample(3_500_001, 2, false), 60);
-        assert_eq!(sample(5_000_001, 2, false), 120);
-        assert_eq!(sample(5_000_002, 2, true), 30);
-        assert_eq!(sample(5_000_003, 2, false), 30);
+        assert_eq!(sample(500_009, 0, false), 60);
+        assert_eq!(sample(500_010, 0, false), 120);
+        assert_eq!(sample(500_011, 1, false), 60);
+        assert_eq!(sample(500_012, 2, false), 30);
+        assert_eq!(sample(1_000_000, 2, false), 30);
+        assert_eq!(sample(1_500_000, 2, false), 60);
+        assert_eq!(sample(1_500_001, 2, false), 60);
+        assert_eq!(sample(2_000_001, 2, false), 120);
+        assert_eq!(sample(2_000_002, 2, true), 30);
+        assert_eq!(sample(2_000_003, 2, false), 30);
     }
 
     #[test]
@@ -1243,14 +1312,14 @@ mod tests {
         }
         abr.last_valid_rtt_us = Some(3_000_000);
         fps.update(&abr, 3_000_001, false, false);
-        abr.last_valid_rtt_us = Some(4_500_000);
-        fps.update(&abr, 4_500_001, false, false);
+        abr.last_valid_rtt_us = Some(3_500_000);
+        fps.update(&abr, 3_500_001, false, false);
         assert_eq!(fps.ceiling(), 90);
         abr.inner.current_mbps = 18.0;
-        fps.update(&abr, 4_500_002, false, false);
+        fps.update(&abr, 3_500_002, false, false);
         assert_eq!(fps.ceiling(), 60);
         abr.inner.ema_queue_ms = 8.0;
-        fps.update(&abr, 4_500_003, false, false);
+        fps.update(&abr, 3_500_003, false, false);
         assert_eq!(fps.ceiling(), 30);
         assert_eq!(AdaptiveFps::new(10).ceiling(), 30);
     }

@@ -961,24 +961,50 @@ fn build_prewarmed_hevc_encoder() -> Option<MacHevcEncoder> {
 impl MacHevcEncoder {
     /// Take the ready-to-encode 1080p session warmed by [`prewarm_hevc_encoder_service`] or
     /// [`rearm_hevc_encoder_prewarm`] if its stream geometry/format/rate-limit config matches
-    /// `config`, avoiding a duplicate `VTCompressionSessionCreate` and cold Frame #1 IDR on TTFF;
+    /// `config` (reusing across fps changes such as `60 -> 120` by updating `ExpectedFrameRate`),
+    /// avoiding a duplicate `VTCompressionSessionCreate` and cold Frame #1 IDR on TTFF;
     /// otherwise create a fresh one.
     pub fn take_prewarmed_or_new(config: EncoderConfig) -> Result<Self, MediaError> {
         let taken = prewarm_enc_slot().take_matching(std::time::Duration::from_secs(2), |enc| {
             enc.config.width == config.width
                 && enc.config.height == config.height
-                && enc.config.fps == config.fps
                 && enc.config.codec == config.codec
                 && enc.config.pixel_format == config.pixel_format
                 && enc.config.matrix == config.matrix
                 && enc.config.data_rate_limit_multiplier == config.data_rate_limit_multiplier
         });
         if let Some(mut enc) = taken {
-            let target_kbps = (config.target_bitrate_bps / 1_000).clamp(750, 120_000);
-            if enc.config.target_bitrate_bps != target_kbps.saturating_mul(1_000) {
-                let _ = enc.set_bitrate_kbps(target_kbps);
+            let mut reconfigured = true;
+            let fps = config.fps.max(1);
+            if enc.config.fps != fps {
+                let fps_num = cf_number_i32(fps as i32);
+                let _fps_guard = CfGuard(fps_num.cast());
+                // SAFETY: `enc.session` is live and `fps_num` is a valid CFNumber.
+                let status = unsafe {
+                    ffi::VTSessionSetProperty(
+                        enc.session.cast(),
+                        ffi::kVTCompressionPropertyKey_ExpectedFrameRate,
+                        fps_num.cast(),
+                    )
+                };
+                if status == 0 {
+                    enc.config.fps = fps;
+                } else {
+                    reconfigured = false;
+                }
             }
-            return Ok(enc);
+            if reconfigured {
+                let target_kbps = (config.target_bitrate_bps / 1_000).clamp(750, 120_000);
+                if enc.config.target_bitrate_bps != target_kbps.saturating_mul(1_000)
+                    && enc.set_bitrate_kbps(target_kbps).is_err()
+                {
+                    reconfigured = false;
+                }
+            }
+            if reconfigured {
+                return Ok(enc);
+            }
+            drop(enc);
         }
         Self::new(config)
     }
