@@ -33,6 +33,7 @@ use plugged_in_media::wire::{
 };
 use plugged_in_protocol::{ControlMessage, InputEvent, NetworkPath};
 use plugged_in_session::hillclimb_support::{
+    DEFERRED_PARITY_IDLE_FLUSH, DEFERRED_PARITY_SECOND_FLUSH, DeferredParityQueue,
     SlicedSendReport, compute_slice_config, flush_deferred_parity, send_scheduled,
 };
 use plugged_in_transport::{
@@ -165,8 +166,9 @@ impl TransportSession for RecordingTransportSession {
     }
 }
 
-/// Transmit `frame` through real production [`send_scheduled`] (plus [`flush_deferred_parity`]
-/// when needed) and return `(SlicedSendReport, Vec<(relative_send_offset_us, Bytes)>)`.
+/// Transmit `frame` through real production [`send_scheduled`] plus the real production
+/// [`DeferredParityQueue`] (stage 1 at `+4 ms`, optional stage 2 repeat at `+8 ms` for tiny
+/// `1–2` slice fast-WAN frames) and return `(SlicedSendReport, Vec<(relative_send_offset_us, Bytes)>)`.
 async fn send_frame_and_capture(
     rec: &RecordingTransportSession,
     frame: &EncodedFrame,
@@ -186,27 +188,9 @@ async fn send_frame_and_capture(
     )
     .await
     .expect("production send_scheduled must succeed");
-    if !rep.deferred_parity.is_empty() {
-        flush_deferred_parity(rec, std::mem::take(&mut rep.deferred_parity)).await;
-    }
-    let emitted = rec.take_sent();
-    assert_eq!(
-        emitted.len(),
-        usize::from(rep.slice_count),
-        "captured datagram count must match SlicedSendReport::slice_count on frame {}",
-        frame.frame_id
-    );
-    let actual_wire_bytes: u32 = emitted
-        .iter()
-        .map(|(_, b)| u32::try_from(b.len()).expect("slice len fits u32"))
-        .sum();
-    assert_eq!(
-        actual_wire_bytes, rep.wire_with_fec_bytes,
-        "captured datagram byte sum must match SlicedSendReport::wire_with_fec_bytes on frame {}",
-        frame.frame_id
-    );
-    let first_ts = emitted.first().map(|(ts, _)| *ts);
-    let paced_datagrams = emitted
+    let primary_emitted = rec.take_sent();
+    let first_ts = primary_emitted.first().map(|(ts, _)| *ts);
+    let mut paced_datagrams: Vec<(u64, Bytes)> = primary_emitted
         .into_iter()
         .map(|(ts, bytes)| {
             let offset_us = first_ts
@@ -215,6 +199,59 @@ async fn send_frame_and_capture(
             (offset_us, bytes)
         })
         .collect();
+
+    let mut repeat_slices_sent: u16 = 0;
+    let mut repeat_bytes_sent: u32 = 0;
+    if !rep.deferred_parity.is_empty() {
+        let t0 = tokio::time::Instant::now();
+        let mut queue = DeferredParityQueue::default();
+        queue.schedule(
+            t0,
+            std::mem::take(&mut rep.deferred_parity),
+            rep.deferred_parity_repeat,
+        );
+        // Stage 1 at +4 ms.
+        if let Some(stage1) = queue.take_due_stage(t0 + DEFERRED_PARITY_IDLE_FLUSH) {
+            assert!(!stage1.is_repeat);
+            let _ = flush_deferred_parity(rec, stage1.slices).await;
+            queue.note_stage1_completed(t0 + DEFERRED_PARITY_IDLE_FLUSH);
+            for (_, bytes) in rec.take_sent() {
+                paced_datagrams.push((DEFERRED_PARITY_IDLE_FLUSH.as_micros() as u64, bytes));
+            }
+        }
+        // Optional stage 2 repeat at +8 ms (only armed on >= 12 Mbps WAN 1–2 slice P-frames).
+        if let Some(stage2) = queue.take_due_stage(t0 + DEFERRED_PARITY_SECOND_FLUSH) {
+            assert!(stage2.is_repeat);
+            let stats = flush_deferred_parity(rec, stage2.slices).await;
+            repeat_slices_sent = repeat_slices_sent.saturating_add(stats.slices_sent);
+            repeat_bytes_sent = repeat_bytes_sent.saturating_add(stats.bytes_sent);
+            for (_, bytes) in rec.take_sent() {
+                paced_datagrams.push((DEFERRED_PARITY_SECOND_FLUSH.as_micros() as u64, bytes));
+            }
+        }
+        assert!(queue.is_empty());
+    }
+    assert_eq!(
+        repeat_bytes_sent, rep.deferred_parity_repeat_bytes,
+        "actual stage-2 repeat bytes must match SlicedSendReport::deferred_parity_repeat_bytes on frame {}",
+        frame.frame_id
+    );
+    assert_eq!(
+        paced_datagrams.len(),
+        usize::from(rep.slice_count) + usize::from(repeat_slices_sent),
+        "captured datagram count must match SlicedSendReport::slice_count + repeat slices on frame {}",
+        frame.frame_id
+    );
+    let actual_wire_bytes: u32 = paced_datagrams
+        .iter()
+        .map(|(_, b)| u32::try_from(b.len()).expect("slice len fits u32"))
+        .sum();
+    assert_eq!(
+        actual_wire_bytes,
+        rep.wire_with_fec_bytes + repeat_bytes_sent,
+        "captured datagram byte sum must match wire_with_fec_bytes + repeat_bytes on frame {}",
+        frame.frame_id
+    );
     (rep, paced_datagrams)
 }
 
@@ -681,16 +718,19 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
 
         let is_burst_frame = frame_id == 30 || frame_id == 90;
         let is_reorder_frame = frame_id == 120;
+        let is_micro_fade_frame = frame_id == 150;
         let payload_len = if is_burst_frame || is_reorder_frame {
             40 * TAILSCALE_MAX_SLICE_PAYLOAD
+        } else if is_micro_fade_frame {
+            500
         } else {
             16 * TAILSCALE_MAX_SLICE_PAYLOAD
         };
         let frame = make_frame(frame_id, payload_len, frame_id == 1, send_us);
         pipe.register_frame(&frame);
 
-        // Route directly through real production `send_scheduled` with ABR's exact `fec_group_size`
-        // and `strided_fec = true` (zero test-side `SliceConfig` or `.max(8)` overrides).
+        // Route directly through real production `send_scheduled` + `DeferredParityQueue` with
+        // ABR's exact `fec_group_size` and `strided_fec = true`.
         let (rep, paced_slices) = send_frame_and_capture(
             &rec,
             &frame,
@@ -708,11 +748,25 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
             0,
             "production send_scheduled must emit FLAG_FEC_STRIDED on frame {frame_id}"
         );
-        assert!(
-            first_hdr.fec_slices >= 4,
-            "production send_scheduled must emit >= 4 strided parity groups on frame {frame_id} (got {})",
-            first_hdr.fec_slices
-        );
+        if is_micro_fade_frame {
+            assert_eq!(first_hdr.data_slices, 1);
+            assert_eq!(first_hdr.fec_slices, 1);
+            assert!(
+                rep.deferred_parity_repeat,
+                "1-slice fast-WAN frame 150 must arm two-stage deferred parity repeat"
+            );
+            assert_eq!(
+                paced_slices.len(),
+                3,
+                "1-slice fast-WAN frame 150 must emit data (0 ms) + stage1 (+4 ms) + stage2 (+8 ms)"
+            );
+        } else {
+            assert!(
+                first_hdr.fec_slices >= 4,
+                "production send_scheduled must emit >= 4 strided parity groups on frame {frame_id} (got {})",
+                first_hdr.fec_slices
+            );
+        }
         if is_burst_frame || is_reorder_frame {
             assert_eq!(
                 first_hdr.data_slices, 40,
@@ -766,6 +820,11 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
             {
                 continue;
             }
+            // Frame 150: simulate a 6 ms Wi-Fi micro-fade wiping BOTH the 0 ms data slice and the
+            // +4 ms stage-1 parity slice; only the +8 ms stage-2 repeat copy survives and rescues.
+            if is_micro_fade_frame && offset_us < 6_000 {
+                continue;
+            }
             // Frame 121 completes cleanly at `send_us + fwd_prop_us` so it lands exactly 1 ms after
             // frame 120's main slices and 1 ms before frame 120's delayed slice inside reorder grace.
             let rx_us = if frame_id == 121 {
@@ -809,10 +868,10 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
             fid, expected_id,
             "all Fast WAN frames must complete in strict order (including deferred 120 -> 121)"
         );
-        if expected_id == 30 || expected_id == 90 {
+        if expected_id == 30 || expected_id == 90 || expected_id == 150 {
             assert!(
                 fec_recovered,
-                "4-packet burst frame {expected_id} must report fec_recovered == true"
+                "burst/micro-fade frame {expected_id} must report fec_recovered == true"
             );
             burst_recovered_frames += 1;
         }
@@ -840,8 +899,8 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
         "55 ms Fast WAN end bitrate must stay >= 15 Mbps (got {} kbps)",
         abr.current_kbps()
     );
-    assert_eq!(burst_recovered_frames, 2);
-    assert_eq!(stats.frames_fec_recovered, 2);
+    assert_eq!(burst_recovered_frames, 3);
+    assert_eq!(stats.frames_fec_recovered, 3);
     assert!(reorder_rescued);
     assert_eq!(stats.frames_completed, u64::from(total_frames));
     assert_eq!(stats.frames_dropped_incomplete, 0);

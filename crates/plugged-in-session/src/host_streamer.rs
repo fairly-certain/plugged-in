@@ -29,8 +29,8 @@ use crate::recovery::{
     next_stream_generation, wire_stream_gen,
 };
 use crate::media_send::{
-    DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, HostRecoverySuppressor, effective_max_dgram,
-    flush_deferred_parity, send_scheduled,
+    DeferredFlushReport, DeferredParityQueue, FrameSendError, HostRecoverySuppressor,
+    PendingHostFrameTelemetry, commit_pending_frame_telemetry, effective_max_dgram, send_scheduled,
 };
 #[cfg(test)]
 use crate::media_send::{SlicedSendReport, send_encoded_frame_sliced};
@@ -732,8 +732,8 @@ pub(crate) async fn run_host_streamer_with_cursor(
 
     let mut host_tx_prod = telemetry.create_producer();
     let mut backpressure_since: Option<Instant> = None;
-    let mut deferred_parity: Vec<Bytes> = Vec::new();
-    let mut deferred_parity_deadline: Option<tokio::time::Instant> = None;
+    let mut deferred_parity = DeferredParityQueue::default();
+    let mut pending_frame_tele: Option<PendingHostFrameTelemetry> = None;
     let mut recovery_suppressor = HostRecoverySuppressor::default();
     let mut exit_reason = "Host sharing stopped".to_owned();
     // ~75 ms debounced wake / network-change rebind (`W3-03`; inert without sources).
@@ -776,16 +776,25 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 host.on_notice(format!("host {}", rebind_notice(&ev, elapsed_us, &failures)));
                 continue;
             }
-            () = async {
-                if let Some(deadline) = deferred_parity_deadline {
+            deadline = async {
+                if let Some(deadline) = deferred_parity.next_deadline() {
                     tokio::time::sleep_until(deadline).await;
+                    deadline
                 } else {
-                    std::future::pending::<()>().await;
+                    std::future::pending::<tokio::time::Instant>().await
                 }
             }, if !deferred_parity.is_empty() => {
-                let slices = std::mem::take(&mut deferred_parity);
-                deferred_parity_deadline = None;
-                flush_deferred_parity(&media_session, slices).await;
+                let report = deferred_parity
+                    .flush_due(&media_session, tokio::time::Instant::now().max(deadline))
+                    .await;
+                if report.is_repeat || deferred_parity.is_empty() {
+                    commit_pending_frame_telemetry(
+                        &mut pending_frame_tele,
+                        Some(&telemetry),
+                        Some(&mut host_tx_prod),
+                        report,
+                    );
+                }
                 continue;
             }
             next = tokio::time::timeout(Duration::from_millis(25), frame_rx.recv()) => next,
@@ -814,11 +823,15 @@ pub(crate) async fn run_host_streamer_with_cursor(
                     }
                     continue;
                 }
-                if !deferred_parity.is_empty() {
-                    let slices = std::mem::take(&mut deferred_parity);
-                    deferred_parity_deadline = None;
-                    flush_deferred_parity(&media_session, slices).await;
-                }
+                let pre_report = deferred_parity
+                    .flush_before_next_frame(&media_session, tokio::time::Instant::now())
+                    .await;
+                commit_pending_frame_telemetry(
+                    &mut pending_frame_tele,
+                    Some(&telemetry),
+                    Some(&mut host_tx_prod),
+                    pre_report,
+                );
                 let send_us = now_monotonic_us();
                 ef.send_ts_us = send_us;
                 let (abr_kbps, need_vcfg_reannounce) = if let Ok(g) = abr.lock() {
@@ -866,10 +879,14 @@ pub(crate) async fn run_host_streamer_with_cursor(
                                 throttle.on_idr_sent(Instant::now(), ef.frame_id);
                             }
                         }
+                        let armed_repeat = send_report.deferred_parity_repeat
+                            && !send_report.deferred_parity.is_empty();
                         if !send_report.deferred_parity.is_empty() {
-                            deferred_parity = send_report.deferred_parity;
-                            deferred_parity_deadline =
-                                Some(tokio::time::Instant::now() + DEFERRED_PARITY_IDLE_FLUSH);
+                            deferred_parity.schedule(
+                                tokio::time::Instant::now(),
+                                send_report.deferred_parity,
+                                send_report.deferred_parity_repeat,
+                            );
                         }
                         let tx_done_us = now_monotonic_us();
                         if ef.frame_id > 0 {
@@ -921,30 +938,25 @@ pub(crate) async fn run_host_streamer_with_cursor(
                                 ch_queue_us.min(u64::from(u32::MAX)) as u32,
                                 quic_tx_us.min(u64::from(u32::MAX)) as u32,
                             );
-                            if !host_tx_prod.record(rec) {
-                                telemetry.record_flight(rec);
-                            }
-                            if !host_tx_prod.record(stages_rec) {
-                                telemetry.record_flight(stages_rec);
-                            }
-                            if telemetry.has_writer()
-                                && let Some(mut tev) = rec.to_trace_event()
-                            {
-                                tev = tev
-                                    .with_stage(
-                                        telemetry::host_stages::SOURCE_PTS_TO_DEQUEUE,
-                                        pts_to_deq_us,
-                                    )
-                                    .with_stage(
-                                        telemetry::host_stages::DEQUEUE_TO_ENC_IN,
-                                        deq_to_enc_us,
-                                    )
-                                    .with_stage(telemetry::host_stages::COLOR_CONVERT, 0)
-                                    .with_stage(telemetry::host_stages::ENCODE, encode_us)
-                                    .with_stage(telemetry::host_stages::ENC_OUT_QUEUE, 0)
-                                    .with_stage(telemetry::host_stages::CHANNEL_QUEUE, ch_queue_us)
-                                    .with_stage(telemetry::host_stages::QUIC_SLICE_TX, quic_tx_us);
-                                telemetry.emit_trace(tev);
+                            let entry = PendingHostFrameTelemetry::new(
+                                rec,
+                                stages_rec,
+                                pts_to_deq_us,
+                                deq_to_enc_us,
+                                encode_us,
+                                ch_queue_us,
+                                quic_tx_us,
+                            );
+                            if armed_repeat {
+                                commit_pending_frame_telemetry(
+                                    &mut pending_frame_tele,
+                                    Some(&telemetry),
+                                    Some(&mut host_tx_prod),
+                                    DeferredFlushReport::default(),
+                                );
+                                pending_frame_tele = Some(entry);
+                            } else {
+                                entry.emit(&telemetry, Some(&mut host_tx_prod), 0, 0);
                             }
                         }
                     }
@@ -957,7 +969,12 @@ pub(crate) async fn run_host_streamer_with_cursor(
                         // frame re-queries `max_datagram_size()` and slices to the new ceiling.
                         backpressure_since = None;
                         deferred_parity.clear();
-                        deferred_parity_deadline = None;
+                        commit_pending_frame_telemetry(
+                            &mut pending_frame_tele,
+                            Some(&telemetry),
+                            Some(&mut host_tx_prod),
+                            DeferredFlushReport::default(),
+                        );
                         recovery_suppressor.arm(Instant::now());
                         handle_host_oversized_datagram(
                             host.as_ref(),
@@ -973,7 +990,12 @@ pub(crate) async fn run_host_streamer_with_cursor(
                         // Shed this frame and force recovery IDR rather than killing mobile/DERP
                         // sessions on a transient 50–165 ms DTIM/handover stall.
                         deferred_parity.clear();
-                        deferred_parity_deadline = None;
+                        commit_pending_frame_telemetry(
+                            &mut pending_frame_tele,
+                            Some(&telemetry),
+                            Some(&mut host_tx_prod),
+                            DeferredFlushReport::default(),
+                        );
                         host.on_drop_event(
                             "host_backpressure",
                             ef.capture_seq,
@@ -1029,10 +1051,18 @@ pub(crate) async fn run_host_streamer_with_cursor(
         }
     }
 
-    if !deferred_parity.is_empty() && !media_session.is_closed() {
-        let slices = std::mem::take(&mut deferred_parity);
-        flush_deferred_parity(&media_session, slices).await;
-    }
+    let shutdown_report = if !deferred_parity.is_empty() && !media_session.is_closed() {
+        deferred_parity.flush_for_shutdown(&media_session).await
+    } else {
+        deferred_parity.clear();
+        DeferredFlushReport::default()
+    };
+    commit_pending_frame_telemetry(
+        &mut pending_frame_tele,
+        Some(&telemetry),
+        Some(&mut host_tx_prod),
+        shutdown_report,
+    );
     host_stop.store(true, Ordering::SeqCst);
     // Allow QUIC transport a brief flush window so the final logged `FrameHost` datagrams
     // leave the socket before `media_session` drops and sends `CONNECTION_CLOSE`.

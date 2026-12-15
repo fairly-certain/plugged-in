@@ -594,6 +594,21 @@ impl FlightRecord {
         }
     }
 
+    /// Add actually-transmitted stage-2 deferred parity slices and bytes onto a `FrameHost`
+    /// record before emitting it to the flight recorder or JSONL trace writer.
+    #[inline]
+    pub fn add_repeat_wire_accounting(&mut self, repeat_slices: u16, repeat_bytes: u32) {
+        if self.kind != FlightRecordKind::FrameHost as u8 || (repeat_slices == 0 && repeat_bytes == 0)
+        {
+            return;
+        }
+        self.field_c = self.field_c.saturating_add(repeat_slices);
+        let raw_aux3 = self.aux3 as u64;
+        let fec_group = raw_aux3 & 0xFFFF_FFFF;
+        let wire_with_fec = ((raw_aux3 >> 32) as u32).saturating_add(repeat_bytes);
+        self.aux3 = ((u64::from(wire_with_fec) << 32) | fec_group) as i64;
+    }
+
     /// Construct a host-domain stage-timings companion record for `frame_id`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -2139,5 +2154,28 @@ mod tests {
         let st = rec.stats();
         assert_eq!(st.capacity, 16_384);
         assert_eq!(st.bytes_allocated, 1_048_576);
+    }
+
+    #[test]
+    fn frame_host_add_repeat_wire_accounting_preserves_fec_group() {
+        let mut rec = FlightRecord::frame_host(
+            300, 1, 7, false, false, 700, 1_500, 2, 4, 35_000, 0, 100, 200,
+        );
+        rec.add_repeat_wire_accounting(1, 800);
+        match rec.to_trace_event().expect("frame_host converts").event {
+            TraceEventKind::FrameHost {
+                wire_bytes,
+                wire_with_fec_bytes,
+                slice_count,
+                fec_group,
+                ..
+            } => {
+                assert_eq!(wire_bytes, 700);
+                assert_eq!(wire_with_fec_bytes, 2_300);
+                assert_eq!(slice_count, 3);
+                assert_eq!(fec_group, 4);
+            }
+            other => panic!("unexpected event kind: {other:?}"),
+        }
     }
 }

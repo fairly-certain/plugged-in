@@ -1005,16 +1005,16 @@ impl InFlightFrame {
         }
     }
 
-    /// True when this incomplete non-keyframe uses host-side deferred parity and has not received
-    /// any parity slices yet, meaning its parity burst was intentionally held on the host (`~4 ms`
-    /// or until `N+1`).
+    /// True when this incomplete non-keyframe uses host-side deferred parity and has not yet
+    /// received all of its parity slices (either none arrived yet, or only a subset arrived from
+    /// stage 1 while stage 2 / remaining deferred parity is still in flight).
     #[inline]
     fn awaiting_deferred_parity(&self) -> bool {
         uses_deferred_parity(
             (self.header.flags & FLAG_KEYFRAME) != 0,
             self.header.data_slices,
             self.header.fec_slices,
-        ) && self.received_parity == 0
+        ) && self.received_parity < usize::from(self.header.fec_slices)
     }
 
     #[inline]
@@ -3305,5 +3305,36 @@ mod tests {
             );
             assert_eq!(rx_b.stats().frames_dropped_incomplete, 1);
         }
+
+        // Case 5: Two-stage deferred parity on a 2-data-slice frame (`2` data + `2` parity):
+        // Data slice 0 arrives at t = 10 ms and stage-1 parity slice 0 arrives at t = 14 ms
+        // (while data slice 1 and stage-1 parity slice 1 were lost in a fade). Frame 3 completes
+        // at t = 18.33 ms (`> 14 ms + 4 ms`), yet frame 2 still awaits its missing deferred parity
+        // slice (`received_parity == 1 < fec_slices == 2`) and is rescued when stage-2 parity
+        // slice 1 arrives inside frame 3's 4 ms grace. A subsequent duplicate stage-2 parity slice
+        // for the already-completed frame 2 must be ignored without inflating duplicate counters.
+        let mut rx5 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx5.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(rx5.push_datagram_bytes_at(s2[0].clone(), 10_000).unwrap().is_none());
+        assert!(rx5.push_datagram_bytes_at(s2[2].clone(), 14_000).unwrap().is_none());
+        assert!(
+            rx5.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none(),
+            "frame 3 must defer for 2-slice frame still missing 1 of 2 deferred parity slices"
+        );
+        assert_eq!(rx5.next_grace_deadline_us(), Some(18_330 + DEFAULT_REORDER_GRACE_US));
+        let f2_5 = rx5
+            .push_datagram_bytes_at(s2[3].clone(), 19_000)
+            .unwrap()
+            .expect("stage-2 deferred parity slice 1 must rescue frame 2");
+        assert_eq!(f2_5.frame_id, 2);
+        assert!(f2_5.fec_recovered);
+        assert_eq!(rx5.poll_ready_at(19_000).unwrap().unwrap().frame_id, 3);
+        let dup_before = rx5.stats().duplicate_slices;
+        let rx_before = rx5.stats().slices_received;
+        assert!(rx5.push_datagram_bytes_at(s2[2].clone(), 19_500).unwrap().is_none());
+        assert_eq!(rx5.stats().duplicate_slices, dup_before);
+        assert_eq!(rx5.stats().slices_received, rx_before);
+        assert!(!rx5.needs_keyframe());
+        assert!(rx5.drain_drops().is_empty());
     }
 }

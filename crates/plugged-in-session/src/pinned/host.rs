@@ -37,8 +37,8 @@ use crate::config::HostSourceMode;
 use crate::host_streamer::{HostCursor, spawn_cursor_sender};
 use crate::leg_pair::LegSession;
 use crate::media_send::{
-    DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, HostRecoverySuppressor, effective_max_dgram,
-    flush_deferred_parity, send_scheduled,
+    DeferredFlushReport, DeferredParityQueue, FrameSendError, HostRecoverySuppressor,
+    PendingHostFrameTelemetry, commit_pending_frame_telemetry, effective_max_dgram, send_scheduled,
 };
 use crate::recovery::{
     FirstPictureRecoveryConfig, ForcedIdrThrottle, GateAckOutcome, GenerationFencedAbrGate,
@@ -660,7 +660,8 @@ pub(crate) async fn send_encoded_frame_pinned<S: TransportSession>(
 }
 
 /// [`send_encoded_frame_pinned`] plus the slice count, total wire-with-FEC bytes handed to
-/// QUIC (`0` unless `Sent`), and any deferred parity slices for 1–2 slice non-keyframe frames.
+/// QUIC (`0` unless `Sent`), deferred parity slices for 1–3 slice non-keyframe frames, and
+/// whether a second staggered parity flush should be scheduled.
 #[allow(clippy::too_many_arguments)]
 async fn send_encoded_frame_pinned_counted<S: TransportSession>(
     media_session: &S,
@@ -670,7 +671,7 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
     strided_fec: bool,
     target_bitrate_kbps: Option<u32>,
     audio: Option<&AudioGrant>,
-) -> (PinnedSendOutcome, u16, u32, Vec<Bytes>) {
+) -> (PinnedSendOutcome, u16, u32, Vec<Bytes>, bool) {
     let outcome = match send_scheduled(
         media_session,
         frame,
@@ -689,6 +690,7 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
                 report.slice_count,
                 report.wire_with_fec_bytes,
                 report.deferred_parity,
+                report.deferred_parity_repeat,
             );
         }
         Err(FrameSendError::OversizedDatagram {
@@ -707,7 +709,7 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
         Err(FrameSendError::Rejected) => PinnedSendOutcome::Rejected,
         Err(FrameSendError::Disconnected) => PinnedSendOutcome::Closed,
     };
-    (outcome, 0, 0, Vec::new())
+    (outcome, 0, 0, Vec::new(), false)
 }
 
 /// Recover from a mid-session media path-MTU shrink without touching either session: count the
@@ -753,14 +755,9 @@ struct HostSendTiming {
     abr_kbps: u32,
 }
 
-/// Record `FrameHost` + `HostStages` (all 7 host stages, telescoping to `host_total_us`) for a
+/// Build `FrameHost` + `HostStages` (all 7 host stages, telescoping to `host_total_us`) for a
 /// sent frame, mirroring the legacy host streamer so pinned traces have zero host gaps.
-fn record_pinned_frame_host(
-    tele: &TelemetryHub,
-    mut prod: Option<&mut telemetry::FlightRecorderProducer>,
-    ef: &EncodedFrame,
-    t: HostSendTiming,
-) {
+fn build_pinned_frame_host(ef: &EncodedFrame, t: HostSendTiming) -> PendingHostFrameTelemetry {
     let origin_us = if ef.source_pts_us > 0 {
         ef.source_pts_us
     } else {
@@ -810,24 +807,15 @@ fn record_pinned_frame_host(
         clamp(ch_queue_us),
         clamp(quic_tx_us),
     );
-    for r in [rec, stages_rec] {
-        if !prod.as_deref_mut().is_some_and(|p| p.record(r)) {
-            tele.record_flight(r);
-        }
-    }
-    if tele.has_writer()
-        && let Some(tev) = rec.to_trace_event()
-    {
-        tele.emit_trace(
-            tev.with_stage(telemetry::host_stages::SOURCE_PTS_TO_DEQUEUE, pts_to_deq_us)
-                .with_stage(telemetry::host_stages::DEQUEUE_TO_ENC_IN, deq_to_enc_us)
-                .with_stage(telemetry::host_stages::COLOR_CONVERT, 0)
-                .with_stage(telemetry::host_stages::ENCODE, encode_us)
-                .with_stage(telemetry::host_stages::ENC_OUT_QUEUE, 0)
-                .with_stage(telemetry::host_stages::CHANNEL_QUEUE, ch_queue_us)
-                .with_stage(telemetry::host_stages::QUIC_SLICE_TX, quic_tx_us),
-        );
-    }
+    PendingHostFrameTelemetry::new(
+        rec,
+        stages_rec,
+        pts_to_deq_us,
+        deq_to_enc_us,
+        encode_us,
+        ch_queue_us,
+        quic_tx_us,
+    )
 }
 
 struct ReleasedInjector {
@@ -2470,7 +2458,9 @@ async fn run_streamer(
             } => true,
         };
 
-        let mut deferred_parity: Vec<Bytes> = Vec::new();
+        let mut deferred_parity = DeferredParityQueue::default();
+        let mut pending_frame_tele: Option<PendingHostFrameTelemetry> = None;
+        let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
         let mut cursor_worker = None;
         let mut bulk_worker = None;
         if active {
@@ -2649,10 +2639,7 @@ async fn run_streamer(
                 });
             let mut last_media_stats_publish: Option<Instant> = None;
 
-            let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
-
             let mut last_media_network_path: NetworkPath = media_session.network_path();
-            let mut deferred_parity_deadline: Option<tokio::time::Instant> = None;
             let mut recovery_suppressor = HostRecoverySuppressor::default();
             // 10 Hz path/tier observation so relay clamping engages and lifts even on a static screen
             // (no frames flowing) and time-driven stress presets advance.
@@ -2686,6 +2673,15 @@ async fn run_streamer(
                 stats
                     .relayed_low_bandwidth
                     .store(relay_clamp.is_relayed_low_bandwidth(), Ordering::Release);
+                if relay_clamp.video_paused() {
+                    deferred_parity.clear();
+                    commit_pending_frame_telemetry(
+                        &mut pending_frame_tele,
+                        telemetry.as_deref(),
+                        host_tx_prod.as_mut(),
+                        DeferredFlushReport::default(),
+                    );
+                }
                 // The paired `VI` leg shares the physical link with `VO` bulk: feed its RTT/CE/loss.
                 if let Some(ref feed) = bulk_feed
                     && last_media_stats_publish
@@ -2738,16 +2734,25 @@ async fn run_streamer(
                         last_media_network_path = media_session.network_path();
                     }
                     () = carrier_changed(&carrier_signal, last_tier, || media_session.carrier_tier()) => continue,
-                    () = async {
-                        if let Some(dl) = deferred_parity_deadline {
+                    dl = async {
+                        if let Some(dl) = deferred_parity.next_deadline() {
                             tokio::time::sleep_until(dl).await;
+                            dl
                         } else {
-                            std::future::pending::<()>().await;
+                            std::future::pending::<tokio::time::Instant>().await
                         }
-                    }, if !deferred_parity.is_empty() => {
-                        let slices = std::mem::take(&mut deferred_parity);
-                        deferred_parity_deadline = None;
-                        flush_deferred_parity(&media_session, slices).await;
+                    }, if !deferred_parity.is_empty() && !relay_clamp.video_paused() => {
+                        let report = deferred_parity
+                            .flush_due(&media_session, tokio::time::Instant::now().max(dl))
+                            .await;
+                        if report.is_repeat || deferred_parity.is_empty() {
+                            commit_pending_frame_telemetry(
+                                &mut pending_frame_tele,
+                                telemetry.as_deref(),
+                                host_tx_prod.as_mut(),
+                                report,
+                            );
+                        }
                     }
                     _ = path_tick.tick() => {
                         if let Some(ledger) = blackout.as_ref() {
@@ -2784,15 +2789,29 @@ async fn run_streamer(
                                     }
                                     continue;
                                 }
-                                if !deferred_parity.is_empty() {
-                                    let slices = std::mem::take(&mut deferred_parity);
-                                    deferred_parity_deadline = None;
-                                    flush_deferred_parity(&media_session, slices).await;
-                                }
                                 if relay_clamp.video_paused() {
                                     // `DirectOnlyPause`: drop video while relayed; `VO` stays live.
+                                    deferred_parity.clear();
+                                    commit_pending_frame_telemetry(
+                                        &mut pending_frame_tele,
+                                        telemetry.as_deref(),
+                                        host_tx_prod.as_mut(),
+                                        DeferredFlushReport::default(),
+                                    );
                                     continue;
                                 }
+                                let pre_report = deferred_parity
+                                    .flush_before_next_frame(
+                                        &media_session,
+                                        tokio::time::Instant::now(),
+                                    )
+                                    .await;
+                                commit_pending_frame_telemetry(
+                                    &mut pending_frame_tele,
+                                    telemetry.as_deref(),
+                                    host_tx_prod.as_mut(),
+                                    pre_report,
+                                );
                                 let send_us = now_monotonic_us();
                                 ef.send_ts_us = send_us;
                                 let (abr_kbps, need_vcfg_reannounce, current_wire_gen) = abr
@@ -2833,7 +2852,13 @@ async fn run_streamer(
                                 // Query the live `VI` datagram ceiling per frame (never cached).
                                 let max_dgram = effective_max_dgram(&media_session, remote_ip);
                                 let strided_fec = peer_supports_strided_fec.load(Ordering::Acquire);
-                                let (outcome, slice_count, wire_with_fec_bytes, frame_deferred) =
+                                let (
+                                    outcome,
+                                    slice_count,
+                                    wire_with_fec_bytes,
+                                    frame_deferred,
+                                    frame_deferred_repeat,
+                                ) =
                                     send_encoded_frame_pinned_counted(
                                         &media_session,
                                         &ef,
@@ -2853,10 +2878,13 @@ async fn run_streamer(
                                                 throttle.on_idr_sent(Instant::now(), ef.frame_id);
                                             }
                                         }
+                                        let armed_repeat = frame_deferred_repeat
+                                            && !frame_deferred.is_empty();
                                         if !frame_deferred.is_empty() {
-                                            deferred_parity = frame_deferred;
-                                            deferred_parity_deadline = Some(
-                                                tokio::time::Instant::now() + DEFERRED_PARITY_IDLE_FLUSH,
+                                            deferred_parity.schedule(
+                                                tokio::time::Instant::now(),
+                                                frame_deferred,
+                                                frame_deferred_repeat,
                                             );
                                         }
                                         if ef.frame_id > 0 {
@@ -2864,9 +2892,7 @@ async fn run_streamer(
                                             stats.width.store(ef.width, Ordering::Release);
                                             stats.height.store(ef.height, Ordering::Release);
                                             if let Some(ref tele) = telemetry {
-                                                record_pinned_frame_host(
-                                                    tele,
-                                                    host_tx_prod.as_mut(),
+                                                let entry = build_pinned_frame_host(
                                                     &ef,
                                                     HostSendTiming {
                                                         enc_start_us,
@@ -2878,6 +2904,17 @@ async fn run_streamer(
                                                         abr_kbps,
                                                     },
                                                 );
+                                                if armed_repeat {
+                                                    commit_pending_frame_telemetry(
+                                                        &mut pending_frame_tele,
+                                                        Some(tele),
+                                                        host_tx_prod.as_mut(),
+                                                        DeferredFlushReport::default(),
+                                                    );
+                                                    pending_frame_tele = Some(entry);
+                                                } else {
+                                                    entry.emit(tele, host_tx_prod.as_mut(), 0, 0);
+                                                }
                                             }
                                         }
                                     }
@@ -2886,7 +2923,12 @@ async fn run_streamer(
                                         max_allowed,
                                     } => {
                                         deferred_parity.clear();
-                                        deferred_parity_deadline = None;
+                                        commit_pending_frame_telemetry(
+                                            &mut pending_frame_tele,
+                                            telemetry.as_deref(),
+                                            host_tx_prod.as_mut(),
+                                            DeferredFlushReport::default(),
+                                        );
                                         recovery_suppressor.arm(Instant::now());
                                         handle_pinned_oversized_datagram(
                                             &stats,
@@ -2900,7 +2942,12 @@ async fn run_streamer(
                                     PinnedSendOutcome::DroppedCongested | PinnedSendOutcome::Rejected => {
                                         if outcome == PinnedSendOutcome::DroppedCongested {
                                             deferred_parity.clear();
-                                            deferred_parity_deadline = None;
+                                            commit_pending_frame_telemetry(
+                                                &mut pending_frame_tele,
+                                                telemetry.as_deref(),
+                                                host_tx_prod.as_mut(),
+                                                DeferredFlushReport::default(),
+                                            );
                                             if recover_congested_frame_throttled(
                                                 &abr,
                                                 &input_wake,
@@ -2959,9 +3006,22 @@ async fn run_streamer(
         stop_ctrl_and_release_input(internal_shutdown_tx, ctrl_task, ctrl_spawned_at, &stats).await;
         workers_guard.ctrl = None;
 
-        if !disconnected && !deferred_parity.is_empty() && !media_session.is_closed() {
-            flush_deferred_parity(&media_session, deferred_parity).await;
-        }
+        let shutdown_report = if !disconnected
+            && !deferred_parity.is_empty()
+            && !relay_clamp.video_paused()
+            && !media_session.is_closed()
+        {
+            deferred_parity.flush_for_shutdown(&media_session).await
+        } else {
+            deferred_parity.clear();
+            DeferredFlushReport::default()
+        };
+        commit_pending_frame_telemetry(
+            &mut pending_frame_tele,
+            telemetry.as_deref(),
+            host_tx_prod.as_mut(),
+            shutdown_report,
+        );
         let failure = disconnected
             .then(|| {
                 if superseded {

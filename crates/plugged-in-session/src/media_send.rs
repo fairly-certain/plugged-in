@@ -44,6 +44,13 @@ const MID_BITRATE_THRESHOLD_KBPS: u32 = 4_000;
 /// Bitrate threshold at or above which medium (`3..=15`-slice) WAN P-frames also receive
 /// 4-group strided parity to survive 3–4 packet Wi-Fi A-MPDU fades.
 const HIGH_BITRATE_BURST_FEC_THRESHOLD_KBPS: u32 = 8_000;
+/// Bitrate threshold strictly above constrained 4G/LTE (`5–10 Mbps`) at or above which healthy
+/// broadband/Wi-Fi WAN links enable:
+/// - `25%` strided FEC (`fg <= 4`, `min_parity_groups = 6`) on keyframes and `16..=128`-slice
+///   P-frames (surviving 6–23 packet fades without saturating an 8–10 Mbps 4G link), and
+/// - two-stage staggered deferred parity (`0 ms / +4 ms / +8 ms`) on tiny `1–2` data-slice
+///   P-frames (surviving `5–7 ms` Wi-Fi micro-fades).
+const FAST_WAN_BURST_FEC_THRESHOLD_KBPS: u32 = 12_000;
 /// Minimum assumed link rate (750 kbps) when computing adaptive keyframe send budgets.
 const KEYFRAME_BUDGET_MIN_BPS: u128 = 750_000;
 /// Sub-millisecond WAN TX burst pacing quantum (off Tokio's 1 ms timer wheel via [`pace_sleep`]).
@@ -65,12 +72,325 @@ const SEND_BUFFER_HEADROOM: usize = 1536;
 /// past a 0.5–2 ms Wi-Fi A-MPDU burst while landing mid-interval at 120 Hz / 8.33 ms before
 /// the next frame starts).
 pub const DEFERRED_PARITY_IDLE_FLUSH: Duration = Duration::from_millis(4);
+/// Second-stage flush delay for tiny (`1–2` data-slice) fast-WAN P-frames (`>= 12 Mbps`),
+/// providing a third transmission window (`0 ms / 4 ms / 8 ms` nominal) so a `5–7 ms` Wi-Fi
+/// micro-fade does not wipe both the data slice and its sole parity copy.
+pub const DEFERRED_PARITY_SECOND_FLUSH: Duration = Duration::from_millis(8);
+/// Minimum spacing between stage-1 and stage-2 deferred parity flushes so OS timer jitter or an
+/// early next frame never sends two identical parity copies back-to-back.
+const DEFERRED_PARITY_MIN_REPEAT_SPACING: Duration = Duration::from_millis(2);
 /// Best-effort flush budget for [`flush_deferred_parity`].
 const DEFERRED_PARITY_FLUSH_BUDGET: Duration = Duration::from_millis(4);
 /// Maximum window the host media sender suppresses already-queued dependent P-frames after a
 /// backpressure or mid-frame MTU shed requests a recovery IDR, draining the QUIC send buffer
 /// before the recovery IDR arrives while self-healing if no IDR is produced.
 pub const HOST_RECOVERY_PFRAME_SUPPRESS_MAX: Duration = Duration::from_millis(250);
+
+/// One scheduled batch popped from [`DeferredParityQueue`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredStage {
+    /// `true` for the second staggered copy (`+8 ms` / pre-next-frame), `false` for stage 1.
+    pub is_repeat: bool,
+    /// Parity datagrams to transmit.
+    pub slices: Vec<Bytes>,
+}
+
+/// Exact datagram/byte count transmitted by [`flush_deferred_parity`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlushStats {
+    pub slices_sent: u16,
+    pub bytes_sent: u32,
+}
+
+/// Result of flushing one stage from [`DeferredParityQueue`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeferredFlushReport {
+    pub slices_sent: u16,
+    pub bytes_sent: u32,
+    pub is_repeat: bool,
+}
+
+/// Two-stage scheduler for host-side deferred parity slices (`0 ms` data -> `+4 ms` stage 1 ->
+/// optional `+8 ms` / pre-next-frame stage 2 for tiny `1–2` data-slice high-bitrate WAN frames).
+///
+/// Guarantees bounded memory (at most one frame's parity pending), measures the anti-clumping
+/// gap from actual stage-1 flush completion (so backpressure never collapses stage 1 and stage 2
+/// back-to-back), accounts for every actually transmitted stage-2 repeat byte, and flushes at
+/// most one remaining stage during graceful shutdown.
+#[derive(Debug, Default)]
+pub struct DeferredParityQueue {
+    stage1: Option<(tokio::time::Instant, Vec<Bytes>)>,
+    stage2: Option<(tokio::time::Instant, Vec<Bytes>)>,
+    stage1_completed_at: Option<tokio::time::Instant>,
+}
+
+impl DeferredParityQueue {
+    /// True when no deferred parity stages are queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.stage1.is_none() && self.stage2.is_none()
+    }
+
+    /// Next scheduled flush deadline, if any stage is queued.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        self.stage1
+            .as_ref()
+            .or(self.stage2.as_ref())
+            .map(|(dl, _)| *dl)
+    }
+
+    /// Discard all pending deferred parity stages (e.g. on backpressure, MTU drop, or pause).
+    pub fn clear(&mut self) {
+        self.stage1 = None;
+        self.stage2 = None;
+        self.stage1_completed_at = None;
+    }
+
+    /// Schedule deferred parity `slices` for the frame just transmitted at `now`.
+    /// When `repeat` is `true`, arms a second staggered copy at `now + DEFERRED_PARITY_SECOND_FLUSH`.
+    pub fn schedule(&mut self, now: tokio::time::Instant, slices: Vec<Bytes>, repeat: bool) {
+        self.clear();
+        if slices.is_empty() {
+            return;
+        }
+        if repeat {
+            self.stage2 = Some((now + DEFERRED_PARITY_SECOND_FLUSH, slices.clone()));
+        }
+        self.stage1 = Some((now + DEFERRED_PARITY_IDLE_FLUSH, slices));
+    }
+
+    /// Pop the next stage whose deadline has arrived at `now`.
+    /// Call [`Self::note_stage1_completed`] after flushing a stage-1 batch so stage 2's minimum
+    /// spacing is measured from actual flush completion rather than flush start.
+    pub fn take_due_stage(&mut self, now: tokio::time::Instant) -> Option<DeferredStage> {
+        if let Some((dl, slices)) = self.stage1.take() {
+            if now >= dl {
+                return Some(DeferredStage {
+                    is_repeat: false,
+                    slices,
+                });
+            }
+            self.stage1 = Some((dl, slices));
+            return None;
+        }
+        if let Some((dl2, slices)) = self.stage2.take() {
+            if now >= dl2 {
+                self.stage1_completed_at = None;
+                return Some(DeferredStage {
+                    is_repeat: true,
+                    slices,
+                });
+            }
+            self.stage2 = Some((dl2, slices));
+        }
+        None
+    }
+
+    /// Record actual stage-1 flush completion at `completed_at` and rebase stage 2's deadline
+    /// so backpressure during stage 1 can never cause stage 2 to fire less than
+    /// [`DEFERRED_PARITY_MIN_REPEAT_SPACING`] after stage 1 finished.
+    pub fn note_stage1_completed(&mut self, completed_at: tokio::time::Instant) {
+        self.stage1_completed_at = Some(completed_at);
+        if let Some((dl2, _)) = self.stage2.as_mut() {
+            let min_dl2 = completed_at + DEFERRED_PARITY_MIN_REPEAT_SPACING;
+            if *dl2 < min_dl2 {
+                *dl2 = min_dl2;
+            }
+        }
+    }
+
+    /// Pop at most one pending parity stage immediately before sending the next frame at `now`.
+    ///
+    /// - If stage 1 has not fired yet (early next frame), returns stage 1 and drops stage 2 so
+    ///   two identical copies are never emitted back-to-back.
+    /// - If stage 1 already finished and at least [`DEFERRED_PARITY_MIN_REPEAT_SPACING`] elapsed
+    ///   since completion, returns stage 2 right before the next frame's first slice.
+    pub fn take_before_next_frame_stage(
+        &mut self,
+        now: tokio::time::Instant,
+    ) -> Option<DeferredStage> {
+        if let Some((_, slices)) = self.stage1.take() {
+            self.stage2 = None;
+            self.stage1_completed_at = None;
+            return Some(DeferredStage {
+                is_repeat: false,
+                slices,
+            });
+        }
+        let completed_at = self.stage1_completed_at.take();
+        if let Some((_, slices)) = self.stage2.take() {
+            let spaced = completed_at.is_none_or(|t| {
+                now.saturating_duration_since(t) >= DEFERRED_PARITY_MIN_REPEAT_SPACING
+            });
+            if spaced {
+                return Some(DeferredStage {
+                    is_repeat: true,
+                    slices,
+                });
+            }
+        }
+        None
+    }
+
+    /// Pop at most one pending parity stage during graceful shutdown at `now` and clear the queue.
+    /// Applies the exact same completion-based [`DEFERRED_PARITY_MIN_REPEAT_SPACING`] guard as
+    /// [`Self::take_before_next_frame_stage`] so shutting down immediately after stage 1 completes
+    /// never emits a back-to-back duplicate stage 2.
+    pub fn take_for_shutdown_stage(&mut self, now: tokio::time::Instant) -> Option<DeferredStage> {
+        let stage = self.take_before_next_frame_stage(now);
+        self.clear();
+        stage
+    }
+
+    /// Flush the due stage at `now`, rebasing stage 2 from actual stage-1 completion time.
+    pub async fn flush_due<S: TransportSession>(
+        &mut self,
+        session: &S,
+        now: tokio::time::Instant,
+    ) -> DeferredFlushReport {
+        let Some(stage) = self.take_due_stage(now) else {
+            return DeferredFlushReport::default();
+        };
+        let stats = flush_deferred_parity(session, stage.slices).await;
+        if !stage.is_repeat {
+            self.note_stage1_completed(tokio::time::Instant::now());
+        }
+        DeferredFlushReport {
+            slices_sent: stats.slices_sent,
+            bytes_sent: stats.bytes_sent,
+            is_repeat: stage.is_repeat,
+        }
+    }
+
+    /// Flush at most one pending stage right before sending the next frame at `now`.
+    pub async fn flush_before_next_frame<S: TransportSession>(
+        &mut self,
+        session: &S,
+        now: tokio::time::Instant,
+    ) -> DeferredFlushReport {
+        let Some(stage) = self.take_before_next_frame_stage(now) else {
+            return DeferredFlushReport::default();
+        };
+        let stats = flush_deferred_parity(session, stage.slices).await;
+        DeferredFlushReport {
+            slices_sent: stats.slices_sent,
+            bytes_sent: stats.bytes_sent,
+            is_repeat: stage.is_repeat,
+        }
+    }
+
+    /// Flush at most one pending stage during graceful shutdown, honoring the 2 ms repeat spacing.
+    pub async fn flush_for_shutdown<S: TransportSession>(
+        &mut self,
+        session: &S,
+    ) -> DeferredFlushReport {
+        let Some(stage) = self.take_for_shutdown_stage(tokio::time::Instant::now()) else {
+            return DeferredFlushReport::default();
+        };
+        let stats = flush_deferred_parity(session, stage.slices).await;
+        DeferredFlushReport {
+            slices_sent: stats.slices_sent,
+            bytes_sent: stats.bytes_sent,
+            is_repeat: stage.is_repeat,
+        }
+    }
+}
+
+/// Pending `FrameHost` + `HostStages` telemetry held briefly (nominally `<= 8 ms`, or slightly
+/// longer if stage-1 backpressure rebases stage 2) while stage-2 repeat deferred parity is armed
+/// so repeat slices/bytes are attributed to the originating frame itself, including when the
+/// stream goes idle, pauses, or shuts down.
+#[derive(Debug)]
+pub(crate) struct PendingHostFrameTelemetry {
+    rec: crate::telemetry::FlightRecord,
+    stages_rec: crate::telemetry::FlightRecord,
+    pts_to_deq_us: u64,
+    deq_to_enc_us: u64,
+    encode_us: u64,
+    ch_queue_us: u64,
+    quic_tx_us: u64,
+}
+
+impl PendingHostFrameTelemetry {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        rec: crate::telemetry::FlightRecord,
+        stages_rec: crate::telemetry::FlightRecord,
+        pts_to_deq_us: u64,
+        deq_to_enc_us: u64,
+        encode_us: u64,
+        ch_queue_us: u64,
+        quic_tx_us: u64,
+    ) -> Self {
+        Self {
+            rec,
+            stages_rec,
+            pts_to_deq_us,
+            deq_to_enc_us,
+            encode_us,
+            ch_queue_us,
+            quic_tx_us,
+        }
+    }
+
+    pub(crate) fn emit(
+        mut self,
+        tele: &crate::TelemetryHub,
+        mut prod: Option<&mut crate::telemetry::FlightRecorderProducer>,
+        repeat_slices: u16,
+        repeat_bytes: u32,
+    ) {
+        self.rec
+            .add_repeat_wire_accounting(repeat_slices, repeat_bytes);
+        for r in [self.rec, self.stages_rec] {
+            if !prod.as_deref_mut().is_some_and(|p| p.record(r)) {
+                tele.record_flight(r);
+            }
+        }
+        if tele.has_writer()
+            && let Some(tev) = self.rec.to_trace_event()
+        {
+            tele.emit_trace(
+                tev.with_stage(
+                    crate::telemetry::host_stages::SOURCE_PTS_TO_DEQUEUE,
+                    self.pts_to_deq_us,
+                )
+                .with_stage(
+                    crate::telemetry::host_stages::DEQUEUE_TO_ENC_IN,
+                    self.deq_to_enc_us,
+                )
+                .with_stage(crate::telemetry::host_stages::COLOR_CONVERT, 0)
+                .with_stage(crate::telemetry::host_stages::ENCODE, self.encode_us)
+                .with_stage(crate::telemetry::host_stages::ENC_OUT_QUEUE, 0)
+                .with_stage(crate::telemetry::host_stages::CHANNEL_QUEUE, self.ch_queue_us)
+                .with_stage(crate::telemetry::host_stages::QUIC_SLICE_TX, self.quic_tx_us),
+            );
+        }
+    }
+}
+
+/// Commit a pending repeat-armed `FrameHost` record using a [`DeferredFlushReport`] (applying
+/// repeat slices/bytes only when `report.is_repeat` is true).
+pub(crate) fn commit_pending_frame_telemetry(
+    slot: &mut Option<PendingHostFrameTelemetry>,
+    tele: Option<&crate::TelemetryHub>,
+    prod: Option<&mut crate::telemetry::FlightRecorderProducer>,
+    report: DeferredFlushReport,
+) {
+    let Some(entry) = slot.take() else {
+        return;
+    };
+    let Some(tele) = tele else {
+        return;
+    };
+    let (repeat_slices, repeat_bytes) = if report.is_repeat {
+        (report.slices_sent, report.bytes_sent)
+    } else {
+        (0, 0)
+    };
+    entry.emit(tele, prod, repeat_slices, repeat_bytes);
+}
 
 /// Local host media-sender guard that sheds queued dependent P-frames after a frame send abort
 /// requested a recovery IDR, so dead P-frames never stuff a congested QUIC send buffer ahead of
@@ -202,6 +522,18 @@ pub fn compute_slice_config(
                 && target_bitrate_kbps.is_some_and(|k| k < HIGH_BITRATE_BURST_FEC_THRESHOLD_KBPS))
         {
             (fec_group_size, 2)
+        } else if target_bitrate_kbps.is_some_and(|k| k >= FAST_WAN_BURST_FEC_THRESHOLD_KBPS)
+            && (is_keyframe || est_data_slices >= 16)
+        {
+            // Healthy fast WAN (>= 12 Mbps, strictly above constrained 4G/LTE): give keyframes and
+            // 16..=128-slice scene-cut P-frames 25% strided FEC (fg <= 4, min 6 groups) to survive
+            // 6–23 packet Wi-Fi fades without bloating giant >128-slice 4K IDRs past fg <= 8.
+            let g = if est_data_slices <= 128 {
+                fec_group_size.min(4)
+            } else {
+                fec_group_size.min(8)
+            };
+            (g, 6)
         } else {
             let g = if is_keyframe || est_data_slices > 32 {
                 fec_group_size.min(8)
@@ -350,6 +682,14 @@ pub struct SlicedSendReport {
     /// next frame or after [`DEFERRED_PARITY_IDLE_FLUSH`]) rather than adjacent to the data slices
     /// inside the same Wi-Fi A-MPDU burst.
     pub deferred_parity: Vec<Bytes>,
+    /// True when [`Self::deferred_parity`] should be scheduled with a second staggered pass
+    /// ([`DEFERRED_PARITY_SECOND_FLUSH`] / pre-next-frame) via [`DeferredParityQueue`]: enabled
+    /// only for tiny `1–2` data-slice non-keyframe WAN frames at `>= 12 Mbps` so `5–7 ms` Wi-Fi
+    /// micro-fades cannot drop both the data slice and its sole deferred parity copy.
+    pub deferred_parity_repeat: bool,
+    /// Planned byte count of the optional stage-2 repeat copy (`0` when `!deferred_parity_repeat`).
+    /// Actual transmitted repeat slices and bytes are reported in [`DeferredFlushReport`].
+    pub deferred_parity_repeat_bytes: u32,
 }
 
 /// Slice `frame` against `max_dgram` (+ interleaved XOR FEC when enabled) and send every
@@ -532,24 +872,43 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
             return Err(classify_send_error(session, &e));
         }
     }
+    let deferred_parity_repeat = !deferred_parity.is_empty()
+        && deferred_parity.len() <= 2
+        && max_dgram <= TAILSCALE_SAFE_MAX_DGRAM
+        && target_bitrate_kbps.is_some_and(|k| k >= FAST_WAN_BURST_FEC_THRESHOLD_KBPS);
+    let deferred_parity_repeat_bytes = if deferred_parity_repeat {
+        deferred_parity
+            .iter()
+            .fold(0u32, |acc, s| acc.saturating_add(s.len().min(u32::MAX as usize) as u32))
+    } else {
+        0
+    };
     Ok(SlicedSendReport {
         slice_count,
         wire_with_fec_bytes,
         deferred_parity,
+        deferred_parity_repeat,
+        deferred_parity_repeat_bytes,
     })
 }
 
-/// Best-effort flush of deferred parity slices from the preceding 1- or 2-slice P-frame.
+/// Best-effort flush of deferred parity slices from the preceding 1- to 3-slice P-frame.
 ///
 /// Intended to run right before the next frame's first slice or after
 /// [`DEFERRED_PARITY_IDLE_FLUSH`] if the stream goes idle. Uses a short bounded wait and ignores
-/// transient send failures so deferred parity never stalls live video.
-pub async fn flush_deferred_parity<S: TransportSession>(session: &S, slices: Vec<Bytes>) {
+/// transient send failures so deferred parity never stalls live video. Returns the exact number
+/// of datagrams and bytes handed to `session`.
+pub async fn flush_deferred_parity<S: TransportSession>(
+    session: &S,
+    slices: Vec<Bytes>,
+) -> FlushStats {
+    let mut stats = FlushStats::default();
     if slices.is_empty() || session.is_closed() {
-        return;
+        return stats;
     }
     let deadline = Instant::now() + DEFERRED_PARITY_FLUSH_BUDGET;
     for slice in slices {
+        let len = slice.len().min(u32::MAX as usize) as u32;
         if wait_for_slice_space(session, slice.len(), deadline, None)
             .await
             .is_err()
@@ -559,7 +918,10 @@ pub async fn flush_deferred_parity<S: TransportSession>(session: &S, slices: Vec
         if session.send_raw_datagram(slice).is_err() {
             break;
         }
+        stats.slices_sent = stats.slices_sent.saturating_add(1);
+        stats.bytes_sent = stats.bytes_sent.saturating_add(len);
     }
+    stats
 }
 
 async fn pace_sleep(dur: Duration, deadline_budget: Duration) {
@@ -1470,5 +1832,253 @@ mod tests {
         .expect("6-slice fast WAN frame sends");
         assert_eq!(rep6_wan.slice_count, 10);
         assert!(rep6_wan.deferred_parity.is_empty());
+        assert!(!rep6_wan.deferred_parity_repeat);
+    }
+
+    #[tokio::test]
+    async fn high_bitrate_wan_large_frames_get_six_groups_fg4_and_tiny_frames_arm_two_stage_parity() {
+        // Large WAN frames (16..=128 slices) and keyframes at >= 12 Mbps cap fg <= 4 with 6+ parity
+        // groups; giant >128-slice frames cap fg <= 8; 4G (<12 Mbps) and Near-3G (<2 Mbps) stay lean.
+        let kf_33 = compute_slice_config(8, 33, true, true, Some(20_000));
+        assert_eq!(kf_33.fec_group_size, 4);
+        assert_eq!(kf_33.min_parity_groups, 6);
+
+        let p_20 = compute_slice_config(8, 20, false, true, Some(35_000));
+        assert_eq!(p_20.fec_group_size, 4);
+        assert_eq!(p_20.min_parity_groups, 6);
+
+        let giant_200 = compute_slice_config(16, 200, true, true, Some(35_000));
+        assert_eq!(giant_200.fec_group_size, 8);
+        assert_eq!(giant_200.min_parity_groups, 6);
+
+        let lte_20 = compute_slice_config(8, 20, false, true, Some(9_000));
+        assert_eq!(lte_20.fec_group_size, 8);
+        assert_eq!(lte_20.min_parity_groups, 4);
+
+        let near3g_20 = compute_slice_config(8, 20, false, true, Some(1_000));
+        assert_eq!(near3g_20.fec_group_size, 8);
+        assert_eq!(near3g_20.min_parity_groups, 1);
+
+        let (tx, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 84);
+        let max_payload = (TAILSCALE_SAFE_MAX_DGRAM - 16) - VIDEO_SLICE_HDR_LEN;
+
+        // 1-slice and 2-slice P-frames on >= 12 Mbps WAN arm two-stage deferred parity repeat.
+        let f1 = test_frame(1, 500, false);
+        let rep1_wan = send_scheduled(
+            &tx,
+            &f1,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            8,
+            false,
+            true,
+            Some(35_000),
+            None,
+        )
+        .await
+        .expect("1-slice WAN frame sends");
+        assert_eq!(rep1_wan.deferred_parity.len(), 1);
+        assert!(rep1_wan.deferred_parity_repeat);
+
+        let f2 = test_frame(2, 2 * max_payload, false);
+        let rep2_wan = send_scheduled(
+            &tx,
+            &f2,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            8,
+            false,
+            true,
+            Some(35_000),
+            None,
+        )
+        .await
+        .expect("2-slice WAN frame sends");
+        assert_eq!(rep2_wan.deferred_parity.len(), 2);
+        assert!(rep2_wan.deferred_parity_repeat);
+
+        // 3-slice WAN frame, 4G (<12 Mbps), Near-3G (<2 Mbps), and LAN (>1200 B MTU) do NOT repeat.
+        let f3 = test_frame(3, 3 * max_payload, false);
+        let rep3_wan = send_scheduled(
+            &tx,
+            &f3,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            4,
+            false,
+            true,
+            Some(35_000),
+            None,
+        )
+        .await
+        .expect("3-slice WAN frame sends");
+        assert_eq!(rep3_wan.deferred_parity.len(), 3);
+        assert!(!rep3_wan.deferred_parity_repeat);
+
+        let rep1_4g = send_scheduled(
+            &tx,
+            &f1,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            4,
+            false,
+            true,
+            Some(9_000),
+            None,
+        )
+        .await
+        .expect("1-slice 4G frame sends");
+        assert_eq!(rep1_4g.deferred_parity.len(), 1);
+        assert!(!rep1_4g.deferred_parity_repeat);
+
+        let rep1_lan = send_scheduled(&tx, &f1, 1_400, 4, false, true, Some(35_000), None)
+            .await
+            .expect("1-slice LAN-MTU frame sends");
+        assert!(!rep1_lan.deferred_parity_repeat);
+    }
+
+    #[test]
+    fn deferred_parity_queue_enforces_two_stage_spacing_and_never_double_flushes() {
+        let t0 = tokio::time::Instant::now();
+        let pkt = vec![Bytes::from_static(b"p0")];
+
+        // Normal 120 Hz timeline: stage 1 fires at +4 ms, finishes at +4.1 ms, stage 2 fires
+        // pre-next-frame at +8.33 ms.
+        let mut q = DeferredParityQueue::default();
+        q.schedule(t0, pkt.clone(), true);
+        assert_eq!(q.next_deadline(), Some(t0 + DEFERRED_PARITY_IDLE_FLUSH));
+        assert!(q.take_due_stage(t0 + Duration::from_millis(3)).is_none());
+        let s1 = q
+            .take_due_stage(t0 + Duration::from_millis(4))
+            .expect("stage 1 due at +4 ms");
+        assert!(!s1.is_repeat);
+        assert_eq!(s1.slices, pkt);
+        q.note_stage1_completed(t0 + Duration::from_micros(4_100));
+        assert_eq!(q.next_deadline(), Some(t0 + DEFERRED_PARITY_SECOND_FLUSH));
+        let s2 = q
+            .take_before_next_frame_stage(t0 + Duration::from_micros(8_330))
+            .expect("stage 2 spaced >= 2 ms after stage 1 completion");
+        assert!(s2.is_repeat);
+        assert_eq!(s2.slices, pkt);
+        assert!(q.is_empty());
+
+        // Backpressure during stage-1 flush: stage 1 starts at +4 ms and finishes at +7.9 ms ->
+        // stage 2 rebases from +8.0 ms to +9.9 ms (`+7.9 ms + 2 ms`), NOT due at +8.0 ms, and is
+        // suppressed if the next frame arrives at +8.5 ms (only 0.6 ms after stage 1 finished).
+        q.schedule(t0, pkt.clone(), true);
+        let s1_bp = q
+            .take_due_stage(t0 + Duration::from_millis(4))
+            .expect("stage 1 starts at +4 ms");
+        assert!(!s1_bp.is_repeat);
+        q.note_stage1_completed(t0 + Duration::from_micros(7_900));
+        assert_eq!(
+            q.next_deadline(),
+            Some(t0 + Duration::from_micros(7_900) + DEFERRED_PARITY_MIN_REPEAT_SPACING)
+        );
+        assert!(
+            q.take_due_stage(t0 + Duration::from_millis(8)).is_none(),
+            "stage 2 must not fire at +8.0 ms when stage 1 finished under backpressure at +7.9 ms"
+        );
+        assert!(
+            q.take_before_next_frame_stage(t0 + Duration::from_micros(8_500))
+                .is_none(),
+            "stage 2 must be suppressed when next frame arrives < 2 ms after stage 1 finished"
+        );
+        assert!(q.is_empty());
+
+        // Early next frame (< 4 ms before stage 1 fires): emits stage 1 once and drops stage 2.
+        q.schedule(t0, pkt.clone(), true);
+        let early = q
+            .take_before_next_frame_stage(t0 + Duration::from_millis(2))
+            .expect("early next frame flushes stage 1");
+        assert!(!early.is_repeat);
+        assert_eq!(early.slices, pkt);
+        assert!(q.is_empty());
+
+        // Shutdown before stage 1 fires emits stage 1 once and drops stage 2.
+        q.schedule(t0, pkt.clone(), true);
+        let shut = q
+            .take_for_shutdown_stage(t0 + Duration::from_millis(2))
+            .expect("shutdown flushes stage 1");
+        assert!(!shut.is_repeat);
+        assert_eq!(shut.slices, pkt);
+        assert!(q.is_empty());
+
+        // Shutdown immediately (< 2 ms) after stage 1 completes suppresses stage 2 (no back-to-back).
+        q.schedule(t0, pkt.clone(), true);
+        let s1_shut = q
+            .take_due_stage(t0 + Duration::from_millis(4))
+            .expect("stage 1 due");
+        assert!(!s1_shut.is_repeat);
+        q.note_stage1_completed(t0 + Duration::from_micros(4_200));
+        assert!(
+            q.take_for_shutdown_stage(t0 + Duration::from_micros(5_000))
+                .is_none(),
+            "shutdown < 2 ms after stage-1 completion must suppress stage 2"
+        );
+        assert!(q.is_empty());
+
+        // Shutdown >= 2 ms after stage 1 completes emits stage 2 cleanly.
+        q.schedule(t0, pkt.clone(), true);
+        assert!(q.take_due_stage(t0 + Duration::from_millis(4)).is_some());
+        q.note_stage1_completed(t0 + Duration::from_micros(4_200));
+        let s2_shut = q
+            .take_for_shutdown_stage(t0 + Duration::from_micros(6_500))
+            .expect("shutdown >= 2 ms after stage-1 completion emits stage 2");
+        assert!(s2_shut.is_repeat);
+        assert_eq!(s2_shut.slices, pkt);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn pending_frame_telemetry_attributes_final_idle_and_shutdown_repeat_bytes() {
+        let tele = crate::TelemetryHub::in_memory();
+        let mut prod = tele.create_producer();
+        let rec = crate::telemetry::FlightRecord::frame_host(
+            10_000, 1, 7, false, false, 700, 1_500, 2, 4, 35_000, 0, 5_000, 5_000,
+        );
+        let stages = crate::telemetry::FlightRecord::host_stages(10_000, 7, 0, 0, 0, 4_000, 0, 0, 1_000);
+
+        // Case 1: Idle or shutdown stage-2 flush commits repeat slices/bytes onto frame 7 itself.
+        let mut slot = Some(PendingHostFrameTelemetry::new(rec, stages, 0, 0, 4_000, 0, 1_000));
+        commit_pending_frame_telemetry(
+            &mut slot,
+            Some(&tele),
+            Some(&mut prod),
+            DeferredFlushReport {
+                slices_sent: 1,
+                bytes_sent: 800,
+                is_repeat: true,
+            },
+        );
+        assert!(slot.is_none());
+
+        // Case 2: Suppressed shutdown / pause commits frame 8 with zero repeat bytes (never lost).
+        let rec8 = crate::telemetry::FlightRecord::frame_host(
+            20_000, 2, 8, false, false, 700, 1_500, 2, 4, 35_000, 0, 15_000, 5_000,
+        );
+        let stages8 = crate::telemetry::FlightRecord::host_stages(20_000, 8, 0, 0, 0, 4_000, 0, 0, 1_000);
+        let mut slot8 = Some(PendingHostFrameTelemetry::new(rec8, stages8, 0, 0, 4_000, 0, 1_000));
+        commit_pending_frame_telemetry(
+            &mut slot8,
+            Some(&tele),
+            Some(&mut prod),
+            DeferredFlushReport::default(),
+        );
+        assert!(slot8.is_none());
+
+        tele.drain_producers();
+        let hosts: Vec<(u32, u16, u32)> = tele
+            .flight_recorder()
+            .snapshot()
+            .into_iter()
+            .filter_map(|r| r.to_trace_event())
+            .filter_map(|e| match e.event {
+                crate::telemetry::TraceEventKind::FrameHost {
+                    frame_id,
+                    slice_count,
+                    wire_with_fec_bytes,
+                    ..
+                } => Some((frame_id, slice_count, wire_with_fec_bytes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hosts, vec![(7, 3, 2_300), (8, 2, 1_500)]);
     }
 }
