@@ -76,7 +76,8 @@ fn off_subnet(routable: &[(SocketAddr, PathKind)], interfaces: &[InterfaceAddr])
 ///    at once when there is no routable LAN candidate;
 /// 3. [`PathKind::Tailscale`] starts [`PINNED_HAPPY_EYEBALLS_HEADSTART`] after the first wave.
 ///
-/// Halve both delays on an IPv4 /24 mismatch, keeping link-local ahead of Tailscale.
+/// On an IPv4 /24 mismatch, poll all candidates in the first wave. This removes
+/// the WAN fallback timer while keeping LAN first on simultaneous success.
 /// A later wave also starts as soon as every attempt already in flight has failed. Returns
 /// `(start offset, candidates)` for every non-empty wave, in start order.
 pub(crate) fn pinned_dial_waves(
@@ -93,20 +94,22 @@ pub(crate) fn pinned_dial_waves(
             PathKind::DirectLan => routable.push((addr, path)),
         }
     }
-    let divisor = if !tailscale.is_empty() && off_subnet(&routable, interfaces) {
-        2u32
-    } else {
-        1
-    };
+    if !tailscale.is_empty() && off_subnet(&routable, interfaces) {
+        // A single wave avoids an extra timer wake. A /24 mismatch does not
+        // rule out routed LAN or IPv6 reachability. Still race every address.
+        routable.extend(link_local);
+        routable.extend(tailscale);
+        return vec![(Duration::ZERO, routable)];
+    }
     let link_local_at = if routable.is_empty() {
         Duration::ZERO
     } else {
-        PINNED_LINK_LOCAL_HEADSTART / divisor
+        PINNED_LINK_LOCAL_HEADSTART
     };
     let tailscale_at = if routable.is_empty() && link_local.is_empty() {
         Duration::ZERO
     } else {
-        PINNED_HAPPY_EYEBALLS_HEADSTART / divisor
+        PINNED_HAPPY_EYEBALLS_HEADSTART
     };
     [
         (Duration::ZERO, routable),

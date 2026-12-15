@@ -2941,9 +2941,10 @@ mod tests {
             tunnel.is_tunnel_or_virtual = true;
             let mut local = vec![iface("en0", 7, "192.168.2.1"), tunnel];
             let waves = pinned_dial_waves(&candidates, &local);
-            assert_eq!(waves[0], (Duration::ZERO, vec![candidates[0]]));
-            assert_eq!(waves[1], (Duration::from_micros(7500), vec![candidates[1]]));
-            assert_eq!(waves[2], (Duration::from_millis(15), vec![candidates[2]]));
+            assert_eq!(waves, vec![(Duration::ZERO, candidates.to_vec())]);
+            // No fallback path: retain normal LAN staggering even off subnet.
+            let lan = pinned_dial_waves(&candidates[..2], &local);
+            assert_eq!(lan[1].0, PINNED_LINK_LOCAL_HEADSTART);
 
             // Unknown topology and a match on any active LAN retain the full preference.
             local.push(iface("en1", 9, "192.168.1.254"));

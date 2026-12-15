@@ -3,7 +3,7 @@
 //!
 //! Viewer dial schedule:
 //! - Tier 1 at `t = 0 ms` (when `DirectLan` candidates exist);
-//! - Tier 2 at `t = +30 ms` (`+15 ms` on an IPv4 `/24` mismatch, or `0 ms` when Tier 1 is empty);
+//! - Tier 2 at `t = +30 ms` (`0 ms` on an IPv4 `/24` mismatch or when Tier 1 is empty);
 //! - Tier 3 at `t = +250 ms` (or `0 ms` when Tiers 1 & 2 are empty).
 //!
 //! Tiers 1 and 2 run inside the existing per-leg `quinn` Happy-Eyeballs waves
@@ -38,7 +38,7 @@ pub struct ThreeTierSchedule {
     pub tier3_at: Option<Duration>,
 }
 
-/// Base schedule by candidate class. The per-leg race can halve the Tier 2
+/// Base schedule by candidate class. The per-leg race can skip the Tier 2
 /// delay on a /24 mismatch or advance a wave once earlier attempts fail.
 #[must_use]
 pub fn three_tier_schedule(
