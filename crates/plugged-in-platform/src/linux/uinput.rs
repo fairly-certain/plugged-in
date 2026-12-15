@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 
-use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator};
+use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator, ScrollPhase, hid};
 
 use crate::keymap::{ModifierPolicy, hid_to_evdev};
 use crate::traits::{InputInjector, PlatformError};
@@ -132,11 +132,183 @@ const fn mk_ev(type_: u16, code: u16, value: i32) -> LinuxInputEvent {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UinputScrollOutput {
+    hi_x: i32,
+    hi_y: i32,
+    detent_x: i32,
+    detent_y: i32,
+}
+
+impl UinputScrollOutput {
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.hi_x == 0 && self.hi_y == 0 && self.detent_x == 0 && self.detent_y == 0
+    }
+}
+
+/// Pure scroll accumulation and post-lift momentum-suppression state machine for Linux `uinput`.
+#[derive(Clone, Copy, Debug, Default)]
+struct UinputScrollState {
+    scroll_hi_rem_x: i32,
+    scroll_hi_rem_y: i32,
+    scroll_detent_acc_x: i32,
+    scroll_detent_acc_y: i32,
+    held_mods_mask: u8,
+    mods_at_lift: Option<u8>,
+    in_momentum: bool,
+    momentum_suppressed: bool,
+}
+
+impl UinputScrollState {
+    const MOD_LEFT_CTRL: u8 = 1 << 0;
+    const MOD_RIGHT_CTRL: u8 = 1 << 1;
+    const MOD_LEFT_ALT: u8 = 1 << 2;
+    const MOD_RIGHT_ALT: u8 = 1 << 3;
+    const MOD_LEFT_GUI: u8 = 1 << 4;
+    const MOD_RIGHT_GUI: u8 = 1 << 5;
+
+    #[inline]
+    const fn modifier_bit(hid_code: u8) -> u8 {
+        match hid_code {
+            hid::KEY_LEFT_CTRL => Self::MOD_LEFT_CTRL,
+            hid::KEY_RIGHT_CTRL => Self::MOD_RIGHT_CTRL,
+            hid::KEY_LEFT_ALT => Self::MOD_LEFT_ALT,
+            hid::KEY_RIGHT_ALT => Self::MOD_RIGHT_ALT,
+            hid::KEY_LEFT_GUI => Self::MOD_LEFT_GUI,
+            hid::KEY_RIGHT_GUI => Self::MOD_RIGHT_GUI,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn reset_remainders(&mut self) {
+        self.scroll_hi_rem_x = 0;
+        self.scroll_hi_rem_y = 0;
+        self.scroll_detent_acc_x = 0;
+        self.scroll_detent_acc_y = 0;
+    }
+
+    fn on_key(&mut self, mapped_hid: u8, down: bool) {
+        let bit = Self::modifier_bit(mapped_hid);
+        if bit == 0 {
+            return;
+        }
+        let prev = self.held_mods_mask;
+        if down {
+            self.held_mods_mask |= bit;
+        } else {
+            self.held_mods_mask &= !bit;
+        }
+        if self.held_mods_mask != prev && (self.mods_at_lift.is_some() || self.in_momentum) {
+            self.momentum_suppressed = true;
+            self.reset_remainders();
+        }
+    }
+
+    fn clear_modifiers(&mut self) {
+        if self.held_mods_mask != 0 && (self.mods_at_lift.is_some() || self.in_momentum) {
+            self.momentum_suppressed = true;
+            self.reset_remainders();
+        }
+        self.held_mods_mask = 0;
+    }
+
+    fn accum_continuous_axis(&mut self, delta_q8: i64, is_x: bool) -> (i32, i32) {
+        let (hi_rem, detent_acc) = if is_x {
+            (&mut self.scroll_hi_rem_x, &mut self.scroll_detent_acc_x)
+        } else {
+            (&mut self.scroll_hi_rem_y, &mut self.scroll_detent_acc_y)
+        };
+        let num = delta_q8.saturating_mul(8).saturating_add(i64::from(*hi_rem));
+        let hi = (num / 256).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        *hi_rem = (num % 256) as i32;
+
+        let acc = i64::from(*detent_acc).saturating_add(i64::from(hi));
+        let detent = (acc / 120).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        *detent_acc = (acc % 120) as i32;
+        (hi, detent)
+    }
+
+    fn apply_continuous(&mut self, code: u16, val_a: i32, val_b: i32) -> UinputScrollOutput {
+        let (scroll_phase, momentum_phase) = ScrollPhase::unpack(code);
+
+        if momentum_phase != ScrollPhase::None {
+            if self.momentum_suppressed
+                || self.mods_at_lift.is_some_and(|m| m != self.held_mods_mask)
+            {
+                self.momentum_suppressed = true;
+                self.reset_remainders();
+                if matches!(momentum_phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+                    self.in_momentum = false;
+                    self.mods_at_lift = None;
+                }
+                return UinputScrollOutput::default();
+            }
+            self.in_momentum = true;
+        } else if matches!(
+            scroll_phase,
+            ScrollPhase::MayBegin | ScrollPhase::Began | ScrollPhase::Changed | ScrollPhase::None
+        ) {
+            self.momentum_suppressed = false;
+            self.in_momentum = false;
+            self.mods_at_lift = None;
+        }
+
+        let (hi_x, detent_x) = self.accum_continuous_axis(-i64::from(val_a), true);
+        let (hi_y, detent_y) = self.accum_continuous_axis(i64::from(val_b), false);
+
+        if matches!(scroll_phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+            self.reset_remainders();
+            self.in_momentum = false;
+            if scroll_phase == ScrollPhase::Cancelled {
+                self.mods_at_lift = None;
+                self.momentum_suppressed = true;
+            } else {
+                self.mods_at_lift = Some(self.held_mods_mask);
+                self.momentum_suppressed = false;
+            }
+        } else if matches!(momentum_phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+            self.reset_remainders();
+            self.in_momentum = false;
+            self.mods_at_lift = None;
+        }
+
+        UinputScrollOutput {
+            hi_x,
+            hi_y,
+            detent_x,
+            detent_y,
+        }
+    }
+
+    fn apply_discrete(&mut self, val_a: i32, val_b: i32) -> UinputScrollOutput {
+        let hi_x = val_a.saturating_neg();
+        let hi_y = val_b;
+
+        let acc_x = i64::from(self.scroll_detent_acc_x).saturating_add(i64::from(hi_x));
+        let detent_x = (acc_x / 120).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        self.scroll_detent_acc_x = (acc_x % 120) as i32;
+
+        let acc_y = i64::from(self.scroll_detent_acc_y).saturating_add(i64::from(hi_y));
+        let detent_y = (acc_y / 120).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        self.scroll_detent_acc_y = (acc_y % 120) as i32;
+
+        UinputScrollOutput {
+            hi_x,
+            hi_y,
+            detent_x,
+            detent_y,
+        }
+    }
+}
+
 pub struct LinuxUinputInjector {
     rel_file: File,
     abs_file: File,
     policy: ModifierPolicy,
     mouse_acc: MouseAccumulator,
+    scroll_state: UinputScrollState,
 }
 
 impl LinuxUinputInjector {
@@ -148,6 +320,7 @@ impl LinuxUinputInjector {
             abs_file,
             policy,
             mouse_acc: MouseAccumulator::new(),
+            scroll_state: UinputScrollState::default(),
         })
     }
 
@@ -268,6 +441,35 @@ impl LinuxUinputInjector {
     fn emit_rel_batch(&mut self, events: &[LinuxInputEvent]) -> Result<(), PlatformError> {
         emit_batch(&mut self.rel_file, events)
     }
+
+    fn emit_scroll_output(&mut self, out: UinputScrollOutput) -> Result<(), PlatformError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let mut buf = [mk_ev(EV_SYN, SYN_REPORT, 0); 5];
+        let mut n = 0;
+        if out.detent_y != 0 {
+            buf[n] = mk_ev(EV_REL, REL_WHEEL, out.detent_y);
+            n += 1;
+        }
+        if out.hi_y != 0 {
+            buf[n] = mk_ev(EV_REL, REL_WHEEL_HI_RES, out.hi_y);
+            n += 1;
+        }
+        if out.detent_x != 0 {
+            buf[n] = mk_ev(EV_REL, REL_HWHEEL, out.detent_x);
+            n += 1;
+        }
+        if out.hi_x != 0 {
+            buf[n] = mk_ev(EV_REL, REL_HWHEEL_HI_RES, out.hi_x);
+            n += 1;
+        }
+        if n > 0 {
+            buf[n] = mk_ev(EV_SYN, SYN_REPORT, 0);
+            self.emit_rel_batch(&buf[..=n])?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for LinuxUinputInjector {
@@ -327,50 +529,27 @@ impl InputInjector for LinuxUinputInjector {
                 self.emit_rel_batch(&batch)?;
             }
             InputKind::KeyDown | InputKind::KeyUp => {
-                let val = i32::from(event.kind == InputKind::KeyDown);
+                let down = event.kind == InputKind::KeyDown;
+                let val = i32::from(down);
                 let mapped = self.policy.map_hid(event.code as u8);
                 if let Some(evdev) = hid_to_evdev(mapped) {
                     let batch = [mk_ev(EV_KEY, evdev, val), mk_ev(EV_SYN, SYN_REPORT, 0)];
                     self.emit_rel_batch(&batch)?;
+                    self.scroll_state.on_key(mapped, down);
                 }
+            }
+            InputKind::ReleaseAll => {
+                self.scroll_state.clear_modifiers();
             }
             InputKind::ScrollContinuous => {
-                let dy = (event.val_b * 8) / 256;
-                let dx = (-event.val_a * 8) / 256;
-                let mut buf = [mk_ev(EV_SYN, SYN_REPORT, 0); 3];
-                let mut n = 0;
-                if dy != 0 {
-                    buf[n] = mk_ev(EV_REL, REL_WHEEL_HI_RES, dy);
-                    n += 1;
-                }
-                if dx != 0 {
-                    buf[n] = mk_ev(EV_REL, REL_HWHEEL_HI_RES, dx);
-                    n += 1;
-                }
-                if n > 0 {
-                    buf[n] = mk_ev(EV_SYN, SYN_REPORT, 0);
-                    self.emit_rel_batch(&buf[..=n])?;
-                }
+                let out = self
+                    .scroll_state
+                    .apply_continuous(event.code, event.val_a, event.val_b);
+                self.emit_scroll_output(out)?;
             }
             InputKind::ScrollDiscrete => {
-                let mut buf = [mk_ev(EV_SYN, SYN_REPORT, 0); 5];
-                let mut n = 0;
-                if event.val_b != 0 {
-                    buf[n] = mk_ev(EV_REL, REL_WHEEL, event.val_b / 120);
-                    n += 1;
-                    buf[n] = mk_ev(EV_REL, REL_WHEEL_HI_RES, event.val_b);
-                    n += 1;
-                }
-                if event.val_a != 0 {
-                    buf[n] = mk_ev(EV_REL, REL_HWHEEL, -event.val_a / 120);
-                    n += 1;
-                    buf[n] = mk_ev(EV_REL, REL_HWHEEL_HI_RES, -event.val_a);
-                    n += 1;
-                }
-                if n > 0 {
-                    buf[n] = mk_ev(EV_SYN, SYN_REPORT, 0);
-                    self.emit_rel_batch(&buf[..=n])?;
-                }
+                let out = self.scroll_state.apply_discrete(event.val_a, event.val_b);
+                self.emit_scroll_output(out)?;
             }
             _ => {}
         }
@@ -394,5 +573,156 @@ impl InputInjector for LinuxUinputInjector {
 
     fn reset_mouse_accumulator(&mut self) {
         self.mouse_acc.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uinput_continuous_subpixel_accumulates_without_truncation_and_crosses_detents() {
+        let mut st = UinputScrollState::default();
+        let changed = ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None);
+
+        // 16 packets of `val_b = 16` (0.0625 pt each) would previously truncate to 0 every time;
+        // exact remainder accumulation produces total `hi_y = 8`.
+        let mut sum_hi = 0i32;
+        for _ in 0..16 {
+            let out = st.apply_continuous(changed, 0, 16);
+            sum_hi += out.hi_y;
+            assert_eq!(out.detent_y, 0);
+        }
+        assert_eq!(sum_hi, 8);
+
+        // Continue to 240 total packets (`240 * 16 * 8 / 256 = 120` v120 -> exactly +1 detent).
+        let mut detents = 0i32;
+        for _ in 16..240 {
+            let out = st.apply_continuous(changed, 0, 16);
+            sum_hi += out.hi_y;
+            detents += out.detent_y;
+        }
+        assert_eq!(sum_hi, 120);
+        assert_eq!(detents, 1);
+
+        // Reset remainders on `Ended`.
+        let _ = st.apply_continuous(ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None), 0, 16);
+        let _ = st.apply_continuous(ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None), 0, 0);
+        assert_eq!(st.scroll_hi_rem_y, 0);
+        assert_eq!(st.scroll_detent_acc_y, 0);
+    }
+
+    #[test]
+    fn uinput_continuous_negative_deltas_accumulate_symmetrically() {
+        let mut st = UinputScrollState::default();
+        let changed = ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None);
+
+        let mut sum_hi_y = 0i32;
+        let mut sum_detent_y = 0i32;
+        let mut sum_hi_x = 0i32;
+        let mut sum_detent_x = 0i32;
+        for _ in 0..240 {
+            // Positive `val_a = 16` negates to `-16` on X, matching `val_b = -16` on Y.
+            let out = st.apply_continuous(changed, 16, -16);
+            sum_hi_x += out.hi_x;
+            sum_detent_x += out.detent_x;
+            sum_hi_y += out.hi_y;
+            sum_detent_y += out.detent_y;
+        }
+        assert_eq!(sum_hi_y, -120);
+        assert_eq!(sum_detent_y, -1);
+        assert_eq!(sum_hi_x, -120);
+        assert_eq!(sum_detent_x, -1);
+        assert_eq!(st.scroll_hi_rem_x, 0);
+        assert_eq!(st.scroll_hi_rem_y, 0);
+        assert_eq!(st.scroll_detent_acc_x, 0);
+        assert_eq!(st.scroll_detent_acc_y, 0);
+    }
+
+    #[test]
+    fn uinput_discrete_accumulates_sub_detent_ticks_into_rel_wheel() {
+        let mut st = UinputScrollState::default();
+
+        // Two half-detent positive vertical ticks emit hi-res each time and `REL_WHEEL = +1` on the second.
+        let first = st.apply_discrete(0, 60);
+        assert_eq!(
+            first,
+            UinputScrollOutput {
+                hi_x: 0,
+                hi_y: 60,
+                detent_x: 0,
+                detent_y: 0,
+            }
+        );
+        let second = st.apply_discrete(0, 60);
+        assert_eq!(
+            second,
+            UinputScrollOutput {
+                hi_x: 0,
+                hi_y: 60,
+                detent_x: 0,
+                detent_y: 1,
+            }
+        );
+
+        // Two negative half-detent horizontal ticks (positive `val_a = 60` -> `hi_x = -60`).
+        let h1 = st.apply_discrete(60, 0);
+        assert_eq!(h1.hi_x, -60);
+        assert_eq!(h1.detent_x, 0);
+        let h2 = st.apply_discrete(60, 0);
+        assert_eq!(h2.hi_x, -60);
+        assert_eq!(h2.detent_x, -1);
+    }
+
+    #[test]
+    fn uinput_suppresses_momentum_after_post_lift_left_ctrl_press() {
+        let mut st = UinputScrollState::default();
+
+        // Active finger flick followed by finger lift (`Ended`).
+        let move_out = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+            0,
+            256,
+        );
+        assert_eq!(move_out.hi_y, 8);
+        let _ = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None),
+            0,
+            0,
+        );
+
+        // User presses `LeftCtrl` after lifting fingers (e.g. `Ctrl+C` right after flick).
+        st.on_key(hid::KEY_LEFT_CTRL, true);
+
+        // Subsequent momentum packets must be suppressed so browsers do not zoom.
+        let mom_began = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::None, ScrollPhase::Began),
+            0,
+            512,
+        );
+        let mom_changed = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::None, ScrollPhase::Changed),
+            0,
+            512,
+        );
+        assert!(mom_began.is_empty());
+        assert!(mom_changed.is_empty());
+
+        // Releasing `LeftCtrl` keeps the stale momentum tail suppressed.
+        st.on_key(hid::KEY_LEFT_CTRL, false);
+        let mom_tail = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::None, ScrollPhase::Changed),
+            0,
+            512,
+        );
+        assert!(mom_tail.is_empty());
+
+        // Starting a fresh finger gesture (`Began`, no momentum) restores scrolling.
+        let fresh = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+            0,
+            256,
+        );
+        assert_eq!(fresh.hi_y, 8);
     }
 }

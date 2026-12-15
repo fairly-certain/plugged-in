@@ -18,7 +18,9 @@ use ashpd::desktop::remote_desktop::{
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use futures_util::StreamExt;
-use plugged_in_protocol::{DisplayRect, DisplayTopology, InputEvent, InputKind, MouseAccumulator};
+use plugged_in_protocol::{
+    DisplayRect, DisplayTopology, InputEvent, InputKind, MouseAccumulator, ScrollPhase,
+};
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent};
 
@@ -30,6 +32,258 @@ const REMOTE_DESKTOP_TOKEN_FILE: &str = "remote_desktop_token.txt";
 /// Bounded wait for synchronous EIS submission + flush acknowledgement on discrete key/button/release
 /// events so OS-before-logical state never commits a release that failed to reach the compositor.
 const EIS_DISCRETE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(80);
+/// Maximum total time spent waiting for seat + initial EIS devices + `DeviceResumed` during setup.
+const EIS_SETUP_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Short settle window after the last `DeviceAdded` / `DeviceResumed` once every advertised
+/// device (including at least one pointer device) has entered `emulating == true`.
+const EIS_SETUP_SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(150);
+
+trait EisDeviceHandle: PartialEq + Clone {
+    fn has_cap(&self, cap: DeviceCapability) -> bool;
+}
+
+impl EisDeviceHandle for reis::event::Device {
+    fn has_cap(&self, cap: DeviceCapability) -> bool {
+        self.has_capability(cap)
+    }
+}
+
+/// Per-device lifecycle state for a single unique EI device (which may advertise multiple
+/// capabilities such as `PointerAbsolute | Button | Scroll` on the same device object).
+struct EisDeviceSlot<D = reis::event::Device> {
+    device: D,
+    resumed: bool,
+    emulating: bool,
+    seq: u32,
+}
+
+impl<D> EisDeviceSlot<D> {
+    fn new(device: D) -> Self {
+        Self {
+            device,
+            resumed: false,
+            emulating: false,
+            seq: 0,
+        }
+    }
+
+    #[inline]
+    fn is_emulating(&self) -> bool {
+        self.resumed && self.emulating
+    }
+}
+
+/// Deduplicated registry of EI devices, ensuring `start_emulating` is called at most once
+/// per `DeviceResumed` on each unique device and every injection checks `emulating == true`.
+struct EisDeviceRegistry<D = reis::event::Device> {
+    slots: Vec<EisDeviceSlot<D>>,
+}
+
+impl<D: EisDeviceHandle> Default for EisDeviceRegistry<D> {
+    fn default() -> Self {
+        Self { slots: Vec::new() }
+    }
+}
+
+impl<D: EisDeviceHandle> EisDeviceRegistry<D> {
+    fn on_device_added(&mut self, device: D) {
+        if !self.slots.iter().any(|s| s.device == device) {
+            self.slots.push(EisDeviceSlot::new(device));
+        }
+    }
+
+    /// Marks `device` resumed and, if it is not yet emulating, advances its per-device
+    /// sequence counter and calls `start_emulating(&device, seq)` exactly once.
+    fn on_device_resumed<F>(&mut self, device: &D, start_emulating: F) -> bool
+    where
+        F: FnOnce(&D, u32),
+    {
+        let idx = if let Some(idx) = self.slots.iter().position(|s| s.device == *device) {
+            idx
+        } else {
+            self.slots.push(EisDeviceSlot::new(device.clone()));
+            self.slots.len() - 1
+        };
+        let slot = &mut self.slots[idx];
+        slot.resumed = true;
+        if !slot.emulating {
+            slot.seq = slot.seq.wrapping_add(1);
+            if slot.seq == 0 {
+                slot.seq = 1;
+            }
+            start_emulating(&slot.device, slot.seq);
+            slot.emulating = true;
+            return true;
+        }
+        false
+    }
+
+    /// Marks `device` paused (`resumed = false`, `emulating = false`).
+    /// Returns `true` if the paused device advertised `DeviceCapability::Scroll`.
+    fn on_device_paused(&mut self, device: &D) -> bool {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.device == *device) {
+            slot.resumed = false;
+            slot.emulating = false;
+            return slot.device.has_cap(DeviceCapability::Scroll);
+        }
+        false
+    }
+
+    /// Removes `device` from the registry.
+    /// Returns `true` if the removed device advertised `DeviceCapability::Scroll`.
+    fn on_device_removed(&mut self, device: &D) -> bool {
+        let mut removed_scroll = false;
+        self.slots.retain(|s| {
+            if s.device == *device {
+                removed_scroll |= s.device.has_cap(DeviceCapability::Scroll);
+                false
+            } else {
+                true
+            }
+        });
+        removed_scroll
+    }
+
+    fn slot_for(&self, cap: DeviceCapability) -> Option<&EisDeviceSlot<D>> {
+        self.slots
+            .iter()
+            .find(|s| s.is_emulating() && s.device.has_cap(cap))
+            .or_else(|| self.slots.iter().find(|s| s.device.has_cap(cap)))
+    }
+
+    fn emulating_slot_for(&self, cap: DeviceCapability) -> Option<&EisDeviceSlot<D>> {
+        self.slots
+            .iter()
+            .find(|s| s.is_emulating() && s.device.has_cap(cap))
+    }
+
+    fn has_any_pointer(&self) -> bool {
+        self.slots.iter().any(|s| {
+            s.device.has_cap(DeviceCapability::PointerAbsolute)
+                || s.device.has_cap(DeviceCapability::Pointer)
+        })
+    }
+
+    fn has_emulating_pointer(&self) -> bool {
+        self.slots.iter().any(|s| {
+            s.is_emulating()
+                && (s.device.has_cap(DeviceCapability::PointerAbsolute)
+                    || s.device.has_cap(DeviceCapability::Pointer))
+        })
+    }
+
+    /// Returns `true` once at least one pointer device is emulating AND every advertised
+    /// device (including keyboard, button, and scroll devices) has resumed and begun emulating.
+    fn setup_ready_to_settle(&self) -> bool {
+        self.has_emulating_pointer()
+            && !self.slots.is_empty()
+            && self.slots.iter().all(EisDeviceSlot::is_emulating)
+    }
+}
+
+/// Pure planned EI scroll frames for a single incoming `InputKind::ScrollContinuous` event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EisScrollPlan {
+    /// Frame 1 (optional): smooth scroll `(dx, dy)` with `dx != 0.0 || dy != 0.0`.
+    scroll: Option<(f32, f32)>,
+    /// Frame 2 (optional, MUST be emitted in its own separate `ei_device.frame` after `scroll`):
+    /// `(stop_x, stop_y, is_cancel)`.
+    scroll_stop: Option<(bool, bool, bool)>,
+}
+
+/// Pure state machine for Linux Wayland EIS (`ei_scroll`) continuous and discrete scroll events.
+#[derive(Clone, Copy, Debug, Default)]
+struct EisScrollPlanner {
+    scrolling_x: bool,
+    scrolling_y: bool,
+    momentum_suppressed: bool,
+}
+
+impl EisScrollPlanner {
+    fn reset(&mut self) {
+        self.scrolling_x = false;
+        self.scrolling_y = false;
+        self.momentum_suppressed = false;
+    }
+
+    fn plan_continuous(&mut self, code: u16, val_a: i32, val_b: i32) -> EisScrollPlan {
+        let (scroll_phase, momentum_phase) = ScrollPhase::unpack(code);
+
+        // Mutter/Wayland computes kinetic coasting natively from `ei_scroll.scroll_stop`.
+        // Drop all incoming macOS momentum packets to prevent 2x coasting and accidental
+        // post-lift `Ctrl+Wheel` zoom.
+        if momentum_phase != ScrollPhase::None {
+            self.momentum_suppressed = true;
+            return EisScrollPlan {
+                scroll: None,
+                scroll_stop: None,
+            };
+        }
+
+        if matches!(
+            scroll_phase,
+            ScrollPhase::MayBegin | ScrollPhase::Began | ScrollPhase::Changed | ScrollPhase::None
+        ) {
+            self.momentum_suppressed = false;
+        } else if self.momentum_suppressed {
+            // Suppress duplicate `Ended`/`Cancelled` after we already sent `scroll_stop`
+            // until a new gesture (`Began` or non-momentum `Changed`) begins.
+            return EisScrollPlan {
+                scroll: None,
+                scroll_stop: None,
+            };
+        }
+
+        // Negate both axes: `val_b > 0` (up) -> negative Wayland Y; `val_a > 0` -> negative
+        // Wayland X (matching `uinput`'s `-val_a`). Avoid `-0.0` on zero axes.
+        let dx = if val_a == 0 {
+            0.0
+        } else {
+            -(val_a as f32) / 256.0
+        };
+        let dy = if val_b == 0 {
+            0.0
+        } else {
+            -(val_b as f32) / 256.0
+        };
+
+        let mut scroll = None;
+        if dx != 0.0 || dy != 0.0 {
+            scroll = Some((dx, dy));
+            self.scrolling_x |= dx != 0.0;
+            self.scrolling_y |= dy != 0.0;
+        }
+
+        let mut scroll_stop = None;
+        if matches!(scroll_phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+            if self.scrolling_x || self.scrolling_y {
+                scroll_stop = Some((
+                    self.scrolling_x,
+                    self.scrolling_y,
+                    scroll_phase == ScrollPhase::Cancelled,
+                ));
+                self.scrolling_x = false;
+                self.scrolling_y = false;
+            }
+            self.momentum_suppressed = true;
+        }
+
+        EisScrollPlan {
+            scroll,
+            scroll_stop,
+        }
+    }
+
+    fn plan_discrete(val_a: i32, val_b: i32) -> Option<(i32, i32)> {
+        let dx = val_a.saturating_neg();
+        let dy = val_b.saturating_neg();
+        if dx == 0 && dy == 0 {
+            None
+        } else {
+            Some((dx, dy))
+        }
+    }
+}
 
 #[inline]
 fn is_discrete_eis_event(kind: InputKind) -> bool {
@@ -305,25 +559,21 @@ async fn run_eis_injector_loop(
     let setup = setup_eis_sender().await;
     // The EIS file descriptor does not own the portal connection. Keep the
     // session alive until the loop exits, including when input is idle.
-    let (
+    let EisSetup {
         conn,
         mut ei_stream,
-        mut abs_dev,
-        mut rel_dev,
-        mut kbd_dev,
-        mut btn_dev,
-        mut scroll_dev,
+        mut devices,
         region_bounds,
         _portal_session,
-    ) = match setup {
+    } = match setup {
         Ok(v) => {
             let topo = DisplayTopology {
                 generation: 1,
                 displays: vec![DisplayRect {
-                    x: v.7.0,
-                    y: v.7.1,
-                    width: v.7.2,
-                    height: v.7.3,
+                    x: v.region_bounds.0,
+                    y: v.region_bounds.1,
+                    width: v.region_bounds.2,
+                    height: v.region_bounds.3,
                     scale_milli: 1000,
                 }],
             };
@@ -336,41 +586,59 @@ async fn run_eis_injector_loop(
         }
     };
 
-    let (reg_x, reg_y, reg_w, reg_h) = region_bounds;
+    let (mut reg_x, mut reg_y, mut reg_w, mut reg_h) = region_bounds;
     let mut mouse_acc = MouseAccumulator::new();
-    let mut seq = 1u32;
+    let mut scroll_planner = EisScrollPlanner::default();
 
     loop {
         // Pump any pending EIS protocol events non-blockingly first.
-        while let Ok(Some(Ok(ev))) =
-            tokio::time::timeout(std::time::Duration::from_micros(50), ei_stream.next()).await
-        {
-            match ev {
-                EiEvent::DeviceAdded(added) => {
-                    let dev = added.device;
-                    if dev.has_capability(DeviceCapability::PointerAbsolute) {
-                        abs_dev = Some(dev.clone());
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_micros(50), ei_stream.next()).await
+            {
+                Ok(Some(Ok(ev))) => match ev {
+                    EiEvent::DeviceAdded(added) => {
+                        if let Some(first_region) = added.device.regions().first() {
+                            reg_x = first_region.x as i32;
+                            reg_y = first_region.y as i32;
+                            reg_w = first_region.width;
+                            reg_h = first_region.height;
+                        }
+                        devices.on_device_added(added.device);
                     }
-                    if dev.has_capability(DeviceCapability::Pointer) {
-                        rel_dev = Some(dev.clone());
+                    EiEvent::DevicePaused(paused) => {
+                        if devices.on_device_paused(&paused.device) {
+                            scroll_planner.reset();
+                        }
                     }
-                    if dev.has_capability(DeviceCapability::Keyboard) {
-                        kbd_dev = Some(dev.clone());
+                    EiEvent::DeviceResumed(resumed) => {
+                        devices.on_device_resumed(&resumed.device, |dev, seq| {
+                            dev.device().start_emulating(conn.serial(), seq);
+                            let _ = conn.flush();
+                        });
                     }
-                    if dev.has_capability(DeviceCapability::Button) {
-                        btn_dev = Some(dev.clone());
+                    EiEvent::DeviceRemoved(removed) => {
+                        if devices.on_device_removed(&removed.device) {
+                            scroll_planner.reset();
+                        }
                     }
-                    if dev.has_capability(DeviceCapability::Scroll) {
-                        scroll_dev = Some(dev);
+                    EiEvent::Disconnected(d) => {
+                        eprintln!(
+                            "plugged-in EIS disconnected: reason={:?}, last_serial={}, explanation={:?}",
+                            d.reason, d.last_serial, d.explanation
+                        );
+                        return Ok(());
                     }
+                    _ => {}
+                },
+                Ok(Some(Err(e))) => {
+                    eprintln!("plugged-in EIS stream error: {e}");
+                    return Err(PlatformError::Unavailable(format!("EIS stream error: {e}")));
                 }
-                EiEvent::DeviceResumed(resumed) => {
-                    seq = seq.wrapping_add(1);
-                    resumed.device.device().start_emulating(conn.serial(), seq);
-                    let _ = conn.flush();
+                Ok(None) => {
+                    eprintln!("plugged-in EIS stream closed by server");
+                    return Ok(());
                 }
-                EiEvent::Disconnected(_) => return Ok(()),
-                _ => {}
+                Err(_timeout) => break,
             }
         }
 
@@ -387,15 +655,17 @@ async fn run_eis_injector_loop(
                 EisCmd::Shutdown => return Ok(()),
                 EisCmd::ResetAcc => mouse_acc.reset(),
                 EisCmd::WarpNorm(nx, ny) => {
-                    if let Some(ref dev) = abs_dev
-                        && let Some(ptr_abs) = dev.interface::<ei::PointerAbsolute>()
+                    if let Some(slot) = devices.emulating_slot_for(DeviceCapability::PointerAbsolute)
+                        && let Some(ptr_abs) = slot.device.interface::<ei::PointerAbsolute>()
                     {
                         let x = reg_x as f32
                             + (nx.clamp(0.0, 1.0) as f32) * (reg_w.saturating_sub(1) as f32);
                         let y = reg_y as f32
                             + (ny.clamp(0.0, 1.0) as f32) * (reg_h.saturating_sub(1) as f32);
                         ptr_abs.motion_absolute(x, y);
-                        dev.device().frame(conn.serial(), now_monotonic_us());
+                        slot.device
+                            .device()
+                            .frame(conn.serial(), now_monotonic_us());
                         let _ = conn.flush();
                     }
                 }
@@ -417,15 +687,19 @@ async fn run_eis_injector_loop(
                     } else {
                         match ev.kind {
                             InputKind::MouseAbs => {
-                                if let Some(ref dev) = abs_dev
-                                    && let Some(ptr_abs) = dev.interface::<ei::PointerAbsolute>()
+                                if let Some(slot) =
+                                    devices.emulating_slot_for(DeviceCapability::PointerAbsolute)
+                                    && let Some(ptr_abs) =
+                                        slot.device.interface::<ei::PointerAbsolute>()
                                 {
                                     let nx = (ev.val_a as f32 / 65_535.0).clamp(0.0, 1.0);
                                     let ny = (ev.val_b as f32 / 65_535.0).clamp(0.0, 1.0);
                                     let x = reg_x as f32 + nx * (reg_w.saturating_sub(1) as f32);
                                     let y = reg_y as f32 + ny * (reg_h.saturating_sub(1) as f32);
                                     ptr_abs.motion_absolute(x, y);
-                                    dev.device().frame(conn.serial(), now_monotonic_us());
+                                    slot.device
+                                        .device()
+                                        .frame(conn.serial(), now_monotonic_us());
                                     let _ = conn.flush();
                                 }
                                 Ok(())
@@ -433,60 +707,87 @@ async fn run_eis_injector_loop(
                             InputKind::MouseAccum => {
                                 if let Some((dx, dy)) =
                                     mouse_acc.apply_remote(ev.seq, ev.val_a, ev.val_b)
-                                    && let Some(ref dev) = rel_dev
-                                    && let Some(ptr) = dev.interface::<ei::Pointer>()
+                                    && let Some(slot) =
+                                        devices.emulating_slot_for(DeviceCapability::Pointer)
+                                    && let Some(ptr) = slot.device.interface::<ei::Pointer>()
                                 {
                                     ptr.motion_relative(dx as f32, dy as f32);
-                                    dev.device().frame(conn.serial(), now_monotonic_us());
+                                    slot.device
+                                        .device()
+                                        .frame(conn.serial(), now_monotonic_us());
                                     let _ = conn.flush();
                                 }
                                 Ok(())
                             }
-                            InputKind::MouseButton => {
-                                if let Some(ref dev) = btn_dev
-                                    && let Some(btn) = dev.interface::<ei::Button>()
-                                {
-                                    let evdev_btn = 0x110u32 + (ev.code as u32);
-                                    let state = if ev.val_a != 0 {
-                                        ei::button::ButtonState::Press
-                                    } else {
-                                        ei::button::ButtonState::Released
-                                    };
-                                    btn.button(evdev_btn, state);
-                                    dev.device().frame(conn.serial(), now_monotonic_us());
-                                    conn.flush().map_err(|e| {
-                                        PlatformError::Unavailable(format!(
-                                            "EIS mouse button flush failed: {e}"
-                                        ))
-                                    })
-                                } else {
-                                    Err(PlatformError::Unavailable(
-                                        "EIS seat has no button interface".into(),
-                                    ))
-                                }
-                            }
-                            InputKind::KeyDown | InputKind::KeyUp => {
-                                let mapped = policy.map_hid(ev.code as u8);
-                                if let Some(evdev) = hid_to_evdev(mapped) {
-                                    if let Some(ref dev) = kbd_dev
-                                        && let Some(kbd) = dev.interface::<ei::Keyboard>()
-                                    {
-                                        let state = if ev.kind == InputKind::KeyDown {
-                                            ei::keyboard::KeyState::Press
+                            InputKind::MouseButton => match devices.slot_for(DeviceCapability::Button)
+                            {
+                                Some(slot) if !slot.is_emulating() => Err(PlatformError::Unavailable(
+                                    "EIS button device is paused or not yet emulating".into(),
+                                )),
+                                Some(slot) => {
+                                    if let Some(btn) = slot.device.interface::<ei::Button>() {
+                                        let evdev_btn = 0x110u32 + (ev.code as u32);
+                                        let state = if ev.val_a != 0 {
+                                            ei::button::ButtonState::Press
                                         } else {
-                                            ei::keyboard::KeyState::Released
+                                            ei::button::ButtonState::Released
                                         };
-                                        kbd.key(evdev as u32, state);
-                                        dev.device().frame(conn.serial(), now_monotonic_us());
+                                        btn.button(evdev_btn, state);
+                                        slot.device
+                                            .device()
+                                            .frame(conn.serial(), now_monotonic_us());
                                         conn.flush().map_err(|e| {
                                             PlatformError::Unavailable(format!(
-                                                "EIS keyboard flush failed: {e}"
+                                                "EIS mouse button flush failed: {e}"
                                             ))
                                         })
                                     } else {
                                         Err(PlatformError::Unavailable(
-                                            "EIS seat has no keyboard interface".into(),
+                                            "EIS seat has no button interface".into(),
                                         ))
+                                    }
+                                }
+                                None => Err(PlatformError::Unavailable(
+                                    "EIS seat has no button interface".into(),
+                                )),
+                            },
+                            InputKind::KeyDown | InputKind::KeyUp => {
+                                let mapped = policy.map_hid(ev.code as u8);
+                                if let Some(evdev) = hid_to_evdev(mapped) {
+                                    match devices.slot_for(DeviceCapability::Keyboard) {
+                                        Some(slot) if !slot.is_emulating() => {
+                                            Err(PlatformError::Unavailable(
+                                                "EIS keyboard device is paused or not yet emulating"
+                                                    .into(),
+                                            ))
+                                        }
+                                        Some(slot) => {
+                                            if let Some(kbd) =
+                                                slot.device.interface::<ei::Keyboard>()
+                                            {
+                                                let state = if ev.kind == InputKind::KeyDown {
+                                                    ei::keyboard::KeyState::Press
+                                                } else {
+                                                    ei::keyboard::KeyState::Released
+                                                };
+                                                kbd.key(evdev as u32, state);
+                                                slot.device
+                                                    .device()
+                                                    .frame(conn.serial(), now_monotonic_us());
+                                                conn.flush().map_err(|e| {
+                                                    PlatformError::Unavailable(format!(
+                                                        "EIS keyboard flush failed: {e}"
+                                                    ))
+                                                })
+                                            } else {
+                                                Err(PlatformError::Unavailable(
+                                                    "EIS seat has no keyboard interface".into(),
+                                                ))
+                                            }
+                                        }
+                                        None => Err(PlatformError::Unavailable(
+                                            "EIS seat has no keyboard interface".into(),
+                                        )),
                                     }
                                 } else {
                                     Err(PlatformError::Unavailable(format!(
@@ -500,21 +801,44 @@ async fn run_eis_injector_loop(
                                 ))
                             }),
                             InputKind::ScrollContinuous => {
-                                if let Some(ref dev) = scroll_dev
-                                    && let Some(scr) = dev.interface::<ei::Scroll>()
+                                if let Some(slot) =
+                                    devices.emulating_slot_for(DeviceCapability::Scroll)
+                                    && let Some(scr) = slot.device.interface::<ei::Scroll>()
                                 {
-                                    scr.scroll(ev.val_a as f32 / 256.0, -(ev.val_b as f32) / 256.0);
-                                    dev.device().frame(conn.serial(), now_monotonic_us());
-                                    let _ = conn.flush();
+                                    let plan =
+                                        scroll_planner.plan_continuous(ev.code, ev.val_a, ev.val_b);
+                                    if let Some((dx, dy)) = plan.scroll {
+                                        scr.scroll(dx, dy);
+                                        slot.device
+                                            .device()
+                                            .frame(conn.serial(), now_monotonic_us());
+                                        let _ = conn.flush();
+                                    }
+                                    if let Some((stop_x, stop_y, is_cancel)) = plan.scroll_stop {
+                                        scr.scroll_stop(
+                                            u32::from(stop_x),
+                                            u32::from(stop_y),
+                                            u32::from(is_cancel),
+                                        );
+                                        slot.device
+                                            .device()
+                                            .frame(conn.serial(), now_monotonic_us());
+                                        let _ = conn.flush();
+                                    }
                                 }
                                 Ok(())
                             }
                             InputKind::ScrollDiscrete => {
-                                if let Some(ref dev) = scroll_dev
-                                    && let Some(scr) = dev.interface::<ei::Scroll>()
+                                if let Some(slot) =
+                                    devices.emulating_slot_for(DeviceCapability::Scroll)
+                                    && let Some(scr) = slot.device.interface::<ei::Scroll>()
+                                    && let Some((dx, dy)) =
+                                        EisScrollPlanner::plan_discrete(ev.val_a, ev.val_b)
                                 {
-                                    scr.scroll_discrete(ev.val_a, -ev.val_b);
-                                    dev.device().frame(conn.serial(), now_monotonic_us());
+                                    scr.scroll_discrete(dx, dy);
+                                    slot.device
+                                        .device()
+                                        .frame(conn.serial(), now_monotonic_us());
                                     let _ = conn.flush();
                                 }
                                 Ok(())
@@ -534,19 +858,15 @@ async fn run_eis_injector_loop(
     }
 }
 
-type EisSetupTuple = (
-    reis::event::Connection,
-    reis::tokio::EiConvertEventStream,
-    Option<reis::event::Device>,
-    Option<reis::event::Device>,
-    Option<reis::event::Device>,
-    Option<reis::event::Device>,
-    Option<reis::event::Device>,
-    (i32, i32, u32, u32),
-    ashpd::desktop::Session<RemoteDesktop>,
-);
+struct EisSetup {
+    conn: reis::event::Connection,
+    ei_stream: reis::tokio::EiConvertEventStream,
+    devices: EisDeviceRegistry,
+    region_bounds: (i32, i32, u32, u32),
+    _portal_session: ashpd::desktop::Session<RemoteDesktop>,
+}
 
-async fn setup_eis_sender() -> Result<EisSetupTuple, PlatformError> {
+async fn setup_eis_sender() -> Result<EisSetup, PlatformError> {
     let connection = super::portal_connection()
         .await
         .map_err(|e| PlatformError::Unavailable(format!("xdg-desktop-portal session bus: {e}")))?;
@@ -602,17 +922,31 @@ async fn setup_eis_sender() -> Result<EisSetupTuple, PlatformError> {
         .await
         .map_err(|e| PlatformError::Unavailable(format!("reis handshake_tokio(Sender): {e}")))?;
 
-    let mut abs_dev = None;
-    let mut rel_dev = None;
-    let mut kbd_dev = None;
-    let mut btn_dev = None;
-    let mut scroll_dev = None;
+    let mut devices = EisDeviceRegistry::default();
     let mut region_bounds = (0i32, 0i32, 1920u32, 1080u32);
 
-    // Wait up to 1.5s for seat + initial EIS devices + regions.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-    while std::time::Instant::now() < deadline {
-        match tokio::time::timeout(std::time::Duration::from_millis(150), ei_stream.next()).await {
+    // Wait up to 1.5s for seat + all advertised EIS devices to emit `DeviceResumed` and enter
+    // `emulating == true`, allowing a short 150 ms settle window after the last device event.
+    let deadline = std::time::Instant::now() + EIS_SETUP_DEADLINE;
+    let mut last_device_activity: Option<std::time::Instant> = None;
+
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let ready_to_settle = devices.setup_ready_to_settle();
+        let wait = if ready_to_settle {
+            let settle_at = last_device_activity.unwrap_or(now) + EIS_SETUP_SETTLE_WINDOW;
+            if now >= settle_at {
+                break;
+            }
+            (settle_at - now).min(deadline - now)
+        } else {
+            (deadline - now).min(EIS_SETUP_SETTLE_WINDOW)
+        };
+
+        match tokio::time::timeout(wait, ei_stream.next()).await {
             Ok(Some(Ok(EiEvent::SeatAdded(seat_added)))) => {
                 seat_added.seat.bind_capabilities(
                     DeviceCapability::PointerAbsolute
@@ -633,55 +967,64 @@ async fn setup_eis_sender() -> Result<EisSetupTuple, PlatformError> {
                         first_region.height,
                     );
                 }
-                if dev.has_capability(DeviceCapability::PointerAbsolute) {
-                    abs_dev = Some(dev.clone());
-                }
-                if dev.has_capability(DeviceCapability::Pointer) {
-                    rel_dev = Some(dev.clone());
-                }
-                if dev.has_capability(DeviceCapability::Keyboard) {
-                    kbd_dev = Some(dev.clone());
-                }
-                if dev.has_capability(DeviceCapability::Button) {
-                    btn_dev = Some(dev.clone());
-                }
-                if dev.has_capability(DeviceCapability::Scroll) {
-                    scroll_dev = Some(dev);
-                }
+                devices.on_device_added(dev);
+                last_device_activity = Some(std::time::Instant::now());
             }
             Ok(Some(Ok(EiEvent::DeviceResumed(resumed)))) => {
-                resumed.device.device().start_emulating(conn.serial(), 1);
-                let _ = conn.flush();
-                if abs_dev.is_some() || rel_dev.is_some() {
-                    break;
-                }
+                devices.on_device_resumed(&resumed.device, |dev, seq| {
+                    dev.device().start_emulating(conn.serial(), seq);
+                    let _ = conn.flush();
+                });
+                last_device_activity = Some(std::time::Instant::now());
+            }
+            Ok(Some(Ok(EiEvent::DevicePaused(paused)))) => {
+                devices.on_device_paused(&paused.device);
+                last_device_activity = Some(std::time::Instant::now());
+            }
+            Ok(Some(Ok(EiEvent::DeviceRemoved(removed)))) => {
+                devices.on_device_removed(&removed.device);
+                last_device_activity = Some(std::time::Instant::now());
+            }
+            Ok(Some(Ok(EiEvent::Disconnected(d)))) => {
+                eprintln!(
+                    "plugged-in EIS disconnected during setup: reason={:?}, last_serial={}, explanation={:?}",
+                    d.reason, d.last_serial, d.explanation
+                );
+                return Err(PlatformError::Unavailable(format!(
+                    "EIS disconnected during setup: {:?}",
+                    d.reason
+                )));
             }
             Ok(Some(Ok(_))) => {}
-            _ => {
-                if abs_dev.is_some() || rel_dev.is_some() {
+            Ok(Some(Err(e))) => {
+                eprintln!("plugged-in EIS stream error during setup: {e}");
+                break;
+            }
+            Ok(None) => {
+                eprintln!("plugged-in EIS stream closed during setup");
+                break;
+            }
+            Err(_elapsed) => {
+                if devices.setup_ready_to_settle() {
                     break;
                 }
             }
         }
     }
 
-    if abs_dev.is_none() && rel_dev.is_none() {
+    if !devices.has_any_pointer() {
         return Err(PlatformError::Unavailable(
             "EIS RemoteDesktop seat advertised no pointer devices".into(),
         ));
     }
 
-    Ok((
+    Ok(EisSetup {
         conn,
         ei_stream,
-        abs_dev,
-        rel_dev,
-        kbd_dev,
-        btn_dev,
-        scroll_dev,
+        devices,
         region_bounds,
-        session,
-    ))
+        _portal_session: session,
+    })
 }
 
 #[cfg(test)]
@@ -858,5 +1201,188 @@ mod tests {
             worker_saw_cancelled.load(Ordering::Acquire),
             "timed-out EIS discrete press must be marked cancelled so worker never injects untracked key"
         );
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FakeEisDevice {
+        id: u32,
+        caps: Vec<DeviceCapability>,
+    }
+
+    impl EisDeviceHandle for FakeEisDevice {
+        fn has_cap(&self, cap: DeviceCapability) -> bool {
+            self.caps.contains(&cap)
+        }
+    }
+
+    #[test]
+    fn eis_scroll_planner_two_frame_ended_sign_negation_momentum_drop_and_cancel() {
+        let mut planner = EisScrollPlanner::default();
+
+        // Zero-delta `Began` never emits `(0.0, 0.0)`.
+        let began = planner.plan_continuous(
+            ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+            0,
+            0,
+        );
+        assert_eq!(
+            began,
+            EisScrollPlan {
+                scroll: None,
+                scroll_stop: None,
+            }
+        );
+
+        // Positive `val_a` and `val_b` negate both axes (`-val_a/256`, `-val_b/256`).
+        let changed = planner.plan_continuous(
+            ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+            256,
+            512,
+        );
+        assert_eq!(
+            changed,
+            EisScrollPlan {
+                scroll: Some((-1.0, -2.0)),
+                scroll_stop: None,
+            }
+        );
+
+        // Non-zero `Ended` plans BOTH `scroll` (Frame 1) and `scroll_stop` (Frame 2),
+        // never combining them in a single EI frame.
+        let ended = planner.plan_continuous(
+            ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None),
+            0,
+            -128,
+        );
+        assert_eq!(
+            ended,
+            EisScrollPlan {
+                scroll: Some((0.0, 0.5)),
+                scroll_stop: Some((true, true, false)),
+            }
+        );
+
+        // Duplicate `Ended` after `scroll_stop` emits nothing (no zero scroll, no double stop).
+        let dup_ended = planner.plan_continuous(
+            ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None),
+            0,
+            0,
+        );
+        assert_eq!(
+            dup_ended,
+            EisScrollPlan {
+                scroll: None,
+                scroll_stop: None,
+            }
+        );
+
+        // Incoming macOS momentum packets are dropped completely on EIS.
+        for mom_phase in [
+            ScrollPhase::Began,
+            ScrollPhase::Changed,
+            ScrollPhase::Ended,
+        ] {
+            let mom = planner.plan_continuous(
+                ScrollPhase::pack(ScrollPhase::None, mom_phase),
+                128,
+                512,
+            );
+            assert_eq!(
+                mom,
+                EisScrollPlan {
+                    scroll: None,
+                    scroll_stop: None,
+                }
+            );
+        }
+
+        // New vertical-only gesture followed by `Cancelled` sets `is_cancel = true`
+        // and only stops the Y axis.
+        let v_move = planner.plan_continuous(
+            ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+            0,
+            256,
+        );
+        assert_eq!(
+            v_move,
+            EisScrollPlan {
+                scroll: Some((0.0, -1.0)),
+                scroll_stop: None,
+            }
+        );
+        let cancel = planner.plan_continuous(
+            ScrollPhase::pack(ScrollPhase::Cancelled, ScrollPhase::None),
+            0,
+            0,
+        );
+        assert_eq!(
+            cancel,
+            EisScrollPlan {
+                scroll: None,
+                scroll_stop: Some((false, true, true)),
+            }
+        );
+
+        // Discrete scroll negates both axes and skips `(0, 0)`.
+        assert_eq!(EisScrollPlanner::plan_discrete(0, 0), None);
+        assert_eq!(EisScrollPlanner::plan_discrete(120, -240), Some((-120, 240)));
+    }
+
+    #[test]
+    fn eis_device_registry_tracks_per_device_emulating_and_pause_resume_lifecycle() {
+        let mut reg = EisDeviceRegistry::<FakeEisDevice>::default();
+        let ptr_dev = FakeEisDevice {
+            id: 1,
+            caps: vec![
+                DeviceCapability::PointerAbsolute,
+                DeviceCapability::Button,
+                DeviceCapability::Scroll,
+            ],
+        };
+        let kbd_dev = FakeEisDevice {
+            id: 2,
+            caps: vec![DeviceCapability::Keyboard],
+        };
+
+        reg.on_device_added(ptr_dev.clone());
+        reg.on_device_added(kbd_dev.clone());
+        assert!(reg.has_any_pointer());
+        assert!(!reg.setup_ready_to_settle());
+        assert!(reg.emulating_slot_for(DeviceCapability::PointerAbsolute).is_none());
+        assert!(reg.emulating_slot_for(DeviceCapability::Keyboard).is_none());
+
+        // Resuming the multi-capability pointer calls `start_emulating` ONCE with seq = 1,
+        // and setup does NOT settle yet because keyboard is still unresumed.
+        let mut starts: Vec<(u32, u32)> = Vec::new();
+        assert!(reg.on_device_resumed(&ptr_dev, |d, seq| starts.push((d.id, seq))));
+        assert_eq!(starts, vec![(1, 1)]);
+        assert!(!reg.setup_ready_to_settle());
+
+        // Duplicate `DeviceResumed` on an already-emulating device must NOT call `start_emulating` twice.
+        assert!(!reg.on_device_resumed(&ptr_dev, |d, seq| starts.push((d.id, seq))));
+        assert_eq!(starts, vec![(1, 1)]);
+
+        // Once keyboard resumes too, setup is ready to settle.
+        assert!(reg.on_device_resumed(&kbd_dev, |d, seq| starts.push((d.id, seq))));
+        assert_eq!(starts, vec![(1, 1), (2, 1)]);
+        assert!(reg.setup_ready_to_settle());
+        assert!(reg.emulating_slot_for(DeviceCapability::Scroll).is_some());
+        assert!(reg.emulating_slot_for(DeviceCapability::Keyboard).is_some());
+
+        // Pausing pointer gates continuous & discrete injection and flags scroll reset.
+        assert!(reg.on_device_paused(&ptr_dev));
+        assert!(reg.emulating_slot_for(DeviceCapability::PointerAbsolute).is_none());
+        assert!(reg.emulating_slot_for(DeviceCapability::Scroll).is_none());
+        assert!(!reg.slot_for(DeviceCapability::Button).unwrap().is_emulating());
+
+        // Resuming after pause increments per-device `seq` to 2 and re-enables emulating.
+        assert!(reg.on_device_resumed(&ptr_dev, |d, seq| starts.push((d.id, seq))));
+        assert_eq!(starts, vec![(1, 1), (2, 1), (1, 2)]);
+        assert!(reg.emulating_slot_for(DeviceCapability::Scroll).is_some());
+
+        // Removing device clears its slot and signals scroll reset.
+        assert!(reg.on_device_removed(&ptr_dev));
+        assert!(reg.slot_for(DeviceCapability::Scroll).is_none());
+        assert!(!reg.has_any_pointer());
     }
 }

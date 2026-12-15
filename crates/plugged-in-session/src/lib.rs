@@ -384,6 +384,7 @@ pub struct PinnedHostInputProcessor {
     input_guard: Option<InputInjectorGuard>,
     seq_window: plugged_in_protocol::SeqWindow,
     order: plugged_in_protocol::TransitionOrder,
+    last_pointer_kind: Option<plugged_in_protocol::InputKind>,
     saw_piks: bool,
     last_accepted_snapshot: Option<plugged_in_protocol::KeyStateSnapshot>,
     stats: std::sync::Arc<PinnedHostStats>,
@@ -418,6 +419,7 @@ impl PinnedHostInputProcessor {
             input_guard,
             seq_window: plugged_in_protocol::SeqWindow::new(),
             order: plugged_in_protocol::TransitionOrder::default(),
+            last_pointer_kind: None,
             saw_piks: false,
             last_accepted_snapshot: None,
             stats,
@@ -445,6 +447,7 @@ impl PinnedHostInputProcessor {
             input_guard: if allow_input { input_guard } else { None },
             seq_window: plugged_in_protocol::SeqWindow::new(),
             order: plugged_in_protocol::TransitionOrder::default(),
+            last_pointer_kind: None,
             saw_piks: false,
             last_accepted_snapshot: None,
             stats,
@@ -459,6 +462,7 @@ impl PinnedHostInputProcessor {
     pub(crate) fn install_injector_guard(&mut self, guard: Option<InputInjectorGuard>) {
         if self.allow_input {
             self.input_guard = guard;
+            self.last_pointer_kind = None;
         }
     }
 
@@ -759,6 +763,12 @@ impl PinnedHostInputProcessor {
                 | InputKind::MouseAbs
                 | InputKind::ScrollContinuous
                 | InputKind::ScrollDiscrete => {
+                    if matches!(ev.kind, InputKind::MouseAbs | InputKind::MouseAccum) {
+                        if self.last_pointer_kind.is_some_and(|prev| prev != ev.kind) {
+                            injector.reset_mouse_accumulator();
+                        }
+                        self.last_pointer_kind = Some(ev.kind);
+                    }
                     if injector.inject(&ev).is_ok() {
                         // Once `PIKS` has been observed on this session, only discrete events and
                         // accepted `PIKS` heartbeats refresh the held-input deadman. Legacy
@@ -1250,5 +1260,102 @@ mod tests {
         assert_eq!(dims, (expected.width, expected.height));
         assert!(dims.0.is_multiple_of(2) && dims.1.is_multiple_of(2));
         assert!(dims.0 <= 1920 && dims.1 <= 1080);
+    }
+
+    #[test]
+    fn pinned_host_input_processor_resets_mouse_accumulator_on_abs_accum_transitions() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Action {
+            ResetAcc,
+            Inject(InputKind),
+        }
+
+        struct RecordingInjector {
+            log: Arc<Mutex<Vec<Action>>>,
+        }
+
+        impl plugged_in_platform::InputInjector for RecordingInjector {
+            fn inject(
+                &mut self,
+                event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                self.log
+                    .lock()
+                    .expect("log lock")
+                    .push(Action::Inject(event.kind));
+                Ok(())
+            }
+
+            fn warp_normalized(
+                &mut self,
+                _norm_x: f64,
+                _norm_y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn reset_mouse_accumulator(&mut self) {
+                self.log
+                    .lock()
+                    .expect("log lock")
+                    .push(Action::ResetAcc);
+            }
+        }
+
+        fn encode_piin(ev: &InputEvent) -> [u8; crate::pinned::PINNED_INPUT_WIRE_LEN] {
+            let mut buf = [0u8; crate::pinned::PINNED_INPUT_WIRE_LEN];
+            buf[0..4].copy_from_slice(&crate::pinned::MAGIC_PIIN);
+            let mut payload = [0u8; plugged_in_protocol::INPUT_EVENT_WIRE_LEN];
+            ev.encode(&mut payload);
+            buf[4..].copy_from_slice(&payload);
+            buf
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (_viewer_sim, host_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 1);
+        let mut proc = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(RecordingInjector {
+                log: Arc::clone(&log),
+            })),
+            Arc::new(PinnedHostStats::new()),
+        );
+
+        let events = [
+            InputEvent::new(1, 100, InputKind::MouseAbs, 0, 1000, 1000),
+            InputEvent::new(2, 200, InputKind::MouseAbs, 0, 2000, 2000),
+            InputEvent::new(3, 300, InputKind::MouseAccum, 0, 10, -5),
+            InputEvent::new(4, 400, InputKind::MouseAccum, 0, 20, -10),
+            InputEvent::new(5, 500, InputKind::ScrollContinuous, 0, 0, 256),
+            InputEvent::new(6, 600, InputKind::MouseAccum, 0, 30, -15),
+            InputEvent::new(7, 700, InputKind::MouseAbs, 0, 3000, 3000),
+        ];
+        for ev in &events {
+            let dgram = encode_piin(ev);
+            assert_eq!(
+                proc.handle_control_datagram(&host_sim, &dgram, ev.ts_us),
+                PinnedControlDatagramOutcome::InputEvent {
+                    accepted: true,
+                    injected: true,
+                }
+            );
+        }
+
+        let recorded = log.lock().expect("log lock").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                Action::Inject(InputKind::MouseAbs),
+                Action::Inject(InputKind::MouseAbs),
+                Action::ResetAcc,
+                Action::Inject(InputKind::MouseAccum),
+                Action::Inject(InputKind::MouseAccum),
+                Action::Inject(InputKind::ScrollContinuous),
+                Action::Inject(InputKind::MouseAccum),
+                Action::ResetAcc,
+                Action::Inject(InputKind::MouseAbs),
+            ]
+        );
     }
 }

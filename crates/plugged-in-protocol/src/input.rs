@@ -78,6 +78,37 @@ pub enum ScrollPhase {
     Cancelled = 5,
 }
 
+impl ScrollPhase {
+    /// Decode a wire scroll-phase byte, falling back to [`Self::None`] for unknown values.
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::MayBegin,
+            2 => Self::Began,
+            3 => Self::Changed,
+            4 => Self::Ended,
+            5 => Self::Cancelled,
+            _ => Self::None,
+        }
+    }
+
+    /// Pack finger-contact `scroll_phase` into the low byte and inertial `momentum_phase`
+    /// into the high byte of [`InputEvent::code`] for [`InputKind::ScrollContinuous`].
+    #[inline]
+    pub const fn pack(scroll_phase: Self, momentum_phase: Self) -> u16 {
+        (scroll_phase as u16) | ((momentum_phase as u16) << 8)
+    }
+
+    /// Unpack [`InputEvent::code`] into `(scroll_phase, momentum_phase)`.
+    #[inline]
+    pub const fn unpack(code: u16) -> (Self, Self) {
+        (
+            Self::from_u8((code & 0x00FF) as u8),
+            Self::from_u8((code >> 8) as u8),
+        )
+    }
+}
+
 /// 32-byte cache-line-friendly, zero-allocation input event.
 /// Two events fit in a single 64-byte CPU cache line.
 #[repr(C)]
@@ -416,5 +447,43 @@ mod tests {
 
         // Total injected motion matches exact sum (10+20+5, -5+3+2) = (35, 0)!
         assert_eq!(total, (35, 0));
+    }
+
+    #[test]
+    fn scroll_phase_pack_unpack_roundtrips_and_unknown_falls_back_to_none() {
+        const ALL: [ScrollPhase; 6] = [
+            ScrollPhase::None,
+            ScrollPhase::MayBegin,
+            ScrollPhase::Began,
+            ScrollPhase::Changed,
+            ScrollPhase::Ended,
+            ScrollPhase::Cancelled,
+        ];
+
+        for &scroll in &ALL {
+            for &momentum in &ALL {
+                let packed = ScrollPhase::pack(scroll, momentum);
+                assert_eq!(packed & 0x00FF, u16::from(scroll as u8));
+                assert_eq!(packed >> 8, u16::from(momentum as u8));
+                assert_eq!(ScrollPhase::unpack(packed), (scroll, momentum));
+            }
+        }
+
+        // Unknown bytes in either half decode safely to `ScrollPhase::None`.
+        assert_eq!(ScrollPhase::from_u8(0), ScrollPhase::None);
+        assert_eq!(ScrollPhase::from_u8(6), ScrollPhase::None);
+        assert_eq!(ScrollPhase::from_u8(u8::MAX), ScrollPhase::None);
+        assert_eq!(
+            ScrollPhase::unpack(0xFFFF),
+            (ScrollPhase::None, ScrollPhase::None)
+        );
+        assert_eq!(
+            ScrollPhase::unpack(0xFF04),
+            (ScrollPhase::Ended, ScrollPhase::None)
+        );
+        assert_eq!(
+            ScrollPhase::unpack(0x0399),
+            (ScrollPhase::None, ScrollPhase::Changed)
+        );
     }
 }
