@@ -77,5 +77,6 @@ pub use wire::{
     CursorDatagramFilter, DEFAULT_REORDER_GRACE_US, FLAG_FEC_STRIDED, FLAG_HAS_EXT_META,
     FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT, FLAG_KEYFRAME, FrameReassembler, ReassemblerDrop,
     ReassemblerDropReason, ReassemblerStats, SliceConfig, VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC,
+    uses_deferred_parity,
     VideoSliceHeader, slice_encoded_frame, slice_encoded_frame_cb, slice_encoded_frame_cb_with_ext,
 };

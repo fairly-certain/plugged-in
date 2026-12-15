@@ -971,10 +971,25 @@ struct InFlightFrame {
     data: Vec<Option<Bytes>>,
     received_data: usize,
     parity: Vec<Option<Bytes>>,
+    received_parity: usize,
     fec_recovered: bool,
 }
 
+/// Whether a non-keyframe with `(data_slices, fec_slices)` uses host-side deferred parity
+/// (`1–2` data slices with any parity, or `3` data slices with full 3-slice parity).
+/// Shared between host slicing (`media_send`) and receiver reorder grace (`FrameReassembler`)
+/// so sender and receiver classification can never diverge.
+#[inline]
+#[must_use]
+pub const fn uses_deferred_parity(is_keyframe: bool, data_slices: u16, fec_slices: u16) -> bool {
+    !is_keyframe && fec_slices > 0 && (data_slices <= 2 || (data_slices == 3 && fec_slices == 3))
+}
+
 impl InFlightFrame {
+    /// Maximum total age (`5 * reorder_grace_us`, i.e. 20 ms at 4 ms grace) an older incomplete
+    /// deferred-parity P-frame may wait across the host's intentional deferred-parity hold.
+    const DEFERRED_PARITY_MAX_AGE_MULT: u64 = 5;
+
     fn new(header: VideoSliceHeader, slot_len: usize, now_us: u64) -> Self {
         Self {
             header,
@@ -985,8 +1000,21 @@ impl InFlightFrame {
             data: vec![None; header.data_slices as usize],
             received_data: 0,
             parity: vec![None; header.fec_slices as usize],
+            received_parity: 0,
             fec_recovered: false,
         }
+    }
+
+    /// True when this incomplete non-keyframe uses host-side deferred parity and has not received
+    /// any parity slices yet, meaning its parity burst was intentionally held on the host (`~4 ms`
+    /// or until `N+1`).
+    #[inline]
+    fn awaiting_deferred_parity(&self) -> bool {
+        uses_deferred_parity(
+            (self.header.flags & FLAG_KEYFRAME) != 0,
+            self.header.data_slices,
+            self.header.fec_slices,
+        ) && self.received_parity == 0
     }
 
     #[inline]
@@ -1177,6 +1205,27 @@ impl FrameReassembler {
             .is_some_and(|prev| prev.checked_add(2) == Some(ready_id))
     }
 
+    /// Compute the grace expiration deadline for an older incomplete frame `older` relative to a
+    /// newer complete frame whose own grace ends at `ready_deadline`. Returns `None` if `older`
+    /// has too many missing slices to be eligible for reorder grace.
+    #[inline]
+    fn older_grace_deadline_us(&self, older: &InFlightFrame, ready_deadline: u64) -> Option<u64> {
+        if older.awaiting_deferred_parity() {
+            if older.missing_data_slices() > usize::from(older.header.fec_slices) {
+                return None;
+            }
+            let max_age = self
+                .reorder_grace_us
+                .saturating_mul(InFlightFrame::DEFERRED_PARITY_MAX_AGE_MULT);
+            Some(ready_deadline.min(older.last_slice_rx_us.saturating_add(max_age)))
+        } else {
+            if older.missing_data_slices() > 2 {
+                return None;
+            }
+            Some(ready_deadline.min(older.last_slice_rx_us.saturating_add(self.reorder_grace_us)))
+        }
+    }
+
     /// Monotonic microsecond deadline when a currently deferred completed frame should expire
     /// its reorder grace window and evict older incomplete frames (`None` when nothing is deferred).
     #[must_use]
@@ -1188,14 +1237,16 @@ impl FrameReassembler {
         if (ready.header.flags & FLAG_KEYFRAME) != 0 {
             return None;
         }
-        let mut deadline = ready
+        let ready_deadline = ready
             .completed_at_us
             .map(|t| t.saturating_add(self.reorder_grace_us))?;
+        let mut deadline = ready_deadline;
         let mut has_older = false;
         for (&older_id, older) in self.in_flight.range(..ready_id) {
             let _ = older_id;
             has_older = true;
-            deadline = deadline.min(older.last_slice_rx_us.saturating_add(self.reorder_grace_us));
+            let older_dl = self.older_grace_deadline_us(older, ready_deadline)?;
+            deadline = deadline.min(older_dl);
         }
         let has_gap = !has_older && self.has_single_frame_gap(ready_id);
         (has_older || has_gap).then_some(deadline)
@@ -1354,14 +1405,13 @@ impl FrameReassembler {
                     .get(&ready_id)
                     .and_then(|f| f.completed_at_us)
                     .unwrap_or(now_us);
-                let ready_within_grace =
-                    now_us.saturating_sub(ready_completed_at) < self.reorder_grace_us;
+                let ready_deadline = ready_completed_at.saturating_add(self.reorder_grace_us);
+                let ready_within_grace = now_us < ready_deadline;
                 let can_defer = ready_within_grace
                     && (!has_older
                         || self.in_flight.range(..ready_id).all(|(_, older)| {
-                            older.missing_data_slices() <= 2
-                                && now_us.saturating_sub(older.last_slice_rx_us)
-                                    < self.reorder_grace_us
+                            self.older_grace_deadline_us(older, ready_deadline)
+                                .is_some_and(|dl| now_us < dl)
                         }));
                 if can_defer {
                     // Still bound in-flight memory if many frames pile up while deferring.
@@ -1499,6 +1549,7 @@ impl FrameReassembler {
                 self.stats.duplicate_slices += 1;
             } else {
                 entry.parity[p_idx] = Some(payload);
+                entry.received_parity += 1;
                 entry.last_slice_rx_us = now_us;
             }
         } else {
@@ -3132,5 +3183,127 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn reorder_grace_rescues_partial_deferred_parity_frame_across_8ms_frame_gap() {
+        let cfg = SliceConfig {
+            fec_group_size: 4,
+            min_parity_groups: 4,
+            interleave: false,
+            strided_fec: true,
+        };
+        let s1 = slice_encoded_frame(&sample_frame(1, 500, true), 1_200, cfg);
+        // 2-data-slice P-frame (`data_slices == 2`, `fec_slices == 2`) whose parity is deferred.
+        let s2 = slice_encoded_frame(&sample_frame(2, 1_500, false), 1_200, cfg);
+        assert_eq!(s2.len(), 4, "2 data + 2 parity slices");
+        let s3 = slice_encoded_frame(&sample_frame(3, 500, false), 1_200, cfg);
+
+        // Case 1: Frame 2 slice 0 arrives at t = 10 ms; slice 1 is lost. Frame 3 arrives 8.33 ms
+        // later (t = 18_330 us > 10_000 + 4_000!). Because frame 2 is awaiting deferred parity,
+        // frame 3 must still wait up to 4 ms (until 22_330 us) for frame 2's deferred parity.
+        let mut rx = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(rx.push_datagram_bytes_at(s2[0].clone(), 10_000).unwrap().is_none());
+        assert!(
+            rx.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none(),
+            "frame 3 must defer for partial deferred-parity frame 2 across 8.33 ms frame interval"
+        );
+        assert_eq!(
+            rx.next_grace_deadline_us(),
+            Some(18_330 + DEFAULT_REORDER_GRACE_US)
+        );
+        assert!(!rx.needs_keyframe());
+        // Deferred parity for slice 1 arrives 1 ms later -> recovers frame 2 and drains frame 3!
+        let f2 = rx
+            .push_datagram_bytes_at(s2[3].clone(), 19_330)
+            .unwrap()
+            .expect("frame 2 must recover when deferred parity arrives inside grace");
+        assert_eq!(f2.frame_id, 2);
+        assert!(f2.fec_recovered);
+        let f3 = rx
+            .poll_ready_at(19_330)
+            .unwrap()
+            .expect("frame 3 must drain immediately after rescued frame 2");
+        assert_eq!(f3.frame_id, 3);
+        assert!(!rx.needs_keyframe());
+        assert!(rx.drain_drops().is_empty());
+
+        // Case 2: Ancient partial deferred-parity frame (>= 20 ms old) does NOT stall frame 3.
+        let mut rx2 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx2.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(rx2.push_datagram_bytes_at(s2[0].clone(), 10_000).unwrap().is_none());
+        assert!(rx2.push_datagram_bytes_at(s3[0].clone(), 30_000).unwrap().is_none());
+        assert!(rx2.needs_keyframe());
+        assert_eq!(rx2.stats().frames_dropped_incomplete, 1);
+
+        // Case 3: 3-slice deferred-parity frame (`3` data + `3` parity) losing 2 data slices
+        // survives across an 8.33 ms gap when deferred parity arrives inside 4 ms grace.
+        let s2_3 = slice_encoded_frame(&sample_frame(2, 2_800, false), 1_200, cfg);
+        assert_eq!(s2_3.len(), 6, "3 data + 3 parity slices");
+        let mut rx3 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        assert!(rx3.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(rx3.push_datagram_bytes_at(s2_3[0].clone(), 10_000).unwrap().is_none());
+        assert!(rx3.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none());
+        assert_eq!(rx3.next_grace_deadline_us(), Some(22_330));
+        // Parity for slice 1 arrives at 19_000 (still missing slice 2), then parity for slice 2 at 19_100.
+        assert!(rx3.push_datagram_bytes_at(s2_3[4].clone(), 19_000).unwrap().is_none());
+        let f2_3 = rx3
+            .push_datagram_bytes_at(s2_3[5].clone(), 19_100)
+            .unwrap()
+            .expect("3-slice frame must complete once both deferred parity slices arrive");
+        assert_eq!(f2_3.frame_id, 2);
+        assert!(f2_3.fec_recovered);
+        let f3_3 = rx3.poll_ready_at(19_100).unwrap().expect("frame 3 drains");
+        assert_eq!(f3_3.frame_id, 3);
+        assert!(!rx3.needs_keyframe());
+
+        // Case 4: 3-data-slice frames with 1 parity slice (Near-3G) or 2 parity slices (4G) use
+        // INLINE parity, NOT deferred parity:
+        // (a) Missing 2 of 3 data slices must STILL receive normal 4 ms reorder grace (not instant
+        //     eviction when `missing > fec_slices` on Near-3G 1-parity frames).
+        // (b) Missing 1 of 3 data slices must NOT receive the extended 20 ms deferred-parity age
+        //     window when `now_us >= last_slice_rx_us + 4 ms`.
+        for (fec_group_size, min_parity_groups, expected_fec) in [(3usize, 1u8, 1usize), (2, 2, 2)] {
+            let inline_cfg = SliceConfig {
+                fec_group_size,
+                min_parity_groups,
+                interleave: false,
+                strided_fec: true,
+            };
+            let s2_inline = slice_encoded_frame(&sample_frame(2, 2_800, false), 1_200, inline_cfg);
+            assert_eq!(s2_inline.len(), 3 + expected_fec);
+            assert!(!uses_deferred_parity(false, 3, expected_fec as u16));
+
+            // (a) 1 of 3 data slices arrives at 10 ms (missing 2), frame 3 completes at 11 ms ->
+            //     must defer until 14 ms (last_slice_rx_us + 4 ms), NOT evict immediately.
+            let mut rx_a = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+            assert!(rx_a.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+            assert!(rx_a.push_datagram_bytes_at(s2_inline[0].clone(), 10_000).unwrap().is_none());
+            assert!(rx_a.push_datagram_bytes_at(s3[0].clone(), 11_000).unwrap().is_none());
+            assert!(
+                !rx_a.needs_keyframe(),
+                "3-slice inline-parity frame (fec={expected_fec}) missing 2 data slices must stay in normal 4 ms grace"
+            );
+            assert_eq!(rx_a.next_grace_deadline_us(), Some(14_000));
+            // Remaining 2 data slices arrive inside 4 ms -> rescues frame 2 + drains frame 3.
+            assert!(rx_a.push_datagram_bytes_at(s2_inline[1].clone(), 12_000).unwrap().is_none());
+            let f2_a = rx_a.push_datagram_bytes_at(s2_inline[2].clone(), 12_500).unwrap().expect("frame 2 completes");
+            assert_eq!(f2_a.frame_id, 2);
+            assert_eq!(rx_a.poll_ready_at(12_500).unwrap().unwrap().frame_id, 3);
+
+            // (b) 2 of 3 data slices arrive at 10 ms (missing 1), frame 3 completes at 18.33 ms ->
+            //     must evict immediately (normal 4 ms age expired), NOT get extended deferred grace.
+            let mut rx_b = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+            assert!(rx_b.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+            assert!(rx_b.push_datagram_bytes_at(s2_inline[0].clone(), 10_000).unwrap().is_none());
+            assert!(rx_b.push_datagram_bytes_at(s2_inline[1].clone(), 10_000).unwrap().is_none());
+            assert!(rx_b.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none());
+            assert!(
+                rx_b.needs_keyframe(),
+                "3-slice inline-parity frame (fec={expected_fec}) must not receive extended deferred grace"
+            );
+            assert_eq!(rx_b.stats().frames_dropped_incomplete, 1);
+        }
     }
 }

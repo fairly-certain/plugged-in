@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use plugged_in_media::{
     EncodedFrame, SliceConfig, VIDEO_SLICE_HDR_LEN, VideoSliceHeader,
-    slice_encoded_frame_cb_with_ext,
+    slice_encoded_frame_cb_with_ext, uses_deferred_parity,
 };
 use plugged_in_transport::{PathKind, TransportError, TransportSession};
 
@@ -41,6 +41,9 @@ const LOW_BITRATE_KEYFRAME_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_mill
 const LOW_BITRATE_THRESHOLD_KBPS: u32 = 2_000;
 /// Bitrate threshold below which mid-tier 2-group FEC applies instead of 4-group WAN FEC.
 const MID_BITRATE_THRESHOLD_KBPS: u32 = 4_000;
+/// Bitrate threshold at or above which medium (`3..=15`-slice) WAN P-frames also receive
+/// 4-group strided parity to survive 3–4 packet Wi-Fi A-MPDU fades.
+const HIGH_BITRATE_BURST_FEC_THRESHOLD_KBPS: u32 = 8_000;
 /// Minimum assumed link rate (750 kbps) when computing adaptive keyframe send budgets.
 const KEYFRAME_BUDGET_MIN_BPS: u128 = 750_000;
 /// Sub-millisecond WAN TX burst pacing quantum (off Tokio's 1 ms timer wheel via [`pace_sleep`]).
@@ -193,8 +196,10 @@ pub fn compute_slice_config(
                 g = g.max(est_data_slices);
             }
             (g, 1)
-        } else if est_data_slices < 16
-            || target_bitrate_kbps.is_some_and(|k| k < MID_BITRATE_THRESHOLD_KBPS)
+        } else if target_bitrate_kbps.is_some_and(|k| k < MID_BITRATE_THRESHOLD_KBPS)
+            || est_data_slices <= 2
+            || (est_data_slices < 16
+                && target_bitrate_kbps.is_some_and(|k| k < HIGH_BITRATE_BURST_FEC_THRESHOLD_KBPS))
         {
             (fec_group_size, 2)
         } else {
@@ -340,9 +345,10 @@ pub struct SlicedSendReport {
     /// Total post-packetizer wire bytes produced for this frame (slice headers + ext meta +
     /// param sets + HVCC payload + XOR FEC parity slices).
     pub wire_with_fec_bytes: u32,
-    /// Parity datagrams deferred for 1- and 2-slice non-keyframe frames so they are transmitted
-    /// separated in time (before the next frame or after [`DEFERRED_PARITY_IDLE_FLUSH`]) rather
-    /// than adjacent to the 1–2 data slices inside the same Wi-Fi A-MPDU burst.
+    /// Parity datagrams deferred for 1–2 slice non-keyframe frames (and 3-slice frames with full
+    /// 3-slice parity on high-bitrate WAN) so they are transmitted separated in time (before the
+    /// next frame or after [`DEFERRED_PARITY_IDLE_FLUSH`]) rather than adjacent to the data slices
+    /// inside the same Wi-Fi A-MPDU burst.
     pub deferred_parity: Vec<Bytes>,
 }
 
@@ -475,9 +481,8 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
         wire_with_fec_bytes =
             wire_with_fec_bytes.saturating_add(slice.len().min(u32::MAX as usize) as u32);
         if fec_group_size > 0
-            && !frame.is_keyframe
             && let Some(hdr) = VideoSliceHeader::decode(&slice)
-            && hdr.data_slices <= 2
+            && uses_deferred_parity(frame.is_keyframe, hdr.data_slices, hdr.fec_slices)
             && hdr.is_parity()
         {
             deferred_parity.push(slice);
@@ -1400,5 +1405,70 @@ mod tests {
         assert!(sup.should_suppress(false, t0 + Duration::from_millis(150)));
         assert!(!sup.should_suppress(false, t0 + HOST_RECOVERY_PFRAME_SUPPRESS_MAX));
         assert!(!sup.should_suppress(false, t0 + HOST_RECOVERY_PFRAME_SUPPRESS_MAX + Duration::from_millis(1)));
+    }
+
+    #[tokio::test]
+    async fn fast_wan_medium_frames_get_four_parity_groups_and_3slice_defers_parity() {
+        // Near-3G (< 2 Mbps) stays at 1 group; mid/4G (2–8 Mbps) stays at 2 groups for <16 slices;
+        // healthy WAN (>= 8 Mbps) gives 3..=15-slice frames 4 parity groups for Wi-Fi burst survival.
+        assert_eq!(compute_slice_config(4, 6, false, true, Some(750)).min_parity_groups, 1);
+        assert_eq!(compute_slice_config(4, 6, false, true, Some(3_000)).min_parity_groups, 2);
+        assert_eq!(compute_slice_config(4, 6, false, true, Some(6_000)).min_parity_groups, 2);
+        assert_eq!(compute_slice_config(4, 6, false, true, Some(8_000)).min_parity_groups, 4);
+        assert_eq!(compute_slice_config(4, 6, false, true, Some(35_000)).min_parity_groups, 4);
+        assert_eq!(compute_slice_config(4, 2, false, true, Some(35_000)).min_parity_groups, 2);
+
+        let (tx, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 83);
+        let max_payload = (TAILSCALE_SAFE_MAX_DGRAM - 16) - VIDEO_SLICE_HDR_LEN;
+
+        // 3-slice P-frame at 35 Mbps gets 3 parity slices and defers all 3.
+        let f3 = test_frame(1, 3 * max_payload, false);
+        let rep3_wan = send_scheduled(
+            &tx,
+            &f3,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            4,
+            false,
+            true,
+            Some(35_000),
+            None,
+        )
+        .await
+        .expect("3-slice fast WAN frame sends");
+        assert_eq!(rep3_wan.slice_count, 6);
+        assert_eq!(rep3_wan.deferred_parity.len(), 3);
+
+        // Same 3-slice P-frame on Near-3G (750 kbps) gets 1 parity slice and does NOT defer it.
+        let rep3_3g = send_scheduled(
+            &tx,
+            &f3,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            4,
+            false,
+            true,
+            Some(750),
+            None,
+        )
+        .await
+        .expect("3-slice Near-3G frame sends");
+        assert_eq!(rep3_3g.slice_count, 4);
+        assert!(rep3_3g.deferred_parity.is_empty());
+
+        // 6-slice P-frame at 35 Mbps gets 4 strided parity slices (10 total) sent inline.
+        let f6 = test_frame(2, 6 * max_payload, false);
+        let rep6_wan = send_scheduled(
+            &tx,
+            &f6,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            4,
+            false,
+            true,
+            Some(35_000),
+            None,
+        )
+        .await
+        .expect("6-slice fast WAN frame sends");
+        assert_eq!(rep6_wan.slice_count, 10);
+        assert!(rep6_wan.deferred_parity.is_empty());
     }
 }
