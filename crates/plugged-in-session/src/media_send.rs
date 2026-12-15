@@ -37,13 +37,13 @@ const KEYFRAME_BUDGET_MIN_BPS: u128 = 750_000;
 /// Timer-aligned burst pacing quantum matching Tokio's 1 ms timer wheel granularity.
 const TX_PACING_QUANTUM: Duration = Duration::from_millis(1);
 /// Minimum slices per 1 ms WAN TX burst.
-const TX_PACING_MIN_BURST_SLICES: usize = 4;
+const TX_PACING_MIN_BURST_SLICES: usize = 8;
 /// Maximum slices per 1 ms WAN TX burst.
 const TX_PACING_MAX_BURST_SLICES: usize = 16;
-/// Total TX pacing cap for a single P-frame.
-const TX_PACING_MAX_PFRAME: Duration = Duration::from_millis(4);
+/// Total TX pacing cap for a single P-frame (at most 2 gaps -> ~2-3 ms actual spread).
+const TX_PACING_MAX_PFRAME: Duration = Duration::from_millis(2);
 /// Total TX pacing cap for a single keyframe (IDR).
-const TX_PACING_MAX_KEYFRAME: Duration = Duration::from_millis(10);
+const TX_PACING_MAX_KEYFRAME: Duration = Duration::from_millis(6);
 /// Headroom kept free in the QUIC datagram send buffer before handing over another slice
 /// (~1 MTU margin; avoids stalling tight buffers prematurely while slices actively drain).
 const SEND_BUFFER_HEADROOM: usize = 1536;
@@ -93,7 +93,7 @@ pub fn frame_send_budget(frame: &EncodedFrame, target_bitrate_kbps: Option<u32>)
 /// Compute a budget-aware [`SliceConfig`] so proactive XOR FEC stays within Near-3G link
 /// capacity while preserving 4-packet burst immunity on larger high-bitrate WAN frames.
 #[must_use]
-pub(crate) fn compute_slice_config(
+pub fn compute_slice_config(
     fec_group_size: usize,
     est_data_slices: usize,
     is_keyframe: bool,
@@ -138,7 +138,7 @@ pub(crate) fn compute_slice_config(
 /// Returns `None` on LAN (`max_dgram > TAILSCALE_SAFE_MAX_DGRAM`) or small frames
 /// (`total_slices <= burst_slices`) so LAN and small frames incur zero pacing delay.
 #[must_use]
-pub(crate) fn compute_tx_pacing_plan(
+pub fn compute_tx_pacing_plan(
     max_dgram: usize,
     total_slices: usize,
     is_keyframe: bool,
@@ -176,7 +176,7 @@ pub(crate) fn compute_tx_pacing_plan(
 
 /// Why a frame could not be fully sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FrameSendError {
+pub enum FrameSendError {
     /// Transient rate limit or exhausted frame budget: frame shed, IDR should be requested.
     Backpressure,
     /// The live path datagram ceiling shrank below an in-flight slice (mid-session MTU drop).
@@ -248,7 +248,7 @@ fn classify_send_error<S: TransportSession>(session: &S, err: &TransportError) -
 
 /// Packetizer output summary for one transmitted video frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SlicedSendReport {
+pub struct SlicedSendReport {
     /// Total datagrams produced for this frame (data slices + XOR FEC parity slices, including
     /// any parity slices returned in [`Self::deferred_parity`]).
     pub slice_count: u16,
@@ -811,31 +811,38 @@ mod tests {
         assert!(compute_tx_pacing_plan(1452, 40, false, Some(10_000)).is_none());
         assert!(compute_tx_pacing_plan(1200, 40, true, Some(10_000)).is_none());
         assert!(
-            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 4, false, Some(10_000)).is_none()
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 8, false, Some(10_000)).is_none()
         );
 
-        // WAN > burst_slices: 4 slices/ms at <= 35 Mbps, scaling up to 16 slices/ms at high rates,
-        // with total pacing capped at <= 4 ms (P) / <= 10 ms (I).
+        // WAN > burst_slices: 8 slices/ms floor at <= 35 Mbps, scaling up smoothly at high rates
+        // (and above base_burst when needed to stay within max gaps), with total pacing capped at
+        // <= 2 ms (P, at most 2 gaps) / <= 6 ms (I, at most 6 gaps).
         let (burst_p, cap_p) =
-            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 20, false, Some(10_000))
-                .expect("WAN 20-slice P-frame paces");
-        assert_eq!(burst_p, 4);
-        assert_eq!(cap_p, Duration::from_millis(4));
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 24, false, Some(10_000))
+                .expect("WAN 24-slice P-frame paces");
+        assert_eq!(burst_p, 8);
+        assert_eq!(cap_p, Duration::from_millis(2));
 
         let (burst_mid, cap_mid) =
-            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 64, false, Some(60_000))
-                .expect("WAN 64-slice 60 Mbps P-frame paces");
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 27, false, Some(60_000))
+                .expect("WAN 27-slice 60 Mbps P-frame paces");
         assert!(
-            burst_mid > 4 && burst_mid < 16,
+            burst_mid > 8 && burst_mid < 16,
             "60 Mbps should scale burst size smoothly, got {burst_mid}"
         );
-        assert_eq!(cap_mid, Duration::from_millis(4));
+        assert_eq!(cap_mid, Duration::from_millis(2));
+
+        let (burst_large_p, cap_large_p) =
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 64, false, Some(60_000))
+                .expect("WAN 64-slice 60 Mbps P-frame paces");
+        assert_eq!(burst_large_p, 22);
+        assert_eq!(cap_large_p, Duration::from_millis(2));
 
         let (burst_hi, cap_i) =
-            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 120, true, Some(150_000))
-                .expect("WAN 120-slice IDR paces");
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 100, true, Some(150_000))
+                .expect("WAN 100-slice IDR paces");
         assert_eq!(burst_hi, 16);
-        assert_eq!(cap_i, Duration::from_millis(10));
+        assert_eq!(cap_i, Duration::from_millis(6));
     }
 
     #[tokio::test]
@@ -874,7 +881,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wan_timer_aligned_burst_pacing_spaces_20_slice_frame() {
+    async fn wan_timer_aligned_burst_pacing_spaces_24_slice_frame() {
         use plugged_in_protocol::{ControlMessage, InputEvent, NetworkPath};
         use plugged_in_transport::{BulkTransferStats, PerPathBulkYielder, TransportStats};
         use std::net::SocketAddr;
@@ -996,12 +1003,12 @@ mod tests {
                 oversleep_on_slice,
             };
             let max_payload = (TAILSCALE_SAFE_MAX_DGRAM - 16) - VIDEO_SLICE_HDR_LEN;
-            let frame_20_slices = test_frame(1, 20 * max_payload, false);
+            let frame_24_slices = test_frame(1, 24 * max_payload, false);
 
             let started = Instant::now();
             let rep = send_scheduled(
                 &rec,
-                &frame_20_slices,
+                &frame_24_slices,
                 TAILSCALE_SAFE_MAX_DGRAM,
                 0,
                 false,
@@ -1010,16 +1017,16 @@ mod tests {
                 None,
             )
             .await
-            .expect("20-slice WAN P-frame sends");
+            .expect("24-slice WAN P-frame sends");
             let total_elapsed = started.elapsed();
 
             let times = send_times.lock().unwrap();
-            assert_eq!(rep.slice_count, 20);
-            assert_eq!(times.len(), 20);
+            assert_eq!(rep.slice_count, 24);
+            assert_eq!(times.len(), 24);
 
-            // Every burst boundary (4, 8, 12, 16) must enforce >= 1 ms spacing even after an
-            // earlier timer oversleep exceeds the nominal 4 ms spread.
-            for boundary in [4usize, 8, 12, 16] {
+            // Both burst boundaries (8, 16) must enforce >= 1 ms spacing even after an earlier
+            // timer oversleep exceeds the nominal 2 ms spread.
+            for boundary in [8usize, 16] {
                 let gap = times[boundary].saturating_duration_since(times[boundary - 1]);
                 assert!(
                     gap >= TX_PACING_QUANTUM,
@@ -1028,7 +1035,7 @@ mod tests {
             }
             assert!(
                 total_elapsed < Duration::from_millis(45),
-                "{label}: 20-slice WAN P-frame must remain bounded, elapsed {total_elapsed:?}"
+                "{label}: 24-slice WAN P-frame must remain bounded, elapsed {total_elapsed:?}"
             );
         }
     }

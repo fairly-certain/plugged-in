@@ -356,7 +356,10 @@ pub(crate) async fn run_session(
                                 let req = requested_video_mode.unwrap_or(VideoModeRequest {
                                     width: 1920,
                                     height: 1080,
-                                    fps: 60,
+                                    fps: receiver_video_capability
+                                        .map(|c| c.max_fps)
+                                        .unwrap_or(60)
+                                        .clamp(30, 120),
                                 });
                                 let clamped = clamp_negotiated_video_mode(
                                     req,

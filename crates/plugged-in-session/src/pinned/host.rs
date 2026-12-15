@@ -1617,7 +1617,7 @@ impl fmt::Debug for PrestartedMonitorCapture {
 
 impl PrestartedMonitorCapture {
     /// Prepare a capture-free encoder worker and, when eligible, restore a monitor using
-    /// default negotiation parameters (`60 fps`, `20_000 kbps`).
+    /// default negotiation parameters (conservative `60 fps` cap, `20_000 kbps`).
     #[must_use]
     pub fn try_start(source: HostSourceMode, cursor_owner: Option<CursorOwner>) -> Option<Self> {
         Self::try_start_for(source, cursor_owner, None, None)
@@ -1691,10 +1691,7 @@ impl PrestartedMonitorCapture {
                 let sampler = plugged_in_platform::native_cursor_sampler();
                 let decision =
                     plugged_in_protocol::resolve_cursor_ownership(owner, sampler.supports_picr());
-                let cap = capability.unwrap_or_else(|| ReceiverVideoCapability {
-                    max_fps: 60,
-                    ..ReceiverVideoCapability::default()
-                });
+                let cap = resolve_receiver_video_capability(capability);
                 let clamped = plugged_in_media::clamp_negotiated_video_mode(
                     plugged_in_media::VideoModeRequest {
                         width: 1920,
@@ -2150,12 +2147,7 @@ async fn run_streamer(
         .map_or(35_000, |k| k.clamp(750, 120_000));
     let high_entropy_synthetic = cfg.high_entropy_synthetic;
     let vt_data_rate_limits_mode = cfg.vt_data_rate_limits_mode;
-    let receiver_video_capability =
-        cfg.receiver_video_capability
-            .unwrap_or_else(|| ReceiverVideoCapability {
-                max_fps: 60,
-                ..ReceiverVideoCapability::default()
-            });
+    let receiver_video_capability = resolve_receiver_video_capability(cfg.receiver_video_capability);
     let gate = initial_abr_gate(stream_generation, initial_kbps, max_kbps, &media_session);
     let abr = Arc::new(std::sync::Mutex::new(gate));
     stats.bitrate_kbps.store(initial_kbps, Ordering::Release);
@@ -2796,17 +2788,30 @@ async fn run_streamer(
                                         )
                                     })
                                     .unwrap_or((0, false, wire_gen));
-                                if need_vcfg_reannounce
-                                    && let Some(pkt) = encode_vcfg_datagram(
+                                if need_vcfg_reannounce {
+                                    let negotiated_fps =
+                                        plugged_in_media::clamp_negotiated_video_mode(
+                                            plugged_in_media::VideoModeRequest {
+                                                width: ef.width.max(16),
+                                                height: ef.height.max(16),
+                                                fps: receiver_video_capability
+                                                    .max_fps
+                                                    .clamp(30, 120),
+                                            },
+                                            receiver_video_capability,
+                                        )
+                                        .fps
+                                        .min(u32::from(u16::MAX));
+                                    if let Some(pkt) = encode_vcfg_datagram(
                                         current_wire_gen,
                                         ef.width,
                                         ef.height,
-                                        60,
+                                        negotiated_fps,
                                         source == HostSourceMode::Virtual,
                                         cursor.decision().is_some_and(|d| d.cursor_separated),
-                                    )
-                                {
-                                    let _ = control_session.send_raw_datagram(pkt);
+                                    ) {
+                                        let _ = control_session.send_raw_datagram(pkt);
+                                    }
                                 }
                                 // Query the live `VI` datagram ceiling per frame (never cached).
                                 let max_dgram = effective_max_dgram(&media_session, remote_ip);
@@ -3092,6 +3097,18 @@ async fn run_streamer(
     Ok(())
 }
 
+/// Conservative default when the receiver did not advertise an explicit video capability:
+/// keep full codec-level/resolution headroom while capping frame rate at `60 fps` so unknown
+/// production seat receivers are never pushed into `120 fps` unnegotiated.
+pub(super) fn resolve_receiver_video_capability(
+    capability: Option<ReceiverVideoCapability>,
+) -> ReceiverVideoCapability {
+    capability.unwrap_or(ReceiverVideoCapability {
+        max_fps: 60,
+        ..ReceiverVideoCapability::default()
+    })
+}
+
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
@@ -3160,6 +3177,48 @@ mod recovery_tests {
         )
         .await
         .expect("mask lift must not wait for the 100 ms fallback");
+    }
+
+    #[test]
+    fn unknown_receiver_capability_defaults_to_60_fps_while_explicit_4k120_unlocks_120() {
+        let fallback = resolve_receiver_video_capability(None);
+        assert_eq!(fallback.max_fps, 60);
+        let fallback_mode = plugged_in_media::clamp_negotiated_video_mode(
+            plugged_in_media::VideoModeRequest {
+                width: 1920,
+                height: 1080,
+                fps: fallback.max_fps.clamp(30, 120),
+            },
+            fallback,
+        );
+        assert_eq!(fallback_mode.fps, 60);
+
+        let explicit =
+            resolve_receiver_video_capability(Some(ReceiverVideoCapability::hevc_4k120()));
+        assert_eq!(explicit.max_fps, 120);
+        let explicit_mode = plugged_in_media::clamp_negotiated_video_mode(
+            plugged_in_media::VideoModeRequest {
+                width: 1920,
+                height: 1080,
+                fps: explicit.max_fps.clamp(30, 120),
+            },
+            explicit,
+        );
+        assert_eq!(explicit_mode.fps, 120);
+
+        let vcfg_60 = encode_vcfg_datagram(1, 1920, 1080, fallback_mode.fps, false, false)
+            .expect("valid 60 fps VCFG datagram");
+        assert!(matches!(
+            plugged_in_protocol::ControlMessage::from_bytes(&vcfg_60[4..]),
+            Ok(plugged_in_protocol::ControlMessage::VideoStreamConfig { fps: 60, .. })
+        ));
+
+        let vcfg_120 = encode_vcfg_datagram(1, 1920, 1080, explicit_mode.fps, false, false)
+            .expect("valid 120 fps VCFG datagram");
+        assert!(matches!(
+            plugged_in_protocol::ControlMessage::from_bytes(&vcfg_120[4..]),
+            Ok(plugged_in_protocol::ControlMessage::VideoStreamConfig { fps: 120, .. })
+        ));
     }
 }
 

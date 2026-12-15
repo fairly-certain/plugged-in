@@ -3064,9 +3064,19 @@ fn run_loopback_legacy(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
 
     let mut host_cfg = SessionConfig::new(host_dummy_listen)
         .with_peer_directory(peer_dir)
-        .with_trace_out(&host_trace_tmp);
+        .with_trace_out(&host_trace_tmp)
+        .with_receiver_video_capability(cfg.pinned_video_capability());
     host_cfg.initial_host_source = cfg.source;
     host_cfg.use_noop_injector = true;
+    if cfg.source == HostSourceMode::Synthetic
+        && let Some(fps) = cfg.target_fps
+    {
+        host_cfg = host_cfg.with_requested_video_mode(plugged_in_media::VideoModeRequest {
+            width: 1920,
+            height: 1080,
+            fps,
+        });
+    }
     if cfg.viewer_dials_host {
         host_cfg = host_cfg.with_host_listen_addr(session_addr);
     } else {
@@ -3488,9 +3498,19 @@ fn run_host_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
         return run_host_role_pinned(cfg);
     }
     let dummy_listen = alloc_loopback_port_pair()?;
-    let mut session_cfg = SessionConfig::new(dummy_listen);
+    let mut session_cfg =
+        SessionConfig::new(dummy_listen).with_receiver_video_capability(cfg.pinned_video_capability());
     session_cfg.initial_host_source = cfg.source;
     session_cfg.use_noop_injector = cfg.source == HostSourceMode::Synthetic;
+    if cfg.source == HostSourceMode::Synthetic
+        && let Some(fps) = cfg.target_fps
+    {
+        session_cfg = session_cfg.with_requested_video_mode(plugged_in_media::VideoModeRequest {
+            width: 1920,
+            height: 1080,
+            fps,
+        });
+    }
     if cfg!(target_os = "android") {
         session_cfg = session_cfg.with_peer_directory(Arc::new(StaticPeerDirectory::default()));
     }

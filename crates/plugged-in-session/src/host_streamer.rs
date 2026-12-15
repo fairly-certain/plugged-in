@@ -495,7 +495,10 @@ pub(crate) async fn run_host_streamer_with_cursor(
         requested_video_mode.unwrap_or(VideoModeRequest {
             width: 1920,
             height: 1080,
-            fps: 60,
+            fps: receiver_video_capability
+                .map(|c| c.max_fps)
+                .unwrap_or(60)
+                .clamp(30, 120),
         }),
         receiver_video_capability.unwrap_or_default(),
     );

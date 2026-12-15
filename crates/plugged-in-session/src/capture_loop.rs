@@ -49,8 +49,9 @@ fn should_reconfigure_legacy_vaapi_bitrate(
         || (cur_kbps < initial_kbps && target_kbps >= initial_kbps && delta >= 500)
 }
 
-/// Resolve the negotiated video mode for the legacy capture loop: keep 60 fps by default when
-/// `requested_video_mode` is `None`, and honor requested modes up to 120 fps cleanly.
+/// Resolve the negotiated video mode for the legacy capture loop: honor
+/// `receiver_video_capability.max_fps` (falling back to 60 fps when both are `None`), and honor
+/// requested modes up to 120 fps cleanly.
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn resolve_capture_video_mode(
     default_width: u32,
@@ -66,7 +67,10 @@ fn resolve_capture_video_mode(
         None => VideoModeRequest {
             width: default_width,
             height: default_height,
-            fps: 60,
+            fps: receiver_video_capability
+                .map(|c| c.max_fps)
+                .unwrap_or(60)
+                .clamp(30, 120),
         },
     };
     clamp_negotiated_video_mode(req_mode, receiver_video_capability.unwrap_or_default())
@@ -986,6 +990,17 @@ fn legacy_vaapi_bitrate_reconfig_is_immediate_down_and_coalesced_up() {
 fn resolve_capture_video_mode_defaults_to_60_and_honors_up_to_120_fps() {
     let default_mode = resolve_capture_video_mode(1920, 1080, None, None);
     assert_eq!((default_mode.width, default_mode.height, default_mode.fps), (1920, 1080, 60));
+
+    let cap_120_default = resolve_capture_video_mode(
+        1920,
+        1080,
+        None,
+        Some(ReceiverVideoCapability::hevc_4k120()),
+    );
+    assert_eq!(
+        (cap_120_default.width, cap_120_default.height, cap_120_default.fps),
+        (1920, 1080, 120)
+    );
 
     let req_120 = VideoModeRequest {
         width: 1920,

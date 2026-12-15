@@ -161,10 +161,7 @@ pub(super) fn prebuild_linux_pipewire(
         return None;
     }
     let (sw, sh) = session.size();
-    let cap = capability.unwrap_or_else(|| ReceiverVideoCapability {
-        max_fps: 60,
-        ..ReceiverVideoCapability::default()
-    });
+    let cap = super::host::resolve_receiver_video_capability(capability);
     let clamped = clamp_negotiated_video_mode(
         VideoModeRequest {
             width: sw,
@@ -368,7 +365,8 @@ impl EncoderWanHooks {
     /// Pre-encode minimum frame interval (nanoseconds) for live Linux PipeWire capture.
     ///
     /// - Legacy 60 Hz direct sessions keep the zero-overhead pass-through.
-    /// - Otherwise cap the independently negotiated PipeWire source at the active rate.
+    /// - High-refresh (`> 60 fps`) and step-down sessions cap the independently negotiated
+    ///   PipeWire source (`framerate=[0/1, fps/1]`) at `active_fps.min(native_fps)`.
     /// - Relayed `DirectOnlyPause`: `u64::MAX` (drop raw buffers before VA-API encode).
     /// - Relayed `CappedRecovery` (`<= 30 fps`) or stress FPS cap below `native_fps`: minimum
     ///   inter-frame interval in nanoseconds (e.g. `33_333_000` ns for `<= 30 fps`).
@@ -578,6 +576,18 @@ fn needs_explicit_vaapi_idr(is_pipewire: bool, reconfigured: bool) -> bool {
 /// (caps transient input-driven re-phasing bursts at 240 Hz while steady state stays 60 Hz).
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 const MIN_INPUT_WAKE_INTERVAL: Duration = Duration::from_micros(4_166);
+
+/// Input-wake minimum interval: only `60 fps` steady-state sessions re-phase down to
+/// `MIN_INPUT_WAKE_INTERVAL`; high-refresh (`> 60 fps`) sessions pace cleanly at
+/// `frame_period(active_fps)` so continuous input never exceeds the negotiated ceiling.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn input_wake_interval(fps: u32, active_fps: u32) -> Duration {
+    if fps == 60 && active_fps == fps {
+        MIN_INPUT_WAKE_INTERVAL
+    } else {
+        frame_period(active_fps)
+    }
+}
 
 /// A lift removes only the relay extension. Only fresh input can advance the
 /// next capture ahead of the native (or stress override) deadline.
@@ -1206,11 +1216,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     loop_start,
                     wan_hooks.base_period(frame_period(active_fps)),
                     &wan_hooks.clamp,
-                    if fps == 60 && active_fps == fps {
-                        MIN_INPUT_WAKE_INTERVAL
-                    } else {
-                        frame_period(active_fps)
-                    },
+                    input_wake_interval(fps, active_fps),
                     input_seq,
                     &input_wake,
                     &stop_flag,
@@ -1808,11 +1814,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     loop_start,
                     wan_hooks.base_period(frame_period(active_fps)),
                     &wan_hooks.clamp,
-                    if fps == 60 && active_fps == fps {
-                        MIN_INPUT_WAKE_INTERVAL
-                    } else {
-                        frame_period(active_fps)
-                    },
+                    input_wake_interval(fps, active_fps),
                     input_seq,
                     &input_wake,
                     &stop_flag,
@@ -2045,6 +2047,17 @@ mod tests {
         assert_eq!(
             super::frame_period(fast.fps),
             Duration::from_nanos(8_333_333)
+        );
+        // 60 fps sessions allow early input re-phasing; 120 fps sessions pace cleanly at 120 Hz
+        // so continuous input never exceeds the negotiated ceiling.
+        assert_eq!(super::input_wake_interval(60, 60), super::MIN_INPUT_WAKE_INTERVAL);
+        assert_eq!(
+            super::input_wake_interval(120, 120),
+            super::frame_period(120)
+        );
+        assert_eq!(
+            super::input_wake_interval(120, 60),
+            super::frame_period(60)
         );
     }
 
