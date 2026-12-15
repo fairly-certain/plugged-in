@@ -489,6 +489,10 @@ pub struct ScreenShareOffer {
     /// Optional Seat v2 `iroh` grant block (separate `VO` / `VI` endpoint ids).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh: Option<IrohSessionEndpoints>,
+    /// Optional receiver display/decoder frame-rate ceiling (e.g. `120` on ProMotion or
+    /// high-refresh desktop displays). `None` preserves the host's conservative 60 fps fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u32>,
 }
 
 /// Fresh host legs for an existing grant. No binding secret or permission changes.
@@ -629,6 +633,9 @@ pub enum SeatRequest {
         /// Viewer `VI` media listener candidates when `direction == HostDialsViewer`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         media_candidates: Vec<CandidateAddr>,
+        /// Optional receiver frame-rate ceiling propagated onto the issued `ScreenShareOffer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_fps: Option<u32>,
     },
     AcceptScreenOffer {
         offer: ScreenShareOffer,
@@ -886,6 +893,7 @@ mod tests {
             ttl_secs: 30,
             iroh: None,
             relay: None,
+            max_fps: None,
         };
         let offer_val = serde_json::to_value(&offer).expect("serialize offer");
         assert_eq!(offer_val["protocol_version"], 2);
@@ -1118,8 +1126,37 @@ mod tests {
             req,
             SeatRequest::PrepareScreenViewer {
                 pin_scheme: PinScheme::CertDerSha256V1,
+                max_fps: None,
                 ..
             }
         ));
+
+        let with_120 = serde_json::json!({
+            "op": "prepare_screen_viewer",
+            "session_id": "scr-120",
+            "peer_label": "macbook",
+            "max_fps": 120
+        });
+        let req_120: SeatRequest = serde_json::from_value(with_120).expect("max_fps 120");
+        assert!(matches!(
+            req_120,
+            SeatRequest::PrepareScreenViewer {
+                max_fps: Some(120),
+                ..
+            }
+        ));
+
+        let offer_none = ScreenShareOffer::default();
+        let val_none = serde_json::to_value(&offer_none).expect("serialize default offer");
+        assert!(val_none.get("max_fps").is_none());
+        let offer_120 = ScreenShareOffer {
+            max_fps: Some(120),
+            ..ScreenShareOffer::default()
+        };
+        let val_120 = serde_json::to_value(&offer_120).expect("serialize 120 fps offer");
+        assert_eq!(val_120["max_fps"], 120);
+        let back_120: ScreenShareOffer =
+            serde_json::from_value(val_120).expect("deserialize 120 fps offer");
+        assert_eq!(back_120.max_fps, Some(120));
     }
 }

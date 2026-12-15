@@ -78,6 +78,8 @@ pub struct PrepareScreenViewerParams {
     pub control_candidates: Vec<CandidateAddr>,
     /// Viewer `VI` listener candidates (only meaningful on `HostDialsViewer`).
     pub media_candidates: Vec<CandidateAddr>,
+    /// Optional receiver display/decoder frame-rate ceiling (e.g. `Some(120)` on ProMotion/desktop).
+    pub max_fps: Option<u32>,
 }
 
 fn version_skew(message: String) -> SeatClientError {
@@ -269,6 +271,7 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             direction: ScreenDialDirection::ViewerDialsHost,
             control_candidates: Vec::new(),
             media_candidates: Vec::new(),
+            max_fps: None,
         })
     }
 
@@ -293,6 +296,7 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             direction,
             control_candidates,
             media_candidates,
+            max_fps,
         } = params;
         let expected_node = viewer_node_id.clone();
         let expected_media = viewer_media_node_id.clone();
@@ -309,6 +313,7 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             direction,
             control_candidates,
             media_candidates,
+            max_fps,
         };
         let offer = match self.request(&req)? {
             SeatResponse::ScreenOffer { offer } => offer,
@@ -743,8 +748,15 @@ impl SeatClient for FakeSeatClient {
                 direction,
                 control_candidates,
                 media_candidates,
+                max_fps,
                 ..
             } => {
+                if max_fps.is_some_and(|fps| fps == 0 || fps > 240) {
+                    return Ok(SeatResponse::Error {
+                        code: "invalid_request".into(),
+                        message: "screen max_fps must be between 1 and 240 when specified".into(),
+                    });
+                }
                 let permissions = permissions.unwrap_or(if *allow_input {
                     ScreenPermission::Interactive
                 } else {
@@ -777,6 +789,7 @@ impl SeatClient for FakeSeatClient {
                     ttl_secs: 30,
                     iroh: None,
                     relay: None,
+                    max_fps: *max_fps,
                 };
                 self.screen_sessions().insert(session_id.clone(), session);
                 Ok(SeatResponse::ScreenOffer { offer })
@@ -933,6 +946,7 @@ mod tests {
             ttl_secs: 30,
             iroh: None,
             relay: None,
+            max_fps: None,
         }
     }
 
@@ -950,6 +964,7 @@ mod tests {
             direction: ScreenDialDirection::ViewerDialsHost,
             control_candidates: Vec::new(),
             media_candidates: Vec::new(),
+            max_fps: None,
         }
     }
 

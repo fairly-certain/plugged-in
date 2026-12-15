@@ -52,6 +52,7 @@ use plugged_in_session::iroh_wan::{
 };
 use plugged_in_session::{
     BindLegRole, HostSourceMode, PinnedHostConfig, PinnedHostStats, PinnedViewerTransport,
+    ReceiverVideoCapability,
     PrestartedMonitorCapture, SingleUseBindSlot, VtDataRateLimitsMode, accept_pinned_leg,
     dial_pinned_leg_with_scope_ids, generate_session_binding_token,
 };
@@ -2063,6 +2064,7 @@ struct PrepareScreenViewerArgs {
     direction: ScreenDialDirection,
     control_candidates: Vec<CandidateAddr>,
     media_candidates: Vec<CandidateAddr>,
+    max_fps: Option<u32>,
 }
 
 /// `(error code, message)` returned as `SeatResponse::Error` (kept small for `Result`).
@@ -2616,6 +2618,7 @@ impl SeatService {
                 direction,
                 control_candidates,
                 media_candidates,
+                max_fps,
             } => {
                 self.handle_prepare_screen_viewer(PrepareScreenViewerArgs {
                     session_id,
@@ -2630,6 +2633,7 @@ impl SeatService {
                     direction,
                     control_candidates,
                     media_candidates,
+                    max_fps,
                 })
                 .await
             }
@@ -3325,6 +3329,12 @@ impl SeatService {
                 "permissions=interactive is inconsistent with allow_input=false",
             );
         }
+        if args.max_fps.is_some_and(|fps| fps == 0 || fps > 240) {
+            return error_response(
+                "invalid_request",
+                "screen max_fps must be between 1 and 240 when specified",
+            );
+        }
         let source_mode = normalize_screen_source(&args.source_mode).to_owned();
 
         // Reserve under the state lock before binding and gathering, so a stop or sleep that
@@ -3386,6 +3396,7 @@ impl SeatService {
             direction,
             control_candidates,
             media_candidates,
+            max_fps,
             ..
         } = args;
         let effective_allow_input = permissions == ScreenPermission::Interactive;
@@ -3473,6 +3484,7 @@ impl SeatService {
             expires_at_unix_s,
             ttl_secs: OFFER_TTL_SECS,
             iroh: None,
+            max_fps,
             // Advertise Tier 3 WAN capability (and the operator relay) when enabled.
             relay: (self.options.iroh_tier.enabled
                 && direction == ScreenDialDirection::ViewerDialsHost)
@@ -4320,6 +4332,7 @@ impl SeatService {
         recovery.enabled = true;
         let task_provider = Arc::clone(&provider);
         let sup_task = Arc::clone(&supervisor);
+        let offer_video_capability = resolve_offer_video_capability(offer.max_fps);
         let task = tokio::spawn(async move {
             let legs = legs_task;
             // A stop can win the race to this task's first poll: start no capture then.
@@ -4334,7 +4347,12 @@ impl SeatService {
             let mut started_capture = if stopped {
                 None
             } else {
-                PrestartedMonitorCapture::try_start(host_source, cursor_owner)
+                PrestartedMonitorCapture::try_start_for(
+                    host_source,
+                    cursor_owner,
+                    offer_video_capability,
+                    None,
+                )
             };
             if let Some(ref mut cap) = started_capture {
                 cap.attach_stats(Arc::clone(&stats_task));
@@ -4436,7 +4454,7 @@ impl SeatService {
                     target_bitrate_kbps: None,
                     high_entropy_synthetic: false,
                     vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
-                    receiver_video_capability: None,
+                    receiver_video_capability: offer_video_capability,
                     diagnostics_stress,
                     relay_clamp: Some(relay_clamp),
                     recovery: Some(recovery),
@@ -5600,6 +5618,12 @@ fn validate_screen_offer(offer: &ScreenShareOffer) -> Result<ValidatedScreenOffe
             "permissions=interactive is inconsistent with allow_input=false".into(),
         ));
     }
+    if offer.max_fps.is_some_and(|fps| fps == 0 || fps > 240) {
+        return Err((
+            "invalid_offer",
+            "screen offer max_fps must be between 1 and 240 when specified".into(),
+        ));
+    }
     let expected_viewer_control = NodeId::from_hex(&offer.viewer_node_id)
         .map_err(|e| ("invalid_offer", format!("invalid viewer_node_id: {e}")))?;
     let expected_viewer_media = offer
@@ -5628,6 +5652,24 @@ fn validate_screen_offer(offer: &ScreenShareOffer) -> Result<ValidatedScreenOffe
         source_mode: normalize_screen_source(&offer.source_mode).to_owned(),
         requested_interactive: offer.permissions == ScreenPermission::Interactive
             && offer.allow_input,
+    })
+}
+
+/// Map an optional `ScreenShareOffer::max_fps` into an explicit [`ReceiverVideoCapability`].
+///
+/// `None` stays `None` so legacy/unknown viewers keep the host's conservative 60 fps fallback.
+fn resolve_offer_video_capability(max_fps: Option<u32>) -> Option<ReceiverVideoCapability> {
+    max_fps.map(|fps| {
+        let clamped_fps = fps.min(120);
+        let base = if clamped_fps > 60 {
+            ReceiverVideoCapability::hevc_4k120()
+        } else {
+            ReceiverVideoCapability::hevc_4k60()
+        };
+        ReceiverVideoCapability {
+            max_fps: clamped_fps,
+            ..base
+        }
     })
 }
 
@@ -6369,6 +6411,7 @@ mod tests {
                 direction,
                 control_candidates,
                 media_candidates,
+                max_fps: None,
             })
             .await;
         let SeatResponse::ScreenOffer { offer } = resp else {
@@ -7068,6 +7111,7 @@ mod tests {
             ttl_secs: 30,
             iroh: None,
             relay: None,
+            max_fps: None,
         }
     }
 
@@ -7426,6 +7470,7 @@ mod tests {
                     direction,
                     control_candidates: control,
                     media_candidates: media,
+                    max_fps: None,
                 })
                 .await
             }
@@ -7804,6 +7849,7 @@ mod tests {
                         direction,
                         control_candidates: Vec::new(),
                         media_candidates: Vec::new(),
+                        max_fps: None,
                     })
                     .expect("prepare agent-owned screen viewer");
                 assert_eq!(offer.protocol_version, SEAT_PROTOCOL_VERSION);
@@ -8729,6 +8775,7 @@ mod tests {
             direction: ScreenDialDirection::ViewerDialsHost,
             control_candidates: Vec::new(),
             media_candidates: Vec::new(),
+            max_fps: None,
         }
     }
 
@@ -11994,5 +12041,84 @@ mod tests {
 
         drop(svc);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn screen_offer_max_fps_negotiates_120hz_and_preserves_legacy_fallback() {
+        assert_eq!(resolve_offer_video_capability(None), None);
+        assert_eq!(
+            resolve_offer_video_capability(Some(60)),
+            Some(ReceiverVideoCapability::hevc_4k60())
+        );
+        assert_eq!(
+            resolve_offer_video_capability(Some(120)),
+            Some(ReceiverVideoCapability::hevc_4k120())
+        );
+        let preserved_low = resolve_offer_video_capability(Some(15)).expect("low ceiling preserved");
+        assert_eq!(preserved_low.max_fps, 15);
+        let clamped_high = resolve_offer_video_capability(Some(240)).expect("high clamp");
+        assert_eq!(clamped_high.max_fps, 120);
+
+        let seat = test_seat("fps-negotiate", None);
+        for bad_fps in [0u32, 241u32] {
+            let resp = seat
+                .svc
+                .handle_request(SeatRequest::PrepareScreenViewer {
+                    session_id: format!("scr-bad-{bad_fps}"),
+                    peer_daemon_id: None,
+                    peer_label: "host".into(),
+                    source_mode: "synthetic".into(),
+                    allow_input: false,
+                    permissions: Some(ScreenPermission::ViewOnly),
+                    pin_scheme: PinScheme::SpkiDerSha256V2,
+                    viewer_node_id: Some("aa".repeat(32)),
+                    viewer_media_node_id: Some("bb".repeat(32)),
+                    direction: ScreenDialDirection::ViewerDialsHost,
+                    control_candidates: Vec::new(),
+                    media_candidates: Vec::new(),
+                    max_fps: Some(bad_fps),
+                })
+                .await;
+            assert_eq!(
+                error_code(&resp),
+                "invalid_request",
+                "max_fps={bad_fps} must be rejected on PrepareScreenViewer"
+            );
+        }
+
+        let ok_resp = seat
+            .svc
+            .handle_request(SeatRequest::PrepareScreenViewer {
+                session_id: "scr-120".into(),
+                peer_daemon_id: None,
+                peer_label: "host".into(),
+                source_mode: "synthetic".into(),
+                allow_input: false,
+                permissions: Some(ScreenPermission::ViewOnly),
+                pin_scheme: PinScheme::SpkiDerSha256V2,
+                viewer_node_id: Some("aa".repeat(32)),
+                viewer_media_node_id: Some("bb".repeat(32)),
+                direction: ScreenDialDirection::ViewerDialsHost,
+                control_candidates: Vec::new(),
+                media_candidates: Vec::new(),
+                max_fps: Some(120),
+            })
+            .await;
+        let SeatResponse::ScreenOffer { mut offer } = ok_resp else {
+            panic!("120 fps PrepareScreenViewer must succeed: {ok_resp:?}");
+        };
+        assert_eq!(offer.max_fps, Some(120));
+        assert!(validate_screen_offer(&offer).is_ok());
+
+        offer.max_fps = Some(0);
+        assert!(matches!(
+            validate_screen_offer(&offer),
+            Err(("invalid_offer", _))
+        ));
+        offer.max_fps = Some(241);
+        assert!(matches!(
+            validate_screen_offer(&offer),
+            Err(("invalid_offer", _))
+        ));
     }
 }
