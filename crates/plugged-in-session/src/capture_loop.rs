@@ -24,29 +24,91 @@ use crate::telemetry_hub::TelemetryHub;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use plugged_in_media::decoder::CodecHealBudget;
 
-/// Decide whether to apply a live VA-API `set_bitrate_kbps` reconfiguration in the legacy
-/// capture loop. Downward cuts apply immediately (congestion protection); upward ramps are
-/// coalesced when already at or above 50% of `initial_kbps` so tiny `< 15%` / `< 500 kbps`
-/// ticks do not trigger unnecessary `vah265enc` reconfig IDRs.
+/// Coalescing window (250 ms) for small (`< 20%`) downward VA-API bitrate trims in the legacy
+/// capture loop.
 #[cfg(any(target_os = "linux", test))]
-fn should_reconfigure_legacy_vaapi_bitrate(
+const LEGACY_VAAPI_SMALL_CUT_COOLDOWN_US: u64 = 250_000;
+
+/// Coalescing window (1.0 s) for upward VA-API bitrate increases in the legacy capture loop so
+/// startup ramps and ABR recovery do not fire back-to-back ~200–330 KB reconfig IDRs.
+#[cfg(any(target_os = "linux", test))]
+const LEGACY_VAAPI_UPWARD_COOLDOWN_US: u64 = 1_000_000;
+
+/// Settled convergence window (2.0 s) after which any remaining upward step above `initial_kbps`
+/// (e.g. `30_900 -> 35_000 kbps`) applies so the encoder never strands below the ABR ceiling.
+#[cfg(any(target_os = "linux", test))]
+const LEGACY_VAAPI_TERMINAL_CONVERGE_COOLDOWN_US: u64 = 2_000_000;
+
+/// Hard floor / relay clamp threshold below which downward cuts always apply immediately.
+#[cfg(any(target_os = "linux", test))]
+const LEGACY_VAAPI_RELAY_CEILING_KBPS: u32 = 1_500;
+
+/// Severe-congestion ceiling (4 Mbps) below which upward `>= 2x` ABR doublings (or reaching
+/// `initial_kbps`) bypass `LEGACY_VAAPI_UPWARD_COOLDOWN_US` for fast escape.
+#[cfg(any(target_os = "linux", test))]
+const LEGACY_VAAPI_FAST_ESCAPE_CEILING_KBPS: u32 = 4_000;
+
+/// Decide whether to apply a live VA-API `set_bitrate_kbps` reconfiguration in the legacy
+/// capture loop, honoring cooldowns to prevent `vah265enc` reconfig IDR storms:
+/// - Downward cuts: immediate on `>= 20%` cuts or hitting `<= 1_500 kbps`; `250 ms` cooldown on
+///   `< 20%` small trims.
+/// - Upward increases:
+///   - Below `4_000 kbps`: immediate on `>= 2x` doubling (or reaching `initial_kbps`); otherwise
+///     wait `1.0 s` and require `>= +50%`.
+///   - `4_000 <= cur_kbps < initial_kbps`: wait `1.0 s` and require `>= +50%` or reaching
+///     `initial_kbps`.
+///   - `cur_kbps >= initial_kbps`: wait `1.0 s` and require `>= +25%` (or `+5_000 kbps`), or
+///     converge on any remaining positive step once `2.0 s` elapses so the encoder never strands
+///     below the configured ABR ceiling.
+#[cfg(any(target_os = "linux", test))]
+fn should_reconfigure_legacy_vaapi_bitrate_with_cooldown(
     cur_kbps: u32,
     target_kbps: u32,
     initial_kbps: u32,
+    since_last_reconfig_us: u64,
 ) -> bool {
     if target_kbps == cur_kbps {
         return false;
     }
     if target_kbps < cur_kbps {
+        let small_cut = target_kbps.saturating_mul(5) > cur_kbps.saturating_mul(4);
+        let hits_hard_bound = target_kbps <= LEGACY_VAAPI_RELAY_CEILING_KBPS;
+        if small_cut
+            && !hits_hard_bound
+            && since_last_reconfig_us < LEGACY_VAAPI_SMALL_CUT_COOLDOWN_US
+        {
+            return false;
+        }
         return true;
     }
-    if cur_kbps < initial_kbps / 2 {
-        return target_kbps >= initial_kbps / 2
-            || target_kbps.saturating_mul(2) >= cur_kbps.saturating_mul(3);
+    if cur_kbps < initial_kbps {
+        if cur_kbps < LEGACY_VAAPI_FAST_ESCAPE_CEILING_KBPS
+            && (target_kbps >= cur_kbps.saturating_mul(2) || target_kbps >= initial_kbps)
+        {
+            return true;
+        }
+        return since_last_reconfig_us >= LEGACY_VAAPI_UPWARD_COOLDOWN_US
+            && (target_kbps >= initial_kbps
+                || target_kbps.saturating_mul(2) >= cur_kbps.saturating_mul(3));
     }
-    let delta = target_kbps.saturating_sub(cur_kbps);
-    (delta >= 500 && target_kbps.saturating_mul(100) >= cur_kbps.saturating_mul(115))
-        || (cur_kbps < initial_kbps && target_kbps >= initial_kbps && delta >= 500)
+    since_last_reconfig_us >= LEGACY_VAAPI_UPWARD_COOLDOWN_US
+        && (target_kbps.saturating_mul(4) >= cur_kbps.saturating_mul(5)
+            || target_kbps.saturating_sub(cur_kbps) >= 5_000
+            || since_last_reconfig_us >= LEGACY_VAAPI_TERMINAL_CONVERGE_COOLDOWN_US)
+}
+
+#[cfg(test)]
+fn should_reconfigure_legacy_vaapi_bitrate(
+    cur_kbps: u32,
+    target_kbps: u32,
+    initial_kbps: u32,
+) -> bool {
+    should_reconfigure_legacy_vaapi_bitrate_with_cooldown(
+        cur_kbps,
+        target_kbps,
+        initial_kbps,
+        LEGACY_VAAPI_UPWARD_COOLDOWN_US,
+    )
 }
 
 /// Resolve the negotiated video mode for the legacy capture loop: honor
@@ -735,6 +797,10 @@ pub(crate) fn run_blocking_host_encoder(
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_pw_capture_seq: u64 = 0;
+        let mut desired_abr_kbps: u32 = initial_bitrate_kbps;
+        // Seed cooldown baseline to encoder start (initial IDR) so startup upward probes do not
+        // bypass the 1.0 s / 2.0 s coalescing windows while steep downward cuts stay immediate.
+        let mut last_vaapi_reconfig_us: u64 = now_monotonic_us().max(1);
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !host_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
@@ -787,16 +853,24 @@ pub(crate) fn run_blocking_host_encoder(
             let is_idle = is_pipewire && encode_attempt.is_none();
             let action = abr.lock().map(|mut a| a.poll_action(now_us, is_idle)).ok();
             if let Some(act) = action {
+                if let Some(kbps) = act.set_bitrate_kbps {
+                    desired_abr_kbps = kbps;
+                }
+                let since_last_reconfig_us = if last_vaapi_reconfig_us == 0 {
+                    u64::MAX
+                } else {
+                    now_us.saturating_sub(last_vaapi_reconfig_us)
+                };
                 let mut reconfigured = false;
-                if let Some(kbps) = act.set_bitrate_kbps
-                    && should_reconfigure_legacy_vaapi_bitrate(
-                        encoder.current_bitrate_kbps(),
-                        kbps,
-                        initial_bitrate_kbps,
-                    )
-                    && encoder.set_bitrate_kbps(kbps).is_ok()
+                if should_reconfigure_legacy_vaapi_bitrate_with_cooldown(
+                    encoder.current_bitrate_kbps(),
+                    desired_abr_kbps,
+                    initial_bitrate_kbps,
+                    since_last_reconfig_us,
+                ) && encoder.set_bitrate_kbps(desired_abr_kbps).is_ok()
                 {
                     reconfigured = true;
+                    last_vaapi_reconfig_us = now_us;
                     host.on_host_abr(encoder.current_bitrate_kbps(), act.fec_group_size);
                 }
                 if act.force_keyframe && (is_pipewire || !reconfigured) {
@@ -893,6 +967,7 @@ pub(crate) fn run_blocking_host_encoder(
                                 }
                             };
                             prev_pw_capture_seq = 0;
+                            last_vaapi_reconfig_us = now_monotonic_us().max(1);
                         }
                     }
                 }
@@ -968,21 +1043,114 @@ fn legacy_vaapi_bitrate_reconfig_is_immediate_down_and_coalesced_up() {
     let init = 20_000;
     // Unchanged bitrate never reconfigures.
     assert!(!should_reconfigure_legacy_vaapi_bitrate(init, init, init));
-    // Any downward cut applies immediately for congestion protection.
+    // Downward cuts apply once cooldown allows (or immediately when >= 20% or <= 1_500 kbps).
     assert!(should_reconfigure_legacy_vaapi_bitrate(init, 19_900, init));
     assert!(should_reconfigure_legacy_vaapi_bitrate(init, 750, init));
-    // When >= 50% of initial bitrate, tiny upward ticks (< 15% or < 500 kbps) are coalesced.
+    // Mid-range recovery (4_000..initial) coalesces < +50% nibbles until reaching initial.
     assert!(!should_reconfigure_legacy_vaapi_bitrate(12_000, 12_400, init));
-    assert!(!should_reconfigure_legacy_vaapi_bitrate(12_000, 13_500, init));
-    assert!(!should_reconfigure_legacy_vaapi_bitrate(19_700, 20_000, init));
-    // Significant upward jumps (>= 15% and >= 500 kbps) apply.
-    assert!(should_reconfigure_legacy_vaapi_bitrate(12_000, 13_800, init));
-    assert!(should_reconfigure_legacy_vaapi_bitrate(20_000, 23_000, init));
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(12_000, 17_999, init));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(12_000, 18_000, init));
     assert!(should_reconfigure_legacy_vaapi_bitrate(19_000, 20_000, init));
-    // Deep congestion recovery (< 50% of initial) coalesces tiny ticks and accepts rung jumps.
+    // Above initial bitrate requires >= +25% (or >= +5_000 kbps).
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(20_000, 22_500, init));
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(20_000, 24_999, init));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(20_000, 25_000, init));
+    // Deep congestion recovery (< 4_000 kbps) coalesces tiny ticks and accepts >= +50% jumps.
     assert!(!should_reconfigure_legacy_vaapi_bitrate(750, 900, init));
     assert!(should_reconfigure_legacy_vaapi_bitrate(750, 1_200, init));
-    assert!(should_reconfigure_legacy_vaapi_bitrate(7_000, 10_000, init));
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(7_000, 10_000, init));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(7_000, 10_500, init));
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_vaapi_startup_ramp_coalesces_300ms_burst() {
+    use should_reconfigure_legacy_vaapi_bitrate_with_cooldown as reconfig;
+
+    let init = 20_000;
+    let mut cur = init;
+    // Initial IDR fired at t = 1 us; startup ramp arrives at 1.0 s .. 1.2 s after encoder start.
+    let mut last_reconfig_us = 1u64;
+    let steps = [
+        (1_000_001u64, 22_500u32),
+        (1_100_001, 28_100),
+        (1_200_001, 35_000),
+    ];
+    let mut fired = Vec::new();
+    for (now_us, target) in steps {
+        let since = now_us.saturating_sub(last_reconfig_us);
+        if reconfig(cur, target, init, since) {
+            cur = target;
+            last_reconfig_us = now_us;
+            fired.push((now_us, target));
+        }
+    }
+    // Eliminates the 3-IDR `20 -> 22.5 -> 28.1 -> 35 Mbps` burst in 280-300 ms: at most 1 fires.
+    assert_eq!(fired, vec![(1_100_001, 28_100)]);
+    // Remaining climb to 35 Mbps waits a full 1.0 s cooldown before applying.
+    assert!(!reconfig(cur, 35_000, init, 999_999));
+    assert!(reconfig(cur, 35_000, init, 1_000_000));
+    // Terminal ceiling step (`30_900 -> 35_000`, +13.3% / +4_100 kbps) coalesces inside 2.0 s
+    // and converges cleanly at 2.0 s instead of stranding below the configured ABR ceiling.
+    assert!(!reconfig(30_900, 35_000, init, 1_999_999));
+    assert!(reconfig(30_900, 35_000, init, 2_000_000));
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_vaapi_recovery_5_4_to_35_mbps_coalesces_no_6_idr_storm() {
+    use should_reconfigure_legacy_vaapi_bitrate_with_cooldown as reconfig;
+
+    let init = 20_000;
+    let mut cur = 5_400;
+    // Cut to 5.4 Mbps just occurred at t = 1.0 s.
+    let mut last_reconfig_us = 1_000_000u64;
+    let steps = [
+        (1_150_000u64, 9_500u32),
+        (1_300_000, 11_900),
+        (1_450_000, 14_800),
+        (1_600_000, 18_500),
+        (1_750_000, 23_200),
+        (1_900_000, 30_900),
+        (2_000_000, 35_000),
+    ];
+    let mut fired = Vec::new();
+    for (now_us, target) in steps {
+        if reconfig(cur, target, init, now_us.saturating_sub(last_reconfig_us)) {
+            cur = target;
+            last_reconfig_us = now_us;
+            fired.push((now_us, target));
+        }
+    }
+    // Instead of a 6-IDR storm across 1.0 s, everything coalesces into a single jump to 35 Mbps.
+    assert_eq!(fired, vec![(2_000_000, 35_000)]);
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_vaapi_small_downward_cut_coalescing_and_fast_escape_below_4mbps() {
+    use should_reconfigure_legacy_vaapi_bitrate_with_cooldown as reconfig;
+
+    let init = 20_000;
+    // Small (< 20%) downward trims coalesce inside 250 ms.
+    assert!(!reconfig(20_000, 17_000, init, 100_000));
+    assert!(!reconfig(20_000, 16_001, init, 249_999));
+    assert!(reconfig(20_000, 17_000, init, 250_000));
+    // Steep (>= 20%) cuts or hitting <= 1_500 kbps apply immediately inside 250 ms.
+    assert!(reconfig(20_000, 16_000, init, 20_000));
+    assert!(reconfig(1_800, 1_500, init, 20_000));
+    assert!(reconfig(900, 750, init, 20_000));
+
+    // Fast escape below 4 Mbps: >= 2x doubling bypasses 1.0 s cooldown; non-doubling waits 1.0 s.
+    assert!(reconfig(750, 1_500, init, 100_000));
+    assert!(reconfig(1_500, 3_000, init, 100_000));
+    assert!(reconfig(3_000, 6_000, init, 100_000));
+    assert!(reconfig(3_500, 20_000, init, 100_000));
+    assert!(!reconfig(1_500, 2_400, init, 100_000));
+    assert!(reconfig(1_500, 2_400, init, 1_000_000));
+    // Above 4 Mbps, even >= 2x waits 1.0 s cooldown.
+    assert!(!reconfig(6_000, 20_000, init, 100_000));
+    assert!(reconfig(6_000, 20_000, init, 1_000_000));
 }
 
 #[cfg(test)]

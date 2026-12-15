@@ -503,6 +503,21 @@ fn poll_abr_and_publish(
 #[cfg(any(target_os = "linux", test))]
 const VAAPI_SMALL_CUT_COOLDOWN_US: u64 = 250_000;
 
+/// Coalescing window (1.0 s) for upward VA-API VBR ceiling increases so rapid ABR recovery ramps
+/// do not spam consecutive ~100–442 KB reconfig IDRs that re-congest a recovering WAN link.
+#[cfg(any(target_os = "linux", test))]
+const VAAPI_UPWARD_COOLDOWN_US: u64 = 1_000_000;
+
+/// Settled convergence window (2.0 s) after which any remaining upward step above `initial_kbps`
+/// (e.g. `30_900 -> 35_000 kbps`) applies so the encoder never strands below the ABR ceiling.
+#[cfg(any(target_os = "linux", test))]
+const VAAPI_TERMINAL_CONVERGE_COOLDOWN_US: u64 = 2_000_000;
+
+/// Severe-congestion ceiling (4 Mbps) below which upward `>= 2x` ABR doublings bypass
+/// `VAAPI_UPWARD_COOLDOWN_US` for fast escape from Near-3G / relay clamps.
+#[cfg(any(target_os = "linux", test))]
+const VAAPI_FAST_ESCAPE_CEILING_KBPS: u32 = 4_000;
+
 /// Hard floor / relay clamp threshold below which downward VA-API reconfigurations always
 /// apply immediately without waiting for `VAAPI_SMALL_CUT_COOLDOWN_US`.
 #[cfg(any(target_os = "linux", test))]
@@ -511,17 +526,21 @@ const VAAPI_HARD_FLOOR_KBPS: u32 = 750;
 const VAAPI_RELAY_CEILING_KBPS: u32 = 1_500;
 
 /// Decide whether to apply a dynamic `vah265enc` VBR bitrate change, coalescing small (`< 20%`)
-/// downward cuts within `250 ms` unless hitting a hard floor/ceiling.
+/// downward cuts within `250 ms` and upward increases within `1.0 s` (except `< 4 Mbps` fast
+/// escape doublings).
 ///
-/// GStreamer `vah265enc` triggers a full VA-API encoder reconfig + IDR keyframe (~200–400 KB on
+/// GStreamer `vah265enc` triggers a full VA-API encoder reconfig + IDR keyframe (~200–442 KB on
 /// 1080p high-contrast desktop text) on every `g_object_set("bitrate", ...)`. Under VBR:
 /// - Steep congestion cuts (`>= 20%`) or cuts hitting the `750 kbps` floor / `1_500 kbps` relay
 ///   cap always apply immediately; smaller `< 20%` trims coalesce within `250 ms`.
-/// - Upward recovery below `initial_kbps` coalesces small +12% ABR nibbles until ABR rises by
-///   `>= 50%` or reaches `initial_kbps`, avoiding ~150 ms IDR bursts that re-congest a recovering
-///   WAN link and reset P-frame convergence.
-/// - Probing increases above `initial_kbps` defer until actual encoded throughput approaches the
-///   current VBR ceiling (`>= 50%` utilized).
+/// - Severe-congestion recovery (`cur_kbps < 4_000`) escapes immediately when ABR doubles
+///   (`>= 2x`) or reaches `initial_kbps`; smaller steps wait `1.0 s` and require `>= +50%`.
+/// - Mid-range recovery (`4_000 <= cur_kbps < initial_kbps`) waits `1.0 s` and requires
+///   `>= +50%` or reaching `initial_kbps`.
+/// - Probing increases above `initial_kbps` wait `1.0 s`, require actual encoded throughput
+///   `>= 50%` of the current ceiling, and require a meaningful step (`>= +25%` or `+5_000 kbps`),
+///   or any remaining positive step once `2.0 s` elapses so convergence to the ABR ceiling never
+///   strands permanently.
 #[cfg(any(target_os = "linux", test))]
 fn should_reconfigure_vaapi_vbr_bitrate_with_cooldown(
     cur_kbps: u32,
@@ -543,10 +562,20 @@ fn should_reconfigure_vaapi_vbr_bitrate_with_cooldown(
         return true;
     }
     if cur_kbps < initial_kbps {
-        return target_kbps >= initial_kbps
-            || target_kbps.saturating_mul(2) >= cur_kbps.saturating_mul(3);
+        if cur_kbps < VAAPI_FAST_ESCAPE_CEILING_KBPS
+            && (target_kbps >= cur_kbps.saturating_mul(2) || target_kbps >= initial_kbps)
+        {
+            return true;
+        }
+        return since_last_reconfig_us >= VAAPI_UPWARD_COOLDOWN_US
+            && (target_kbps >= initial_kbps
+                || target_kbps.saturating_mul(2) >= cur_kbps.saturating_mul(3));
     }
-    actual_1s_kbps.saturating_mul(2) >= cur_kbps
+    since_last_reconfig_us >= VAAPI_UPWARD_COOLDOWN_US
+        && actual_1s_kbps.saturating_mul(2) >= cur_kbps
+        && (target_kbps.saturating_mul(4) >= cur_kbps.saturating_mul(5)
+            || target_kbps.saturating_sub(cur_kbps) >= 5_000
+            || since_last_reconfig_us >= VAAPI_TERMINAL_CONVERGE_COOLDOWN_US)
 }
 
 #[cfg(test)]
@@ -1430,7 +1459,9 @@ pub(super) fn run_pinned_blocking_encoder(
             std::collections::VecDeque::with_capacity(64);
         let mut recent_encoded_sum: usize = 0;
         let mut desired_abr_kbps: u32 = initial_bitrate_kbps;
-        let mut last_vaapi_reconfig_us: u64 = 0;
+        // Seed cooldown baseline to encoder start (initial IDR) so startup upward probes do not
+        // bypass the 1.0 s / 2.0 s coalescing windows while steep downward cuts stay immediate.
+        let mut last_vaapi_reconfig_us: u64 = now_monotonic_us().max(1);
         let mut last_tick_idle = false;
         let mut last_active_frame_us: Option<u64> = None;
 
@@ -1801,7 +1832,7 @@ pub(super) fn run_pinned_blocking_encoder(
                             static_refiner.cancel();
                             recent_encoded_bytes.clear();
                             recent_encoded_sum = 0;
-                            last_vaapi_reconfig_us = 0;
+                            last_vaapi_reconfig_us = now_monotonic_us().max(1);
                             last_tick_idle = false;
                             last_active_frame_us = None;
                             prev_pw_capture_seq = 0;
@@ -2304,6 +2335,132 @@ mod tests {
         // Hitting hard floor (750 kbps) or relay ceiling (1_500 kbps) always applies immediately.
         assert!(reconfig(900, 750, 20_000, 500, 20_000));
         assert!(reconfig(1_800, 1_500, 20_000, 1_000, 20_000));
+    }
+
+    #[test]
+    fn vaapi_vbr_upward_ramp_coalesces_c3_opt2_700ms_storm_into_single_jump() {
+        use super::should_reconfigure_vaapi_vbr_bitrate_with_cooldown as reconfig;
+
+        // Exact Cycle 3 `c3_opt2` 700 ms recovery ramp (`5_613 -> 9_822 -> 15_348 -> 23_981 ->
+        // 29_976 -> 35_000` kbps) with `initial_kbps = 20_000` and busy actual throughput.
+        let initial_kbps = 20_000;
+        let actual_1s_kbps = 18_000;
+        let mut cur_kbps = 5_613;
+        // Assume previous cut happened >= 1.0 s ago so the first upward step is eligible.
+        let mut last_reconfig_us = 1_000_000u64;
+        let start_us = 2_200_000u64;
+        let steps = [
+            (0u64, 9_822u32),
+            (175_000, 15_348),
+            (350_000, 23_981),
+            (525_000, 29_976),
+            (700_000, 35_000),
+        ];
+
+        let mut reconfigs_in_700ms = Vec::new();
+        for (offset_us, target_kbps) in steps {
+            let now_us = start_us + offset_us;
+            if reconfig(
+                cur_kbps,
+                target_kbps,
+                initial_kbps,
+                actual_1s_kbps,
+                now_us.saturating_sub(last_reconfig_us),
+            ) {
+                cur_kbps = target_kbps;
+                last_reconfig_us = now_us;
+                reconfigs_in_700ms.push((offset_us, target_kbps));
+            }
+        }
+        assert!(
+            reconfigs_in_700ms.len() <= 1,
+            "expected at most 1 upward reconfig in 700 ms window, got {reconfigs_in_700ms:?}"
+        );
+        assert_eq!(reconfigs_in_700ms, vec![(0, 9_822)]);
+
+        // Still coalesced at 999 ms after the `9_822` reconfig.
+        assert!(!reconfig(cur_kbps, 35_000, initial_kbps, actual_1s_kbps, 999_999));
+        // Once 1.0 s elapses, jumps straight from `9_822` to `35_000` in one reconfig.
+        assert!(reconfig(
+            cur_kbps,
+            35_000,
+            initial_kbps,
+            actual_1s_kbps,
+            1_000_000
+        ));
+
+        // Above `initial_kbps`, small <25% / <5 Mbps steps coalesce inside 2.0 s, then converge
+        // cleanly at 2.0 s so the encoder never strands below the configured ABR ceiling.
+        assert!(!reconfig(20_000, 22_500, initial_kbps, 15_000, 1_500_000));
+        assert!(!reconfig(20_000, 24_999, initial_kbps, 15_000, 1_999_999));
+        assert!(reconfig(20_000, 22_500, initial_kbps, 15_000, 2_000_000));
+        // Terminal ceiling convergence (`30_900 -> 35_000`, +13.3% / +4_100 kbps) coalesces at
+        // 1.0–1.999 s and converges at 2.0 s when utilised (still skipped if idle).
+        assert!(!reconfig(30_900, 35_000, initial_kbps, 30_000, 1_999_999));
+        assert!(!reconfig(30_900, 35_000, initial_kbps, 10_000, 2_000_000));
+        assert!(reconfig(30_900, 35_000, initial_kbps, 30_000, 2_000_000));
+        // Meaningful >= +25% or >= +5 Mbps steps apply once 1.0 s elapses and actual >= 50%.
+        assert!(!reconfig(20_000, 25_000, initial_kbps, 15_000, 999_999));
+        assert!(reconfig(20_000, 25_000, initial_kbps, 15_000, 1_000_000));
+        assert!(reconfig(30_000, 35_000, initial_kbps, 15_000, 1_000_000));
+    }
+
+    #[test]
+    fn vaapi_vbr_near_3g_fast_escape_below_4mbps_coalesces_above_4mbps() {
+        use super::should_reconfigure_vaapi_vbr_bitrate_with_cooldown as reconfig;
+
+        let initial_kbps = 20_000;
+        let actual_1s_kbps = 1_000;
+        let mut cur_kbps = 750;
+        let mut last_reconfig_us = 1_000_000u64;
+
+        // Fast escape below 4 Mbps: each `>= 2x` doubling applies immediately (150 ms apart).
+        for (now_us, target_kbps) in [
+            (1_150_000u64, 1_500u32),
+            (1_300_000, 3_000),
+            (1_450_000, 6_000),
+        ] {
+            assert!(
+                reconfig(
+                    cur_kbps,
+                    target_kbps,
+                    initial_kbps,
+                    actual_1s_kbps,
+                    now_us.saturating_sub(last_reconfig_us),
+                ),
+                "expected fast escape {cur_kbps} -> {target_kbps} kbps"
+            );
+            cur_kbps = target_kbps;
+            last_reconfig_us = now_us;
+        }
+        assert_eq!(cur_kbps, 6_000);
+
+        // Non-doubling step below 4 Mbps still waits for the 1.0 s upward cooldown.
+        assert!(!reconfig(1_500, 2_400, initial_kbps, actual_1s_kbps, 150_000));
+        assert!(reconfig(1_500, 2_400, initial_kbps, actual_1s_kbps, 1_000_000));
+
+        // Once >= 4 Mbps (`cur_kbps = 6_000`), further upward recovery coalesces for 1.0 s.
+        assert!(!reconfig(
+            cur_kbps,
+            20_000,
+            initial_kbps,
+            actual_1s_kbps,
+            150_000
+        ));
+        assert!(!reconfig(
+            cur_kbps,
+            20_000,
+            initial_kbps,
+            actual_1s_kbps,
+            999_999
+        ));
+        assert!(reconfig(
+            cur_kbps,
+            20_000,
+            initial_kbps,
+            actual_1s_kbps,
+            1_000_000
+        ));
     }
 
     #[test]
