@@ -11,6 +11,7 @@ pub mod hid;
 pub mod identity;
 pub mod input;
 pub mod key_state;
+pub mod key_translator;
 pub mod mobile;
 pub mod permissions;
 pub mod seat;
@@ -36,6 +37,9 @@ pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, S
 pub use key_state::{
     KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KEY_STATE_SNAPSHOT_WIRE_LEN, KeyStateSnapshot, KeyTransition,
     MAGIC_PIKS, PressedKeys, ReceiverKeyState, ReleaseResult,
+};
+pub use key_translator::{
+    KeyAction, KeyTranslator, KeyboardProfile, TranslatedKeys, TranslatedKeysIter,
 };
 pub use mobile::{
     DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, MobileNetworkAction, MobileNetworkKind,
