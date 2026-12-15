@@ -27,15 +27,21 @@ pub struct VirtualAbrV4 {
     pub max_mbps: f64,
     in_startup: bool,
     min_rtt_window: VecDeque<(u64, f64)>,
+    min_rtt_provisional: bool,
+    ema_rtt_reset_on_next_batch: bool,
+    prev_path_rtt_ms: Option<f64>,
     ema_queue_ms: f64,
     ema_jitter_ms: f64,
     ema_rtt_ms: f64,
+    ema_loss_rate: f64,
+    loss_frames_seen: u32,
     hold_until_us: u64,
     clean_ticks: u32,
     prev_ce: u64,
     elevated_since_us: Option<u64>,
     last_cliff_cut_us: u64,
     stress_until_us: u64,
+    jitter_until_us: u64,
 }
 
 impl VirtualAbrV4 {
@@ -48,20 +54,34 @@ impl VirtualAbrV4 {
             max_mbps: hi,
             in_startup: true,
             min_rtt_window: VecDeque::with_capacity(64),
+            min_rtt_provisional: false,
+            ema_rtt_reset_on_next_batch: false,
+            prev_path_rtt_ms: None,
             ema_queue_ms: 0.0,
             ema_jitter_ms: 0.0,
             ema_rtt_ms: 0.0,
+            ema_loss_rate: 0.0,
+            loss_frames_seen: 0,
             hold_until_us: 0,
             clean_ticks: 0,
             prev_ce: 0,
             elevated_since_us: None,
             last_cliff_cut_us: 0,
             stress_until_us: 0,
+            jitter_until_us: 0,
         }
     }
 
+    /// True while the link is in a real congestion / cliff / silence stress window.
+    /// High radio jitter alone is tracked separately by [`Self::is_jittery`] so jittery
+    /// cellular links boost FEC without locking frame rate to 30 fps.
     pub fn is_stressed(&self, now_us: u64) -> bool {
         now_us < self.stress_until_us
+    }
+
+    /// True while radio jitter is elevated (`ema_jitter_ms > 8 ms`) to boost proactive FEC.
+    pub fn is_jittery(&self, now_us: u64) -> bool {
+        self.ema_jitter_ms > 8.0 || now_us < self.jitter_until_us
     }
 
     pub fn min_rtt(&self) -> f64 {
@@ -75,31 +95,90 @@ impl VirtualAbrV4 {
         self.ema_queue_ms
     }
 
+    pub fn excess_queue_ms(&self) -> f64 {
+        (self.ema_queue_ms - 0.5 * self.ema_jitter_ms).max(0.0)
+    }
+
     pub fn ema_jitter_ms(&self) -> f64 {
         self.ema_jitter_ms
+    }
+
+    pub fn ema_loss_rate(&self) -> f64 {
+        self.ema_loss_rate
+    }
+
+    /// Record per-ACK frame delivery vs drop/FEC-recovery counts to update smoothed loss rate.
+    pub fn observe_frame_loss(&mut self, frames_total: u32, frames_lost_or_fec: u32) {
+        let count = frames_total.max(frames_lost_or_fec).max(1);
+        self.loss_frames_seen = self.loss_frames_seen.saturating_add(count);
+        let sample = (frames_lost_or_fec as f64 / count as f64).clamp(0.0, 1.0);
+        // Adaptive warmup window (`70..=125` frames): prevents a single isolated frame event from
+        // over-escalating to heavy 25% FEC (`1/70 = 1.43% < 1.5%`), while converging quickly on
+        // sustained 1% (0.65%..1.45% -> 12.5% FEC) vs >=1.5% (2% -> 25% FEC) loss regimes.
+        let per_frame_alpha = 1.0 / f64::from(self.loss_frames_seen.clamp(70, 125));
+        let alpha = 1.0 - (1.0 - per_frame_alpha).powi(count.min(200) as i32);
+        self.ema_loss_rate = (1.0 - alpha) * self.ema_loss_rate + alpha * sample;
     }
 
     /// Explicit network path switch (e.g. `DirectLan` 5 ms -> `TailscaleDirect` 30 ms).
     ///
     /// Drops the old path's `min_rtt` window so the new base RTT is not read as standing
-    /// queue. A finite, positive `new_baseline_rtt_ms` seeds the window; otherwise the next
-    /// non-empty `on_tick` batch seeds it. Clears queue/elevation/clean-tick state and expires
-    /// any post-cut hold, but keeps `current_mbps` so normal ABR adapts to real congestion on
-    /// the new path. Callers that never invoke this keep the implicit re-anchor unchanged.
+    /// queue. A finite, positive `new_baseline_rtt_ms` seeds the window; otherwise the old
+    /// `ema_rtt_ms` is retained until the first non-empty `on_tick` batch (preventing a
+    /// mid-rebind FEC blackout) and snaps cleanly to that first batch's RTT. Re-arms startup
+    /// probing when switching to a strictly lower-RTT path (`new_rtt < old_rtt * 0.6`).
     pub fn on_path_switch(&mut self, now_us: u64, new_baseline_rtt_ms: Option<f64>) {
+        let old_min = self.min_rtt();
+        let old_rtt = if old_min.is_finite() {
+            old_min
+        } else if self.ema_rtt_ms > 0.0 {
+            self.ema_rtt_ms
+        } else {
+            0.0
+        };
         self.min_rtt_window.clear();
-        self.ema_rtt_ms = 0.0;
+        self.min_rtt_provisional = false;
         if let Some(rtt) = new_baseline_rtt_ms
             && rtt.is_finite()
             && rtt > 0.0
         {
             self.min_rtt_window.push_back((now_us, rtt));
             self.ema_rtt_ms = rtt;
+            self.ema_rtt_reset_on_next_batch = false;
+            self.prev_path_rtt_ms = None;
+            if old_rtt > 0.0 && rtt < old_rtt * 0.6 {
+                self.in_startup = true;
+            }
+        } else {
+            // Retain `ema_rtt_ms` across the rebind gap to avoid a WAN FEC blackout, then
+            // snap to the new path's first RTT sample in `on_tick`.
+            self.ema_rtt_reset_on_next_batch = true;
+            self.prev_path_rtt_ms = (old_rtt > 0.0).then_some(old_rtt);
         }
         self.ema_queue_ms = 0.0;
+        self.ema_loss_rate = 0.0;
+        self.loss_frames_seen = 0;
         self.elevated_since_us = None;
         self.clean_ticks = 0;
         self.hold_until_us = self.hold_until_us.min(now_us);
+        self.jitter_until_us = self.jitter_until_us.min(now_us);
+    }
+
+    /// Record a genuine unrecovered frame drop (`delta_drop > 0`): exit startup, reset
+    /// `clean_ticks = 0`, and enforce a post-loss hold window so fast multiplicative recovery
+    /// cannot turn a 15% loss cut into a net bitrate increase two clean ticks later.
+    pub fn on_genuine_drop(&mut self, now_us: u64) {
+        self.in_startup = false;
+        self.clean_ticks = 0;
+        let min_rtt = self.min_rtt();
+        let hold_ms = if min_rtt.is_finite() {
+            (2.0 * min_rtt.min(200.0)).clamp(150.0, 400.0) as u64
+        } else {
+            200
+        };
+        self.hold_until_us = self
+            .hold_until_us
+            .max(now_us.saturating_add(hold_ms * 1_000));
     }
 
     /// 10 ms fast cliff detector shared by `diagnose.rs::VideoAbrV4`, `sim_gen`, and live video.
@@ -110,9 +189,12 @@ impl VirtualAbrV4 {
         silence_ms: f64,
     ) -> Option<u64> {
         let min_rtt = self.min_rtt();
-        if !min_rtt.is_finite()
-            || (self.last_cliff_cut_us != 0
-                && now_us.saturating_sub(self.last_cliff_cut_us) < 60_000)
+        if !min_rtt.is_finite() {
+            return None;
+        }
+        let cliff_cooldown_us = ((1.5 * min_rtt).clamp(100.0, 400.0) * 1_000.0) as u64;
+        if self.last_cliff_cut_us != 0
+            && now_us.saturating_sub(self.last_cliff_cut_us) < cliff_cooldown_us
         {
             return None;
         }
@@ -122,15 +204,17 @@ impl VirtualAbrV4 {
             .map(|r| (r - min_rtt - self.ema_jitter_ms).max(0.0))
             .unwrap_or(0.0);
         let cliff_q = (0.8 * min_rtt).max(35.0);
-        let cliff_silence = min_rtt + (0.6 * min_rtt).max(45.0);
+        let cliff_silence = (2.2 * min_rtt + 45.0).max(120.0);
+        // Do not compound a silence cliff cut while an `on_tick` silence hold is active.
+        let silence_tripped = silence_ms > cliff_silence && now_us >= self.hold_until_us;
 
-        if q_inst > cliff_q || silence_ms > cliff_silence {
+        if q_inst > cliff_q || silence_tripped {
             self.in_startup = false;
             self.clean_ticks = 0;
             self.last_cliff_cut_us = now_us;
             self.stress_until_us = now_us.saturating_add(1_500_000);
             let eff_q = q_inst.max(silence_ms - min_rtt).max(35.0);
-            let severe = q_inst > cliff_q * 1.4 || silence_ms > cliff_silence;
+            let severe = q_inst > cliff_q * 1.4 || silence_tripped;
             let ratio = if severe {
                 (min_rtt / (min_rtt + eff_q * 1.6)).clamp(0.12, 0.35)
             } else {
@@ -163,12 +247,28 @@ impl VirtualAbrV4 {
         if !batch.is_empty() {
             let batch_min = batch.iter().copied().fold(f64::INFINITY, f64::min);
             let batch_max = batch.iter().copied().fold(0.0f64, f64::max);
-            // Smooth the batch floor so an isolated jitter spike does not turn on WAN FEC.
-            self.ema_rtt_ms = if self.ema_rtt_ms == 0.0 {
-                batch_min
+            if self.min_rtt_provisional {
+                self.min_rtt_window.clear();
+                self.min_rtt_provisional = false;
+                self.ema_rtt_ms = batch_min;
+                self.ema_queue_ms = 0.0;
+            }
+            if self.ema_rtt_reset_on_next_batch {
+                self.ema_rtt_ms = batch_min;
+                self.ema_rtt_reset_on_next_batch = false;
+                if let Some(old_rtt) = self.prev_path_rtt_ms.take()
+                    && batch_min < old_rtt * 0.6
+                {
+                    self.in_startup = true;
+                }
             } else {
-                0.85 * self.ema_rtt_ms + 0.15 * batch_min
-            };
+                // Smooth the batch floor so an isolated jitter spike does not turn on WAN FEC.
+                self.ema_rtt_ms = if self.ema_rtt_ms == 0.0 {
+                    batch_min
+                } else {
+                    0.85 * self.ema_rtt_ms + 0.15 * batch_min
+                };
+            }
             let spread = (batch_max - batch_min).max(0.0);
             self.ema_jitter_ms = if self.ema_jitter_ms == 0.0 {
                 spread
@@ -203,12 +303,16 @@ impl VirtualAbrV4 {
 
             let q = (batch_min - min_rtt).max(0.0);
             self.ema_queue_ms = 0.70 * self.ema_queue_ms + 0.30 * q;
-            let excess_q = (self.ema_queue_ms - 0.5 * self.ema_jitter_ms).max(0.0);
+            let excess_q = self.excess_queue_ms();
             if self.ema_jitter_ms > 8.0 {
-                self.stress_until_us = self.stress_until_us.max(now_us.saturating_add(400_000));
+                self.jitter_until_us = self.jitter_until_us.max(now_us.saturating_add(400_000));
             }
 
-            if excess_q > 22.0 || (delta_ce > 0 && excess_q > 12.0) {
+            let queue_cut_ms = (22.0 + 0.25 * self.ema_jitter_ms).min(40.0);
+            let ce_queue_ms = (15.0 + 0.25 * self.ema_jitter_ms).min(28.0);
+            let recovery_ms = (8.0 + 0.2 * self.ema_jitter_ms).min(15.0);
+
+            if excess_q > queue_cut_ms || (delta_ce > 0 && excess_q > ce_queue_ms) {
                 self.in_startup = false;
                 self.clean_ticks = 0;
                 self.stress_until_us = now_us.saturating_add(1_200_000);
@@ -216,30 +320,51 @@ impl VirtualAbrV4 {
                 self.current_mbps = (self.current_mbps * beta).max(self.min_mbps);
                 let hold_ms = (2.0 * min_rtt).clamp(180.0, 400.0) as u64;
                 self.hold_until_us = now_us.saturating_add(hold_ms * 1_000);
-            } else if now_us >= self.hold_until_us && excess_q < 10.0 {
-                self.clean_ticks += 1;
-                if self.in_startup && self.clean_ticks >= 2 {
-                    self.clean_ticks = 0;
-                    self.current_mbps = (self.current_mbps * 1.25).min(self.max_mbps);
-                } else if !self.in_startup && excess_q < 6.0 && self.clean_ticks >= 3 {
-                    self.clean_ticks = 0;
+            } else if now_us >= self.hold_until_us && excess_q < recovery_ms {
+                self.clean_ticks = self.clean_ticks.saturating_add(1);
+                if self.in_startup {
+                    if self.clean_ticks.is_multiple_of(2) {
+                        self.current_mbps = (self.current_mbps * 1.25).min(self.max_mbps);
+                    }
+                } else if self.clean_ticks >= 6 {
+                    // Rapid multiplicative recovery after >= 300 ms (6 clean ticks) below
+                    // recovery threshold so transient congestion rebounds to 15-35 Mbps <= 5 s.
+                    if (self.clean_ticks - 6).is_multiple_of(2) {
+                        self.current_mbps = (self.current_mbps * 1.25).min(self.max_mbps);
+                    }
+                } else if self.clean_ticks == 3 {
                     let step = (0.12 * self.current_mbps).clamp(0.6, 1.5);
                     self.current_mbps = (self.current_mbps + step).min(self.max_mbps);
                 }
+            } else if excess_q >= recovery_ms {
+                self.clean_ticks = 0;
             }
         } else {
             let min_rtt = self.min_rtt();
             let grace_ms = if min_rtt.is_finite() {
-                (min_rtt * 1.6).max(120.0)
+                (2.2 * min_rtt + 45.0).max(120.0)
             } else {
                 160.0
             };
-            if silence_ms > grace_ms {
+            let recent_cliff_us = if min_rtt.is_finite() {
+                ((1.5 * min_rtt).clamp(100.0, 400.0) * 1_000.0) as u64
+            } else {
+                100_000
+            };
+            let in_hold = now_us < self.hold_until_us
+                || (self.last_cliff_cut_us != 0
+                    && now_us.saturating_sub(self.last_cliff_cut_us) < recent_cliff_us);
+            if !in_hold && silence_ms > grace_ms {
                 self.in_startup = false;
                 self.clean_ticks = 0;
                 self.stress_until_us = now_us.saturating_add(1_500_000);
                 self.current_mbps = (self.current_mbps * 0.50).max(self.min_mbps);
-                self.hold_until_us = now_us.saturating_add(250_000);
+                let hold_us = if min_rtt.is_finite() {
+                    ((2.0 * min_rtt).clamp(200.0, 450.0) * 1_000.0) as u64
+                } else {
+                    250_000
+                };
+                self.hold_until_us = now_us.saturating_add(hold_us);
             }
         }
 
@@ -251,20 +376,34 @@ impl VirtualAbrV4 {
             120
         } else if self.current_mbps >= 4.0 {
             60
-        } else {
+        } else if self.current_mbps >= 1.2 {
             30
+        } else {
+            20
         };
         let thermal_cap = if encode_ms > 12.5 { 60 } else { 120 };
         abr_fps.min(target_fps).min(thermal_cap)
     }
 
-    /// Nominal parity percentage. Clean WAN paths keep one parity slice per 16 data slices.
+    /// Nominal parity percentage scaled by observed frame-loss / FEC-recovery pressure,
+    /// radio jitter, congestion stress, and RTT:
+    /// - Heavy loss (`>= 1.5%` sustained): `25%` (`fec_group_size = 4`)
+    /// - Moderate loss (`>= 0.2%`) or high jitter (`> 12 ms`): `12%` (`fec_group_size = 8`)
+    /// - Clean WAN (`ema_rtt_ms >= 20 ms`) or mild stress/jitter: `6%` (`fec_group_size = 16`)
+    /// - Clean LAN (`ema_rtt_ms < 20 ms`, no loss/jitter/stress): `0%`
     pub fn select_fec_pct(&self, now_us: u64) -> u8 {
-        if self.is_stressed(now_us) && self.ema_jitter_ms > 12.0 {
-            10
-        } else if self.is_stressed(now_us) || self.ema_jitter_ms > 6.0 {
-            5
-        } else if self.ema_rtt_ms >= 20.0 {
+        if self.ema_loss_rate >= 0.015 {
+            25
+        } else if self.ema_loss_rate >= 0.002
+            || self.ema_jitter_ms > 12.0
+            || (self.is_stressed(now_us) && self.ema_jitter_ms > 6.0)
+        {
+            12
+        } else if self.is_stressed(now_us)
+            || self.is_jittery(now_us)
+            || self.ema_jitter_ms > 6.0
+            || self.ema_rtt_ms >= 20.0
+        {
             6
         } else {
             0
@@ -272,12 +411,13 @@ impl VirtualAbrV4 {
     }
 
     /// Convert causal `select_fec_pct` into a `SliceConfig::fec_group_size` (`0` = disabled,
-    /// `8` = 12.5%, `16` = 6.25%).
+    /// `4` = 25%, `8` = 12.5%, `16` = 6.25%).
     pub fn select_fec_group_size(&self, now_us: u64) -> usize {
         match self.select_fec_pct(now_us) {
             0 => 0,
             1..=7 => 16,
-            _ => 8,
+            8..=19 => 8,
+            _ => 4,
         }
     }
 }
@@ -338,8 +478,10 @@ pub struct LiveVideoAbr {
     was_idle: bool,
     resume_grace_until_us: u64,
     consecutive_elevated: u32,
+    prev_decoded_frame: Option<u32>,
     prev_fec_recovered: u32,
-    prev_live_ce: u64,
+    prev_ack_ce: u64,
+    prev_tick_ce: u64,
     saw_loss_since_tick: bool,
     pending_false_alarm: Option<FalseAlarmRecovery>,
     rtt_batch: Vec<f64>,
@@ -348,7 +490,6 @@ pub struct LiveVideoAbr {
     /// Earliest outstanding recovery IDR frame ID for the current loss episode.
     pending_recovery_frame_id: Option<u32>,
     last_idr_sent_us: u64,
-    idr_retry_cooldown_us: u64,
     congestion_events: u64,
 }
 
@@ -373,8 +514,10 @@ impl LiveVideoAbr {
             was_idle: false,
             resume_grace_until_us: 0,
             consecutive_elevated: 0,
+            prev_decoded_frame: None,
             prev_fec_recovered: 0,
-            prev_live_ce: 0,
+            prev_ack_ce: 0,
+            prev_tick_ce: 0,
             saw_loss_since_tick: false,
             pending_false_alarm: None,
             rtt_batch: Vec::with_capacity(16),
@@ -382,16 +525,18 @@ impl LiveVideoAbr {
             keyframe_latched: false,
             pending_recovery_frame_id: None,
             last_idr_sent_us: 0,
-            idr_retry_cooldown_us: 150_000, // coalesce IDR retries to at most 1 per 150 ms
             congestion_events: 0,
         }
     }
 
     /// Protect the first frame using the media handshake, without starting the
     /// media silence timer or replacing an RTT already supplied by feedback.
+    /// Marks `min_rtt_window` provisional so the first real `VACK` RTT replaces it cleanly.
     pub fn seed_initial_rtt_ms(&mut self, rtt_ms: f64, now_us: u64) {
         if self.last_valid_rtt_us.is_none() && rtt_ms.is_finite() && rtt_ms > 0.0 {
+            self.inner.min_rtt_window.clear();
             self.inner.min_rtt_window.push_back((now_us, rtt_ms));
+            self.inner.min_rtt_provisional = true;
             self.inner.ema_rtt_ms = rtt_ms;
             self.last_valid_rtt_us = Some(now_us);
         }
@@ -409,14 +554,41 @@ impl LiveVideoAbr {
         self.keyframe_latched
     }
 
-    /// `true` while the ABR is inside a stress window (read-only, for bulk yield pressure).
+    /// `true` while the ABR is inside a congestion stress window (read-only, for bulk yield
+    /// pressure and `AdaptiveFps` demotion).
     pub fn is_stressed(&self, now_us: u64) -> bool {
         self.inner.is_stressed(now_us)
+    }
+
+    /// `true` while radio jitter is elevated (`ema_jitter_ms > 8 ms`) for FEC boosting.
+    pub fn is_jittery(&self, now_us: u64) -> bool {
+        self.inner.is_jittery(now_us)
     }
 
     /// Smoothed queueing-delay estimate in milliseconds (read-only, for bulk yield pressure).
     pub fn ema_queue_ms(&self) -> f64 {
         self.inner.ema_queue_ms()
+    }
+
+    /// Jitter-adjusted excess queueing-delay estimate in milliseconds.
+    pub fn excess_queue_ms(&self) -> f64 {
+        self.inner.excess_queue_ms()
+    }
+
+    /// Dynamic IDR retry cooldown scaled to `(srtt + 30 ms).clamp(60 ms, 180 ms)`
+    /// (falling back to `150 ms` when RTT is unknown).
+    pub fn idr_retry_cooldown_us(&self) -> u64 {
+        let srtt_ms = if self.inner.ema_rtt_ms > 0.0 && self.inner.ema_rtt_ms.is_finite() {
+            self.inner.ema_rtt_ms
+        } else {
+            let min_rtt = self.inner.min_rtt();
+            if min_rtt.is_finite() && min_rtt > 0.0 {
+                min_rtt
+            } else {
+                return 150_000;
+            }
+        };
+        ((srtt_ms + 30.0).clamp(60.0, 180.0) * 1_000.0).round() as u64
     }
 
     /// Explicit network path switch: re-anchor `min_rtt` on the new path (see
@@ -498,8 +670,33 @@ impl LiveVideoAbr {
         self.prev_dropped = frames_dropped;
         let delta_fec = frames_fec_recovered.saturating_sub(self.prev_fec_recovered);
         self.prev_fec_recovered = frames_fec_recovered;
-        let delta_ce = self.congestion_events.saturating_sub(self.prev_live_ce);
-        let genuine_loss = delta_drop > 0 || delta_fec > 0 || delta_ce > 0;
+        let delta_ce = self.congestion_events.saturating_sub(self.prev_ack_ce);
+        self.prev_ack_ce = self.congestion_events;
+
+        let delta_decoded = match self.prev_decoded_frame {
+            Some(prev) if serial_gt(last_decoded_frame, prev) => {
+                last_decoded_frame.wrapping_sub(prev)
+            }
+            Some(_) => 0,
+            None => u32::from(last_decoded_frame > 0),
+        };
+        if self
+            .prev_decoded_frame
+            .is_none_or(|prev| serial_gt(last_decoded_frame, prev))
+        {
+            self.prev_decoded_frame = Some(last_decoded_frame);
+        }
+        let delta_loss_or_fec = delta_drop.saturating_add(delta_fec);
+        if delta_decoded > 0 || delta_loss_or_fec > 0 {
+            let frames_total = delta_decoded.saturating_add(delta_drop).max(1);
+            self.inner.observe_frame_loss(frames_total, delta_loss_or_fec);
+        }
+
+        // Never treat FEC-repaired loss (`delta_fec > 0 && delta_drop == 0`) or an isolated
+        // `delta_ce == 1` as `genuine_loss` bypassing cliff confirmation, resume grace, or
+        // fast false-alarm recovery.
+        let genuine_loss =
+            delta_drop > 0 || (delta_ce >= 2 && self.inner.excess_queue_ms() > 15.0);
         if genuine_loss {
             self.saw_loss_since_tick = true;
             self.pending_false_alarm = None;
@@ -527,6 +724,7 @@ impl LiveVideoAbr {
             self.keyframe_latched = true;
             if delta_drop > 0 {
                 self.inner.current_mbps = (self.inner.current_mbps * 0.85).max(self.inner.min_mbps);
+                self.inner.on_genuine_drop(now_us);
             }
         }
 
@@ -542,6 +740,15 @@ impl LiveVideoAbr {
 
         let rtt_ms = latest_rtt_ms?;
         self.last_valid_rtt_us = Some(now_us);
+        // Replace any provisional handshake RTT seed on the first real VACK RTT so an
+        // optimistic handshake RTT never poisons `min_rtt_window` for 10 s.
+        if self.inner.min_rtt_provisional {
+            self.inner.min_rtt_window.clear();
+            self.inner.min_rtt_window.push_back((now_us, rtt_ms));
+            self.inner.min_rtt_provisional = false;
+            self.inner.ema_rtt_ms = rtt_ms;
+            self.inner.ema_queue_ms = 0.0;
+        }
         let min_rtt = self.inner.min_rtt();
         let in_resume_grace = now_us < self.resume_grace_until_us;
 
@@ -634,7 +841,9 @@ impl LiveVideoAbr {
         {
             self.pending_false_alarm = None;
         }
-        if self.congestion_events > self.prev_live_ce {
+        let tick_delta_ce = self.congestion_events.saturating_sub(self.prev_tick_ce);
+        let tick_ce_loss = tick_delta_ce >= 2 && self.inner.excess_queue_ms() > 15.0;
+        if tick_ce_loss {
             self.saw_loss_since_tick = true;
             self.pending_false_alarm = None;
         }
@@ -646,61 +855,67 @@ impl LiveVideoAbr {
             now_us.saturating_sub(self.last_media_progress_us) as f64 / 1_000.0
         };
 
-        let drain_pause_ms = if !is_desktop_idle && self.last_media_progress_us > 0 {
-            let min_rtt = self.inner.min_rtt();
-            let cliff_silence = if min_rtt.is_finite() {
-                let base = min_rtt + (0.6 * min_rtt).max(45.0);
-                if self.saw_loss_since_tick {
-                    base
-                } else {
-                    base.max(DTIM_SILENCE_FLOOR_MS)
-                }
-            } else {
-                f64::INFINITY
-            };
-            if silence_ms > cliff_silence {
-                if in_resume_grace && !self.saw_loss_since_tick {
-                    None
-                } else {
-                    self.consecutive_elevated = self.consecutive_elevated.saturating_add(1);
-                    if self.saw_loss_since_tick
-                        || self.consecutive_elevated >= CLIFF_CONFIRM_SAMPLES
-                    {
-                        let pre_cut_mbps = self.inner.current_mbps;
-                        let drain = self.inner.check_fast_cliff(now_us, None, silence_ms);
-                        if drain.is_some()
-                            && !self.saw_loss_since_tick
-                            && self.inner.current_mbps < pre_cut_mbps
-                        {
-                            self.pending_false_alarm.get_or_insert(FalseAlarmRecovery {
-                                pre_cut_mbps,
-                                cut_at_us: now_us,
-                            });
-                        }
-                        drain
+        // Do not fire silence cliff cuts before the first real `VACK` arrives.
+        let drain_pause_ms =
+            if !is_desktop_idle && self.last_media_progress_us > 0 && self.last_ack_seq.is_some() {
+                let min_rtt = self.inner.min_rtt();
+                let cliff_silence = if min_rtt.is_finite() {
+                    let base = (2.2 * min_rtt + 45.0).max(DTIM_SILENCE_FLOOR_MS);
+                    if self.keyframe_latched {
+                        base + min_rtt
                     } else {
-                        None
+                        base
                     }
+                } else {
+                    f64::INFINITY
+                };
+                if silence_ms > cliff_silence {
+                    if in_resume_grace && !self.saw_loss_since_tick {
+                        None
+                    } else {
+                        self.consecutive_elevated = self.consecutive_elevated.saturating_add(1);
+                        if self.saw_loss_since_tick
+                            || self.consecutive_elevated >= CLIFF_CONFIRM_SAMPLES
+                        {
+                            let pre_cut_mbps = self.inner.current_mbps;
+                            let drain = self.inner.check_fast_cliff(now_us, None, silence_ms);
+                            if drain.is_some()
+                                && !self.saw_loss_since_tick
+                                && self.inner.current_mbps < pre_cut_mbps
+                            {
+                                self.pending_false_alarm.get_or_insert(FalseAlarmRecovery {
+                                    pre_cut_mbps,
+                                    cut_at_us: now_us,
+                                });
+                            }
+                            drain
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
                 }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
         if self.last_tick_us == 0 || now_us.saturating_sub(self.last_tick_us) >= 50_000 {
             self.last_tick_us = now_us;
             let batch = std::mem::take(&mut self.rtt_batch);
-            let had_loss = self.saw_loss_since_tick || self.congestion_events > self.prev_live_ce;
+            let had_loss = self.saw_loss_since_tick || tick_ce_loss;
             self.saw_loss_since_tick = false;
-            self.prev_live_ce = self.congestion_events;
+            self.prev_tick_ce = self.congestion_events;
             if (!is_desktop_idle && !(in_resume_grace && !had_loss && batch.is_empty()))
                 || !batch.is_empty()
             {
                 let pre_tick_mbps = self.inner.current_mbps;
-                let eff_silence = if in_resume_grace && !had_loss {
+                let min_rtt = self.inner.min_rtt();
+                let eff_silence = if self.last_ack_seq.is_none() || (in_resume_grace && !had_loss)
+                {
                     0.0
+                } else if self.keyframe_latched && min_rtt.is_finite() {
+                    (silence_ms - min_rtt).max(0.0)
                 } else {
                     silence_ms
                 };
@@ -729,7 +944,7 @@ impl LiveVideoAbr {
 
         let force_keyframe = self.keyframe_latched
             && (self.last_idr_sent_us == 0
-                || now_us.saturating_sub(self.last_idr_sent_us) >= self.idr_retry_cooldown_us);
+                || now_us.saturating_sub(self.last_idr_sent_us) >= self.idr_retry_cooldown_us());
 
         LiveAbrAction {
             set_bitrate_kbps,
@@ -802,36 +1017,76 @@ impl AdaptiveFps {
         }
         self.previous_kbps = kbps;
         self.loss_counters = counters;
-        let queue = abr.ema_queue_ms();
+        let queue = abr.excess_queue_ms();
+        let min_rtt = abr.min_rtt_ms();
+        let fresh_window_us = if min_rtt.is_finite() {
+            ((2.5 * min_rtt).clamp(250.0, 750.0) * 1_000.0).round() as u64
+        } else {
+            250_000
+        };
         let fresh = abr
             .last_valid_rtt_us
-            .is_some_and(|ts| now_us.saturating_sub(ts) <= 250_000);
-        // A single isolated UDP packet drop on WAN trims bitrate by 15% in on_video_ack
-        // (e.g. 20 -> 17 Mbps) without queue buildup; hold 60 fps once per second when
-        // headroom stays >= 8 Mbps, while any steeper cut (>20%) or second loss demotes.
+            .is_some_and(|ts| now_us.saturating_sub(ts) <= fresh_window_us);
+        // A single isolated UDP packet drop on WAN/4G trims bitrate by 15% in on_video_ack
+        // (e.g. 20 -> 17 Mbps or 8 -> 6.8 Mbps) without queue buildup; hold 60 fps once per
+        // second when headroom stays >= 5 Mbps, while any steeper cut (>20%) or second loss demotes.
         let mild_isolated_loss = losses == 1
             && !repeated
             && self.active == 60
-            && kbps >= 8_000
+            && kbps >= 5_000
             && queue < 8.0
             && !abr.is_stressed(now_us);
         let severe_cut = cut && !(mild_isolated_loss && kbps * 5 >= prev_kbps * 4);
-        if relayed || kbps < 4_000 || queue >= 16.0 {
+        if !relayed && kbps < 1_200 {
+            self.active = 20;
+        } else if relayed || queue >= 16.0 {
             self.active = 30;
+        } else if kbps < 4_000 {
+            if self.active > 30 {
+                self.active = 30;
+            } else if self.active < 30 {
+                // Promote 20 -> 30 once direct bandwidth clears hysteresis (>= 1_500 kbps) cleanly.
+                if kbps >= 1_500
+                    && !idle
+                    && fresh
+                    && losses == 0
+                    && !severe_cut
+                    && queue < 8.0
+                    && !abr.is_stressed(now_us)
+                {
+                    let since = *self.clean_since_us.get_or_insert(now_us);
+                    if now_us.saturating_sub(since) < Self::HOLD_US {
+                        return;
+                    }
+                    self.active = 30;
+                } else if idle {
+                    return;
+                }
+            }
         } else if severe_cut
             || queue >= 8.0
             || abr.is_stressed(now_us)
             || (losses > 0 && !mild_isolated_loss)
         {
-            self.active = if self.active > 60 { 60 } else { 30 };
-        } else if fec || losses > 0 || !fresh || (kbps < 12_000 && self.active >= 60) {
+            self.active = if self.active > 60 {
+                60
+            } else {
+                self.active.min(30)
+            };
+        } else if (fec && self.active >= 60)
+            || losses > 0
+            || !fresh
+            || (kbps < 12_000 && self.active >= 60)
+        {
             self.active = self.active.min(60);
         } else if !idle && self.active < self.max {
             let since = *self.clean_since_us.get_or_insert(now_us);
             if now_us.saturating_sub(since) < Self::HOLD_US {
                 return;
             }
-            self.active = if self.active < 60 {
+            self.active = if self.active < 30 {
+                30
+            } else if self.active < 60 {
                 self.max.min(60)
             } else {
                 self.max
@@ -1452,5 +1707,430 @@ mod tests {
             abr.current_kbps(),
             baseline
         );
+    }
+
+    #[test]
+    fn provisional_handshake_rtt_and_wan_ce_plus_idr_recovery_holds_bitrate() {
+        // Scenario (a): 55 ms Tailscale WAN with optimistic 20 ms handshake seed, 1-2% QUIC
+        // congestion events, FEC-repaired frames, and a 1-frame IDR recovery gap must hold
+        // >= 12 Mbps with zero 750 kbps collapse.
+        let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        abr.seed_initial_rtt_ms(20.0, 1_000);
+        abr.note_frame_sent(1_000);
+        // First-frame WAN FEC is armed immediately, and no silence cut fires before first VACK.
+        assert_eq!(abr.poll_action(1_500, false).fec_group_size, 16);
+        for t in [60_000u64, 120_000, 220_000] {
+            let act = abr.poll_action(t, false);
+            assert!(act.drain_pause_ms.is_none());
+            assert_eq!(abr.current_kbps(), 20_000);
+        }
+
+        // First real VACK at 55 ms RTT replaces provisional 20 ms seed cleanly.
+        let step_us: u64 = 16_667;
+        let mut now_us: u64 = 250_000;
+        let mut seq: u32 = 1;
+        let mut frame_id: u32 = 1;
+        abr.on_video_ack(
+            now_us,
+            1,
+            seq,
+            frame_id,
+            0,
+            0,
+            false,
+            now_us - 55_000,
+            0,
+        );
+        assert!(
+            (abr.min_rtt_ms() - 55.0).abs() < 0.1,
+            "first real VACK must replace provisional 20 ms seed (got {})",
+            abr.min_rtt_ms()
+        );
+        let _ = abr.poll_action(now_us, false);
+
+        // Stream 60 Hz for 4 s on 55 ms WAN with ~1.5% QUIC CE + occasional FEC-repaired frames.
+        let mut ce: u64 = 0;
+        let mut fec_rec: u32 = 0;
+        let mut drops: u32 = 0;
+        let mut min_kbps = abr.current_kbps();
+        for tick in 1..=240u64 {
+            now_us += step_us;
+            // Inject a single dropped frame + 160 ms recovery IDR gap around t = 2.0 s.
+            if tick == 120 {
+                seq += 1;
+                drops += 1;
+                abr.on_video_ack(
+                    now_us,
+                    1,
+                    seq,
+                    frame_id,
+                    fec_rec,
+                    drops,
+                    true,
+                    now_us - 56_000,
+                    0,
+                );
+                let act = abr.poll_action(now_us, false);
+                assert!(act.force_keyframe);
+                let recovery_idr_id = frame_id + 1;
+                abr.note_keyframe_sent(now_us, recovery_idr_id);
+                // 160 ms gap while recovery IDR crosses the 55 ms WAN and decodes.
+                for wait_step in 1..=9u64 {
+                    now_us += step_us;
+                    let wait_act = abr.poll_action(now_us, false);
+                    assert!(
+                        wait_act.drain_pause_ms.is_none(),
+                        "in-flight 55 ms WAN IDR must not trigger a false silence cliff at step {wait_step}"
+                    );
+                    min_kbps = min_kbps.min(abr.current_kbps());
+                }
+                seq += 1;
+                frame_id = recovery_idr_id;
+                abr.on_video_ack(
+                    now_us,
+                    1,
+                    seq,
+                    frame_id,
+                    fec_rec,
+                    drops,
+                    false,
+                    now_us - 58_000,
+                    0,
+                );
+                assert!(!abr.is_keyframe_pending());
+                let _ = abr.poll_action(now_us, false);
+                min_kbps = min_kbps.min(abr.current_kbps());
+                continue;
+            }
+
+            // 1-2% QUIC congestion events (~1 every 60 frames) and FEC-repaired frames.
+            if tick.is_multiple_of(60) {
+                ce += 1;
+                abr.set_quic_congestion_events(ce);
+            }
+            if tick.is_multiple_of(90) {
+                fec_rec += 1;
+            }
+            seq += 1;
+            frame_id += 1;
+            let jitter_us = (tick % 5) * 1_000; // 55..59 ms
+            abr.on_video_ack(
+                now_us,
+                1,
+                seq,
+                frame_id,
+                fec_rec,
+                drops,
+                false,
+                now_us - (55_000 + jitter_us),
+                0,
+            );
+            let _ = abr.poll_action(now_us, false);
+            min_kbps = min_kbps.min(abr.current_kbps());
+        }
+
+        assert!(
+            min_kbps >= 12_000,
+            "55 ms WAN with 1-2% QUIC CE and 1-frame IDR recovery must hold >= 12 Mbps (min={min_kbps}, end={})",
+            abr.current_kbps()
+        );
+        assert!(
+            abr.current_kbps() >= 15_000,
+            "55 ms WAN should recover smoothly after IDR (end={})",
+            abr.current_kbps()
+        );
+    }
+
+    #[test]
+    fn constrained_4g_lte_with_20ms_jitter_and_1pct_loss_holds_bitrate_and_60fps() {
+        // Scenario (b): Constrained 4G/LTE (100 ms RTT, 20 ms jitter spread, 1% FEC-repaired loss,
+        // 8 Mbps link cap) must hold 5-10 Mbps, boost FEC to group 8, and keep 60 fps instead of
+        // locking to 30 fps on jitter.
+        let mut abr = LiveVideoAbr::new(1, 7_500, 750, 9_500);
+        let mut fps = AdaptiveFps::new(60);
+        let step_us: u64 = 16_667;
+        let mut fec_rec: u32 = 0;
+        let mut fec_group_seen = 0usize;
+
+        for tick in 1..=300u64 {
+            let now_us = 1_000_000 + tick * step_us;
+            // 1% packet loss repaired by 12.5% FEC (1 frame every 100 frames).
+            if tick.is_multiple_of(100) {
+                fec_rec += 1;
+            }
+            // 100 ms base RTT with deterministic 20 ms radio jitter spread per 50 ms batch.
+            let jitter_us = match tick % 3 {
+                0 => 0,
+                1 => 10_000,
+                _ => 20_000,
+            };
+            let rtt_us = 100_000 + jitter_us;
+            abr.on_video_ack(
+                now_us,
+                1,
+                tick as u32,
+                tick as u32,
+                fec_rec,
+                0,
+                false,
+                now_us - rtt_us,
+                0,
+            );
+            let act = abr.poll_action(now_us, false);
+            fps.update(&abr, now_us, false, false);
+            if tick >= 60 {
+                fec_group_seen = act.fec_group_size;
+                assert!(
+                    !abr.is_stressed(now_us),
+                    "20 ms radio jitter alone must not set congestion stress at tick {tick}"
+                );
+                assert!(
+                    abr.is_jittery(now_us),
+                    "20 ms radio jitter must mark link jittery for FEC boost at tick {tick}"
+                );
+                assert_eq!(
+                    fps.ceiling(),
+                    60,
+                    "4G/LTE with 20 ms jitter and 1% FEC-repaired loss must hold 60 fps (tick={tick}, kbps={})",
+                    abr.current_kbps()
+                );
+            }
+        }
+
+        let end_kbps = abr.current_kbps();
+        assert!(
+            (5_000..=10_000).contains(&end_kbps),
+            "4G/LTE should hold 5-10 Mbps (got {end_kbps} kbps)"
+        );
+        assert_eq!(
+            fec_group_seen, 8,
+            "4G/LTE with 20 ms jitter / 1% loss should select 12.5% FEC (group 8)"
+        );
+    }
+
+    #[test]
+    fn near_3g_stabilizes_at_20_to_30_fps_and_recovers_within_5s() {
+        // Scenario (c): Near-3G mobile (230 ms RTT, 40 ms jitter, 2% loss, 1.2 Mbps bottleneck)
+        // stabilizes cleanly at 20-30 fps with 25% FEC (group 4), scaled 180 ms IDR retry
+        // cooldown, and recovers to >= 15 Mbps within <= 5 s once bandwidth opens up.
+        let mut abr = LiveVideoAbr::new(1, 6_000, 750, 35_000);
+        let mut fps = AdaptiveFps::new(60);
+        let step_us: u64 = 33_333; // ~30 Hz ACK cadence on 3G
+        let mut now_us: u64 = 1_000_000;
+        let mut seq: u32 = 0;
+        let mut decoded: u32 = 0;
+        let mut fec_rec: u32 = 0;
+        let mut drops: u32 = 0;
+        let mut queue_ms: f64 = 0.0;
+
+        // Phase 1: 6 seconds on constrained 1.2 Mbps Near-3G link (230 ms RTT, 40 ms jitter, 2% loss).
+        for tick in 1..=180u64 {
+            now_us += step_us;
+            seq += 1;
+            let send_mbps = (abr.current_kbps() as f64) / 1_000.0;
+            let cap_mbps = 1.2;
+            // Simple token-bucket queue model at 1.2 Mbps bottleneck.
+            let delta_q = ((send_mbps - cap_mbps) / cap_mbps) * 33.3;
+            queue_ms = (queue_ms + delta_q).clamp(0.0, 260.0);
+
+            let jitter_ms = match tick % 3 {
+                0 => 0.0,
+                1 => 20.0,
+                _ => 40.0,
+            };
+            let rtt_us = ((230.0 + queue_ms + jitter_ms) * 1_000.0) as u64;
+            if tick.is_multiple_of(50) {
+                fec_rec += 1;
+            }
+            if tick.is_multiple_of(100) && queue_ms > 40.0 {
+                drops += 1;
+            } else {
+                decoded += 1;
+            }
+            abr.on_video_ack(
+                now_us,
+                1,
+                seq,
+                decoded,
+                fec_rec,
+                drops,
+                false,
+                now_us - rtt_us,
+                0,
+            );
+            let _ = abr.poll_action(now_us, false);
+            fps.update(&abr, now_us, false, false);
+        }
+
+        let phase1_kbps = abr.current_kbps();
+        let phase1_fps = fps.ceiling();
+        let phase1_act = abr.poll_action(now_us, false);
+        assert!(
+            phase1_kbps <= 2_500,
+            "Near-3G 1.2 Mbps cap must bring bitrate down near link capacity (got {phase1_kbps} kbps)"
+        );
+        assert!(
+            phase1_fps == 20 || phase1_fps == 30,
+            "Near-3G must stabilize at 20 or 30 fps (got {phase1_fps} fps at {phase1_kbps} kbps)"
+        );
+        assert_eq!(
+            phase1_act.fec_group_size, 4,
+            "Near-3G >= 1.5% loss must escalate to 25% FEC (group 4, loss_rate={:.4})",
+            abr.inner.ema_loss_rate()
+        );
+        assert_eq!(
+            abr.idr_retry_cooldown_us(),
+            180_000,
+            "230 ms RTT must clamp IDR retry cooldown to 180 ms"
+        );
+
+        // Verify direct < 1_200 kbps explicitly selects the 20 fps rung.
+        abr.inner.current_mbps = 1.0;
+        fps.update(&abr, now_us + 1_000, false, false);
+        assert_eq!(fps.ceiling(), 20);
+
+        // Phase 2: Bandwidth returns (clean link, 0 queue, 0 loss) — even starting at 750 kbps
+        // without a path switch, bitrate must recover to >= 15 Mbps within <= 5 seconds.
+        abr.inner.current_mbps = 0.75;
+        let recovery_start_us = now_us + 50_000;
+        let mut t = recovery_start_us;
+        while t <= recovery_start_us + 5_000_000 {
+            seq += 1;
+            decoded += 1;
+            abr.on_video_ack(t, 1, seq, decoded, fec_rec, drops, false, t - 230_000, 0);
+            let _ = abr.poll_action(t, false);
+            fps.update(&abr, t, false, false);
+            t += 25_000;
+        }
+        assert!(
+            abr.current_kbps() >= 15_000,
+            "ABR must recover from 750 kbps to >= 15 Mbps within 5 s once bandwidth returns (got {} kbps)",
+            abr.current_kbps()
+        );
+    }
+
+    #[test]
+    fn path_switch_none_avoids_fec_blackout_and_lower_rtt_rearms_startup() {
+        let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        for tick in 1..=10u64 {
+            let now = 1_000_000 + tick * 50_000;
+            rtt_ack(&mut abr, now, tick as u32, 60_000);
+            let _ = abr.poll_action(now, false);
+        }
+        assert_eq!(abr.poll_action(1_510_000, false).fec_group_size, 16);
+        assert_eq!(abr.idr_retry_cooldown_us(), 90_000); // 60 + 30 ms
+
+        // `on_path_switch(..., None)` retains WAN FEC across the rebind gap (no FEC blackout).
+        abr.on_path_switch(1_520_000, None);
+        assert_eq!(abr.poll_action(1_530_000, false).fec_group_size, 16);
+
+        // Switching from 60 ms -> 5 ms (< 60 * 0.6) snaps ema_rtt_ms on first batch and re-arms
+        // startup probing for rapid ramp-up.
+        abr.inner.in_startup = false;
+        abr.inner.current_mbps = 2.0;
+        rtt_ack(&mut abr, 1_580_000, 11, 5_000);
+        let act = abr.poll_action(1_580_000, false);
+        assert_eq!(act.fec_group_size, 0);
+        assert!(abr.inner.in_startup);
+        assert_eq!(abr.idr_retry_cooldown_us(), 60_000); // clamped (5 + 30 -> 60 ms)
+    }
+
+    #[test]
+    fn repeated_genuine_drops_cut_and_hold_instead_of_ratcheting_upward_while_fec_only_recovers() {
+        // Prime ABR out of startup with clean_ticks >= 6 (active multiplicative recovery regime)
+        // at 10 Mbps on a clean 20 ms RTT path (low queue delay).
+        let mut abr = LiveVideoAbr::new(1, 10_000, 750, 35_000);
+        abr.inner.in_startup = false;
+        let mut now_us: u64 = 1_000_000;
+        let mut seq: u32 = 0;
+        let mut decoded: u32 = 0;
+        for _ in 0..8 {
+            now_us += 50_000;
+            seq += 1;
+            decoded += 3;
+            abr.on_video_ack(now_us, 1, seq, decoded, 0, 0, false, now_us - 20_000, 0);
+            let _ = abr.poll_action(now_us, false);
+        }
+        assert!(
+            abr.inner.clean_ticks >= 6,
+            "expected active multiplicative recovery before drops (clean_ticks={})",
+            abr.inner.clean_ticks
+        );
+        let pre_drop_kbps = abr.current_kbps();
+
+        // Inject genuine frame drops every 150 ms with zero queue buildup (`rtt == min_rtt`).
+        // Without resetting `clean_ticks` + setting `hold_until_us`, a 0.85x cut followed by
+        // 2 clean ticks of 1.25x multiplicative recovery would ratchet bitrate UP (+6.25%/drop).
+        let mut drops: u32 = 0;
+        let mut prev_drop_kbps = pre_drop_kbps;
+        for round in 1..=5u32 {
+            now_us += 50_000;
+            seq += 1;
+            drops += 1;
+            abr.on_video_ack(now_us, 1, seq, decoded, 0, drops, false, now_us - 20_000, 0);
+            assert_eq!(abr.inner.clean_ticks, 0);
+            assert!(abr.inner.hold_until_us >= now_us + 150_000);
+            let _ = abr.poll_action(now_us, false);
+            let after_drop_kbps = abr.current_kbps();
+            assert!(
+                after_drop_kbps < prev_drop_kbps,
+                "round {round}: genuine drop must strictly reduce bitrate ({after_drop_kbps} vs {prev_drop_kbps})"
+            );
+
+            // Two clean 50 ms ticks inside the 150 ms hold window must NOT ramp bitrate back up.
+            for _ in 0..2 {
+                now_us += 50_000;
+                seq += 1;
+                decoded += 3;
+                abr.on_video_ack(now_us, 1, seq, decoded, 0, drops, false, now_us - 20_000, 0);
+                let _ = abr.poll_action(now_us, false);
+                assert!(
+                    abr.current_kbps() <= after_drop_kbps,
+                    "round {round}: hold window must prevent upward ratchet during post-drop ticks ({} > {after_drop_kbps})",
+                    abr.current_kbps()
+                );
+            }
+            prev_drop_kbps = abr.current_kbps();
+        }
+        assert!(
+            abr.current_kbps() < pre_drop_kbps / 2,
+            "5 genuine drops must cut bitrate significantly below pre-drop ({} vs {pre_drop_kbps})",
+            abr.current_kbps()
+        );
+
+        // Verify FEC-only recovery (`delta_fec > 0 && delta_drop == 0`) still preserves normal
+        // upward recovery without cutting bitrate or resetting `clean_ticks`.
+        let mut fec_abr = LiveVideoAbr::new(1, 10_000, 750, 35_000);
+        fec_abr.inner.in_startup = false;
+        let mut fec_now: u64 = 1_000_000;
+        let mut fec_seq: u32 = 0;
+        let mut fec_decoded: u32 = 0;
+        let mut fec_recovered: u32 = 0;
+        for tick in 1..=10u32 {
+            fec_now += 50_000;
+            fec_seq += 1;
+            fec_decoded += 3;
+            if tick.is_multiple_of(3) {
+                fec_recovered += 1;
+            }
+            fec_abr.on_video_ack(
+                fec_now,
+                1,
+                fec_seq,
+                fec_decoded,
+                fec_recovered,
+                0,
+                false,
+                fec_now - 20_000,
+                0,
+            );
+            let _ = fec_abr.poll_action(fec_now, false);
+        }
+        assert!(
+            fec_abr.current_kbps() > 10_000,
+            "FEC-only repaired loss must preserve normal bitrate recovery (got {} kbps)",
+            fec_abr.current_kbps()
+        );
+        assert!(fec_abr.inner.clean_ticks >= 6);
     }
 }

@@ -105,12 +105,41 @@ pub struct StaticRefinePolicy {
     pub pass_interval_us: u64,
     /// Number of plain P-frame top-off passes per static episode (`0` disables refinement; default `2`).
     pub passes: u8,
-    /// Minimum effective bitrate required for refinement (default `4_000` kbps, above 1.5 Mbps relay cap).
+    /// Minimum effective bitrate required for refinement (default `750` kbps; relayed links
+    /// remain excluded by `!input.relayed`).
     pub min_kbps: u32,
-    /// Per-refinement encoded payload ceiling in bytes (default `65_536` = 64 KiB).
+    /// Per-refinement encoded payload ceiling in bytes at `>= 4_000` kbps (default `65_536` = 64 KiB).
     pub max_bytes: usize,
     /// Backoff duration after a refinement frame exceeds `max_bytes` (default `30_000_000` us = 30 s).
     pub overshoot_backoff_us: u64,
+}
+
+impl StaticRefinePolicy {
+    /// Effective per-refinement encoded payload ceiling scaled proportionally to link bitrate
+    /// so constrained direct links (e.g. Near-3G) get crisp pause refinement without stalling:
+    /// - `< 2_000` kbps: `16 KiB` (`16 * 1024`)
+    /// - `< 4_000` kbps: `32 KiB` (`32 * 1024`)
+    /// - `>= 4_000` kbps: `self.max_bytes` (default `64 KiB`)
+    #[must_use]
+    pub const fn max_bytes_for_kbps(&self, effective_kbps: u32) -> usize {
+        if effective_kbps < 2_000 {
+            let cap = 16 * 1024;
+            if self.max_bytes < cap {
+                self.max_bytes
+            } else {
+                cap
+            }
+        } else if effective_kbps < 4_000 {
+            let cap = 32 * 1024;
+            if self.max_bytes < cap {
+                self.max_bytes
+            } else {
+                cap
+            }
+        } else {
+            self.max_bytes
+        }
+    }
 }
 
 impl Default for StaticRefinePolicy {
@@ -119,7 +148,7 @@ impl Default for StaticRefinePolicy {
             settle_us: 150_000,
             pass_interval_us: 50_000,
             passes: 2,
-            min_kbps: 4_000,
+            min_kbps: 750,
             max_bytes: 65_536,
             overshoot_backoff_us: 30_000_000,
         }
@@ -318,9 +347,20 @@ impl StaticRefiner {
     /// `self.policy.overshoot_backoff_us`, increments `suppressed_overshoot`, and cancels any
     /// remaining passes in this episode.
     pub fn on_refine_encoded(&mut self, encoded_bytes: usize, now_us: u64) {
+        self.on_refine_encoded_for_kbps(encoded_bytes, now_us, 4_000);
+    }
+
+    /// Record a completed refinement frame's encoded size (`encoded_bytes`) at `now_us` using
+    /// the bandwidth-scaled ceiling [`StaticRefinePolicy::max_bytes_for_kbps`].
+    pub fn on_refine_encoded_for_kbps(
+        &mut self,
+        encoded_bytes: usize,
+        now_us: u64,
+        effective_kbps: u32,
+    ) {
         self.stats.refine_frames = self.stats.refine_frames.saturating_add(1);
         self.stats.refine_bytes = self.stats.refine_bytes.saturating_add(encoded_bytes as u64);
-        if encoded_bytes > self.policy.max_bytes {
+        if encoded_bytes > self.policy.max_bytes_for_kbps(effective_kbps) {
             self.backoff_until_us = Some(now_us.saturating_add(self.policy.overshoot_backoff_us));
             self.stats.suppressed_overshoot = self.stats.suppressed_overshoot.saturating_add(1);
             self.state = StaticRefineState::Idle;
@@ -593,7 +633,7 @@ mod tests {
                 false,
             ),
             (
-                "low_bw below 4000 kbps",
+                "low_bw below 750 kbps",
                 RefineEligibilityInput {
                     effective_kbps: policy.min_kbps - 1,
                     ..baseline
@@ -649,5 +689,52 @@ mod tests {
                 "eligibility mismatch for case '{label}'"
             );
         }
+    }
+
+    #[test]
+    fn static_refine_scales_max_bytes_for_low_bandwidth_and_excludes_relay() {
+        let policy = StaticRefinePolicy::default();
+        assert_eq!(policy.min_kbps, 750);
+        assert_eq!(policy.max_bytes_for_kbps(750), 16 * 1024);
+        assert_eq!(policy.max_bytes_for_kbps(1_999), 16 * 1024);
+        assert_eq!(policy.max_bytes_for_kbps(2_000), 32 * 1024);
+        assert_eq!(policy.max_bytes_for_kbps(3_999), 32 * 1024);
+        assert_eq!(policy.max_bytes_for_kbps(4_000), 64 * 1024);
+        assert_eq!(policy.max_bytes_for_kbps(20_000), 64 * 1024);
+
+        // Near-3G direct (1.2 Mbps) is eligible; relayed remains excluded even at 1.5 Mbps.
+        let near_3g = RefineEligibilityInput {
+            relayed: false,
+            effective_kbps: 1_200,
+            ..RefineEligibilityInput::default()
+        };
+        assert!(is_refine_eligible(near_3g, &policy));
+        assert!(!is_refine_eligible(
+            RefineEligibilityInput {
+                relayed: true,
+                effective_kbps: 1_500,
+                ..near_3g
+            },
+            &policy
+        ));
+
+        // On Near-3G (< 2 Mbps), a 20 KiB refinement frame exceeds the 16 KiB ceiling and arms backoff.
+        let mut refiner = StaticRefiner::new(policy);
+        refiner.on_content(0);
+        assert_eq!(refiner.poll(policy.settle_us, true), RefineAction::EmitRefine);
+        refiner.on_refine_encoded_for_kbps(20 * 1024, policy.settle_us, 1_200);
+        assert_eq!(refiner.stats().suppressed_overshoot, 1);
+        assert!(refiner.is_idle());
+
+        // At 3 Mbps, 20 KiB fits within the 32 KiB ceiling and allows pass 2.
+        let mut mid = StaticRefiner::new(policy);
+        mid.on_content(0);
+        assert_eq!(mid.poll(policy.settle_us, true), RefineAction::EmitRefine);
+        mid.on_refine_encoded_for_kbps(20 * 1024, policy.settle_us, 3_000);
+        assert_eq!(mid.stats().suppressed_overshoot, 0);
+        assert_eq!(
+            mid.poll(policy.settle_us + policy.pass_interval_us, true),
+            RefineAction::EmitRefine
+        );
     }
 }

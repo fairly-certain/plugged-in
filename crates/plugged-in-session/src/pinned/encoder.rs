@@ -251,6 +251,12 @@ struct RawPressure {
 
 #[cfg(target_os = "linux")]
 impl RawPressure {
+    /// Trigger threshold (64 KiB = 50% of the 128 KiB Tailscale send buffer) so normal
+    /// 15-35 Mbps WAN P-frames never false-trigger 30 fps raw-queue pacing.
+    const HIGH_BYTES: usize = 64 * 1024;
+    /// Sustained backlog window (40 ms) required before engaging raw-queue pressure.
+    const HOLD_MS: u64 = 40;
+
     fn sample(&mut self, now: Instant, available: usize) -> bool {
         // Sparse samples on either side of a blocked encoder handoff do not
         // establish continuous pressure.
@@ -266,9 +272,10 @@ impl RawPressure {
         if queued <= 2 * 1024 {
             self.active = false;
         }
-        if queued >= 12 * 1024 {
+        if queued >= Self::HIGH_BYTES {
             let since = self.high_since.get_or_insert(now);
-            self.active |= now.saturating_duration_since(*since) >= Duration::from_millis(16);
+            self.active |=
+                now.saturating_duration_since(*since) >= Duration::from_millis(Self::HOLD_MS);
         } else {
             self.high_since = None;
         }
@@ -372,7 +379,7 @@ impl EncoderWanHooks {
         }
         let mut min_interval_ns = if self.clamp.is_relayed_low_bandwidth() {
             crate::relay_clamp::RELAYED_MIN_FRAME_INTERVAL_US.saturating_mul(1_000)
-        } else if native_fps == 60 {
+        } else if native_fps == 60 && active_fps >= native_fps {
             0
         } else {
             frame_period(active_fps.min(native_fps)).as_nanos() as u64
@@ -445,6 +452,31 @@ fn frame_period(fps: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
 }
 
+/// Resolve the active encode rate from negotiated `native_fps`, `AdaptiveFps` ceiling, and
+/// current `effective_kbps`.
+///
+/// - High-refresh hosts (`native_fps > 60`) always track `adaptive_ceiling`.
+/// - Standard `60 Hz` hosts keep zero-overhead `60 fps` pass-through on healthy direct links,
+///   and step down cleanly (`20` or `30 fps`) on constrained direct Near-3G links (`< 1_800 kbps`
+///   or `adaptive_ceiling <= 20`).
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn resolve_active_fps(native_fps: u32, adaptive_ceiling: u32, effective_kbps: u32) -> u32 {
+    if native_fps > 60 || effective_kbps < 1_800 || adaptive_ceiling <= 20 {
+        adaptive_ceiling.min(native_fps)
+    } else {
+        native_fps
+    }
+}
+
+/// Return `true` only when a live paced capture source (PipeWire or ScreenCaptureKit) has gone
+/// genuinely silent for at least `max(2.5 frame periods, 100 ms)`, rather than timing out a
+/// `20 ms` receive poll between normal `20–30 fps` (`33.3–50 ms`) frames.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_paced_capture_idle(now_us: u64, last_frame_us: Option<u64>, active_fps: u32) -> bool {
+    let idle_threshold_us = (1_000_000u64 / u64::from(active_fps.max(1)) * 5 / 2).max(100_000);
+    last_frame_us.is_none_or(|t| now_us.saturating_sub(t) >= idle_threshold_us)
+}
+
 /// Poll the ABR gate and, when the session runs a bulk pressure feed, publish the fresh ABR
 /// state (drain pause, stress window, EMA queue) so the `VO` bulk yielder backs off at once.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -468,27 +500,48 @@ fn poll_abr_and_publish(
         .ok()
 }
 
-/// Decide whether to apply a dynamic `vah265enc` VBR bitrate change.
+/// Coalescing window (250 ms) for small (`< 20%`) downward VA-API VBR bitrate cuts so rapid
+/// minor ABR trims do not spam back-to-back full reconfig IDRs (~200–400 KB each).
+#[cfg(any(target_os = "linux", test))]
+const VAAPI_SMALL_CUT_COOLDOWN_US: u64 = 250_000;
+
+/// Hard floor / relay clamp threshold below which downward VA-API reconfigurations always
+/// apply immediately without waiting for `VAAPI_SMALL_CUT_COOLDOWN_US`.
+#[cfg(any(target_os = "linux", test))]
+const VAAPI_HARD_FLOOR_KBPS: u32 = 750;
+#[cfg(any(target_os = "linux", test))]
+const VAAPI_RELAY_CEILING_KBPS: u32 = 1_500;
+
+/// Decide whether to apply a dynamic `vah265enc` VBR bitrate change, coalescing small (`< 20%`)
+/// downward cuts within `250 ms` unless hitting a hard floor/ceiling.
 ///
 /// GStreamer `vah265enc` triggers a full VA-API encoder reconfig + IDR keyframe (~200–400 KB on
 /// 1080p high-contrast desktop text) on every `g_object_set("bitrate", ...)`. Under VBR:
-/// - Congestion step-downs (`target_kbps < cur_kbps`) always apply immediately.
+/// - Steep congestion cuts (`>= 20%`) or cuts hitting the `750 kbps` floor / `1_500 kbps` relay
+///   cap always apply immediately; smaller `< 20%` trims coalesce within `250 ms`.
 /// - Upward recovery below `initial_kbps` coalesces small +12% ABR nibbles until ABR rises by
 ///   `>= 50%` or reaches `initial_kbps`, avoiding ~150 ms IDR bursts that re-congest a recovering
 ///   WAN link and reset P-frame convergence.
 /// - Probing increases above `initial_kbps` defer until actual encoded throughput approaches the
 ///   current VBR ceiling (`>= 50%` utilized).
 #[cfg(any(target_os = "linux", test))]
-fn should_reconfigure_vaapi_vbr_bitrate(
+fn should_reconfigure_vaapi_vbr_bitrate_with_cooldown(
     cur_kbps: u32,
     target_kbps: u32,
     initial_kbps: u32,
     actual_1s_kbps: u32,
+    since_last_reconfig_us: u64,
 ) -> bool {
     if target_kbps == cur_kbps {
         return false;
     }
     if target_kbps < cur_kbps {
+        let small_cut = target_kbps.saturating_mul(5) > cur_kbps.saturating_mul(4);
+        let hits_hard_bound =
+            target_kbps <= VAAPI_HARD_FLOOR_KBPS || target_kbps <= VAAPI_RELAY_CEILING_KBPS;
+        if small_cut && !hits_hard_bound && since_last_reconfig_us < VAAPI_SMALL_CUT_COOLDOWN_US {
+            return false;
+        }
         return true;
     }
     if cur_kbps < initial_kbps {
@@ -496,6 +549,22 @@ fn should_reconfigure_vaapi_vbr_bitrate(
             || target_kbps.saturating_mul(2) >= cur_kbps.saturating_mul(3);
     }
     actual_1s_kbps.saturating_mul(2) >= cur_kbps
+}
+
+#[cfg(test)]
+fn should_reconfigure_vaapi_vbr_bitrate(
+    cur_kbps: u32,
+    target_kbps: u32,
+    initial_kbps: u32,
+    actual_1s_kbps: u32,
+) -> bool {
+    should_reconfigure_vaapi_vbr_bitrate_with_cooldown(
+        cur_kbps,
+        target_kbps,
+        initial_kbps,
+        actual_1s_kbps,
+        u64::MAX,
+    )
 }
 
 /// A successful AppSrc reconfiguration already starts a new GOP on the next
@@ -812,6 +881,8 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut applied_kbps: u32 = initial_bitrate_kbps;
         let mut paced_pending = false;
         let mut next_capture_us = 0u64;
+        let mut active_fps: u32 = fps.min(60);
+        let mut last_active_frame_us: Option<u64> = None;
 
         let mut failed_encoder = None;
         while !stop_flag.load(Ordering::Relaxed) {
@@ -839,6 +910,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 static_refiner.cancel();
                 paced_pending = false;
                 next_capture_us = 0;
+                last_active_frame_us = None;
                 prev_overwritten = capturer
                     .as_ref()
                     .map_or(0, MacScreenCapturer::frames_overwritten);
@@ -872,7 +944,9 @@ pub(super) fn run_pinned_blocking_encoder(
                 None
             };
             let now_us = now_monotonic_us();
-            let is_idle = capturer.is_some() && captured_frame.is_none();
+            let is_idle = capturer.is_some()
+                && captured_frame.is_none()
+                && is_paced_capture_idle(now_us, last_active_frame_us, active_fps);
             let action = poll_abr_and_publish(
                 &abr,
                 now_us,
@@ -910,7 +984,7 @@ pub(super) fn run_pinned_blocking_encoder(
             if input_pending {
                 static_refiner.cancel();
             }
-            let active_fps = if fps > 60 { adaptive.ceiling() } else { fps };
+            active_fps = resolve_active_fps(fps, adaptive.ceiling(), effective_kbps);
             let period_us = wan_hooks.base_period(frame_period(active_fps)).as_micros() as u64;
             let paced =
                 period_us > frame_period(fps).as_micros() as u64 && !wan_hooks.clamp.is_relayed();
@@ -1094,8 +1168,13 @@ pub(super) fn run_pinned_blocking_encoder(
                     Ok(ef) => {
                         let encoded_len = ef.hvcc_payload.len();
                         let encoded_at = now_monotonic_us();
+                        last_active_frame_us = Some(encoded_at);
                         if emitted_refine {
-                            static_refiner.on_refine_encoded(encoded_len, encoded_at);
+                            static_refiner.on_refine_encoded_for_kbps(
+                                encoded_len,
+                                encoded_at,
+                                effective_kbps,
+                            );
                         } else if !is_recovery_idr {
                             static_refiner.on_content(encoded_at);
                         }
@@ -1127,7 +1206,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     loop_start,
                     wan_hooks.base_period(frame_period(active_fps)),
                     &wan_hooks.clamp,
-                    if fps == 60 {
+                    if fps == 60 && active_fps == fps {
                         MIN_INPUT_WAKE_INTERVAL
                     } else {
                         frame_period(active_fps)
@@ -1345,28 +1424,42 @@ pub(super) fn run_pinned_blocking_encoder(
             std::collections::VecDeque::with_capacity(64);
         let mut recent_encoded_sum: usize = 0;
         let mut desired_abr_kbps: u32 = initial_bitrate_kbps;
+        let mut last_vaapi_reconfig_us: u64 = 0;
         let mut last_tick_idle = false;
+        let mut last_active_frame_us: Option<u64> = None;
 
         // AppSrc can configure the next submission synchronously. PipeWire already owns
         // its buffers, so keep polling after receive and never discard an encoded frame.
-        let mut apply_action = |action: Option<GatePollAction>,
-                                encoder: &mut LinuxVaapiHevcEncoder,
-                                idle: &mut IdleDetector,
-                                recent_bytes: usize,
-                                active_fps: u32| {
+        let apply_action = |action: Option<GatePollAction>,
+                            encoder: &mut LinuxVaapiHevcEncoder,
+                            idle: &mut IdleDetector,
+                            recent_bytes: usize,
+                            desired_abr_kbps: &mut u32,
+                            last_vaapi_reconfig_us: &mut u64,
+                            active_fps: &mut u32,
+                            adaptive_ceiling: u32,
+                            now_us: u64| {
             if let Some(kbps) = action.and_then(|act| act.set_bitrate_kbps) {
-                desired_abr_kbps = kbps;
+                *desired_abr_kbps = kbps;
             }
-            let target = wan_hooks.effective_kbps(desired_abr_kbps);
+            let target = wan_hooks.effective_kbps(*desired_abr_kbps);
+            *active_fps = resolve_active_fps(fps, adaptive_ceiling, target);
             let actual =
                 ((recent_bytes as u64).saturating_mul(8) / 1_000).min(u64::from(u32::MAX)) as u32;
-            let reconfigured = should_reconfigure_vaapi_vbr_bitrate(
+            let since_last_reconfig_us = if *last_vaapi_reconfig_us == 0 {
+                u64::MAX
+            } else {
+                now_us.saturating_sub(*last_vaapi_reconfig_us)
+            };
+            let reconfigured = should_reconfigure_vaapi_vbr_bitrate_with_cooldown(
                 encoder.current_bitrate_kbps(),
                 target,
                 initial_bitrate_kbps,
                 actual,
+                since_last_reconfig_us,
             ) && encoder.set_bitrate_kbps(target).is_ok();
             if reconfigured {
+                *last_vaapi_reconfig_us = now_us;
                 stats
                     .bitrate_kbps
                     .store(encoder.current_bitrate_kbps(), Ordering::Release);
@@ -1375,7 +1468,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 // Keep the GStreamer `pwsrc:src` pre-encode admission gate synchronized with
                 // live `RelayClampGovernor` clamp/lift transitions BEFORE recovery IDR arming.
                 encoder.set_pre_encode_min_interval_ns(
-                    wan_hooks.live_pre_encode_min_interval_ns(fps, active_fps),
+                    wan_hooks.live_pre_encode_min_interval_ns(fps, *active_fps),
                 );
             }
             let stress_idr = wan_hooks.stress_keyframe();
@@ -1420,15 +1513,16 @@ pub(super) fn run_pinned_blocking_encoder(
                     &mut adaptive,
                     wan_hooks.clamp.is_relayed(),
                 );
-                if fps > 60 {
-                    active_fps = adaptive.ceiling();
-                }
                 recovery = apply_action(
                     action,
                     &mut encoder,
                     &mut idle_detector,
                     recent_encoded_sum,
-                    active_fps,
+                    &mut desired_abr_kbps,
+                    &mut last_vaapi_reconfig_us,
+                    &mut active_fps,
+                    adaptive.ceiling(),
+                    enc_start_us,
                 );
             }
             let mut emitted_refine = false;
@@ -1559,9 +1653,14 @@ pub(super) fn run_pinned_blocking_encoder(
             // Static refinement P-frames are excluded from `recent_encoded_sum` so VA-API VBR
             // ceiling checks never see a phantom spike and trigger a spurious upward-probe IDR.
             if let Some(Ok(ref ef)) = encode_attempt {
+                last_active_frame_us = Some(now_us);
                 let wire_bytes = ef.hvcc_payload.len();
                 if emitted_refine {
-                    static_refiner.on_refine_encoded(wire_bytes, now_us);
+                    static_refiner.on_refine_encoded_for_kbps(
+                        wire_bytes,
+                        now_us,
+                        wan_hooks.effective_kbps(encoder.current_bitrate_kbps()),
+                    );
                 } else {
                     recent_encoded_bytes.push_back((now_us, wire_bytes));
                     recent_encoded_sum = recent_encoded_sum.saturating_add(wire_bytes);
@@ -1580,7 +1679,9 @@ pub(super) fn run_pinned_blocking_encoder(
                 }
             }
             if poll_after {
-                let is_idle = is_pipewire && encode_attempt.is_none();
+                let is_idle = is_pipewire
+                    && encode_attempt.is_none()
+                    && is_paced_capture_idle(now_us, last_active_frame_us, active_fps);
                 action = poll_abr_and_publish(
                     &abr,
                     now_us,
@@ -1589,15 +1690,16 @@ pub(super) fn run_pinned_blocking_encoder(
                     &mut adaptive,
                     wan_hooks.clamp.is_relayed(),
                 );
-                if fps > 60 {
-                    active_fps = adaptive.ceiling();
-                }
                 apply_action(
                     action,
                     &mut encoder,
                     &mut idle_detector,
                     recent_encoded_sum,
-                    active_fps,
+                    &mut desired_abr_kbps,
+                    &mut last_vaapi_reconfig_us,
+                    &mut active_fps,
+                    adaptive.ceiling(),
+                    now_us,
                 );
             } else if recovery
                 && !matches!(&encode_attempt, Some(Ok(ef)) if ef.is_keyframe)
@@ -1693,7 +1795,9 @@ pub(super) fn run_pinned_blocking_encoder(
                             static_refiner.cancel();
                             recent_encoded_bytes.clear();
                             recent_encoded_sum = 0;
+                            last_vaapi_reconfig_us = 0;
                             last_tick_idle = false;
+                            last_active_frame_us = None;
                             prev_pw_capture_seq = 0;
                         }
                     }
@@ -1704,7 +1808,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     loop_start,
                     wan_hooks.base_period(frame_period(active_fps)),
                     &wan_hooks.clamp,
-                    if fps == 60 {
+                    if fps == 60 && active_fps == fps {
                         MIN_INPUT_WAKE_INTERVAL
                     } else {
                         frame_period(active_fps)
@@ -1834,7 +1938,7 @@ mod tests {
         let mut tick = 0;
         let stop = AtomicBool::new(false);
         assert!(super::send_with_pressure(&tx, 2, &stop, || {
-            assert!(tick < 25);
+            assert!(tick < 50);
             if gate.sample(start + Duration::from_millis(tick), 64 * 1024) {
                 assert_eq!(rx.try_recv().unwrap(), 1);
             }
@@ -1853,7 +1957,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn raw_pressure_requires_sustained_backlog_and_lifts_on_drain() {
-        for capacity in [48usize, 128, 512] {
+        for capacity in [128usize, 256, 512] {
             let mut gate = super::RawPressure::default();
             let start = Instant::now();
             let mut sample = |ms, kib| {
@@ -1863,18 +1967,22 @@ mod tests {
                 )
             };
             assert!(!sample(0, 0));
-            assert!(!sample(5, 30));
-            assert!(!sample(13, 0));
-            assert!(!sample(20, 12));
-            assert!(!sample(35, 20));
-            assert!(!sample(36, 20)); // long observation gap
-            assert!(!sample(40, 20));
-            assert!(!sample(44, 20));
-            assert!(!sample(48, 20));
-            assert!(sample(51, 20));
-            assert!(sample(52, 5));
-            assert!(!sample(55, 2));
-            assert!(!sample(60, 40));
+            // Normal 15-35 Mbps WAN P-frames (< 64 KiB) never false-trigger pressure.
+            for ms in (5..=65).step_by(5) {
+                assert!(!sample(ms, 48));
+            }
+            assert!(!sample(70, 0));
+            // A long observation gap (> 9 ms) resets the sustained-backlog timer.
+            assert!(!sample(85, 64));
+            for ms in [90, 95, 100, 105, 110, 115, 120] {
+                assert!(!sample(ms, 64));
+            }
+            // Sustained >= 64 KiB for >= 40 ms engages pressure.
+            assert!(sample(125, 64));
+            assert!(sample(130, 10));
+            // Draining to <= 2 KiB lifts pressure immediately.
+            assert!(!sample(135, 2));
+            assert!(!sample(140, 80));
         }
     }
 
@@ -2170,6 +2278,41 @@ mod tests {
     }
 
     #[test]
+    fn vaapi_vbr_downward_small_cuts_coalesce_within_250ms_unless_steep_or_hard_bound() {
+        use super::should_reconfigure_vaapi_vbr_bitrate_with_cooldown as reconfig;
+        // Small (< 20%) downward trim within 250 ms coalesces to avoid back-to-back IDR storms.
+        assert!(!reconfig(20_000, 17_000, 20_000, 12_000, 100_000));
+        assert!(!reconfig(20_000, 16_001, 20_000, 12_000, 249_999));
+        // Once 250 ms elapses, the small downward cut applies cleanly.
+        assert!(reconfig(20_000, 17_000, 20_000, 12_000, 250_000));
+        // Steep (>= 20%) cuts always apply immediately, even inside 250 ms.
+        assert!(reconfig(20_000, 16_000, 20_000, 12_000, 50_000));
+        assert!(reconfig(20_000, 12_000, 20_000, 12_000, 10_000));
+        // Hitting hard floor (750 kbps) or relay ceiling (1_500 kbps) always applies immediately.
+        assert!(reconfig(900, 750, 20_000, 500, 20_000));
+        assert!(reconfig(1_800, 1_500, 20_000, 1_000, 20_000));
+    }
+
+    #[test]
+    fn near_3g_60hz_step_down_paces_cleanly_while_healthy_60hz_stays_unclamped() {
+        let clamp = Arc::new(super::RelayClampGovernor::default());
+        let stress = super::StressController::new_shared();
+        let hooks = super::EncoderWanHooks::new(clamp, stress);
+
+        // Healthy 60 Hz direct link stays unclamped pass-through.
+        assert_eq!(super::resolve_active_fps(60, 60, 12_000), 60);
+        assert_eq!(super::resolve_active_fps(60, 30, 3_500), 60);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60, 60), 0);
+
+        // Near-3G (< 1_800 kbps or 20 fps rung) steps down cleanly on 60 Hz direct links too.
+        assert_eq!(super::resolve_active_fps(60, 30, 1_500), 30);
+        assert_eq!(super::resolve_active_fps(60, 20, 1_000), 20);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60, 30), 33_333_333);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(60, 20), 50_000_000);
+        assert_eq!(hooks.live_pre_encode_min_interval_ns(120, 20), 50_000_000);
+    }
+
+    #[test]
     fn prebuilt_drop_order_encoder_before_session() {
         struct DropTag(&'static str, Arc<Mutex<Vec<&'static str>>>);
         impl Drop for DropTag {
@@ -2269,5 +2412,90 @@ mod tests {
         // Fresh capturer without prestart starts from baseline 0.
         assert_eq!(super::overwrite_delta(0, 0), 0);
         assert_eq!(super::overwrite_delta(3, 0), 3);
+    }
+
+    #[test]
+    fn paced_20fps_capture_does_not_mark_idle_or_suppress_silence_cut() {
+        use plugged_in_media::LiveVideoAbr;
+
+        // Threshold boundaries: 100 ms at 120/60/30 fps, 125 ms at 20 fps, true when None.
+        assert!(super::is_paced_capture_idle(50_000, None, 60));
+        for fps in [120u32, 60, 30] {
+            assert!(!super::is_paced_capture_idle(199_999, Some(100_000), fps));
+            assert!(super::is_paced_capture_idle(200_000, Some(100_000), fps));
+        }
+        assert!(!super::is_paced_capture_idle(224_999, Some(100_000), 20));
+        assert!(super::is_paced_capture_idle(225_000, Some(100_000), 20));
+
+        // Simulate continuous 20 fps capture (50 ms frame intervals) polled with 20 ms timeouts.
+        // Phase 1: Establish clean 20 ms RTT baseline with feedback arriving on each frame.
+        let mut abr = LiveVideoAbr::new(1, 10_000, 750, 35_000);
+        let active_fps = 20u32;
+        let frame_interval_us = 50_000u64;
+        let poll_timeout_us = 20_000u64;
+        let mut now_us = 1_000_000u64;
+        let mut next_frame_us = now_us;
+        let mut last_active_frame_us: Option<u64> = None;
+        let mut ack_seq = 0u32;
+        let mut frame_id = 0u32;
+
+        while now_us < 1_500_000 {
+            let produced = now_us >= next_frame_us;
+            if produced {
+                last_active_frame_us = Some(now_us);
+                next_frame_us += frame_interval_us;
+                frame_id += 1;
+                abr.note_frame_sent(now_us);
+                ack_seq += 1;
+                abr.on_video_ack(now_us, 1, ack_seq, frame_id, 0, 0, false, now_us - 20_000, 0);
+            }
+            let is_idle =
+                !produced && super::is_paced_capture_idle(now_us, last_active_frame_us, active_fps);
+            assert!(
+                !is_idle,
+                "active 20 fps capture must not be marked idle at {now_us} us"
+            );
+            let _ = abr.poll_action(now_us, is_idle);
+            now_us = next_frame_us.min(now_us + poll_timeout_us);
+        }
+
+        let pre_blackout_kbps = abr.current_kbps();
+        assert!(pre_blackout_kbps >= 10_000);
+
+        // Phase 2: Feedback disappears (blackout) while 20 fps frames continue every 50 ms
+        // with 20 ms recv_timeout polls in between. Without `is_paced_capture_idle`, every 20 ms
+        // timeout would toggle `is_idle = true` and re-arm the 250 ms resume grace on the next
+        // frame, suppressing silence cuts indefinitely.
+        let blackout_start = now_us;
+        let mut saw_silence_drain = false;
+        while now_us < blackout_start + 500_000 {
+            let produced = now_us >= next_frame_us;
+            if produced {
+                last_active_frame_us = Some(now_us);
+                next_frame_us += frame_interval_us;
+                abr.note_frame_sent(now_us);
+            }
+            let is_idle =
+                !produced && super::is_paced_capture_idle(now_us, last_active_frame_us, active_fps);
+            assert!(
+                !is_idle,
+                "20 ms timeout between 20 fps frames must stay non-idle (now={now_us}, last={last_active_frame_us:?})"
+            );
+            let act = abr.poll_action(now_us, is_idle);
+            if act.drain_pause_ms.is_some() {
+                saw_silence_drain = true;
+            }
+            now_us = next_frame_us.min(now_us + poll_timeout_us);
+        }
+
+        assert!(
+            saw_silence_drain,
+            "LiveVideoAbr must fire a silence cliff cut during blackout at 20 fps"
+        );
+        assert!(
+            abr.current_kbps() <= pre_blackout_kbps / 2,
+            "blackout at 20 fps must cut bitrate sharply (got {} vs pre-blackout {pre_blackout_kbps})",
+            abr.current_kbps()
+        );
     }
 }
