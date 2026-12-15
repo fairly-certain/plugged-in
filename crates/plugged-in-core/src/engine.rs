@@ -601,6 +601,8 @@ impl Engine {
             (None, None)
         };
 
+        #[cfg(target_os = "linux")]
+        let capture_commands = cmd_tx.downgrade();
         let snap_task = snapshot.clone();
         let task = tokio::spawn(async move {
             #[cfg(target_os = "macos")]
@@ -695,24 +697,45 @@ impl Engine {
                     let ctrl_thread = cap_ctrl.clone();
                     let edge = cfg.trigger_edge;
                     let host_cap = host.clone();
+                    // Aborting the supervisor (including Engine::drop) must disarm the
+                    // portal barrier even if the normal shutdown path never runs.
+                    struct ShutdownCapture(Arc<LinuxCaptureControl>);
+                    impl Drop for ShutdownCapture {
+                        fn drop(&mut self) {
+                            self.0.request_shutdown();
+                        }
+                    }
+                    let shutdown = ShutdownCapture(cap_ctrl.clone());
+                    let stop_sender = move || {
+                        if let Some(tx) = capture_commands.upgrade() {
+                            let _ = tx.send(EngineCommand::Shutdown);
+                        }
+                    };
+                    let on_exit = stop_sender.clone();
                     let cap_thread = std::thread::Builder::new()
                         .name("plugged-in-core-linux-eis".into())
                         .spawn(move || {
-                            let rt = tokio::runtime::Builder::new_current_thread()
+                            let result = tokio::runtime::Builder::new_current_thread()
                                 .enable_all()
                                 .build()
-                                .expect("current_thread rt");
-                            if let Err(e) = rt.block_on(run_wayland_capture(prod, ctrl_thread, edge))
-                            {
-                                host_cap.on_log(&format!("  [linux-capture] ended: {e}"));
+                                .map_err(|e| e.to_string())
+                                .and_then(|rt| {
+                                    rt.block_on(run_wayland_capture(prod, ctrl_thread.clone(), edge))
+                                        .map_err(|e| e.to_string())
+                                });
+                            if !ctrl_thread.is_shutdown() {
+                                let reason = result.err().unwrap_or_else(|| "input stream closed".into());
+                                host_cap.on_log(&format!("  [linux-capture] ended: {reason}"));
+                                on_exit();
                             }
                         });
+                    if let Err(e) = &cap_thread {
+                        host.on_log(&format!("  [linux-capture] failed to start: {e}"));
+                        stop_sender();
+                    }
                     let ctrl_set = cap_ctrl.clone();
                     let ctrl_conn = cap_ctrl.clone();
                     let ctrl_read = cap_ctrl.clone();
-                    let linux_epoch = Arc::new(AtomicU32::new(0));
-                    let le_next = linux_epoch.clone();
-                    let le_read = linux_epoch.clone();
                     let cbs = CaptureCallbacks {
                         set_peer_connected: &move |connected| {
                             if !connected {
@@ -727,12 +750,10 @@ impl Engine {
                             }
                         },
                         set_remote_dims: Arc::new(|_w, _h| {}),
-                        next_epoch: &move || {
-                            le_next.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1)
-                        },
+                        next_epoch: &|| cap_ctrl.next_epoch(),
                         read_state: &move || CaptureStateSample {
-                            streaming: ctrl_read.streaming_remote.load(Ordering::Relaxed),
-                            focus_epoch: le_read.load(Ordering::Acquire),
+                            streaming: ctrl_read.streaming_remote.load(Ordering::Acquire),
+                            focus_epoch: ctrl_read.focus_epoch(),
                             edge_bits: ctrl_read.edge_crossed_norm_bits.load(Ordering::Relaxed),
                             ..CaptureStateSample::default()
                         },
@@ -750,7 +771,7 @@ impl Engine {
                         &cbs,
                     )
                     .await;
-                    cap_ctrl.request_shutdown();
+                    drop(shutdown);
                     if let Ok(join_h) = cap_thread {
                         let _ = tokio::task::spawn_blocking(move || {
                             let _ = join_h.join();

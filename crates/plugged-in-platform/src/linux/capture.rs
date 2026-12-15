@@ -1,16 +1,16 @@
 //! Native Linux Wayland input capture using `xdg-desktop-portal` (`ashpd::desktop::input_capture`)
-//! and pure-Rust `libei` (`reis`), with rotated `restore_token` persistence and automatic
+//! and pure-Rust `libei` (`reis`), with automatic
 //! `ZonesChanged` barrier re-registration.
 
+use ashpd::desktop::Session;
 use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use ashpd::desktop::input_capture::{
     Barrier, BarrierPosition, Capabilities, CreateSessionOptions, DisableOptions, EnableOptions,
-    GetZonesOptions, InputCapture, ReleaseOptions, SetPointerBarriersOptions, Zones,
+    GetZonesOptions, InputCapture, ReleaseOptions, SetPointerBarriersOptions,
 };
 use futures_util::StreamExt;
 use plugged_in_protocol::{Edge, InputEvent, InputKind, MouseAccumulator};
@@ -27,6 +27,7 @@ use crate::traits::PlatformError;
 pub struct LinuxCaptureControl {
     pub streaming_remote: AtomicBool,
     pub edge_crossed_norm_bits: AtomicU64,
+    epoch: AtomicU32,
     shutdown: AtomicBool,
     on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     release_notify: Notify,
@@ -37,10 +38,26 @@ impl LinuxCaptureControl {
         Arc::new(Self {
             streaming_remote: AtomicBool::new(false),
             edge_crossed_norm_bits: AtomicU64::new(0),
+            epoch: AtomicU32::new(0),
             shutdown: AtomicBool::new(false),
             on_wake,
             release_notify: Notify::new(),
         })
+    }
+
+    /// Both portal crossings and explicit switches use the same generation.
+    pub fn next_epoch(&self) -> u32 {
+        let previous = self
+            .epoch
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.wrapping_add(1).max(1))
+            })
+            .expect("epoch update always succeeds");
+        previous.wrapping_add(1).max(1)
+    }
+
+    pub fn focus_epoch(&self) -> u32 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -71,65 +88,80 @@ impl LinuxCaptureControl {
     }
 }
 
-/// Computes the portal `Barrier` along `edge` for the bounding box of `zones`.
-fn compute_edge_barrier(zones: &Zones, edge: Edge) -> Option<(Barrier, f64, f64)> {
-    let regions = zones.regions();
-    if regions.is_empty() {
-        return None;
+// The portal uses inclusive endpoints along an edge. A right/bottom barrier
+// lies just outside the last pixel. Never span a gap between monitors.
+fn edge_barriers(rects: &[(i32, i32, i32, i32)], edge: Edge) -> Option<(Vec<Barrier>, f64, f64)> {
+    let min_x = rects.iter().map(|r| r.0).min()?;
+    let min_y = rects.iter().map(|r| r.1).min()?;
+    let max_x = rects.iter().map(|r| r.2).max()?;
+    let max_y = rects.iter().map(|r| r.3).max()?;
+    let mut barriers = Vec::new();
+    for &(x, y, right, bottom) in rects {
+        if right <= x || bottom <= y {
+            return None;
+        }
+        let pos = match edge {
+            Edge::Left if x == min_x => BarrierPosition::new(x, y, x, bottom - 1),
+            Edge::Right if right == max_x => BarrierPosition::new(right, y, right, bottom - 1),
+            Edge::Top if y == min_y => BarrierPosition::new(x, y, right - 1, y),
+            Edge::Bottom if bottom == max_y => BarrierPosition::new(x, bottom, right - 1, bottom),
+            _ => continue,
+        };
+        let id = NonZeroU32::new((barriers.len() + 1) as u32)?;
+        barriers.push(Barrier::new(id, pos));
     }
-    let min_x = regions.iter().map(|r| r.x_offset()).min().unwrap_or(0);
-    let min_y = regions.iter().map(|r| r.y_offset()).min().unwrap_or(0);
-    let max_x = regions
-        .iter()
-        .map(|r| r.x_offset() + r.width() as i32)
-        .max()
-        .unwrap_or(1920);
-    let max_y = regions
-        .iter()
-        .map(|r| r.y_offset() + r.height() as i32)
-        .max()
-        .unwrap_or(1080);
-
-    let id = NonZeroU32::new(1)?;
-    let (pos, edge_start, edge_len) = match edge {
-        Edge::Left => (
-            BarrierPosition::new(min_x, min_y, min_x, max_y),
-            min_y as f64,
-            (max_y - min_y).max(1) as f64,
-        ),
-        Edge::Right => (
-            BarrierPosition::new(max_x, min_y, max_x, max_y),
-            min_y as f64,
-            (max_y - min_y).max(1) as f64,
-        ),
-        Edge::Top => (
-            BarrierPosition::new(min_x, min_y, max_x, min_y),
-            min_x as f64,
-            (max_x - min_x).max(1) as f64,
-        ),
-        Edge::Bottom => (
-            BarrierPosition::new(min_x, max_y, max_x, max_y),
-            min_x as f64,
-            (max_x - min_x).max(1) as f64,
-        ),
+    let (start, end) = match edge {
+        Edge::Left | Edge::Right => (min_y, max_y),
+        Edge::Top | Edge::Bottom => (min_x, max_x),
     };
-    Some((Barrier::new(id, pos), edge_start, edge_len))
+    Some((
+        barriers,
+        f64::from(start),
+        f64::from(end) - f64::from(start),
+    ))
 }
 
-fn token_path() -> PathBuf {
-    if let Ok(state) = std::env::var("XDG_STATE_HOME") {
-        PathBuf::from(state)
-            .join("plugged-in")
-            .join("portal_tokens.txt")
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("plugged-in")
-            .join("portal_tokens.txt")
-    } else {
-        PathBuf::from("/tmp/plugged-in-portal-token.txt")
+async fn register_edge(
+    portal: &InputCapture,
+    session: &Session<InputCapture>,
+    edge: Edge,
+) -> Result<(f64, f64), PlatformError> {
+    let zones = portal
+        .zones(session, GetZonesOptions::default())
+        .await
+        .and_then(|r| r.response())
+        .map_err(|e| PlatformError::Unavailable(format!("InputCapture zones: {e}")))?;
+    let rects: Vec<_> = zones
+        .regions()
+        .iter()
+        .map(|region| {
+            let (x, y) = (region.x_offset(), region.y_offset());
+            (
+                x,
+                y,
+                x.saturating_add_unsigned(region.width()),
+                y.saturating_add_unsigned(region.height()),
+            )
+        })
+        .collect();
+    let (barriers, start, len) = edge_barriers(&rects, edge)
+        .ok_or_else(|| PlatformError::Unavailable("invalid display zones".into()))?;
+    let response = portal
+        .set_pointer_barriers(
+            session,
+            &barriers,
+            zones.zone_set(),
+            SetPointerBarriersOptions::default(),
+        )
+        .await
+        .and_then(|r| r.response())
+        .map_err(|e| PlatformError::Unavailable(format!("set pointer barriers: {e}")))?;
+    if !response.failed_barriers().is_empty() {
+        return Err(PlatformError::Unavailable(
+            "the compositor rejected the selected screen edge".into(),
+        ));
     }
+    Ok((start, len))
 }
 
 /// Runs the Wayland `InputCapture` + `reis` (`libei`) capture loop asynchronously,
@@ -148,31 +180,11 @@ pub async fn run_wayland_capture(
 
     let opts = CreateSessionOptions::default()
         .set_capabilities(Capabilities::KEYBOARD | Capabilities::POINTER);
-    let (session, _caps) = portal
-        .create_session(None, opts)
-        .await
-        .map_err(|e| PlatformError::PermissionDenied(format!("InputCapture create_session: {e}")))?;
+    let (session, _caps) = portal.create_session(None, opts).await.map_err(|e| {
+        PlatformError::PermissionDenied(format!("InputCapture create_session: {e}"))
+    })?;
 
-    let zones = portal
-        .zones(&session, GetZonesOptions::default())
-        .await
-        .map_err(|e| PlatformError::Unavailable(format!("InputCapture zones: {e}")))?
-        .response()
-        .map_err(|e| PlatformError::Unavailable(format!("InputCapture zones response: {e}")))?;
-
-    let (barrier, mut edge_start, mut edge_len) = compute_edge_barrier(&zones, edge)
-        .ok_or_else(|| PlatformError::Unavailable("portal returned empty display zones".into()))?;
-
-    let _ = portal
-        .set_pointer_barriers(
-            &session,
-            &[barrier],
-            zones.zone_set(),
-            SetPointerBarriersOptions::default(),
-        )
-        .await
-        .map_err(|e| PlatformError::Unavailable(format!("set_pointer_barriers: {e}")))?;
-
+    let (mut edge_start, mut edge_len) = register_edge(&portal, &session, edge).await?;
     let eis_fd = portal
         .connect_to_eis(&session, Default::default())
         .await
@@ -182,18 +194,10 @@ pub async fn run_wayland_capture(
     unix_stream.set_nonblocking(true)?;
     let ei_ctx = ei::Context::new(unix_stream)
         .map_err(|e| PlatformError::Unavailable(format!("reis ei::Context::new: {e}")))?;
-    let (_conn, mut ei_stream) = ei_ctx
+    let (connection, mut ei_stream) = ei_ctx
         .handshake_tokio("plugged-in", ei::handshake::ContextType::Receiver)
         .await
         .map_err(|e| PlatformError::Unavailable(format!("reis handshake_tokio: {e}")))?;
-
-    portal
-        .enable(&session, EnableOptions::default())
-        .await
-        .map_err(|e| PlatformError::Unavailable(format!("InputCapture enable: {e}")))?;
-
-    // Persist a marker so operators know where portal state lives (v2 restore tokens use this path).
-    let _ = token_path();
 
     let mut activated_stream = portal
         .receive_activated()
@@ -208,11 +212,17 @@ pub async fn run_wayland_capture(
         .await
         .map_err(|e| PlatformError::Unavailable(format!("receive_zones_changed: {e}")))?;
 
+    portal
+        .enable(&session, EnableOptions::default())
+        .await
+        .map_err(|e| PlatformError::Unavailable(format!("InputCapture enable: {e}")))?;
+
     let mut seq = 0u64;
     let mut mouse_acc = MouseAccumulator::new();
     let mut rem_x = 0.0f64;
     let mut rem_y = 0.0f64;
     let mut active_id: Option<u32> = None;
+    let mut release_position = None;
     let mut mods_held: u8 = 0; // bit0=ctrl, bit1=alt, bit2=shift
 
     let push_ev = |prod: &mut Producer<InputEvent>,
@@ -224,7 +234,15 @@ pub async fn run_wayland_capture(
                    val_b: i32| {
         *seq = seq.wrapping_add(1);
         let ts_us = now_monotonic_us();
-        let _ = prod.push(InputEvent::new(*seq, ts_us, kind, code, val_a, val_b));
+        let _ = prod.push(InputEvent::new_in_epoch(
+            *seq,
+            ts_us,
+            ctrl.focus_epoch(),
+            kind,
+            code,
+            val_a,
+            val_b,
+        ));
         ctrl.wake();
     };
 
@@ -238,7 +256,7 @@ pub async fn run_wayland_capture(
                     let _ = portal
                         .release(
                             &session,
-                            ReleaseOptions::default().set_activation_id(Some(id)),
+                            ReleaseOptions::default().set_activation_id(Some(id)).set_cursor_position(release_position),
                         )
                         .await;
                 }
@@ -251,6 +269,15 @@ pub async fn run_wayland_capture(
                 rem_x = 0.0;
                 rem_y = 0.0;
                 active_id = act.activation_id();
+                release_position = act.cursor_position().map(|(x,y)| {
+                    let (x,y) = (f64::from(x),f64::from(y));
+                    match edge {
+                        Edge::Left => (x+2.0,y),
+                        Edge::Right => (x-2.0,y),
+                        Edge::Top => (x,y+2.0),
+                        Edge::Bottom => (x,y-2.0),
+                    }
+                });
                 if let Some((cx, cy)) = act.cursor_position() {
                     let pos = match edge {
                         Edge::Left | Edge::Right => cy as f64,
@@ -259,7 +286,12 @@ pub async fn run_wayland_capture(
                     let norm = ((pos - edge_start) / edge_len).clamp(0.0, 1.0);
                     control.edge_crossed_norm_bits.store(norm.to_bits(), Ordering::SeqCst);
                 }
-                control.streaming_remote.store(true, Ordering::SeqCst);
+                mods_held = 0;
+                let norm = f64::from_bits(control.edge_crossed_norm_bits.load(Ordering::Acquire));
+                control.next_epoch();
+                push_ev(&mut producer, &mut seq, &control, InputKind::FocusEnter, 0,
+                        (norm * 1_000_000.0) as i32, 0);
+                control.streaming_remote.store(true, Ordering::Release);
                 control.wake();
             }
             Some(_deact) = deactivated_stream.next() => {
@@ -268,34 +300,18 @@ pub async fn run_wayland_capture(
                 push_ev(&mut producer, &mut seq, &control, InputKind::ReleaseAll, 0, 0, 0);
             }
             Some(_zc) = zones_changed_stream.next() => {
-                if let Ok(req) = portal.zones(&session, GetZonesOptions::default()).await
-                    && let Ok(new_zones) = req.response()
-                    && let Some((new_b, ns, nl)) = compute_edge_barrier(&new_zones, edge)
-                {
-                    edge_start = ns;
-                    edge_len = nl;
-                    let _ = portal
-                        .set_pointer_barriers(
-                            &session,
-                            &[new_b],
-                            new_zones.zone_set(),
-                            SetPointerBarriersOptions::default(),
-                        )
-                        .await;
-                }
+                portal.disable(&session, DisableOptions::default()).await
+                    .map_err(|e| PlatformError::Unavailable(format!("disable capture: {e}")))?;
+                (edge_start, edge_len) = register_edge(&portal, &session, edge).await?;
+                portal.enable(&session, EnableOptions::default()).await
+                    .map_err(|e| PlatformError::Unavailable(format!("enable capture: {e}")))?;
             }
-            Some(ei_res) = ei_stream.next() => {
-                let Ok(ev) = ei_res else {
-                    break;
-                };
+            ei_res = ei_stream.next() => {
+                let Some(event) = ei_res else { break; };
+                let ev = event.map_err(|e| PlatformError::Unavailable(format!("input stream: {e}")))?;
                 match ev {
                     EiEvent::SeatAdded(seat_added) => {
-                        seat_added.seat.bind_capabilities(
-                            DeviceCapability::Pointer
-                                | DeviceCapability::Keyboard
-                                | DeviceCapability::Button
-                                | DeviceCapability::Scroll,
-                        );
+                        bind_input(&connection, &seat_added.seat)?;
                     }
                     EiEvent::PointerMotion(m) => {
                         // Preserve fractional sub-pixel remainder so slow glides (<0.5px/tick)
@@ -331,7 +347,7 @@ pub async fn run_wayland_capture(
                                 let _ = portal
                                     .release(
                                         &session,
-                                        ReleaseOptions::default().set_activation_id(active_id.take()),
+                                        ReleaseOptions::default().set_activation_id(active_id.take()).set_cursor_position(release_position),
                                     )
                                     .await;
                                 continue;
@@ -365,6 +381,120 @@ pub async fn run_wayland_capture(
         }
     }
 
+    control.request_release();
     let _ = portal.disable(&session, DisableOptions::default()).await;
     Ok(())
+}
+
+// reis queues the bind. Its Tokio stream only reads, so waiting for DeviceAdded
+// without flushing can leave an active portal grab with no input devices.
+fn bind_input(
+    connection: &reis::event::Connection,
+    seat: &reis::event::Seat,
+) -> Result<(), PlatformError> {
+    seat.bind_capabilities(
+        DeviceCapability::Pointer
+            | DeviceCapability::Keyboard
+            | DeviceCapability::Button
+            | DeviceCapability::Scroll,
+    );
+    connection
+        .flush()
+        .map_err(|e| PlatformError::Unavailable(format!("flush EIS input binding: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reis::{
+        PendingRequestResult, eis,
+        handshake::EisHandshaker,
+        request::{EisRequest, EisRequestConverter},
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn edges_end_on_the_last_pixel_and_skip_monitor_gaps() {
+        let rects = [(-100, 0, 100, 80), (-100, 120, 0, 200)];
+        let positions = |edge| {
+            edge_barriers(&rects, edge)
+                .unwrap()
+                .0
+                .iter()
+                .map(|b| <(i32, i32, i32, i32)>::from(b.position()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            positions(Edge::Left),
+            [(-100, 0, -100, 79), (-100, 120, -100, 199)]
+        );
+        assert_eq!(positions(Edge::Right), [(100, 0, 100, 79)]);
+        assert_eq!(positions(Edge::Top), [(-100, 0, 99, 0)]);
+        assert_eq!(positions(Edge::Bottom), [(-100, 200, -1, 200)]);
+    }
+
+    #[test]
+    fn repeat_crossings_never_reuse_the_returned_epoch() {
+        let control = LinuxCaptureControl::new(None);
+        assert_eq!(control.next_epoch(), 1);
+        control.request_release();
+        assert_eq!(control.next_epoch(), 2);
+        assert_eq!(control.focus_epoch(), 2);
+    }
+
+    #[tokio::test]
+    async fn seat_binding_reaches_the_compositor_without_another_event() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let server = eis::Context::new(server).unwrap();
+        let client = ei::Context::new(client).unwrap();
+        let capabilities = DeviceCapability::Pointer
+            | DeviceCapability::Keyboard
+            | DeviceCapability::Button
+            | DeviceCapability::Scroll;
+        let compositor = async {
+            let mut handshake = EisHandshaker::new(&server, 1);
+            let mut converter = None;
+            loop {
+                server.read().unwrap();
+                while let Some(pending) = server.pending_request() {
+                    let PendingRequestResult::Request(request) = pending else {
+                        panic!("invalid EIS request")
+                    };
+                    if let Some(api) = &mut converter {
+                        EisRequestConverter::handle_request(api, request).unwrap();
+                        while let Some(event) = api.next_request() {
+                            if let EisRequest::Bind(bind) = event {
+                                assert_eq!(bind.capabilities, capabilities);
+                                return;
+                            }
+                        }
+                    } else if let Some(reply) = handshake.handle_request(request).unwrap() {
+                        let api = EisRequestConverter::new(&server, reply, 1);
+                        let _seat = api.handle().add_seat(Some("test"), capabilities);
+                        converter = Some(api);
+                    }
+                }
+                server.flush().unwrap();
+                tokio::task::yield_now().await;
+            }
+        };
+        let capture = async {
+            let (connection, mut events) = client
+                .handshake_tokio("test", ei::handshake::ContextType::Receiver)
+                .await
+                .unwrap();
+            while let Some(event) = events.next().await {
+                if let EiEvent::SeatAdded(added) = event.unwrap() {
+                    bind_input(&connection, &added.seat).unwrap();
+                    return;
+                }
+            }
+            panic!("expected an EIS seat");
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(compositor, capture)
+        })
+        .await
+        .expect("seat bind was never flushed");
+    }
 }
