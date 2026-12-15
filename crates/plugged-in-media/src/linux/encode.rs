@@ -54,9 +54,19 @@ const ENCODED_BACKLOG: usize = 2;
 /// GStreamer 1.x `GstPadProbeReturn::GST_PAD_PROBE_DROP` (`0`), dropping a raw buffer
 /// upstream before `vapostproc` + `vah265enc` without disturbing the HEVC reference chain.
 const GST_PAD_PROBE_DROP: c_int = 0;
-/// Scheduling slack (1 ms) matching `RelayClampGovernor` so 60 Hz compositor phase jitter
-/// landing slightly ahead of a 33.3 ms relay slot does not halve throughput to 20 fps.
-const PRE_ENCODE_PACING_SLACK_NS: u64 = 1_000_000;
+/// Scheduling slack for the pre-encode pacing gate.
+///
+/// At 60/30/20 fps pacing (`min_interval_ns >= 15 ms`), allow `2.5 ms` slack so normal
+/// Mutter/PipeWire frame jitter (e.g. a `14.5 ms` interval following a `19 ms` frame) never
+/// halves 60 Hz cadence to 33.3 ms. At high-refresh ceilings (`< 15 ms`, e.g. 120 fps =
+/// `8.33 ms`), keep `1.0 ms` slack so double-triggers (`< 7.33 ms`) are still rejected.
+fn pre_encode_pacing_slack_ns(min_interval_ns: u64) -> u64 {
+    if min_interval_ns >= 15_000_000 {
+        2_500_000
+    } else {
+        1_000_000
+    }
+}
 
 /// Lock-free pre-encode admission gate applied on `pipewiresrc`'s `src` pad before
 /// `vapostproc ! vah265enc`.
@@ -127,7 +137,7 @@ impl PreEncodeAdmissionGate {
                 .store(now_ns.saturating_add(min_interval_ns), Ordering::Release);
             return true;
         }
-        let slack_ns = PRE_ENCODE_PACING_SLACK_NS.min(min_interval_ns / 8);
+        let slack_ns = pre_encode_pacing_slack_ns(min_interval_ns).min(min_interval_ns / 4);
         let next = self.next_admit_ns.load(Ordering::Acquire);
         if next != 0 && now_ns.saturating_add(slack_ns) < next {
             self.dropped_count.fetch_add(1, Ordering::Relaxed);
@@ -267,7 +277,8 @@ impl RawQueue {
                 // If this is an early image, allow a fresh 59.94/119.88 Hz
                 // tick to supersede it. On-time images pass immediately.
                 if now < cap {
-                    deadline = deadline.max(cap.saturating_add(PRE_ENCODE_PACING_SLACK_NS / 1_000));
+                    deadline =
+                        deadline.max(cap.saturating_add(pre_encode_pacing_slack_ns(interval) / 1_000));
                 }
             }
             // Under active pacing/pressure, a fresher buffer already queued supersedes this
@@ -311,6 +322,21 @@ impl RawQueue {
 fn vaapi_cpb_size_kb(bitrate_kbps: u32) -> u32 {
     let max_bitrate_kbps = bitrate_kbps.saturating_mul(100).div_ceil(90);
     max_bitrate_kbps.div_ceil(2).saturating_add(1)
+}
+
+/// Decide whether `vah265enc`'s `cpb-size` property must be updated alongside a `bitrate` change.
+///
+/// - Always returns `true` on upward changes (`desired_cpb_kb > current_cpb_kb`) so `cpb-size` is
+///   raised before `bitrate` and VA-API's `cpb >= max_bitrate / 2` floor is never violated.
+/// - Returns `true` on major downward cuts (`>= 33%`, `desired * 3 <= current * 2`) so real
+///   congestion drops tighten VBV immediately.
+/// - Returns `false` for minor downward ripples (`< 33%`), avoiding a redundant second
+///   `g_object_set_property` reconfiguration stall on small WAN ABR adjustments.
+fn should_update_vaapi_cpb(current_cpb_kb: u32, desired_cpb_kb: u32) -> bool {
+    if desired_cpb_kb > current_cpb_kb {
+        return true;
+    }
+    u64::from(desired_cpb_kb) * 3 <= u64::from(current_cpb_kb) * 2
 }
 
 struct PipeWireIngressState {
@@ -579,6 +605,7 @@ pub struct LinuxVaapiHevcEncoder {
     height: u32,
     fps: u32,
     bitrate_kbps: u32,
+    last_cpb_kb: u32,
     pending_reconfig: bool,
     hw_accelerated: bool,
 }
@@ -694,6 +721,9 @@ impl LinuxVaapiHevcEncoder {
         };
         let live_pipeline = |src: &str| {
             // Keep DMA-BUF -> `vapostproc` -> `vah265enc` 100% in VRAM via `memory:VAMemory`,
+            // disable QoS so live desktop frames are never dropped by GStreamer QoS heuristics,
+            // decouple VPP from VCN with a 1-buffer VAMemory queue so the PipeWire DMA-BUF
+            // returns to Mutter as soon as VPP finishes (~1 ms) while overlapping VPP with VCN,
             // and hint the target framerate via `capssetter` after `vapostproc` (preserving
             // upstream `memory:DMABuf` negotiation) so `vah265enc` does not fall back to 30 fps
             // when PipeWire negotiates variable `framerate=0/1`.
@@ -702,8 +732,9 @@ impl LinuxVaapiHevcEncoder {
             // Apply backpressure before encoding. Discarding an encoded P-frame
             // at appsink would invalidate later references until the next IDR.
             format!(
-                "{src}{queue} ! vapostproc \
+                "{src}{queue} ! vapostproc qos=false \
                  ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},colorimetry=bt709 \
+                 ! queue name=va_vpp_decouple max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
                  ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
                  ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate={bitrate_kbps} cpb-size={cpb_kb} key-int-max={gop} ref-frames=1 aud=true \
                  ! h265parse config-interval=-1 \
@@ -720,7 +751,7 @@ impl LinuxVaapiHevcEncoder {
                 format!(
                     "appsrc name=src is-live=true format=time do-timestamp=false \
                      caps=video/x-raw,format=NV12,width={},height={},framerate={}/1,colorimetry={} \
-                     ! vapostproc \
+                     ! vapostproc qos=false \
                      ! video/x-raw,format=NV12,colorimetry=bt709 \
                      ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate={} cpb-size={} key-int-max={} ref-frames=1 aud=true \
                      ! h265parse config-interval=-1 \
@@ -745,7 +776,7 @@ impl LinuxVaapiHevcEncoder {
                 let src = format!(
                     "pipewiresrc name=pwsrc fd={raw_fd} path={node_id} \
                      stream-properties=\"props,media.type=(string)Video,media.category=(string)Capture\" \
-                     min-buffers=4 max-buffers=8 do-timestamp=true keepalive-time=1000{pw_caps}"
+                     min-buffers=6 max-buffers=8 do-timestamp=true keepalive-time=1000{pw_caps}"
                 );
                 (live_pipeline(&src), false, Some(fd))
             }
@@ -1061,6 +1092,7 @@ impl LinuxVaapiHevcEncoder {
             height,
             fps,
             bitrate_kbps,
+            last_cpb_kb: cpb_kb,
             pending_reconfig: false,
             hw_accelerated: true,
         })
@@ -1139,29 +1171,42 @@ impl LinuxVaapiHevcEncoder {
     /// Dynamically adjust `vah265enc` target VBR max bitrate (kbps) in PLAYING state without
     /// restarting the VA-API pipeline (aligned with `VirtualAbrV4`'s `750 kbps` floor).
     ///
-    /// Also updates `cpb-size` via [`vaapi_cpb_size_kb`] after updating `bitrate`: GStreamer's
-    /// `vah265enc` never shrinks `cpb-size` on later `bitrate` changes unless explicitly updated,
-    /// and keeping a stale 20–44 Mb CPB after a congestion cut to `750 kbps` causes AMD VCN VBR
-    /// rate control to collapse recovery keyframes to ~49 KB (QP ~51, ~18 dB) until bitrate nears
-    /// the initial ceiling. In `AppSrcNv12` mode the caller owns frame submission, so the two
-    /// property writes occur at a clean frame boundary and arm [`Self::has_pending_reconfig`].
-    /// In live `PipeWire` mode, writing `bitrate` before `cpb-size` ensures any frame that crosses
-    /// between the two writes self-heals on the immediately following `cpb-size` reconfiguration.
+    /// Also updates `cpb-size` via [`vaapi_cpb_size_kb`] when [`should_update_vaapi_cpb`] requires
+    /// it: GStreamer's `vah265enc` never shrinks `cpb-size` on later `bitrate` changes unless
+    /// explicitly updated, and keeping a stale 20–44 Mb CPB after a congestion cut to `750 kbps`
+    /// causes AMD VCN VBR rate control to collapse recovery keyframes to ~49 KB (QP ~51, ~18 dB)
+    /// until bitrate nears the initial ceiling. On ramp-ups, `cpb-size` is raised BEFORE `bitrate`
+    /// so VA-API's `cpb >= max_bitrate / 2` HRD floor is never violated. On minor downward ripples
+    /// (`< 33%`), `cpb-size` is left untouched to avoid a redundant second property reconfig stall.
     pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), MediaError> {
         let clamped = kbps.clamp(750, 120_000);
         if clamped == self.bitrate_kbps {
             return Ok(());
         }
-        let cpb_kb = vaapi_cpb_size_kb(clamped);
+        let desired_cpb_kb = vaapi_cpb_size_kb(clamped);
+        let update_cpb = should_update_vaapi_cpb(self.last_cpb_kb, desired_cpb_kb);
         // SAFETY: `self.vaenc` is an owned live `vah265enc` element with writable `guint`
         // `bitrate` and `cpb-size` properties.
         unsafe {
-            self.api
-                .set_uint_property(self.vaenc, "bitrate", clamped)
-                .map_err(MediaError::Unavailable)?;
-            self.api
-                .set_uint_property(self.vaenc, "cpb-size", cpb_kb)
-                .map_err(MediaError::Unavailable)?;
+            if update_cpb && desired_cpb_kb > self.last_cpb_kb {
+                self.api
+                    .set_uint_property(self.vaenc, "cpb-size", desired_cpb_kb)
+                    .map_err(MediaError::Unavailable)?;
+                self.last_cpb_kb = desired_cpb_kb;
+                self.api
+                    .set_uint_property(self.vaenc, "bitrate", clamped)
+                    .map_err(MediaError::Unavailable)?;
+            } else {
+                self.api
+                    .set_uint_property(self.vaenc, "bitrate", clamped)
+                    .map_err(MediaError::Unavailable)?;
+                if update_cpb {
+                    self.api
+                        .set_uint_property(self.vaenc, "cpb-size", desired_cpb_kb)
+                        .map_err(MediaError::Unavailable)?;
+                    self.last_cpb_kb = desired_cpb_kb;
+                }
+            }
         }
         self.bitrate_kbps = clamped;
         if self.appsrc.is_some() {
@@ -2436,8 +2481,9 @@ mod tests {
         // SAFETY: `probe_va` is a freshly-parsed probe pipeline; unref immediately.
         unsafe { (api.gst_object_unref)(probe_va) };
         let desc = format!(
-            "videotestsrc num-buffers=2 ! {caps_120} ! vapostproc \
+            "videotestsrc num-buffers=2 ! {caps_120} ! vapostproc qos=false \
              ! video/x-raw(memory:VAMemory),format=NV12,width=640,height=360,colorimetry=bt709 \
+             ! queue name=va_vpp_decouple max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
              ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate=120/1\" \
              ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate=10000 cpb-size=5000 key-int-max=1024 ref-frames=1 aud=true \
              ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au \
@@ -2445,8 +2491,79 @@ mod tests {
         );
         let pipeline = api
             .parse_launch(&desc)
-            .expect("120 fps PipeWire DMABuf capsfilter + min-qp=18 pipeline must parse");
+            .expect("120 fps PipeWire DMABuf capsfilter + va_vpp_decouple + min-qp=18 pipeline must parse");
         // SAFETY: `pipeline` is a valid freshly-parsed `GstPipeline`; unref once.
         unsafe { (api.gst_object_unref)(pipeline) };
+    }
+
+    #[test]
+    fn should_update_vaapi_cpb_raises_always_and_tightens_on_major_drops() {
+        // Any upward move must update CPB so VA-API's `cpb >= max_bitrate / 2` floor holds.
+        assert!(should_update_vaapi_cpb(1_000, 1_001));
+        assert!(should_update_vaapi_cpb(
+            vaapi_cpb_size_kb(750),
+            vaapi_cpb_size_kb(3_024)
+        ));
+        assert!(should_update_vaapi_cpb(u32::MAX - 1, u32::MAX));
+
+        // Unchanged or minor downward ripples (< 33.3%) skip redundant CPB reconfig.
+        assert!(!should_update_vaapi_cpb(1_000, 1_000));
+        assert!(!should_update_vaapi_cpb(1_000, 900));
+        assert!(!should_update_vaapi_cpb(1_000, 667));
+        assert!(!should_update_vaapi_cpb(
+            vaapi_cpb_size_kb(20_000),
+            vaapi_cpb_size_kb(15_000)
+        ));
+        assert!(!should_update_vaapi_cpb(u32::MAX, u32::MAX));
+
+        // Major downward drops (>= 33.3%: desired * 3 <= current * 2) tighten VBV immediately.
+        assert!(should_update_vaapi_cpb(1_000, 666));
+        assert!(should_update_vaapi_cpb(3_000, 2_000));
+        assert!(should_update_vaapi_cpb(
+            vaapi_cpb_size_kb(10_000),
+            vaapi_cpb_size_kb(750)
+        ));
+        assert!(should_update_vaapi_cpb(u32::MAX, u32::MAX / 2));
+    }
+
+    #[test]
+    fn pre_encode_gate_slack_tolerates_60fps_jitter_and_rejects_120fps_double_trigger() {
+        assert_eq!(pre_encode_pacing_slack_ns(33_333_000), 2_500_000);
+        assert_eq!(pre_encode_pacing_slack_ns(16_666_667), 2_500_000);
+        assert_eq!(pre_encode_pacing_slack_ns(15_000_000), 2_500_000);
+        assert_eq!(pre_encode_pacing_slack_ns(14_999_999), 1_000_000);
+        assert_eq!(pre_encode_pacing_slack_ns(8_333_333), 1_000_000);
+
+        // 60 fps pacing: a 14.5 ms interval (2.17 ms early) after an anchor must be admitted
+        // instead of halving cadence to 33.3 ms, while a true 13.5 ms early burst is dropped.
+        let gate_60 = PreEncodeAdmissionGate::new();
+        gate_60.set_min_interval_ns(16_666_667);
+        assert!(gate_60.admit_at_ns(1_000_000_000));
+        assert!(
+            !gate_60.admit_at_ns(1_013_500_000),
+            "13.5 ms interval (> 2.5 ms early) must still be dropped at 60 fps"
+        );
+        assert!(
+            gate_60.admit_at_ns(1_014_500_000),
+            "14.5 ms jitter interval (within 2.5 ms slack) must be admitted at 60 fps"
+        );
+        // Late 19 ms frame followed by 14.5 ms catch-up frame also maintains full 60 Hz cadence.
+        assert!(gate_60.admit_at_ns(1_033_500_000));
+        assert!(gate_60.admit_at_ns(1_048_000_000));
+        assert_eq!(gate_60.dropped_count(), 1);
+
+        // 120 fps ceiling (8.33 ms): keeps 1.0 ms slack so double-triggers (< 7.33 ms) drop.
+        let gate_120 = PreEncodeAdmissionGate::new();
+        gate_120.set_min_interval_ns(8_333_333);
+        assert!(gate_120.admit_at_ns(1_000_000_000));
+        assert!(
+            !gate_120.admit_at_ns(1_007_000_000),
+            "7.0 ms double-trigger (< 7.33 ms) must be rejected at 120 fps"
+        );
+        assert!(
+            gate_120.admit_at_ns(1_007_500_000),
+            "7.5 ms interval (within 1.0 ms slack) must be admitted at 120 fps"
+        );
+        assert_eq!(gate_120.dropped_count(), 1);
     }
 }
