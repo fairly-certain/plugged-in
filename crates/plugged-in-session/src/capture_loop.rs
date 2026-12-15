@@ -418,7 +418,11 @@ pub(crate) fn rebuild_linux(
                 MediaError::Unavailable("ScreenCast restart missing PipeWire FD".into())
             })?;
             session = Some(sc);
-            LinuxEncoderSource::PipeWire { fd, node_id }
+            if mode == plugged_in_platform::linux::ScreenCastMode::Virtual {
+                LinuxEncoderSource::PipeWireVirtual { fd, node_id }
+            } else {
+                LinuxEncoderSource::PipeWire { fd, node_id }
+            }
         } else {
             LinuxEncoderSource::AppSrcNv12
         };
@@ -796,7 +800,12 @@ pub(crate) fn run_blocking_host_encoder(
                     let node_id = sc.node_id();
                     if let Some(fd) = sc.take_pipewire_fd() {
                         capture = Some(sc);
-                        (sw, sh, LinuxEncoderSource::PipeWire { fd, node_id })
+                        let enc_src = if mode == ScreenCastMode::Virtual {
+                            LinuxEncoderSource::PipeWireVirtual { fd, node_id }
+                        } else {
+                            LinuxEncoderSource::PipeWire { fd, node_id }
+                        };
+                        (sw, sh, enc_src)
                     } else {
                         host.on_host_state(
                             false,
@@ -821,7 +830,10 @@ pub(crate) fn run_blocking_host_encoder(
             (1920, 1080, LinuxEncoderSource::AppSrcNv12)
         };
 
-        let is_pipewire = matches!(enc_source, LinuxEncoderSource::PipeWire { .. });
+        let is_pipewire = matches!(
+            enc_source,
+            LinuxEncoderSource::PipeWire { .. } | LinuxEncoderSource::PipeWireVirtual { .. }
+        );
         let clamped_mode = resolve_capture_video_mode(
             width,
             height,

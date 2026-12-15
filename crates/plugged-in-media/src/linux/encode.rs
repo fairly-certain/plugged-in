@@ -25,8 +25,12 @@ use crate::types::{EncodedFrame, EncoderConfig, MediaError, Nv12PlanesRef};
 pub enum LinuxEncoderSource {
     /// Headless NV12 frames pushed directly into `appsrc` (ideal for SSH barcode/PSNR benchmarks).
     AppSrcNv12,
-    /// Live Wayland desktop capture via `ashpd` `ScreenCast` PipeWire fd + stream node ID.
+    /// Live Wayland physical monitor capture via `ashpd` `ScreenCast` PipeWire fd + stream node ID.
     PipeWire { fd: OwnedFd, node_id: u32 },
+    /// Live Wayland virtual monitor (`ScreenCastMode::Virtual` / Sidecar) capture via `ashpd`
+    /// PipeWire fd + stream node ID. Unlike physical monitors, virtual monitors derive their CRTC
+    /// refresh rate from `max-framerate`, so negotiation never requests `max-framerate=0/1`.
+    PipeWireVirtual { fd: OwnedFd, node_id: u32 },
     #[cfg(test)]
     TestPattern,
     #[cfg(test)]
@@ -572,17 +576,49 @@ unsafe extern "C" fn pipewire_ingress_destroy(user_data: *mut c_void) {
     }
 }
 
-/// Optional capsfilter placed after `pipewiresrc` when `fps > 60` so Mutter `RecordVirtual`
-/// sees a high-refresh framerate range (`[0/1,{fps}/1]`) while keeping `memory:DMABuf` preferred
-/// before system-memory fallback. Returns `None` for `<= 60 fps` so 60 Hz DMABuf negotiation stays
-/// completely untouched.
-fn pipewire_high_fps_caps(fps: u32) -> Option<String> {
-    (fps > 60).then(|| {
-        format!(
-            "video/x-raw(memory:DMABuf),framerate=[0/1,{fps}/1];\
-             video/x-raw,framerate=[0/1,{fps}/1]"
+/// Build the PipeWire capsfilter placed after `pipewiresrc`, keeping `memory:DMABuf` preferred
+/// ahead of system-memory fallback.
+///
+/// - **Physical monitors (`is_virtual == false`):** Prefer `framerate=0/1,max-framerate=0/1`
+///   (variable-rate capture, supported by GNOME Mutter >= 50.5 / MR !5278, KWin, and wlroots) so
+///   Mutter disables its `time_since_last_frame_us < min_interval_us` jitter gate that otherwise
+///   drops ~25-30% of hardware VSyncs when presentation timestamps arrive microseconds early.
+///   Fallback branches omit `max-framerate` so older compositors (e.g. Mutter 50.1 where
+///   `maxFramerate` starts at `1/1`) still negotiate zero-copy `memory:DMABuf`.
+/// - **Virtual monitors (`is_virtual == true`):** Never request `max-framerate=0/1`, because
+///   Mutter's `meta-screen-cast-virtual-stream-src` computes the virtual CRTC refresh rate from
+///   `max_framerate`. For `fps > 60`, explicitly prefer `max-framerate={fps}/1` so `RecordVirtual`
+///   creates a high-refresh virtual mode instead of defaulting to 60 Hz.
+fn pipewire_negotiation_caps(fps: u32, is_virtual: bool) -> Option<String> {
+    if is_virtual {
+        (fps > 60).then(|| {
+            format!(
+                "video/x-raw(memory:DMABuf),framerate=0/1,max-framerate={fps}/1;\
+                 video/x-raw(memory:DMABuf),framerate=[0/1,{fps}/1];\
+                 video/x-raw(memory:DMABuf);\
+                 video/x-raw,framerate=0/1,max-framerate={fps}/1;\
+                 video/x-raw,framerate=[0/1,{fps}/1];\
+                 video/x-raw"
+            )
+        })
+    } else if fps > 60 {
+        Some(format!(
+            "video/x-raw(memory:DMABuf),framerate=0/1,max-framerate=0/1;\
+             video/x-raw(memory:DMABuf),framerate=[0/1,{fps}/1];\
+             video/x-raw(memory:DMABuf);\
+             video/x-raw,framerate=0/1,max-framerate=0/1;\
+             video/x-raw,framerate=[0/1,{fps}/1];\
+             video/x-raw"
+        ))
+    } else {
+        Some(
+            "video/x-raw(memory:DMABuf),framerate=0/1,max-framerate=0/1;\
+             video/x-raw(memory:DMABuf);\
+             video/x-raw,framerate=0/1,max-framerate=0/1;\
+             video/x-raw"
+                .to_owned(),
         )
-    })
+    }
 }
 
 /// Persistent low-latency Linux VA-API hardware HEVC encoder (`vah265enc`) emitting HVCC
@@ -638,8 +674,8 @@ impl LinuxVaapiHevcEncoder {
         )
     }
 
-    /// Experimental single-image queue before VA-API. Waiting raw images
-    /// may be superseded, already encoded references are always preserved.
+    /// Experimental single-image queue before VA-API for a physical monitor PipeWire stream.
+    /// Waiting raw images may be superseded, already encoded references are always preserved.
     pub fn new_pipewire_latest(
         cfg: EncoderConfig,
         fd: OwnedFd,
@@ -649,6 +685,22 @@ impl LinuxVaapiHevcEncoder {
         Self::new_inner(
             cfg,
             LinuxEncoderSource::PipeWire { fd, node_id },
+            hold,
+            true,
+        )
+    }
+
+    /// Experimental single-image queue before VA-API for a virtual monitor (`ScreenCastMode::Virtual`)
+    /// PipeWire stream. Preserves explicit `max-framerate` negotiation for virtual CRTC mode creation.
+    pub fn new_pipewire_virtual_latest(
+        cfg: EncoderConfig,
+        fd: OwnedFd,
+        node_id: u32,
+        hold: bool,
+    ) -> Result<Self, MediaError> {
+        Self::new_inner(
+            cfg,
+            LinuxEncoderSource::PipeWireVirtual { fd, node_id },
             hold,
             true,
         )
@@ -709,7 +761,11 @@ impl LinuxVaapiHevcEncoder {
             crate::types::ColorMatrix::Bt709Full => "1:3:5:1",
             crate::types::ColorMatrix::Bt709Video => "bt709",
         };
-        let is_pipewire = matches!(source, LinuxEncoderSource::PipeWire { .. });
+        let is_virtual = matches!(source, LinuxEncoderSource::PipeWireVirtual { .. });
+        let is_pipewire = matches!(
+            source,
+            LinuxEncoderSource::PipeWire { .. } | LinuxEncoderSource::PipeWireVirtual { .. }
+        );
         let queue = if use_raw_queue {
             " ! queue name=raw_latest leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0"
         } else if is_pipewire {
@@ -762,15 +818,16 @@ impl LinuxVaapiHevcEncoder {
                 true,
                 None,
             ),
-            LinuxEncoderSource::PipeWire { fd, node_id } => {
+            LinuxEncoderSource::PipeWire { fd, node_id }
+            | LinuxEncoderSource::PipeWireVirtual { fd, node_id } => {
                 // Keep `fd` owned in `pipewire_fd` until after `STATE_NULL` + pipeline unref so
                 // `pipewiresrc` never leaks the PipeWire remote descriptor.
-                // Do NOT insert bare `video/x-raw` caps after `pipewiresrc`, as empty caps features
-                // exclude `memory:DMABuf` negotiation into `vapostproc`.
+                // Always list `video/x-raw(memory:DMABuf)` before bare `video/x-raw` so zero-copy
+                // DMA-BUF negotiation into `vapostproc` stays preferred.
                 let raw_fd = fd.as_raw_fd();
                 // WirePlumber needs an explicit media type when the cursor stream
                 // is already linked to this portal node.
-                let pw_caps = pipewire_high_fps_caps(fps)
+                let pw_caps = pipewire_negotiation_caps(fps, is_virtual)
                     .map(|caps| format!(" ! {caps}"))
                     .unwrap_or_default();
                 let src = format!(
@@ -2464,11 +2521,37 @@ mod tests {
     }
 
     #[test]
-    fn pipewire_high_fps_caps_preserves_dmabuf_and_parses_in_gstreamer() {
-        assert_eq!(pipewire_high_fps_caps(60), None);
-        let caps_120 = pipewire_high_fps_caps(120).expect("120 fps PipeWire caps");
-        assert!(caps_120.starts_with("video/x-raw(memory:DMABuf),framerate=[0/1,120/1];"));
-        assert!(caps_120.ends_with("video/x-raw,framerate=[0/1,120/1]"));
+    fn pipewire_negotiation_caps_preserves_dmabuf_and_parses_in_gstreamer() {
+        // Virtual monitors derive CRTC refresh from `max-framerate`: never emit `max-framerate=0/1`.
+        assert_eq!(pipewire_negotiation_caps(60, true), None);
+        let virtual_120 = pipewire_negotiation_caps(120, true).expect("120 fps virtual PipeWire caps");
+        assert!(
+            virtual_120.starts_with(
+                "video/x-raw(memory:DMABuf),framerate=0/1,max-framerate=120/1;"
+            ),
+            "virtual 120 fps caps must prefer explicit DMABuf max-framerate=120/1: {virtual_120}"
+        );
+        assert!(
+            !virtual_120.contains("max-framerate=0/1"),
+            "virtual monitor caps must never request max-framerate=0/1: {virtual_120}"
+        );
+        assert!(virtual_120.ends_with(";video/x-raw"));
+
+        // Physical monitors prefer variable-rate `max-framerate=0/1` on DMABuf (Mutter >= 50.5
+        // MR !5278) with a DMABuf fallback for older Mutter 50.1 where maxFramerate starts at 1/1.
+        let monitor_60 = pipewire_negotiation_caps(60, false).expect("60 fps monitor PipeWire caps");
+        assert!(monitor_60.starts_with(
+            "video/x-raw(memory:DMABuf),framerate=0/1,max-framerate=0/1;video/x-raw(memory:DMABuf);"
+        ));
+        assert!(monitor_60.ends_with(";video/x-raw"));
+
+        let monitor_120 =
+            pipewire_negotiation_caps(120, false).expect("120 fps monitor PipeWire caps");
+        assert!(monitor_120.starts_with(
+            "video/x-raw(memory:DMABuf),framerate=0/1,max-framerate=0/1;video/x-raw(memory:DMABuf),framerate=[0/1,120/1];"
+        ));
+        assert!(monitor_120.ends_with(";video/x-raw"));
+
         if !Path::new("/dev/dri/renderD128").exists() {
             return;
         }
@@ -2480,20 +2563,26 @@ mod tests {
         };
         // SAFETY: `probe_va` is a freshly-parsed probe pipeline; unref immediately.
         unsafe { (api.gst_object_unref)(probe_va) };
-        let desc = format!(
-            "videotestsrc num-buffers=2 ! {caps_120} ! vapostproc qos=false \
-             ! video/x-raw(memory:VAMemory),format=NV12,width=640,height=360,colorimetry=bt709 \
-             ! queue name=va_vpp_decouple max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
-             ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate=120/1\" \
-             ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate=10000 cpb-size=5000 key-int-max=1024 ref-frames=1 aud=true \
-             ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au \
-             ! fakesink"
-        );
-        let pipeline = api
-            .parse_launch(&desc)
-            .expect("120 fps PipeWire DMABuf capsfilter + va_vpp_decouple + min-qp=18 pipeline must parse");
-        // SAFETY: `pipeline` is a valid freshly-parsed `GstPipeline`; unref once.
-        unsafe { (api.gst_object_unref)(pipeline) };
+        for (label, caps, fps) in [
+            ("monitor-60", &monitor_60, 60u32),
+            ("monitor-120", &monitor_120, 120u32),
+            ("virtual-120", &virtual_120, 120u32),
+        ] {
+            let desc = format!(
+                "videotestsrc num-buffers=2 ! {caps} ! vapostproc qos=false \
+                 ! video/x-raw(memory:VAMemory),format=NV12,width=640,height=360,colorimetry=bt709 \
+                 ! queue name=va_vpp_decouple max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
+                 ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
+                 ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate=10000 cpb-size=5000 key-int-max=1024 ref-frames=1 aud=true \
+                 ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au \
+                 ! fakesink"
+            );
+            let pipeline = api.parse_launch(&desc).unwrap_or_else(|e| {
+                panic!("{label} PipeWire DMABuf capsfilter pipeline must parse: {e}")
+            });
+            // SAFETY: `pipeline` is a valid freshly-parsed `GstPipeline`; unref once.
+            unsafe { (api.gst_object_unref)(pipeline) };
+        }
     }
 
     #[test]

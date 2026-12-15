@@ -1523,11 +1523,13 @@ pub async fn run_video_send(target_ctrl: SocketAddr, cfg: VideoE2eConfig) {
             matrix: ColorMatrix::Bt709Video,
             data_rate_limit_multiplier: None,
         };
-        let encoder = LinuxVaapiHevcEncoder::new(
-            enc_cfg,
-            LinuxEncoderSource::PipeWire { fd: pw_fd, node_id },
-        )
-        .expect("create PipeWire LinuxVaapiHevcEncoder");
+        let enc_source = if sc_mode == plugged_in_platform::linux::ScreenCastMode::Virtual {
+            LinuxEncoderSource::PipeWireVirtual { fd: pw_fd, node_id }
+        } else {
+            LinuxEncoderSource::PipeWire { fd: pw_fd, node_id }
+        };
+        let encoder = LinuxVaapiHevcEncoder::new(enc_cfg, enc_source)
+            .expect("create PipeWire LinuxVaapiHevcEncoder");
         let start = Instant::now();
         for idx in 0..(cfg.active_frames as usize) {
             let Some(Ok(encoded)) = encoder.recv_timeout(Duration::from_secs(5)) else {

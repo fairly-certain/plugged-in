@@ -1377,8 +1377,18 @@ pub(super) fn run_pinned_blocking_encoder(
                     target_bitrate_bps: startup_kbps.saturating_mul(1_000),
                     ..LINUX_STARTUP
                 };
+                let is_virtual = mode == ScreenCastMode::Virtual;
                 let enc = if wan_hooks.media_queue.is_some() {
-                    LinuxVaapiHevcEncoder::new_pipewire_latest(enc_cfg, fd, node_id, false)
+                    if is_virtual {
+                        LinuxVaapiHevcEncoder::new_pipewire_virtual_latest(enc_cfg, fd, node_id, false)
+                    } else {
+                        LinuxVaapiHevcEncoder::new_pipewire_latest(enc_cfg, fd, node_id, false)
+                    }
+                } else if is_virtual {
+                    LinuxVaapiHevcEncoder::new(
+                        enc_cfg,
+                        LinuxEncoderSource::PipeWireVirtual { fd, node_id },
+                    )
                 } else {
                     LinuxVaapiHevcEncoder::new(
                         enc_cfg,
