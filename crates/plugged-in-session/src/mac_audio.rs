@@ -362,13 +362,18 @@ fn run<O: PlaybackOutput>(
                        prev_counts: &mut Counts,
                        output: &mut O,
                        last_fresh_packet: &mut Option<Instant>,
-                       prev_arrival_us: &mut Option<u64>|
+                       prev_arrival_us: Option<u64>|
      -> Result<(), String> {
-        queue.flush_preserving_fence_at(telemetry.highest_seen_next());
+        // Preserve the arrival clock across starvation. Only deliberate mute
+        // resets it. Otherwise every gap above the stale limit disappears.
+        if let Some(last_us) = prev_arrival_us {
+            queue.flush_after_gap_at(telemetry.highest_seen_next(), last_us);
+        } else {
+            queue.flush_preserving_fence_at(telemetry.highest_seen_next());
+        }
         telemetry.sync_playout(prev_counts, queue.counts());
         output.clear()?;
         *last_fresh_packet = None;
-        *prev_arrival_us = None;
         telemetry.record_stale_flush();
         Ok(())
     };
@@ -405,10 +410,10 @@ fn run<O: PlaybackOutput>(
                                 &mut prev_counts,
                                 &mut output,
                                 &mut last_fresh_packet,
-                                &mut prev_arrival_us,
+                                prev_arrival_us,
                             )?;
                         }
-                        if queue.push(now_us, &packet) {
+                        if queue.push(rx_us, &packet) {
                             last_fresh_packet = Some(Instant::now());
                             telemetry.record_arrival(rx_us, &mut prev_arrival_us);
                         }
@@ -436,7 +441,7 @@ fn run<O: PlaybackOutput>(
                     &mut prev_counts,
                     &mut output,
                     &mut last_fresh_packet,
-                    &mut prev_arrival_us,
+                    prev_arrival_us,
                 )?;
             }
             wait = idle;
@@ -447,7 +452,7 @@ fn run<O: PlaybackOutput>(
                 let Some(buffered) = output.writable_reserve()? else {
                     break;
                 };
-                let tick = queue.pull_for_device(buffered);
+                let tick = queue.pull_for_device_at(buffered, now_monotonic_us());
                 if matches!(tick, Tick::Wait) {
                     break;
                 }
@@ -686,6 +691,26 @@ mod tests {
                 && !device.running.load(Ordering::Acquire)
                 && device.buffered_frames.load(Ordering::Acquire) == 0
         }));
+        playback.stop();
+    }
+
+    #[test]
+    fn stale_flush_retains_the_outage_in_telemetry_and_accepts_live_audio() {
+        let (mut playback, device) = spawn_fake(Duration::from_millis(60));
+        let now = Instant::now();
+        playback.receive(&packet(0), now);
+        assert!(wait_until(Duration::from_millis(400), || {
+            device.clear_calls.load(Ordering::Acquire) == 1
+        }));
+        playback.receive(&packet(70), now + Duration::from_millis(350));
+        assert!(wait_until(Duration::from_millis(200), || {
+            playback
+                .telemetry()
+                .is_some_and(|t| t.playout.delivered == 2)
+        }));
+        let summary = playback.telemetry().unwrap();
+        assert_eq!(summary.arrival_gaps, 1);
+        assert!(summary.max_arrival_gap_us >= 60_000);
         playback.stop();
     }
 

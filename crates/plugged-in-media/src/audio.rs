@@ -216,6 +216,14 @@ pub enum Tick {
     Data(u64, Vec<u8>),
 }
 
+// Only populated after the device's old PCM has been discarded. The sender
+// may have kept producing blocks through a network stall, or paused as well.
+struct Recovery {
+    last_us: u64,
+    prior_next: u64,
+    first_us: Option<u64>,
+}
+
 /// Use on a decoder worker, never on a hardware callback. All times are
 /// microseconds from the same receiver-local monotonic clock.
 pub struct Playout {
@@ -224,6 +232,7 @@ pub struct Playout {
     due: Option<u64>,
     next: u64,
     queue: VecDeque<(u64, Vec<u8>)>,
+    recovery: Option<Recovery>,
     closed: bool,
     counts: Counts,
 }
@@ -239,6 +248,7 @@ impl Playout {
             due: None,
             next: 0,
             queue: VecDeque::with_capacity(LIMIT),
+            recovery: None,
             closed: false,
             counts: Counts::default(),
         })
@@ -260,12 +270,26 @@ impl Playout {
     /// Drop queued stale audio and advance the sequence fence to at least `min_next`
     /// (covering validated packets discarded upstream before reaching `Playout`).
     pub fn flush_preserving_fence_at(&mut self, min_next: u64) {
+        self.recovery = None;
         self.next = self.next.max(min_next);
         if let Some((last, _)) = self.queue.back() {
             self.next = self.next.max(last.saturating_add(1));
         }
         self.queue.clear();
         self.due = None;
+    }
+
+    /// After an active delivery outage, keep the same replay fence as a mute.
+    /// Use the pre-outage queue position (never an upstream discard) to estimate
+    /// the live edge. The device worker must use `pull_for_device_at`.
+    pub fn flush_after_gap_at(&mut self, min_next: u64, last_us: u64) {
+        self.flush_preserving_fence();
+        self.recovery = Some(Recovery {
+            last_us,
+            prior_next: self.next,
+            first_us: None,
+        });
+        self.next = self.next.max(min_next);
     }
 
     /// Irreversible. Create a new instance and generation for a new grant.
@@ -303,6 +327,9 @@ impl Playout {
             return false;
         }
         self.queue.insert(pos, (index, data.to_vec()));
+        if let Some(recovery) = &mut self.recovery {
+            recovery.first_us.get_or_insert(now);
+        }
         self.counts.peak = self.counts.peak.max(self.queue.len());
         true
     }
@@ -318,6 +345,32 @@ impl Playout {
     /// A device-paced worker only needs a timer while holding packets.
     pub fn has_pending(&self) -> bool {
         !self.queue.is_empty()
+    }
+
+    /// A delayed burst can begin with hundreds of milliseconds of old packets.
+    /// Coalesce only while behind the estimated live edge, for at most the
+    /// configured priming delay. A paused source then resumes from actual data
+    /// without advancing its sequence fence to an invented future index.
+    pub fn pull_for_device_at(&mut self, buffered_frames: usize, now_us: u64) -> Tick {
+        if let Some(r) = &self.recovery
+            && let Some(start) = r.first_us
+            && let Some(&(last, _)) = self.queue.back()
+        {
+            let advance = last.saturating_sub(r.prior_next).saturating_add(1);
+            let behind = now_us
+                .saturating_sub(r.last_us)
+                .saturating_sub(advance.saturating_mul(PERIOD_US));
+            // Allow two blocks of arrival jitter beyond the priming reserve.
+            // Waiting for exact alignment would needlessly extend the silence.
+            if behind > self.delay + 2 * PERIOD_US && now_us.saturating_sub(start) < self.delay {
+                return Tick::Wait;
+            }
+            self.recovery = None;
+            let oldest = last.saturating_sub(self.delay / PERIOD_US);
+            let pos = self.queue.partition_point(|(seq, _)| *seq < oldest);
+            self.skip_to(self.queue[pos].0);
+        }
+        self.pull_for_device(buffered_frames)
     }
 
     /// Alternative to tick for hardware-clocked sinks. The device holds
@@ -405,6 +458,49 @@ mod tests {
     };
     fn packet(id: u64) -> Vec<u8> {
         TRACK.packet(id, &[id as u8]).unwrap()
+    }
+
+    #[test]
+    fn outage_burst_restarts_at_live_audio_instead_of_decoding_oldest_packets() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        assert!(q.push(0, &packet(10)));
+        q.flush_after_gap_at(11, 0);
+        for id in 11..=74 {
+            assert!(q.push(350_000, &packet(id)));
+            assert_eq!(q.pull_for_device_at(0, 350_000), Tick::Wait);
+        }
+        assert!(q.push(350_000, &packet(75)));
+        assert_eq!(q.pull_for_device_at(0, 350_000), Tick::Data(72, vec![72]));
+        assert!(!q.push(350_000, &packet(36)));
+        assert_eq!(q.counts().missing, 0);
+        assert!(q.counts().peak <= LIMIT);
+    }
+
+    #[test]
+    fn fresh_audio_after_loss_bypasses_the_recovery_wait() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        assert!(q.push(5_000, &packet(100)));
+        q.flush_after_gap_at(160, 5_000);
+        assert!(q.push(355_000, &packet(170)));
+        assert_eq!(q.pull_for_device_at(0, 355_000), Tick::Data(170, vec![170]));
+        assert_eq!(q.counts().missing, 0);
+    }
+
+    #[test]
+    fn paused_source_releases_on_deadline_and_mute_cancels_recovery() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        assert!(q.push(0, &packet(10)));
+        q.flush_after_gap_at(13, 0);
+        assert!(!q.push(350_000, &packet(12)));
+        assert!(q.push(351_000, &packet(13)));
+        assert_eq!(q.pull_for_device_at(0, 365_999), Tick::Wait);
+        assert_eq!(q.pull_for_device_at(0, 366_000), Tick::Data(13, vec![13]));
+        q.flush_after_gap_at(14, 351_000);
+        assert!(q.push(701_000, &packet(14)));
+        q.flush_preserving_fence();
+        assert!(!q.push(702_000, &packet(14)));
+        assert!(q.push(702_000, &packet(15)));
+        assert_eq!(q.pull_for_device_at(0, 702_000), Tick::Data(15, vec![15]));
     }
 
     #[test]
