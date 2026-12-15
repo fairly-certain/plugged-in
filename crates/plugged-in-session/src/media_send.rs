@@ -34,16 +34,18 @@ const LOW_BITRATE_THRESHOLD_KBPS: u32 = 2_000;
 const MID_BITRATE_THRESHOLD_KBPS: u32 = 4_000;
 /// Minimum assumed link rate (750 kbps) when computing adaptive keyframe send budgets.
 const KEYFRAME_BUDGET_MIN_BPS: u128 = 750_000;
-/// Timer-aligned burst pacing quantum matching Tokio's 1 ms timer wheel granularity.
-const TX_PACING_QUANTUM: Duration = Duration::from_millis(1);
-/// Minimum slices per 1 ms WAN TX burst.
-const TX_PACING_MIN_BURST_SLICES: usize = 8;
-/// Maximum slices per 1 ms WAN TX burst.
+/// Sub-millisecond WAN TX burst pacing quantum (off Tokio's 1 ms timer wheel via [`pace_sleep`]).
+const TX_PACING_QUANTUM: Duration = Duration::from_micros(500);
+/// Minimum slices per WAN TX burst (frames with `<= 12` slices incur zero pacing delay).
+const TX_PACING_MIN_BURST_SLICES: usize = 12;
+/// Maximum base slices per WAN TX burst before large-frame cap scaling.
 const TX_PACING_MAX_BURST_SLICES: usize = 16;
-/// Total TX pacing cap for a single P-frame (at most 2 gaps -> ~2-3 ms actual spread).
-const TX_PACING_MAX_PFRAME: Duration = Duration::from_millis(2);
-/// Total TX pacing cap for a single keyframe (IDR).
-const TX_PACING_MAX_KEYFRAME: Duration = Duration::from_millis(6);
+/// Total TX pacing cap for heavy P-frames (`33..=64` slices -> up to 3 gaps, `~1.8 ms`).
+const TX_PACING_MAX_PFRAME: Duration = Duration::from_micros(1_500);
+/// Total TX pacing cap for keyframes and large P-frames (`65..=192` slices -> up to 8 gaps, `~4.5 ms`).
+const TX_PACING_MAX_KEYFRAME: Duration = Duration::from_millis(4);
+/// Total TX pacing cap for giant scene-cut P-frames or 4K IDRs (`> 192` slices -> up to 20 gaps, `~11 ms`).
+const TX_PACING_MAX_GIANT_FRAME: Duration = Duration::from_millis(10);
 /// Headroom kept free in the QUIC datagram send buffer before handing over another slice
 /// (~1 MTU margin; avoids stalling tight buffers prematurely while slices actively drain).
 const SEND_BUFFER_HEADROOM: usize = 1536;
@@ -133,10 +135,10 @@ pub fn compute_slice_config(
     }
 }
 
-/// Compute `(burst_slices, max_total_delay)` for 1 ms timer-aligned WAN TX burst pacing.
+/// Compute `(burst_slices, max_total_delay)` for three-tier sub-millisecond WAN TX burst pacing.
 ///
 /// Returns `None` on LAN (`max_dgram > TAILSCALE_SAFE_MAX_DGRAM`) or small frames
-/// (`total_slices <= burst_slices`) so LAN and small frames incur zero pacing delay.
+/// (`total_slices <= TX_PACING_MIN_BURST_SLICES`) so LAN and small frames incur zero pacing delay.
 #[must_use]
 pub fn compute_tx_pacing_plan(
     max_dgram: usize,
@@ -144,8 +146,11 @@ pub fn compute_tx_pacing_plan(
     is_keyframe: bool,
     target_bitrate_kbps: Option<u32>,
 ) -> Option<(usize, Duration)> {
-    if max_dgram > TAILSCALE_SAFE_MAX_DGRAM {
+    if max_dgram > TAILSCALE_SAFE_MAX_DGRAM || total_slices <= TX_PACING_MIN_BURST_SLICES {
         return None;
+    }
+    if !is_keyframe && total_slices <= 32 {
+        return Some((total_slices.div_ceil(2), TX_PACING_QUANTUM));
     }
     let clamped_dgram = max_dgram
         .saturating_sub(16)
@@ -157,14 +162,16 @@ pub fn compute_tx_pacing_plan(
     if total_slices <= base_burst {
         return None;
     }
-    let max_total = if is_keyframe {
+    let max_total = if total_slices > 192 {
+        TX_PACING_MAX_GIANT_FRAME
+    } else if is_keyframe || total_slices > 64 {
         TX_PACING_MAX_KEYFRAME
     } else {
         TX_PACING_MAX_PFRAME
     };
     // Size bursts so nominal pacing gaps stay within `max_total` without needing a wall-clock
     // cutoff that would dump remaining slices back-to-back after an OS timer oversleep.
-    let max_gaps = usize::try_from(max_total.as_millis() / TX_PACING_QUANTUM.as_millis().max(1))
+    let max_gaps = usize::try_from(max_total.as_micros() / TX_PACING_QUANTUM.as_micros().max(1))
         .unwrap_or(4)
         .max(1);
     let burst_slices = base_burst.max(total_slices.div_ceil(max_gaps + 1));
@@ -401,7 +408,7 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
         if let Some(grant) = audio {
             grant.drain(session);
         }
-        // When 1 ms timer-aligned WAN TX pacing is active, transmit at most the initial burst
+        // When sub-millisecond WAN TX pacing is active, transmit at most the initial burst
         // inline and pace the remaining bursts in the async loop below.
         let allow_inline = pacing_plan.is_none_or(|(burst_slices, _)| sent_in_cb < burst_slices);
         if allow_inline
@@ -430,9 +437,10 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
             }
             let now = Instant::now();
             if now < frame_deadline {
-                let sleep_dur = TX_PACING_QUANTUM.min(frame_deadline.saturating_duration_since(now));
+                let remaining = frame_deadline.saturating_duration_since(now);
+                let sleep_dur = TX_PACING_QUANTUM.min(remaining);
                 if !sleep_dur.is_zero() {
-                    tokio::time::sleep(sleep_dur).await;
+                    pace_sleep(sleep_dur, remaining).await;
                 }
             }
         }
@@ -469,6 +477,21 @@ pub async fn flush_deferred_parity<S: TransportSession>(session: &S, slices: Vec
             break;
         }
     }
+}
+
+async fn pace_sleep(dur: Duration, deadline_budget: Duration) {
+    if dur.is_zero() || deadline_budget.is_zero() {
+        return;
+    }
+    // Kernel `clock_nanosleep` / Mach sleep off Tokio's 1 ms timer wheel (~550 us actual
+    // wake on Linux/macOS vs ~1.95 ms for Tokio sleep) without blocking async workers or
+    // spinning CPU. Bound the join with `deadline_budget` so a saturated blocking pool can
+    // never stall video or audio draining past `frame_deadline`.
+    let _ = tokio::time::timeout(
+        deadline_budget,
+        tokio::task::spawn_blocking(move || std::thread::sleep(dur)),
+    )
+    .await;
 }
 
 async fn wait_for_slice_space<S: TransportSession>(
@@ -807,42 +830,99 @@ mod tests {
             "20 KB IDR at 750 kbps should be ~437 ms, got {idr_20kb_750:?}"
         );
 
-        // Timer-aligned burst pacing: zero delay on LAN (> TAILSCALE_SAFE_MAX_DGRAM) or <= burst_slices.
+        // Sub-millisecond three-tier burst pacing: zero delay on LAN (> TAILSCALE_SAFE_MAX_DGRAM)
+        // or small frames (<= 12 slices at base rate).
         assert!(compute_tx_pacing_plan(1452, 40, false, Some(10_000)).is_none());
         assert!(compute_tx_pacing_plan(1200, 40, true, Some(10_000)).is_none());
         assert!(
             compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 8, false, Some(10_000)).is_none()
         );
+        assert!(
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 12, false, Some(10_000)).is_none()
+        );
+        assert!(
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 12, false, Some(100_000)).is_none()
+        );
 
-        // WAN > burst_slices: 8 slices/ms floor at <= 35 Mbps, scaling up smoothly at high rates
-        // (and above base_burst when needed to stay within max gaps), with total pacing capped at
-        // <= 2 ms (P, at most 2 gaps) / <= 6 ms (I, at most 6 gaps).
+        // Tier 1: normal WAN P-frames (13..=32 slices) get 1 midpoint 500 us gap (burst 7..=16),
+        // even at 100 Mbps where adaptive `base_burst` reaches 16.
+        for kbps in [10_000u32, 100_000] {
+            let (burst_13, cap_13) =
+                compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 13, false, Some(kbps))
+                    .expect("WAN 13-slice P-frame paces");
+            assert_eq!(burst_13, 7);
+            assert_eq!(cap_13, Duration::from_micros(500));
+
+            let (burst_16, cap_16) =
+                compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 16, false, Some(kbps))
+                    .expect("WAN 16-slice P-frame paces");
+            assert_eq!(burst_16, 8);
+            assert_eq!(cap_16, Duration::from_micros(500));
+        }
+
         let (burst_p, cap_p) =
             compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 24, false, Some(10_000))
                 .expect("WAN 24-slice P-frame paces");
-        assert_eq!(burst_p, 8);
-        assert_eq!(cap_p, Duration::from_millis(2));
+        assert_eq!(burst_p, 12);
+        assert_eq!(cap_p, Duration::from_micros(500));
 
         let (burst_mid, cap_mid) =
             compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 27, false, Some(60_000))
                 .expect("WAN 27-slice 60 Mbps P-frame paces");
+        assert_eq!(burst_mid, 14);
+        assert_eq!(cap_mid, Duration::from_micros(500));
+
+        // Tier 2: heavy P-frames (33..=64 slices) cap at 1.5 ms (up to 3 gaps) with <= 16 burst.
+        let (burst_40_lo, cap_40_lo) =
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 40, false, Some(10_000))
+                .expect("WAN 40-slice 10 Mbps P-frame paces");
+        assert_eq!(burst_40_lo, 12);
+        assert!(burst_40_lo <= 16);
+        assert_eq!(cap_40_lo, Duration::from_micros(1_500));
+
+        let (burst_40_mid, cap_40_mid) =
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 40, false, Some(85_000))
+                .expect("WAN 40-slice 85 Mbps P-frame paces");
         assert!(
-            burst_mid > 8 && burst_mid < 16,
-            "60 Mbps should scale burst size smoothly, got {burst_mid}"
+            burst_40_mid > 12 && burst_40_mid < 16,
+            "85 Mbps should scale base burst smoothly between 12 and 16, got {burst_40_mid}"
         );
-        assert_eq!(cap_mid, Duration::from_millis(2));
+        assert_eq!(cap_40_mid, Duration::from_micros(1_500));
+
+        let (burst_40_hi, cap_40_hi) =
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 40, false, Some(100_000))
+                .expect("WAN 40-slice 100 Mbps P-frame paces");
+        assert_eq!(burst_40_hi, 16);
+        assert_eq!(40usize.div_ceil(burst_40_hi) - 1, 2);
+        assert_eq!(cap_40_hi, Duration::from_micros(1_500));
 
         let (burst_large_p, cap_large_p) =
             compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 64, false, Some(60_000))
                 .expect("WAN 64-slice 60 Mbps P-frame paces");
-        assert_eq!(burst_large_p, 22);
-        assert_eq!(cap_large_p, Duration::from_millis(2));
+        assert_eq!(burst_large_p, 16);
+        assert_eq!(cap_large_p, Duration::from_micros(1_500));
+
+        // Tier 3: keyframes and large P-frames (65..=192 slices) cap at 4 ms (up to 8 gaps).
+        let (burst_100_p, cap_100_p) =
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 100, false, Some(60_000))
+                .expect("WAN 100-slice P-frame paces");
+        assert_eq!(burst_100_p, 12);
+        assert_eq!(cap_100_p, Duration::from_millis(4));
 
         let (burst_hi, cap_i) =
             compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 100, true, Some(150_000))
                 .expect("WAN 100-slice IDR paces");
         assert_eq!(burst_hi, 16);
-        assert_eq!(cap_i, Duration::from_millis(6));
+        assert_eq!(cap_i, Duration::from_millis(4));
+
+        // Giant frame protection (> 192 slices, e.g. 747-slice scene-cut P-frame): 10 ms cap
+        // (up to 20 gaps) keeps bursts <= 40 slices instead of blasting 249 slices back-to-back.
+        let (burst_giant, cap_giant) =
+            compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 747, false, Some(10_000))
+                .expect("WAN 747-slice giant scene-cut P-frame paces");
+        assert_eq!(burst_giant, 36);
+        assert!(burst_giant <= 40);
+        assert_eq!(cap_giant, Duration::from_millis(10));
     }
 
     #[tokio::test]
@@ -1024,20 +1104,62 @@ mod tests {
             assert_eq!(rep.slice_count, 24);
             assert_eq!(times.len(), 24);
 
-            // Both burst boundaries (8, 16) must enforce >= 1 ms spacing even after an earlier
-            // timer oversleep exceeds the nominal 2 ms spread.
-            for boundary in [8usize, 16] {
-                let gap = times[boundary].saturating_duration_since(times[boundary - 1]);
-                assert!(
-                    gap >= TX_PACING_QUANTUM,
-                    "{label}: burst boundary {boundary} must space by >= 1 ms without catch-up clumping, got {gap:?}"
-                );
-            }
+            // Single midpoint burst boundary (12) must enforce >= 500 us spacing even after an
+            // earlier timer oversleep exceeds the nominal 500 us spread.
+            let gap = times[12].saturating_duration_since(times[11]);
             assert!(
-                total_elapsed < Duration::from_millis(45),
-                "{label}: 24-slice WAN P-frame must remain bounded, elapsed {total_elapsed:?}"
+                gap >= TX_PACING_QUANTUM,
+                "{label}: midpoint burst boundary 12 must space by >= 500 us without catch-up clumping, got {gap:?}"
+            );
+            let max_elapsed = if oversleep_on_slice.is_none() {
+                Duration::from_millis(15)
+            } else {
+                Duration::from_millis(45)
+            };
+            assert!(
+                total_elapsed < max_elapsed,
+                "{label}: 24-slice WAN P-frame must remain bounded (< {max_elapsed:?}), elapsed {total_elapsed:?}"
             );
         }
+
+        // Also verify a 40-slice WAN P-frame at 100 Mbps spaces across 2 gaps (boundaries 16, 32).
+        let (tx_inner, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 82);
+        let send_times = Arc::new(Mutex::new(Vec::new()));
+        let rec = RecordingSession {
+            inner: tx_inner,
+            send_times: Arc::clone(&send_times),
+            oversleep_on_slice: None,
+        };
+        let max_payload = (TAILSCALE_SAFE_MAX_DGRAM - 16) - VIDEO_SLICE_HDR_LEN;
+        let frame_40_slices = test_frame(2, 40 * max_payload, false);
+        let started = Instant::now();
+        let rep = send_scheduled(
+            &rec,
+            &frame_40_slices,
+            TAILSCALE_SAFE_MAX_DGRAM,
+            0,
+            false,
+            false,
+            Some(100_000),
+            None,
+        )
+        .await
+        .expect("40-slice WAN P-frame sends");
+        let total_elapsed = started.elapsed();
+        let times = send_times.lock().unwrap();
+        assert_eq!(rep.slice_count, 40);
+        assert_eq!(times.len(), 40);
+        for boundary in [16usize, 32] {
+            let gap = times[boundary].saturating_duration_since(times[boundary - 1]);
+            assert!(
+                gap >= TX_PACING_QUANTUM,
+                "40-slice WAN P-frame boundary {boundary} must space by >= 500 us, got {gap:?}"
+            );
+        }
+        assert!(
+            total_elapsed < Duration::from_millis(15),
+            "40-slice WAN P-frame must finish promptly, elapsed {total_elapsed:?}"
+        );
     }
 
     #[tokio::test]
@@ -1074,5 +1196,34 @@ mod tests {
             usize::from(rep.slice_count),
             usize::from(h.data_slices) + usize::from(h.fec_slices)
         );
+    }
+
+    #[test]
+    fn pace_sleep_bounds_wait_when_blocking_pool_is_saturated() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .expect("single-blocking-thread runtime");
+        rt.block_on(async {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_millis(500));
+            });
+            entered_rx.await.expect("blocker acquired sole blocking thread");
+
+            let started = Instant::now();
+            pace_sleep(Duration::from_micros(500), Duration::from_millis(15)).await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(10) && elapsed < Duration::from_millis(120),
+                "pace_sleep must bound join to deadline_budget even when blocking pool is saturated, elapsed={elapsed:?}"
+            );
+
+            let _ = release_tx.send(());
+            blocker.await.expect("blocker finishes cleanly");
+        });
     }
 }
