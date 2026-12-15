@@ -29,8 +29,8 @@ use crate::recovery::{
     next_stream_generation, wire_stream_gen,
 };
 use crate::media_send::{
-    DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, effective_max_dgram, flush_deferred_parity,
-    send_scheduled,
+    DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, HostRecoverySuppressor, effective_max_dgram,
+    flush_deferred_parity, send_scheduled,
 };
 #[cfg(test)]
 use crate::media_send::{SlicedSendReport, send_encoded_frame_sliced};
@@ -734,6 +734,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
     let mut backpressure_since: Option<Instant> = None;
     let mut deferred_parity: Vec<Bytes> = Vec::new();
     let mut deferred_parity_deadline: Option<tokio::time::Instant> = None;
+    let mut recovery_suppressor = HostRecoverySuppressor::default();
     let mut exit_reason = "Host sharing stopped".to_owned();
     // ~75 ms debounced wake / network-change rebind (`W3-03`; inert without sources).
     let mut rebind = rebind_sources.coordinator();
@@ -761,6 +762,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
                     g.on_path_switch(now_monotonic_us(), None);
                     g.request_manual_keyframe();
                 }
+                recovery_suppressor.clear();
                 last_media_network_path = media_session.network_path();
                 let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 emit_rebind_trace(
@@ -792,6 +794,25 @@ pub(crate) async fn run_host_streamer_with_cursor(
             Ok(Some((mut ef, fec_group, enc_start_us))) => {
                 if host_stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if recovery_suppressor.should_suppress(ef.is_keyframe, Instant::now()) {
+                    if ef.frame_id > 0 {
+                        host.on_drop_event(
+                            "host_backpressure",
+                            ef.capture_seq,
+                            Some(ef.frame_id),
+                            "Host suppressed queued dependent P-frame while awaiting recovery IDR",
+                        );
+                        telemetry.record_drop(
+                            Some(&mut host_tx_prod),
+                            telemetry::TraceRole::Host,
+                            "host_backpressure",
+                            ef.capture_seq,
+                            Some(ef.frame_id),
+                            "Host suppressed queued dependent P-frame while awaiting recovery IDR",
+                        );
+                    }
+                    continue;
                 }
                 if !deferred_parity.is_empty() {
                     let slices = std::mem::take(&mut deferred_parity);
@@ -839,10 +860,11 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 {
                     Ok(send_report) => {
                         backpressure_since = None;
-                        if ef.is_keyframe
-                            && let Ok(mut throttle) = forced_idr_throttle.lock()
-                        {
-                            throttle.on_idr_sent(Instant::now(), ef.frame_id);
+                        if ef.is_keyframe {
+                            recovery_suppressor.on_keyframe_sent();
+                            if let Ok(mut throttle) = forced_idr_throttle.lock() {
+                                throttle.on_idr_sent(Instant::now(), ef.frame_id);
+                            }
                         }
                         if !send_report.deferred_parity.is_empty() {
                             deferred_parity = send_report.deferred_parity;
@@ -934,6 +956,9 @@ pub(crate) async fn run_host_streamer_with_cursor(
                         // sessions open, record the drop, and request a recovery IDR; the next
                         // frame re-queries `max_datagram_size()` and slices to the new ceiling.
                         backpressure_since = None;
+                        deferred_parity.clear();
+                        deferred_parity_deadline = None;
+                        recovery_suppressor.arm(Instant::now());
                         handle_host_oversized_datagram(
                             host.as_ref(),
                             telemetry.as_ref(),
@@ -947,6 +972,8 @@ pub(crate) async fn run_host_streamer_with_cursor(
                     Err(FrameSendError::Backpressure) => {
                         // Shed this frame and force recovery IDR rather than killing mobile/DERP
                         // sessions on a transient 50–165 ms DTIM/handover stall.
+                        deferred_parity.clear();
+                        deferred_parity_deadline = None;
                         host.on_drop_event(
                             "host_backpressure",
                             ef.capture_seq,
@@ -966,6 +993,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
                         });
                         if allow_idr && let Ok(mut g) = abr.lock() {
                             g.request_manual_keyframe();
+                            recovery_suppressor.arm(Instant::now());
                         }
                         let started = backpressure_since.get_or_insert_with(Instant::now);
                         if started.elapsed() >= Duration::from_secs(3) {

@@ -920,7 +920,7 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut applied_kbps: u32 = initial_bitrate_kbps;
         let mut paced_pending = false;
         let mut next_capture_us = 0u64;
-        let mut active_fps: u32 = fps.min(60);
+        let mut active_fps: u32 = adaptive.ceiling().min(fps);
         let mut last_active_frame_us: Option<u64> = None;
 
         let mut failed_encoder = None;
@@ -1218,6 +1218,12 @@ pub(super) fn run_pinned_blocking_encoder(
                             static_refiner.on_content(encoded_at);
                         }
                         note_encoded(&abr, encoded_at, &ef, replacement);
+                        let fec_group = if ef.is_keyframe && fec_group == 0 {
+                            abr.lock()
+                                .map_or(8, |g| g.select_fec_group_size(encoded_at))
+                        } else {
+                            fec_group
+                        };
                         if frame_tx
                             .blocking_send((ef, fec_group, enc_start_us))
                             .is_err()
@@ -1808,6 +1814,11 @@ pub(super) fn run_pinned_blocking_encoder(
                             ef.capture_ts_us
                         } else {
                             enc_start_us
+                        };
+                        let fec_group = if ef.is_keyframe && fec_group == 0 {
+                            abr.lock().map_or(8, |g| g.select_fec_group_size(now_us))
+                        } else {
+                            fec_group
                         };
                         let message = (ef, fec_group, frame_enc_start);
                         let sent = if let Some(media) = &wan_hooks.media_queue {

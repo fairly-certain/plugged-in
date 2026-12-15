@@ -446,6 +446,15 @@ pub(crate) fn rebuild_linux(
     }))
 }
 
+/// Decide whether a live capture source (`ScreenCaptureKit` / `PipeWire`) is truly idle
+/// (silent for `max(2.5 frame periods, 100 ms)`) instead of treating a `20 ms` poll timeout
+/// between normal 20–30 fps frames as desktop inactivity.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_paced_capture_idle(now_us: u64, last_frame_us: Option<u64>, fps: u32) -> bool {
+    let idle_threshold_us = (1_000_000u64 / u64::from(fps.max(1)) * 5 / 2).max(100_000);
+    last_frame_us.is_none_or(|t| now_us.saturating_sub(t) >= idle_threshold_us)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_blocking_host_encoder(
     target_ctrl: SocketAddr,
@@ -585,6 +594,7 @@ pub(crate) fn run_blocking_host_encoder(
         let mut frame_id: u32 = 1;
         let mut synth_capture_seq: u64 = 0;
         let mut prev_overwritten: u64 = 0;
+        let mut last_active_frame_us: Option<u64> = None;
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         let mut failed_encoder = None;
@@ -651,7 +661,9 @@ pub(crate) fn run_blocking_host_encoder(
                 None
             };
             let now_us = now_monotonic_us();
-            let is_idle = capturer.is_some() && captured_frame.is_none();
+            let is_idle = capturer.is_some()
+                && captured_frame.is_none()
+                && is_paced_capture_idle(now_us, last_active_frame_us, fps);
             let action = abr.lock().map(|mut a| a.poll_action(now_us, is_idle)).ok();
             if let Some(act) = action
                 && let Some(kbps) = act.set_bitrate_kbps
@@ -729,6 +741,14 @@ pub(crate) fn run_blocking_host_encoder(
                     Ok(ef) => {
                         let sent_id = ef.frame_id;
                         let sent_kf = ef.is_keyframe;
+                        let encoded_at = now_monotonic_us();
+                        last_active_frame_us = Some(encoded_at);
+                        let fec_group = if sent_kf && fec_group == 0 {
+                            abr.lock()
+                                .map_or(8, |g| g.select_fec_group_size(encoded_at))
+                        } else {
+                            fec_group
+                        };
                         if frame_tx
                             .blocking_send((ef, fec_group, enc_start_us))
                             .is_err()
@@ -736,7 +756,7 @@ pub(crate) fn run_blocking_host_encoder(
                             break;
                         }
                         if let Ok(mut g) = abr.lock() {
-                            g.note_frame_sent(now_monotonic_us(), sent_id, sent_kf);
+                            g.note_frame_sent(encoded_at, sent_id, sent_kf);
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                     }
@@ -889,6 +909,7 @@ pub(crate) fn run_blocking_host_encoder(
         // bypass the 1.0 s / 2.0 s coalescing windows while steep downward cuts stay immediate.
         let mut last_vaapi_reconfig_us: u64 = now_monotonic_us().max(1);
         let mut pw_idr_guard = PipeWireIdrGuard::new();
+        let mut last_active_frame_us: Option<u64> = None;
         let frame_period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
         while !host_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
@@ -942,6 +963,7 @@ pub(crate) fn run_blocking_host_encoder(
             // PipeWire recovery IDRs) BEFORE polling ABR so `poll_action` never sees a stale
             // keyframe latch and dispatches a duplicate back-to-back IDR.
             if let Some(Ok(ref ef)) = encode_attempt {
+                last_active_frame_us = Some(now_us);
                 if is_pipewire {
                     pw_idr_guard.note_frame_emitted(ef.is_keyframe);
                 }
@@ -949,7 +971,9 @@ pub(crate) fn run_blocking_host_encoder(
                     g.note_frame_sent(now_us, ef.frame_id, ef.is_keyframe);
                 }
             }
-            let is_idle = is_pipewire && encode_attempt.is_none();
+            let is_idle = is_pipewire
+                && encode_attempt.is_none()
+                && is_paced_capture_idle(now_us, last_active_frame_us, fps);
             let action = abr.lock().map(|mut a| a.poll_action(now_us, is_idle)).ok();
             if let Some(act) = action {
                 if let Some(kbps) = act.set_bitrate_kbps {
@@ -1019,6 +1043,11 @@ pub(crate) fn run_blocking_host_encoder(
                             ef.capture_ts_us
                         } else {
                             enc_start_us
+                        };
+                        let fec_group = if ef.is_keyframe && fec_group == 0 {
+                            abr.lock().map_or(8, |g| g.select_fec_group_size(now_us))
+                        } else {
+                            fec_group
                         };
                         if frame_tx
                             .blocking_send((ef, fec_group, frame_enc_start))

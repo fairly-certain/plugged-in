@@ -58,11 +58,59 @@ const TX_PACING_MAX_GIANT_FRAME: Duration = Duration::from_millis(10);
 /// Headroom kept free in the QUIC datagram send buffer before handing over another slice
 /// (~1 MTU margin; avoids stalling tight buffers prematurely while slices actively drain).
 const SEND_BUFFER_HEADROOM: usize = 1536;
-/// Idle flush delay for deferred parity slices of 1- and 2-slice P-frames (separates parity
-/// from a 2–5 ms Wi-Fi A-MPDU burst loss without adding perceptible stall when idle).
-pub const DEFERRED_PARITY_IDLE_FLUSH: Duration = Duration::from_millis(6);
+/// Idle flush delay for deferred parity slices of 1- and 2-slice P-frames (4 ms sits cleanly
+/// past a 0.5–2 ms Wi-Fi A-MPDU burst while landing mid-interval at 120 Hz / 8.33 ms before
+/// the next frame starts).
+pub const DEFERRED_PARITY_IDLE_FLUSH: Duration = Duration::from_millis(4);
 /// Best-effort flush budget for [`flush_deferred_parity`].
 const DEFERRED_PARITY_FLUSH_BUDGET: Duration = Duration::from_millis(4);
+/// Maximum window the host media sender suppresses already-queued dependent P-frames after a
+/// backpressure or mid-frame MTU shed requests a recovery IDR, draining the QUIC send buffer
+/// before the recovery IDR arrives while self-healing if no IDR is produced.
+pub const HOST_RECOVERY_PFRAME_SUPPRESS_MAX: Duration = Duration::from_millis(250);
+
+/// Local host media-sender guard that sheds queued dependent P-frames after a frame send abort
+/// requested a recovery IDR, so dead P-frames never stuff a congested QUIC send buffer ahead of
+/// the recovery keyframe.
+#[derive(Debug, Default)]
+pub(crate) struct HostRecoverySuppressor {
+    waiting_since: Option<Instant>,
+}
+
+impl HostRecoverySuppressor {
+    /// Arm P-frame suppression after shedding a frame and requesting a recovery IDR.
+    pub(crate) fn arm(&mut self, now: Instant) {
+        self.waiting_since.get_or_insert(now);
+    }
+
+    /// Clear suppression (e.g. on link reset or path handoff).
+    pub(crate) fn clear(&mut self) {
+        self.waiting_since = None;
+    }
+
+    /// Clear suppression once a recovery keyframe has actually been transmitted.
+    pub(crate) fn on_keyframe_sent(&mut self) {
+        self.waiting_since = None;
+    }
+
+    /// Returns `true` when `is_keyframe == false` and a recovery IDR is pending within
+    /// [`HOST_RECOVERY_PFRAME_SUPPRESS_MAX`]. Keyframes always pass through without clearing
+    /// suppression prematurely so a failed IDR send retains the original deadline until a
+    /// keyframe succeeds via [`Self::on_keyframe_sent`].
+    pub(crate) fn should_suppress(&mut self, is_keyframe: bool, now: Instant) -> bool {
+        if is_keyframe {
+            return false;
+        }
+        let Some(since) = self.waiting_since else {
+            return false;
+        };
+        if now.saturating_duration_since(since) >= HOST_RECOVERY_PFRAME_SUPPRESS_MAX {
+            self.waiting_since = None;
+            return false;
+        }
+        true
+    }
+}
 
 /// Compute the whole-frame send budget for `frame`.
 ///
@@ -1325,5 +1373,32 @@ mod tests {
             let _ = release_tx.send(());
             blocker.await.expect("blocker finishes cleanly");
         });
+    }
+
+    #[test]
+    fn host_recovery_suppressor_sheds_pframes_until_idr_or_deadline() {
+        let mut sup = HostRecoverySuppressor::default();
+        let t0 = Instant::now();
+        assert!(!sup.should_suppress(false, t0));
+        sup.arm(t0);
+        assert!(sup.should_suppress(false, t0 + Duration::from_millis(10)));
+        assert!(sup.should_suppress(false, t0 + Duration::from_millis(249)));
+        // Keyframe passes through without clearing suppression prematurely if its send fails.
+        assert!(!sup.should_suppress(true, t0 + Duration::from_millis(25)));
+        assert!(
+            sup.should_suppress(false, t0 + Duration::from_millis(30)),
+            "failed recovery IDR must keep P-frames suppressed under original deadline"
+        );
+        // Once a keyframe actually succeeds on the wire, suppression clears immediately.
+        sup.on_keyframe_sent();
+        assert!(!sup.should_suppress(false, t0 + Duration::from_millis(31)));
+
+        // Re-arming without any successful IDR self-heals after HOST_RECOVERY_PFRAME_SUPPRESS_MAX
+        // (preserving the original deadline even if an intermediate IDR failed to send).
+        sup.arm(t0);
+        assert!(!sup.should_suppress(true, t0 + Duration::from_millis(100)));
+        assert!(sup.should_suppress(false, t0 + Duration::from_millis(150)));
+        assert!(!sup.should_suppress(false, t0 + HOST_RECOVERY_PFRAME_SUPPRESS_MAX));
+        assert!(!sup.should_suppress(false, t0 + HOST_RECOVERY_PFRAME_SUPPRESS_MAX + Duration::from_millis(1)));
     }
 }

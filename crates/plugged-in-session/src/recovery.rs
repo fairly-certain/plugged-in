@@ -462,13 +462,25 @@ impl GenerationFencedAbrGate {
         let force_keyframe = abr.force_keyframe
             || manual
             || matches!(first_picture, FirstPictureAction::EmitKeyframe { .. });
+        let fec_group_size = if force_keyframe && abr.fec_group_size == 0 {
+            self.abr.select_fec_group_size(now_us)
+        } else {
+            abr.fec_group_size
+        };
         GatePollAction {
             abr,
             first_picture,
             force_keyframe,
             set_bitrate_kbps: abr.set_bitrate_kbps,
-            fec_group_size: abr.fec_group_size,
+            fec_group_size,
         }
+    }
+
+    /// Return the active non-idle FEC group size for keyframes forced outside `poll_action`.
+    #[inline]
+    #[must_use]
+    pub fn select_fec_group_size(&self, now_us: u64) -> usize {
+        self.abr.select_fec_group_size(now_us)
     }
 }
 
@@ -1143,5 +1155,21 @@ mod tests {
         assert_eq!(throttle.last_request_at(), None);
         assert!(throttle.allow_congested_idr(t_sent + Duration::from_millis(10), srtt));
         assert!(!throttle.allow_congested_idr(t_sent + Duration::from_millis(20), srtt));
+    }
+
+    #[test]
+    fn manual_keyframe_on_idle_wan_preserves_fec_group_size() {
+        let mut g = gate(1);
+        g.on_path_switch(1_000, Some(55.0));
+        // Seed acknowledged first picture so `first_picture` is not forcing a keyframe.
+        g.note_frame_sent(2_000, 1, true);
+        let ack = vack(&g, 1, 1);
+        let _ = g.on_wire_video_ack(57_500, &ack);
+        assert_eq!(g.poll_action(60_000, true).fec_group_size, 0);
+
+        g.request_manual_keyframe();
+        let act = g.poll_action(65_000, true);
+        assert!(act.force_keyframe);
+        assert_eq!(act.fec_group_size, 16);
     }
 }

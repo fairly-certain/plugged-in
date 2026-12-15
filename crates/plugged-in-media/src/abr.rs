@@ -959,13 +959,23 @@ impl LiveVideoAbr {
         LiveAbrAction {
             set_bitrate_kbps,
             force_keyframe,
-            fec_group_size: if is_desktop_idle {
+            // Never strip WAN FEC from a forced recovery keyframe even when the desktop was
+            // briefly idle right before the IDR fires; idle keepalives still disable FEC.
+            fec_group_size: if is_desktop_idle && !force_keyframe {
                 0
             } else {
                 self.inner.select_fec_group_size(now_us)
             },
             drain_pause_ms,
         }
+    }
+
+    /// Return the active non-idle FEC group size for keyframes forced outside `poll_action`
+    /// (e.g. initial frame #1, codec heal, or explicit stress/manual keyframes).
+    #[inline]
+    #[must_use]
+    pub fn select_fec_group_size(&self, now_us: u64) -> usize {
+        self.inner.select_fec_group_size(now_us)
     }
 }
 
@@ -1362,6 +1372,12 @@ mod tests {
         abr.inner.stress_until_us = 100;
         abr.inner.ema_jitter_ms = 13.0;
         assert_eq!(abr.inner.select_fec_group_size(6), 8);
+
+        // A recovery keyframe forced while the desktop is briefly idle must still carry WAN FEC.
+        abr.keyframe_latched = true;
+        let idle_idr = abr.poll_action(7, true);
+        assert!(idle_idr.force_keyframe);
+        assert_eq!(idle_idr.fec_group_size, 8);
     }
 
     #[test]

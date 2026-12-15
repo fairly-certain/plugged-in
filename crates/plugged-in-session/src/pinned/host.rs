@@ -37,8 +37,8 @@ use crate::config::HostSourceMode;
 use crate::host_streamer::{HostCursor, spawn_cursor_sender};
 use crate::leg_pair::LegSession;
 use crate::media_send::{
-    DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, effective_max_dgram, flush_deferred_parity,
-    send_scheduled,
+    DEFERRED_PARITY_IDLE_FLUSH, FrameSendError, HostRecoverySuppressor, effective_max_dgram,
+    flush_deferred_parity, send_scheduled,
 };
 use crate::recovery::{
     FirstPictureRecoveryConfig, ForcedIdrThrottle, GateAckOutcome, GenerationFencedAbrGate,
@@ -1363,13 +1363,14 @@ fn recover_congested_frame_throttled(
     wake: &(std::sync::Mutex<u64>, std::sync::Condvar),
     throttle: &std::sync::Mutex<ForcedIdrThrottle>,
     srtt: Duration,
-) {
+) -> bool {
     let allow = throttle
         .lock()
         .is_ok_and(|mut t| t.allow_congested_idr(Instant::now(), srtt));
     if allow {
         recover_congested_frame(abr, wake);
     }
+    allow
 }
 
 /// Control directives signal directly. Transport tiers and independently armed
@@ -2652,6 +2653,7 @@ async fn run_streamer(
 
             let mut last_media_network_path: NetworkPath = media_session.network_path();
             let mut deferred_parity_deadline: Option<tokio::time::Instant> = None;
+            let mut recovery_suppressor = HostRecoverySuppressor::default();
             // 10 Hz path/tier observation so relay clamping engages and lifts even on a static screen
             // (no frames flowing) and time-driven stress presets advance.
             let mut path_tick = tokio::time::interval(Duration::from_millis(100));
@@ -2767,6 +2769,21 @@ async fn run_streamer(
                                 // Never label a pre-handoff encoder backlog as a new generation.
                                 if enc_start_us < accept_frames_after { continue; }
                                 if require_idr && !ef.is_keyframe { continue; }
+                                if recovery_suppressor.should_suppress(ef.is_keyframe, Instant::now()) {
+                                    if ef.frame_id > 0
+                                        && let Some(ref tele) = telemetry
+                                    {
+                                        tele.record_drop(
+                                            host_tx_prod.as_mut(),
+                                            telemetry::TraceRole::Host,
+                                            "host_backpressure",
+                                            ef.capture_seq,
+                                            Some(ef.frame_id),
+                                            "Pinned host suppressed queued dependent P-frame awaiting recovery IDR",
+                                        );
+                                    }
+                                    continue;
+                                }
                                 if !deferred_parity.is_empty() {
                                     let slices = std::mem::take(&mut deferred_parity);
                                     deferred_parity_deadline = None;
@@ -2830,10 +2847,11 @@ async fn run_streamer(
                                 match outcome {
                                     PinnedSendOutcome::Sent => {
                                         require_idr = false;
-                                        if ef.is_keyframe
-                                            && let Ok(mut throttle) = forced_idr_throttle.lock()
-                                        {
-                                            throttle.on_idr_sent(Instant::now(), ef.frame_id);
+                                        if ef.is_keyframe {
+                                            recovery_suppressor.on_keyframe_sent();
+                                            if let Ok(mut throttle) = forced_idr_throttle.lock() {
+                                                throttle.on_idr_sent(Instant::now(), ef.frame_id);
+                                            }
                                         }
                                         if !frame_deferred.is_empty() {
                                             deferred_parity = frame_deferred;
@@ -2867,6 +2885,9 @@ async fn run_streamer(
                                         attempted,
                                         max_allowed,
                                     } => {
+                                        deferred_parity.clear();
+                                        deferred_parity_deadline = None;
+                                        recovery_suppressor.arm(Instant::now());
                                         handle_pinned_oversized_datagram(
                                             &stats,
                                             telemetry.as_deref(),
@@ -2878,12 +2899,16 @@ async fn run_streamer(
                                     }
                                     PinnedSendOutcome::DroppedCongested | PinnedSendOutcome::Rejected => {
                                         if outcome == PinnedSendOutcome::DroppedCongested {
-                                            recover_congested_frame_throttled(
+                                            deferred_parity.clear();
+                                            deferred_parity_deadline = None;
+                                            if recover_congested_frame_throttled(
                                                 &abr,
                                                 &input_wake,
                                                 &forced_idr_throttle,
                                                 media_session.rtt(),
-                                            );
+                                            ) {
+                                                recovery_suppressor.arm(Instant::now());
+                                            }
                                         }
                                         if ef.frame_id > 0
                                             && let Some(ref tele) = telemetry
