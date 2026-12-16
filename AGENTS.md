@@ -20,6 +20,11 @@ Before modifying transport, protocol, or media code, read [the measured invarian
 - **Buffer alignment:** Keep `MAX_DECODE_QUEUE_FRAMES >= REASSEMBLER_MAX_IN_FLIGHT_FRAMES` (`10` at 120 Hz) so a recovered IDR plus buffered dependent P-frames never overflows the decode queue.
 - **Platform encoder defaults:** Keep Linux physical PipeWire monitors on `max-framerate=0/1` DMA-BUF (explicit `{fps}/1` for `PipeWireVirtual`) and macOS VideoToolbox `VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER <= 1.5`. Never reintroduce hardcoded `60 fps` ceilings on negotiated paths (legacy fallback only when receiver omits `max_fps`).
 
+## Local Rust Builds (Ohm)
+- Use `cargo +ohm` (or `RUSTUP_TOOLCHAIN=ohm bash scripts/check.sh --fast`) for local development `check`, `clippy`, `fmt`, and `test` loops (`kache` has been removed globally).
+- On Linux `x86_64`, pass `RUSTFLAGS=""` with `cargo +ohm` so Ohm uses its bundled `wild` linker and shares `CARGO_BUILD_BUILD_DIR` (`~/.cache/ohm-build-dir`).
+- Use stock `cargo` (`1.100.0`) for `--release` benchmarks (`plugged-in-bench`), release installs, and CI.
+
 ## Required Verification Before Committing
 On Linux hosts with AMD/Intel VA-API, export `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu`, `RUST_MIN_STACK=8388608`, and a temporary `GST_REGISTRY` (removed on exit), and pass `--test-threads=4` for `plugged-in-session --lib` to avoid parallel VCN teardown contention:
 ```sh
