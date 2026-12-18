@@ -48,10 +48,12 @@ pub use display_mode::{
 pub use display_mode::{NativeDisplayModeBackend, native_display_mode_manager};
 pub use keymap::{ModifierPolicy, evdev_to_hid, hid_to_evdev, hid_to_macos, macos_to_hid};
 pub use net_monitor::{
-    InterfaceAddr, MockNetworkBackend, NETWORK_SUBSCRIPTION_CAPACITY, NetworkChangeEvent,
-    NetworkChangeKind, NetworkCoordinator, NetworkEventSink, NetworkListenerGuard,
-    NetworkMonitorBackend, NetworkSubscription, is_virtual_or_tunnel_ifname,
-    kame_embedded_scope_id, native_network_backend, normalize_kame_ipv6,
+    InterfaceAddr, InterfaceMediaKind, MockNetworkBackend, NETWORK_SUBSCRIPTION_CAPACITY,
+    NetworkChangeEvent, NetworkChangeKind, NetworkCoordinator, NetworkEventSink,
+    NetworkListenerGuard, NetworkMonitorBackend, NetworkSubscription,
+    classify_interface_media_by_name, is_thunderbolt_bridge_display_name,
+    is_virtual_or_tunnel_ifname, kame_embedded_scope_id, native_network_backend,
+    normalize_kame_ipv6,
 };
 pub use net_qos::{BufferProfile, GrantedBuffers, TrafficClass, apply_udp_qos, tune_udp_buffers};
 pub use permissions::{

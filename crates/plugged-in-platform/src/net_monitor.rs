@@ -41,6 +41,64 @@ pub const NETWORK_SUBSCRIPTION_CAPACITY: usize = 256;
 // Interface model + pure helpers
 // --------------------------------------------------------------------------------------------- //
 
+/// Physical transport medium of a network interface, ordered from lowest latency / highest
+/// stability to highest wireless contention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InterfaceMediaKind {
+    /// Direct Thunderbolt / USB4 desk cable (`bridge0` Thunderbolt Bridge on macOS,
+    /// `thunderbolt*` on Linux).
+    Thunderbolt = 0,
+    /// Wired Ethernet (`enp*`, `eno*`, `ens*`, `eth*`, macOS wired `en*`, `bond*`).
+    Wired = 1,
+    /// Wireless LAN (`wl*` / Linux `DEVTYPE=wlan` / macOS `IEEE80211`).
+    Wifi = 2,
+    /// Other / unclassified physical interface.
+    Other = 3,
+}
+
+impl InterfaceMediaKind {
+    /// Priority rank (lower is preferred for direct LAN / cable promotion).
+    #[must_use]
+    pub const fn priority_rank(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Pure name-based heuristic for classifying an active LAN interface's medium.
+///
+/// Active (non-virtual) `bridge*` interfaces correspond to macOS Thunderbolt Bridge; wired
+/// Ethernet names rank ahead of `wl*` Wi-Fi interfaces.
+#[must_use]
+pub fn classify_interface_media_by_name(if_name: &str, is_active_lan: bool) -> InterfaceMediaKind {
+    if if_name.starts_with("thunderbolt")
+        || (is_active_lan && if_name.starts_with("bridge"))
+    {
+        return InterfaceMediaKind::Thunderbolt;
+    }
+    if if_name.starts_with("wl") {
+        return InterfaceMediaKind::Wifi;
+    }
+    if if_name.starts_with("en")
+        || if_name.starts_with("eth")
+        || if_name.starts_with("bond")
+        || if_name.starts_with("team")
+    {
+        return InterfaceMediaKind::Wired;
+    }
+    InterfaceMediaKind::Other
+}
+
+/// Pure predicate deciding whether a macOS `bridge*` interface's `SCNetworkInterface` localized
+/// display name identifies a physical Thunderbolt Bridge rather than a VM or Internet Sharing
+/// bridge (`bridge100`, etc.).
+#[must_use]
+pub fn is_thunderbolt_bridge_display_name(if_name: &str, display_name: &str) -> bool {
+    if_name.starts_with("bridge")
+        && display_name
+            .to_ascii_lowercase()
+            .contains("thunderbolt")
+}
+
 /// One IP address assigned to one OS network interface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterfaceAddr {
@@ -67,6 +125,24 @@ impl InterfaceAddr {
             && !self.is_point_to_point
             && !self.is_tunnel_or_virtual
     }
+
+    /// Best-effort transport medium classification (`Thunderbolt > Wired > Wifi > Other`).
+    ///
+    /// Checks live OS metadata where available (Linux `/sys/class/net/<name>` or macOS
+    /// `SystemConfiguration`) and falls back to deterministic name heuristics for synthetic/mock
+    /// snapshots.
+    #[must_use]
+    pub fn media_kind(&self) -> InterfaceMediaKind {
+        #[cfg(target_os = "linux")]
+        if let Some(kind) = ifaddrs::linux_sysfs_media_kind(&self.if_name) {
+            return kind;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(kind) = ifaddrs::macos_sc_media_kind(&self.if_name) {
+            return kind;
+        }
+        classify_interface_media_by_name(&self.if_name, self.is_active_lan())
+    }
 }
 
 /// Interface-name prefixes of loopback, tunnel, VPN, bridge, container and hypervisor interfaces
@@ -92,6 +168,7 @@ const VIRTUAL_OR_TUNNEL_PREFIXES: &[&str] = &[
     "tap",
     "docker",
     "br-",
+    "swbr",
     "veth",
     "virbr",
     "cni",
@@ -899,6 +976,154 @@ mod ifaddrs {
         (Ipv6Addr::from(octets), None)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_sysfs_is_virtual_netdev(if_name: &str) -> bool {
+        // Keep physical link aggregates (`bond*`, `team*`) eligible even though sysfs places them
+        // under `/devices/virtual/net/`.
+        if if_name.starts_with("bond") || if_name.starts_with("team") {
+            return false;
+        }
+        let path = format!("/sys/class/net/{if_name}");
+        std::fs::read_link(path).is_ok_and(|target| {
+            target
+                .to_string_lossy()
+                .contains("/devices/virtual/net/")
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_sysfs_media_kind(if_name: &str) -> Option<super::InterfaceMediaKind> {
+        let sys_dir = format!("/sys/class/net/{if_name}");
+        if !std::path::Path::new(&sys_dir).exists() {
+            return None;
+        }
+        if let Ok(target) = std::fs::read_link(&sys_dir) {
+            let s = target.to_string_lossy();
+            if s.contains("thunderbolt") {
+                return Some(super::InterfaceMediaKind::Thunderbolt);
+            }
+        }
+        if let Ok(uevent) = std::fs::read_to_string(format!("{sys_dir}/uevent"))
+            && uevent.lines().any(|line| line == "DEVTYPE=wlan")
+        {
+            return Some(super::InterfaceMediaKind::Wifi);
+        }
+        if std::path::Path::new(&format!("{sys_dir}/wireless")).exists() {
+            return Some(super::InterfaceMediaKind::Wifi);
+        }
+        Some(super::InterfaceMediaKind::Wired)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_sc_interface_info(if_name: &str) -> Option<(String, String)> {
+        use std::ffi::c_void;
+
+        type CFArrayRef = *const c_void;
+        type CFStringRef = *const c_void;
+        type SCNetworkInterfaceRef = *const c_void;
+        const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+        #[link(name = "SystemConfiguration", kind = "framework")]
+        unsafe extern "C" {
+            fn SCNetworkInterfaceCopyAll() -> CFArrayRef;
+            fn SCNetworkInterfaceGetBSDName(interface: SCNetworkInterfaceRef) -> CFStringRef;
+            fn SCNetworkInterfaceGetInterfaceType(interface: SCNetworkInterfaceRef) -> CFStringRef;
+            fn SCNetworkInterfaceGetLocalizedDisplayName(
+                interface: SCNetworkInterfaceRef,
+            ) -> CFStringRef;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFArrayGetCount(array: CFArrayRef) -> isize;
+            fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: isize) -> *const c_void;
+            fn CFStringGetCString(
+                string: CFStringRef,
+                buffer: *mut libc::c_char,
+                buffer_size: isize,
+                encoding: u32,
+            ) -> u8;
+            fn CFRelease(cf: *const c_void);
+        }
+
+        fn cf_to_string(cf: CFStringRef) -> Option<String> {
+            if cf.is_null() {
+                return None;
+            }
+            let mut buf = [0u8; 256];
+            // SAFETY: `cf` is a non-null `CFStringRef` and `buf` holds 256 bytes.
+            let ok = unsafe {
+                CFStringGetCString(
+                    cf,
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            // SAFETY: `CFStringGetCString` NUL-terminates `buf` on success.
+            let cstr = unsafe { CStr::from_ptr(buf.as_ptr().cast::<libc::c_char>()) };
+            Some(cstr.to_string_lossy().into_owned())
+        }
+
+        // SAFETY: `SCNetworkInterfaceCopyAll` returns a retained `CFArrayRef` released before return.
+        let list = unsafe { SCNetworkInterfaceCopyAll() };
+        if list.is_null() {
+            return None;
+        }
+        let mut found = None;
+        // SAFETY: `list` is non-null and owned for the duration of the loop.
+        unsafe {
+            let count = CFArrayGetCount(list);
+            for i in 0..count {
+                let iface = CFArrayGetValueAtIndex(list, i);
+                if iface.is_null() {
+                    continue;
+                }
+                let Some(bsd) = cf_to_string(SCNetworkInterfaceGetBSDName(iface)) else {
+                    continue;
+                };
+                if bsd == if_name {
+                    let iface_type =
+                        cf_to_string(SCNetworkInterfaceGetInterfaceType(iface)).unwrap_or_default();
+                    let display = cf_to_string(SCNetworkInterfaceGetLocalizedDisplayName(iface))
+                        .unwrap_or_default();
+                    found = Some((iface_type, display));
+                    break;
+                }
+            }
+            CFRelease(list);
+        }
+        found
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn macos_is_thunderbolt_bridge(if_name: &str) -> bool {
+        if !if_name.starts_with("bridge") {
+            return false;
+        }
+        macos_sc_interface_info(if_name)
+            .is_some_and(|(_, display)| super::is_thunderbolt_bridge_display_name(if_name, &display))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn macos_sc_media_kind(if_name: &str) -> Option<super::InterfaceMediaKind> {
+        let (iface_type, display) = macos_sc_interface_info(if_name)?;
+        if super::is_thunderbolt_bridge_display_name(if_name, &display)
+            || display.to_ascii_lowercase().contains("thunderbolt")
+        {
+            return Some(super::InterfaceMediaKind::Thunderbolt);
+        }
+        if iface_type == "IEEE80211" {
+            return Some(super::InterfaceMediaKind::Wifi);
+        }
+        if iface_type == "Ethernet" {
+            return Some(super::InterfaceMediaKind::Wired);
+        }
+        None
+    }
+
     fn flag(flags: libc::c_uint, bit: libc::c_int) -> bool {
         flags & (bit as libc::c_uint) != 0
     }
@@ -970,10 +1195,19 @@ mod ifaddrs {
             let flags = ifa.ifa_flags;
             let is_loopback = flag(flags, libc::IFF_LOOPBACK);
             let is_point_to_point = flag(flags, libc::IFF_POINTOPOINT);
+            #[cfg(target_os = "macos")]
+            let is_tb_bridge = macos_is_thunderbolt_bridge(&if_name);
+            #[cfg(not(target_os = "macos"))]
+            let is_tb_bridge = false;
+            #[cfg(target_os = "linux")]
+            let is_sysfs_virtual = linux_sysfs_is_virtual_netdev(&if_name);
+            #[cfg(not(target_os = "linux"))]
+            let is_sysfs_virtual = false;
             out.push(InterfaceAddr {
                 is_tunnel_or_virtual: is_loopback
                     || is_point_to_point
-                    || is_virtual_or_tunnel_ifname(&if_name),
+                    || (!is_tb_bridge
+                        && (is_virtual_or_tunnel_ifname(&if_name) || is_sysfs_virtual)),
                 if_name,
                 if_index,
                 ip,
@@ -1417,6 +1651,47 @@ mod tests {
         b.is_point_to_point = true;
         assert!(!b.is_active_lan());
         assert!(!addr("utun3", 9, v6("fe80::1")).is_active_lan());
+        assert!(is_virtual_or_tunnel_ifname("swbr0"));
+        assert!(!addr("swbr0", 47, IpAddr::V4(Ipv4Addr::new(172, 30, 240, 1))).is_active_lan());
+    }
+
+    #[test]
+    fn thunderbolt_bridge_display_name_and_media_priority() {
+        assert!(is_thunderbolt_bridge_display_name(
+            "bridge0",
+            "Thunderbolt Bridge"
+        ));
+        assert!(!is_thunderbolt_bridge_display_name(
+            "bridge100",
+            "Internet Sharing"
+        ));
+        assert!(!is_thunderbolt_bridge_display_name(
+            "en1",
+            "Thunderbolt 1"
+        ));
+        assert_eq!(
+            classify_interface_media_by_name("bridge0", true),
+            InterfaceMediaKind::Thunderbolt
+        );
+        assert_eq!(
+            classify_interface_media_by_name("thunderbolt0", true),
+            InterfaceMediaKind::Thunderbolt
+        );
+        assert_eq!(
+            classify_interface_media_by_name("enp1s0", true),
+            InterfaceMediaKind::Wired
+        );
+        assert_eq!(
+            classify_interface_media_by_name("wlp2s0", true),
+            InterfaceMediaKind::Wifi
+        );
+        assert!(
+            InterfaceMediaKind::Thunderbolt.priority_rank()
+                < InterfaceMediaKind::Wired.priority_rank()
+        );
+        assert!(
+            InterfaceMediaKind::Wired.priority_rank() < InterfaceMediaKind::Wifi.priority_rank()
+        );
     }
 
     // ---- Route socket parser (macOS framing) -----------------------------------------------

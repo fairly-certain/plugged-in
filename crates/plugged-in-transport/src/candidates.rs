@@ -169,8 +169,9 @@ pub fn build_candidates_from_snapshot(
         .collect();
     }
 
-    // Tiers 1a, 1b, 1c, 2 (direct LAN).
-    let mut lan_tiers: [Vec<IpAddr>; 4] = Default::default();
+    // Tiers 1a, 1b, 1c, 2 (direct LAN), ordered by media priority within each tier
+    // (`Thunderbolt > Wired > Wifi > Other`) using a stable sort so ties preserve snapshot order.
+    let mut lan_tiers: [Vec<(u8, IpAddr)>; 4] = Default::default();
     for iface in interfaces.iter().filter(|iface| iface.is_active_lan()) {
         let tier = match iface.ip {
             IpAddr::V4(v4) if !is_allowed_direct_lan_ipv4(v4) => continue,
@@ -180,8 +181,16 @@ pub fn build_candidates_from_snapshot(
             IpAddr::V6(v6) if is_link_local_ipv6(v6) => 3,
             IpAddr::V6(_) => 1,
         };
-        lan_tiers[tier].push(iface.ip);
+        lan_tiers[tier].push((iface.media_kind().priority_rank(), iface.ip));
     }
+    for tier in &mut lan_tiers {
+        tier.sort_by_key(|(rank, _)| *rank);
+    }
+    let lan_ips: Vec<IpAddr> = lan_tiers
+        .into_iter()
+        .flatten()
+        .map(|(_, ip)| ip)
+        .collect();
     let tailscale_v4 = tailscale_self_ips
         .iter()
         .filter(|ip| matches!(ip, IpAddr::V4(v4) if is_tailscale_ipv4(*v4)));
@@ -201,7 +210,7 @@ pub fn build_candidates_from_snapshot(
         &mut tailscale_v4.chain(tailscale_v6),
         CandidateKind::Tailscale,
     );
-    let lan = dedup(&mut lan_tiers.iter().flatten(), CandidateKind::DirectLan);
+    let lan = dedup(&mut lan_ips.iter(), CandidateKind::DirectLan);
 
     tailscale.truncate(MAX_GATHERED_CANDIDATES);
     let lan_budget = MAX_GATHERED_CANDIDATES - tailscale.len();
@@ -909,5 +918,37 @@ mod tests {
             vec![(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port), LAN)]
         );
         wildcard.close();
+    }
+
+    #[test]
+    fn direct_lan_prefers_thunderbolt_then_wired_then_wifi_within_each_tier() {
+        let mut swbr = iface("swbr0", 47, "172.30.240.1");
+        swbr.is_tunnel_or_virtual = plugged_in_platform::is_virtual_or_tunnel_ifname("swbr0");
+        let snapshot = vec![
+            swbr,
+            iface("wlp2s0", 3, "192.168.0.65"),
+            iface("enp1s0", 2, "192.168.0.64"),
+            iface("bridge0", 15, "192.168.0.63"),
+            iface("wlp2s0", 3, "fe80::2"),
+            iface("bridge0", 15, "fe80::1"),
+        ];
+        let got = build_candidates_from_snapshot(
+            9000,
+            SocketAddressFamily::DualStack,
+            false,
+            &snapshot,
+            &[],
+        );
+        assert_eq!(
+            addrs(&got),
+            vec![
+                (sa("192.168.0.63:9000"), LAN),
+                (sa("192.168.0.64:9000"), LAN),
+                (sa("192.168.0.65:9000"), LAN),
+                (sa("[fe80::1]:9000"), LAN),
+                (sa("[fe80::2]:9000"), LAN),
+            ],
+            "swbr0 must be excluded and Thunderbolt > Wired > Wi-Fi must hold inside every tier"
+        );
     }
 }
