@@ -82,6 +82,12 @@ pub(crate) fn cv_pixel_format_for(pixel_format: PixelFormat, matrix: ColorMatrix
         (PixelFormat::P422_10, ColorMatrix::Bt709Video) => {
             ffi::kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
         }
+        (PixelFormat::P444_8, ColorMatrix::Bt709Full) => {
+            ffi::kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+        }
+        (PixelFormat::P444_8, ColorMatrix::Bt709Video) => {
+            ffi::kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+        }
     }
 }
 
@@ -243,7 +249,8 @@ impl MacPixelBuffer {
             let uv_dst = ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 1).cast::<u8>();
             let uv_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 1);
 
-            let row_bytes = self.width as usize * src.pixel_format.bytes_per_component();
+            let y_row_bytes = self.width as usize * src.pixel_format.bytes_per_component();
+            let uv_row_bytes = src.pixel_format.uv_row_bytes(self.width);
             let h = self.height as usize;
             let uv_rows = h / src.pixel_format.chroma_height_div() as usize;
 
@@ -251,14 +258,14 @@ impl MacPixelBuffer {
                 ptr::copy_nonoverlapping(
                     src.y_plane.as_ptr().add(row * src.y_stride),
                     y_dst.add(row * y_bpr),
-                    row_bytes,
+                    y_row_bytes,
                 );
             }
             for row in 0..uv_rows {
                 ptr::copy_nonoverlapping(
                     src.uv_plane.as_ptr().add(row * src.uv_stride),
                     uv_dst.add(row * uv_bpr),
-                    row_bytes,
+                    uv_row_bytes,
                 );
             }
 
@@ -327,10 +334,12 @@ impl MacPixelBuffer {
         {
             return Err(invalid());
         }
-        let row_bytes = w
+        let y_row_bytes = w
             .checked_mul(pixel_format.bytes_per_component())
             .ok_or_else(invalid)?;
-        let plane = |index, width, rows| {
+        let uv_row_bytes = pixel_format.uv_row_bytes(self.width);
+        let uv_width = w / pixel_format.chroma_width_div() as usize;
+        let plane = |index, width, rows, min_stride| {
             // SAFETY: Only indices 0 and 1 are queried, both present above.
             let (ptr, stride, cols, height) = unsafe {
                 (
@@ -340,7 +349,7 @@ impl MacPixelBuffer {
                     CVPixelBufferGetHeightOfPlane(self.raw, index),
                 )
             };
-            if ptr.is_null() || cols != width || height != rows || stride < row_bytes {
+            if ptr.is_null() || cols != width || height != rows || stride < min_stride {
                 return Err(invalid());
             }
             let len = stride
@@ -349,8 +358,8 @@ impl MacPixelBuffer {
                 .ok_or_else(invalid)?;
             Ok((ptr, stride, len))
         };
-        let (y, y_stride, y_len) = plane(0, w, h)?;
-        let (uv, uv_stride, uv_len) = plane(1, w / 2, h / div)?;
+        let (y, y_stride, y_len) = plane(0, w, h, y_row_bytes)?;
+        let (uv, uv_stride, uv_len) = plane(1, uv_width, h / div, uv_row_bytes)?;
         // SAFETY: Both planes match the requested layout and their checked lengths
         // cover only CoreVideo's locked rows. The callback cannot retain the slices.
         let (y_plane, uv_plane) = unsafe {

@@ -149,6 +149,7 @@ pub fn parse_args(args: &[String]) -> VideoE2eConfig {
             "--chroma" if i + 1 < args.len() => {
                 cfg.pixel_format = match args[i + 1].as_str() {
                     "422" | "422-10" | "p422" | "10bit" => PixelFormat::P422_10,
+                    "444" | "444-8" | "p444" | "444f" => PixelFormat::P444_8,
                     _ => PixelFormat::Nv12,
                 };
                 i += 2;

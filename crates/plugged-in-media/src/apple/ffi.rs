@@ -49,6 +49,9 @@ pub const kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: OSType = 0x3432_3066; 
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: OSType = 0x3432_3076; // '420v'
 pub const kCVPixelFormatType_422YpCbCr10BiPlanarFullRange: OSType = 0x7866_3232; // 'xf22'
 pub const kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange: OSType = 0x7834_3232; // 'x422'
+pub const kCVPixelFormatType_444YpCbCr8BiPlanarFullRange: OSType = 0x3434_3466; // '444f'
+pub const kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange: OSType = 0x3434_3476; // '444v'
+pub const kCFStringEncodingUTF8: u32 = 0x0800_0100;
 pub const kCVAttachmentMode_ShouldPropagate: u32 = 1;
 
 pub const kCMVideoCodecType_H264: CMVideoCodecType = 0x6176_6331; // 'avc1'
@@ -118,6 +121,12 @@ unsafe extern "C" {
 
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFRelease(cf: CFTypeRef);
+
+    pub fn CFStringCreateWithCString(
+        alloc: CFAllocatorRef,
+        c_str: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> CFStringRef;
 
     pub fn CFDictionaryCreateMutable(
         allocator: CFAllocatorRef,

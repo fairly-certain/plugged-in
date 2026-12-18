@@ -27,9 +27,10 @@ pub fn import_iosurface_biplanar(
         return None;
     }
 
+    let uv_width = width / pixel_format.chroma_width_div();
     let uv_height = height / pixel_format.chroma_height_div();
     let (mtl_y_fmt, mtl_uv_fmt, wgpu_y_fmt, wgpu_uv_fmt) = match pixel_format {
-        PixelFormat::Nv12 => (
+        PixelFormat::Nv12 | PixelFormat::P444_8 => (
             MTLPixelFormat::R8Unorm,
             MTLPixelFormat::RG8Unorm,
             wgpu::TextureFormat::R8Unorm,
@@ -61,7 +62,7 @@ pub fn import_iosurface_biplanar(
         let uv_desc =
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 mtl_uv_fmt,
-                (width / 2) as usize,
+                uv_width as usize,
                 uv_height as usize,
                 false,
             );
@@ -90,7 +91,7 @@ pub fn import_iosurface_biplanar(
             1,
             1,
             wgpu::hal::CopyExtent {
-                width: width / 2,
+                width: uv_width,
                 height: uv_height,
                 depth: 1,
             },
@@ -118,7 +119,7 @@ pub fn import_iosurface_biplanar(
     let uv_wgpu_desc = wgpu::TextureDescriptor {
         label: Some("plugged-in-iosurface-uv"),
         size: wgpu::Extent3d {
-            width: width / 2,
+            width: uv_width,
             height: uv_height,
             depth_or_array_layers: 1,
         },

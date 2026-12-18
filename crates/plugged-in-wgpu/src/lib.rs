@@ -455,9 +455,12 @@ impl Nv12Renderer {
         if self.dims == (width, height, pixel_format) && self.bind_group.is_some() {
             return;
         }
+        let uv_width = width / pixel_format.chroma_width_div();
         let uv_height = height / pixel_format.chroma_height_div();
         let (y_fmt, uv_fmt) = match pixel_format {
-            PixelFormat::Nv12 => (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm),
+            PixelFormat::Nv12 | PixelFormat::P444_8 => {
+                (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm)
+            }
             PixelFormat::P422_10 => (
                 wgpu::TextureFormat::R16Unorm,
                 wgpu::TextureFormat::Rg16Unorm,
@@ -481,7 +484,7 @@ impl Nv12Renderer {
         let uv_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("plugged-in-nv12-uv"),
             size: wgpu::Extent3d {
-                width: width / 2,
+                width: uv_width,
                 height: uv_height,
                 depth_or_array_layers: 1,
             },
@@ -598,6 +601,7 @@ impl Nv12Renderer {
     ) {
         self.ensure_textures(device, planes.width, planes.height, planes.pixel_format);
         self.write_color_matrix(queue, planes.matrix);
+        let uv_width = planes.width / planes.pixel_format.chroma_width_div();
         let uv_height = planes.height / planes.pixel_format.chroma_height_div();
 
         let y_tex = self.y_tex.as_ref().expect("allocated");
@@ -626,7 +630,7 @@ impl Nv12Renderer {
                 rows_per_image: Some(uv_height),
             },
             wgpu::Extent3d {
-                width: planes.width / 2,
+                width: uv_width,
                 height: uv_height,
                 depth_or_array_layers: 1,
             },
@@ -1357,6 +1361,51 @@ mod tests {
         assert!(
             report.max_colorbar_err <= 4,
             "GPU P422_10 color bar err too high: {}",
+            report.max_colorbar_err
+        );
+    }
+
+    #[test]
+    fn headless_wgpu_p444_8_full_chroma_renders_with_high_psnr() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new())
+            .expect("init headless wgpu Metal/Vulkan renderer");
+
+        let (yuv, ref_rgba) =
+            generate_test_card_with_format(640, 360, 0x4448, PixelFormat::P444_8);
+        let frame = VideoFrame {
+            frame_id: 0x4448,
+            width: 640,
+            height: 360,
+            pixel_format: PixelFormat::P444_8,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(yuv),
+        };
+
+        let timing = renderer
+            .render_frame(&frame)
+            .expect("render P444_8 on GPU");
+        let rendered_rgba = renderer.readback_rgba().expect("readback RGBA");
+        let report = verify_rendered_rgba(&ref_rgba, &rendered_rgba, 640, 360, 0x4448);
+        assert!(
+            report.barcode_ok,
+            "GPU P444_8 barcode mismatch: {report:?}"
+        );
+        assert!(
+            report.psnr_db > 45.0,
+            "GPU P444_8 full-chroma PSNR should exceed 45 dB: {:.2} dB (timing={timing:?})",
+            report.psnr_db
+        );
+        assert!(
+            report.max_colorbar_err <= 3,
+            "GPU P444_8 color bar err too high: {}",
             report.max_colorbar_err
         );
     }

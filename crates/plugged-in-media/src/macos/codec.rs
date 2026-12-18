@@ -441,15 +441,32 @@ impl MacHevcEncoder {
                 ffi::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
                 ffi::kCFBooleanTrue,
             );
+            let mut owned_profile_guard: Option<CfGuard> = None;
             let profile_level = match config.pixel_format {
                 PixelFormat::Nv12 => ffi::kVTProfileLevel_HEVC_Main_AutoLevel,
                 PixelFormat::P422_10 => ffi::kVTProfileLevel_HEVC_Main42210_AutoLevel,
+                PixelFormat::P444_8 => {
+                    // `kVTProfileLevel_HEVC_Main444_AutoLevel` is advertised at runtime by Apple
+                    // Silicon `ave.hevc` as `"HEVC_Main444_AutoLevel"` without a C linker symbol.
+                    let s = ffi::CFStringCreateWithCString(
+                        ptr::null(),
+                        c"HEVC_Main444_AutoLevel".as_ptr(),
+                        ffi::kCFStringEncodingUTF8,
+                    );
+                    if s.is_null() {
+                        ffi::kVTProfileLevel_HEVC_Main_AutoLevel
+                    } else {
+                        owned_profile_guard = Some(CfGuard(s));
+                        s
+                    }
+                }
             };
             let _ = ffi::VTSessionSetProperty(
                 session.cast(),
                 ffi::kVTCompressionPropertyKey_ProfileLevel,
                 profile_level,
             );
+            drop(owned_profile_guard);
             let _ = ffi::VTSessionSetProperty(
                 session.cast(),
                 ffi::kVTCompressionPropertyKey_AverageBitRate,
@@ -1143,6 +1160,59 @@ mod tests {
             1,
             "live bitrate change + forced IDR must reuse warm VT session"
         );
+    }
+
+    #[test]
+    fn macos_videotoolbox_hevc_444_8bit_roundtrip_passes_oracle() {
+        let width = 1280;
+        let height = 720;
+        let cfg = EncoderConfig {
+            width,
+            height,
+            fps: 120,
+            target_bitrate_bps: 20_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::P444_8,
+            matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: None,
+        };
+        let mut enc = MacHevcEncoder::new(cfg).expect("create VT HEVC Main444 encoder");
+        assert!(
+            enc.is_hardware_accelerated(),
+            "HEVC Main444 8-bit must run on Apple Silicon Media Engine hardware"
+        );
+        let mut dec = MacHevcDecoder::with_format(PixelFormat::P444_8, ColorMatrix::Bt709Full);
+        let mut src_pb = MacPixelBuffer::new_with_format(
+            width,
+            height,
+            PixelFormat::P444_8,
+            ColorMatrix::Bt709Full,
+        )
+        .expect("create 444f IOSurface CVPixelBuffer");
+
+        for frame_id in 1..=3u32 {
+            let (yuv, ref_rgba) =
+                generate_test_card_with_format(width, height, frame_id, PixelFormat::P444_8);
+            src_pb.copy_from_nv12(yuv.planes()).unwrap();
+            let encoded = enc
+                .encode_pixel_buffer(&src_pb, frame_id, frame_id as u64 * 8_333, frame_id == 1)
+                .expect("encode HEVC Main444 frame");
+            let decoded = dec.decode(&encoded).expect("decode HEVC Main444 frame");
+            assert!(decoded.is_gpu_backed());
+            let decoded_rgba = decoded
+                .with_nv12_planes(nv12_to_rgba_bt709_full)
+                .expect("read decoded P444_8 planes");
+            let report = verify_rendered_rgba(&ref_rgba, &decoded_rgba, width, height, frame_id);
+            assert!(
+                report.barcode_ok,
+                "4:4:4 barcode mismatch on frame {frame_id}: {report:?}"
+            );
+            assert!(
+                report.psnr_db > 38.0,
+                "4:4:4 PSNR too low on frame {frame_id}: {:.2} dB",
+                report.psnr_db
+            );
+        }
     }
 
     #[test]

@@ -22,25 +22,44 @@ pub enum PixelFormat {
     /// `Rg16Unorm` MSBs at full vertical resolution — doubles chroma resolution & 10-bit precision
     /// for razor-sharp colored terminal text on Apple Silicon `HEVC Main42210`).
     P422_10 = 2,
+    /// 8-bit 4:4:4 biplanar (`'444f'` / `'444v'`: Y plane `R8Unorm`, full-resolution interleaved
+    /// UV plane `Rg8Unorm` — full horizontal & vertical chroma for bit-sharp syntax text on
+    /// Apple-to-Apple `HEVC_Main444_AutoLevel` hardware pipelines).
+    P444_8 = 3,
 }
 
 impl PixelFormat {
-    /// Vertical chroma subsampling divisor (`2` for 4:2:0 NV12, `1` for 4:2:2 P422_10).
+    /// Horizontal chroma subsampling divisor (`2` for 4:2:0 NV12 and 4:2:2 P422_10, `1` for 4:4:4).
+    #[inline]
+    pub const fn chroma_width_div(self) -> u32 {
+        match self {
+            Self::Nv12 | Self::P422_10 => 2,
+            Self::P444_8 => 1,
+        }
+    }
+
+    /// Vertical chroma subsampling divisor (`2` for 4:2:0 NV12, `1` for 4:2:2 P422_10 and 4:4:4).
     #[inline]
     pub const fn chroma_height_div(self) -> u32 {
         match self {
             Self::Nv12 => 2,
-            Self::P422_10 => 1,
+            Self::P422_10 | Self::P444_8 => 1,
         }
     }
 
-    /// Bytes per Y sample (`1` for 8-bit NV12, `2` for 10-bit-in-16-bit P422_10).
+    /// Bytes per Y sample (`1` for 8-bit NV12/P444_8, `2` for 10-bit-in-16-bit P422_10).
     #[inline]
     pub const fn bytes_per_component(self) -> usize {
         match self {
-            Self::Nv12 => 1,
+            Self::Nv12 | Self::P444_8 => 1,
             Self::P422_10 => 2,
         }
+    }
+
+    /// Minimum tight row byte count for the interleaved UV plane of a frame `width` pixels wide.
+    #[inline]
+    pub const fn uv_row_bytes(self, width: u32) -> usize {
+        (width / self.chroma_width_div()) as usize * 2 * self.bytes_per_component()
     }
 }
 
@@ -84,12 +103,12 @@ impl Nv12Buffer {
         assert!(width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2));
         let bpc = pixel_format.bytes_per_component();
         let y_stride = width as usize * bpc;
-        let uv_stride = width as usize * bpc; // (width/2) pairs * 2 channels * bpc
+        let uv_stride = pixel_format.uv_row_bytes(width);
         let uv_rows = height as usize / pixel_format.chroma_height_div() as usize;
         let y_plane = vec![0u8; y_stride * height as usize];
         let mut uv_plane = vec![0u8; uv_stride * uv_rows];
         match pixel_format {
-            PixelFormat::Nv12 => uv_plane.fill(128),
+            PixelFormat::Nv12 | PixelFormat::P444_8 => uv_plane.fill(128),
             PixelFormat::P422_10 => {
                 for chunk in uv_plane.as_chunks_mut::<2>().0 {
                     *chunk = 0x8000u16.to_ne_bytes();
