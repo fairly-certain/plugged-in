@@ -133,7 +133,6 @@ cat >"$UNIT_DIR/plugged-in-agent.socket" <<'EOF'
 [Unit]
 Description=Plugged-In Single-Owner Graphical Seat Socket
 PartOf=graphical-session.target
-After=graphical-session.target
 
 [Socket]
 ListenStream=%t/plugged-in/seat.sock

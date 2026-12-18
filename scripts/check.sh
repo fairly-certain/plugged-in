@@ -263,6 +263,8 @@ if "PartOf=graphical-session.target" not in sock_unit or "WantedBy=graphical-ses
     sys.exit("FAIL: plugged-in-agent.socket must bind PartOf and WantedBy to graphical-session.target")
 if "WantedBy=sockets.target" in sock_unit:
     sys.exit("FAIL: plugged-in-agent.socket must not use WantedBy=sockets.target")
+if "After=graphical-session.target" in sock_unit:
+    sys.exit("FAIL: plugged-in-agent.socket must not set After=graphical-session.target (creates ordering cycle via sockets.target -> basic.target -> graphical-session.target)")
 if "ConditionEnvironment=" in svc_unit:
     sys.exit("FAIL: socket-activated plugged-in-agent.service must not set ConditionEnvironment= (causes trigger-limit-hit)")
 PY
