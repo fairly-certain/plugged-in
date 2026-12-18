@@ -249,6 +249,22 @@ if not m:
 val = float(m.group(1))
 if not (1.0 < val <= 1.5):
     sys.exit(f"FAIL: VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER={val} must stay in (1.0, 1.5]")
+
+# Linux systemd socket-activation hygiene: never pair an always-listening socket with a
+# ConditionEnvironment= gate on the activated service (triggers systemd trigger-limit-hit
+# and permanently unlinks seat.sock on GNOME logout/re-login).
+linux_install = pathlib.Path("scripts/install-agent-linux.sh").read_text(encoding="utf-8")
+sock_m = re.search(r"plugged-in-agent\.socket.*?<<'EOF'\n(.*?)\nEOF", linux_install, re.S)
+svc_m = re.search(r"plugged-in-agent\.service.*?<<EOF\n(.*?)\nEOF", linux_install, re.S)
+if not sock_m or not svc_m:
+    sys.exit("FAIL: plugged-in-agent systemd unit heredocs not found in scripts/install-agent-linux.sh")
+sock_unit, svc_unit = sock_m.group(1), svc_m.group(1)
+if "PartOf=graphical-session.target" not in sock_unit or "WantedBy=graphical-session.target" not in sock_unit:
+    sys.exit("FAIL: plugged-in-agent.socket must bind PartOf and WantedBy to graphical-session.target")
+if "WantedBy=sockets.target" in sock_unit:
+    sys.exit("FAIL: plugged-in-agent.socket must not use WantedBy=sockets.target")
+if "ConditionEnvironment=" in svc_unit:
+    sys.exit("FAIL: socket-activated plugged-in-agent.service must not set ConditionEnvironment= (causes trigger-limit-hit)")
 PY
 echo "    OK: forbid(unsafe_code), external-types guard, lean core split, zero UI/GPU deps in core+session, aws-lc-rs/TLS1.3-only, clean ReleaseAll seq, hill-climb invariants"
 

@@ -120,12 +120,20 @@ UNIT_DIR="$HOME/.config/systemd/user"
 mkdir -p "$BIN_DIR" "$UNIT_DIR"
 
 systemctl --user stop plugged-in-agent.service plugged-in-agent.socket >/dev/null 2>&1 || true
+systemctl --user disable plugged-in-agent.service plugged-in-agent.socket >/dev/null 2>&1 || true
+systemctl --user reset-failed plugged-in-agent.service plugged-in-agent.socket >/dev/null 2>&1 || true
 cp "$TARGET_DIR/release/plugged-in-agent" "$BIN_DIR/plugged-in-agent"
 chmod 755 "$BIN_DIR/plugged-in-agent"
 
+# Bind the socket itself to `graphical-session.target` and never put `ConditionEnvironment=` on
+# the socket-activated `.service`: otherwise a lingering socket with an unmet service condition
+# spins on client connects (e.g. `swd` polling while logged out), hits systemd's
+# `trigger-limit-hit`, unlinks `seat.sock`, and stays permanently dead after re-login.
 cat >"$UNIT_DIR/plugged-in-agent.socket" <<'EOF'
 [Unit]
 Description=Plugged-In Single-Owner Graphical Seat Socket
+PartOf=graphical-session.target
+After=graphical-session.target
 
 [Socket]
 ListenStream=%t/plugged-in/seat.sock
@@ -134,7 +142,7 @@ SocketMode=0600
 RemoveOnStop=true
 
 [Install]
-WantedBy=sockets.target
+WantedBy=graphical-session.target
 EOF
 
 cat >"$UNIT_DIR/plugged-in-agent.service" <<EOF
@@ -143,7 +151,6 @@ Description=Plugged-In Single-Owner Graphical Seat Agent
 Requires=plugged-in-agent.socket
 PartOf=graphical-session.target
 After=plugged-in-agent.socket graphical-session.target
-ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=simple
@@ -152,14 +159,16 @@ ExecStart=${BIN_DIR}/plugged-in-agent
 Restart=on-failure
 RestartSec=1
 RestartPreventExitStatus=75
-
-[Install]
-WantedBy=default.target
 EOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now plugged-in-agent.socket
-echo "Installed ${BIN_DIR}/plugged-in-agent and enabled plugged-in-agent.socket"
+systemctl --user enable plugged-in-agent.socket
+if systemctl --user is-active --quiet graphical-session.target || [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
+  systemctl --user start plugged-in-agent.socket
+  echo "Installed ${BIN_DIR}/plugged-in-agent and started plugged-in-agent.socket"
+else
+  echo "Installed ${BIN_DIR}/plugged-in-agent; plugged-in-agent.socket will start on graphical login"
+fi
 systemctl --user status plugged-in-agent.socket --no-pager || true
 
 # Only ask during a first, interactive Wayland install. Never open a sharing
