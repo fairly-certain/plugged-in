@@ -24,7 +24,7 @@ pub use display_mode::{
 };
 pub use ffi::{
     current_cursor_seed, elevate_current_thread_interactive, enable_background_cursor_control,
-    is_cursor_visible,
+    is_cursor_visible, is_secure_event_input_enabled,
 };
 pub use power::MacPowerBackend;
 pub use inject::{

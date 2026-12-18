@@ -1014,11 +1014,18 @@ unsafe extern "C" fn event_tap_callback(
         }
         kCGEventScrollWheel => {
             // SAFETY: `event` is valid.
-            let (is_cont, dx, dy) = unsafe {
+            let (is_cont, packed_phase, dx, dy) = unsafe {
                 let cont = CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) != 0;
                 if cont {
+                    let scroll = crate::macos::viewer_tap::cg_scroll_phase_to_protocol(
+                        CGEventGetIntegerValueField(event, kCGScrollWheelEventScrollPhase),
+                    );
+                    let momentum = crate::macos::viewer_tap::cg_momentum_phase_to_protocol(
+                        CGEventGetIntegerValueField(event, kCGScrollWheelEventMomentumPhase),
+                    );
                     (
                         true,
+                        plugged_in_protocol::ScrollPhase::pack(scroll, momentum),
                         CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2)
                             as i32,
                         CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1)
@@ -1027,13 +1034,14 @@ unsafe extern "C" fn event_tap_callback(
                 } else {
                     (
                         false,
+                        0,
                         CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2) as i32,
                         CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1) as i32,
                     )
                 }
             };
             if is_cont {
-                ctx.push(InputKind::ScrollContinuous, 0, dx * 256, dy * 256);
+                ctx.push(InputKind::ScrollContinuous, packed_phase, dx * 256, dy * 256);
             } else {
                 ctx.push(InputKind::ScrollDiscrete, 0, dx * 120, dy * 120);
             }

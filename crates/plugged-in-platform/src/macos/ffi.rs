@@ -360,3 +360,17 @@ pub fn current_cursor_seed() -> Option<i32> {
     // SAFETY: `f` is a resolved, non-null `int (void)` function with no preconditions.
     f.map(|f| unsafe { f() })
 }
+
+/// Returns `true` when any macOS application currently holds Secure Keyboard Entry
+/// (`EnableSecureEventInput`, e.g. password prompts, `sudo`, Terminal Secure Keyboard Entry).
+///
+/// While active, `CGEventTap` on the viewer side is blinded to keyboard events and user-space
+/// `CGEventPost` injection on the host side may be dropped by `SecurityAgent`.
+pub fn is_secure_event_input_enabled() -> bool {
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn IsSecureEventInputEnabled() -> u8;
+    }
+    // SAFETY: Pure read-only public Carbon HIToolbox query with no preconditions.
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}

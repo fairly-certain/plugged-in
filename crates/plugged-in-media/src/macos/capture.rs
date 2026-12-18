@@ -110,21 +110,36 @@ impl Default for VirtualDisplayConfig {
     }
 }
 
+/// Default backing pixel ceiling registered on `CGVirtualDisplayDescriptor` so
+/// [`MacVirtualDisplay::apply_settings`] can dynamically upsize up to 6K Pro Display XDR without
+/// tearing down the virtual monitor or scrambling windows.
+pub const DEFAULT_VIRTUAL_DISPLAY_MAX_WIDTH: u32 = 6016;
+pub const DEFAULT_VIRTUAL_DISPLAY_MAX_HEIGHT: u32 = 3384;
+
 /// RAII owner of a native macOS `CGVirtualDisplay` (headless Sidecar-style display).
 ///
 /// Releasing `MacVirtualDisplay` cleanly detaches and removes the virtual monitor from macOS.
 pub struct MacVirtualDisplay {
     raw: *mut c_void,
+    dispatch_queue: *mut c_void,
     display_id: u32,
     width: u32,
     height: u32,
+    max_width: u32,
+    max_height: u32,
+    refresh_hz: f64,
+    hi_dpi: bool,
+    terminated: Arc<AtomicBool>,
 }
 
-// SAFETY: `CGVirtualDisplay` is an immutable Obj-C handle whose only mutation on Drop is `release`.
+// SAFETY: `CGVirtualDisplay` and its serial `dispatch_queue_t` are owned exclusively by
+// `MacVirtualDisplay` and mutated only behind `&mut self` (or released once on `Drop`).
 unsafe impl Send for MacVirtualDisplay {}
 
 impl MacVirtualDisplay {
-    /// Create and attach a headless macOS virtual display matching `cfg`.
+    /// Create and attach a headless macOS virtual display matching `cfg`, registering a high
+    /// backing ceiling (`max(width, 6016) × max(height, 3384)`) so [`Self::apply_settings`] can
+    /// dynamically resize or switch refresh rates up to 120 Hz in place.
     pub fn new(cfg: VirtualDisplayConfig) -> Result<Self, MediaError> {
         if cfg.width == 0
             || cfg.height == 0
@@ -147,27 +162,26 @@ impl MacVirtualDisplay {
             fn sel_registerName(name: *const c_char) -> *mut c_void;
             fn objc_msgSend();
         }
+        unsafe extern "C" {
+            fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+            fn dispatch_release(object: *mut c_void);
+        }
 
         let c_name = CString::new(cfg.name.as_str())
             .map_err(|_| MediaError::Unavailable("virtual display name contained NUL".into()))?;
+        let max_width = cfg.width.max(DEFAULT_VIRTUAL_DISPLAY_MAX_WIDTH);
+        let max_height = cfg.height.max(DEFAULT_VIRTUAL_DISPLAY_MAX_HEIGHT);
+        let terminated = Arc::new(AtomicBool::new(false));
+        let terminated_cb = Arc::clone(&terminated);
 
         // SAFETY: Official Apple CoreGraphics `CGVirtualDisplay*` Objective-C classes and selectors
         // verified on macOS 14–27; every intermediate `alloc`/`init` object is released cleanly.
         unsafe {
             let cls_desc = objc_getClass(c"CGVirtualDisplayDescriptor".as_ptr());
-            let cls_mode = objc_getClass(c"CGVirtualDisplayMode".as_ptr());
-            let cls_settings = objc_getClass(c"CGVirtualDisplaySettings".as_ptr());
             let cls_display = objc_getClass(c"CGVirtualDisplay".as_ptr());
             let cls_str = objc_getClass(c"NSString".as_ptr());
-            let cls_arr = objc_getClass(c"NSArray".as_ptr());
 
-            if cls_desc.is_null()
-                || cls_mode.is_null()
-                || cls_settings.is_null()
-                || cls_display.is_null()
-                || cls_str.is_null()
-                || cls_arr.is_null()
-            {
+            if cls_desc.is_null() || cls_display.is_null() || cls_str.is_null() {
                 return Err(MediaError::Unavailable(
                     "CGVirtualDisplay runtime classes unavailable on this macOS version".into(),
                 ));
@@ -177,7 +191,6 @@ impl MacVirtualDisplay {
             let sel_init = sel_registerName(c"init".as_ptr());
             let sel_release = sel_registerName(c"release".as_ptr());
             let sel_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
-            let sel_arr_obj = sel_registerName(c"arrayWithObject:".as_ptr());
 
             let msg_0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
                 std::mem::transmute(objc_msgSend as *const c_void);
@@ -196,15 +209,6 @@ impl MacVirtualDisplay {
                 std::mem::transmute(objc_msgSend as *const c_void);
             let msg_set_pt: unsafe extern "C" fn(*mut c_void, *mut c_void, CGPoint) =
                 std::mem::transmute(objc_msgSend as *const c_void);
-            let msg_mode: unsafe extern "C" fn(
-                *mut c_void,
-                *mut c_void,
-                u32,
-                u32,
-                f64,
-            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
-            let msg_bool_arg: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool =
-                std::mem::transmute(objc_msgSend as *const c_void);
             let msg_u32: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32 =
                 std::mem::transmute(objc_msgSend as *const c_void);
             let msg_str: unsafe extern "C" fn(
@@ -213,18 +217,26 @@ impl MacVirtualDisplay {
                 *const c_char,
             ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
 
+            let dispatch_queue = dispatch_queue_create(
+                c"dev.fairlycertain.plugged-in.vdisplay".as_ptr(),
+                ptr::null(),
+            );
+            let term_block = RcBlock::new(move |_display: *mut c_void, _error: *mut c_void| {
+                terminated_cb.store(true, Ordering::Release);
+            });
+
             let desc = msg_0(msg_0(cls_desc, sel_alloc), sel_init);
             let ns_name = msg_str(cls_str, sel_utf8, c_name.as_ptr());
             msg_set_ptr(desc, sel_registerName(c"setName:".as_ptr()), ns_name);
             msg_set_u32(
                 desc,
                 sel_registerName(c"setMaxPixelsWide:".as_ptr()),
-                cfg.width,
+                max_width,
             );
             msg_set_u32(
                 desc,
                 sel_registerName(c"setMaxPixelsHigh:".as_ptr()),
-                cfg.height,
+                max_height,
             );
             msg_set_u32(desc, sel_registerName(c"setVendorID:".as_ptr()), 0x1E6D);
             msg_set_u32(desc, sel_registerName(c"setProductID:".as_ptr()), 0x5049);
@@ -232,6 +244,18 @@ impl MacVirtualDisplay {
                 desc,
                 sel_registerName(c"setSerialNum:".as_ptr()),
                 cfg.serial_num,
+            );
+            if !dispatch_queue.is_null() {
+                msg_set_ptr(
+                    desc,
+                    sel_registerName(c"setQueue:".as_ptr()),
+                    dispatch_queue,
+                );
+            }
+            msg_set_ptr(
+                desc,
+                sel_registerName(c"setTerminationHandler:".as_ptr()),
+                RcBlock::as_ptr(&term_block).cast::<c_void>(),
             );
             // Physical size ~24-inch 16:9 monitor for crisp HiDPI scaling.
             msg_set_size(
@@ -273,57 +297,149 @@ impl MacVirtualDisplay {
                 desc,
             );
             msg_void(desc, sel_release);
+            drop(term_block);
             if display.is_null() {
+                if !dispatch_queue.is_null() {
+                    dispatch_release(dispatch_queue);
+                }
                 return Err(MediaError::Unavailable(
                     "CGVirtualDisplay initWithDescriptor returned nil".into(),
                 ));
             }
 
-            let logical_w = if cfg.hi_dpi { cfg.width / 2 } else { cfg.width };
-            let logical_h = if cfg.hi_dpi {
-                cfg.height / 2
-            } else {
-                cfg.height
+            let display_id = msg_u32(display, sel_registerName(c"displayID".as_ptr()));
+            let mut this = Self {
+                raw: display,
+                dispatch_queue,
+                display_id,
+                width: cfg.width,
+                height: cfg.height,
+                max_width,
+                max_height,
+                refresh_hz: cfg.refresh_hz,
+                hi_dpi: cfg.hi_dpi,
+                terminated,
             };
+            if let Err(err) =
+                this.apply_settings(cfg.width, cfg.height, cfg.refresh_hz, cfg.hi_dpi)
+            {
+                return Err(err);
+            }
+            Ok(this)
+        }
+    }
+
+    /// Dynamically update resolution, refresh rate, and HiDPI mode in place via
+    /// `-[CGVirtualDisplay applySettings:]` without destroying the virtual monitor.
+    pub fn apply_settings(
+        &mut self,
+        width: u32,
+        height: u32,
+        refresh_hz: f64,
+        hi_dpi: bool,
+    ) -> Result<(), MediaError> {
+        if width == 0
+            || height == 0
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+            || width > self.max_width
+            || height > self.max_height
+        {
+            return Err(MediaError::InvalidDimensions { width, height });
+        }
+        if !refresh_hz.is_finite() || !(1.0..=240.0).contains(&refresh_hz) {
+            return Err(MediaError::Unavailable(format!(
+                "invalid virtual display refresh rate: {refresh_hz}"
+            )));
+        }
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {}
+        #[link(name = "Foundation", kind = "framework")]
+        unsafe extern "C" {}
+        #[link(name = "objc", kind = "dylib")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+
+        // SAFETY: `self.raw` is a live owned `CGVirtualDisplay` instance; all temporary ObjC
+        // mode/settings instances are released before returning.
+        unsafe {
+            let cls_mode = objc_getClass(c"CGVirtualDisplayMode".as_ptr());
+            let cls_settings = objc_getClass(c"CGVirtualDisplaySettings".as_ptr());
+            let cls_arr = objc_getClass(c"NSArray".as_ptr());
+            if cls_mode.is_null() || cls_settings.is_null() || cls_arr.is_null() {
+                return Err(MediaError::Unavailable(
+                    "CGVirtualDisplaySettings runtime classes unavailable".into(),
+                ));
+            }
+            let sel_alloc = sel_registerName(c"alloc".as_ptr());
+            let sel_init = sel_registerName(c"init".as_ptr());
+            let sel_release = sel_registerName(c"release".as_ptr());
+            let sel_arr_obj = sel_registerName(c"arrayWithObject:".as_ptr());
+
+            let msg_0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_ptr: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_set_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_set_u32: unsafe extern "C" fn(*mut c_void, *mut c_void, u32) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_mode: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                u32,
+                f64,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+            let msg_bool_arg: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool =
+                std::mem::transmute(objc_msgSend as *const c_void);
+
+            let logical_w = if hi_dpi { width / 2 } else { width };
+            let logical_h = if hi_dpi { height / 2 } else { height };
             let mode = msg_mode(
                 msg_0(cls_mode, sel_alloc),
                 sel_registerName(c"initWithWidth:height:refreshRate:".as_ptr()),
                 logical_w.max(320),
                 logical_h.max(240),
-                cfg.refresh_hz,
+                refresh_hz,
             );
             let modes = msg_ptr(cls_arr, sel_arr_obj, mode);
             let settings = msg_0(msg_0(cls_settings, sel_alloc), sel_init);
             msg_set_u32(
                 settings,
                 sel_registerName(c"setHiDPI:".as_ptr()),
-                u32::from(cfg.hi_dpi),
+                u32::from(hi_dpi),
             );
             msg_set_ptr(settings, sel_registerName(c"setModes:".as_ptr()), modes);
 
             let applied = msg_bool_arg(
-                display,
+                self.raw,
                 sel_registerName(c"applySettings:".as_ptr()),
                 settings,
             );
             msg_void(settings, sel_release);
             msg_void(mode, sel_release);
-
             if !applied {
-                msg_void(display, sel_release);
                 return Err(MediaError::Unavailable(
                     "CGVirtualDisplay applySettings failed".into(),
                 ));
             }
-
-            let display_id = msg_u32(display, sel_registerName(c"displayID".as_ptr()));
-            Ok(Self {
-                raw: display,
-                display_id,
-                width: cfg.width,
-                height: cfg.height,
-            })
         }
+
+        self.width = width;
+        self.height = height;
+        self.refresh_hz = refresh_hz;
+        self.hi_dpi = hi_dpi;
+        Ok(())
     }
 
     pub fn display_id(&self) -> u32 {
@@ -337,24 +453,51 @@ impl MacVirtualDisplay {
     pub fn height(&self) -> u32 {
         self.height
     }
+
+    pub fn max_width(&self) -> u32 {
+        self.max_width
+    }
+
+    pub fn max_height(&self) -> u32 {
+        self.max_height
+    }
+
+    pub fn refresh_hz(&self) -> f64 {
+        self.refresh_hz
+    }
+
+    pub fn hi_dpi(&self) -> bool {
+        self.hi_dpi
+    }
+
+    /// Returns `true` if WindowServer terminated this virtual display asynchronously.
+    pub fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for MacVirtualDisplay {
     fn drop(&mut self) {
-        if self.raw.is_null() {
-            return;
-        }
         #[link(name = "objc", kind = "dylib")]
         unsafe extern "C" {
             fn sel_registerName(name: *const c_char) -> *mut c_void;
             fn objc_msgSend();
         }
-        // SAFETY: Releases our owned `CGVirtualDisplay`, cleanly detaching the virtual monitor.
-        unsafe {
-            let sel_release = sel_registerName(c"release".as_ptr());
-            let msg_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            msg_void(self.raw, sel_release);
+        unsafe extern "C" {
+            fn dispatch_release(object: *mut c_void);
+        }
+        if !self.raw.is_null() {
+            // SAFETY: Releases our owned `CGVirtualDisplay`, cleanly detaching the virtual monitor.
+            unsafe {
+                let sel_release = sel_registerName(c"release".as_ptr());
+                let msg_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                msg_void(self.raw, sel_release);
+            }
+        }
+        if !self.dispatch_queue.is_null() {
+            // SAFETY: Balances `dispatch_queue_create` from `MacVirtualDisplay::new`.
+            unsafe { dispatch_release(self.dispatch_queue) };
         }
     }
 }

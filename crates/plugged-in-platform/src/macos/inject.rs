@@ -3,11 +3,35 @@
 use std::ptr;
 
 use plugged_in_protocol::key_state::MacModifierFlagsState;
-use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator};
+use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator, ScrollPhase};
 
 use crate::keymap::{ModifierPolicy, plan_macos_key_event};
 use crate::macos::ffi::*;
 use crate::traits::{DisplayBounds, InputInjector, PLUGGED_IN_SELF_TAG, PlatformError};
+
+/// Convert protocol [`ScrollPhase`] to Apple `kCGScrollWheelEventScrollPhase` bitmask.
+pub(crate) const fn protocol_scroll_phase_to_cg(phase: ScrollPhase) -> i64 {
+    match phase {
+        ScrollPhase::None => 0,
+        ScrollPhase::MayBegin => kCGScrollPhaseMayBegin,
+        ScrollPhase::Began => kCGScrollPhaseBegan,
+        ScrollPhase::Changed => kCGScrollPhaseChanged,
+        ScrollPhase::Ended => kCGScrollPhaseEnded,
+        ScrollPhase::Cancelled => kCGScrollPhaseCancelled,
+    }
+}
+
+/// Convert protocol [`ScrollPhase`] to Apple `kCGScrollWheelEventMomentumPhase` enum value.
+pub(crate) const fn protocol_momentum_phase_to_cg(phase: ScrollPhase) -> i64 {
+    match phase {
+        ScrollPhase::Began => kCGMomentumScrollPhaseBegin,
+        ScrollPhase::Changed => kCGMomentumScrollPhaseContinue,
+        ScrollPhase::Ended => kCGMomentumScrollPhaseEnd,
+        ScrollPhase::None | ScrollPhase::MayBegin | ScrollPhase::Cancelled => {
+            kCGMomentumScrollPhaseNone
+        }
+    }
+}
 
 /// Returns `true` if this process currently has macOS Accessibility (TCC) trust.
 /// Checks both `AXIsProcessTrusted()` and `CGPreflightPostEventAccess()` so live TCC toggles in
@@ -292,7 +316,11 @@ impl InputInjector for MacInputInjector {
                 // Wire units are 1/256 px -> convert back to integer pixel delta.
                 let dy_px = event.val_b / 256;
                 let dx_px = event.val_a / 256;
-                // SAFETY: `self.source` is valid; creates and posts a tagged pixel scroll event.
+                let (scroll_phase, momentum_phase) = ScrollPhase::unpack(event.code);
+                let cg_scroll_phase = protocol_scroll_phase_to_cg(scroll_phase);
+                let cg_momentum_phase = protocol_momentum_phase_to_cg(momentum_phase);
+                // SAFETY: `self.source` is valid; creates and posts a tagged pixel scroll event
+                // preserving continuous scroll and momentum phases for native macOS rubber-banding.
                 unsafe {
                     let ev = CGEventCreateScrollWheelEvent(
                         self.source,
@@ -306,6 +334,21 @@ impl InputInjector for MacInputInjector {
                             "CGEventCreateScrollWheelEvent returned null for ScrollContinuous"
                                 .into(),
                         ));
+                    }
+                    CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
+                    if cg_scroll_phase != 0 {
+                        CGEventSetIntegerValueField(
+                            ev,
+                            kCGScrollWheelEventScrollPhase,
+                            cg_scroll_phase,
+                        );
+                    }
+                    if cg_momentum_phase != 0 {
+                        CGEventSetIntegerValueField(
+                            ev,
+                            kCGScrollWheelEventMomentumPhase,
+                            cg_momentum_phase,
+                        );
                     }
                     self.post_tagged(ev);
                 }
@@ -448,5 +491,47 @@ mod tests {
             ctrl_c.cg_flags,
             kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK
         );
+    }
+
+    #[test]
+    fn scroll_and_momentum_phase_conversion_round_trips_with_viewer_tap() {
+        use crate::macos::viewer_tap::{
+            cg_momentum_phase_to_protocol, cg_scroll_phase_to_protocol,
+        };
+
+        for phase in [
+            ScrollPhase::None,
+            ScrollPhase::MayBegin,
+            ScrollPhase::Began,
+            ScrollPhase::Changed,
+            ScrollPhase::Ended,
+            ScrollPhase::Cancelled,
+        ] {
+            let cg = protocol_scroll_phase_to_cg(phase);
+            assert_eq!(cg_scroll_phase_to_protocol(cg), phase);
+        }
+
+        for phase in [
+            ScrollPhase::None,
+            ScrollPhase::Began,
+            ScrollPhase::Changed,
+            ScrollPhase::Ended,
+        ] {
+            let cg = protocol_momentum_phase_to_cg(phase);
+            assert_eq!(cg_momentum_phase_to_protocol(cg), phase);
+        }
+        assert_eq!(
+            protocol_momentum_phase_to_cg(ScrollPhase::Cancelled),
+            kCGMomentumScrollPhaseNone
+        );
+        assert_eq!(
+            protocol_momentum_phase_to_cg(ScrollPhase::MayBegin),
+            kCGMomentumScrollPhaseNone
+        );
+    }
+
+    #[test]
+    fn secure_event_input_query_succeeds() {
+        let _active = is_secure_event_input_enabled();
     }
 }
