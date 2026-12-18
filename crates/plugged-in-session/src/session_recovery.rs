@@ -22,6 +22,12 @@ use crate::{
 pub const RECOVERY_OVERALL_BUDGET: Duration = Duration::from_secs(45);
 pub const RECOVERY_MAX_ATTEMPTS: u32 = 6;
 pub const RECOVERY_PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Periodic probe cadence for upgrading an active Tailscale session back to Direct LAN/cable.
+pub const PROACTIVE_UPGRADE_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+/// Debounce window after a link/interface change before dialing a proactive shadow `G+1` pair.
+pub const PROACTIVE_UPGRADE_NET_CHANGE_DEBOUNCE: Duration = Duration::from_millis(75);
+/// Dual-leg `VO` input overlap window during a make-before-break `G -> G+1` cutover.
+pub const MBB_INPUT_OVERLAP_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryPhase {
@@ -49,6 +55,8 @@ pub enum LegFailureKind {
     MediaOnly,
     Both,
     PeerSuperseded,
+    /// Proactive make-before-break upgrade (e.g. Tailscale -> Direct LAN or Wi-Fi -> Thunderbolt).
+    ProactiveUpgrade,
 }
 
 impl LegFailureKind {
@@ -224,6 +232,160 @@ impl SessionRecoverySupervisor {
             self.next = started
                 .saturating_add(k * 2_000_000)
                 .max(now_us.saturating_add(k * 500_000));
+        }
+    }
+}
+
+/// Decide whether dual-leg `VO` input mirroring should be enabled.
+///
+/// Empirical Track 1 measurements proved that continuous mirroring over Tailscale on a single
+/// shared Wi-Fi radio burns ~10% Mac CPU for zero steady-state benefit and cannot defeat
+/// physical-layer `awdl0` radio blanking. Mirroring is therefore gated to:
+/// 1. active make-before-break cutover overlap windows (`500 ms`), or
+/// 2. genuinely disjoint physical interfaces (e.g. Thunderbolt/Ethernet + Wi-Fi, or Wi-Fi + Cellular).
+#[must_use]
+pub fn should_mirror_input_dual_leg(
+    in_cutover_overlap: bool,
+    primary_if_name: Option<&str>,
+    secondary_if_name: Option<&str>,
+) -> bool {
+    if in_cutover_overlap {
+        return true;
+    }
+    match (primary_if_name, secondary_if_name) {
+        (Some(a), Some(b)) => !a.is_empty() && !b.is_empty() && a != b,
+        _ => false,
+    }
+}
+
+/// Zero-allocation deduplicator for dual-leg (`G` + `G+1`) mirrored input datagrams during
+/// make-before-break cutovers or disjoint-NIC redundancy, backed by `SeqWindow`.
+#[derive(Debug, Default)]
+pub struct DualLegInputDeduper {
+    window: plugged_in_protocol::SeqWindow,
+    accepted: u64,
+    duplicates: u64,
+}
+
+impl DualLegInputDeduper {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            window: plugged_in_protocol::SeqWindow::new(),
+            accepted: 0,
+            duplicates: 0,
+        }
+    }
+
+    /// Returns `true` if `seq` is fresh and should be applied; `false` if already seen on the
+    /// sibling leg or outside the window.
+    #[inline]
+    pub fn accept(&mut self, seq: u64) -> bool {
+        if self.window.mark_seen(seq) {
+            self.accepted += 1;
+            true
+        } else {
+            self.duplicates += 1;
+            false
+        }
+    }
+
+    #[must_use]
+    pub const fn accepted(&self) -> u64 {
+        self.accepted
+    }
+
+    #[must_use]
+    pub const fn duplicates(&self) -> u64 {
+        self.duplicates
+    }
+}
+
+/// Deterministic scheduler for proactive Tailscale-to-Direct-LAN (or Wi-Fi-to-Thunderbolt/Wired)
+/// make-before-break shadow `G+1` upgrades.
+#[derive(Debug, Clone)]
+pub struct ProactiveUpgradeScheduler {
+    probe_interval_us: u64,
+    net_change_debounce_us: u64,
+    last_probe_us: Option<u64>,
+    pending_net_change_at_us: Option<u64>,
+    in_flight: bool,
+}
+
+impl Default for ProactiveUpgradeScheduler {
+    fn default() -> Self {
+        Self::new(
+            PROACTIVE_UPGRADE_PROBE_INTERVAL,
+            PROACTIVE_UPGRADE_NET_CHANGE_DEBOUNCE,
+        )
+    }
+}
+
+impl ProactiveUpgradeScheduler {
+    #[must_use]
+    pub fn new(probe_interval: Duration, net_change_debounce: Duration) -> Self {
+        Self {
+            probe_interval_us: probe_interval.as_micros() as u64,
+            net_change_debounce_us: net_change_debounce.as_micros() as u64,
+            last_probe_us: None,
+            pending_net_change_at_us: None,
+            in_flight: false,
+        }
+    }
+
+    /// Record an OS interface/route change (e.g. Thunderbolt cable plugged in or LAN joined).
+    pub fn on_network_change(&mut self, now_us: u64) {
+        self.pending_net_change_at_us =
+            Some(now_us.saturating_add(self.net_change_debounce_us));
+    }
+
+    /// Mark whether a shadow `G+1` upgrade attempt is currently running.
+    pub fn set_in_flight(&mut self, in_flight: bool, now_us: u64) {
+        self.in_flight = in_flight;
+        if in_flight {
+            self.last_probe_us = Some(now_us);
+            self.pending_net_change_at_us = None;
+        }
+    }
+
+    /// Returns `true` when the session should proactively dial a shadow `G+1` `quinn` `LegPair`
+    /// without disrupting active generation `G`.
+    ///
+    /// Upgrades trigger when:
+    /// - active path is `PathKind::Tailscale` and a `DirectLan` candidate or debounced network
+    ///   change / periodic probe interval elapsed, OR
+    /// - active path is `DirectLan` on a slower medium (e.g. Wi-Fi) and a higher-priority
+    ///   interface (Thunderbolt / Wired) just became active after the debounce window.
+    #[must_use]
+    pub fn should_probe_upgrade(
+        &self,
+        now_us: u64,
+        active_path: PathKind,
+        active_media: plugged_in_platform::InterfaceMediaKind,
+        best_available_media: Option<plugged_in_platform::InterfaceMediaKind>,
+        has_direct_lan_candidate: bool,
+    ) -> bool {
+        if self.in_flight || !has_direct_lan_candidate {
+            return false;
+        }
+        let debounced_ready = self
+            .pending_net_change_at_us
+            .is_some_and(|at| now_us >= at);
+        match active_path {
+            PathKind::Tailscale => {
+                if debounced_ready {
+                    return true;
+                }
+                match self.last_probe_us {
+                    None => true,
+                    Some(prev) => now_us.saturating_sub(prev) >= self.probe_interval_us,
+                }
+            }
+            PathKind::DirectLan => {
+                let better_medium = best_available_media
+                    .is_some_and(|m| m.priority_rank() < active_media.priority_rank());
+                better_medium && debounced_ready
+            }
         }
     }
 }
@@ -757,5 +919,99 @@ mod tests {
             assert!(result.is_err());
             assert!(control.is_closed() && media.is_closed());
         }
+    }
+
+    #[test]
+    fn dual_leg_input_policy_gates_single_radio_and_deduplicates_blackout() {
+        assert!(should_mirror_input_dual_leg(true, Some("en0"), Some("en0")));
+        assert!(!should_mirror_input_dual_leg(
+            false,
+            Some("en0"),
+            Some("en0")
+        ));
+        assert!(!should_mirror_input_dual_leg(false, Some("en0"), None));
+        assert!(should_mirror_input_dual_leg(
+            false,
+            Some("bridge0"),
+            Some("en0")
+        ));
+
+        let mut deduper = DualLegInputDeduper::new();
+        // Simulate 250 Hz stream across a 350 ms primary blackout (88 seqs arrive on leg G+1 only).
+        for seq in 1u64..=200 {
+            let primary_blackout = (50..138).contains(&seq);
+            let got_primary = !primary_blackout && deduper.accept(seq);
+            let got_secondary = deduper.accept(seq);
+            assert!(
+                got_primary ^ got_secondary,
+                "seq {seq} must be delivered exactly once"
+            );
+        }
+        assert_eq!(deduper.accepted(), 200);
+        assert_eq!(deduper.duplicates(), 112);
+    }
+
+    #[test]
+    fn proactive_upgrade_scheduler_promotes_tailscale_and_thunderbolt_debounced() {
+        use plugged_in_platform::InterfaceMediaKind;
+
+        let mut sched = ProactiveUpgradeScheduler::default();
+        assert!(sched.should_probe_upgrade(
+            0,
+            PathKind::Tailscale,
+            InterfaceMediaKind::Wifi,
+            Some(InterfaceMediaKind::Wifi),
+            true,
+        ));
+        sched.set_in_flight(true, 1_000);
+        assert!(!sched.should_probe_upgrade(
+            2_000,
+            PathKind::Tailscale,
+            InterfaceMediaKind::Wifi,
+            Some(InterfaceMediaKind::Wifi),
+            true,
+        ));
+        sched.set_in_flight(false, 2_000);
+        // Before 15 s periodic interval, does not spam.
+        assert!(!sched.should_probe_upgrade(
+            5_000_000,
+            PathKind::Tailscale,
+            InterfaceMediaKind::Wifi,
+            Some(InterfaceMediaKind::Wifi),
+            true,
+        ));
+        // After 15 s periodic interval, retries LAN upgrade.
+        assert!(sched.should_probe_upgrade(
+            16_000_000,
+            PathKind::Tailscale,
+            InterfaceMediaKind::Wifi,
+            Some(InterfaceMediaKind::Wifi),
+            true,
+        ));
+
+        // On Direct LAN Wi-Fi, plugging in Thunderbolt triggers upgrade only after 75 ms debounce.
+        sched.on_network_change(20_000_000);
+        assert!(!sched.should_probe_upgrade(
+            20_050_000,
+            PathKind::DirectLan,
+            InterfaceMediaKind::Wifi,
+            Some(InterfaceMediaKind::Thunderbolt),
+            true,
+        ));
+        assert!(sched.should_probe_upgrade(
+            20_080_000,
+            PathKind::DirectLan,
+            InterfaceMediaKind::Wifi,
+            Some(InterfaceMediaKind::Thunderbolt),
+            true,
+        ));
+        // No upgrade when already on Thunderbolt.
+        assert!(!sched.should_probe_upgrade(
+            20_080_000,
+            PathKind::DirectLan,
+            InterfaceMediaKind::Thunderbolt,
+            Some(InterfaceMediaKind::Thunderbolt),
+            true,
+        ));
     }
 }

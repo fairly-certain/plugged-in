@@ -9,14 +9,17 @@ use std::time::Duration;
 
 use plugged_in_platform::{InterfaceAddr, NetworkCoordinator};
 use plugged_in_transport::{
-    NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TransportError, expand_dial_candidates,
-    is_link_local_socket_addr,
+    NodeId, PathKind, PeerSession, QuicPeer, SessionRole, TailscaleLanProximityHint,
+    TransportError, discover_tailscale, expand_dial_candidates, is_link_local_socket_addr,
 };
 use tokio::time::Instant;
 
 use super::{PINNED_HAPPY_EYEBALLS_HEADSTART, PINNED_LINK_LOCAL_HEADSTART};
 use crate::binding::{BindLegRole, SingleUseBindSlot, send_bind_proof};
 use crate::pairing::accept_bound_leg;
+
+/// Bounded lookup budget for the best-effort Tailscale `CurAddr` scheduling hint.
+const TAILSCALE_HINT_TIMEOUT: Duration = Duration::from_millis(120);
 
 /// Bounded reverse-dial retry schedule (ADR-004 §2): `0, 75, 200, 500, 1000 ms` then every 1 s.
 const DIAL_RETRY_BACKOFF_MS: [u64; 5] = [0, 75, 200, 500, 1000];
@@ -80,9 +83,25 @@ fn off_subnet(routable: &[(SocketAddr, PathKind)], interfaces: &[InterfaceAddr])
 /// the WAN fallback timer while keeping LAN first on simultaneous success.
 /// A later wave also starts as soon as every attempt already in flight has failed. Returns
 /// `(start offset, candidates)` for every non-empty wave, in start order.
+#[cfg(test)]
 pub(crate) fn pinned_dial_waves(
     candidates: &[(SocketAddr, PathKind)],
     interfaces: &[InterfaceAddr],
+) -> Vec<(Duration, Vec<(SocketAddr, PathKind)>)> {
+    pinned_dial_waves_with_hint(candidates, interfaces, TailscaleLanProximityHint::Unknown)
+}
+
+/// Like [`pinned_dial_waves`], incorporating a best-effort [`TailscaleLanProximityHint`]:
+///
+/// - [`TailscaleLanProximityHint::DifferentNat`] collapses the Tailscale stagger to `0 ms` even
+///   when both hosts share a colliding RFC 1918 `/24` (e.g. `192.168.0.x` on two separate home
+///   routers or `172.28.0.x` bridges), while keeping Direct LAN candidates ahead in wave 0.
+/// - [`TailscaleLanProximityHint::SameLan`] promotes any `DirectLan` candidate matching
+///   `direct_ip` to slot 0 of wave 0.
+pub(crate) fn pinned_dial_waves_with_hint(
+    candidates: &[(SocketAddr, PathKind)],
+    interfaces: &[InterfaceAddr],
+    hint: TailscaleLanProximityHint,
 ) -> Vec<(Duration, Vec<(SocketAddr, PathKind)>)> {
     let mut routable = Vec::new();
     let mut link_local = Vec::new();
@@ -94,9 +113,20 @@ pub(crate) fn pinned_dial_waves(
             PathKind::DirectLan => routable.push((addr, path)),
         }
     }
-    if !tailscale.is_empty() && off_subnet(&routable, interfaces) {
-        // A single wave avoids an extra timer wake. A /24 mismatch does not
-        // rule out routed LAN or IPv6 reachability. Still race every address.
+    if let TailscaleLanProximityHint::SameLan { direct_ip } = hint {
+        if let Some(pos) = routable.iter().position(|(a, _)| a.ip() == direct_ip) {
+            let promoted = routable.remove(pos);
+            routable.insert(0, promoted);
+        } else if let Some(pos) = link_local.iter().position(|(a, _)| a.ip() == direct_ip) {
+            let promoted = link_local.remove(pos);
+            link_local.insert(0, promoted);
+        }
+    }
+    if !tailscale.is_empty()
+        && (hint == TailscaleLanProximityHint::DifferentNat || off_subnet(&routable, interfaces))
+    {
+        // A single wave avoids an extra timer wake. A /24 mismatch or WAN CurAddr hint does not
+        // rule out routed LAN or IPv6 reachability. Still race every address with LAN first.
         routable.extend(link_local);
         routable.extend(tailscale);
         return vec![(Duration::ZERO, routable)];
@@ -121,12 +151,29 @@ pub(crate) fn pinned_dial_waves(
     .collect()
 }
 
+async fn lookup_tailscale_proximity_hint(
+    dialable: &[(SocketAddr, PathKind)],
+    interfaces: &[InterfaceAddr],
+) -> TailscaleLanProximityHint {
+    let Some((ts_addr, _)) = dialable.iter().find(|(_, p)| *p == PathKind::Tailscale) else {
+        return TailscaleLanProximityHint::Unknown;
+    };
+    if !dialable.iter().any(|(_, p)| *p == PathKind::DirectLan) {
+        return TailscaleLanProximityHint::Unknown;
+    }
+    match tokio::time::timeout(TAILSCALE_HINT_TIMEOUT, discover_tailscale()).await {
+        Ok(Ok(status)) => status.lan_proximity_hint_for_peer(ts_addr.ip(), interfaces),
+        Ok(Err(_)) | Err(_) => TailscaleLanProximityHint::Unknown,
+    }
+}
+
 async fn dial_pinned_happy_eyeballs(
     peer: &QuicPeer,
     candidates: &[(SocketAddr, PathKind)],
     role: SessionRole,
     expected_peer: NodeId,
     interfaces: &[InterfaceAddr],
+    hint: TailscaleLanProximityHint,
 ) -> Result<(PeerSession, SocketAddr, PathKind), TransportError> {
     if candidates.is_empty() {
         return Err(TransportError::Config(
@@ -152,7 +199,7 @@ async fn dial_pinned_happy_eyeballs(
 
     let started = Instant::now();
     let mut pending: VecDeque<(Duration, Vec<(SocketAddr, PathKind)>)> =
-        pinned_dial_waves(candidates, interfaces).into();
+        pinned_dial_waves_with_hint(candidates, interfaces, hint).into();
     let mut active: Vec<PinnedDialFuture<'_>> = Vec::new();
     let mut last_err: Option<TransportError> = None;
 
@@ -264,9 +311,7 @@ pub async fn dial_pinned_leg_with_scope_ids(
     let deadline_at = Instant::now() + deadline;
     // Snapshot once per mixed leg, never for a single transport or on retries.
     let interfaces = if dialable.iter().any(|(_, p)| *p == PathKind::Tailscale)
-        && dialable
-            .iter()
-            .any(|(a, p)| a.is_ipv4() && *p == PathKind::DirectLan)
+        && dialable.iter().any(|(_, p)| *p == PathKind::DirectLan)
     {
         NetworkCoordinator::system()
             .snapshot_interfaces()
@@ -274,6 +319,7 @@ pub async fn dial_pinned_leg_with_scope_ids(
     } else {
         Vec::new()
     };
+    let proximity_hint = lookup_tailscale_proximity_hint(&dialable, &interfaces).await;
     let mut attempt = 0usize;
     let (session, addr, path) = loop {
         let backoff = DIAL_RETRY_BACKOFF_MS.get(attempt).copied().unwrap_or(1000);
@@ -288,7 +334,14 @@ pub async fn dial_pinned_leg_with_scope_ids(
         let remaining = deadline_at.saturating_duration_since(Instant::now());
         match tokio::time::timeout(
             remaining,
-            dial_pinned_happy_eyeballs(peer, &dialable, role, expected_peer, &interfaces),
+            dial_pinned_happy_eyeballs(
+                peer,
+                &dialable,
+                role,
+                expected_peer,
+                &interfaces,
+                proximity_hint,
+            ),
         )
         .await
         {
@@ -318,4 +371,69 @@ pub async fn accept_pinned_leg(
         plugged_in_media::prewarm_platform_encoder_async();
     }
     accept_bound_leg(peer, leg, slot, Instant::now() + deadline).await
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+
+    fn lan_iface(ip: &str) -> InterfaceAddr {
+        InterfaceAddr {
+            if_name: "wlp2s0".into(),
+            if_index: 3,
+            ip: ip.parse().unwrap(),
+            is_up: true,
+            is_running: true,
+            is_loopback: false,
+            is_point_to_point: false,
+            is_tunnel_or_virtual: false,
+        }
+    }
+
+    #[test]
+    fn different_nat_hint_collapses_stagger_even_on_rfc1918_collision() {
+        let local = [lan_iface("192.168.0.65")];
+        let candidates = [
+            ("192.168.0.12:9000".parse().unwrap(), PathKind::DirectLan),
+            ("100.64.0.3:9000".parse().unwrap(), PathKind::Tailscale),
+        ];
+        // Without hint, same /24 keeps Tailscale staggered.
+        let baseline = pinned_dial_waves_with_hint(
+            &candidates,
+            &local,
+            TailscaleLanProximityHint::Unknown,
+        );
+        assert_eq!(baseline.len(), 2);
+        assert_eq!(baseline[1].0, PINNED_HAPPY_EYEBALLS_HEADSTART);
+
+        // With DifferentNat hint, both race in wave 0 (0 ms stagger) while keeping LAN first.
+        let collapsed = pinned_dial_waves_with_hint(
+            &candidates,
+            &local,
+            TailscaleLanProximityHint::DifferentNat,
+        );
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].0, Duration::ZERO);
+        assert_eq!(collapsed[0].1[0].1, PathKind::DirectLan);
+        assert_eq!(collapsed[0].1[1].1, PathKind::Tailscale);
+    }
+
+    #[test]
+    fn same_lan_hint_promotes_matching_cur_addr_to_slot_zero() {
+        let local = [lan_iface("192.168.0.65")];
+        let candidates = [
+            ("10.0.0.5:9000".parse().unwrap(), PathKind::DirectLan),
+            ("192.168.0.12:9000".parse().unwrap(), PathKind::DirectLan),
+            ("100.64.0.2:9000".parse().unwrap(), PathKind::Tailscale),
+        ];
+        let waves = pinned_dial_waves_with_hint(
+            &candidates,
+            &local,
+            TailscaleLanProximityHint::SameLan {
+                direct_ip: "192.168.0.12".parse().unwrap(),
+            },
+        );
+        assert_eq!(waves[0].0, Duration::ZERO);
+        assert_eq!(waves[0].1[0].0, "192.168.0.12:9000".parse().unwrap());
+    }
 }

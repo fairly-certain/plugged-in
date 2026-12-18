@@ -76,6 +76,22 @@ pub fn is_hybrid_pq_protocol(proto: &str) -> bool {
     lower == "wg-v1-ts-pqh-v1" || lower.contains("-pqh-")
 }
 
+/// Best-effort LAN proximity scheduling hint derived from Tailscale `CurAddr` / route state.
+///
+/// Used strictly to order Happy-Eyeballs waves (collapsing Tailscale stagger to `0 ms` on RFC 1918
+/// collisions across different NATs or promoting a proven LAN `CurAddr` to slot 0). Cryptographic
+/// identity (`ML-DSA-65` RPK + `MAGIC_BIND`) always remains the sole security authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailscaleLanProximityHint {
+    /// Tailscale already holds a direct WireGuard session to a local-LAN IP on this peer.
+    SameLan { direct_ip: IpAddr },
+    /// Tailscale reports a public WAN `CurAddr` or active relay, so any advertised RFC 1918
+    /// candidate likely belongs to a different LAN/NAT.
+    DifferentNat,
+    /// Insufficient live Tailscale evidence; keep normal Happy-Eyeballs stagger.
+    Unknown,
+}
+
 impl TailscalePeer {
     pub fn ipv4(&self) -> Option<Ipv4Addr> {
         self.tailscale_ips.iter().find_map(|ip| match ip {
@@ -91,6 +107,18 @@ impl TailscalePeer {
             IpAddr::V6(v6) => Some(*v6),
         })
     }
+
+    /// Parse the remote IP inside `TailscalePath::Direct(cur_addr)`, if present.
+    #[must_use]
+    pub fn direct_cur_addr_ip(&self) -> Option<IpAddr> {
+        let TailscalePath::Direct(ref raw) = self.path else {
+            return None;
+        };
+        if let Ok(sock) = raw.parse::<std::net::SocketAddr>() {
+            return Some(sock.ip());
+        }
+        raw.parse::<IpAddr>().ok()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +131,54 @@ impl TailscaleStatus {
     /// The peer (never this node) owning the Tailscale address `ip`.
     pub fn peer_by_ip(&self, ip: IpAddr) -> Option<&TailscalePeer> {
         self.peers.iter().find(|p| p.tailscale_ips.contains(&ip))
+    }
+
+    /// Derive a non-authoritative Happy-Eyeballs LAN proximity hint for the peer owning
+    /// `peer_tailscale_ip` given this host's active interfaces.
+    #[must_use]
+    pub fn lan_proximity_hint_for_peer(
+        &self,
+        peer_tailscale_ip: IpAddr,
+        local_interfaces: &[plugged_in_platform::InterfaceAddr],
+    ) -> TailscaleLanProximityHint {
+        let Some(peer) = self.peer_by_ip(peer_tailscale_ip) else {
+            return TailscaleLanProximityHint::Unknown;
+        };
+        if let Some(direct_ip) = peer.direct_cur_addr_ip() {
+            match direct_ip {
+                IpAddr::V4(v4) if crate::candidates::is_allowed_direct_lan_ipv4(v4) => {
+                    let shares_local_subnet = local_interfaces.iter().any(|iface| {
+                        iface.is_active_lan()
+                            && matches!(iface.ip, IpAddr::V4(local) if local.octets()[..3] == v4.octets()[..3])
+                    });
+                    if shares_local_subnet || v4.is_link_local() {
+                        return TailscaleLanProximityHint::SameLan { direct_ip };
+                    }
+                    return TailscaleLanProximityHint::Unknown;
+                }
+                IpAddr::V6(v6) if crate::candidates::is_link_local_ipv6(v6) => {
+                    return TailscaleLanProximityHint::SameLan { direct_ip };
+                }
+                IpAddr::V4(v4)
+                    if !v4.is_loopback() && !crate::candidates::is_tailscale_ipv4(v4) =>
+                {
+                    return TailscaleLanProximityHint::DifferentNat;
+                }
+                IpAddr::V6(v6)
+                    if !v6.is_loopback() && !crate::candidates::is_tailscale_ipv6(v6) =>
+                {
+                    return TailscaleLanProximityHint::DifferentNat;
+                }
+                _ => return TailscaleLanProximityHint::Unknown,
+            }
+        }
+        if matches!(
+            peer.network_path,
+            NetworkPath::TailscaleDerp { .. } | NetworkPath::TailscalePeerRelay
+        ) {
+            return TailscaleLanProximityHint::DifferentNat;
+        }
+        TailscaleLanProximityHint::Unknown
     }
 }
 
@@ -2595,5 +2671,49 @@ mod tests {
                 )]
             );
         }
+    }
+
+    #[test]
+    fn lan_proximity_hint_detects_same_lan_vs_different_nat_and_derp() {
+        use plugged_in_platform::InterfaceAddr;
+
+        let local = vec![InterfaceAddr {
+            if_name: "wlp2s0".into(),
+            if_index: 3,
+            ip: "192.168.0.65".parse().unwrap(),
+            is_up: true,
+            is_running: true,
+            is_loopback: false,
+            is_point_to_point: false,
+            is_tunnel_or_virtual: false,
+        }];
+        let json = r#"{
+            "Self": {"HostName": "linux", "TailscaleIPs": ["100.64.0.1"], "Online": true},
+            "Peer": {
+                "p1": {"HostName": "mac", "TailscaleIPs": ["100.64.0.2"], "Online": true, "Active": true, "CurAddr": "192.168.0.12:41641"},
+                "p2": {"HostName": "paris", "TailscaleIPs": ["100.64.0.3"], "Online": true, "Active": true, "CurAddr": "51.159.211.160:41641"},
+                "p3": {"HostName": "derp-box", "TailscaleIPs": ["100.64.0.4"], "Online": true, "Active": true, "CurAddr": "", "Relay": "fra"},
+                "p4": {"HostName": "idle-box", "TailscaleIPs": ["100.64.0.5"], "Online": true, "Active": false, "CurAddr": ""}
+            }
+        }"#;
+        let status = parse_status_json(json).unwrap();
+        assert_eq!(
+            status.lan_proximity_hint_for_peer("100.64.0.2".parse().unwrap(), &local),
+            TailscaleLanProximityHint::SameLan {
+                direct_ip: "192.168.0.12".parse().unwrap()
+            }
+        );
+        assert_eq!(
+            status.lan_proximity_hint_for_peer("100.64.0.3".parse().unwrap(), &local),
+            TailscaleLanProximityHint::DifferentNat
+        );
+        assert_eq!(
+            status.lan_proximity_hint_for_peer("100.64.0.4".parse().unwrap(), &local),
+            TailscaleLanProximityHint::DifferentNat
+        );
+        assert_eq!(
+            status.lan_proximity_hint_for_peer("100.64.0.5".parse().unwrap(), &local),
+            TailscaleLanProximityHint::Unknown
+        );
     }
 }

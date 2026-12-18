@@ -61,8 +61,8 @@ pub use quic::{
 };
 pub use sim::{InMemoryLink, NetProfile, PacketDelivery, SimSession, SimStats};
 pub use tailscale::{
-    IpnBusNotification, IpnBusStream, LocalApiClient, LocalApiEndpoint, TailscalePath,
-    TailscalePathTransition, TailscalePathWatcher, TailscalePeer, TailscaleStatus,
+    IpnBusNotification, IpnBusStream, LocalApiClient, LocalApiEndpoint, TailscaleLanProximityHint,
+    TailscalePath, TailscalePathTransition, TailscalePathWatcher, TailscalePeer, TailscaleStatus,
     TailscaleStatusUpdate, TailscaleWatcherConfig, discover_tailscale,
 };
 pub use traits::{
