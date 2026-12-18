@@ -147,6 +147,7 @@ ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=simple
+Environment=AMD_DEBUG=lowlatencyenc
 ExecStart=${BIN_DIR}/plugged-in-agent
 Restart=on-failure
 RestartSec=1

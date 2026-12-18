@@ -136,6 +136,7 @@ fn restore_display_mode(context: &str) {
 }
 
 fn main() {
+    plugged_in_platform::configure_low_latency_gpu_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("plugged-in-agent [--takeover] [--arm-unattended]");

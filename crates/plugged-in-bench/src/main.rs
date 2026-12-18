@@ -1209,6 +1209,7 @@ fn interactive_current_thread_rt() -> tokio::runtime::Runtime {
 }
 
 fn main() {
+    plugged_in_platform::configure_low_latency_gpu_env();
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("sim");
 
