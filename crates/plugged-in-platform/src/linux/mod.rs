@@ -8,6 +8,7 @@ pub mod driver;
 pub mod power;
 pub mod remote_desktop;
 pub mod screencast;
+pub mod uhid;
 pub mod uinput;
 
 pub use capture::{LinuxCaptureControl, run_wayland_capture};
@@ -22,6 +23,10 @@ pub use remote_desktop::{
 pub use screencast::{
     LinuxScreenCastSession, PendingLinuxScreenCast, PipeWireStreamInfo, ScreenCastMode,
     has_persisted_screencast_token, has_persisted_screencast_token_for,
+};
+pub use uhid::{
+    LinuxUhidTouchpad, PTP_HEIGHT_UNITS, PTP_INPUT_REPORT_LEN, PTP_MAX_CONTACTS, PTP_WIDTH_UNITS,
+    PtpContact, encode_ptp_input_report, ptp_report_descriptor,
 };
 pub use uinput::LinuxUinputInjector;
 
