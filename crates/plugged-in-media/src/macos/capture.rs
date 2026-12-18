@@ -320,11 +320,7 @@ impl MacVirtualDisplay {
                 hi_dpi: cfg.hi_dpi,
                 terminated,
             };
-            if let Err(err) =
-                this.apply_settings(cfg.width, cfg.height, cfg.refresh_hz, cfg.hi_dpi)
-            {
-                return Err(err);
-            }
+            this.apply_settings(cfg.width, cfg.height, cfg.refresh_hz, cfg.hi_dpi)?;
             Ok(this)
         }
     }
