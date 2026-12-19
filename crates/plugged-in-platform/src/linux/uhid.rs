@@ -16,7 +16,32 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
+use plugged_in_protocol::ScrollPhase;
+
 use crate::traits::PlatformError;
+
+/// Environment variable that explicitly opts into routing continuous trackpad scrolls through
+/// a virtual `/dev/uhid` Precision Touchpad while keeping EIS/uinput as the primary pointer.
+pub const PLUGGED_IN_UHID_TOUCHPAD_ENV: &str = "PLUGGED_IN_LINUX_UHID_TOUCHPAD";
+
+/// Parse an opt-in environment flag value (`1`, `true`, `yes`, `on`, case-insensitive).
+#[must_use]
+pub fn uhid_touchpad_env_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Returns `true` when the user explicitly opted into the virtual `/dev/uhid` Precision
+/// Touchpad backend via [`PLUGGED_IN_UHID_TOUCHPAD_ENV`].
+#[must_use]
+pub fn uhid_touchpad_opt_in_enabled() -> bool {
+    let val = std::env::var(PLUGGED_IN_UHID_TOUCHPAD_ENV).ok();
+    uhid_touchpad_env_enabled(val.as_deref())
+}
 
 /// Maximum simultaneous finger contacts advertised by the virtual Precision Touchpad.
 pub const PTP_MAX_CONTACTS: usize = 5;
@@ -121,54 +146,27 @@ const PTP_TRAILER: &[u8] = &[
     0x95, 0x01, // Report Count (1)
     0x81, 0x03, // Input (Const,Var,Abs)
     // Feature Report 2: Contact Count Maximum + Button Type (0 = Clickpad)
-    0x85, 0x02,
-    0x05, 0x0D,
-    0x09, 0x55, // Contact Count Maximum
+    0x85, 0x02, 0x05, 0x0D, 0x09, 0x55, // Contact Count Maximum
     0x09, 0x59, // Pad Type
-    0x15, 0x00,
-    0x25, 0x0F,
-    0x75, 0x04,
-    0x95, 0x02,
-    0xB1, 0x02, // Feature (Data,Var,Abs)
+    0x15, 0x00, 0x25, 0x0F, 0x75, 0x04, 0x95, 0x02, 0xB1, 0x02, // Feature (Data,Var,Abs)
     // Feature Report 3: PTPHQA Certification Blob (256 bytes)
-    0x85, 0x03,
-    0x06, 0x00, 0xFF, // Vendor Defined 0xFF00
-    0x09, 0xC5,       // PTPHQA
-    0x15, 0x00,
-    0x26, 0xFF, 0x00,
-    0x75, 0x08,
-    0x96, 0x00, 0x01, // Report Count (256)
-    0xB1, 0x02,
-    0xC0, // End Collection (Touch Pad)
+    0x85, 0x03, 0x06, 0x00, 0xFF, // Vendor Defined 0xFF00
+    0x09, 0xC5, // PTPHQA
+    0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x96, 0x00, 0x01, // Report Count (256)
+    0xB1, 0x02, 0xC0, // End Collection (Touch Pad)
     // Configuration Collection
     0x05, 0x0D, // Usage Page (Digitizers)
     0x09, 0x0E, // Usage (Configuration)
     0xA1, 0x01, // Collection (Application)
     0x85, 0x04, // Report ID (4): Input Mode
     0x09, 0x22, // Usage (Finger)
-    0xA1, 0x02,
-    0x09, 0x52, // Input Mode
-    0x15, 0x00,
-    0x25, 0x0F,
-    0x75, 0x08,
-    0x95, 0x01,
-    0xB1, 0x02,
-    0xC0,
-    0x85, 0x05, // Report ID (5): Selective Reporting
-    0x09, 0x22,
-    0xA1, 0x02,
-    0x09, 0x57, // Surface Switch
+    0xA1, 0x02, 0x09, 0x52, // Input Mode
+    0x15, 0x00, 0x25, 0x0F, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02, 0xC0, 0x85,
+    0x05, // Report ID (5): Selective Reporting
+    0x09, 0x22, 0xA1, 0x02, 0x09, 0x57, // Surface Switch
     0x09, 0x58, // Button Switch
-    0x15, 0x00,
-    0x25, 0x01,
-    0x75, 0x01,
-    0x95, 0x02,
-    0xB1, 0x02,
-    0x75, 0x06,
-    0x95, 0x01,
-    0xB1, 0x03,
-    0xC0,
-    0xC0,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0xB1, 0x02, 0x75, 0x06, 0x95, 0x01, 0xB1, 0x03,
+    0xC0, 0xC0,
 ];
 
 const PTP_REPORT_DESCRIPTOR_LEN: usize =
@@ -289,7 +287,12 @@ fn build_input2_event(report: &[u8]) -> Vec<u8> {
 }
 
 /// Build a `UHID_GET_REPORT_REPLY` response for kernel feature queries from `hid-multitouch`.
-fn build_get_report_reply(req_id: u32, rnum: u8, input_mode: u8, selective_reporting: u8) -> Vec<u8> {
+fn build_get_report_reply(
+    req_id: u32,
+    rnum: u8,
+    input_mode: u8,
+    selective_reporting: u8,
+) -> Vec<u8> {
     let mut buf = vec![0u8; 4 + 4 + 2 + 2 + 257];
     buf[0..4].copy_from_slice(&UHID_GET_REPORT_REPLY.to_le_bytes());
     buf[4..8].copy_from_slice(&req_id.to_le_bytes());
@@ -351,12 +354,320 @@ struct SharedResponderState {
     set_report_count: AtomicU64,
 }
 
+const TWO_FINGER_HALF_SPACING_X: f64 = 90.0;
+const TOUCHPAD_CENTER_X: f64 = (PTP_WIDTH_UNITS as f64) * 0.5;
+const TOUCHPAD_CENTER_Y: f64 = (PTP_HEIGHT_UNITS as f64) * 0.5;
+const TOUCHPAD_EDGE_MARGIN_X: f64 = 30.0;
+const TOUCHPAD_EDGE_MARGIN_Y: f64 = 40.0;
+const MIN_MID_X: f64 = TWO_FINGER_HALF_SPACING_X + TOUCHPAD_EDGE_MARGIN_X;
+const MAX_MID_X: f64 =
+    (PTP_WIDTH_UNITS as f64) - TWO_FINGER_HALF_SPACING_X - TOUCHPAD_EDGE_MARGIN_X;
+const MIN_MID_Y: f64 = TOUCHPAD_EDGE_MARGIN_Y;
+const MAX_MID_Y: f64 = (PTP_HEIGHT_UNITS as f64) - TOUCHPAD_EDGE_MARGIN_Y;
+const DEFAULT_SCROLL_UNITS_PER_PX: f64 = 2.0;
+const DEFAULT_SCAN_STEP_100US: u16 = 80;
+
+/// One synthesized Precision Touchpad HID frame (either 0 contacts for lift-off or 2 contacts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtpGestureFrame {
+    contacts: [PtpContact; 2],
+    count: u8,
+    /// Monotonic scan time in `100 us` units (wraps modulo `65536`).
+    pub scan_time_100us: u16,
+}
+
+impl PtpGestureFrame {
+    #[inline]
+    const fn two_contacts(c0: PtpContact, c1: PtpContact, scan_time_100us: u16) -> Self {
+        Self {
+            contacts: [c0, c1],
+            count: 2,
+            scan_time_100us,
+        }
+    }
+
+    #[inline]
+    const fn empty(scan_time_100us: u16) -> Self {
+        let blank = PtpContact {
+            id: 0,
+            tip_down: false,
+            confidence: false,
+            x: 0,
+            y: 0,
+        };
+        Self {
+            contacts: [blank, blank],
+            count: 0,
+            scan_time_100us,
+        }
+    }
+
+    /// Contacts contained in this frame (length `0` or `2`).
+    #[inline]
+    #[must_use]
+    pub fn contacts(&self) -> &[PtpContact] {
+        &self.contacts[..usize::from(self.count)]
+    }
+
+    /// Returns `true` when this frame carries zero contacts.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// Bounded, allocation-free sequence of up to 4 HID frames synthesized for one input event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtpScrollFrames {
+    frames: [PtpGestureFrame; 4],
+    len: usize,
+}
+
+impl Default for PtpScrollFrames {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PtpScrollFrames {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            frames: [PtpGestureFrame::empty(0); 4],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, frame: PtpGestureFrame) {
+        debug_assert!(self.len < self.frames.len());
+        if self.len < self.frames.len() {
+            self.frames[self.len] = frame;
+            self.len += 1;
+        }
+    }
+
+    /// Ordered frames to emit to [`LinuxUhidTouchpad::send_frame`].
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[PtpGestureFrame] {
+        &self.frames[..self.len]
+    }
+
+    /// Returns `true` when no frames should be emitted.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Pure, bounded 2-finger Precision Touchpad scroll translator.
+///
+/// Maps `InputKind::ScrollContinuous` events (`ScrollPhase` packed into `code`, Q24.8 pixel
+/// deltas in `val_a`/`val_b`) into clamped 2-finger HID contact frames suitable for
+/// `hid-multitouch` / `libinput`, dropping incoming momentum packets so the compositor computes
+/// native kinetic inertia directly from finger lift-off.
+#[derive(Clone, Copy, Debug)]
+pub struct PtpTwoFingerScrollTranslator {
+    active: bool,
+    mid_x: f64,
+    mid_y: f64,
+    scan_time_100us: u16,
+    units_per_px: f64,
+    momentum_suppressed: bool,
+}
+
+impl Default for PtpTwoFingerScrollTranslator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PtpTwoFingerScrollTranslator {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            active: false,
+            mid_x: TOUCHPAD_CENTER_X,
+            mid_y: TOUCHPAD_CENTER_Y,
+            scan_time_100us: 0,
+            units_per_px: DEFAULT_SCROLL_UNITS_PER_PX,
+            momentum_suppressed: false,
+        }
+    }
+
+    /// Returns `true` while the two virtual fingers are touching the pad.
+    #[inline]
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    fn next_scan_time(&mut self) -> u16 {
+        self.scan_time_100us = self.scan_time_100us.wrapping_add(DEFAULT_SCAN_STEP_100US);
+        self.scan_time_100us
+    }
+
+    #[inline]
+    fn reset_center(&mut self) {
+        self.mid_x = TOUCHPAD_CENTER_X;
+        self.mid_y = TOUCHPAD_CENTER_Y;
+    }
+
+    #[inline]
+    fn apply_delta_clamped(&mut self, val_a: i32, val_b: i32) {
+        let dx = (f64::from(val_a) / 256.0) * self.units_per_px;
+        let dy = (f64::from(val_b) / 256.0) * self.units_per_px;
+        if dx.is_finite() {
+            self.mid_x = (self.mid_x + dx).clamp(MIN_MID_X, MAX_MID_X);
+        }
+        if dy.is_finite() {
+            self.mid_y = (self.mid_y + dy).clamp(MIN_MID_Y, MAX_MID_Y);
+        }
+    }
+
+    #[inline]
+    fn synthesize_pair(&self, tip_down: bool, confidence: bool) -> (PtpContact, PtpContact) {
+        let x0 = (self.mid_x - TWO_FINGER_HALF_SPACING_X)
+            .round()
+            .clamp(0.0, f64::from(PTP_WIDTH_UNITS)) as u16;
+        let x1 = (self.mid_x + TWO_FINGER_HALF_SPACING_X)
+            .round()
+            .clamp(0.0, f64::from(PTP_WIDTH_UNITS)) as u16;
+        let y = self.mid_y.round().clamp(0.0, f64::from(PTP_HEIGHT_UNITS)) as u16;
+        (
+            PtpContact {
+                id: 0,
+                tip_down,
+                confidence,
+                x: x0,
+                y,
+            },
+            PtpContact {
+                id: 1,
+                tip_down,
+                confidence,
+                x: x1,
+                y,
+            },
+        )
+    }
+
+    #[inline]
+    fn push_pair(&mut self, out: &mut PtpScrollFrames, tip_down: bool, confidence: bool) {
+        let (c0, c1) = self.synthesize_pair(tip_down, confidence);
+        let ts = self.next_scan_time();
+        out.push(PtpGestureFrame::two_contacts(c0, c1, ts));
+    }
+
+    #[inline]
+    fn push_empty(&mut self, out: &mut PtpScrollFrames) {
+        let ts = self.next_scan_time();
+        out.push(PtpGestureFrame::empty(ts));
+    }
+
+    /// Translate one continuous scroll event into zero or more clamped 2-finger HID frames.
+    pub fn translate_continuous(&mut self, code: u16, val_a: i32, val_b: i32) -> PtpScrollFrames {
+        let mut out = PtpScrollFrames::new();
+        let (scroll_phase, momentum_phase) = ScrollPhase::unpack(code);
+
+        // `libinput` / Wayland computes kinetic coasting natively from real 2-finger lift-off
+        // velocity; drop incoming macOS momentum packets to prevent double coasting.
+        if momentum_phase != ScrollPhase::None {
+            self.momentum_suppressed = true;
+            return out;
+        }
+
+        let has_delta = val_a != 0 || val_b != 0;
+        match scroll_phase {
+            ScrollPhase::MayBegin => {
+                self.momentum_suppressed = false;
+            }
+            ScrollPhase::Began => {
+                self.momentum_suppressed = false;
+                if self.active {
+                    self.push_pair(&mut out, false, false);
+                    self.push_empty(&mut out);
+                }
+                self.reset_center();
+                self.active = true;
+                self.push_pair(&mut out, true, true);
+                if has_delta {
+                    self.apply_delta_clamped(val_a, val_b);
+                    self.push_pair(&mut out, true, true);
+                }
+            }
+            ScrollPhase::Changed | ScrollPhase::None => {
+                self.momentum_suppressed = false;
+                if !has_delta {
+                    return out;
+                }
+                if !self.active {
+                    self.reset_center();
+                    self.active = true;
+                    self.push_pair(&mut out, true, true);
+                }
+                self.apply_delta_clamped(val_a, val_b);
+                self.push_pair(&mut out, true, true);
+            }
+            ScrollPhase::Ended => {
+                if self.momentum_suppressed && !self.active {
+                    return out;
+                }
+                if self.active {
+                    if has_delta {
+                        self.apply_delta_clamped(val_a, val_b);
+                        self.push_pair(&mut out, true, true);
+                    }
+                    self.push_pair(&mut out, false, true);
+                    self.push_empty(&mut out);
+                    self.active = false;
+                    self.reset_center();
+                }
+                self.momentum_suppressed = true;
+            }
+            ScrollPhase::Cancelled => {
+                if self.momentum_suppressed && !self.active {
+                    return out;
+                }
+                if self.active {
+                    // `confidence: false` cancels the gesture without imparting fling velocity.
+                    self.push_pair(&mut out, false, false);
+                    self.push_empty(&mut out);
+                    self.active = false;
+                    self.reset_center();
+                }
+                self.momentum_suppressed = true;
+            }
+        }
+        out
+    }
+
+    /// Cleanly lift any active virtual fingers (idempotent when already lifted).
+    pub fn release_all(&mut self) -> PtpScrollFrames {
+        let mut out = PtpScrollFrames::new();
+        if self.active {
+            self.push_pair(&mut out, false, false);
+            self.push_empty(&mut out);
+            self.active = false;
+            self.reset_center();
+        }
+        self.momentum_suppressed = false;
+        out
+    }
+}
+
 /// Live Linux `/dev/uhid` Virtual Precision Touchpad device with a persistent kernel feature-report
 /// responder thread and deterministic `UHID_DESTROY` teardown on `Drop`.
 pub struct LinuxUhidTouchpad {
     file: File,
     state: Arc<SharedResponderState>,
     responder: Option<JoinHandle<()>>,
+    has_active_contacts: bool,
 }
 
 impl LinuxUhidTouchpad {
@@ -399,11 +710,8 @@ impl LinuxUhidTouchpad {
             .spawn(move || run_uhid_responder(reader_file, responder_state))
             .map_err(PlatformError::Io)?;
 
-        let create_ev = build_create2_event(
-            device_name,
-            "plugged-in/uhid-ptp0",
-            &PTP_REPORT_DESCRIPTOR,
-        );
+        let create_ev =
+            build_create2_event(device_name, "plugged-in/uhid-ptp0", &PTP_REPORT_DESCRIPTOR);
         if let Err(err) = file.write_all(&create_ev) {
             state.stop.store(true, Ordering::Release);
             let _ = responder.join();
@@ -414,6 +722,7 @@ impl LinuxUhidTouchpad {
             file,
             state,
             responder: Some(responder),
+            has_active_contacts: false,
         })
     }
 
@@ -427,7 +736,16 @@ impl LinuxUhidTouchpad {
         let report = encode_ptp_input_report(contacts, scan_time_100us, button_down);
         let ev = build_input2_event(&report);
         self.file.write_all(&ev)?;
+        self.has_active_contacts = contacts.iter().any(|c| c.tip_down);
         Ok(())
+    }
+
+    /// Lift any active virtual contacts by emitting a 0-contact HID input frame.
+    pub fn release_all_contacts(&mut self) -> Result<(), PlatformError> {
+        if !self.has_active_contacts {
+            return Ok(());
+        }
+        self.send_frame(&[], 0, false)
     }
 
     /// Last `Input Mode` written by `hid-multitouch` (`3` = Precision Touchpad active).
@@ -451,12 +769,137 @@ impl LinuxUhidTouchpad {
 
 impl Drop for LinuxUhidTouchpad {
     fn drop(&mut self) {
+        if self.has_active_contacts {
+            let report = encode_ptp_input_report(&[], 0, false);
+            let ev = build_input2_event(&report);
+            let _ = self.file.write_all(&ev);
+            self.has_active_contacts = false;
+        }
         self.state.stop.store(true, Ordering::Release);
         let destroy = UHID_DESTROY.to_le_bytes();
         let _ = self.file.write_all(&destroy);
         if let Some(handle) = self.responder.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Lazy, opt-in `/dev/uhid` Precision Touchpad scroll sink with automatic safe fallback.
+///
+/// Never opens `/dev/uhid` unless explicitly enabled (via [`PLUGGED_IN_UHID_TOUCHPAD_ENV`] or
+/// [`Self::with_enabled`]) AND `/dev/uhid` is read/write accessible, keeping EIS
+/// `ei_pointer_absolute` as the primary desktop pointer inside GNOME.
+pub struct LinuxUhidScrollSink {
+    translator: PtpTwoFingerScrollTranslator,
+    device: Option<LinuxUhidTouchpad>,
+    enabled: bool,
+    init_attempted: bool,
+}
+
+impl LinuxUhidScrollSink {
+    /// Construct a disabled sink that never touches `/dev/uhid`.
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            translator: PtpTwoFingerScrollTranslator::new(),
+            device: None,
+            enabled: false,
+            init_attempted: false,
+        }
+    }
+
+    /// Construct a sink controlled by an explicit opt-in flag.
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(enabled: bool) -> Self {
+        Self {
+            translator: PtpTwoFingerScrollTranslator::new(),
+            device: None,
+            enabled,
+            init_attempted: false,
+        }
+    }
+
+    /// Construct a sink gated on [`PLUGGED_IN_UHID_TOUCHPAD_ENV`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::with_enabled(uhid_touchpad_opt_in_enabled())
+    }
+
+    /// Returns `true` when explicit opt-in is enabled for this sink.
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Returns `true` once the virtual `/dev/uhid` Precision Touchpad device has been opened.
+    #[inline]
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.device.is_some()
+    }
+
+    /// Route one `InputKind::ScrollContinuous` event through the virtual Precision Touchpad when
+    /// opted-in and available. Returns `true` if handled (caller should skip EIS/uinput scroll),
+    /// or `false` to fall back cleanly.
+    pub fn try_handle_continuous(&mut self, code: u16, val_a: i32, val_b: i32) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.device.is_none() {
+            // Avoid lazily creating a virtual HID device solely to drop a stale momentum packet.
+            if self.init_attempted || ScrollPhase::unpack(code).1 != ScrollPhase::None {
+                return false;
+            }
+            self.init_attempted = true;
+            if !LinuxUhidTouchpad::is_available() {
+                return false;
+            }
+            match LinuxUhidTouchpad::new("plugged-in virtual touchpad") {
+                Ok(pad) => self.device = Some(pad),
+                Err(err) => {
+                    eprintln!(
+                        "plugged-in /dev/uhid touchpad unavailable (falling back to EIS/uinput): {err}"
+                    );
+                    return false;
+                }
+            }
+        }
+
+        let frames = self.translator.translate_continuous(code, val_a, val_b);
+        if let Some(ref mut pad) = self.device {
+            for frame in frames.as_slice() {
+                if let Err(err) = pad.send_frame(frame.contacts(), frame.scan_time_100us, false) {
+                    eprintln!(
+                        "plugged-in /dev/uhid touchpad write failed (releasing & falling back): {err}"
+                    );
+                    let _ = pad.release_all_contacts();
+                    self.device = None;
+                    let _ = self.translator.release_all();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Lift any active virtual fingers and reset gesture state so no gesture ever sticks.
+    pub fn release_all(&mut self) {
+        let frames = self.translator.release_all();
+        if let Some(ref mut pad) = self.device {
+            for frame in frames.as_slice() {
+                let _ = pad.send_frame(frame.contacts(), frame.scan_time_100us, false);
+            }
+            let _ = pad.release_all_contacts();
+        }
+    }
+}
+
+impl Drop for LinuxUhidScrollSink {
+    fn drop(&mut self) {
+        self.release_all();
     }
 }
 
@@ -569,7 +1012,10 @@ mod tests {
     fn feature_report_replies_match_ptp_contract() {
         let r2 = build_get_report_reply(7, 2, 3, 3);
         assert_eq!(r2.len(), 14);
-        assert_eq!(u32::from_le_bytes([r2[0], r2[1], r2[2], r2[3]]), UHID_GET_REPORT_REPLY);
+        assert_eq!(
+            u32::from_le_bytes([r2[0], r2[1], r2[2], r2[3]]),
+            UHID_GET_REPORT_REPLY
+        );
         assert_eq!(u32::from_le_bytes([r2[4], r2[5], r2[6], r2[7]]), 7);
         assert_eq!(r2[12], 2);
         assert_eq!(r2[13], PTP_MAX_CONTACTS as u8);
@@ -583,7 +1029,203 @@ mod tests {
         assert_eq!(r4[13], 3);
 
         let unknown = build_get_report_reply(10, 99, 3, 3);
-        assert_eq!(u16::from_le_bytes([unknown[8], unknown[9]]), libc::EIO as u16);
+        assert_eq!(
+            u16::from_le_bytes([unknown[8], unknown[9]]),
+            libc::EIO as u16
+        );
+    }
+
+    #[test]
+    fn uhid_opt_in_env_flag_defaults_off_and_accepts_truthy_values() {
+        assert!(!uhid_touchpad_env_enabled(None));
+        assert!(!uhid_touchpad_env_enabled(Some("")));
+        assert!(!uhid_touchpad_env_enabled(Some("0")));
+        assert!(!uhid_touchpad_env_enabled(Some("false")));
+        for v in ["1", "true", "YES", " on "] {
+            assert!(
+                uhid_touchpad_env_enabled(Some(v)),
+                "expected true for {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_finger_scroll_began_changed_ended_synthesizes_contacts_and_lifts() {
+        let mut tr = PtpTwoFingerScrollTranslator::new();
+        assert!(!tr.is_active());
+
+        // Began puts two symmetric fingers down at center (510, 400) & (690, 400).
+        let began = tr.translate_continuous(
+            ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+            0,
+            0,
+        );
+        assert!(tr.is_active());
+        assert_eq!(began.as_slice().len(), 1);
+        let c = began.as_slice()[0].contacts();
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            c[0],
+            PtpContact {
+                id: 0,
+                tip_down: true,
+                confidence: true,
+                x: 510,
+                y: 400
+            }
+        );
+        assert_eq!(
+            c[1],
+            PtpContact {
+                id: 1,
+                tip_down: true,
+                confidence: true,
+                x: 690,
+                y: 400
+            }
+        );
+
+        // Changed shifts both contacts cleanly (256 = 1 px -> 2 units).
+        let changed = tr.translate_continuous(
+            ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+            256 * 10,
+            -256 * 20,
+        );
+        assert_eq!(changed.as_slice().len(), 1);
+        let c = changed.as_slice()[0].contacts();
+        assert_eq!(
+            c[0],
+            PtpContact {
+                id: 0,
+                tip_down: true,
+                confidence: true,
+                x: 530,
+                y: 360
+            }
+        );
+        assert_eq!(
+            c[1],
+            PtpContact {
+                id: 1,
+                tip_down: true,
+                confidence: true,
+                x: 710,
+                y: 360
+            }
+        );
+        assert!(changed.as_slice()[0].scan_time_100us > began.as_slice()[0].scan_time_100us);
+
+        // Ended emits tip-up (confidence=true) followed by 0-contact frame and resets active state.
+        let ended = tr.translate_continuous(
+            ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None),
+            0,
+            0,
+        );
+        assert!(!tr.is_active());
+        assert_eq!(ended.as_slice().len(), 2);
+        let lift = ended.as_slice()[0].contacts();
+        assert_eq!(lift.len(), 2);
+        assert!(!lift[0].tip_down && lift[0].confidence);
+        assert!(!lift[1].tip_down && lift[1].confidence);
+        assert_eq!(lift[0].x, 530);
+        assert_eq!(lift[0].y, 360);
+        assert!(ended.as_slice()[1].is_empty());
+
+        // Incoming macOS momentum packets are dropped unconditionally.
+        let mom = tr.translate_continuous(
+            ScrollPhase::pack(ScrollPhase::None, ScrollPhase::Changed),
+            0,
+            256 * 50,
+        );
+        assert!(mom.is_empty());
+        assert!(!tr.is_active());
+    }
+
+    #[test]
+    fn two_finger_scroll_cancelled_clamps_to_ptp_bounds_and_cancels_without_fling() {
+        let mut tr = PtpTwoFingerScrollTranslator::new();
+        let _ = tr.translate_continuous(
+            ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+            0,
+            0,
+        );
+
+        // Extreme positive delta clamps safely inside PTP_WIDTH_UNITS x PTP_HEIGHT_UNITS.
+        let max_move = tr.translate_continuous(
+            ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+            i32::MAX,
+            i32::MAX,
+        );
+        let c_max = max_move.as_slice()[0].contacts();
+        assert!(c_max[0].x < c_max[1].x);
+        assert!(c_max[1].x <= PTP_WIDTH_UNITS);
+        assert!(c_max[0].y <= PTP_HEIGHT_UNITS);
+        assert!(c_max[1].y <= PTP_HEIGHT_UNITS);
+
+        // Extreme negative delta clamps safely above 0 with spacing preserved.
+        let min_move = tr.translate_continuous(
+            ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+            i32::MIN,
+            i32::MIN,
+        );
+        let c_min = min_move.as_slice()[0].contacts();
+        assert!(c_min[0].x < c_min[1].x);
+        assert_eq!(c_min[0].x, 30);
+        assert_eq!(c_min[1].x, 210);
+        assert_eq!(c_min[0].y, 40);
+
+        // Cancelled lifts with confidence=false + 0-contact frame.
+        let cancelled = tr.translate_continuous(
+            ScrollPhase::pack(ScrollPhase::Cancelled, ScrollPhase::None),
+            0,
+            0,
+        );
+        assert!(!tr.is_active());
+        assert_eq!(cancelled.as_slice().len(), 2);
+        let lift = cancelled.as_slice()[0].contacts();
+        assert!(!lift[0].tip_down && !lift[0].confidence);
+        assert!(!lift[1].tip_down && !lift[1].confidence);
+        assert!(cancelled.as_slice()[1].is_empty());
+    }
+
+    #[test]
+    fn two_finger_scroll_release_all_lifts_stuck_fingers_and_is_idempotent() {
+        let mut tr = PtpTwoFingerScrollTranslator::new();
+        // Calling release_all while idle emits nothing.
+        assert!(tr.release_all().is_empty());
+
+        // Mid-gesture delta without explicit Began synthesizes touch-down then move.
+        let start = tr.translate_continuous(
+            ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+            0,
+            256 * 5,
+        );
+        assert!(tr.is_active());
+        assert_eq!(start.as_slice().len(), 2);
+        assert_eq!(start.as_slice()[0].contacts()[0].y, 400);
+        assert_eq!(start.as_slice()[1].contacts()[0].y, 410);
+
+        // release_all lifts active virtual fingers and emits a trailing 0-contact frame.
+        let released = tr.release_all();
+        assert!(!tr.is_active());
+        assert_eq!(released.as_slice().len(), 2);
+        assert!(!released.as_slice()[0].contacts()[0].tip_down);
+        assert!(!released.as_slice()[0].contacts()[1].tip_down);
+        assert!(released.as_slice()[1].is_empty());
+
+        // Second release_all is a no-op.
+        assert!(tr.release_all().is_empty());
+
+        // Disabled sink never activates and always falls back.
+        let mut sink = LinuxUhidScrollSink::disabled();
+        assert!(!sink.is_enabled());
+        assert!(!sink.try_handle_continuous(
+            ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+            0,
+            256,
+        ));
+        assert!(!sink.is_active());
+        sink.release_all();
     }
 
     #[test]

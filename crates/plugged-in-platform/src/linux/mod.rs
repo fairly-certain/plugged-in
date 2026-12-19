@@ -25,8 +25,10 @@ pub use screencast::{
     has_persisted_screencast_token, has_persisted_screencast_token_for,
 };
 pub use uhid::{
-    LinuxUhidTouchpad, PTP_HEIGHT_UNITS, PTP_INPUT_REPORT_LEN, PTP_MAX_CONTACTS, PTP_WIDTH_UNITS,
-    PtpContact, encode_ptp_input_report, ptp_report_descriptor,
+    LinuxUhidScrollSink, LinuxUhidTouchpad, PLUGGED_IN_UHID_TOUCHPAD_ENV, PTP_HEIGHT_UNITS,
+    PTP_INPUT_REPORT_LEN, PTP_MAX_CONTACTS, PTP_WIDTH_UNITS, PtpContact, PtpGestureFrame,
+    PtpScrollFrames, PtpTwoFingerScrollTranslator, encode_ptp_input_report, ptp_report_descriptor,
+    uhid_touchpad_env_enabled, uhid_touchpad_opt_in_enabled,
 };
 pub use uinput::LinuxUinputInjector;
 

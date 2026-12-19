@@ -14,6 +14,7 @@ use std::os::fd::AsRawFd;
 use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator, ScrollPhase, hid};
 
 use crate::keymap::{ModifierPolicy, hid_to_evdev};
+use crate::linux::uhid::LinuxUhidScrollSink;
 use crate::traits::{InputInjector, PlatformError};
 
 // Linux UAPI constants (`linux/input-event-codes.h` & `linux/uinput.h`)
@@ -112,10 +113,7 @@ fn emit_batch(file: &mut File, events: &[LinuxInputEvent]) -> Result<(), Platfor
     // SAFETY: `LinuxInputEvent` is a plain `#[repr(C)]` POD struct; writes all events +
     // `SYN_REPORT` in a single `write()` syscall (2.3x faster than per-event writes).
     let bytes = unsafe {
-        std::slice::from_raw_parts(
-            events.as_ptr().cast::<u8>(),
-            std::mem::size_of_val(events),
-        )
+        std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events))
     };
     file.write_all(bytes)?;
     Ok(())
@@ -220,7 +218,9 @@ impl UinputScrollState {
         } else {
             (&mut self.scroll_hi_rem_y, &mut self.scroll_detent_acc_y)
         };
-        let num = delta_q8.saturating_mul(8).saturating_add(i64::from(*hi_rem));
+        let num = delta_q8
+            .saturating_mul(8)
+            .saturating_add(i64::from(*hi_rem));
         let hi = (num / 256).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         *hi_rem = (num % 256) as i32;
 
@@ -309,6 +309,7 @@ pub struct LinuxUinputInjector {
     policy: ModifierPolicy,
     mouse_acc: MouseAccumulator,
     scroll_state: UinputScrollState,
+    uhid_scroll: LinuxUhidScrollSink,
 }
 
 impl LinuxUinputInjector {
@@ -321,6 +322,7 @@ impl LinuxUinputInjector {
             policy,
             mouse_acc: MouseAccumulator::new(),
             scroll_state: UinputScrollState::default(),
+            uhid_scroll: LinuxUhidScrollSink::from_env(),
         })
     }
 
@@ -474,6 +476,7 @@ impl LinuxUinputInjector {
 
 impl Drop for LinuxUinputInjector {
     fn drop(&mut self) {
+        self.uhid_scroll.release_all();
         let rel_fd = self.rel_file.as_raw_fd();
         let abs_fd = self.abs_file.as_raw_fd();
         // SAFETY: Destroys both uinput virtual devices we created before closing their fds.
@@ -498,7 +501,10 @@ impl InputInjector for LinuxUinputInjector {
                 emit_batch(&mut self.abs_file, &batch)?;
             }
             InputKind::MouseAccum => {
-                let Some((dx, dy)) = self.mouse_acc.apply_remote(event.seq, event.val_a, event.val_b) else {
+                let Some((dx, dy)) =
+                    self.mouse_acc
+                        .apply_remote(event.seq, event.val_a, event.val_b)
+                else {
                     return Ok(());
                 };
                 if dx != 0 && dy != 0 {
@@ -539,13 +545,19 @@ impl InputInjector for LinuxUinputInjector {
                 }
             }
             InputKind::ReleaseAll => {
+                self.uhid_scroll.release_all();
                 self.scroll_state.clear_modifiers();
             }
             InputKind::ScrollContinuous => {
-                let out = self
-                    .scroll_state
-                    .apply_continuous(event.code, event.val_a, event.val_b);
-                self.emit_scroll_output(out)?;
+                if !self
+                    .uhid_scroll
+                    .try_handle_continuous(event.code, event.val_a, event.val_b)
+                {
+                    let out =
+                        self.scroll_state
+                            .apply_continuous(event.code, event.val_a, event.val_b);
+                    self.emit_scroll_output(out)?;
+                }
             }
             InputKind::ScrollDiscrete => {
                 let out = self.scroll_state.apply_discrete(event.val_a, event.val_b);
@@ -606,8 +618,16 @@ mod tests {
         assert_eq!(detents, 1);
 
         // Reset remainders on `Ended`.
-        let _ = st.apply_continuous(ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None), 0, 16);
-        let _ = st.apply_continuous(ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None), 0, 0);
+        let _ = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+            0,
+            16,
+        );
+        let _ = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None),
+            0,
+            0,
+        );
         assert_eq!(st.scroll_hi_rem_y, 0);
         assert_eq!(st.scroll_detent_acc_y, 0);
     }

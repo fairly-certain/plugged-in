@@ -589,6 +589,7 @@ async fn run_eis_injector_loop(
     let (mut reg_x, mut reg_y, mut reg_w, mut reg_h) = region_bounds;
     let mut mouse_acc = MouseAccumulator::new();
     let mut scroll_planner = EisScrollPlanner::default();
+    let mut uhid_scroll = super::uhid::LinuxUhidScrollSink::from_env();
 
     loop {
         // Pump any pending EIS protocol events non-blockingly first.
@@ -608,6 +609,7 @@ async fn run_eis_injector_loop(
                     EiEvent::DevicePaused(paused) => {
                         if devices.on_device_paused(&paused.device) {
                             scroll_planner.reset();
+                            uhid_scroll.release_all();
                         }
                     }
                     EiEvent::DeviceResumed(resumed) => {
@@ -619,9 +621,11 @@ async fn run_eis_injector_loop(
                     EiEvent::DeviceRemoved(removed) => {
                         if devices.on_device_removed(&removed.device) {
                             scroll_planner.reset();
+                            uhid_scroll.release_all();
                         }
                     }
                     EiEvent::Disconnected(d) => {
+                        uhid_scroll.release_all();
                         eprintln!(
                             "plugged-in EIS disconnected: reason={:?}, last_serial={}, explanation={:?}",
                             d.reason, d.last_serial, d.explanation
@@ -652,10 +656,14 @@ async fn run_eis_injector_loop(
             };
             did_work = true;
             match cmd {
-                EisCmd::Shutdown => return Ok(()),
+                EisCmd::Shutdown => {
+                    uhid_scroll.release_all();
+                    return Ok(());
+                }
                 EisCmd::ResetAcc => mouse_acc.reset(),
                 EisCmd::WarpNorm(nx, ny) => {
-                    if let Some(slot) = devices.emulating_slot_for(DeviceCapability::PointerAbsolute)
+                    if let Some(slot) =
+                        devices.emulating_slot_for(DeviceCapability::PointerAbsolute)
                         && let Some(ptr_abs) = slot.device.interface::<ei::PointerAbsolute>()
                     {
                         let x = reg_x as f32
@@ -719,11 +727,14 @@ async fn run_eis_injector_loop(
                                 }
                                 Ok(())
                             }
-                            InputKind::MouseButton => match devices.slot_for(DeviceCapability::Button)
+                            InputKind::MouseButton => match devices
+                                .slot_for(DeviceCapability::Button)
                             {
-                                Some(slot) if !slot.is_emulating() => Err(PlatformError::Unavailable(
-                                    "EIS button device is paused or not yet emulating".into(),
-                                )),
+                                Some(slot) if !slot.is_emulating() => {
+                                    Err(PlatformError::Unavailable(
+                                        "EIS button device is paused or not yet emulating".into(),
+                                    ))
+                                }
                                 Some(slot) => {
                                     if let Some(btn) = slot.device.interface::<ei::Button>() {
                                         let evdev_btn = 0x110u32 + (ev.code as u32);
@@ -795,38 +806,46 @@ async fn run_eis_injector_loop(
                                     )))
                                 }
                             }
-                            InputKind::ReleaseAll => conn.flush().map_err(|e| {
-                                PlatformError::Unavailable(format!(
-                                    "EIS release_all flush failed: {e}"
-                                ))
-                            }),
+                            InputKind::ReleaseAll => {
+                                uhid_scroll.release_all();
+                                conn.flush().map_err(|e| {
+                                    PlatformError::Unavailable(format!(
+                                        "EIS release_all flush failed: {e}"
+                                    ))
+                                })
+                            }
                             InputKind::ScrollContinuous => {
-                                if let Some(slot) =
-                                    devices.emulating_slot_for(DeviceCapability::Scroll)
-                                    && let Some(scr) = slot.device.interface::<ei::Scroll>()
-                                {
-                                    let plan =
-                                        scroll_planner.plan_continuous(ev.code, ev.val_a, ev.val_b);
-                                    if let Some((dx, dy)) = plan.scroll {
-                                        scr.scroll(dx, dy);
-                                        slot.device
-                                            .device()
-                                            .frame(conn.serial(), now_monotonic_us());
-                                        let _ = conn.flush();
+                                if uhid_scroll.try_handle_continuous(ev.code, ev.val_a, ev.val_b) {
+                                    Ok(())
+                                } else {
+                                    if let Some(slot) =
+                                        devices.emulating_slot_for(DeviceCapability::Scroll)
+                                        && let Some(scr) = slot.device.interface::<ei::Scroll>()
+                                    {
+                                        let plan = scroll_planner
+                                            .plan_continuous(ev.code, ev.val_a, ev.val_b);
+                                        if let Some((dx, dy)) = plan.scroll {
+                                            scr.scroll(dx, dy);
+                                            slot.device
+                                                .device()
+                                                .frame(conn.serial(), now_monotonic_us());
+                                            let _ = conn.flush();
+                                        }
+                                        if let Some((stop_x, stop_y, is_cancel)) = plan.scroll_stop
+                                        {
+                                            scr.scroll_stop(
+                                                u32::from(stop_x),
+                                                u32::from(stop_y),
+                                                u32::from(is_cancel),
+                                            );
+                                            slot.device
+                                                .device()
+                                                .frame(conn.serial(), now_monotonic_us());
+                                            let _ = conn.flush();
+                                        }
                                     }
-                                    if let Some((stop_x, stop_y, is_cancel)) = plan.scroll_stop {
-                                        scr.scroll_stop(
-                                            u32::from(stop_x),
-                                            u32::from(stop_y),
-                                            u32::from(is_cancel),
-                                        );
-                                        slot.device
-                                            .device()
-                                            .frame(conn.serial(), now_monotonic_us());
-                                        let _ = conn.flush();
-                                    }
+                                    Ok(())
                                 }
-                                Ok(())
                             }
                             InputKind::ScrollDiscrete => {
                                 if let Some(slot) =
@@ -1277,16 +1296,9 @@ mod tests {
         );
 
         // Incoming macOS momentum packets are dropped completely on EIS.
-        for mom_phase in [
-            ScrollPhase::Began,
-            ScrollPhase::Changed,
-            ScrollPhase::Ended,
-        ] {
-            let mom = planner.plan_continuous(
-                ScrollPhase::pack(ScrollPhase::None, mom_phase),
-                128,
-                512,
-            );
+        for mom_phase in [ScrollPhase::Began, ScrollPhase::Changed, ScrollPhase::Ended] {
+            let mom =
+                planner.plan_continuous(ScrollPhase::pack(ScrollPhase::None, mom_phase), 128, 512);
             assert_eq!(
                 mom,
                 EisScrollPlan {
@@ -1325,7 +1337,10 @@ mod tests {
 
         // Discrete scroll negates both axes and skips `(0, 0)`.
         assert_eq!(EisScrollPlanner::plan_discrete(0, 0), None);
-        assert_eq!(EisScrollPlanner::plan_discrete(120, -240), Some((-120, 240)));
+        assert_eq!(
+            EisScrollPlanner::plan_discrete(120, -240),
+            Some((-120, 240))
+        );
     }
 
     #[test]
@@ -1348,7 +1363,10 @@ mod tests {
         reg.on_device_added(kbd_dev.clone());
         assert!(reg.has_any_pointer());
         assert!(!reg.setup_ready_to_settle());
-        assert!(reg.emulating_slot_for(DeviceCapability::PointerAbsolute).is_none());
+        assert!(
+            reg.emulating_slot_for(DeviceCapability::PointerAbsolute)
+                .is_none()
+        );
         assert!(reg.emulating_slot_for(DeviceCapability::Keyboard).is_none());
 
         // Resuming the multi-capability pointer calls `start_emulating` ONCE with seq = 1,
@@ -1371,9 +1389,16 @@ mod tests {
 
         // Pausing pointer gates continuous & discrete injection and flags scroll reset.
         assert!(reg.on_device_paused(&ptr_dev));
-        assert!(reg.emulating_slot_for(DeviceCapability::PointerAbsolute).is_none());
+        assert!(
+            reg.emulating_slot_for(DeviceCapability::PointerAbsolute)
+                .is_none()
+        );
         assert!(reg.emulating_slot_for(DeviceCapability::Scroll).is_none());
-        assert!(!reg.slot_for(DeviceCapability::Button).unwrap().is_emulating());
+        assert!(
+            !reg.slot_for(DeviceCapability::Button)
+                .unwrap()
+                .is_emulating()
+        );
 
         // Resuming after pause increments per-device `seq` to 2 and re-enables emulating.
         assert!(reg.on_device_resumed(&ptr_dev, |d, seq| starts.push((d.id, seq))));

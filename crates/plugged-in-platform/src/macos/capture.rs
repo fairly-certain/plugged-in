@@ -75,6 +75,100 @@ pub fn edge_display_bounds(edge: Edge) -> DisplayBounds {
     best.unwrap_or_else(main_display_bounds)
 }
 
+/// Minimum interval between `IsSecureEventInputEnabled()` checks in the RT tap callback (`250 ms`).
+const SECURE_INPUT_POLL_INTERVAL_US: u64 = 250_000;
+/// Minimum cooldown between repeated Secure Input warning logs so flapping never spams (`5 s`).
+const SECURE_INPUT_LOG_COOLDOWN_US: u64 = 5_000_000;
+
+/// Diagnostic log transition emitted when macOS Secure Keyboard Entry changes state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecureInputLogAction {
+    None,
+    WarnEnabled,
+    InfoCleared,
+}
+
+/// Lock-free, rate-limited tracker for macOS Secure Keyboard Entry (`IsSecureEventInputEnabled`).
+struct SecureInputMonitor {
+    active: AtomicBool,
+    warned_active: AtomicBool,
+    last_poll_us: AtomicU64,
+    last_warn_log_us: AtomicU64,
+    transitions: AtomicU64,
+}
+
+impl SecureInputMonitor {
+    const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            warned_active: AtomicBool::new(false),
+            last_poll_us: AtomicU64::new(0),
+            last_warn_log_us: AtomicU64::new(0),
+            transitions: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn transitions(&self) -> u64 {
+        self.transitions.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn should_poll(&self, now_us: u64) -> bool {
+        let stamp = now_us.max(1);
+        let prev = self.last_poll_us.load(Ordering::Relaxed);
+        if prev != 0 && stamp.saturating_sub(prev) < SECURE_INPUT_POLL_INTERVAL_US {
+            return false;
+        }
+        self.last_poll_us
+            .compare_exchange(prev, stamp, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    fn record_sample(&self, next_active: bool, now_us: u64) -> (bool, SecureInputLogAction) {
+        let stamp = now_us.max(1);
+        let prev = self.active.swap(next_active, Ordering::AcqRel);
+        if prev == next_active {
+            return (false, SecureInputLogAction::None);
+        }
+        self.transitions.fetch_add(1, Ordering::Relaxed);
+        if next_active {
+            let last_warn = self.last_warn_log_us.load(Ordering::Relaxed);
+            if last_warn == 0 || stamp.saturating_sub(last_warn) >= SECURE_INPUT_LOG_COOLDOWN_US {
+                self.last_warn_log_us.store(stamp, Ordering::Relaxed);
+                self.warned_active.store(true, Ordering::Release);
+                return (true, SecureInputLogAction::WarnEnabled);
+            }
+            (true, SecureInputLogAction::None)
+        } else if self.warned_active.swap(false, Ordering::AcqRel) {
+            (true, SecureInputLogAction::InfoCleared)
+        } else {
+            (true, SecureInputLogAction::None)
+        }
+    }
+
+    fn emit_log(action: SecureInputLogAction) {
+        match action {
+            SecureInputLogAction::None => {}
+            SecureInputLogAction::WarnEnabled => {
+                eprintln!(
+                    "plugged-in macOS capture: Secure Keyboard Entry is active; CGEventTap cannot observe keyboard events until the secure input holder exits"
+                );
+            }
+            SecureInputLogAction::InfoCleared => {
+                eprintln!(
+                    "plugged-in macOS capture: Secure Keyboard Entry cleared; CGEventTap keyboard capture resumed"
+                );
+            }
+        }
+    }
+}
+
 /// Shared control state between the async engine and the macOS RT `CGEventTap` thread.
 pub struct CaptureControl {
     /// When `true`, local mouse/keyboard events are swallowed and forwarded to the remote peer.
@@ -132,6 +226,8 @@ pub struct CaptureControl {
     pub last_return_actor_us: AtomicU64,
     /// Last non-zero `CGError` observed by `CursorActor` (0 = clean).
     pub last_cursor_cg_error: AtomicI32,
+    /// Rate-limited Secure Keyboard Entry (`IsSecureEventInputEnabled`) diagnostic state.
+    secure_input: SecureInputMonitor,
     /// Cached edge display bounds (wait-free, updated on startup and display reconfig) so
     /// `return_to_local_with_carry` performs ZERO synchronous WindowServer IPC in the RT callback.
     cached_edge_x_bits: AtomicU64,
@@ -189,6 +285,7 @@ impl CaptureControl {
             last_return_dead_us: AtomicU64::new(0),
             last_return_actor_us: AtomicU64::new(0),
             last_cursor_cg_error: AtomicI32::new(0),
+            secure_input: SecureInputMonitor::new(),
             cached_edge_x_bits: AtomicU64::new(init_bounds.x.to_bits()),
             cached_edge_y_bits: AtomicU64::new(init_bounds.y.to_bits()),
             cached_edge_w_bits: AtomicU64::new(init_bounds.width.to_bits()),
@@ -233,6 +330,49 @@ impl CaptureControl {
     pub fn wake(&self) {
         if let Some(ref f) = self.on_wake {
             f();
+        }
+    }
+
+    /// Returns the cached macOS Secure Keyboard Entry state observed by capture diagnostics.
+    #[inline]
+    #[must_use]
+    pub fn is_secure_input_active(&self) -> bool {
+        self.secure_input.is_active()
+    }
+
+    /// Number of Secure Keyboard Entry state transitions observed since capture started.
+    #[inline]
+    #[must_use]
+    pub fn secure_input_transition_count(&self) -> u64 {
+        self.secure_input.transitions()
+    }
+
+    /// Query `IsSecureEventInputEnabled()` immediately, update cached state and rate-limited
+    /// transition diagnostics, and return whether local Secure Input is active right now.
+    pub fn refresh_secure_input_status(&self) -> bool {
+        let now_us = now_monotonic_us();
+        self.secure_input
+            .last_poll_us
+            .store(now_us.max(1), Ordering::Release);
+        let active = is_secure_event_input_enabled();
+        let (changed, action) = self.secure_input.record_sample(active, now_us);
+        if changed {
+            SecureInputMonitor::emit_log(action);
+            self.wake();
+        }
+        active
+    }
+
+    #[inline]
+    fn poll_secure_input_if_due(&self, now_us: u64) {
+        if !self.secure_input.should_poll(now_us) {
+            return;
+        }
+        let active = is_secure_event_input_enabled();
+        let (changed, action) = self.secure_input.record_sample(active, now_us);
+        if changed {
+            SecureInputMonitor::emit_log(action);
+            self.wake();
         }
     }
 
@@ -354,10 +494,9 @@ impl CaptureControl {
         let y = (base_y + carry_dy + min_dy).clamp(b.y + 2.0, b.y + b.height - 3.0);
 
         let ctrl = self.clone();
-        self.cursor_actor
-            .return_to_local(Some((x, y)), move |res| {
-                ctrl.finish_return(Some((x, y)), res);
-            });
+        self.cursor_actor.return_to_local(Some((x, y)), move |res| {
+            ctrl.finish_return(Some((x, y)), res);
+        });
     }
 
     /// Convenience wrapper with zero carry.
@@ -374,7 +513,8 @@ impl CaptureControl {
             res.show_err
         };
         if first_err != 0 {
-            self.last_cursor_cg_error.store(first_err, Ordering::Relaxed);
+            self.last_cursor_cg_error
+                .store(first_err, Ordering::Relaxed);
         }
         self.last_return_actor_us
             .store(res.actor_us, Ordering::Relaxed);
@@ -651,6 +791,8 @@ unsafe extern "C" fn event_tap_callback(
         return event;
     }
 
+    ctx.control.poll_secure_input_if_due(now_monotonic_us());
+
     // Filter out our own untagged `CGWarpMouseCursorPosition(hidden_anchor)` echo while remote
     // so it NEVER feeds a snap-back delta into `step_remote_trajectory` or trips `human_override`.
     if tag == 0
@@ -922,9 +1064,8 @@ unsafe extern "C" fn event_tap_callback(
                     .swap(false, Ordering::AcqRel)
                 {
                     ctx.mouse_acc.reset();
-                    let norm = f64::from_bits(
-                        ctx.control.edge_crossed_norm_bits.load(Ordering::Relaxed),
-                    );
+                    let norm =
+                        f64::from_bits(ctx.control.edge_crossed_norm_bits.load(Ordering::Relaxed));
                     let norm_clamped = if norm.is_finite() { norm } else { 0.5 };
                     ctx.init_remote_cursor(norm_clamped);
                     ctx.hidden_anchor =
@@ -941,13 +1082,11 @@ unsafe extern "C" fn event_tap_callback(
                         // exact crossing sample: notify Linux to release keys & restore Mac
                         // cursor with exact 2D carry via serialized CursorActor!
                         let epoch = ctx.control.current_epoch();
-                        let norm_micros =
-                            (ret_norm.clamp(0.0, 1.0) * 1_000_000.0).round() as i32;
+                        let norm_micros = (ret_norm.clamp(0.0, 1.0) * 1_000_000.0).round() as i32;
                         ctx.push_in_epoch(epoch, InputKind::FocusLeave, 0, norm_micros, 0);
-                        ctx.control.edge_crossed_norm_bits.store(
-                            ret_norm.to_bits(),
-                            Ordering::SeqCst,
-                        );
+                        ctx.control
+                            .edge_crossed_norm_bits
+                            .store(ret_norm.to_bits(), Ordering::SeqCst);
                         ctx.control.return_to_local_with_carry(
                             ctx.trigger_edge,
                             ret_norm,
@@ -970,7 +1109,8 @@ unsafe extern "C" fn event_tap_callback(
         kCGEventRightMouseUp => ctx.push(InputKind::MouseButton, 1, 0, 0),
         kCGEventOtherMouseDown | kCGEventOtherMouseUp => {
             // SAFETY: `event` is valid.
-            let btn = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber) as u16 };
+            let btn =
+                unsafe { CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber) as u16 };
             let pressed = if event_type == kCGEventOtherMouseDown {
                 1
             } else {
@@ -1041,7 +1181,12 @@ unsafe extern "C" fn event_tap_callback(
                 }
             };
             if is_cont {
-                ctx.push(InputKind::ScrollContinuous, packed_phase, dx * 256, dy * 256);
+                ctx.push(
+                    InputKind::ScrollContinuous,
+                    packed_phase,
+                    dx * 256,
+                    dy * 256,
+                );
             } else {
                 ctx.push(InputKind::ScrollDiscrete, 0, dx * 120, dy * 120);
             }
@@ -1076,6 +1221,7 @@ impl MacInputCapture {
         let control = CaptureControl::new(on_wake);
         let init_edge_bounds = edge_display_bounds(trigger_edge);
         control.update_cached_edge_bounds(init_edge_bounds);
+        let _ = control.refresh_secure_input_status();
         let init_anchor = safe_seam_anchor(trigger_edge, init_edge_bounds, 0.5);
         let latency_guard = LatencyCriticalGuard::acquire();
         let control_thread = control.clone();
@@ -1167,10 +1313,8 @@ impl MacInputCapture {
         // SAFETY: Registered only after `CGEventTapCreate` and thread startup succeed;
         // `reconfig_ptr` stays valid while `self.control` is alive and is always unregistered in `Drop`.
         unsafe {
-            let _ = CGDisplayRegisterReconfigurationCallback(
-                display_reconfig_callback,
-                reconfig_ptr,
-            );
+            let _ =
+                CGDisplayRegisterReconfigurationCallback(display_reconfig_callback, reconfig_ptr);
         }
 
         Ok(Self {
@@ -1180,6 +1324,18 @@ impl MacInputCapture {
             _latency_guard: latency_guard,
             handle: Some(handle),
         })
+    }
+
+    /// Returns whether macOS Secure Keyboard Entry was active on the last capture diagnostic check.
+    #[inline]
+    #[must_use]
+    pub fn is_secure_input_active(&self) -> bool {
+        self.control.is_secure_input_active()
+    }
+
+    /// Query macOS Secure Keyboard Entry live and update rate-limited transition diagnostics.
+    pub fn refresh_secure_input_status(&self) -> bool {
+        self.control.refresh_secure_input_status()
     }
 }
 
@@ -1204,5 +1360,78 @@ impl Drop for MacInputCapture {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secure_input_monitor_rate_limits_transitions_and_ignores_steady_state() {
+        let mon = SecureInputMonitor::new();
+        assert!(!mon.is_active());
+        assert_eq!(mon.transitions(), 0);
+
+        // Steady false emits nothing.
+        assert_eq!(
+            mon.record_sample(false, 0),
+            (false, SecureInputLogAction::None)
+        );
+        assert_eq!(mon.transitions(), 0);
+
+        // Initial false -> true warns immediately.
+        assert_eq!(
+            mon.record_sample(true, 100),
+            (true, SecureInputLogAction::WarnEnabled)
+        );
+        assert!(mon.is_active());
+        assert_eq!(mon.transitions(), 1);
+
+        // Steady true never spams logs.
+        assert_eq!(
+            mon.record_sample(true, 200),
+            (false, SecureInputLogAction::None)
+        );
+        assert_eq!(mon.transitions(), 1);
+
+        // Clearing emits matching InfoCleared.
+        assert_eq!(
+            mon.record_sample(false, 500),
+            (true, SecureInputLogAction::InfoCleared)
+        );
+        assert!(!mon.is_active());
+        assert_eq!(mon.transitions(), 2);
+
+        // Re-enabling within cooldown suppresses duplicate warning log but still updates state.
+        assert_eq!(
+            mon.record_sample(true, 1_000),
+            (true, SecureInputLogAction::None)
+        );
+        assert!(mon.is_active());
+        assert_eq!(mon.transitions(), 3);
+
+        // Clearing after an unlogged warning emits nothing.
+        assert_eq!(
+            mon.record_sample(false, 2_000),
+            (true, SecureInputLogAction::None)
+        );
+        assert_eq!(mon.transitions(), 4);
+
+        // After cooldown expires, re-enabling warns again.
+        assert_eq!(
+            mon.record_sample(true, 100 + SECURE_INPUT_LOG_COOLDOWN_US),
+            (true, SecureInputLogAction::WarnEnabled)
+        );
+        assert_eq!(mon.transitions(), 5);
+    }
+
+    #[test]
+    fn secure_input_monitor_poll_interval_gates_hot_path() {
+        let mon = SecureInputMonitor::new();
+        assert!(mon.should_poll(0));
+        assert!(!mon.should_poll(1));
+        assert!(!mon.should_poll(SECURE_INPUT_POLL_INTERVAL_US - 1));
+        assert!(mon.should_poll(1 + SECURE_INPUT_POLL_INTERVAL_US));
     }
 }
