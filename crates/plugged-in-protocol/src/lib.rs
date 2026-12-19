@@ -7,6 +7,7 @@
 pub mod barrier;
 pub mod control;
 pub mod cursor;
+pub mod file_transfer;
 pub mod hid;
 pub mod identity;
 pub mod input;
@@ -28,6 +29,17 @@ pub use cursor::{
     cursor_overlay_top_left_px, hotspot_to_q4, map_cursor_to_display,
     normalize_cursor_rotation_deg, q4_to_hotspot, q8_to_scale, resolve_cursor_ownership,
     rotate_hotspot_logical, rotate_normalized_point, scale_to_q8, unrotate_normalized_point,
+};
+pub use file_transfer::{
+    DropOrigin, DropTargetHint, FileAccept, FileCancel, FileChunk, FileComplete, FileEntryMeta,
+    FileOffer, FileReject, FileRejectReason, FsError, FsErrorCode, FsReadDirReq, FsReadDirResp,
+    FsReadRangeReq, FsReadRangeResp, FsStatReq, FsStatResp, PIFS_BLAKE3_HEX_LEN, PIFS_HEADER_LEN,
+    PIFS_LENGTH_PREFIX_LEN, PIFS_MAX_CHUNK_BYTES, PIFS_MAX_ENTRIES_PER_OFFER, PIFS_MAX_FRAME_BYTES,
+    PIFS_MAX_MIME_BYTES, PIFS_MAX_NAME_BYTES, PIFS_MAX_PATH_BYTES, PIFS_MAX_READDIR_ENTRIES,
+    PIFS_MAX_REASON_BYTES, PIFS_STREAM_MAGIC, PIFS_VERSION, PifsCodecError, PifsMessage,
+    TransferMode, decode_pifs_frame, decode_pifs_payload, decode_pifs_stream_header,
+    encode_pifs_frame, encode_pifs_stream_header, evaluate_file_transfer_policy,
+    is_valid_blake3_hex, validate_safe_basename, validate_safe_rel_path,
 };
 pub use identity::{
     ML_DSA_65_ALGORITHM, PEER_TRUST_RECORD_SCHEMA_VERSION, PeerTrustRecord, PeerTrustStore,

@@ -389,7 +389,7 @@ impl TransportError {
         Self::Connect(ConnectFailure::new(err.to_string()))
     }
 
-    fn from_connection_error(err: quinn::ConnectionError) -> Self {
+    pub(crate) fn from_connection_error(err: quinn::ConnectionError) -> Self {
         Self::Connection(ConnectionFailure::from_quinn(err))
     }
 
@@ -407,7 +407,7 @@ impl TransportError {
 
     /// Bulk-stream write error: a peer `STOP_SENDING` with the policy cancel code maps to
     /// [`Self::BulkCancelled`].
-    fn from_bulk_write_error(err: quinn::WriteError) -> Self {
+    pub(crate) fn from_bulk_write_error(err: quinn::WriteError) -> Self {
         match err {
             quinn::WriteError::Stopped(code) if crate::bulk::is_bulk_cancel_code(code) => {
                 Self::BulkCancelled
@@ -427,7 +427,7 @@ impl TransportError {
         }
     }
 
-    fn from_bulk_read_exact_error(err: quinn::ReadExactError) -> Self {
+    pub(crate) fn from_bulk_read_exact_error(err: quinn::ReadExactError) -> Self {
         match err {
             quinn::ReadExactError::ReadError(e) => Self::from_bulk_read_error(e),
             other => Self::from_read_exact_error(other),
@@ -1907,6 +1907,18 @@ impl PeerSession {
             recv,
             buf: Vec::with_capacity(1024),
         })
+    }
+
+    /// Open a dedicated low-priority (`-10`) bidirectional [`crate::PifsChannel`] prefixed
+    /// with `PIFS` v1 for Rung 1 file transfers and Rung 2 lazy virtual-FS RPCs.
+    pub async fn open_pifs_channel(&self) -> Result<crate::pifs::PifsChannel, TransportError> {
+        crate::pifs::PifsChannel::open(&self.conn).await
+    }
+
+    /// Accept a dedicated low-priority (`-10`) bidirectional [`crate::PifsChannel`] opened
+    /// by the peer and verify its `PIFS` v1 opening header.
+    pub async fn accept_pifs_channel(&self) -> Result<crate::pifs::PifsChannel, TransportError> {
+        crate::pifs::PifsChannel::accept(&self.conn).await
     }
 
     /// Expose live crate-owned [`TransportStats`] (`cwnd`, `rtt`, `lost_packets`,

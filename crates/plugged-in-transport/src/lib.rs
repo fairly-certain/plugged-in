@@ -26,6 +26,7 @@ pub mod bulk;
 pub mod candidates;
 pub mod identity;
 pub mod lifecycle;
+pub mod pifs;
 pub mod quic;
 pub mod sim;
 pub mod tailscale;
@@ -48,6 +49,7 @@ pub use lifecycle::{
     DEFAULT_REBIND_DEBOUNCE, DEFAULT_REBIND_MAX_COALESCE, RebindCoordinator, RebindDebounceConfig,
     RebindEvent, RebindReason,
 };
+pub use pifs::{PIFS_STREAM_PRIORITY, PifsChannel, PifsReceiver, PifsSender};
 pub use plugged_in_platform::TrafficClass;
 pub use plugged_in_protocol::{
     ML_DSA_65_ALGORITHM, NetworkPath, PEER_TRUST_RECORD_SCHEMA_VERSION, PeerTrustRecord,
