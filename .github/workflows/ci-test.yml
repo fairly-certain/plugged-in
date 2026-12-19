@@ -24,6 +24,7 @@ jobs:
     if: github.event_name != 'pull_request'
     env:
       PI_TEST_GROUP: linux
+      CARGO_CMD: mbx
     name: Linux test, invariants & transport gates
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
@@ -37,6 +38,8 @@ jobs:
           components: clippy, rustfmt
 
       - uses: ./.github/actions/setup-linux
+
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
 
       - name: Offline external-types guard (self-test + repository scan)
         run: python3 scripts/check-external-types.py --self-test && python3 scripts/check-external-types.py
@@ -57,16 +60,18 @@ jobs:
         run: bash scripts/test-workspace.sh
 
       - name: Tests (lean plugged-in-core, no engine/tokio/quinn)
-        run: cargo test -p plugged-in-core --no-default-features
+        run: mbx test -p plugged-in-core --no-default-features
 
       - name: Deterministic transport / MTU / lifecycle gate
-        run: cargo run --release -p plugged-in-bench -- transport-gate
+        run: mbx run --release -p plugged-in-bench -- transport-gate
 
       - name: Real-kernel NAT / roaming / MTU lab (patchbay, W3-06)
-        run: cargo test --release -p plugged-in-bench --test patchbay_roam -- --nocapture
+        run: mbx test --release -p plugged-in-bench --test patchbay_roam -- --nocapture
 
   external-types-nightly:
     name: cargo-check-external-types (nightly)
+    # Intentionally uncached with mr-boxington: check-external-types invokes nightly rustdoc
+    # JSON output, which bypasses mbx's rustc cache.
     # cargo-check-external-types 0.5.0 requires rustdoc JSON schema 57.
     # Update the tool and nightly together.
     env:
@@ -124,11 +129,13 @@ jobs:
     timeout-minutes: 30
     env:
       PI_TEST_GROUP: video
+      CARGO_CMD: mbx
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       - name: HEVC session tests with all features
         run: bash scripts/test-workspace.sh --all-features
       - name: HEVC session tests with default features

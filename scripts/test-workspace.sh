@@ -6,6 +6,9 @@ set -euo pipefail
 # Debug builds of the seat negotiation future exceed libtest's 2 MiB stack.
 export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"
 
+# Override with CARGO_CMD=mbx (or CARGO=mbx) in CI; defaults to stock cargo locally.
+CARGO_CMD="${CARGO_CMD:-${CARGO:-cargo}}"
+
 loopbacks=(
   session_e2e::tests::session_e2e_short_synthetic_loopback_passes_scorecard
   session_e2e::tests::session_e2e_pinned_viewer_dials_host_loopback_passes_hover_and_zero_gaps
@@ -49,7 +52,7 @@ tier_video=(pinned_viewer_streams_over_tier3_iroh_only_grant)
 run_video() {
   local expected=$1
   shift
-  cargo test "$@" --test-threads=1 | tee "$RUNNER_TEMP/video.log"
+  "$CARGO_CMD" test "$@" --test-threads=1 | tee "$RUNNER_TEMP/video.log"
   grep -F "test result: ok. $expected passed;" "$RUNNER_TEMP/video.log"
 }
 
@@ -63,7 +66,7 @@ case "${PI_TEST_GROUP:-all}" in
       filters+=(--skip relay_lift_refreshes_an_unchanged_source)
     fi
     for test_name in "${loopbacks[@]}" "${seat_video[@]}" "${session_video[@]}" "${recovery_video[@]}" "${tier_video[@]}"; do filters+=(--skip "$test_name"); done
-    cargo test --workspace "$@" -- "${filters[@]}"
+    "$CARGO_CMD" test --workspace "$@" -- "${filters[@]}"
     ;;
   video)
     run_video "${#loopbacks[@]}" -p plugged-in-bench --bin plugged-in-bench "$@" -- --exact "${loopbacks[@]}"
@@ -72,6 +75,6 @@ case "${PI_TEST_GROUP:-all}" in
     run_video "${#recovery_video[@]}" -p plugged-in-session --test wave6_capped_recovery_stress "$@" -- --exact "${recovery_video[@]}"
     run_video "${#tier_video[@]}" -p plugged-in-session --test wave6_three_tier "$@" -- --exact "${tier_video[@]}"
     ;;
-  all) cargo test --workspace "$@" ;;
+  all) "$CARGO_CMD" test --workspace "$@" ;;
   *) echo "Unknown PI_TEST_GROUP" >&2; exit 1 ;;
 esac

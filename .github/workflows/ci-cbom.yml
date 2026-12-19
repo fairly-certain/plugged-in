@@ -36,6 +36,7 @@ jobs:
   check:
     env:
       PI_TEST_GROUP: linux
+      CARGO_CMD: mbx
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 20
     steps:
@@ -46,6 +47,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: ./.github/actions/setup-linux
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
 
       - name: Run fast workspace checks & PQC invariants
         run: bash scripts/check.sh --fast
@@ -60,7 +62,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           components: clippy, rustfmt
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       - name: Clippy macOS workspace (all targets, -D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: mbx clippy --workspace --all-targets -- -D warnings
       - name: Run plugged-in-media unit tests on macOS
-        run: cargo test -p plugged-in-media --lib
+        run: mbx test -p plugged-in-media --lib
