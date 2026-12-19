@@ -6,6 +6,7 @@ use std::fmt;
 use std::future::{Future, IntoFuture};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use plugged_in_platform::{
 use plugged_in_protocol::{
     ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, NetworkPath, PinScheme,
 };
-use quinn::congestion::BbrConfig;
+use quinn::congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
     AckFrequencyConfig, ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig,
@@ -493,12 +494,128 @@ fn media_datagram_send_buffer_size(path: PathKind) -> usize {
     }
 }
 
-fn build_transport_config(path: PathKind, role: SessionRole) -> Arc<TransportConfig> {
+/// Large window returned while closing so `quinn-proto` cannot block `CONNECTION_CLOSE` behind
+/// queued outgoing datagrams or pacing (exceeds `u32::MAX`, which disables `quinn-proto`'s pacer).
+const CLOSING_BYPASS_WINDOW: u64 = 1 << 40;
+
+/// Wraps Quinn's default BBR controller so `CONNECTION_CLOSE` is never starved by congestion
+/// control or pacing when a connection or endpoint shuts down with queued outgoing datagrams.
+///
+/// Upstream `quinn-proto` 0.11.19 checks `cwnd` and pacing in `poll_transmit` whenever
+/// `can_send_1rtt()` is true (including queued unreliable datagrams), even after `close_inner()`
+/// has transitioned to `State::Closed` and stopped loss detection. Returning
+/// [`CLOSING_BYPASS_WINDOW`] once `conn_closing` or `endpoint_closing` is set lets the close
+/// frame bypass both checks before `Timer::Close` drains the connection.
+struct CloseBypassBbr {
+    inner: Box<dyn Controller>,
+    conn_closing: Arc<AtomicBool>,
+    endpoint_closing: Arc<AtomicBool>,
+}
+
+impl Controller for CloseBypassBbr {
+    fn on_sent(&mut self, now: std::time::Instant, bytes: u64, last_packet_number: u64) {
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: std::time::Instant,
+        sent: std::time::Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: std::time::Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: std::time::Instant,
+        sent: std::time::Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.inner
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        if self.conn_closing.load(Ordering::Acquire)
+            || self.endpoint_closing.load(Ordering::Acquire)
+        {
+            CLOSING_BYPASS_WINDOW
+        } else {
+            self.inner.window()
+        }
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        self.inner.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            conn_closing: Arc::clone(&self.conn_closing),
+            endpoint_closing: Arc::clone(&self.endpoint_closing),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+struct CloseBypassBbrFactory {
+    bbr: Arc<BbrConfig>,
+    conn_closing: Arc<AtomicBool>,
+    endpoint_closing: Arc<AtomicBool>,
+}
+
+impl ControllerFactory for CloseBypassBbrFactory {
+    fn build(self: Arc<Self>, now: std::time::Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(CloseBypassBbr {
+            inner: Arc::clone(&self.bbr).build(now, current_mtu),
+            conn_closing: Arc::clone(&self.conn_closing),
+            endpoint_closing: Arc::clone(&self.endpoint_closing),
+        })
+    }
+}
+
+fn build_transport_config(
+    path: PathKind,
+    role: SessionRole,
+    conn_closing: Arc<AtomicBool>,
+    endpoint_closing: Arc<AtomicBool>,
+) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     // BBR avoids Cubic bufferbloat starving mouse/touch datagrams during bulk clipboard transfers.
     // Preserve Quinn's default BBR initial window (200 * 1200 = 240 KB in quinn-proto 0.11) so
     // ~200 KB startup IDRs are never throttled by an artificially shrunk cwnd.
-    cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
+    cfg.congestion_controller_factory(Arc::new(CloseBypassBbrFactory {
+        bbr: Arc::new(BbrConfig::default()),
+        conn_closing,
+        endpoint_closing,
+    }));
     // Path-aware initial_rtt: 5ms on Direct LAN, 25ms on Tailscale (avoids premature WAN PTOs).
     let init_rtt = match path {
         PathKind::DirectLan => Duration::from_millis(5),
@@ -1054,6 +1171,9 @@ fn bind_udp_socket_as(
 pub struct IncomingPeer {
     inner: quinn::Incoming,
     server_path: PathKind,
+    server_role: SessionRole,
+    server_crypto: Option<Arc<dyn quinn::crypto::ServerConfig>>,
+    endpoint_closing: Arc<AtomicBool>,
     arm_gate: Option<Arc<OnceLock<ArmedPin>>>,
 }
 
@@ -1087,9 +1207,16 @@ impl IncomingPeer {
 
 enum IncomingPeerFutureState {
     Refused,
+    Failed(Option<TransportError>),
+    Accepted {
+        connecting: quinn::Connecting,
+        server_path: PathKind,
+        close_flag: Arc<AtomicBool>,
+    },
     Connecting {
         connecting: quinn::IncomingFuture,
         server_path: PathKind,
+        close_flag: Arc<AtomicBool>,
     },
 }
 
@@ -1102,29 +1229,48 @@ impl Future for IncomingPeerFuture {
     type Output = Result<PeerSession, TransportError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match &mut self.state {
+        let (poll_res, server_path, close_flag) = match &mut self.state {
             IncomingPeerFutureState::Refused => {
-                Poll::Ready(Err(TransportError::Connection(ConnectionFailure::new(
+                return Poll::Ready(Err(TransportError::Connection(ConnectionFailure::new(
                     "incoming QUIC handshake refused: listener pin not yet armed",
                     false,
-                ))))
+                ))));
             }
+            IncomingPeerFutureState::Failed(err) => {
+                return Poll::Ready(Err(err
+                    .take()
+                    .expect("IncomingPeerFuture polled after completion")));
+            }
+            IncomingPeerFutureState::Accepted {
+                connecting,
+                server_path,
+                close_flag,
+            } => (
+                Pin::new(connecting).poll(cx),
+                *server_path,
+                Arc::clone(close_flag),
+            ),
             IncomingPeerFutureState::Connecting {
                 connecting,
                 server_path,
-            } => {
-                let server_path = *server_path;
-                match Pin::new(connecting).poll(cx) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(Ok(conn)) => {
-                        let network_path = initial_network_path(conn.remote_address(), server_path);
-                        Poll::Ready(Ok(PeerSession::from_connection(conn, network_path)))
-                    }
-                    Poll::Ready(Err(err)) => {
-                        Poll::Ready(Err(TransportError::from_connection_error(err)))
-                    }
-                }
+                close_flag,
+            } => (
+                Pin::new(connecting).poll(cx),
+                *server_path,
+                Arc::clone(close_flag),
+            ),
+        };
+        match poll_res {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(conn)) => {
+                let network_path = initial_network_path(conn.remote_address(), server_path);
+                Poll::Ready(Ok(PeerSession::from_connection_with_close_flag(
+                    conn,
+                    network_path,
+                    close_flag,
+                )))
             }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(TransportError::from_connection_error(err))),
         }
     }
 }
@@ -1142,12 +1288,34 @@ impl IntoFuture for IncomingPeer {
                 state: IncomingPeerFutureState::Refused,
             };
         }
-        IncomingPeerFuture {
-            state: IncomingPeerFutureState::Connecting {
+        let close_flag = Arc::new(AtomicBool::new(false));
+        let state = if let Some(crypto) = self.server_crypto {
+            let mut cfg = ServerConfig::with_crypto(crypto);
+            cfg.transport_config(build_transport_config(
+                self.server_path,
+                self.server_role,
+                Arc::clone(&close_flag),
+                self.endpoint_closing,
+            ));
+            cfg.migration(true);
+            match self.inner.accept_with(Arc::new(cfg)) {
+                Ok(connecting) => IncomingPeerFutureState::Accepted {
+                    connecting,
+                    server_path: self.server_path,
+                    close_flag,
+                },
+                Err(err) => IncomingPeerFutureState::Failed(Some(
+                    TransportError::from_connection_error(err),
+                )),
+            }
+        } else {
+            IncomingPeerFutureState::Connecting {
                 connecting: self.inner.into_future(),
                 server_path: self.server_path,
-            },
-        }
+                close_flag,
+            }
+        };
+        IncomingPeerFuture { state }
     }
 }
 
@@ -1172,6 +1340,9 @@ pub struct QuicPeer {
     identity: DeviceIdentity,
     bind_addr: SocketAddr,
     server_path: PathKind,
+    server_role: SessionRole,
+    server_crypto: Option<Arc<dyn quinn::crypto::ServerConfig>>,
+    endpoint_closing: Arc<AtomicBool>,
     traffic_class: TrafficClass,
     buffer_profile: BufferProfile,
     granted_buffers: GrantedBuffers,
@@ -1366,16 +1537,24 @@ impl QuicPeer {
             _ => None,
         };
 
-        let server_cfg = if enable_server {
+        let endpoint_closing = Arc::new(AtomicBool::new(false));
+        let (server_crypto, server_cfg) = if enable_server {
             let server_tls = build_server_tls_config(&identity, client_pin_policy)?;
-            let quic_server_tls = QuicServerConfig::try_from(server_tls)
-                .map_err(|e| TransportError::Config(e.to_string()))?;
-            let mut cfg = ServerConfig::with_crypto(Arc::new(quic_server_tls));
-            cfg.transport_config(build_transport_config(server_path, server_role));
+            let quic_server_tls: Arc<dyn quinn::crypto::ServerConfig> = Arc::new(
+                QuicServerConfig::try_from(server_tls)
+                    .map_err(|e| TransportError::Config(e.to_string()))?,
+            );
+            let mut cfg = ServerConfig::with_crypto(Arc::clone(&quic_server_tls));
+            cfg.transport_config(build_transport_config(
+                server_path,
+                server_role,
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&endpoint_closing),
+            ));
             cfg.migration(true);
-            Some(cfg)
+            (Some(quic_server_tls), Some(cfg))
         } else {
-            None
+            (None, None)
         };
 
         let (std_sock, granted_buffers, socket_family) =
@@ -1386,7 +1565,15 @@ impl QuicPeer {
         let actual_addr = endpoint.local_addr()?;
 
         let unpinned = |path, role| {
-            Self::make_client_config(path, role, PinScheme::SpkiDerSha256V2, None, &identity)
+            Self::make_client_config(
+                path,
+                role,
+                PinScheme::SpkiDerSha256V2,
+                None,
+                &identity,
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&endpoint_closing),
+            )
         };
         let client_lan_input = unpinned(PathKind::DirectLan, SessionRole::Input)?;
         let client_lan_media = unpinned(PathKind::DirectLan, SessionRole::Media)?;
@@ -1398,6 +1585,9 @@ impl QuicPeer {
             identity,
             bind_addr: actual_addr,
             server_path,
+            server_role,
+            server_crypto,
+            endpoint_closing,
             traffic_class,
             buffer_profile,
             granted_buffers,
@@ -1438,12 +1628,19 @@ impl QuicPeer {
         pin_scheme: PinScheme,
         expected_peer: Option<NodeId>,
         identity: &DeviceIdentity,
+        conn_closing: Arc<AtomicBool>,
+        endpoint_closing: Arc<AtomicBool>,
     ) -> Result<ClientConfig, TransportError> {
         let client_tls = build_client_tls_config(identity, pin_scheme, expected_peer)?;
         let quic_client_tls = QuicClientConfig::try_from(client_tls)
             .map_err(|e| TransportError::Config(e.to_string()))?;
         let mut client_cfg = ClientConfig::new(Arc::new(quic_client_tls));
-        client_cfg.transport_config(build_transport_config(path, role));
+        client_cfg.transport_config(build_transport_config(
+            path,
+            role,
+            conn_closing,
+            endpoint_closing,
+        ));
         Ok(client_cfg)
     }
 
@@ -1582,11 +1779,32 @@ impl QuicPeer {
                 incoming.refuse();
                 continue;
             }
-            let conn = incoming
-                .await
-                .map_err(TransportError::from_connection_error)?;
+            let close_flag = Arc::new(AtomicBool::new(false));
+            let conn = if let Some(crypto) = &self.server_crypto {
+                let mut cfg = ServerConfig::with_crypto(Arc::clone(crypto));
+                cfg.transport_config(build_transport_config(
+                    self.server_path,
+                    self.server_role,
+                    Arc::clone(&close_flag),
+                    Arc::clone(&self.endpoint_closing),
+                ));
+                cfg.migration(true);
+                incoming
+                    .accept_with(Arc::new(cfg))
+                    .map_err(TransportError::from_connection_error)?
+                    .await
+                    .map_err(TransportError::from_connection_error)?
+            } else {
+                incoming
+                    .await
+                    .map_err(TransportError::from_connection_error)?
+            };
             let network_path = initial_network_path(conn.remote_address(), self.server_path);
-            return Ok(Some(PeerSession::from_connection(conn, network_path)));
+            return Ok(Some(PeerSession::from_connection_with_close_flag(
+                conn,
+                network_path,
+                close_flag,
+            )));
         }
     }
 
@@ -1606,6 +1824,9 @@ impl QuicPeer {
             return Some(IncomingPeer {
                 inner: incoming,
                 server_path: self.server_path,
+                server_role: self.server_role,
+                server_crypto: self.server_crypto.clone(),
+                endpoint_closing: Arc::clone(&self.endpoint_closing),
                 arm_gate: self.late_arm_gate.clone(),
             });
         }
@@ -1634,7 +1855,14 @@ impl QuicPeer {
         path: PathKind,
         role: SessionRole,
     ) -> Result<PeerSession, TransportError> {
-        let cfg = self.client_config_for(path, role);
+        let close_flag = Arc::new(AtomicBool::new(false));
+        let mut cfg = self.client_config_for(path, role);
+        cfg.transport_config(build_transport_config(
+            path,
+            role,
+            Arc::clone(&close_flag),
+            Arc::clone(&self.endpoint_closing),
+        ));
         let addr = normalize_target_for_socket(addr, self.socket_family);
         let connecting = self
             .endpoint
@@ -1644,7 +1872,11 @@ impl QuicPeer {
             .await
             .map_err(TransportError::from_connection_error)?;
         let network_path = initial_network_path(conn.remote_address(), path);
-        Ok(PeerSession::from_connection(conn, network_path))
+        Ok(PeerSession::from_connection_with_close_flag(
+            conn,
+            network_path,
+            close_flag,
+        ))
     }
 
     /// Dial a remote peer and pin its RFC 7250 `ML-DSA-65` SPKI to an independently trusted
@@ -1672,8 +1904,16 @@ impl QuicPeer {
         pin_scheme: PinScheme,
         expected_peer: NodeId,
     ) -> Result<PeerSession, TransportError> {
-        let cfg =
-            Self::make_client_config(path, role, pin_scheme, Some(expected_peer), &self.identity)?;
+        let close_flag = Arc::new(AtomicBool::new(false));
+        let cfg = Self::make_client_config(
+            path,
+            role,
+            pin_scheme,
+            Some(expected_peer),
+            &self.identity,
+            Arc::clone(&close_flag),
+            Arc::clone(&self.endpoint_closing),
+        )?;
         let addr = normalize_target_for_socket(addr, self.socket_family);
         let connecting = self
             .endpoint
@@ -1683,7 +1923,11 @@ impl QuicPeer {
             .await
             .map_err(TransportError::from_connection_error)?;
         let network_path = initial_network_path(conn.remote_address(), path);
-        Ok(PeerSession::from_connection(conn, network_path))
+        Ok(PeerSession::from_connection_with_close_flag(
+            conn,
+            network_path,
+            close_flag,
+        ))
     }
 
     /// Dial a remote peer using TLS 1.3 1-RTT session resumption.
@@ -1711,6 +1955,7 @@ impl QuicPeer {
     }
 
     pub fn close(&self) {
+        self.endpoint_closing.store(true, Ordering::Release);
         self.endpoint.close(0u32.into(), b"shutdown");
     }
 
@@ -1781,10 +2026,12 @@ impl TransportEndpoint for QuicPeer {
 pub struct PeerSession {
     conn: Connection,
     network_path: Arc<RwLock<NetworkPath>>,
+    close_flag: Arc<AtomicBool>,
 }
 
 impl PeerSession {
     pub fn close_with_reason(&self, code: u32, reason: &[u8]) {
+        self.close_flag.store(true, Ordering::Release);
         self.conn.close(code.into(), reason);
     }
 
@@ -1804,10 +2051,20 @@ impl PeerSession {
         }
     }
 
+    #[cfg(test)]
     fn from_connection(conn: Connection, network_path: NetworkPath) -> Self {
+        Self::from_connection_with_close_flag(conn, network_path, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn from_connection_with_close_flag(
+        conn: Connection,
+        network_path: NetworkPath,
+        close_flag: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             conn,
             network_path: Arc::new(RwLock::new(network_path)),
+            close_flag,
         }
     }
 
@@ -4091,6 +4348,8 @@ mod tests {
             cfg.transport_config(build_transport_config(
                 PathKind::DirectLan,
                 SessionRole::Input,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
             ));
 
             // 1st connection: full 1-RTT handshake, then wait for the NewSessionTicket.
@@ -4686,5 +4945,52 @@ mod tests {
         server_session.close();
         client.close();
         server.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn media_close_not_starved_by_queued_datagrams() {
+        let payload = Bytes::from(vec![0xABu8; 1100]);
+        for trial in 0..30 {
+            let server =
+                QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+            let addr = server.local_addr().unwrap();
+            let accept = tokio::spawn(async move {
+                let session = server.accept().await.unwrap().unwrap();
+                (session, server)
+            });
+            let client =
+                QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+            let client_session = client
+                .connect_with_role(addr, PathKind::DirectLan, SessionRole::Media)
+                .await
+                .unwrap();
+            let (server_session, server) = tokio::time::timeout(Duration::from_secs(2), accept)
+                .await
+                .unwrap()
+                .unwrap();
+
+            for _ in 0..450 {
+                let _ = server_session.send_raw_datagram(payload.clone());
+            }
+            if trial % 2 == 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                for _ in 0..200 {
+                    let _ = server_session.send_raw_datagram(payload.clone());
+                }
+            }
+            server_session.close_with_reason(crate::APP_CLOSE_USER_STOP, b"stop");
+            server.close();
+
+            let res = tokio::time::timeout(Duration::from_secs(3), client_session.closed()).await;
+            assert!(
+                res.is_ok(),
+                "trial={trial}: client_session did not receive CONNECTION_CLOSE within 3s; \
+                 server_stats={:?} client_frame_rx={:?}",
+                server_session.conn.stats().path,
+                client_session.conn.stats().frame_rx,
+            );
+            client_session.close();
+            client.close();
+        }
     }
 }
