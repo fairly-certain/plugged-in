@@ -133,6 +133,14 @@ pub struct PinnedHostStats {
     /// Shared bounded collector of every abandoned/faulted worker with exact name, spawn time,
     /// teardown wait, and disposition (F-13).
     fault_collector: super::FaultCollector,
+    /// Optional `PIFS` v1 host acceptor configuration (set before session launch).
+    pifs_config: std::sync::Mutex<Option<crate::pifs_service::HostPifsConfig>>,
+    /// Accepted incoming `PIFS` file offers (Rung 1 eager + Rung 2 lazy).
+    pifs_drops_accepted: AtomicU64,
+    /// Rejected or failed incoming `PIFS` file offers.
+    pifs_drops_rejected: AtomicU64,
+    /// Rung 2 lazy mounts accepted on this session.
+    pifs_lazy_mounts_active: AtomicU64,
 }
 
 impl PinnedHostStats {
@@ -363,6 +371,62 @@ impl PinnedHostStats {
             .store(decision.owner as u8, Ordering::Release);
         self.capture_shows_cursor
             .store(decision.capture_shows_cursor, Ordering::Release);
+    }
+
+    /// Opt this host session into accepting incoming `PIFS` v1 bi-streams on `VO`.
+    /// Must be configured before [`run_pinned_host_streamer`] begins its active loop.
+    pub fn set_pifs_config(&self, config: crate::pifs_service::HostPifsConfig) {
+        *self
+            .pifs_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(config);
+    }
+
+    /// Current `PIFS` v1 host acceptor configuration, if enabled.
+    #[must_use]
+    pub fn pifs_config(&self) -> Option<crate::pifs_service::HostPifsConfig> {
+        self.pifs_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[must_use]
+    pub fn pifs_drops_accepted(&self) -> u64 {
+        self.pifs_drops_accepted.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn pifs_drops_rejected(&self) -> u64 {
+        self.pifs_drops_rejected.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn pifs_lazy_mounts_active(&self) -> u64 {
+        self.pifs_lazy_mounts_active.load(Ordering::Acquire)
+    }
+
+    /// Alias for [`Self::pifs_lazy_mounts_active`]: number of live kernel-mounted lazy `PIFS`
+    /// filesystems currently held on this host session.
+    #[must_use]
+    pub fn active_lazy_mounts(&self) -> u64 {
+        self.pifs_lazy_mounts_active()
+    }
+
+    pub(crate) fn record_pifs_accepted(&self) {
+        self.pifs_drops_accepted.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn record_pifs_rejected(&self) {
+        self.pifs_drops_rejected.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn inc_pifs_lazy_mounts(&self) {
+        self.pifs_lazy_mounts_active.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn dec_pifs_lazy_mounts(&self) {
+        self.pifs_lazy_mounts_active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -2472,6 +2536,10 @@ async fn run_streamer(
         let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
         let mut cursor_worker = None;
         let mut bulk_worker = None;
+        let mut pifs_acceptor: Option<(
+            tokio::sync::watch::Sender<bool>,
+            tokio::task::JoinHandle<()>,
+        )> = None;
         if active {
             if let Some((frame_tx, err_tx, renderer, synthetic_frames)) = startup.take() {
                 let worker = prestarted_capture
@@ -2645,6 +2713,22 @@ async fn run_streamer(
                         abort_handle: Some(handle.abort_handle()),
                     });
                     (handle, spawned_at)
+                });
+            // Optional `PIFS` v1 acceptor on `VO` (isolated task, zero impact on input/video).
+            pifs_acceptor = stats
+                .pifs_config()
+                .zip(control_session.as_quinn().cloned())
+                .map(|(pifs_cfg, quinn_ctrl)| {
+                    let (pifs_shutdown_tx, pifs_shutdown_rx) = tokio::sync::watch::channel(false);
+                    let handle = tokio::spawn(crate::pifs_service::run_host_pifs_acceptor(
+                        quinn_ctrl,
+                        allow_input,
+                        Arc::clone(&relay_clamp),
+                        pifs_cfg,
+                        Arc::clone(&stats),
+                        pifs_shutdown_rx,
+                    ));
+                    (pifs_shutdown_tx, handle)
                 });
             let mut last_media_stats_publish: Option<Instant> = None;
 
@@ -3062,6 +3146,10 @@ async fn run_streamer(
         }
         stop_bulk_task(bulk_worker, &stats).await;
         workers_guard.bulk = None;
+        if let Some((pifs_shutdown_tx, pifs_task)) = pifs_acceptor.take() {
+            let _ = pifs_shutdown_tx.send(true);
+            drop(pifs_task);
+        }
         // Only a graceful host-initiated shutdown with a JSONL trace writer gives in-flight
         // `FrameHost` slices a bounded drain window (covering wireless/AWDL jitter bursts up to
         // ~350 ms) before `CONNECTION_CLOSE`; exit immediately if the viewer already closed. Sleep,

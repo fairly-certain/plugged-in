@@ -3485,6 +3485,7 @@ impl SeatService {
             ttl_secs: OFFER_TTL_SECS,
             iroh: None,
             max_fps,
+            pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::eager_and_lazy()),
             // Advertise Tier 3 WAN capability (and the operator relay) when enabled.
             relay: (self.options.iroh_tier.enabled
                 && direction == ScreenDialDirection::ViewerDialsHost)
@@ -3695,6 +3696,7 @@ impl SeatService {
                     os_permissions: permissions,
                     iroh: None,
                     relay: None,
+                    pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::eager_and_lazy()),
                 },
             };
         }
@@ -3743,6 +3745,7 @@ impl SeatService {
                     os_permissions: permissions,
                     iroh: started.iroh,
                     relay: started.relay,
+                    pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::eager_and_lazy()),
                 },
             },
             Err(r) => reject(r),
@@ -4307,6 +4310,7 @@ impl SeatService {
             && !use_noop_injector)
             .then(|| InputReleaseFallback::new(Arc::clone(&self.resource_fence)));
         let fallback_task = input_fallback.clone();
+        let offer_pifs_capabilities = offer.pifs_capabilities;
         let started_at = Instant::now();
         let supervisor = ScreenCleanupSupervisor::new(
             offer.session_id.clone(),
@@ -4401,6 +4405,34 @@ impl SeatService {
             if let Some(pair) = established {
                 let iroh_rig = host_iroh_rig.filter(|_| pair.is_iroh());
                 let (control_session, media_session) = pair.into_legs(&stress);
+                // B2 & L2: attach session-owned HostPifsManager when both peers negotiated PIFS.
+                let negotiated_pifs = plugged_in_protocol::negotiate_pifs_capabilities(
+                    Some(plugged_in_protocol::PifsCapabilities::eager_and_lazy()),
+                    offer_pifs_capabilities,
+                );
+                let pifs_manager = if !negotiated_pifs.is_empty() {
+                    let mgr_cfg = plugged_in_session::HostPifsManagerConfig {
+                        mode_pref: if negotiated_pifs.lazy_mount {
+                            plugged_in_protocol::TransferMode::LazyMount
+                        } else {
+                            plugged_in_protocol::TransferMode::EagerStream
+                        },
+                        publish_to_clipboard: cfg!(target_os = "macos"),
+                        ..plugged_in_session::HostPifsManagerConfig::default()
+                    };
+                    let mgr = Arc::new(plugged_in_session::HostPifsManager::new(
+                        mgr_cfg,
+                        Arc::clone(&stats_task),
+                    ));
+                    let pifs_allow_input = granted_permissions == ScreenPermission::Interactive;
+                    let relay_in_use = control_session.network_path().is_relayed()
+                        || media_session.network_path().is_relayed();
+                    stats_task
+                        .set_pifs_config(mgr.host_pifs_config(pifs_allow_input, relay_in_use));
+                    Some(mgr)
+                } else {
+                    None
+                };
                 let sampler = spawn_waterfall_sampler(
                     Arc::clone(&flight_task),
                     Arc::clone(&stats_task),
@@ -4484,6 +4516,9 @@ impl SeatService {
                 .await;
                 if let Err(err) = res {
                     eprintln!("[plugged-in-seat] pinned host streamer error: {err}");
+                }
+                if let Some(mgr) = pifs_manager {
+                    mgr.teardown();
                 }
                 control_session.close();
                 media_session.close();
@@ -7150,6 +7185,7 @@ mod tests {
             iroh: None,
             relay: None,
             max_fps: None,
+            pifs_capabilities: None,
         }
     }
 
@@ -7180,6 +7216,7 @@ mod tests {
             os_permissions: PermissionReport::default(),
             iroh: None,
             relay: None,
+            pifs_capabilities: None,
         }
     }
 

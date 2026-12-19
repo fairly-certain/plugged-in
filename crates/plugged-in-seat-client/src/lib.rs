@@ -790,6 +790,7 @@ impl SeatClient for FakeSeatClient {
                     iroh: None,
                     relay: None,
                     max_fps: *max_fps,
+                    pifs_capabilities: None,
                 };
                 self.screen_sessions().insert(session_id.clone(), session);
                 Ok(SeatResponse::ScreenOffer { offer })
@@ -831,6 +832,7 @@ impl SeatClient for FakeSeatClient {
                             ..IrohSessionEndpoints::default()
                         }),
                         relay: offer.relay.clone(),
+                        pifs_capabilities: offer.pifs_capabilities,
                     },
                 })
             }
@@ -947,6 +949,7 @@ mod tests {
             iroh: None,
             relay: None,
             max_fps: None,
+            pifs_capabilities: None,
         }
     }
 
@@ -1031,6 +1034,7 @@ mod tests {
             os_permissions: PermissionReport::default(),
             iroh: None,
             relay: None,
+            pifs_capabilities: None,
         };
         let resp = SeatResponse::ScreenAnswer { answer };
         let resp_json = serde_json::to_string(&resp).expect("serialize resp");
@@ -1345,6 +1349,7 @@ mod tests {
             os_permissions: PermissionReport::default(),
             iroh: None,
             relay: None,
+            pifs_capabilities: None,
         };
         let committed = |grant: Option<ViewerSessionGrant>| {
             CannedSeatClient(SeatResponse::ScreenCommitted {

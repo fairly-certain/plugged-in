@@ -661,7 +661,7 @@ impl PinnedViewerConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum PinnedViewerCommand {
     Mute(bool),
     CancelSound,
@@ -673,6 +673,8 @@ enum PinnedViewerCommand {
     ForceKeyframe,
     /// Compositor/vsync confirmation `(frame_id, present_ts_us)`.
     FramePresented(u32, u64),
+    /// Initiate a low-priority `PIFS` v1 file offer on the live `VO` control leg.
+    SendFileDrop(crate::pifs_service::ViewerFileDropRequest),
     Shutdown,
 }
 
@@ -1473,6 +1475,7 @@ pub struct PinnedViewerHandle {
     sound: Option<crate::audio::SoundIndicator>,
     audio_telemetry: Option<crate::audio::AudioTelemetryHandle>,
     relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
+    pifs_capabilities: Arc<std::sync::Mutex<Option<plugged_in_protocol::PifsCapabilities>>>,
     _shutdown_guard: Arc<PinnedViewerShutdownGuard>,
 }
 
@@ -1615,6 +1618,90 @@ impl PinnedViewerHandle {
         let _ = self.tx.send(PinnedViewerCommand::Mute(muted));
     }
 
+    /// Record the negotiated `PIFS` v1 capabilities returned by signaling
+    /// (`negotiate_pifs_capabilities(offer.pifs_capabilities, answer.pifs_capabilities)`).
+    pub fn set_pifs_capabilities(&self, caps: plugged_in_protocol::PifsCapabilities) {
+        *self
+            .pifs_capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(caps);
+    }
+
+    /// Current negotiated `PIFS` v1 capabilities (`None` if signaling did not set them).
+    #[must_use]
+    pub fn pifs_capabilities(&self) -> Option<plugged_in_protocol::PifsCapabilities> {
+        *self
+            .pifs_capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Offer local files/directories over an isolated low-priority `PIFS` v1 bi-stream on
+    /// the live `VO` leg (ADR-006 `HardNoRelay` and `ViewOnly` enforced immediately on both
+    /// viewer and host; bounded concurrency on the session loop).
+    #[must_use]
+    pub fn send_file_drop(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+        origin: plugged_in_protocol::DropOrigin,
+        target: Option<plugged_in_protocol::DropTargetHint>,
+        max_quota_bytes: u64,
+        lazy_supported: bool,
+    ) -> tokio::sync::oneshot::Receiver<crate::pifs_service::ViewerFileDropOutcome> {
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        if let Err(reason) = plugged_in_protocol::evaluate_file_transfer_policy(
+            self.allow_input,
+            !self.relay_clamp.clipboard_allowed(),
+            0,
+            max_quota_bytes,
+        ) {
+            let _ = result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Rejected(reason));
+            return result_rx;
+        }
+        // M6: fail fast immediately when negotiated capabilities exclude PIFS or the mode.
+        let mut effective_lazy = lazy_supported;
+        if let Some(caps) = self.pifs_capabilities() {
+            if caps.is_empty() {
+                let _ = result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Unsupported(
+                    "peer does not support PIFS file transfers".into(),
+                ));
+                return result_rx;
+            }
+            if !lazy_supported && !caps.eager {
+                let _ = result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Unsupported(
+                    "peer does not support eager PIFS transfers".into(),
+                ));
+                return result_rx;
+            }
+            if lazy_supported && !caps.lazy_mount && !caps.eager {
+                let _ = result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Unsupported(
+                    "peer does not support lazy PIFS mounts".into(),
+                ));
+                return result_rx;
+            }
+            effective_lazy = lazy_supported && caps.lazy_mount;
+        }
+        let req = crate::pifs_service::ViewerFileDropRequest {
+            paths,
+            origin,
+            target,
+            max_quota_bytes,
+            lazy_supported: effective_lazy,
+            result_tx,
+        };
+        if let Err(err) = self.tx.send(PinnedViewerCommand::SendFileDrop(req)) {
+            let PinnedViewerCommand::SendFileDrop(req) = err.0 else {
+                unreachable!();
+            };
+            let _ = req
+                .result_tx
+                .send(crate::pifs_service::ViewerFileDropOutcome::Failed(
+                    crate::pifs_service::PifsError::Cancelled("viewer session closed".into()),
+                ));
+        }
+        result_rx
+    }
+
     /// Gracefully release held keys (when interactive) and shut down the viewer.
     pub fn shutdown(&self) {
         if self.allow_input {
@@ -1741,6 +1828,7 @@ fn spawn_viewer(
         sound,
         audio_telemetry,
         relay_clamp,
+        pifs_capabilities: Arc::new(std::sync::Mutex::new(None)),
         _shutdown_guard: Arc::new(PinnedViewerShutdownGuard {
             tx: guard_tx,
             allow_input,
@@ -3204,6 +3292,11 @@ async fn run_pinned_viewer(
                     Some(PinnedViewerCommand::Shutdown) | None => break None,
                     Some(PinnedViewerCommand::CancelSound) => { if let Some(a) = &mut audio { a.cancel_request(); } }
                     Some(PinnedViewerCommand::Mute(muted)) => { if let Some(a) = &mut audio { a.mute(muted); } }
+                    Some(PinnedViewerCommand::SendFileDrop(req)) => {
+                        let _ = req.result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Failed(
+                            crate::pifs_service::PifsError::Cancelled("session not connected yet".into()),
+                        ));
+                    }
                     Some(_) => {}
                 },
                 ack = sleep_listener.next_will_sleep() => {
@@ -3332,6 +3425,9 @@ async fn run_pinned_viewer(
     };
 
     let mut bulk_task = start_bulk(&control);
+    let pifs_sem = Arc::new(tokio::sync::Semaphore::new(
+        crate::pifs_service::PIFS_MAX_CONCURRENT_TRANSFERS,
+    ));
 
     // ~75 ms debounced wake / network-change rebind of both viewer endpoints.
     let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
@@ -3499,6 +3595,11 @@ async fn run_pinned_viewer(
                                 if let Some(a) = &mut audio {
                                     a.mute(muted);
                                 }
+                            }
+                            Some(PinnedViewerCommand::SendFileDrop(req)) => {
+                                let _ = req.result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Failed(
+                                    crate::pifs_service::PifsError::Cancelled("session recovering".into()),
+                                ));
                             }
                             Some(_) => continue,
                         },
@@ -3682,6 +3783,127 @@ async fn run_pinned_viewer(
                 Some(PinnedViewerCommand::CancelSound) => { if let Some(a) = &mut audio { a.cancel_request(); } }
                 Some(PinnedViewerCommand::Mute(muted)) => {
                     if let Some(a) = &mut audio { a.mute(muted); }
+                }
+                Some(PinnedViewerCommand::SendFileDrop(req)) => {
+                    let Some(quinn_ctrl) = control.as_quinn().cloned() else {
+                        let _ = req.result_tx.send(
+                            crate::pifs_service::ViewerFileDropOutcome::Unsupported(
+                                "control transport does not support PIFS".into(),
+                            ),
+                        );
+                        continue;
+                    };
+                    let Ok(permit) = Arc::clone(&pifs_sem).try_acquire_owned() else {
+                        let _ = req.result_tx.send(
+                            crate::pifs_service::ViewerFileDropOutcome::Failed(
+                                crate::pifs_service::PifsError::Cancelled(
+                                    "too many concurrent PIFS transfers".into(),
+                                ),
+                            ),
+                        );
+                        continue;
+                    };
+                    let viewer_allow = allow_input;
+                    let clamp = Arc::clone(&relay_clamp);
+                    let mut shutdown_rx = bulk_shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        let policy = crate::pifs_service::PifsPolicy {
+                            allow_input: viewer_allow,
+                            is_capped_relay: !clamp.clipboard_allowed(),
+                            max_quota_bytes: req.max_quota_bytes,
+                        };
+                        // H3: run catalog scanning off the viewer's current_thread runtime.
+                        let scan_paths = req.paths;
+                        let scan_origin = req.origin;
+                        let scan_target = req.target;
+                        let scan_quota = req.max_quota_bytes;
+                        let scan_lazy = req.lazy_supported;
+                        let transfer_id = (now_monotonic_us() ^ 0x5049_4653_0000_0000).max(1);
+                        let catalog = match tokio::task::spawn_blocking(move || {
+                            crate::pifs_service::PifsOfferCatalog::from_paths_with_options(
+                                &scan_paths,
+                                transfer_id,
+                                scan_origin,
+                                scan_target,
+                                scan_quota,
+                                scan_lazy,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(c)) => c,
+                            Ok(Err(e)) => {
+                                drop(permit);
+                                let _ = req.result_tx.send(
+                                    crate::pifs_service::ViewerFileDropOutcome::Failed(e),
+                                );
+                                return;
+                            }
+                            Err(e) => {
+                                drop(permit);
+                                let _ = req.result_tx.send(
+                                    crate::pifs_service::ViewerFileDropOutcome::Failed(
+                                        crate::pifs_service::PifsError::Io(
+                                            std::io::Error::other(e.to_string()),
+                                        ),
+                                    ),
+                                );
+                                return;
+                            }
+                        };
+                        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                        let mut abort = clamp.clipboard_abort_signal();
+                        // Keep `permit` and the shutdown/relay-clamp watcher alive until the
+                        // transfer/lazy server drops `cancel_rx`.
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            tokio::select! {
+                                biased;
+                                () = wait_bulk_shutdown(&mut shutdown_rx) => {
+                                    let _ = cancel_tx.send(true);
+                                }
+                                () = abort.aborted() => {
+                                    let _ = cancel_tx.send(true);
+                                }
+                                () = cancel_tx.closed() => {}
+                            }
+                        });
+                        let outcome = match crate::pifs_service::send_file_offer(
+                            &quinn_ctrl,
+                            &catalog,
+                            policy,
+                            crate::pifs_service::PIFS_DEFAULT_OFFER_TIMEOUT,
+                            Some(cancel_rx),
+                        )
+                        .await
+                        {
+                            Ok(crate::pifs_service::ClientPifsResult::EagerCompleted {
+                                transfer_id,
+                                total_entries,
+                                total_bytes,
+                            }) => crate::pifs_service::ViewerFileDropOutcome::EagerCompleted {
+                                transfer_id,
+                                total_entries,
+                                total_bytes,
+                            },
+                            Ok(crate::pifs_service::ClientPifsResult::LazyMountActive {
+                                transfer_id,
+                                total_entries,
+                                total_bytes,
+                                handle,
+                            }) => crate::pifs_service::ViewerFileDropOutcome::LazyMountActive {
+                                transfer_id,
+                                total_entries,
+                                total_bytes,
+                                handle,
+                            },
+                            Err(crate::pifs_service::PifsError::Rejected(reason)) => {
+                                crate::pifs_service::ViewerFileDropOutcome::Rejected(reason)
+                            }
+                            Err(err) => crate::pifs_service::ViewerFileDropOutcome::Failed(err),
+                        };
+                        let _ = req.result_tx.send(outcome);
+                    });
                 }
                 Some(PinnedViewerCommand::ForceKeyframe) => {
                     manual_keyframe_req = true;

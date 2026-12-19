@@ -88,6 +88,68 @@ pub const fn negotiate_video_chroma(
     }
 }
 
+/// Backwards-compatible `PIFS` file-transfer and lazy virtual-FS capability flags exchanged
+/// in JSON signaling.
+///
+/// Legacy peers omit these fields (deserializing as `None` / unsupported), and peers with
+/// no `PIFS` support keep them `false` so JSON output omits them completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PifsCapabilities {
+    /// Peer supports Rung 1 eager chunked file transfers over `PIFS` v1.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eager: bool,
+    /// Peer supports Rung 2 lazy virtual-filesystem mounts over `PIFS` v1.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lazy_mount: bool,
+}
+
+impl PifsCapabilities {
+    /// Capabilities for a peer with no `PIFS` support.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            eager: false,
+            lazy_mount: false,
+        }
+    }
+
+    /// Capabilities for a peer supporting both eager transfers and lazy mounts.
+    #[must_use]
+    pub const fn eager_and_lazy() -> Self {
+        Self {
+            eager: true,
+            lazy_mount: true,
+        }
+    }
+
+    /// Returns `true` when no `PIFS` capabilities are enabled.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        !self.eager && !self.lazy_mount
+    }
+}
+
+/// Intersect host and viewer `PIFS` capabilities.
+///
+/// Always returns [`PifsCapabilities::none()`] when either peer omits `pifs_capabilities`
+/// (legacy N-1 peer).
+#[must_use]
+pub const fn negotiate_pifs_capabilities(
+    host: Option<PifsCapabilities>,
+    viewer: Option<PifsCapabilities>,
+) -> PifsCapabilities {
+    if let Some(h) = host
+        && let Some(v) = viewer
+    {
+        PifsCapabilities {
+            eager: h.eager && v.eager,
+            lazy_mount: h.lazy_mount && v.lazy_mount,
+        }
+    } else {
+        PifsCapabilities::none()
+    }
+}
+
 /// Exact ASCII hex length of a 16-byte CSPRNG `session_binding_token`.
 pub const SESSION_BINDING_TOKEN_HEX_LEN: usize = 32;
 
@@ -559,6 +621,9 @@ pub struct ScreenShareOffer {
     /// high-refresh desktop displays). `None` preserves the host's conservative 60 fps fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fps: Option<u32>,
+    /// Optional `PIFS` v1 file-transfer and lazy virtual-FS capabilities (N-1/N+1 compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pifs_capabilities: Option<PifsCapabilities>,
 }
 
 /// Fresh host legs for an existing grant. No binding secret or permission changes.
@@ -623,6 +688,9 @@ pub struct ScreenShareAnswer {
     /// Optional Seat v2 `iroh` grant block (separate `VO` / `VI` endpoint ids).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh: Option<IrohSessionEndpoints>,
+    /// Optional `PIFS` v1 file-transfer and lazy virtual-FS capabilities (N-1/N+1 compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pifs_capabilities: Option<PifsCapabilities>,
 }
 
 /// Newline-delimited JSON request envelope spoken over the local `seat.sock` Unix socket.
@@ -960,6 +1028,7 @@ mod tests {
             iroh: None,
             relay: None,
             max_fps: None,
+            pifs_capabilities: None,
         };
         let offer_val = serde_json::to_value(&offer).expect("serialize offer");
         assert_eq!(offer_val["protocol_version"], 2);
@@ -991,6 +1060,7 @@ mod tests {
             os_permissions: PermissionReport::default(),
             iroh: None,
             relay: None,
+            pifs_capabilities: None,
         };
         let answer_val = serde_json::to_value(&answer).expect("serialize answer");
         assert_eq!(answer_val["permissions"], "view_only");
@@ -1299,6 +1369,152 @@ mod tests {
         assert_eq!(
             negotiate_video_chroma(legacy, legacy, true),
             NegotiatedChroma::Nv12
+        );
+    }
+
+    #[test]
+    fn pifs_capabilities_are_n_minus_1_and_n_plus_1_compatible() {
+        // Legacy empty object defaults to none.
+        let legacy: PifsCapabilities =
+            serde_json::from_value(serde_json::json!({})).expect("legacy empty object");
+        assert_eq!(legacy, PifsCapabilities::none());
+        assert!(legacy.is_empty());
+
+        // none() omits both fields completely (identical to N-1 wire).
+        let none_json =
+            serde_json::to_value(PifsCapabilities::none()).expect("serialize empty caps");
+        assert_eq!(none_json, serde_json::json!({}));
+
+        // eager_and_lazy roundtrips both flags.
+        let full = PifsCapabilities::eager_and_lazy();
+        assert!(!full.is_empty());
+        let full_json = serde_json::to_value(full).expect("serialize full caps");
+        assert_eq!(
+            full_json,
+            serde_json::json!({ "eager": true, "lazy_mount": true })
+        );
+        let roundtrip: PifsCapabilities =
+            serde_json::from_value(full_json).expect("deserialize full caps");
+        assert_eq!(roundtrip, full);
+
+        // N+1 unknown fields are ignored cleanly.
+        let future: PifsCapabilities = serde_json::from_value(serde_json::json!({
+            "eager": true,
+            "lazy_mount": false,
+            "delta_sync": true
+        }))
+        .expect("future fields ignored");
+        assert_eq!(
+            future,
+            PifsCapabilities {
+                eager: true,
+                lazy_mount: false,
+            }
+        );
+
+        // ScreenShareOffer / ScreenShareAnswer omit `pifs_capabilities` when None.
+        let offer_none = ScreenShareOffer::default();
+        let offer_val = serde_json::to_value(&offer_none).expect("serialize offer");
+        assert!(offer_val.get("pifs_capabilities").is_none());
+        let offer_back: ScreenShareOffer =
+            serde_json::from_value(offer_val).expect("deserialize legacy offer");
+        assert_eq!(offer_back.pifs_capabilities, None);
+
+        let offer_with = ScreenShareOffer {
+            pifs_capabilities: Some(full),
+            ..ScreenShareOffer::default()
+        };
+        let offer_with_val = serde_json::to_value(&offer_with).expect("serialize offer with caps");
+        assert_eq!(
+            offer_with_val["pifs_capabilities"],
+            serde_json::json!({ "eager": true, "lazy_mount": true })
+        );
+        let offer_with_back: ScreenShareOffer =
+            serde_json::from_value(offer_with_val).expect("deserialize offer with caps");
+        assert_eq!(offer_with_back.pifs_capabilities, Some(full));
+
+        let answer_none = ScreenShareAnswer::default();
+        let answer_val = serde_json::to_value(&answer_none).expect("serialize answer");
+        assert!(answer_val.get("pifs_capabilities").is_none());
+        let answer_back: ScreenShareAnswer =
+            serde_json::from_value(answer_val).expect("deserialize legacy answer");
+        assert_eq!(answer_back.pifs_capabilities, None);
+
+        let answer_with = ScreenShareAnswer {
+            pifs_capabilities: Some(PifsCapabilities {
+                eager: true,
+                lazy_mount: false,
+            }),
+            ..ScreenShareAnswer::default()
+        };
+        let answer_with_val =
+            serde_json::to_value(&answer_with).expect("serialize answer with caps");
+        assert_eq!(
+            answer_with_val["pifs_capabilities"],
+            serde_json::json!({ "eager": true })
+        );
+        let answer_with_back: ScreenShareAnswer =
+            serde_json::from_value(answer_with_val).expect("deserialize answer with caps");
+        assert_eq!(
+            answer_with_back.pifs_capabilities,
+            Some(PifsCapabilities {
+                eager: true,
+                lazy_mount: false,
+            })
+        );
+    }
+
+    #[test]
+    fn negotiate_pifs_capabilities_matrix() {
+        let full = Some(PifsCapabilities::eager_and_lazy());
+        let eager_only = Some(PifsCapabilities {
+            eager: true,
+            lazy_mount: false,
+        });
+        let lazy_only = Some(PifsCapabilities {
+            eager: false,
+            lazy_mount: true,
+        });
+        let none = Some(PifsCapabilities::none());
+        let legacy = None;
+
+        assert_eq!(
+            negotiate_pifs_capabilities(full, full),
+            PifsCapabilities::eager_and_lazy()
+        );
+        assert_eq!(
+            negotiate_pifs_capabilities(full, eager_only),
+            PifsCapabilities {
+                eager: true,
+                lazy_mount: false,
+            }
+        );
+        assert_eq!(
+            negotiate_pifs_capabilities(full, lazy_only),
+            PifsCapabilities {
+                eager: false,
+                lazy_mount: true,
+            }
+        );
+        assert_eq!(
+            negotiate_pifs_capabilities(eager_only, lazy_only),
+            PifsCapabilities::none()
+        );
+        assert_eq!(
+            negotiate_pifs_capabilities(full, none),
+            PifsCapabilities::none()
+        );
+        assert_eq!(
+            negotiate_pifs_capabilities(full, legacy),
+            PifsCapabilities::none()
+        );
+        assert_eq!(
+            negotiate_pifs_capabilities(legacy, full),
+            PifsCapabilities::none()
+        );
+        assert_eq!(
+            negotiate_pifs_capabilities(legacy, legacy),
+            PifsCapabilities::none()
         );
     }
 }

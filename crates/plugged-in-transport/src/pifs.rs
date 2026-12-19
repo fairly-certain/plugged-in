@@ -26,6 +26,22 @@ fn map_codec_err(err: PifsCodecError) -> TransportError {
     TransportError::Config(err.to_string())
 }
 
+fn map_pifs_read_error(err: quinn::ReadError) -> TransportError {
+    match err {
+        quinn::ReadError::ConnectionLost(e) => TransportError::from_connection_error(e),
+        other => TransportError::from_bulk_read_exact_error(ReadExactError::ReadError(other)),
+    }
+}
+
+impl TransportError {
+    /// Returns `true` when this error reflects a terminal QUIC connection close or loss,
+    /// as opposed to a per-stream header, framing, reset, or policy-cancel failure.
+    #[must_use]
+    pub fn is_connection_closed(&self) -> bool {
+        matches!(self, Self::Connection(_))
+    }
+}
+
 /// Write half of a split [`PifsChannel`].
 pub struct PifsSender {
     send: ResetOnDropSend,
@@ -65,37 +81,128 @@ impl PifsSender {
 /// Read half of a split [`PifsChannel`].
 pub struct PifsReceiver {
     recv: StopOnDropRecv,
-    buf: Vec<u8>,
+    header_buf: [u8; PIFS_LENGTH_PREFIX_LEN],
+    header_filled: usize,
+    payload_buf: Vec<u8>,
+    payload_target: usize,
+    payload_filled: usize,
 }
 
 impl PifsReceiver {
+    fn new(recv: RecvStream) -> Self {
+        Self {
+            recv: StopOnDropRecv::new(recv),
+            header_buf: [0u8; PIFS_LENGTH_PREFIX_LEN],
+            header_filled: 0,
+            payload_buf: Vec::with_capacity(1024),
+            payload_target: 0,
+            payload_filled: 0,
+        }
+    }
+
     /// Read the next framed [`PifsMessage`], returning `Ok(None)` on clean EOF at a frame
     /// boundary.
+    ///
+    /// **Cancel-safe:** partial header and payload progress is retained inside `self`, so
+    /// cancelling this future inside `tokio::select!` mid-frame preserves every byte already
+    /// read from the QUIC stream and resumes seamlessly on the next call.
     pub async fn recv(&mut self) -> Result<Option<PifsMessage>, TransportError> {
-        let mut len_buf = [0u8; PIFS_LENGTH_PREFIX_LEN];
-        match self.recv.stream().read_exact(&mut len_buf).await {
-            Ok(()) => {}
-            Err(ReadExactError::FinishedEarly(0)) => {
-                self.recv.complete();
-                return Ok(None);
+        while self.header_filled < PIFS_LENGTH_PREFIX_LEN {
+            match self
+                .recv
+                .stream()
+                .read(&mut self.header_buf[self.header_filled..])
+                .await
+                .map_err(map_pifs_read_error)?
+            {
+                Some(0) => continue,
+                Some(n) => self.header_filled += n,
+                None => {
+                    if self.header_filled == 0 && self.payload_target == 0 {
+                        self.recv.complete();
+                        return Ok(None);
+                    }
+                    return Err(TransportError::Read(StreamReadFailure::new(format!(
+                        "PIFS frame length prefix truncated ({}/{PIFS_LENGTH_PREFIX_LEN} bytes)",
+                        self.header_filled
+                    ))));
+                }
             }
-            Err(err) => return Err(TransportError::from_bulk_read_exact_error(err)),
         }
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len > PIFS_MAX_FRAME_BYTES {
-            return Err(map_codec_err(PifsCodecError::FrameTooLarge {
-                len,
-                max: PIFS_MAX_FRAME_BYTES,
-            }));
+
+        if self.payload_target == 0 {
+            let len = u32::from_le_bytes(self.header_buf) as usize;
+            if len == 0 {
+                self.header_filled = 0;
+                let _ = decode_pifs_payload(&[]).map_err(map_codec_err)?;
+            }
+            if len > PIFS_MAX_FRAME_BYTES {
+                self.header_filled = 0;
+                return Err(map_codec_err(PifsCodecError::FrameTooLarge {
+                    len,
+                    max: PIFS_MAX_FRAME_BYTES,
+                }));
+            }
+            if self.payload_buf.len() < len {
+                self.payload_buf.resize(len, 0);
+            }
+            self.payload_target = len;
+            self.payload_filled = 0;
         }
-        self.buf.resize(len, 0);
-        self.recv
-            .stream()
-            .read_exact(&mut self.buf[..len])
-            .await
-            .map_err(TransportError::from_bulk_read_exact_error)?;
-        let msg = decode_pifs_payload(&self.buf[..len]).map_err(map_codec_err)?;
+
+        while self.payload_filled < self.payload_target {
+            match self
+                .recv
+                .stream()
+                .read(&mut self.payload_buf[self.payload_filled..self.payload_target])
+                .await
+                .map_err(map_pifs_read_error)?
+            {
+                Some(0) => continue,
+                Some(n) => self.payload_filled += n,
+                None => {
+                    return Err(TransportError::Read(StreamReadFailure::new(format!(
+                        "PIFS frame payload truncated ({}/{} bytes)",
+                        self.payload_filled, self.payload_target
+                    ))));
+                }
+            }
+        }
+
+        let target = self.payload_target;
+        self.header_filled = 0;
+        self.payload_target = 0;
+        self.payload_filled = 0;
+        let msg = decode_pifs_payload(&self.payload_buf[..target]).map_err(map_codec_err)?;
         Ok(Some(msg))
+    }
+
+    /// Drain the sender's graceful FIN at a frame boundary and disarm [`StopOnDropRecv`]
+    /// so dropping this receiver does not emit a `STOP_SENDING` racing the FIN.
+    ///
+    /// Returns an error if a partial frame is already buffered or unexpected trailing bytes arrive.
+    pub async fn drain_clean_eof(&mut self) -> Result<(), TransportError> {
+        if self.header_filled != 0 || self.payload_filled != 0 || self.payload_target != 0 {
+            return Err(TransportError::Config(
+                "cannot drain PIFS EOF with a partial frame buffered".into(),
+            ));
+        }
+        let mut trailing = [0u8; 1];
+        match self
+            .recv
+            .stream()
+            .read(&mut trailing)
+            .await
+            .map_err(map_pifs_read_error)?
+        {
+            None => {
+                self.recv.complete();
+                Ok(())
+            }
+            Some(_) => Err(TransportError::Config(
+                "PIFS stream carries unexpected trailing bytes past expected EOF".into(),
+            )),
+        }
     }
 
     /// Immediately stop the receive half with [`BULK_POLICY_CANCEL_CODE`] (retryable policy cancel).
@@ -120,10 +227,7 @@ impl PifsChannel {
             send: PifsSender {
                 send: ResetOnDropSend::new(send),
             },
-            recv: PifsReceiver {
-                recv: StopOnDropRecv::new(recv),
-                buf: Vec::with_capacity(1024),
-            },
+            recv: PifsReceiver::new(recv),
         }
     }
 
@@ -143,13 +247,14 @@ impl PifsChannel {
         // Ownership transfers back into `PifsSender`'s own `ResetOnDropSend`.
         Ok(Self {
             send: PifsSender { send: guard },
-            recv: PifsReceiver {
-                recv: StopOnDropRecv::new(recv),
-                buf: Vec::with_capacity(1024),
-            },
+            recv: PifsReceiver::new(recv),
         })
     }
 
+    /// Accept a peer-opened `PIFS` v1 bi-stream and validate its opening header.
+    ///
+    /// Callers running an accept loop should check [`TransportError::is_connection_closed`]
+    /// to distinguish terminal connection termination from per-stream header/reset errors.
     pub(crate) async fn accept(conn: &Connection) -> Result<Self, TransportError> {
         let (send, recv) = conn
             .accept_bi()
@@ -164,12 +269,10 @@ impl PifsChannel {
             .read_exact(&mut header)
             .await
             .map_err(|err| match err {
-                ReadExactError::FinishedEarly(n) => {
-                    TransportError::Read(StreamReadFailure::new(format!(
-                        "PIFS header truncated ({n}/{PIFS_HEADER_LEN} bytes)"
-                    )))
-                }
-                other => TransportError::from_bulk_read_exact_error(other),
+                ReadExactError::FinishedEarly(n) => TransportError::Read(StreamReadFailure::new(
+                    format!("PIFS header truncated ({n}/{PIFS_HEADER_LEN} bytes)"),
+                )),
+                ReadExactError::ReadError(e) => map_pifs_read_error(e),
             })?;
         let _version = decode_pifs_stream_header(&header).map_err(map_codec_err)?;
         Ok(chan)
@@ -305,7 +408,10 @@ mod tests {
 
         assert_eq!(read_pifs_header(&mut rx).await.unwrap(), 1);
         let mut buf = Vec::new();
-        assert_eq!(read_pifs_frame(&mut rx, &mut buf).await.unwrap(), Some(expected));
+        assert_eq!(
+            read_pifs_frame(&mut rx, &mut buf).await.unwrap(),
+            Some(expected)
+        );
         assert_eq!(read_pifs_frame(&mut rx, &mut buf).await.unwrap(), None);
         writer.await.unwrap();
 
@@ -317,7 +423,10 @@ mod tests {
             .unwrap();
         drop(tx2);
         let err = read_pifs_frame(&mut rx2, &mut buf).await.unwrap_err();
-        assert!(err.to_string().contains("exceeds limit"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("exceeds limit"),
+            "unexpected err: {err}"
+        );
     }
 
     #[tokio::test]
@@ -559,5 +668,373 @@ mod tests {
         );
         cancel_seen_tx.send(()).unwrap();
         server_task.await.unwrap();
+    }
+
+    #[derive(Debug)]
+    struct TestAcceptAnyRpk(std::sync::Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyRpk {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("TLS 1.2 disabled".into()))
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature_with_raw_key(
+                message,
+                &rustls::pki_types::SubjectPublicKeyInfoDer::from(cert.as_ref()),
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+
+        fn requires_raw_public_keys(&self) -> bool {
+            true
+        }
+    }
+
+    impl rustls::server::danger::ClientCertVerifier for TestAcceptAnyRpk {
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            Ok(rustls::server::danger::ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("TLS 1.2 disabled".into()))
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature_with_raw_key(
+                message,
+                &rustls::pki_types::SubjectPublicKeyInfoDer::from(cert.as_ref()),
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+
+        fn requires_raw_public_keys(&self) -> bool {
+            true
+        }
+    }
+
+    async fn raw_quinn_pair() -> (quinn::Connection, quinn::Connection) {
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let srv_id = crate::identity::DeviceIdentity::generate_ml_dsa_65().unwrap();
+        let cli_id = crate::identity::DeviceIdentity::generate_ml_dsa_65().unwrap();
+
+        let mut srv_tls =
+            rustls::ServerConfig::builder_with_provider(std::sync::Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_client_cert_verifier(std::sync::Arc::new(TestAcceptAnyRpk(
+                    std::sync::Arc::clone(&provider),
+                )))
+                .with_cert_resolver(std::sync::Arc::new(
+                    rustls::server::AlwaysResolvesServerRawPublicKeys::new(
+                        srv_id.certified_key(&provider).unwrap(),
+                    ),
+                ));
+        srv_tls.alpn_protocols = vec![b"pifs-test".to_vec()];
+
+        let mut cli_tls =
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(std::sync::Arc::new(TestAcceptAnyRpk(
+                    std::sync::Arc::clone(&provider),
+                )))
+                .with_client_cert_resolver(std::sync::Arc::new(
+                    rustls::client::AlwaysResolvesClientRawPublicKeys::new(
+                        cli_id.certified_key(&provider).unwrap(),
+                    ),
+                ));
+        cli_tls.alpn_protocols = vec![b"pifs-test".to_vec()];
+
+        let srv_cfg = quinn::ServerConfig::with_crypto(std::sync::Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls).unwrap(),
+        ));
+        let cli_cfg = quinn::ClientConfig::new(std::sync::Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(cli_tls).unwrap(),
+        ));
+
+        let srv_ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = srv_ep.local_addr().unwrap();
+        let mut cli_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        cli_ep.set_default_client_config(cli_cfg);
+
+        let srv_fut = async move { srv_ep.accept().await.unwrap().await.unwrap() };
+        let cli_fut = async move { cli_ep.connect(addr, "localhost").unwrap().await.unwrap() };
+        tokio::join!(srv_fut, cli_fut)
+    }
+
+    #[tokio::test]
+    async fn accept_pifs_separates_bad_header_from_connection_closed() {
+        let (srv_conn, cli_conn) = raw_quinn_pair().await;
+        let (step1_tx, step1_rx) = tokio::sync::oneshot::channel();
+        let (step2_tx, step2_rx) = tokio::sync::oneshot::channel();
+
+        let server_task = tokio::spawn(async move {
+            // 1. Bogus magic header -> per-stream error (NOT connection closed).
+            let err1 = match PifsChannel::accept(&srv_conn).await {
+                Ok(_) => panic!("expected bad magic header error"),
+                Err(e) => e,
+            };
+            assert!(
+                !err1.is_connection_closed(),
+                "bad PIFS header must be per-stream error, got {err1:?}"
+            );
+            step1_tx.send(()).unwrap();
+
+            // 2. Truncated header -> per-stream error (NOT connection closed).
+            let err2 = match PifsChannel::accept(&srv_conn).await {
+                Ok(_) => panic!("expected truncated header error"),
+                Err(e) => e,
+            };
+            assert!(
+                !err2.is_connection_closed(),
+                "truncated PIFS header must be per-stream error, got {err2:?}"
+            );
+            step2_tx.send(()).unwrap();
+
+            // 3. Valid stream on the same connection still succeeds.
+            let mut chan = PifsChannel::accept(&srv_conn).await.unwrap();
+            let got = chan.recv().await.unwrap().unwrap();
+            assert_eq!(
+                got,
+                PifsMessage::FileReject(FileReject {
+                    transfer_id: 7,
+                    reason: FileRejectReason::HardNoRelay,
+                })
+            );
+            chan.recv().await.unwrap();
+            chan.finish_send().unwrap();
+
+            // 4. Connection close -> is_connection_closed() == true.
+            let close_err = match PifsChannel::accept(&srv_conn).await {
+                Ok(_) => panic!("expected connection closed error"),
+                Err(e) => e,
+            };
+            assert!(
+                close_err.is_connection_closed(),
+                "connection close must set is_connection_closed(), got {close_err:?}"
+            );
+        });
+
+        // Stream 1: bogus header.
+        let (mut bad_tx, _bad_rx) = cli_conn.open_bi().await.unwrap();
+        bad_tx.write_all(b"NOPE!").await.unwrap();
+        bad_tx.finish().unwrap();
+        step1_rx.await.unwrap();
+
+        // Stream 2: truncated header.
+        let (mut trunc_tx, _trunc_rx) = cli_conn.open_bi().await.unwrap();
+        trunc_tx.write_all(b"PI").await.unwrap();
+        trunc_tx.finish().unwrap();
+        step2_rx.await.unwrap();
+
+        // Stream 3: valid PIFS stream.
+        let mut good = PifsChannel::open(&cli_conn).await.unwrap();
+        good.send(&PifsMessage::FileReject(FileReject {
+            transfer_id: 7,
+            reason: FileRejectReason::HardNoRelay,
+        }))
+        .await
+        .unwrap();
+        good.finish_send().unwrap();
+        assert!(good.recv().await.unwrap().is_none());
+
+        // Close connection.
+        cli_conn.close(VarInt::from_u32(0), b"done");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pifs_receiver_recv_is_cancel_safe_mid_header_and_mid_payload() {
+        let (srv_conn, cli_conn) = raw_quinn_pair().await;
+        let payload: Vec<u8> = (0usize..16_384)
+            .map(|i| (i.wrapping_mul(37) & 0xFF) as u8)
+            .collect();
+        let msg = PifsMessage::FileChunk(FileChunk {
+            transfer_id: 42,
+            handle: 9,
+            offset: 1024,
+            data: payload,
+            eof: true,
+        });
+        let expected = msg.clone();
+        let wire = encode_pifs_frame(&msg).unwrap();
+        let (hdr_gate_tx, hdr_gate_rx) = tokio::sync::oneshot::channel();
+        let (body_gate_tx, body_gate_rx) = tokio::sync::oneshot::channel();
+
+        let client_task = tokio::spawn(async move {
+            let (mut tx, _rx) = cli_conn.open_bi().await.unwrap();
+            tx.write_all(&encode_pifs_stream_header()).await.unwrap();
+            // Send first 2 bytes of the 4-byte length prefix.
+            tx.write_all(&wire[..2]).await.unwrap();
+            hdr_gate_rx.await.unwrap();
+            // Send remaining 2 bytes of header + first 1000 bytes of payload.
+            tx.write_all(&wire[2..1004]).await.unwrap();
+            body_gate_rx.await.unwrap();
+            // Send rest of payload and finish cleanly.
+            tx.write_all(&wire[1004..]).await.unwrap();
+            tx.finish().unwrap();
+            cli_conn.closed().await;
+        });
+
+        let chan = PifsChannel::accept(&srv_conn).await.unwrap();
+        let (_tx, mut rx) = chan.split();
+
+        // Cancel mid-header via tokio::select!.
+        tokio::select! {
+            res = rx.recv() => panic!("recv should have stalled mid-header, got {res:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+        }
+        assert_eq!(rx.header_filled, 2, "must preserve 2 partial header bytes");
+        hdr_gate_tx.send(()).unwrap();
+
+        // Cancel mid-payload via tokio::select!.
+        tokio::select! {
+            res = rx.recv() => panic!("recv should have stalled mid-payload, got {res:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+        }
+        assert_eq!(rx.header_filled, PIFS_LENGTH_PREFIX_LEN);
+        assert_eq!(
+            rx.payload_filled, 1000,
+            "must preserve 1000 partial payload bytes"
+        );
+        body_gate_tx.send(()).unwrap();
+
+        // Final recv resumes from exact byte offset and returns intact frame.
+        let got = rx.recv().await.unwrap().unwrap();
+        assert_eq!(got, expected);
+        rx.drain_clean_eof().await.unwrap();
+        srv_conn.close(VarInt::from_u32(0), b"ok");
+        client_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pifs_receiver_drain_clean_eof_disarms_and_rejects_trailing_bytes() {
+        let (srv_conn, cli_conn) = raw_quinn_pair().await;
+        let msg = PifsMessage::FileReject(FileReject {
+            transfer_id: 1,
+            reason: FileRejectReason::UserDenied,
+        });
+        let expected = msg.clone();
+
+        // Case 1: clean FIN succeeds and disarms StopOnDropRecv.
+        let (fin_done_tx, fin_done_rx) = tokio::sync::oneshot::channel();
+        let s1 = srv_conn.clone();
+        let server_clean = tokio::spawn(async move {
+            let chan = PifsChannel::accept(&s1).await.unwrap();
+            let (mut tx, mut rx) = chan.split();
+            assert_eq!(rx.recv().await.unwrap(), Some(expected));
+            rx.drain_clean_eof().await.unwrap();
+            // Dropping `rx` after drain_clean_eof() must not send STOP_SENDING.
+            drop(rx);
+            tx.finish().unwrap();
+            fin_done_rx.await.unwrap();
+        });
+
+        let mut c1 = PifsChannel::open(&cli_conn).await.unwrap();
+        c1.send(&msg).await.unwrap();
+        c1.finish_send().unwrap();
+        assert!(c1.recv().await.unwrap().is_none());
+        fin_done_tx.send(()).unwrap();
+        server_clean.await.unwrap();
+
+        // Case 2: unexpected trailing bytes after frame cause drain_clean_eof() to error.
+        let s2 = srv_conn.clone();
+        let server_dirty = tokio::spawn(async move {
+            let chan = PifsChannel::accept(&s2).await.unwrap();
+            let (_tx, mut rx) = chan.split();
+            assert_eq!(rx.recv().await.unwrap(), Some(msg));
+            let err = rx.drain_clean_eof().await.unwrap_err();
+            assert!(
+                err.to_string().contains("trailing bytes"),
+                "unexpected error: {err}"
+            );
+        });
+
+        let (mut tx2, _rx2) = cli_conn.open_bi().await.unwrap();
+        tx2.write_all(&encode_pifs_stream_header()).await.unwrap();
+        let frame = encode_pifs_frame(&PifsMessage::FileReject(FileReject {
+            transfer_id: 1,
+            reason: FileRejectReason::UserDenied,
+        }))
+        .unwrap();
+        tx2.write_all(&frame).await.unwrap();
+        tx2.write_all(b"!").await.unwrap();
+        tx2.finish().unwrap();
+        server_dirty.await.unwrap();
+
+        // Case 3: partial frame buffered refuses drain_clean_eof().
+        let s3 = srv_conn.clone();
+        let server_partial = tokio::spawn(async move {
+            let chan = PifsChannel::accept(&s3).await.unwrap();
+            let (_tx, mut rx) = chan.split();
+            tokio::select! {
+                res = rx.recv() => panic!("expected stall mid-header, got {res:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            }
+            let err = rx.drain_clean_eof().await.unwrap_err();
+            assert!(
+                err.to_string().contains("partial frame"),
+                "unexpected error: {err}"
+            );
+        });
+
+        let (mut tx3, _rx3) = cli_conn.open_bi().await.unwrap();
+        tx3.write_all(&encode_pifs_stream_header()).await.unwrap();
+        tx3.write_all(&[0x10]).await.unwrap();
+        server_partial.await.unwrap();
+
+        cli_conn.close(VarInt::from_u32(0), b"done");
     }
 }

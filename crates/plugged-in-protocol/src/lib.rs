@@ -63,11 +63,12 @@ pub use mobile::{
 pub use permissions::{PermissionEntry, PermissionKind, PermissionReport, PermissionStatus};
 pub use seat::{
     ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, FormFactor,
-    NegotiatedChroma, NetworkPath, PinScheme, SEAT_KVM_MIN_PROTOCOL_VERSION, SEAT_PROTOCOL_VERSION,
-    SESSION_BINDING_TOKEN_HEX_LEN, ScreenDialDirection, ScreenPermission, ScreenReplaceAnswer,
-    ScreenShareAnswer, ScreenShareOffer, SeatAnswer, SeatDescriptor, SeatOffer, SeatReadiness,
-    SeatRequest, SeatResponse, SeatRole, SeatSummary, VideoChromaCapabilities, ViewerSessionGrant,
-    is_valid_session_binding_token, negotiate_video_chroma,
+    NegotiatedChroma, NetworkPath, PifsCapabilities, PinScheme, SEAT_KVM_MIN_PROTOCOL_VERSION,
+    SEAT_PROTOCOL_VERSION, SESSION_BINDING_TOKEN_HEX_LEN, ScreenDialDirection, ScreenPermission,
+    ScreenReplaceAnswer, ScreenShareAnswer, ScreenShareOffer, SeatAnswer, SeatDescriptor,
+    SeatOffer, SeatReadiness, SeatRequest, SeatResponse, SeatRole, SeatSummary,
+    VideoChromaCapabilities, ViewerSessionGrant, is_valid_session_binding_token,
+    negotiate_pifs_capabilities, negotiate_video_chroma,
 };
 pub use wan::{
     CarrierTier, FORBIDDEN_PUBLIC_RELAY_DOMAINS, IrohEndpointsError, IrohSessionEndpoints,
