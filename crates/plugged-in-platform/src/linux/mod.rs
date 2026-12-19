@@ -5,6 +5,7 @@ pub mod clipboard;
 mod cursor;
 pub mod display_mode;
 pub mod driver;
+pub mod fuse_mount;
 pub mod power;
 pub mod remote_desktop;
 pub mod screencast;
@@ -15,6 +16,7 @@ pub use capture::{LinuxCaptureControl, run_wayland_capture};
 pub use clipboard::LinuxClipboard;
 pub use display_mode::LinuxDisplayModeBackend;
 pub use driver::LinuxSyntheticDriver;
+pub use fuse_mount::{LinuxFuseMount, LinuxFuseMountConfig};
 pub use power::LinuxPowerBackend;
 pub use remote_desktop::{
     LinuxRemoteDesktopInjector, has_persisted_remote_desktop_token, query_mutter_displays,

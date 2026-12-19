@@ -9,12 +9,14 @@ pub mod display_mode;
 #[cfg(unix)]
 pub mod identity_store;
 pub mod keymap;
+pub mod lazy_fs;
 pub mod net_monitor;
 pub mod net_qos;
+pub mod nfs_loopback;
 pub mod permissions;
-pub mod power;
 #[cfg(unix)]
 pub(crate) mod portal_token;
+pub mod power;
 pub mod seat_lease;
 pub mod source_probe;
 pub mod traits;
@@ -28,11 +30,6 @@ pub mod ios_power;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-#[cfg(unix)]
-pub use identity_store::{
-    MAX_SECRET_FILE_BYTES, default_identity_dir, ensure_private_identity_dir,
-    read_private_secret_file, remove_private_secret_file, write_private_secret_file,
-};
 pub use cursor::{
     HostCursorSampler, LinuxPortalCursorChoice, MockCursorSampler, UnsupportedCursorSampler,
     native_cursor_sampler, select_linux_portal_cursor_mode,
@@ -46,7 +43,18 @@ pub use display_mode::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use display_mode::{NativeDisplayModeBackend, native_display_mode_manager};
+#[cfg(unix)]
+pub use identity_store::{
+    MAX_SECRET_FILE_BYTES, default_identity_dir, ensure_private_identity_dir,
+    read_private_secret_file, remove_private_secret_file, write_private_secret_file,
+};
 pub use keymap::{ModifierPolicy, evdev_to_hid, hid_to_evdev, hid_to_macos, macos_to_hid};
+pub use lazy_fs::{LAZY_FS_ROOT_HANDLE, LazyFsEntry, LazyFsError, LazyRemoteFs, MemoryLazyFs};
+#[cfg(target_os = "macos")]
+pub use macos::viewer_tap::{
+    MacViewerInputTap, MacViewerTapEvent, MacViewerTapMode, is_macos_system_chord,
+    macos_accessibility_trusted, prompt_macos_accessibility_trust,
+};
 pub use net_monitor::{
     InterfaceAddr, InterfaceMediaKind, MockNetworkBackend, NETWORK_SUBSCRIPTION_CAPACITY,
     NetworkChangeEvent, NetworkChangeKind, NetworkCoordinator, NetworkEventSink,
@@ -56,6 +64,10 @@ pub use net_monitor::{
     normalize_kame_ipv6,
 };
 pub use net_qos::{BufferProfile, GrantedBuffers, TrafficClass, apply_udp_qos, tune_udp_buffers};
+pub use nfs_loopback::{
+    LoopbackNfsServer, MAX_CONCURRENT_CONNS, MAX_RPC_MESSAGE_BYTES, NFS_LOOPBACK_RTMAX,
+    NFS_LOOPBACK_RTPREF, SPOTLIGHT_BLOCKER_HANDLE, SPOTLIGHT_BLOCKER_NAME,
+};
 pub use permissions::{
     PermissionEntry, PermissionKind, PermissionReport, PermissionStatus, check_permission,
     current_app_bundle_path, detect_responsible_app, open_permission_settings, probe_permissions,
@@ -67,20 +79,14 @@ pub use power::{
     PowerListenerGuard, PowerSubscription, SleepAck, TeardownReason, TeardownReport, TeardownStep,
     native_power_backend,
 };
-#[cfg(target_os = "linux")]
-pub use source_probe::arm_display;
-pub use source_probe::{
-    ArmSourceResult, ArmUnattendedReport, PHYSICAL_WAKE_ENV, SourceProbeFacts,
-    arm_unattended_sources, probe_source_statuses, statuses_from_facts,
-};
 pub use seat_lease::{
     ALLOWED_MACOS_SEAT_IDENTIFIERS, AgentAuthPolicyInputs, AuditToken, PeerCodeIdentity,
     SEC_CODE_SIGNATURE_ADHOC, SeatAuthPolicy, SeatHolderInfo, SeatLease, SeatLockError,
     VerifiedUnixPeer, cleanup_stale_bench_processes, current_process_team_identifier,
     ensure_private_dir, evaluate_macos_seat_auth_policy, is_allowed_macos_seat_identifier,
     macos_release_requirement_text, resolve_agent_auth_policy, resolve_auth_policy_for_allowlist,
-    resolve_auth_policy_for_allowlist_from, resolve_auth_policy_from,
-    seat_lock_path, seat_runtime_dir, seat_socket_path,
+    resolve_auth_policy_for_allowlist_from, resolve_auth_policy_from, seat_lock_path,
+    seat_runtime_dir, seat_socket_path,
 };
 #[cfg(unix)]
 pub use seat_lease::{
@@ -88,12 +94,13 @@ pub use seat_lease::{
     verify_unix_peer_credentials, verify_unix_peer_uid, verify_unix_peer_with_policy,
 };
 #[cfg(target_os = "macos")]
-pub use macos::viewer_tap::{
-    MacViewerInputTap, MacViewerTapEvent, MacViewerTapMode, is_macos_system_chord,
-    macos_accessibility_trusted, prompt_macos_accessibility_trust,
-};
-#[cfg(target_os = "macos")]
 pub use seat_lease::{inspect_peer_code_identity, query_peer_audit_token};
+#[cfg(target_os = "linux")]
+pub use source_probe::arm_display;
+pub use source_probe::{
+    ArmSourceResult, ArmUnattendedReport, PHYSICAL_WAKE_ENV, SourceProbeFacts,
+    arm_unattended_sources, probe_source_statuses, statuses_from_facts,
+};
 pub use traits::{
     CLIPBOARD_MIME_FILE, CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_TEXT_UTF8, CLIPBOARD_MIME_URI_LIST,
     ClipboardGeneration, ClipboardMeta, ClipboardProvider, ClipboardReadError, DisplayBounds,
@@ -163,11 +170,8 @@ where
             // SAFETY: Pumps the main thread's default CoreFoundation runloop in 250ms slices so
             // distributed TCC notifications and display reconfig callbacks fire without busy-spin.
             unsafe {
-                let _ = macos::ffi::CFRunLoopRunInMode(
-                    macos::ffi::kCFRunLoopDefaultMode,
-                    0.25,
-                    false,
-                );
+                let _ =
+                    macos::ffi::CFRunLoopRunInMode(macos::ffi::kCFRunLoopDefaultMode, 0.25, false);
             }
         }
         handle.join().unwrap_or(1)
