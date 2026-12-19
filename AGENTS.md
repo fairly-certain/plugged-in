@@ -26,9 +26,10 @@ Before modifying transport, protocol, or media code, read [the measured invarian
 - Use stock `cargo` (`1.100.0`) for `--release` benchmarks (`plugged-in-bench`), release installs, and CI.
 
 ## Required Verification Before Committing
-On Linux hosts with AMD/Intel VA-API, export `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu`, `RUST_MIN_STACK=8388608`, and a temporary `GST_REGISTRY` (removed on exit), and pass `--test-threads=4` for `plugged-in-session --lib` to avoid parallel VCN teardown contention:
+Run `make check` (`scripts/check.sh --fast`, with `LD_LIBRARY_PATH` and `RUST_MIN_STACK=8388608` exported automatically on Linux) and `make hooks` once to activate `.githooks` (`core.hooksPath=.githooks`) for fast pre-commit checks on codesign, external-types, and `rustfmt` when `.rs` files are staged.
+On Linux hosts with AMD/Intel VA-API, also use a temporary `GST_REGISTRY` (removed on exit) and `--test-threads=4` for `plugged-in-session --lib` to avoid parallel VCN teardown contention:
 ```sh
-bash scripts/check.sh --fast
+make check
 cargo test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2
 cargo run --release -p plugged-in-bench -- suite
 cargo run --release -p plugged-in-bench -- diagnose

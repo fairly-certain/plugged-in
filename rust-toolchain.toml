@@ -1,0 +1,7 @@
+# Pin the Rust toolchain for every build in this checkout so fresh Linux/Mac
+# machines match CI (.github/workflows/ci-test.yml and ci-cbom.yml).
+# `cargo +ohm` overrides this for local dev loops.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
