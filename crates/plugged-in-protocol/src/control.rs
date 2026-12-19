@@ -113,8 +113,7 @@ impl CursorShapeData {
             && self.hotspot_y >= 0
             && (self.hotspot_x as u16) <= self.width
             && (self.hotspot_y as u16) <= self.height
-            && self.premultiplied_rgba.len()
-                == (self.width as usize) * (self.height as usize) * 4
+            && self.premultiplied_rgba.len() == (self.width as usize) * (self.height as usize) * 4
     }
 }
 

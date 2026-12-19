@@ -621,10 +621,7 @@ impl KeyTranslator {
         } else if self.is_alt_active()
             && matches!(
                 hid,
-                hid::KEY_LEFT_ARROW
-                    | hid::KEY_RIGHT_ARROW
-                    | hid::KEY_BACKSPACE
-                    | hid::KEY_DELETE
+                hid::KEY_LEFT_ARROW | hid::KEY_RIGHT_ARROW | hid::KEY_BACKSPACE | hid::KEY_DELETE
             )
         {
             self.origin_latch[hid as usize] = Some(LatchedKey::Key {
@@ -1405,10 +1402,7 @@ mod tests {
         let flushed = switch_and_verify(&mut tr, &mut mirror, KeyboardProfile::Physical);
         assert_eq!(
             flushed,
-            vec![
-                KeyAction::up(hid::KEY_C),
-                KeyAction::up(hid::KEY_LEFT_CTRL),
-            ]
+            vec![KeyAction::up(hid::KEY_C), KeyAction::up(hid::KEY_LEFT_CTRL),]
         );
         assert!(mirror.is_empty());
 

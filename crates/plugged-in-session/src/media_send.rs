@@ -383,8 +383,14 @@ impl PendingHostFrameTelemetry {
                 .with_stage(crate::telemetry::host_stages::COLOR_CONVERT, 0)
                 .with_stage(crate::telemetry::host_stages::ENCODE, self.encode_us)
                 .with_stage(crate::telemetry::host_stages::ENC_OUT_QUEUE, 0)
-                .with_stage(crate::telemetry::host_stages::CHANNEL_QUEUE, self.ch_queue_us)
-                .with_stage(crate::telemetry::host_stages::QUIC_SLICE_TX, self.quic_tx_us),
+                .with_stage(
+                    crate::telemetry::host_stages::CHANNEL_QUEUE,
+                    self.ch_queue_us,
+                )
+                .with_stage(
+                    crate::telemetry::host_stages::QUIC_SLICE_TX,
+                    self.quic_tx_us,
+                ),
             );
         }
     }
@@ -605,9 +611,7 @@ pub fn compute_tx_pacing_plan(
     } else {
         TX_PACING_MAX_SMALL_FRAME
     };
-    let clamped_dgram = max_dgram
-        .saturating_sub(16)
-        .max(VIDEO_SLICE_HDR_LEN + 64);
+    let clamped_dgram = max_dgram.saturating_sub(16).max(VIDEO_SLICE_HDR_LEN + 64);
     let pacing_bps = u64::from(target_bitrate_kbps.unwrap_or(25_000)).max(25_000) * 1_500;
     let base_burst = usize::try_from((pacing_bps / 8) / (clamped_dgram as u64 * 1_000))
         .unwrap_or(TX_PACING_MAX_BURST_SLICES)
@@ -799,9 +803,7 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
     audio: Option<&crate::audio::AudioGrant>,
 ) -> Result<SlicedSendReport, FrameSendError> {
     let frame_deadline = Instant::now() + frame_send_budget(frame, target_bitrate_kbps);
-    let clamped_dgram = max_dgram
-        .saturating_sub(16)
-        .max(VIDEO_SLICE_HDR_LEN + 64);
+    let clamped_dgram = max_dgram.saturating_sub(16).max(VIDEO_SLICE_HDR_LEN + 64);
     let max_payload = clamped_dgram - VIDEO_SLICE_HDR_LEN;
     let param_bytes = frame
         .param_sets
@@ -913,9 +915,9 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
         && max_dgram <= TAILSCALE_SAFE_MAX_DGRAM
         && target_bitrate_kbps.is_some_and(|k| k >= FAST_WAN_BURST_FEC_THRESHOLD_KBPS);
     let deferred_parity_repeat_bytes = if deferred_parity_repeat {
-        deferred_parity
-            .iter()
-            .fold(0u32, |acc, s| acc.saturating_add(s.len().min(u32::MAX as usize) as u32))
+        deferred_parity.iter().fold(0u32, |acc, s| {
+            acc.saturating_add(s.len().min(u32::MAX as usize) as u32)
+        })
     } else {
         0
     };
@@ -1586,7 +1588,8 @@ mod tests {
             }
             fn recv_raw_datagram(
                 &self,
-            ) -> impl std::future::Future<Output = Result<Bytes, TransportError>> + Send {
+            ) -> impl std::future::Future<Output = Result<Bytes, TransportError>> + Send
+            {
                 self.inner.recv_raw_datagram()
             }
             fn send_input_datagram(&self, event: &InputEvent) -> Result<(), TransportError> {
@@ -1594,13 +1597,15 @@ mod tests {
             }
             fn recv_input_datagram(
                 &self,
-            ) -> impl std::future::Future<Output = Result<InputEvent, TransportError>> + Send {
+            ) -> impl std::future::Future<Output = Result<InputEvent, TransportError>> + Send
+            {
                 self.inner.recv_input_datagram()
             }
             fn send_control<'a>(
                 &'a self,
                 msg: &'a ControlMessage,
-            ) -> impl std::future::Future<Output = Result<(), TransportError>> + Send + 'a {
+            ) -> impl std::future::Future<Output = Result<(), TransportError>> + Send + 'a
+            {
                 self.inner.send_control(msg)
             }
             fn recv_control(
@@ -1614,7 +1619,8 @@ mod tests {
                 offer_id: u64,
                 mime_type: &'a str,
                 data: &'a [u8],
-            ) -> impl std::future::Future<Output = Result<(), TransportError>> + Send + 'a {
+            ) -> impl std::future::Future<Output = Result<(), TransportError>> + Send + 'a
+            {
                 self.inner.send_clipboard_bulk(offer_id, mime_type, data)
             }
             fn send_clipboard_bulk_paced<'a>(
@@ -1623,10 +1629,8 @@ mod tests {
                 mime_type: &'a str,
                 data: &'a [u8],
                 yielder: &'a mut PerPathBulkYielder,
-            ) -> impl std::future::Future<
-                Output = Result<BulkTransferStats, TransportError>,
-            > + Send
-                   + 'a {
+            ) -> impl std::future::Future<Output = Result<BulkTransferStats, TransportError>> + Send + 'a
+            {
                 self.inner
                     .send_clipboard_bulk_paced(offer_id, mime_type, data, yielder)
             }
@@ -1649,7 +1653,10 @@ mod tests {
 
         for (label, oversleep_on_slice) in [
             ("normal", None),
-            ("with_5ms_oversleep", Some((3usize, Duration::from_millis(5)))),
+            (
+                "with_5ms_oversleep",
+                Some((3usize, Duration::from_millis(5))),
+            ),
         ] {
             let (tx_inner, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 81);
             let send_times = Arc::new(Mutex::new(Vec::new()));
@@ -1829,19 +1836,40 @@ mod tests {
         assert!(!sup.should_suppress(true, t0 + Duration::from_millis(100)));
         assert!(sup.should_suppress(false, t0 + Duration::from_millis(150)));
         assert!(!sup.should_suppress(false, t0 + HOST_RECOVERY_PFRAME_SUPPRESS_MAX));
-        assert!(!sup.should_suppress(false, t0 + HOST_RECOVERY_PFRAME_SUPPRESS_MAX + Duration::from_millis(1)));
+        assert!(!sup.should_suppress(
+            false,
+            t0 + HOST_RECOVERY_PFRAME_SUPPRESS_MAX + Duration::from_millis(1)
+        ));
     }
 
     #[tokio::test]
     async fn fast_wan_medium_frames_get_four_parity_groups_and_3slice_defers_parity() {
         // Near-3G (< 2 Mbps) stays at 1 group; mid/4G (2–8 Mbps) stays at 2 groups for <16 slices;
         // healthy WAN (>= 8 Mbps) gives 3..=15-slice frames 4 parity groups for Wi-Fi burst survival.
-        assert_eq!(compute_slice_config(4, 6, false, true, Some(750)).min_parity_groups, 1);
-        assert_eq!(compute_slice_config(4, 6, false, true, Some(3_000)).min_parity_groups, 2);
-        assert_eq!(compute_slice_config(4, 6, false, true, Some(6_000)).min_parity_groups, 2);
-        assert_eq!(compute_slice_config(4, 6, false, true, Some(8_000)).min_parity_groups, 4);
-        assert_eq!(compute_slice_config(4, 6, false, true, Some(35_000)).min_parity_groups, 4);
-        assert_eq!(compute_slice_config(4, 2, false, true, Some(35_000)).min_parity_groups, 2);
+        assert_eq!(
+            compute_slice_config(4, 6, false, true, Some(750)).min_parity_groups,
+            1
+        );
+        assert_eq!(
+            compute_slice_config(4, 6, false, true, Some(3_000)).min_parity_groups,
+            2
+        );
+        assert_eq!(
+            compute_slice_config(4, 6, false, true, Some(6_000)).min_parity_groups,
+            2
+        );
+        assert_eq!(
+            compute_slice_config(4, 6, false, true, Some(8_000)).min_parity_groups,
+            4
+        );
+        assert_eq!(
+            compute_slice_config(4, 6, false, true, Some(35_000)).min_parity_groups,
+            4
+        );
+        assert_eq!(
+            compute_slice_config(4, 2, false, true, Some(35_000)).min_parity_groups,
+            2
+        );
 
         let (tx, _rx) = SimSession::pair(NetProfile::LAN_CLEAN, 83);
         let max_payload = (TAILSCALE_SAFE_MAX_DGRAM - 16) - VIDEO_SLICE_HDR_LEN;
@@ -1968,7 +1996,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn high_bitrate_wan_large_frames_get_six_groups_fg4_and_tiny_frames_arm_two_stage_parity() {
+    async fn high_bitrate_wan_large_frames_get_six_groups_fg4_and_tiny_frames_arm_two_stage_parity()
+    {
         // Large WAN frames (16..=128 slices) and keyframes at >= 12 Mbps cap fg <= 4 with 6+ parity
         // groups; giant >128-slice frames cap fg <= 8; 4G (<12 Mbps) and Near-3G (<2 Mbps) stay lean.
         let kf_33 = compute_slice_config(8, 33, true, true, Some(20_000));
@@ -2165,10 +2194,13 @@ mod tests {
         let rec = crate::telemetry::FlightRecord::frame_host(
             10_000, 1, 7, false, false, 700, 1_500, 2, 4, 35_000, 0, 5_000, 5_000,
         );
-        let stages = crate::telemetry::FlightRecord::host_stages(10_000, 7, 0, 0, 0, 4_000, 0, 0, 1_000);
+        let stages =
+            crate::telemetry::FlightRecord::host_stages(10_000, 7, 0, 0, 0, 4_000, 0, 0, 1_000);
 
         // Case 1: Idle or shutdown stage-2 flush commits repeat slices/bytes onto frame 7 itself.
-        let mut slot = Some(PendingHostFrameTelemetry::new(rec, stages, 0, 0, 4_000, 0, 1_000));
+        let mut slot = Some(PendingHostFrameTelemetry::new(
+            rec, stages, 0, 0, 4_000, 0, 1_000,
+        ));
         commit_pending_frame_telemetry(
             &mut slot,
             Some(&tele),
@@ -2185,8 +2217,11 @@ mod tests {
         let rec8 = crate::telemetry::FlightRecord::frame_host(
             20_000, 2, 8, false, false, 700, 1_500, 2, 4, 35_000, 0, 15_000, 5_000,
         );
-        let stages8 = crate::telemetry::FlightRecord::host_stages(20_000, 8, 0, 0, 0, 4_000, 0, 0, 1_000);
-        let mut slot8 = Some(PendingHostFrameTelemetry::new(rec8, stages8, 0, 0, 4_000, 0, 1_000));
+        let stages8 =
+            crate::telemetry::FlightRecord::host_stages(20_000, 8, 0, 0, 0, 4_000, 0, 0, 1_000);
+        let mut slot8 = Some(PendingHostFrameTelemetry::new(
+            rec8, stages8, 0, 0, 4_000, 0, 1_000,
+        ));
         commit_pending_frame_telemetry(
             &mut slot8,
             Some(&tele),
@@ -2241,8 +2276,9 @@ mod tests {
                         Some(kbps),
                     ) {
                         let gaps = total_slices.div_ceil(burst_slices) - 1;
-                        let nominal_spread =
-                            Duration::from_micros((gaps as u64) * (TX_PACING_QUANTUM.as_micros() as u64));
+                        let nominal_spread = Duration::from_micros(
+                            (gaps as u64) * (TX_PACING_QUANTUM.as_micros() as u64),
+                        );
                         assert!(
                             nominal_spread <= cap,
                             "kbps={kbps}, data={data_slices}, fec={fec_slices}, kf={is_keyframe}: nominal spread {nominal_spread:?} exceeds cap {cap:?}"

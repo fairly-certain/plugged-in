@@ -129,11 +129,8 @@ pub const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
 pub const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
 pub const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
 
-pub type CGDisplayReconfigurationCallBack = unsafe extern "C" fn(
-    display: CGDirectDisplayID,
-    flags: u32,
-    user_info: *mut c_void,
-);
+pub type CGDisplayReconfigurationCallBack =
+    unsafe extern "C" fn(display: CGDirectDisplayID, flags: u32, user_info: *mut c_void);
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -179,10 +176,7 @@ unsafe extern "C" {
     ) -> CGError;
 
     pub fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
-    pub fn CGEventSourceSetLocalEventsSuppressionInterval(
-        source: CGEventSourceRef,
-        seconds: f64,
-    );
+    pub fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
     pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     pub fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,

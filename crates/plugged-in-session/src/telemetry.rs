@@ -575,8 +575,8 @@ impl FlightRecord {
         // `abr_kbps` in `field_b`, raw encoded `wire_bytes` in `field_a`.
         // Pack `frame_id` (high 32) and `host_total_us` (low 32) into `aux2`.
         let aux2 = ((frame_id as u64) << 32) | (host_total_us & 0xFFFF_FFFF);
-        let aux3 = (((wire_with_fec_bytes as u64) << 32) | ((fec_group as u64) & 0xFFFF_FFFF))
-            as i64;
+        let aux3 =
+            (((wire_with_fec_bytes as u64) << 32) | ((fec_group as u64) & 0xFFFF_FFFF)) as i64;
         Self {
             ts_us,
             seq_or_id: capture_seq,
@@ -598,7 +598,8 @@ impl FlightRecord {
     /// record before emitting it to the flight recorder or JSONL trace writer.
     #[inline]
     pub fn add_repeat_wire_accounting(&mut self, repeat_slices: u16, repeat_bytes: u32) {
-        if self.kind != FlightRecordKind::FrameHost as u8 || (repeat_slices == 0 && repeat_bytes == 0)
+        if self.kind != FlightRecordKind::FrameHost as u8
+            || (repeat_slices == 0 && repeat_bytes == 0)
         {
             return;
         }
@@ -923,9 +924,7 @@ impl FlightRecord {
         let loss_scaled = (packet_loss_pct.max(0.0) * 100.0)
             .round()
             .min(u32::MAX as f64) as u32;
-        let mbps_scaled = (active_mbps.max(0.0) * 1000.0)
-            .round()
-            .min(u32::MAX as f64) as u32;
+        let mbps_scaled = (active_mbps.max(0.0) * 1000.0).round().min(u32::MAX as f64) as u32;
         Self {
             ts_us,
             seq_or_id: congestion_events,
@@ -966,12 +965,8 @@ impl FlightRecord {
         let temp_scaled = (temp_c * 10.0)
             .round()
             .clamp(i16::MIN as f32, i16::MAX as f32) as i16 as u16;
-        let cpu_scaled = (cpu_pct.max(0.0) * 10.0)
-            .round()
-            .min(u16::MAX as f32) as u16;
-        let rss_scaled = (rss_mb.max(0.0) * 10.0)
-            .round()
-            .min(u32::MAX as f32) as u32;
+        let cpu_scaled = (cpu_pct.max(0.0) * 10.0).round().min(u16::MAX as f32) as u16;
+        let rss_scaled = (rss_mb.max(0.0) * 10.0).round().min(u32::MAX as f32) as u32;
         Self {
             ts_us,
             seq_or_id: ((open_fds as u64) << 32) | (threads as u64),
@@ -1160,9 +1155,7 @@ impl FlightRecord {
                     self.ts_us,
                     role,
                     TraceEventKind::DeviceWindow {
-                        thermal_state: ThermalStateCode::from_u16(self.field_d)
-                            .as_str()
-                            .to_owned(),
+                        thermal_state: ThermalStateCode::from_u16(self.field_d).as_str().to_owned(),
                         temp_c,
                         cpu_pct,
                         wifi_rssi_dbm: self.aux3 as i32,
@@ -1451,7 +1444,10 @@ fn convert_flight_records_to_events(
                 let s2 = (rec.aux1 >> 32) as u32;
                 let s3 = (rec.aux1 & 0xFFFF_FFFF) as u32;
                 let s4 = (rec.aux2 & 0xFFFF_FFFF) as u32;
-                m.insert(viewer_stages::WIRE_FIRST_TO_LAST_SLICE.to_owned(), s0 as u64);
+                m.insert(
+                    viewer_stages::WIRE_FIRST_TO_LAST_SLICE.to_owned(),
+                    s0 as u64,
+                );
                 m.insert(viewer_stages::REASM_TO_DEC_IN.to_owned(), s1 as u64);
                 m.insert(viewer_stages::DECODE.to_owned(), s2 as u64);
                 m.insert(viewer_stages::GPU_UPLOAD.to_owned(), s3 as u64);

@@ -43,7 +43,13 @@ pub fn tune_udp_buffers(socket: &UdpSocket, profile: BufferProfile) -> GrantedBu
         BufferProfile::Input => (&[256 * 1024, 128 * 1024], &[256 * 1024, 128 * 1024]),
         BufferProfile::Media => (
             &[64 * 1024, 48 * 1024],
-            &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024],
+            &[
+                4 * 1024 * 1024,
+                2 * 1024 * 1024,
+                1024 * 1024,
+                512 * 1024,
+                256 * 1024,
+            ],
         ),
     };
 
@@ -134,10 +140,7 @@ pub fn apply_udp_qos(socket: &UdpSocket, class: TrafficClass) -> std::io::Result
         TrafficClass::InteractiveVoice => (0xB8, 6), // DSCP EF   -> WMM AC_VO
     };
     let fd = socket.as_raw_fd();
-    let is_ipv6 = socket
-        .local_addr()
-        .map(|a| a.is_ipv6())
-        .unwrap_or(false);
+    let is_ipv6 = socket.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
     // SAFETY: `fd` is a valid open UDP file descriptor and `tos` / `prio` are valid `c_int` values.
     unsafe {
         if is_ipv6 {

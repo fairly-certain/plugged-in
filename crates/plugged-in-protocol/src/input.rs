@@ -250,7 +250,12 @@ impl MouseAccumulator {
     /// Drops out-of-order stale packets and returns the exact `(dx, dy)` delta to inject
     /// (automatically recovering any dropped intermediate packets).
     #[inline]
-    pub fn apply_remote(&mut self, seq: u64, remote_acc_x: i32, remote_acc_y: i32) -> Option<(i32, i32)> {
+    pub fn apply_remote(
+        &mut self,
+        seq: u64,
+        remote_acc_x: i32,
+        remote_acc_y: i32,
+    ) -> Option<(i32, i32)> {
         if self.initialized && seq <= self.last_seq {
             return None;
         }

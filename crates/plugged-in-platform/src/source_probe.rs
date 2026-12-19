@@ -254,10 +254,7 @@ pub fn arm_unattended_sources() -> ArmUnattendedReport {
 }
 
 fn arm_sources(_display_only: bool) -> ArmUnattendedReport {
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        allow(unused_mut)
-    )]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
     let mut armed: Vec<ArmSourceResult> = Vec::new();
     #[cfg(target_os = "linux")]
     {

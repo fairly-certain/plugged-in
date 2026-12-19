@@ -335,8 +335,7 @@ impl ProactiveUpgradeScheduler {
 
     /// Record an OS interface/route change (e.g. Thunderbolt cable plugged in or LAN joined).
     pub fn on_network_change(&mut self, now_us: u64) {
-        self.pending_net_change_at_us =
-            Some(now_us.saturating_add(self.net_change_debounce_us));
+        self.pending_net_change_at_us = Some(now_us.saturating_add(self.net_change_debounce_us));
     }
 
     /// Mark whether a shadow `G+1` upgrade attempt is currently running.
@@ -368,9 +367,7 @@ impl ProactiveUpgradeScheduler {
         if self.in_flight || !has_direct_lan_candidate {
             return false;
         }
-        let debounced_ready = self
-            .pending_net_change_at_us
-            .is_some_and(|at| now_us >= at);
+        let debounced_ready = self.pending_net_change_at_us.is_some_and(|at| now_us >= at);
         match active_path {
             PathKind::Tailscale => {
                 if debounced_ready {

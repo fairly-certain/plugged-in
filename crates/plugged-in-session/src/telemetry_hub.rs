@@ -96,7 +96,10 @@ impl TelemetryHub {
         let writer = trace_out.and_then(|p| match telemetry::TraceWriter::open(p) {
             Ok(w) => Some(w),
             Err(e) => {
-                host.on_notice(format!("telemetry trace open failed ({}): {e}", p.display()));
+                host.on_notice(format!(
+                    "telemetry trace open failed ({}): {e}",
+                    p.display()
+                ));
                 None
             }
         });

@@ -424,7 +424,9 @@ pub fn reveal_current_app_in_finder() -> Result<(), PlatformError> {
     {
         let target = current_app_bundle_path()
             .or_else(|| std::env::current_exe().ok())
-            .ok_or_else(|| PlatformError::Unavailable("could not resolve current app path".into()))?;
+            .ok_or_else(|| {
+                PlatformError::Unavailable("could not resolve current app path".into())
+            })?;
         let status = std::process::Command::new("/usr/bin/open")
             .arg("-R")
             .arg(&target)

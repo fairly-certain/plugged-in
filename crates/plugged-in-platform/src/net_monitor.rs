@@ -70,9 +70,7 @@ impl InterfaceMediaKind {
 /// Ethernet names rank ahead of `wl*` Wi-Fi interfaces.
 #[must_use]
 pub fn classify_interface_media_by_name(if_name: &str, is_active_lan: bool) -> InterfaceMediaKind {
-    if if_name.starts_with("thunderbolt")
-        || (is_active_lan && if_name.starts_with("bridge"))
-    {
+    if if_name.starts_with("thunderbolt") || (is_active_lan && if_name.starts_with("bridge")) {
         return InterfaceMediaKind::Thunderbolt;
     }
     if if_name.starts_with("wl") {
@@ -93,10 +91,7 @@ pub fn classify_interface_media_by_name(if_name: &str, is_active_lan: bool) -> I
 /// bridge (`bridge100`, etc.).
 #[must_use]
 pub fn is_thunderbolt_bridge_display_name(if_name: &str, display_name: &str) -> bool {
-    if_name.starts_with("bridge")
-        && display_name
-            .to_ascii_lowercase()
-            .contains("thunderbolt")
+    if_name.starts_with("bridge") && display_name.to_ascii_lowercase().contains("thunderbolt")
 }
 
 /// One IP address assigned to one OS network interface.
@@ -984,11 +979,8 @@ mod ifaddrs {
             return false;
         }
         let path = format!("/sys/class/net/{if_name}");
-        std::fs::read_link(path).is_ok_and(|target| {
-            target
-                .to_string_lossy()
-                .contains("/devices/virtual/net/")
-        })
+        std::fs::read_link(path)
+            .is_ok_and(|target| target.to_string_lossy().contains("/devices/virtual/net/"))
     }
 
     #[cfg(target_os = "linux")]
@@ -1103,8 +1095,9 @@ mod ifaddrs {
         if !if_name.starts_with("bridge") {
             return false;
         }
-        macos_sc_interface_info(if_name)
-            .is_some_and(|(_, display)| super::is_thunderbolt_bridge_display_name(if_name, &display))
+        macos_sc_interface_info(if_name).is_some_and(|(_, display)| {
+            super::is_thunderbolt_bridge_display_name(if_name, &display)
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -1665,10 +1658,7 @@ mod tests {
             "bridge100",
             "Internet Sharing"
         ));
-        assert!(!is_thunderbolt_bridge_display_name(
-            "en1",
-            "Thunderbolt 1"
-        ));
+        assert!(!is_thunderbolt_bridge_display_name("en1", "Thunderbolt 1"));
         assert_eq!(
             classify_interface_media_by_name("bridge0", true),
             InterfaceMediaKind::Thunderbolt

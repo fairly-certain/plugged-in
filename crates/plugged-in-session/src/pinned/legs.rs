@@ -398,11 +398,8 @@ mod hint_tests {
             ("100.64.0.3:9000".parse().unwrap(), PathKind::Tailscale),
         ];
         // Without hint, same /24 keeps Tailscale staggered.
-        let baseline = pinned_dial_waves_with_hint(
-            &candidates,
-            &local,
-            TailscaleLanProximityHint::Unknown,
-        );
+        let baseline =
+            pinned_dial_waves_with_hint(&candidates, &local, TailscaleLanProximityHint::Unknown);
         assert_eq!(baseline.len(), 2);
         assert_eq!(baseline[1].0, PINNED_HAPPY_EYEBALLS_HEADSTART);
 

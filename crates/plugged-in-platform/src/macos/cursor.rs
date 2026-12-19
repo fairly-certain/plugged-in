@@ -94,8 +94,12 @@ fn display_mode_backing_scale(display: CGDirectDisplayID) -> f32 {
         return 1.0;
     }
     // SAFETY: `mode.0` is a valid, non-null `CGDisplayModeRef` kept alive by the guard.
-    let (logical_w, pixel_w) =
-        unsafe { (CGDisplayModeGetWidth(mode.0), CGDisplayModeGetPixelWidth(mode.0)) };
+    let (logical_w, pixel_w) = unsafe {
+        (
+            CGDisplayModeGetWidth(mode.0),
+            CGDisplayModeGetPixelWidth(mode.0),
+        )
+    };
     if logical_w == 0 || pixel_w == 0 {
         return 1.0;
     }
@@ -474,10 +478,19 @@ mod tests {
     use super::*;
 
     fn assert_valid_sample(s: &HostCursorSample) {
-        assert!(s.norm_x.is_finite() && (0.0..=1.0).contains(&s.norm_x), "{s:?}");
-        assert!(s.norm_y.is_finite() && (0.0..=1.0).contains(&s.norm_y), "{s:?}");
+        assert!(
+            s.norm_x.is_finite() && (0.0..=1.0).contains(&s.norm_x),
+            "{s:?}"
+        );
+        assert!(
+            s.norm_y.is_finite() && (0.0..=1.0).contains(&s.norm_y),
+            "{s:?}"
+        );
         assert!(s.hotspot_x.is_finite() && s.hotspot_y.is_finite(), "{s:?}");
-        assert!(s.backing_scale.is_finite() && s.backing_scale >= 1.0, "{s:?}");
+        assert!(
+            s.backing_scale.is_finite() && s.backing_scale >= 1.0,
+            "{s:?}"
+        );
         assert_eq!(s.owner, CursorOwner::PicrOverlay);
         if s.shape == CursorShape::Custom {
             assert!(s.shape_id >= 0x0001_0000, "{s:?}");
@@ -494,7 +507,15 @@ mod tests {
 
     #[test]
     fn custom_shape_ids_never_collide_with_builtins() {
-        for hash in [0u64, 1, 15, 0xFFFF, u64::MAX, 0x8000_0000, 0xdead_beef_cafe_f00d] {
+        for hash in [
+            0u64,
+            1,
+            15,
+            0xFFFF,
+            u64::MAX,
+            0x8000_0000,
+            0xdead_beef_cafe_f00d,
+        ] {
             let id = custom_shape_id(hash);
             assert!(id >= 0x0001_0000);
             assert_eq!(CursorShape::from_shape_id(id), CursorShape::Custom);
@@ -528,7 +549,10 @@ mod tests {
         let g = display_geometry_for_id(None).expect("main display geometry");
         assert!(g.logical_width > 0.0 && g.logical_height > 0.0, "{g:?}");
         assert!([0, 90, 180, 270].contains(&g.rotation_deg), "{g:?}");
-        assert!(g.backing_scale.is_finite() && g.backing_scale >= 1.0, "{g:?}");
+        assert!(
+            g.backing_scale.is_finite() && g.backing_scale >= 1.0,
+            "{g:?}"
+        );
         assert!(g.capture_is_upright);
         assert_eq!(display_backing_scale(None), g.backing_scale);
     }
@@ -553,7 +577,9 @@ mod tests {
 
         let bg = std::thread::spawn(|| {
             let sampler = MacCursorSampler::new();
-            let s = sampler.sample(None).expect("background-thread cursor sample");
+            let s = sampler
+                .sample(None)
+                .expect("background-thread cursor sample");
             assert_valid_sample(&s);
             s
         })

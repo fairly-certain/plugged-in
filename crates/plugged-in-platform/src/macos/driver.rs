@@ -14,9 +14,7 @@ use crate::macos::capture::CaptureControl;
 use crate::macos::ffi::*;
 use crate::macos::inject::{current_cursor_pos, has_accessibility_permission, main_display_bounds};
 use crate::now_monotonic_us;
-use crate::traits::{
-    DisplayBounds, PLUGGED_IN_PROBE_TAG, PlatformError, SyntheticMouseDriver,
-};
+use crate::traits::{DisplayBounds, PLUGGED_IN_PROBE_TAG, PlatformError, SyntheticMouseDriver};
 
 pub struct MacSyntheticDriver {
     source: CGEventSourceRef,
@@ -73,8 +71,10 @@ impl MacSyntheticDriver {
             CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
         }
         let bounds = main_display_bounds();
-        let (x, y) = current_cursor_pos()
-            .unwrap_or((bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5));
+        let (x, y) = current_cursor_pos().unwrap_or((
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ));
         Ok(Self {
             source,
             bounds,
@@ -214,12 +214,7 @@ impl SyntheticMouseDriver for MacSyntheticDriver {
 
         // SAFETY: `self.source` is valid; constructs mouse event with explicit HID deltas.
         let ev = unsafe {
-            let e = CGEventCreateMouseEvent(
-                self.source,
-                ev_type,
-                self.cursor,
-                kCGMouseButtonLeft,
-            );
+            let e = CGEventCreateMouseEvent(self.source, ev_type, self.cursor, kCGMouseButtonLeft);
             if !e.is_null() {
                 CGEventSetIntegerValueField(e, kCGMouseEventDeltaX, dx as i64);
                 CGEventSetIntegerValueField(e, kCGMouseEventDeltaY, dy as i64);

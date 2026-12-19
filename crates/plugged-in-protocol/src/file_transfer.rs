@@ -425,13 +425,19 @@ impl fmt::Display for PifsCodecError {
             Self::BadMagic(magic) => write!(f, "unexpected PIFS stream magic: {magic:02x?}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported PIFS version: {v}"),
             Self::TruncatedFrame { expected, actual } => {
-                write!(f, "PIFS frame truncated (expected {expected} bytes, got {actual})")
+                write!(
+                    f,
+                    "PIFS frame truncated (expected {expected} bytes, got {actual})"
+                )
             }
             Self::TrailingBytes { extra } => {
                 write!(f, "PIFS frame has {extra} unexpected trailing bytes")
             }
             Self::FrameTooLarge { len, max } => {
-                write!(f, "PIFS frame payload ({len} bytes) exceeds limit ({max} bytes)")
+                write!(
+                    f,
+                    "PIFS frame payload ({len} bytes) exceeds limit ({max} bytes)"
+                )
             }
             Self::ChunkTooLarge { len, max } => {
                 write!(f, "PIFS chunk ({len} bytes) exceeds limit ({max} bytes)")
@@ -729,7 +735,12 @@ mod tests {
 
     #[test]
     fn validate_safe_basename_accepts_valid_and_rejects_attacks() {
-        for valid in ["file.txt", "my report (2).pdf", "2026-12-19T12:00:00Z.log", "résumé"] {
+        for valid in [
+            "file.txt",
+            "my report (2).pdf",
+            "2026-12-19T12:00:00Z.log",
+            "résumé",
+        ] {
             assert_eq!(validate_safe_basename(valid), Ok(valid.to_owned()));
         }
         let too_long = "z".repeat(PIFS_MAX_NAME_BYTES + 1);

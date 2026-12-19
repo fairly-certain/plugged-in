@@ -148,7 +148,9 @@ pub(crate) fn write_token_at(path: &Path, token: &str) -> std::io::Result<()> {
     ensure_private_dir(parent)?;
 
     if let Ok(existing) = fs::symlink_metadata(path)
-        && (existing.file_type().is_symlink() || !existing.is_file() || existing.uid() != current_euid())
+        && (existing.file_type().is_symlink()
+            || !existing.is_file()
+            || existing.uid() != current_euid())
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -228,8 +230,7 @@ pub const fn portal_failure_forgets_token(failure: PortalFailure) -> bool {
 /// fast with `needs_consent` instead of waiting 30 s on an invisible consent dialog.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn unattended_requires_token() -> bool {
-    std::env::var("PLUGGED_IN_UNATTENDED")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+    std::env::var("PLUGGED_IN_UNATTENDED").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
 }
 
 #[cfg(test)]
@@ -238,8 +239,12 @@ mod tests {
     fn token_is_forgotten_only_on_denial_codes_1_and_2() {
         assert!(portal_failure_forgets_token(PortalFailure::ResponseCode(1)));
         assert!(portal_failure_forgets_token(PortalFailure::ResponseCode(2)));
-        assert!(!portal_failure_forgets_token(PortalFailure::ResponseCode(0)));
-        assert!(!portal_failure_forgets_token(PortalFailure::ResponseCode(3)));
+        assert!(!portal_failure_forgets_token(PortalFailure::ResponseCode(
+            0
+        )));
+        assert!(!portal_failure_forgets_token(PortalFailure::ResponseCode(
+            3
+        )));
         assert!(!portal_failure_forgets_token(PortalFailure::Transient));
     }
 
@@ -300,7 +305,10 @@ mod tests {
 
         let dir_mode = fs::symlink_metadata(&app_dir).unwrap().mode() & 0o777;
         let file_mode = fs::symlink_metadata(&token_file).unwrap().mode() & 0o777;
-        assert_eq!(dir_mode, 0o700, "state directory mode must be repaired to 0700");
+        assert_eq!(
+            dir_mode, 0o700,
+            "state directory mode must be repaired to 0700"
+        );
         assert_eq!(file_mode, 0o600, "token file mode must be 0600");
         assert_eq!(
             read_token_at(&token_file).as_deref(),

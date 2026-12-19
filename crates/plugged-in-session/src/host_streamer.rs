@@ -17,17 +17,13 @@ use plugged_in_protocol::{
     ControlMessage, CursorOwner, CursorOwnershipDecision, INPUT_EVENT_WIRE_LEN, InputEvent,
     InputKind, ReceiverKeyState, resolve_cursor_ownership,
 };
-use plugged_in_transport::{NetworkPath, NodeId, PathKind, QuicPeer, SessionRole, TrafficClass};
 #[cfg(test)]
 use plugged_in_transport::TransportSession;
+use plugged_in_transport::{NetworkPath, NodeId, PathKind, QuicPeer, SessionRole, TrafficClass};
 
 use crate::capture_loop::run_blocking_host_encoder;
 use crate::config::{HostSourceMode, ScreenShareHost};
 use crate::directory::{PeerDirectory, spawn_transport_probe};
-use crate::recovery::{
-    FirstPictureRecoveryConfig, ForcedIdrThrottle, GateAckOutcome, GenerationFencedAbrGate,
-    next_stream_generation, wire_stream_gen,
-};
 use crate::media_send::{
     DeferredFlushReport, DeferredParityQueue, FrameSendError, HostRecoverySuppressor,
     PendingHostFrameTelemetry, commit_pending_frame_telemetry, effective_max_dgram, send_scheduled,
@@ -35,6 +31,10 @@ use crate::media_send::{
 #[cfg(test)]
 use crate::media_send::{SlicedSendReport, send_encoded_frame_sliced};
 use crate::pairing::{MEDIA_PAIRING_TIMEOUT, dialer_pair_media, listener_pair_media};
+use crate::recovery::{
+    FirstPictureRecoveryConfig, ForcedIdrThrottle, GateAckOutcome, GenerationFencedAbrGate,
+    next_stream_generation, wire_stream_gen,
+};
 use crate::runtime::{
     HostEndpointMode, RebindSources, emit_rebind_trace, network_path_code, rebind_endpoints,
     rebind_notice,
@@ -144,7 +144,9 @@ impl HostCursor {
             resolved: Arc::default(),
         };
         if !cfg!(target_os = "linux") || source == HostSourceMode::Synthetic {
-            cursor.resolved.get_or_init(|| ResolvedCursor { sampler, decision });
+            cursor
+                .resolved
+                .get_or_init(|| ResolvedCursor { sampler, decision });
         }
         cursor
     }
@@ -163,11 +165,13 @@ impl HostCursor {
         owner: CursorOwner,
         native: Option<Arc<dyn HostCursorSampler>>,
     ) -> CursorOwnershipDecision {
-        self.resolved.get_or_init(|| {
-            let sampler = native.unwrap_or_else(|| self.fallback.clone());
-            let decision = resolve_cursor_ownership(owner, sampler.supports_picr());
-            ResolvedCursor { sampler, decision }
-        }).decision
+        self.resolved
+            .get_or_init(|| {
+                let sampler = native.unwrap_or_else(|| self.fallback.clone());
+                let decision = resolve_cursor_ownership(owner, sampler.supports_picr());
+                ResolvedCursor { sampler, decision }
+            })
+            .decision
     }
 
     pub(crate) fn decision(&self) -> Option<CursorOwnershipDecision> {
@@ -345,11 +349,19 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 Ok(s) => s,
                 Err(e) => {
                     ctrl_session.close();
-                    report_exit(format!("Host stopped: media pairing with {target_ctrl} failed ({e})"));
+                    report_exit(format!(
+                        "Host stopped: media pairing with {target_ctrl} failed ({e})"
+                    ));
                     return;
                 }
             };
-            (ctrl_peer, media_peer, ctrl_session, media_session, target_ctrl)
+            (
+                ctrl_peer,
+                media_peer,
+                ctrl_session,
+                media_session,
+                target_ctrl,
+            )
         }
         HostEndpointMode::Listen {
             ctrl: bind_ctrl,
@@ -381,7 +393,9 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 ) {
                     Ok(p) => p,
                     Err(e) => {
-                        report_exit(format!("Host stopped: pinned listen ctrl bind failed ({e})"));
+                        report_exit(format!(
+                            "Host stopped: pinned listen ctrl bind failed ({e})"
+                        ));
                         return;
                     }
                 };
@@ -394,7 +408,9 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 ) {
                     Ok(p) => p,
                     Err(e) => {
-                        report_exit(format!("Host stopped: pinned listen media bind failed ({e})"));
+                        report_exit(format!(
+                            "Host stopped: pinned listen media bind failed ({e})"
+                        ));
                         return;
                     }
                 };
@@ -437,7 +453,10 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 false,
                 Some(bind_ctrl),
                 source,
-                format!("Listening for viewer on {bind_ctrl} ({})...", source.label()),
+                format!(
+                    "Listening for viewer on {bind_ctrl} ({})...",
+                    source.label()
+                ),
             );
 
             let (ctrl_session, media_session, remote) = loop {
@@ -460,15 +479,16 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 };
                 // Pair the media leg cryptographically via `MAGIC_MEDI` + single-use
                 // `MAGIC_BIND` (never by `remote_addr().ip()`).
-                match listener_pair_media(&ctrl_session, &media_peer, MEDIA_PAIRING_TIMEOUT).await
-                {
+                match listener_pair_media(&ctrl_session, &media_peer, MEDIA_PAIRING_TIMEOUT).await {
                     Ok(ms) => {
                         let remote = ms.remote_addr();
                         break (ctrl_session, ms, remote);
                     }
                     Err(e) => {
                         ctrl_session.close();
-                        host.on_notice(format!("Host media pairing failed ({e}); waiting for viewer"));
+                        host.on_notice(format!(
+                            "Host media pairing failed ({e}); waiting for viewer"
+                        ));
                     }
                 }
             };
@@ -515,13 +535,8 @@ pub(crate) async fn run_host_streamer_with_cursor(
         let _ = ctrl_session.send_raw_datagram(pkt);
     }
 
-    let mut abr_gate = GenerationFencedAbrGate::new(
-        stream_generation,
-        20_000,
-        750,
-        35_000,
-        recovery_cfg,
-    );
+    let mut abr_gate =
+        GenerationFencedAbrGate::new(stream_generation, 20_000, 750, 35_000, recovery_cfg);
     let initial_rtt = media_session.rtt();
     if !initial_rtt.is_zero() {
         abr_gate.on_path_switch(
@@ -726,7 +741,9 @@ pub(crate) async fn run_host_streamer_with_cursor(
         ack_task.abort();
         kf_task.abort();
         cursor_task.abort();
-        report_exit(format!("Host stopped: failed to spawn encoder thread ({e})"));
+        report_exit(format!(
+            "Host stopped: failed to spawn encoder thread ({e})"
+        ));
         return;
     }
 
@@ -1118,7 +1135,11 @@ mod tests {
         );
         assert_eq!(unsupported.requested, CursorOwner::EmbeddedInVideo);
         assert!(!unsupported.external);
-        assert!(HostCursor::new(HostSourceMode::Synthetic, None, None).decision().is_some());
+        assert!(
+            HostCursor::new(HostSourceMode::Synthetic, None, None)
+                .decision()
+                .is_some()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1172,10 +1193,16 @@ mod tests {
                 source,
             )
             .unwrap();
-            let frame = encoder.recv_timeout(Duration::from_secs(5)).expect("frame").unwrap();
+            let frame = encoder
+                .recv_timeout(Duration::from_secs(5))
+                .expect("frame")
+                .unwrap();
             assert!(frame.is_keyframe);
             assert!(!session.cursor_failed());
-            assert_eq!(session.cursor_sampler().is_some(), decision.cursor_separated);
+            assert_eq!(
+                session.cursor_sampler().is_some(),
+                decision.cursor_separated
+            );
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let sender = spawn_cursor_sender(
                 cursor,
@@ -1278,7 +1305,9 @@ mod tests {
             FirstPictureRecoveryConfig::default(),
         ));
         // Consume any start-up keyframe request so the post-shrink request is observable.
-        let _ = abr.lock().map(|mut g| g.poll_action(now_monotonic_us(), false));
+        let _ = abr
+            .lock()
+            .map(|mut g| g.poll_action(now_monotonic_us(), false));
 
         // Concurrent `VO` input stream: KeyDown / MouseAbs / KeyUp triples.
         let input_rx_task = tokio::spawn(async move {
@@ -1370,7 +1399,10 @@ mod tests {
             attempted,
             max_allowed,
         );
-        assert!(!media_tx.is_closed() && !ctrl_tx.is_closed(), "no disconnect");
+        assert!(
+            !media_tx.is_closed() && !ctrl_tx.is_closed(),
+            "no disconnect"
+        );
         assert!(
             sink.drops
                 .lock()
@@ -1397,7 +1429,10 @@ mod tests {
                     }
                 )
             });
-        assert!(recorded, "host_oversized_datagram must be in the flight recorder");
+        assert!(
+            recorded,
+            "host_oversized_datagram must be in the flight recorder"
+        );
 
         // Subsequent frames re-query the live ceiling (1200): IDR first, then P-frames.
         let mut completed = Vec::new();
@@ -1413,7 +1448,10 @@ mod tests {
             max_len = max_len.max(m);
             completed.extend(done);
         }
-        assert!(max_len <= 1200, "post-shrink slice {max_len} B exceeds 1200");
+        assert!(
+            max_len <= 1200,
+            "post-shrink slice {max_len} B exceeds 1200"
+        );
         assert_eq!(completed, (3..=12).collect::<Vec<_>>());
         let stats = reasm.stats();
         assert!(
@@ -1436,7 +1474,10 @@ mod tests {
 
         let sent = input_tx_task.await.expect("input tx");
         let (received, stuck) = input_rx_task.await.expect("input rx");
-        assert_eq!(received, sent, "0 input drops on VO across the media MTU shrink");
+        assert_eq!(
+            received, sent,
+            "0 input drops on VO across the media MTU shrink"
+        );
         assert!(!stuck, "0 stuck keys");
     }
 }

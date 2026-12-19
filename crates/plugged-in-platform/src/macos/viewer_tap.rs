@@ -129,13 +129,7 @@ pub fn prompt_macos_accessibility_trust() -> bool {
 /// return `false` so they pass straight through without double-delivery.
 #[inline]
 #[must_use]
-pub const fn is_macos_system_chord(
-    hid: u8,
-    ctrl: bool,
-    alt: bool,
-    cmd: bool,
-    shift: bool,
-) -> bool {
+pub const fn is_macos_system_chord(hid: u8, ctrl: bool, alt: bool, cmd: bool, shift: bool) -> bool {
     match hid {
         hid::KEY_TAB => cmd && !ctrl && !alt,
         hid::KEY_SPACE | hid::KEY_H | hid::KEY_M => cmd && !ctrl && !alt && !shift,
@@ -336,7 +330,10 @@ impl ViewerTapLogic {
                         TapDecision::pass_through()
                     }
                 } else if self.take_swallowed(hid) {
-                    TapDecision::swallow_emit(MacViewerTapEvent::Key { hid, pressed: false })
+                    TapDecision::swallow_emit(MacViewerTapEvent::Key {
+                        hid,
+                        pressed: false,
+                    })
                 } else {
                     TapDecision::pass_through()
                 }

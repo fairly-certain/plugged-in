@@ -172,16 +172,32 @@ pub const fn select_linux_portal_cursor_mode(
 ) -> (LinuxPortalCursorChoice, CursorOwner, bool) {
     if matches!(requested, CursorOwner::PicrOverlay) {
         if avail_metadata && has_metadata_consumer {
-            return (LinuxPortalCursorChoice::Metadata, CursorOwner::PicrOverlay, true);
+            return (
+                LinuxPortalCursorChoice::Metadata,
+                CursorOwner::PicrOverlay,
+                true,
+            );
         }
         if has_external_sampler && avail_hidden {
-            return (LinuxPortalCursorChoice::Hidden, CursorOwner::PicrOverlay, false);
+            return (
+                LinuxPortalCursorChoice::Hidden,
+                CursorOwner::PicrOverlay,
+                false,
+            );
         }
     }
     if avail_embedded {
-        (LinuxPortalCursorChoice::Embedded, CursorOwner::EmbeddedInVideo, false)
+        (
+            LinuxPortalCursorChoice::Embedded,
+            CursorOwner::EmbeddedInVideo,
+            false,
+        )
     } else {
-        (LinuxPortalCursorChoice::Hidden, CursorOwner::EmbeddedInVideo, false)
+        (
+            LinuxPortalCursorChoice::Hidden,
+            CursorOwner::EmbeddedInVideo,
+            false,
+        )
     }
 }
 
@@ -223,7 +239,10 @@ mod tests {
 
         mock.clear_sample();
         assert_eq!(mock.sample(Some(3)), None);
-        assert!(mock.supports_picr(), "clear_sample leaves supports_picr unchanged");
+        assert!(
+            mock.supports_picr(),
+            "clear_sample leaves supports_picr unchanged"
+        );
         assert_eq!(mock.last_display_id(), Some(Some(3)));
         assert_eq!(mock.sample_count(), 3);
 
@@ -256,8 +275,10 @@ mod tests {
         assert!(!s.supports_picr());
         assert_eq!(s.sample(None), None);
         assert_eq!(s.sample(Some(1)), None);
-        let decision =
-            plugged_in_protocol::resolve_cursor_ownership(CursorOwner::PicrOverlay, s.supports_picr());
+        let decision = plugged_in_protocol::resolve_cursor_ownership(
+            CursorOwner::PicrOverlay,
+            s.supports_picr(),
+        );
         assert_eq!(decision.owner, CursorOwner::EmbeddedInVideo);
     }
 
@@ -333,17 +354,38 @@ mod tests {
         );
         // Portal lacks METADATA but an external (EIS) sampler exists.
         assert_eq!(
-            select_linux_portal_cursor_mode(false, true, true, CursorOwner::PicrOverlay, true, true),
+            select_linux_portal_cursor_mode(
+                false,
+                true,
+                true,
+                CursorOwner::PicrOverlay,
+                true,
+                true
+            ),
             (Hidden, CursorOwner::PicrOverlay, false)
         );
         // Portal lacks METADATA and nothing else can sample: embed the cursor.
         assert_eq!(
-            select_linux_portal_cursor_mode(false, true, true, CursorOwner::PicrOverlay, true, false),
+            select_linux_portal_cursor_mode(
+                false,
+                true,
+                true,
+                CursorOwner::PicrOverlay,
+                true,
+                false
+            ),
             (Embedded, CursorOwner::EmbeddedInVideo, false)
         );
         // METADATA advertised but nobody consumes it, no sampler: embed.
         assert_eq!(
-            select_linux_portal_cursor_mode(true, true, true, CursorOwner::PicrOverlay, false, false),
+            select_linux_portal_cursor_mode(
+                true,
+                true,
+                true,
+                CursorOwner::PicrOverlay,
+                false,
+                false
+            ),
             (Embedded, CursorOwner::EmbeddedInVideo, false)
         );
         // Legacy `hide_cursor = false` path.

@@ -287,7 +287,9 @@ pub fn sanitize_staged_file_name(preferred_name: &str, max_len: usize) -> String
             }
         })
         .collect();
-    let trimmed = out.trim_start_matches(['.', ' ']).trim_end_matches(['.', ' ']);
+    let trimmed = out
+        .trim_start_matches(['.', ' '])
+        .trim_end_matches(['.', ' ']);
     out = trimmed.to_string();
     if out.is_empty() || out.chars().all(|c| c == '_') {
         out = "clipboard".into();
@@ -321,7 +323,10 @@ pub fn ensure_private_staging_dir(dir: &Path) -> Result<(), PlatformError> {
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         if !dir.exists() {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
         }
         let meta = fs::symlink_metadata(dir)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -559,8 +564,10 @@ pub(crate) mod clipboard_tests {
         let err = cb
             .read_bytes_for_generation(CLIPBOARD_MIME_TEXT_UTF8, offer_a)
             .unwrap_err();
-        assert!(matches!(err, ClipboardReadError::StaleGeneration { expected, observed }
-            if expected == offer_a && observed == ClipboardGeneration(2)));
+        assert!(
+            matches!(err, ClipboardReadError::StaleGeneration { expected, observed }
+            if expected == offer_a && observed == ClipboardGeneration(2))
+        );
     }
 
     #[test]
@@ -591,8 +598,10 @@ pub(crate) mod clipboard_tests {
         let err = cb
             .read_bytes_for_generation("application/octet-stream", ClipboardGeneration(1))
             .unwrap_err();
-        assert!(matches!(err, ClipboardReadError::PayloadTooLarge { size_bytes, .. }
-            if size_bytes == MAX_CLIPBOARD_PAYLOAD_BYTES + 1));
+        assert!(
+            matches!(err, ClipboardReadError::PayloadTooLarge { size_bytes, .. }
+            if size_bytes == MAX_CLIPBOARD_PAYLOAD_BYTES + 1)
+        );
     }
 
     #[test]
@@ -623,11 +632,25 @@ pub(crate) mod clipboard_tests {
     #[test]
     fn clipboard_staging_sanitizes_path_traversal() {
         let dir = TestDir::new("traversal");
-        for evil in ["../../etc/passwd", "/abs/evil.txt", "..\\..\\win.ini", "..", ".hidden", ""] {
+        for evil in [
+            "../../etc/passwd",
+            "/abs/evil.txt",
+            "..\\..\\win.ini",
+            "..",
+            ".hidden",
+            "",
+        ] {
             let p = materialize_staged_file(&dir.0, evil, b"x").unwrap();
-            assert_eq!(p.parent().unwrap(), dir.0.as_path(), "escaped staging dir: {evil:?}");
+            assert_eq!(
+                p.parent().unwrap(),
+                dir.0.as_path(),
+                "escaped staging dir: {evil:?}"
+            );
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            assert!(!name.starts_with('.'), "hidden/dot name for {evil:?}: {name}");
+            assert!(
+                !name.starts_with('.'),
+                "hidden/dot name for {evil:?}: {name}"
+            );
         }
         assert_eq!(sanitize_staged_file_name("../../etc/passwd", 128), "passwd");
         assert_eq!(sanitize_staged_file_name("a b/c;d.txt", 128), "c_d.txt");

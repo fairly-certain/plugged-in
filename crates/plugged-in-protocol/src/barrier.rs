@@ -101,7 +101,8 @@ impl EdgeBarrier {
         }
 
         self.pressure += outward_px;
-        if outward_px >= self.cfg.flick_velocity_px || self.pressure >= self.cfg.pressure_threshold {
+        if outward_px >= self.cfg.flick_velocity_px || self.pressure >= self.cfg.pressure_threshold
+        {
             self.pressure = 0.0;
             let t = (pos_along_edge_px / edge_len_px).clamp(0.0, 1.0);
             return Some(t);

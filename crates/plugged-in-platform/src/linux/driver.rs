@@ -106,10 +106,7 @@ const fn mk_ev(type_: u16, code: u16, value: i32) -> LinuxInputEvent {
 fn emit_batch(file: &mut File, events: &[LinuxInputEvent]) -> Result<(), PlatformError> {
     // SAFETY: `LinuxInputEvent` is a plain `#[repr(C)]` POD struct; writes batch in 1 syscall.
     let bytes = unsafe {
-        std::slice::from_raw_parts(
-            events.as_ptr().cast::<u8>(),
-            std::mem::size_of_val(events),
-        )
+        std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events))
     };
     file.write_all(bytes)?;
     Ok(())
@@ -308,10 +305,10 @@ impl SyntheticMouseDriver for LinuxSyntheticDriver {
     fn warp_abs(&mut self, x: f64, y: f64) -> Result<(), PlatformError> {
         self.cursor_x = x.clamp(self.bounds.x, self.bounds.x + self.bounds.width - 1.0);
         self.cursor_y = y.clamp(self.bounds.y, self.bounds.y + self.bounds.height - 1.0);
-        let nx = ((self.cursor_x - self.bounds.x) / (self.bounds.width - 1.0).max(1.0))
-            .clamp(0.0, 1.0);
-        let ny = ((self.cursor_y - self.bounds.y) / (self.bounds.height - 1.0).max(1.0))
-            .clamp(0.0, 1.0);
+        let nx =
+            ((self.cursor_x - self.bounds.x) / (self.bounds.width - 1.0).max(1.0)).clamp(0.0, 1.0);
+        let ny =
+            ((self.cursor_y - self.bounds.y) / (self.bounds.height - 1.0).max(1.0)).clamp(0.0, 1.0);
         let ax = (nx * ABS_MAX as f64).round() as i32;
         let ay = (ny * ABS_MAX as f64).round() as i32;
         self.last_post_us = now_monotonic_us();

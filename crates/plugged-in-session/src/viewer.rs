@@ -473,9 +473,9 @@ pub(crate) async fn run_receiver_loop(
             let was_waiting = reassembler.needs_keyframe();
             let mut scheduled_vack: Option<u64> = None;
             let mut ready_frames = Vec::new();
-            let grace_wait = reassembler
-                .next_grace_deadline_us()
-                .map(|deadline_us| Duration::from_micros(deadline_us.saturating_sub(now_monotonic_us())));
+            let grace_wait = reassembler.next_grace_deadline_us().map(|deadline_us| {
+                Duration::from_micros(deadline_us.saturating_sub(now_monotonic_us()))
+            });
             tokio::select! {
                 _ = shutdown_notify.notified() => {
                     send_redundant_release_all(&ctrl_for_input);
@@ -815,10 +815,8 @@ pub(crate) async fn run_receiver_loop(
                             decoder_dims = Some(dims);
                         }
                         Err(e) => {
-                            let msg = format!(
-                                "Video decoder init failed ({}x{}): {e}",
-                                dims.0, dims.1
-                            );
+                            let msg =
+                                format!("Video decoder init failed ({}x{}): {e}", dims.0, dims.1);
                             host.on_drop_event(
                                 "viewer_decode_err",
                                 encoded.capture_seq,
