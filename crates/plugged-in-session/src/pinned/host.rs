@@ -382,6 +382,15 @@ impl PinnedHostStats {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(config);
     }
 
+    /// Clear the attached `PIFS` v1 host acceptor configuration, releasing callback references
+    /// deterministically even if a session task is aborted.
+    pub fn clear_pifs_config(&self) {
+        *self
+            .pifs_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     /// Current `PIFS` v1 host acceptor configuration, if enabled.
     #[must_use]
     pub fn pifs_config(&self) -> Option<crate::pifs_service::HostPifsConfig> {

@@ -228,19 +228,76 @@ impl Drop for MacLoopbackNfsMount {
     }
 }
 
+const UNMOUNT_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const UNMOUNT_CMD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn read_pipe_bounded(
+    pipe: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut out = Vec::new();
+        let _ = pipe.take(64 * 1024).read_to_end(&mut out);
+        out
+    })
+}
+
 fn run_command_captured(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
-    let output = Command::new(program)
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let mut child = Command::new(program)
         .args(args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("{program} spawn failed: {e}"))?;
-    if output.status.success() {
+
+    let stdout_handle = child.stdout.take().map(read_pipe_bounded);
+    let stderr_handle = child.stderr.take().map(read_pipe_bounded);
+
+    let deadline = Instant::now() + UNMOUNT_CMD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{program} timed out after {}s",
+                        UNMOUNT_CMD_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep((deadline - now).min(UNMOUNT_CMD_POLL_INTERVAL));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} wait failed: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
+    let stdout_str = String::from_utf8_lossy(&stdout).trim().to_string();
+    let detail = if !stderr_str.is_empty() {
+        stderr_str
+    } else {
+        stdout_str
+    };
     if detail.is_empty() {
-        Err(format!("{program} exited with {}", output.status))
+        Err(format!("{program} exited with {status}"))
     } else {
         Err(format!("{program}: {detail}"))
     }

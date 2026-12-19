@@ -279,6 +279,59 @@ impl LinuxFuseMount {
         self.teardown()
     }
 
+    /// Attempt to unmount cleanly while preserving retryable state on failure.
+    ///
+    /// If `fusermount3` is missing or both `-u` and `-uz` fail while the mount is still active,
+    /// leaves `self.unmounted == false` and keeps the worker alive so callers can retry later.
+    pub fn try_unmount(&mut self) -> Result<(), String> {
+        if self.unmounted {
+            return Ok(());
+        }
+        if is_mount_point_active(&self.mount_point) {
+            let Some(fusermount) = find_fusermount3() else {
+                return Err("fusermount3 not found on PATH during unmount".to_string());
+            };
+            if let Err(normal_err) = run_fusermount_unmount(&fusermount, &self.mount_point, false)
+                && let Err(lazy_err) = run_fusermount_unmount(&fusermount, &self.mount_point, true)
+            {
+                return Err(format!(
+                    "fusermount3 -u failed ({normal_err}); -uz failed ({lazy_err})"
+                ));
+            }
+        }
+        self.unmounted = true;
+        self.shutdown.store(true, Ordering::Release);
+        signal_shutdown_eventfd(self.wake_fd.as_raw_fd());
+        self.join_worker_bounded();
+        Ok(())
+    }
+
+    fn join_worker_bounded(&mut self) {
+        if let Some(handle) = self.worker.take() {
+            let (lock, cv) = &*self.done;
+            let deadline = Instant::now() + WORKER_LAZY_JOIN_TIMEOUT;
+            let is_done = if let Ok(mut finished) = lock.lock() {
+                loop {
+                    if *finished {
+                        break true;
+                    }
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break false;
+                    };
+                    match cv.wait_timeout(finished, remaining) {
+                        Ok((guard, _)) => finished = guard,
+                        Err(_) => break false,
+                    }
+                }
+            } else {
+                false
+            };
+            if is_done {
+                let _ = handle.join();
+            }
+        }
+    }
+
     fn teardown(&mut self) -> Result<(), String> {
         if self.unmounted {
             return Ok(());
@@ -306,29 +359,7 @@ impl LinuxFuseMount {
         signal_shutdown_eventfd(self.wake_fd.as_raw_fd());
 
         // Never call an unconditional blocking `join()`. Always wait up to the bounded deadline.
-        if let Some(handle) = self.worker.take() {
-            let (lock, cv) = &*self.done;
-            let deadline = Instant::now() + WORKER_LAZY_JOIN_TIMEOUT;
-            let is_done = if let Ok(mut finished) = lock.lock() {
-                loop {
-                    if *finished {
-                        break true;
-                    }
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        break false;
-                    };
-                    match cv.wait_timeout(finished, remaining) {
-                        Ok((guard, _)) => finished = guard,
-                        Err(_) => break false,
-                    }
-                }
-            } else {
-                false
-            };
-            if is_done {
-                let _ = handle.join();
-            }
-        }
+        self.join_worker_bounded();
 
         match unmount_err {
             Some(err) => Err(err),

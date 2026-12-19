@@ -10,6 +10,53 @@ use plugged_in_protocol::{FileEntryMeta, FsErrorCode};
 /// Fixed inode / handle number for the virtual mount root directory.
 pub const LAZY_FS_ROOT_HANDLE: u64 = 1;
 
+/// Probe at runtime whether this host OS can mount lazy `PIFS` filesystems without root.
+///
+/// - Linux: returns `true` iff `/dev/fuse` can be opened `O_RDWR` AND `fusermount3` exists as an
+///   executable in `PATH`, `/usr/bin/fusermount3`, or `/bin/fusermount3`.
+/// - macOS: returns `true` iff `/sbin/mount_nfs` exists and is a regular file with an executable
+///   bit set.
+/// - Other targets: returns `false`.
+#[must_use]
+pub fn host_supports_lazy_mount() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fuse_rw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+            .is_ok();
+        if !fuse_rw {
+            return false;
+        }
+        let is_executable = |path: &std::path::Path| -> bool {
+            std::fs::metadata(path)
+                .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false)
+        };
+        let in_path = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).any(|dir| is_executable(&dir.join("fusermount3"))))
+            .unwrap_or(false);
+        in_path
+            || is_executable(std::path::Path::new("/usr/bin/fusermount3"))
+            || is_executable(std::path::Path::new("/bin/fusermount3"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::symlink_metadata("/sbin/mount_nfs")
+            .map(|m| m.file_type().is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
 /// Metadata for a single file or directory exposed in a lazy peer mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LazyFsEntry {
@@ -250,5 +297,42 @@ mod tests {
             .expect("default MemoryLazyFs must contain root entry");
         assert_eq!(root.handle, LAZY_FS_ROOT_HANDLE);
         assert!(root.is_dir);
+    }
+
+    #[test]
+    fn r2_host_supports_lazy_mount_matches_platform_probe() {
+        let supported = host_supports_lazy_mount();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fuse_rw = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/fuse")
+                .is_ok();
+            let is_exec = |p: &std::path::Path| {
+                std::fs::metadata(p)
+                    .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                    .unwrap_or(false)
+            };
+            let has_fusermount3 = std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).any(|d| is_exec(&d.join("fusermount3"))))
+                .unwrap_or(false)
+                || is_exec(std::path::Path::new("/usr/bin/fusermount3"))
+                || is_exec(std::path::Path::new("/bin/fusermount3"));
+            assert_eq!(supported, fuse_rw && has_fusermount3);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let has_mount_nfs = std::fs::symlink_metadata("/sbin/mount_nfs")
+                .map(|m| m.file_type().is_file() && (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false);
+            assert_eq!(supported, has_mount_nfs);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            assert!(!supported);
+        }
     }
 }

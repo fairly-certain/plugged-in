@@ -3696,7 +3696,7 @@ impl SeatService {
                     os_permissions: permissions,
                     iroh: None,
                     relay: None,
-                    pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::eager_and_lazy()),
+                    pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::none()),
                 },
             };
         }
@@ -3745,7 +3745,7 @@ impl SeatService {
                     os_permissions: permissions,
                     iroh: started.iroh,
                     relay: started.relay,
-                    pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::eager_and_lazy()),
+                    pifs_capabilities: Some(started.pifs_capabilities),
                 },
             },
             Err(r) => reject(r),
@@ -4310,7 +4310,9 @@ impl SeatService {
             && !use_noop_injector)
             .then(|| InputReleaseFallback::new(Arc::clone(&self.resource_fence)));
         let fallback_task = input_fallback.clone();
-        let offer_pifs_capabilities = offer.pifs_capabilities;
+        let host_caps = host_pifs_capabilities();
+        let effective_pifs =
+            resolve_host_pifs_answer(granted_permissions, offer.pifs_capabilities, host_caps);
         let started_at = Instant::now();
         let supervisor = ScreenCleanupSupervisor::new(
             offer.session_id.clone(),
@@ -4405,14 +4407,12 @@ impl SeatService {
             if let Some(pair) = established {
                 let iroh_rig = host_iroh_rig.filter(|_| pair.is_iroh());
                 let (control_session, media_session) = pair.into_legs(&stress);
-                // B2 & L2: attach session-owned HostPifsManager when both peers negotiated PIFS.
-                let negotiated_pifs = plugged_in_protocol::negotiate_pifs_capabilities(
-                    Some(plugged_in_protocol::PifsCapabilities::eager_and_lazy()),
-                    offer_pifs_capabilities,
-                );
-                let pifs_manager = if !negotiated_pifs.is_empty() {
+                // B2 & L2: attach session-owned HostPifsManager when effective PIFS capabilities
+                // are non-empty (Interactive sessions where the viewer omitted capabilities or
+                // advertised overlapping capabilities; disabled for ViewOnly or explicit none()).
+                let pifs_manager = if !effective_pifs.is_empty() {
                     let mgr_cfg = plugged_in_session::HostPifsManagerConfig {
-                        mode_pref: if negotiated_pifs.lazy_mount {
+                        mode_pref: if effective_pifs.lazy_mount {
                             plugged_in_protocol::TransferMode::LazyMount
                         } else {
                             plugged_in_protocol::TransferMode::EagerStream
@@ -4518,7 +4518,11 @@ impl SeatService {
                     eprintln!("[plugged-in-seat] pinned host streamer error: {err}");
                 }
                 if let Some(mgr) = pifs_manager {
-                    mgr.teardown();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        tokio::task::spawn_blocking(move || mgr.teardown()),
+                    )
+                    .await;
                 }
                 control_session.close();
                 media_session.close();
@@ -4569,6 +4573,7 @@ impl SeatService {
             media_candidates,
             iroh: iroh_block,
             relay: relay_block,
+            pifs_capabilities: effective_pifs,
         })
     }
 
@@ -5098,6 +5103,35 @@ struct HostCustodyStarted {
     media_candidates: Vec<CandidateAddr>,
     iroh: Option<IrohSessionEndpoints>,
     relay: Option<RelayDescriptor>,
+    pifs_capabilities: plugged_in_protocol::PifsCapabilities,
+}
+
+fn host_pifs_capabilities() -> plugged_in_protocol::PifsCapabilities {
+    plugged_in_protocol::PifsCapabilities {
+        eager: true,
+        lazy_mount: plugged_in_platform::host_supports_lazy_mount(),
+    }
+}
+
+const fn resolve_host_pifs_answer(
+    granted_permissions: ScreenPermission,
+    offer_caps: Option<plugged_in_protocol::PifsCapabilities>,
+    host_caps: plugged_in_protocol::PifsCapabilities,
+) -> plugged_in_protocol::PifsCapabilities {
+    if !matches!(granted_permissions, ScreenPermission::Interactive) {
+        return plugged_in_protocol::PifsCapabilities::none();
+    }
+    match offer_caps {
+        Some(viewer_caps) if viewer_caps.is_empty() => {
+            plugged_in_protocol::PifsCapabilities::none()
+        }
+        Some(viewer_caps) => {
+            plugged_in_protocol::negotiate_pifs_capabilities(Some(host_caps), Some(viewer_caps))
+        }
+        // `swd` direct-offer path omits `pifs_capabilities`; enable host capabilities on
+        // Interactive sessions.
+        None => host_caps,
+    }
 }
 
 /// Tier 3 rig bound for one host session plus the viewer's expected `VO` / `VI` ids.
@@ -12289,5 +12323,158 @@ mod tests {
         }
         let (barcode_16, _) = inspect_luma(&y_16, stride_16, width, height, true);
         assert_eq!(barcode_16, Some(frame_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn r2_accept_screen_offer_pifs_capabilities_and_host_manager() {
+        let host_caps = host_pifs_capabilities();
+        assert!(host_caps.eager);
+        assert_eq!(
+            host_caps.lazy_mount,
+            plugged_in_platform::host_supports_lazy_mount()
+        );
+
+        let host = test_seat("r2-pifs-host", None);
+        let viewer1 = test_seat("r2-pifs-viewer1", None);
+        let viewer2 = test_seat("r2-pifs-viewer2", None);
+        let viewer3 = test_seat("r2-pifs-viewer3", None);
+        let make_grant =
+            |offer: &ScreenShareOffer, answer: &ScreenShareAnswer| ViewerSessionGrant {
+                session_id: offer.session_id.clone(),
+                host_label: answer.host_label.clone(),
+                host_node_id: answer.host_node_id.clone(),
+                host_media_node_id: answer.host_media_node_id.clone(),
+                pin_scheme: offer.pin_scheme,
+                direction: offer.direction,
+                permissions: answer.permissions,
+                control_candidates: answer.control_candidates.clone(),
+                media_candidates: answer.media_candidates.clone(),
+                session_binding_token: offer.session_binding_token.clone(),
+                expires_at_unix_s: offer.expires_at_unix_s,
+                relay: answer.relay.clone(),
+                iroh: answer.iroh.clone(),
+                carrier_tier: None,
+            };
+
+        // Case 1: Interactive + offer.pifs_capabilities == None (`swd` direct-offer path)
+        // MUST return Some(host_caps) and enable HostPifsManager on the host session.
+        let (mut offer_swd, transport1, _adv1) = prepare_delegated(
+            &viewer1,
+            "r2-pifs-swd",
+            ScreenDialDirection::ViewerDialsHost,
+            true,
+        )
+        .await;
+        offer_swd.pifs_capabilities = None;
+        let answer_swd = accept(&host, offer_swd.clone()).await;
+        assert_eq!(answer_swd.permissions, ScreenPermission::Interactive);
+        assert_eq!(answer_swd.pifs_capabilities, Some(host_caps));
+        assert!(answer_swd.pifs_capabilities.is_some_and(|c| !c.is_empty()));
+        let grant_swd = make_grant(&offer_swd, &answer_swd);
+        let (c1, m1) = dial_raw_legs(&transport1, &grant_swd).await;
+        let has_pifs_cfg = {
+            let stats = {
+                let st = host.svc.state.lock().await;
+                st.active_screen.as_ref().map(|a| Arc::clone(&a.stats))
+            }
+            .expect("active screen session");
+            wait_until(Duration::from_secs(3), || stats.pifs_config().is_some()).await
+        };
+        assert!(
+            has_pifs_cfg,
+            "Interactive offer with pifs_capabilities: None must enable HostPifsManager"
+        );
+        c1.close();
+        m1.close();
+        drop(transport1);
+        let _ = host
+            .svc
+            .handle_request(SeatRequest::StopScreenSession {
+                session_id: Some("r2-pifs-swd".into()),
+            })
+            .await;
+
+        // Case 2: ViewOnly + offer.pifs_capabilities == None -> Some(none()) & manager disabled.
+        let (mut offer_vo, transport2, _adv2) = prepare_delegated(
+            &viewer2,
+            "r2-pifs-vo",
+            ScreenDialDirection::ViewerDialsHost,
+            false,
+        )
+        .await;
+        offer_vo.pifs_capabilities = None;
+        let answer_vo = accept(&host, offer_vo.clone()).await;
+        assert_eq!(answer_vo.permissions, ScreenPermission::ViewOnly);
+        assert_eq!(
+            answer_vo.pifs_capabilities,
+            Some(plugged_in_protocol::PifsCapabilities::none())
+        );
+        let grant_vo = make_grant(&offer_vo, &answer_vo);
+        let (c2, m2) = dial_raw_legs(&transport2, &grant_vo).await;
+        let vo_connected = {
+            let st = host.svc.state.lock().await;
+            let a = st.active_screen.as_ref().expect("active screen");
+            (Arc::clone(&a.connected), Arc::clone(&a.stats))
+        };
+        assert!(
+            wait_until(Duration::from_secs(3), || vo_connected
+                .0
+                .load(Ordering::Acquire))
+            .await
+        );
+        assert!(
+            vo_connected.1.pifs_config().is_none(),
+            "ViewOnly session must leave HostPifsManager disabled"
+        );
+        c2.close();
+        m2.close();
+        drop(transport2);
+        let _ = host
+            .svc
+            .handle_request(SeatRequest::StopScreenSession {
+                session_id: Some("r2-pifs-vo".into()),
+            })
+            .await;
+
+        // Case 3: Interactive + offer.pifs_capabilities == Some(none()) -> Some(none()) & disabled.
+        let (mut offer_none, transport3, _adv3) = prepare_delegated(
+            &viewer3,
+            "r2-pifs-none",
+            ScreenDialDirection::ViewerDialsHost,
+            true,
+        )
+        .await;
+        offer_none.pifs_capabilities = Some(plugged_in_protocol::PifsCapabilities::none());
+        let answer_none = accept(&host, offer_none.clone()).await;
+        assert_eq!(answer_none.permissions, ScreenPermission::Interactive);
+        assert_eq!(
+            answer_none.pifs_capabilities,
+            Some(plugged_in_protocol::PifsCapabilities::none())
+        );
+        let grant_none = make_grant(&offer_none, &answer_none);
+        let (c3, m3) = dial_raw_legs(&transport3, &grant_none).await;
+        let none_connected = {
+            let st = host.svc.state.lock().await;
+            let a = st.active_screen.as_ref().expect("active screen");
+            (Arc::clone(&a.connected), Arc::clone(&a.stats))
+        };
+        assert!(
+            wait_until(Duration::from_secs(3), || none_connected
+                .0
+                .load(Ordering::Acquire))
+            .await
+        );
+        assert!(
+            none_connected.1.pifs_config().is_none(),
+            "Interactive offer with explicit PifsCapabilities::none() must leave HostPifsManager disabled"
+        );
+        c3.close();
+        m3.close();
+        drop(transport3);
+
+        host.svc.shutdown_active().await;
+        viewer1.svc.shutdown_active().await;
+        viewer2.svc.shutdown_active().await;
+        viewer3.svc.shutdown_active().await;
     }
 }

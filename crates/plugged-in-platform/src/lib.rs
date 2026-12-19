@@ -49,7 +49,10 @@ pub use identity_store::{
     read_private_secret_file, remove_private_secret_file, write_private_secret_file,
 };
 pub use keymap::{ModifierPolicy, evdev_to_hid, hid_to_evdev, hid_to_macos, macos_to_hid};
-pub use lazy_fs::{LAZY_FS_ROOT_HANDLE, LazyFsEntry, LazyFsError, LazyRemoteFs, MemoryLazyFs};
+pub use lazy_fs::{
+    LAZY_FS_ROOT_HANDLE, LazyFsEntry, LazyFsError, LazyRemoteFs, MemoryLazyFs,
+    host_supports_lazy_mount,
+};
 #[cfg(target_os = "macos")]
 pub use macos::viewer_tap::{
     MacViewerInputTap, MacViewerTapEvent, MacViewerTapMode, is_macos_system_chord,
