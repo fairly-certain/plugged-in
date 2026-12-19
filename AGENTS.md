@@ -1,5 +1,8 @@
 # Agent Guidelines for `plugged-in`
 
+## Shared Working Tree & Orientation
+- Run `git rev-parse --show-toplevel && git status -sb` before editing. Stage ONLY explicit paths you touched; never run `git add -A`, `git stash`, or revert another agent's dirty files.
+
 ## Clean-Room IP Hygiene (Non-Negotiable)
 - This repository is licensed under **`Apache-2.0`** (see `LICENSE`).
 - **NEVER** copy, translate, or reference source code, struct names, wire opcodes, or lookup tables from GPL/LGPL projects (Deskflow, Synergy, Input Leap, Lan Mouse).
@@ -21,12 +24,12 @@ Before modifying transport, protocol, or media code, read [the measured invarian
 - **Platform encoder defaults:** Keep Linux physical PipeWire monitors on `max-framerate=0/1` DMA-BUF (explicit `{fps}/1` for `PipeWireVirtual`) and macOS VideoToolbox `VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER <= 1.5`. Never reintroduce hardcoded `60 fps` ceilings on negotiated paths (legacy fallback only when receiver omits `max_fps`).
 
 ## Local Rust Builds (Ohm)
-- Use `cargo +ohm` (or `RUSTUP_TOOLCHAIN=ohm bash scripts/check.sh --fast`) for local development `check`, `clippy`, `fmt`, and `test` loops (`kache` has been removed globally).
-- On Linux `x86_64`, pass `RUSTFLAGS=""` with `cargo +ohm` so Ohm uses its bundled `wild` linker and shares `CARGO_BUILD_BUILD_DIR` (`~/.cache/ohm-build-dir`).
+- Use `RUSTUP_TOOLCHAIN=ohm make check` for local development `check`, `clippy`, `fmt`, and `test` loops (the `Makefile` exports `CARGO_BUILD_BUILD_DIR=~/.cache/ohm-build-dir`, and `RUSTFLAGS=` on Linux `x86_64` so Ohm uses `wild` cleanly).
+- For direct cargo calls on Linux `x86_64`, run `RUSTFLAGS="" cargo +ohm <cmd>`.
 - Use stock `cargo` (`1.100.0`) for `--release` benchmarks (`plugged-in-bench`), release installs, and CI.
 
 ## Required Verification Before Committing
-Run `make check` (`scripts/check.sh --fast`, with `LD_LIBRARY_PATH` and `RUST_MIN_STACK=8388608` exported automatically on Linux) and `make hooks` once to activate `.githooks` (`core.hooksPath=.githooks`) for fast pre-commit checks on codesign, external-types, and `rustfmt` when `.rs` files are staged.
+Run `make check` (`scripts/check.sh --fast`, with Linux `LD_LIBRARY_PATH` when `/usr/lib/x86_64-linux-gnu` exists and `RUST_MIN_STACK=8388608` exported automatically) and `make hooks` once to activate `.githooks` (`core.hooksPath=.githooks`; refuses to overwrite a different path unless `FORCE=1`) for staged-snapshot codesign, external-types, and `rustfmt --edition 2024 --check` on staged `.rs` files only.
 On Linux hosts with AMD/Intel VA-API, also use a temporary `GST_REGISTRY` (removed on exit) and `--test-threads=4` for `plugged-in-session --lib` to avoid parallel VCN teardown contention:
 ```sh
 make check

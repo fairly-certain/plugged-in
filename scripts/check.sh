@@ -4,8 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-# Override with CARGO_CMD=mbx (or CARGO=mbx) in CI; defaults to stock cargo locally.
-CARGO_CMD="${CARGO_CMD:-${CARGO:-cargo}}"
+# Override with CARGO_CMD=mbx (or CARGO=mbx) in CI, or RUSTUP_TOOLCHAIN=ohm locally.
+# Split into words so multi-word values like "cargo +ohm" execute cleanly.
+read -r -a CARGO_CMD_ARGS <<< "${CARGO_CMD:-${CARGO:-cargo}}"
 
 echo "==> [1/7] Architecture, clean-room & safety invariants"
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-protocol/src/lib.rs
@@ -281,13 +282,15 @@ else
 fi
 
 echo "==> [3/7] Clippy (all targets, all features, -D warnings)"
-"$CARGO_CMD" clippy --workspace --all-targets --all-features -- -D warnings
+"${CARGO_CMD_ARGS[@]}" clippy --workspace --all-targets --all-features -- -D warnings
 
 echo "==> [4/7] Unit & integration tests (all features + 4-tier multi-speed matrix)"
 bash scripts/test-workspace.sh --all-features
-"$CARGO_CMD" test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2 | tee /tmp/plugged-in-phase6-check.log
-grep -F "test result: ok. 4 passed; 0 failed;" /tmp/plugged-in-phase6-check.log
-rm -f /tmp/plugged-in-phase6-check.log
+phase6_log="$(mktemp "${TMPDIR:-/tmp}/plugged-in-phase6-check.XXXXXX.log")"
+trap 'rm -f "$phase6_log"' EXIT
+"${CARGO_CMD_ARGS[@]}" test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2 | tee "$phase6_log"
+grep -F "test result: ok. 4 passed; 0 failed;" "$phase6_log"
+rm -f "$phase6_log"
 
 if [[ "${1:-}" == "--fast" ]]; then
   echo "Fast check complete."
@@ -295,12 +298,12 @@ if [[ "${1:-}" == "--fast" ]]; then
 fi
 
 echo "==> [5/7] Tier-1 + Realistic Workload Regression Suite"
-"$CARGO_CMD" run --release -p plugged-in-bench -- suite
+"${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- suite
 
 echo "==> [6/7] OPTv4 Network Diagnosis Gate"
-"$CARGO_CMD" run --release -p plugged-in-bench -- diagnose
+"${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- diagnose
 
 echo "==> [7/7] Domain-Randomized 4-Axis Fuzz Netem Gate (20 seeds)"
-"$CARGO_CMD" run --release -p plugged-in-bench -- fuzz-netem --seeds 20 --duration-s 10 --gate
+"${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- fuzz-netem --seeds 20 --duration-s 10 --gate
 
 echo "ALL CHECKS PASSED."

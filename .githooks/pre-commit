@@ -4,9 +4,21 @@ set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
-python3 scripts/check-macos-codesign-contract.py
-python3 scripts/check-external-types.py
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
 
-if git diff --cached --name-only --diff-filter=ACMR -- '*.rs' | grep -q .; then
-  cargo fmt --all -- --check
+git checkout-index -a -f --prefix="$tmp/"
+
+python3 "$tmp/scripts/check-macos-codesign-contract.py"
+python3 "$tmp/scripts/check-external-types.py"
+
+failed=0
+while IFS= read -r -d '' f; do
+  if ! git show ":$f" | rustfmt --edition 2024 --check; then
+    echo "rustfmt check failed for staged file: $f" >&2
+    failed=1
+  fi
+done < <(git diff --cached -z --name-only --diff-filter=ACM -- '*.rs')
+if [ "$failed" -ne 0 ]; then
+  exit 1
 fi
