@@ -120,6 +120,9 @@ pub struct PinnedHostStats {
     pub stress_directives_applied: AtomicU64,
     /// Refused (unauthorized) `STRS` stress directives.
     pub stress_directives_refused: AtomicU64,
+    /// Count of duplicate or out-of-window `PIIN` input datagrams dropped by
+    /// [`DualLegInputDeduper`](crate::DualLegInputDeduper) on the `VO` control leg.
+    pub input_duplicates_dropped: AtomicU64,
     /// Native capture/encode/control workers detached or faulted at teardown (F-13).
     /// Non-zero means the session did NOT exit cleanly: a wedged or panicked worker occurred.
     pub abandoned_workers: AtomicU64,
@@ -248,6 +251,11 @@ impl PinnedHostStats {
     #[must_use]
     pub fn control_packets_rx(&self) -> u64 {
         self.control_packets_rx.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn input_duplicates_dropped(&self) -> u64 {
+        self.input_duplicates_dropped.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -2136,7 +2144,8 @@ async fn run_streamer(
         .map_or(35_000, |k| k.clamp(750, 120_000));
     let high_entropy_synthetic = cfg.high_entropy_synthetic;
     let vt_data_rate_limits_mode = cfg.vt_data_rate_limits_mode;
-    let receiver_video_capability = resolve_receiver_video_capability(cfg.receiver_video_capability);
+    let receiver_video_capability =
+        resolve_receiver_video_capability(cfg.receiver_video_capability);
     let gate = initial_abr_gate(stream_generation, initial_kbps, max_kbps, &media_session);
     let abr = Arc::new(std::sync::Mutex::new(gate));
     stats.bitrate_kbps.store(initial_kbps, Ordering::Release);

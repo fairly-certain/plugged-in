@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+use plugged_in_media::clamp_negotiated_video_mode;
 use plugged_in_media::{
     DecoderFactory, NativeDecoderFactory, ReceiverVideoCapability, VideoModeRequest,
 };
-#[cfg(target_os = "macos")]
-use plugged_in_media::clamp_negotiated_video_mode;
 use plugged_in_platform::{HostCursorSampler, NetworkCoordinator, PowerCoordinator};
 use plugged_in_protocol::{CursorOwner, InputEvent, NetworkPath};
 use plugged_in_transport::{NodeId, QuicPeer, RebindCoordinator, RebindEvent, RebindReason};
@@ -352,45 +352,48 @@ pub(crate) async fn run_session(
                     #[cfg(target_os = "macos")]
                     {
                         if active {
-                            if active_vd.is_none() {
-                                let req = requested_video_mode.unwrap_or(VideoModeRequest {
-                                    width: 1920,
-                                    height: 1080,
-                                    fps: receiver_video_capability
-                                        .map(|c| c.max_fps)
-                                        .unwrap_or(60)
-                                        .clamp(30, 120),
-                                });
-                                let clamped = clamp_negotiated_video_mode(
-                                    req,
-                                    receiver_video_capability.unwrap_or_default(),
-                                );
-                                match plugged_in_media::macos::MacVirtualDisplay::new(
-                                    plugged_in_media::macos::VirtualDisplayConfig {
-                                        width: clamped.width,
-                                        height: clamped.height,
-                                        refresh_hz: f64::from(clamped.fps),
-                                        hi_dpi: false,
-                                        name: "Plugged-In Virtual Display".into(),
-                                        serial_num: 1,
-                                    },
-                                ) {
-                                    Ok(vd) => {
-                                        active_vd = Some(vd);
-                                        cmd_host.on_virtual_display(
-                                            true,
-                                            format!(
-                                                "macOS CGVirtualDisplay attached ({}x{}@{})",
-                                                clamped.width, clamped.height, clamped.fps
-                                            ),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        cmd_host.on_virtual_display(
-                                            false,
-                                            format!("Virtual display error: {e}"),
-                                        );
-                                    }
+                            let req = requested_video_mode.unwrap_or(VideoModeRequest {
+                                width: 1920,
+                                height: 1080,
+                                fps: receiver_video_capability
+                                    .map(|c| c.max_fps)
+                                    .unwrap_or(60)
+                                    .clamp(30, 120),
+                            });
+                            let clamped = clamp_negotiated_video_mode(
+                                req,
+                                receiver_video_capability.unwrap_or_default(),
+                            );
+                            let vd_cfg = plugged_in_media::macos::VirtualDisplayConfig {
+                                width: clamped.width,
+                                height: clamped.height,
+                                refresh_hz: f64::from(clamped.fps),
+                                hi_dpi: false,
+                                name: "Plugged-In Virtual Display".into(),
+                                serial_num: 1,
+                            };
+                            match plugged_in_media::macos::MacVirtualDisplay::reconfigure_in_place_or_recreate(
+                                &mut active_vd,
+                                vd_cfg,
+                            ) {
+                                Ok(update) => {
+                                    let verb = match update {
+                                        plugged_in_media::macos::VirtualDisplayUpdate::ReusedInPlace { .. } => "resized in place",
+                                        plugged_in_media::macos::VirtualDisplayUpdate::Recreated { .. } => "attached",
+                                    };
+                                    cmd_host.on_virtual_display(
+                                        true,
+                                        format!(
+                                            "macOS CGVirtualDisplay {verb} ({}x{}@{})",
+                                            clamped.width, clamped.height, clamped.fps
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    cmd_host.on_virtual_display(
+                                        false,
+                                        format!("Virtual display error: {e}"),
+                                    );
                                 }
                             }
                         } else {
@@ -500,7 +503,9 @@ mod tests {
             (NetworkPath::DirectLan, 0, "DirectLan"),
             (NetworkPath::TailscaleDirect, 1, "TailscaleDirect"),
             (
-                NetworkPath::TailscaleDerp { region: "fra".into() },
+                NetworkPath::TailscaleDerp {
+                    region: "fra".into(),
+                },
                 2,
                 "DerpRelay",
             ),
@@ -511,7 +516,20 @@ mod tests {
             let kind = network_path_code(&path);
             assert_eq!(kind as u16, code);
             let record = FlightRecord::net_window(
-                1, TraceRole::Viewer, kind, false, 1200, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0,
+                1,
+                TraceRole::Viewer,
+                kind,
+                false,
+                1200,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                0,
+                0,
+                0,
+                0,
+                0.0,
             );
             let event = record.to_trace_event().expect("network window");
             let TraceEventKind::NetWindow { path_kind, .. } = event.event else {
@@ -632,7 +650,10 @@ mod tests {
             NetworkChangeKind::RouteChanged,
             NetworkChangeKind::InterfaceOrAddressChanged,
         ] {
-            assert!(net_backend.emit_change(kind) >= 2, "host + viewer rebind listeners");
+            assert!(
+                net_backend.emit_change(kind) >= 2,
+                "host + viewer rebind listeners"
+            );
         }
         assert!(
             wait_fast(Duration::from_secs(2), || {
@@ -668,7 +689,11 @@ mod tests {
             "frames must resume within {RECOVERY_BUDGET:?}, took {recovered_at:?}"
         );
         for rebinds in [&host_rebinds, &viewer_rebinds] {
-            assert_eq!(rebinds.len(), 1, "one coalesced rebind per end: {rebinds:?}");
+            assert_eq!(
+                rebinds.len(),
+                1,
+                "one coalesced rebind per end: {rebinds:?}"
+            );
             assert!(rebinds[0].contains("4 coalesced"), "{rebinds:?}");
             assert!(!rebinds[0].contains("failed"), "{rebinds:?}");
         }

@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,8 +15,9 @@ use plugged_in_media::{
     NativeDecoderFactory, PixelFormat, ReassemblerDropReason, VideoDecoder, now_monotonic_us,
 };
 use plugged_in_platform::{
-    BufferProfile, DisplaySleepAssertionGuard, LatencyCriticalGuard, NetworkCoordinator,
-    PowerCoordinator, PowerEvent, PowerListenerGuard, SleepAck, TrafficClass,
+    BufferProfile, DisplaySleepAssertionGuard, InterfaceAddr, InterfaceMediaKind,
+    LatencyCriticalGuard, NetworkCoordinator, PowerCoordinator, PowerEvent, PowerListenerGuard,
+    SleepAck, TrafficClass,
 };
 use plugged_in_protocol::{
     CandidateAddr, CandidateKind, ControlMessage, InputEvent, InputKind,
@@ -45,7 +48,11 @@ use crate::session_recovery::{cancelled, close_pair, replace_pair};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
 use crate::viewer::{BatchDecodeGuard, maybe_send_vack};
 use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs_core};
-use crate::{LegFailureKind, RecoveryPhase, RecoveryStatus, SessionRecoverySupervisor};
+use crate::{
+    LegFailureKind, MBB_INPUT_OVERLAP_WINDOW, ProactiveUpgradeScheduler,
+    RECOVERY_PER_ATTEMPT_TIMEOUT, RecoveryError, RecoveryPhase, RecoveryStatus, ReplacementLegPair,
+    ReplacementPairRequest, SessionRecoverySupervisor, should_mirror_input_dual_leg,
+};
 use crate::{
     MAGIC_CLKP, MAGIC_CLKR, MAGIC_SYNC, MAGIC_VCFG, PROMPT_VACK_MIN_INTERVAL_US, telemetry,
 };
@@ -1022,10 +1029,35 @@ enum TrySendOutcome {
 
 type PublishedPair = (LegSession, LegSession);
 
+/// Secondary `VO` control leg held only during make-before-break `G -> G+1` cutover overlap
+/// windows or disjoint-NIC redundancy, strictly gated by [`should_mirror_input_dual_leg`].
+struct DualLegMirror {
+    control: LegSession,
+    overlap_until_us: Option<u64>,
+    primary_if: Option<String>,
+    secondary_if: Option<String>,
+}
+
+impl DualLegMirror {
+    fn should_mirror(&self, now_us: u64) -> bool {
+        if self.control.is_closed() {
+            return false;
+        }
+        let in_cutover_overlap = self.overlap_until_us.is_some_and(|until| now_us < until);
+        should_mirror_input_dual_leg(
+            in_cutover_overlap,
+            self.primary_if.as_deref(),
+            self.secondary_if.as_deref(),
+        )
+    }
+}
+
 struct DirectInputState {
     // Preserve the single-publication fast path unless recovery is opted in.
     fixed: OnceLock<PublishedPair>,
     replaceable: Option<std::sync::RwLock<Option<PublishedPair>>>,
+    /// Optional dual-leg `VO` mirror slot (allocated only when `recovery.enabled == true`).
+    mirror_control: Option<std::sync::RwLock<Option<DualLegMirror>>>,
     active: AtomicBool,
     /// Permanently `true` once shutdown/final-release starts, so `publish_legs` or queued
     /// fallback sends can never re-open input emission after final release (F-13 Bug 10).
@@ -1039,10 +1071,73 @@ impl DirectInputState {
         Self {
             fixed: OnceLock::new(),
             replaceable: None,
+            mirror_control: None,
             active: AtomicBool::new(false),
             deactivated: AtomicBool::new(false),
             telemetry: Arc::downgrade(telemetry),
             key_tracker: Mutex::new(ViewerKeyTracker::default()),
+        }
+    }
+
+    fn set_mirror_control(
+        &self,
+        control: LegSession,
+        overlap_until_us: Option<u64>,
+        primary_if: Option<String>,
+        secondary_if: Option<String>,
+    ) {
+        if let Some(slot) = &self.mirror_control {
+            *slot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(DualLegMirror {
+                control,
+                overlap_until_us,
+                primary_if,
+                secondary_if,
+            });
+        }
+    }
+
+    fn clear_mirror_control(&self) -> Option<LegSession> {
+        self.mirror_control.as_ref().and_then(|slot| {
+            slot.write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map(|m| m.control)
+        })
+    }
+
+    #[inline]
+    fn mirror_input_if_enabled(&self, ev: &InputEvent, snapshot: Option<&KeyStateSnapshot>) {
+        let Some(slot) = &self.mirror_control else {
+            return;
+        };
+        let guard = slot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mirror) = guard.as_ref() else {
+            return;
+        };
+        if !mirror.should_mirror(now_monotonic_us()) {
+            return;
+        }
+        send_pinned_input_datagram(&mirror.control, ev);
+        if let Some(snapshot) = snapshot {
+            send_pinned_key_state_snapshot(&mirror.control, snapshot, 2);
+        }
+    }
+
+    fn mirror_release_all_if_present(&self) {
+        let Some(slot) = &self.mirror_control else {
+            return;
+        };
+        let guard = slot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mirror) = guard.as_ref()
+            && !mirror.control.is_closed()
+        {
+            send_pinned_release_all(&mirror.control);
         }
     }
 
@@ -1062,14 +1157,25 @@ impl DirectInputState {
 
     fn pause(&self, control: &LegSession, allow_input: bool) {
         self.active.store(false, Ordering::Release);
+        let mirror = self.clear_mirror_control();
         let mut tracker = self
             .key_tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if allow_input {
             send_pinned_release_all(control);
+            if let Some(ref m) = mirror
+                && !m.is_closed()
+            {
+                send_pinned_release_all(m);
+            }
             if let Some(snapshot) = tracker.record_release_all() {
                 send_pinned_key_state_snapshot(control, &snapshot, 2);
+                if let Some(ref m) = mirror
+                    && !m.is_closed()
+                {
+                    send_pinned_key_state_snapshot(m, &snapshot, 2);
+                }
             }
         }
         *tracker = ViewerKeyTracker::default();
@@ -1087,6 +1193,7 @@ impl DirectInputState {
                 return false;
             }
             send_pinned_input_datagram(control, ev);
+            self.mirror_input_if_enabled(ev, None);
             return true;
         }
         let mut tracker = self
@@ -1106,9 +1213,10 @@ impl DirectInputState {
             DiscreteRecordOutcome::RejectedStale => false,
             DiscreteRecordOutcome::Accepted(snapshot) => {
                 send_pinned_input_datagram(control, ev);
-                if let Some(snapshot) = snapshot {
-                    send_pinned_key_state_snapshot(control, &snapshot, 2);
+                if let Some(ref snapshot) = snapshot {
+                    send_pinned_key_state_snapshot(control, snapshot, 2);
                 }
+                self.mirror_input_if_enabled(ev, snapshot.as_ref());
                 true
             }
         }
@@ -1123,6 +1231,7 @@ impl DirectInputState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snapshot = tracker.record_release_all();
         send_pinned_release_all(control);
+        self.mirror_release_all_if_present();
         if let Some(snapshot) = snapshot {
             send_pinned_key_state_snapshot(control, &snapshot, 2);
         }
@@ -1132,6 +1241,7 @@ impl DirectInputState {
     /// empty `PIKS` burst under `key_tracker` (F-13 Bug 10).
     fn deactivate_and_release_all_on<S: TransportSession>(&self, control: &S) {
         self.deactivated.store(true, Ordering::Release);
+        let mirror = self.clear_mirror_control();
         let mut tracker = self
             .key_tracker
             .lock()
@@ -1139,8 +1249,18 @@ impl DirectInputState {
         self.active.store(false, Ordering::Release);
         let snapshot = tracker.record_release_all();
         send_pinned_release_all(control);
+        if let Some(ref m) = mirror
+            && !m.is_closed()
+        {
+            send_pinned_release_all(m);
+        }
         if let Some(snapshot) = snapshot {
             send_pinned_key_state_snapshot(control, &snapshot, 2);
+            if let Some(ref m) = mirror
+                && !m.is_closed()
+            {
+                send_pinned_key_state_snapshot(m, &snapshot, 2);
+            }
         }
     }
 
@@ -1193,6 +1313,7 @@ impl DirectInputState {
 
     fn deactivate(&self) {
         self.deactivated.store(true, Ordering::Release);
+        let _ = self.clear_mirror_control();
         let _tracker = self
             .key_tracker
             .lock()
@@ -1567,6 +1688,7 @@ fn spawn_viewer(
     let mut direct_input = DirectInputState::new(&shared_telemetry);
     if cfg.recovery.as_ref().is_some_and(|c| c.enabled) {
         direct_input.replaceable = Some(std::sync::RwLock::new(None));
+        direct_input.mirror_control = Some(std::sync::RwLock::new(None));
     }
     let direct_input = Arc::new(direct_input);
     let direct_input_bg = Arc::clone(&direct_input);
@@ -2849,6 +2971,171 @@ fn spawn_pinned_decoder_thread(
         .expect("spawn plugged-in-pinned-decoder thread")
 }
 
+/// Summarise active LAN interface media for [`ProactiveUpgradeScheduler`].
+///
+/// When `local_ip` is unspecified or does not match an active LAN interface (e.g. wildcard
+/// `0.0.0.0` / `::` sockets), `active_media` defaults to `best_available_media` (or `Other`) so
+/// wildcard sockets never trigger spurious Direct-LAN medium upgrades.
+fn lan_media_summary(
+    interfaces: &[InterfaceAddr],
+    local_ip: IpAddr,
+) -> (
+    Option<String>,
+    InterfaceMediaKind,
+    Option<InterfaceMediaKind>,
+) {
+    let mut active_if = None;
+    let mut active_matched = None;
+    let mut best: Option<InterfaceMediaKind> = None;
+    for iface in interfaces {
+        if !iface.is_active_lan() {
+            continue;
+        }
+        let kind = iface.media_kind();
+        best = Some(match best {
+            Some(prev) if prev.priority_rank() <= kind.priority_rank() => prev,
+            _ => kind,
+        });
+        if !local_ip.is_unspecified() && iface.ip == local_ip {
+            active_if = Some(iface.if_name.clone());
+            active_matched = Some(kind);
+        }
+    }
+    let active_media = active_matched.unwrap_or_else(|| best.unwrap_or(InterfaceMediaKind::Other));
+    (active_if, active_media, best)
+}
+
+type ShadowUpgradeFuture =
+    Pin<Box<dyn Future<Output = Result<ReplacementLegPair, RecoveryError>> + Send>>;
+
+struct RetiredOverlap {
+    control: LegSession,
+    media: LegSession,
+    close_at: tokio::time::Instant,
+    close_orig_transport: bool,
+}
+
+/// Non-blocking viewer-side coordinator driving [`ProactiveUpgradeScheduler`] for shadow `G+1`
+/// make-before-break upgrades without disturbing active generation `G`.
+struct ShadowUpgradeState {
+    scheduler: ProactiveUpgradeScheduler,
+    in_flight: Option<ShadowUpgradeFuture>,
+    retired_overlap: Option<RetiredOverlap>,
+    active_if_name: Option<String>,
+    active_media: InterfaceMediaKind,
+    best_available_media: Option<InterfaceMediaKind>,
+}
+
+impl ShadowUpgradeState {
+    fn new(network: Option<&NetworkCoordinator>, local_ip: IpAddr, active_path: PathKind) -> Self {
+        let mut scheduler = ProactiveUpgradeScheduler::default();
+        if active_path == PathKind::Tailscale {
+            // `establish_legs` just fell back to Tailscale; pace the first upgrade retry via the
+            // normal periodic interval (or immediately after a debounced network change).
+            let now_us = now_monotonic_us();
+            scheduler.set_in_flight(true, now_us);
+            scheduler.set_in_flight(false, now_us);
+        }
+        let (active_if_name, active_media, best_available_media) = network
+            .and_then(|n| n.snapshot_interfaces().ok())
+            .map_or((None, InterfaceMediaKind::Other, None), |ifaces| {
+                lan_media_summary(&ifaces, local_ip)
+            });
+        Self {
+            scheduler,
+            in_flight: None,
+            retired_overlap: None,
+            active_if_name,
+            active_media,
+            best_available_media,
+        }
+    }
+
+    fn refresh_media(&mut self, network: Option<&NetworkCoordinator>, local_ip: IpAddr) {
+        if let Some(ifaces) = network.and_then(|n| n.snapshot_interfaces().ok()) {
+            let (active_if, active_media, best) = lan_media_summary(&ifaces, local_ip);
+            self.active_if_name = active_if;
+            self.active_media = active_media;
+            self.best_available_media = best;
+        }
+    }
+
+    fn on_network_change(
+        &mut self,
+        network: Option<&NetworkCoordinator>,
+        local_ip: IpAddr,
+        now_us: u64,
+    ) {
+        self.refresh_media(network, local_ip);
+        self.scheduler.on_network_change(now_us);
+    }
+
+    fn cancel_in_flight(&mut self, now_us: u64) {
+        if self.in_flight.take().is_some() {
+            self.scheduler.set_in_flight(false, now_us);
+        }
+    }
+
+    fn maybe_start_probe(
+        &mut self,
+        config: &crate::SessionRecoveryConfig,
+        next_pair_generation: u64,
+        active_path: PathKind,
+        has_direct_lan_candidate: bool,
+        now_us: u64,
+    ) -> bool {
+        if self.in_flight.is_some() || self.retired_overlap.is_some() {
+            return false;
+        }
+        if !self.scheduler.should_probe_upgrade(
+            now_us,
+            active_path,
+            self.active_media,
+            self.best_available_media,
+            has_direct_lan_candidate,
+        ) {
+            return false;
+        }
+        let provider = Arc::clone(&config.provider);
+        let deadline = RECOVERY_PER_ATTEMPT_TIMEOUT;
+        let req = ReplacementPairRequest {
+            session_id: config.session_id.clone(),
+            custody_generation: config.custody_generation,
+            next_pair_generation,
+            attempt: 1,
+            max_attempts: 1,
+            deadline,
+            failure_kind: LegFailureKind::ProactiveUpgrade,
+        };
+        self.scheduler.set_in_flight(true, now_us);
+        self.in_flight = Some(Box::pin(async move {
+            tokio::time::timeout(deadline, provider.establish_replacement(req))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(RecoveryError::Transient(
+                        "proactive upgrade timed out".into(),
+                    ))
+                })
+        }));
+        true
+    }
+
+    fn finish_retired_overlap(
+        &mut self,
+        direct_input: &DirectInputState,
+        orig_transport: &PinnedViewerTransport,
+        code: u32,
+    ) {
+        if let Some(retired) = self.retired_overlap.take() {
+            let _ = direct_input.clear_mirror_control();
+            close_pair(&retired.control, &retired.media, code);
+            if retired.close_orig_transport {
+                orig_transport.close();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 #[allow(
     clippy::too_many_arguments,
@@ -3090,6 +3377,20 @@ async fn run_pinned_viewer(
     let mut revocation = std::pin::pin!(cancelled(recovery));
     let mut replacement_peers = None;
     let mut pair_generation = 1;
+    let mut active_path = path;
+    let has_direct_lan_candidate = cfg
+        .control_candidates
+        .iter()
+        .any(|(_, p)| *p == PathKind::DirectLan)
+        && cfg
+            .media_candidates
+            .iter()
+            .any(|(_, p)| *p == PathKind::DirectLan);
+    let mut shadow_upgrade = ShadowUpgradeState::new(
+        recovery.and(cfg.network.as_deref()),
+        local_addr.ip(),
+        active_path,
+    );
     let mut close_code = APP_CLOSE_NORMAL;
     let mut lost = false;
     let mut blackout: Option<SessionRecoverySupervisor> = None;
@@ -3126,6 +3427,12 @@ async fn run_pinned_viewer(
             break;
         }
         if lost {
+            shadow_upgrade.cancel_in_flight(now_monotonic_us());
+            shadow_upgrade.finish_retired_overlap(
+                direct_input.as_ref(),
+                &cfg.transport,
+                APP_CLOSE_SUPERSEDED,
+            );
             let Some(config) = recovery else { break };
             let Some(kind) =
                 LegFailureKind::classify(control.close_disposition(), media.close_disposition())
@@ -3218,8 +3525,16 @@ async fn run_pinned_viewer(
             }
             lost = false;
             pair_generation = pair.pair_generation;
+            active_path = pair.path;
             control = pair.control;
             media = pair.media;
+            shadow_upgrade.refresh_media(
+                cfg.network.as_deref(),
+                pair.control_peer
+                    .as_ref()
+                    .and_then(|p| p.local_addr().ok())
+                    .map_or(local_addr.ip(), |a| a.ip()),
+            );
             if (media.as_quinn().is_none()
                 || control.as_quinn().is_none()
                 || media.network_path().is_relayed())
@@ -3294,9 +3609,9 @@ async fn run_pinned_viewer(
         let was_waiting = reassembler.needs_keyframe();
         let mut scheduled_vack = None;
         let mut ready_frames = Vec::new();
-        let grace_wait = reassembler
-            .next_grace_deadline_us()
-            .map(|deadline_us| Duration::from_micros(deadline_us.saturating_sub(now_monotonic_us())));
+        let grace_wait = reassembler.next_grace_deadline_us().map(|deadline_us| {
+            Duration::from_micros(deadline_us.saturating_sub(now_monotonic_us()))
+        });
         tokio::select! {
             () = &mut revocation => { close_code = APP_CLOSE_REVOKED; break; }
             cmd = cmd_rx.recv() => match cmd {
@@ -3331,6 +3646,16 @@ async fn run_pinned_viewer(
                     }
                     let _ = &network_id;
                     if kind != plugged_in_protocol::MobileNetworkKind::Offline {
+                        if recovery.is_some() {
+                            let cur_ip = viewer_peers(&cfg.transport, &replacement_peers)
+                                .and_then(|(c, _)| c.local_addr().ok())
+                                .map_or(local_addr.ip(), |a| a.ip());
+                            shadow_upgrade.on_network_change(
+                                cfg.network.as_deref(),
+                                cur_ip,
+                                now_monotonic_us(),
+                            );
+                        }
                         let ev = plugged_in_transport::RebindEvent {
                             seq: 0,
                             reason: plugged_in_transport::RebindReason::NetworkChange,
@@ -3511,6 +3836,112 @@ async fn run_pinned_viewer(
                     control.carrier_tier(),
                     &control.network_path(),
                 );
+                if let Some(config) = recovery
+                    && blackout.is_none()
+                    && !lost
+                    && let Some(next_gen) = pair_generation.checked_add(1)
+                {
+                    let _ = shadow_upgrade.maybe_start_probe(
+                        config,
+                        next_gen,
+                        active_path,
+                        has_direct_lan_candidate,
+                        now_monotonic_us(),
+                    );
+                }
+            }
+            upgrade_res = async {
+                match shadow_upgrade.in_flight.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }, if shadow_upgrade.in_flight.is_some() => {
+                shadow_upgrade.in_flight = None;
+                let now_us = now_monotonic_us();
+                shadow_upgrade.scheduler.set_in_flight(false, now_us);
+                if let Ok(pair) = upgrade_res {
+                    let valid = !lost
+                        && blackout.is_none()
+                        && !direct_input.deactivated.load(Ordering::Acquire)
+                        && !pair.control.is_closed()
+                        && !pair.media.is_closed()
+                        && pair.pair_generation == pair_generation.saturating_add(1);
+                    if !valid {
+                        close_pair(&pair.control, &pair.media, APP_CLOSE_SUPERSEDED);
+                    } else {
+                        let old_control = control.clone();
+                        let old_media = media.clone();
+                        let old_if = shadow_upgrade.active_if_name.clone();
+                        let close_orig_transport = replacement_peers.is_none();
+                        let new_ip = pair
+                            .control_peer
+                            .as_ref()
+                            .and_then(|p| p.local_addr().ok())
+                            .map_or(local_addr.ip(), |a| a.ip());
+                        shadow_upgrade.refresh_media(cfg.network.as_deref(), new_ip);
+                        let new_if = shadow_upgrade.active_if_name.clone();
+                        let overlap_until_us =
+                            now_us.saturating_add(MBB_INPUT_OVERLAP_WINDOW.as_micros() as u64);
+                        direct_input.set_mirror_control(
+                            old_control.clone(),
+                            Some(overlap_until_us),
+                            new_if,
+                            old_if,
+                        );
+                        shadow_upgrade.retired_overlap = Some(RetiredOverlap {
+                            control: old_control,
+                            media: old_media,
+                            close_at: tokio::time::Instant::now() + MBB_INPUT_OVERLAP_WINDOW,
+                            close_orig_transport,
+                        });
+                        pair_generation = pair.pair_generation;
+                        active_path = pair.path;
+                        control = pair.control;
+                        media = pair.media;
+                        if (media.as_quinn().is_none()
+                            || control.as_quinn().is_none()
+                            || media.network_path().is_relayed())
+                            && let Some(mut unavailable) = audio.take()
+                        {
+                            unavailable.finish(crate::audio::SoundState::Unavailable);
+                        }
+                        replacement_peers = Some((pair.control_peer, pair.media_peer));
+                        relay_clamp.observe_legs(
+                            media.carrier_tier(),
+                            &media.network_path(),
+                            control.carrier_tier(),
+                            &control.network_path(),
+                        );
+                        let (kind, label) = describe(pair.carrier, pair.path, pair.label_addr);
+                        host.on_transport_discovered(kind, label);
+                        if let Some(task) = bulk_task.take() {
+                            task.abort();
+                        }
+                        bulk_task = start_bulk(&control);
+                        decode_queue.replace(pair_generation, control.clone());
+                        direct_input.publish_legs(control.clone(), media.clone());
+                        let _ = control.send_raw_datagram(Bytes::copy_from_slice(&crate::MAGIC_RDY0));
+                        let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
+                        send_clkp_probe(&control);
+                        status.phase = RecoveryPhase::Recovered;
+                        status.pair_generation = pair_generation;
+                        status.reason = None;
+                        status.next_retry_ms = None;
+                        report(&status, last_dims);
+                    }
+                }
+            }
+            () = async {
+                match shadow_upgrade.retired_overlap.as_ref() {
+                    Some(retired) => tokio::time::sleep_until(retired.close_at).await,
+                    None => std::future::pending().await,
+                }
+            }, if shadow_upgrade.retired_overlap.is_some() => {
+                shadow_upgrade.finish_retired_overlap(
+                    direct_input.as_ref(),
+                    &cfg.transport,
+                    APP_CLOSE_SUPERSEDED,
+                );
             }
             _ = vack_notify.notified() => {
                 if decode_stats.decoder_terminal.load(Ordering::Acquire) {
@@ -3522,6 +3953,16 @@ async fn run_pinned_viewer(
                 scheduled_vack = Some(PROMPT_VACK_MIN_INTERVAL_US);
             }
             ev = rebind.next_rebind() => {
+                if recovery.is_some() {
+                    let cur_ip = viewer_peers(&cfg.transport, &replacement_peers)
+                        .and_then(|(c, _)| c.local_addr().ok())
+                        .map_or(local_addr.ip(), |a| a.ip());
+                    shadow_upgrade.on_network_change(
+                        cfg.network.as_deref(),
+                        cur_ip,
+                        now_monotonic_us(),
+                    );
+                }
                 // Tier 3: rebind the active `iroh` rig at once (wake / network change).
                 #[cfg(feature = "iroh-wan")]
                 if pair_generation == 1 && let Some(rig) = iroh_rig.as_ref() {
@@ -3725,6 +4166,8 @@ async fn run_pinned_viewer(
         report(&status, last_dims);
     }
     // No rebind may race teardown; also unregisters its power/network listeners.
+    shadow_upgrade.cancel_in_flight(now_monotonic_us());
+    shadow_upgrade.finish_retired_overlap(direct_input.as_ref(), &cfg.transport, close_code);
     drop(audio);
     drop(rebind);
     // Step 1 (either leg closing, Shutdown, or system sleep): linearised `active = false` +
@@ -4168,7 +4611,10 @@ mod tests {
         for offset in 0..REASSEMBLER_MAX_IN_FLIGHT_FRAMES {
             let fid = u32::try_from(offset + 1).unwrap();
             let admission = queue.push_frame(decode_job(fid, offset == 0));
-            assert!(!admission.overflow, "frame {fid} must queue without overflow");
+            assert!(
+                !admission.overflow,
+                "frame {fid} must queue without overflow"
+            );
             assert!(admission.dropped.is_empty());
         }
         assert_eq!(
@@ -4680,5 +5126,158 @@ mod tests {
         let snap2 = handle.audio_telemetry().expect("updated snapshot");
         assert_eq!(snap2.packets_received, 8);
         drop(handle);
+    }
+
+    #[tokio::test]
+    async fn dual_leg_mirror_gates_overlap_and_disjoint_nics() {
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let client =
+            QuicPeer::bind_client_only(bind, TrafficClass::InteractiveVoice, BufferProfile::Input)
+                .expect("client peer");
+        let server = QuicPeer::bind_mutual_pinned(
+            bind,
+            PathKind::DirectLan,
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+            client.node_id(),
+        )
+        .expect("server peer");
+        let addr = server.local_addr().expect("server addr");
+        let (accepted, dialled) = tokio::try_join!(
+            server.accept(),
+            client.connect_pinned_with_role(
+                addr,
+                PathKind::DirectLan,
+                SessionRole::Input,
+                server.node_id()
+            ),
+        )
+        .expect("connect");
+        let accepted = accepted.expect("accepted session");
+        let mirror_leg = LegSession::from(dialled);
+        let now = now_monotonic_us();
+
+        // Active overlap window mirrors even on a single radio.
+        let active_overlap = DualLegMirror {
+            control: mirror_leg.clone(),
+            overlap_until_us: Some(now + 500_000),
+            primary_if: Some("en0".into()),
+            secondary_if: Some("en0".into()),
+        };
+        assert!(active_overlap.should_mirror(now));
+        assert!(!active_overlap.should_mirror(now + 500_000));
+
+        // Disjoint physical interfaces continue mirroring after the overlap window.
+        let disjoint = DualLegMirror {
+            control: mirror_leg.clone(),
+            overlap_until_us: Some(now.saturating_sub(1)),
+            primary_if: Some("bridge0".into()),
+            secondary_if: Some("en0".into()),
+        };
+        assert!(disjoint.should_mirror(now));
+
+        // Closed mirror leg never attempts mirroring.
+        mirror_leg.close_with_reason(APP_CLOSE_SUPERSEDED, b"done");
+        assert!(!disjoint.should_mirror(now));
+        drop(accepted);
+        client.close();
+        server.close();
+    }
+
+    #[test]
+    fn lan_media_summary_handles_thunderbolt_and_wildcard_sockets() {
+        let iface = |name: &str, ip: &str| InterfaceAddr {
+            if_name: name.into(),
+            if_index: 1,
+            ip: ip.parse().unwrap(),
+            is_up: true,
+            is_running: true,
+            is_loopback: false,
+            is_point_to_point: false,
+            is_tunnel_or_virtual: false,
+        };
+        let wifi = iface("wlp2s0", "192.168.1.20");
+        let tb = iface("thunderbolt0", "169.254.10.2");
+
+        // Exact Wi-Fi match reports Wifi active and Thunderbolt best available.
+        let (active_if, active_media, best) =
+            lan_media_summary(&[wifi.clone(), tb.clone()], "192.168.1.20".parse().unwrap());
+        assert_eq!(active_if.as_deref(), Some("wlp2s0"));
+        assert_eq!(active_media, InterfaceMediaKind::Wifi);
+        assert_eq!(best, Some(InterfaceMediaKind::Thunderbolt));
+
+        // Wildcard 0.0.0.0 defaults active_media to best so it never spurs upgrades.
+        let (active_if, active_media, best) =
+            lan_media_summary(&[wifi, tb], "0.0.0.0".parse().unwrap());
+        assert_eq!(active_if, None);
+        assert_eq!(active_media, InterfaceMediaKind::Thunderbolt);
+        assert_eq!(best, Some(InterfaceMediaKind::Thunderbolt));
+    }
+
+    #[tokio::test]
+    async fn shadow_upgrade_state_paces_tailscale_and_thunderbolt_without_spamming() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingProvider {
+            calls: AtomicUsize,
+        }
+
+        impl crate::ReplacementPairProvider for CountingProvider {
+            fn establish_replacement(
+                &self,
+                req: ReplacementPairRequest,
+            ) -> crate::ReplacementFuture<'_> {
+                assert_eq!(req.failure_kind, LegFailureKind::ProactiveUpgrade);
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                Box::pin(std::future::ready(Err(RecoveryError::Transient(
+                    "direct unreachable".into(),
+                ))))
+            }
+        }
+
+        let provider = Arc::new(CountingProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let config = crate::SessionRecoveryConfig::new("upgrade-pace".into(), 1, provider.clone());
+
+        let t0 = 1_000_000u64;
+        let mut state = ShadowUpgradeState {
+            scheduler: ProactiveUpgradeScheduler::default(),
+            in_flight: None,
+            retired_overlap: None,
+            active_if_name: Some("wlp2s0".into()),
+            active_media: InterfaceMediaKind::Wifi,
+            best_available_media: Some(InterfaceMediaKind::Wifi),
+        };
+        // Simulate Tailscale fallback recorded at t0.
+        state.scheduler.set_in_flight(true, t0);
+        state.scheduler.set_in_flight(false, t0);
+
+        // No probe before 15 s interval.
+        assert!(!state.maybe_start_probe(&config, 2, PathKind::Tailscale, true, t0 + 5_000_000));
+        assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+
+        // Fires once after 15 s interval, and blocks concurrent probes while in flight.
+        assert!(state.maybe_start_probe(&config, 2, PathKind::Tailscale, true, t0 + 15_000_000));
+        assert!(!state.maybe_start_probe(&config, 2, PathKind::Tailscale, true, t0 + 15_100_000));
+        let res = state.in_flight.take().unwrap().await;
+        assert!(res.is_err());
+        state.scheduler.set_in_flight(false, t0 + 15_100_000);
+        assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+
+        // Stays backed off after failed probe.
+        assert!(!state.maybe_start_probe(&config, 2, PathKind::Tailscale, true, t0 + 20_000_000));
+
+        // No probe on DirectLan when no better medium exists.
+        assert!(!state.maybe_start_probe(&config, 2, PathKind::DirectLan, true, t0 + 40_000_000));
+
+        // Network change exposing Thunderbolt triggers only after 75 ms debounce.
+        state.best_available_media = Some(InterfaceMediaKind::Thunderbolt);
+        state.scheduler.on_network_change(t0 + 40_000_000);
+        assert!(!state.maybe_start_probe(&config, 2, PathKind::DirectLan, true, t0 + 40_050_000));
+        assert!(state.maybe_start_probe(&config, 2, PathKind::DirectLan, true, t0 + 40_080_000));
+        let _ = state.in_flight.take().unwrap().await;
+        state.scheduler.set_in_flight(false, t0 + 40_090_000);
+        assert_eq!(provider.calls.load(Ordering::Acquire), 2);
     }
 }

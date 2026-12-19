@@ -383,7 +383,7 @@ pub enum PinnedControlDatagramOutcome {
 pub struct PinnedHostInputProcessor {
     allow_input: bool,
     input_guard: Option<InputInjectorGuard>,
-    seq_window: plugged_in_protocol::SeqWindow,
+    input_deduper: DualLegInputDeduper,
     order: plugged_in_protocol::TransitionOrder,
     last_pointer_kind: Option<plugged_in_protocol::InputKind>,
     saw_piks: bool,
@@ -418,7 +418,7 @@ impl PinnedHostInputProcessor {
         Self {
             allow_input,
             input_guard,
-            seq_window: plugged_in_protocol::SeqWindow::new(),
+            input_deduper: DualLegInputDeduper::new(),
             order: plugged_in_protocol::TransitionOrder::default(),
             last_pointer_kind: None,
             saw_piks: false,
@@ -446,7 +446,7 @@ impl PinnedHostInputProcessor {
         Self {
             allow_input,
             input_guard: if allow_input { input_guard } else { None },
-            seq_window: plugged_in_protocol::SeqWindow::new(),
+            input_deduper: DualLegInputDeduper::new(),
             order: plugged_in_protocol::TransitionOrder::default(),
             last_pointer_kind: None,
             saw_piks: false,
@@ -483,6 +483,18 @@ impl PinnedHostInputProcessor {
     #[must_use]
     pub fn stats(&self) -> &std::sync::Arc<PinnedHostStats> {
         &self.stats
+    }
+
+    /// Total unique sequenced input events accepted by [`DualLegInputDeduper`].
+    #[must_use]
+    pub const fn accepted_inputs(&self) -> u64 {
+        self.input_deduper.accepted()
+    }
+
+    /// Total duplicate or out-of-window input events dropped by [`DualLegInputDeduper`].
+    #[must_use]
+    pub const fn duplicate_inputs(&self) -> u64 {
+        self.input_deduper.duplicates()
     }
 
     /// Run one 100 ms host deadman + dirty-release retry tick at monotonic timestamp `now_us`.
@@ -681,13 +693,11 @@ impl PinnedHostInputProcessor {
                     };
                 }
             }
-            if !self.order.accept(&ev) {
-                return PinnedControlDatagramOutcome::InputEvent {
-                    accepted: false,
-                    injected: false,
-                };
-            }
+            // `ReleaseAll` bypasses `DualLegInputDeduper` so emergency/cutover release bursts are
+            // never suppressed by a previously seen sequence number, while advancing
+            // `TransitionOrder::released_through` to fence older delayed presses.
             if ev.kind == InputKind::ReleaseAll {
+                let _ = self.order.accept(&ev);
                 if ev.seq > 0 {
                     guard.key_state.note_input_seq(ev.seq);
                 }
@@ -712,7 +722,16 @@ impl PinnedHostInputProcessor {
                     injected: ok,
                 };
             }
-            if ev.seq != 0 && !self.seq_window.mark_seen(ev.seq) {
+            if ev.seq != 0 && !self.input_deduper.accept(ev.seq) {
+                self.stats
+                    .input_duplicates_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                return PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                };
+            }
+            if !self.order.accept(&ev) {
                 return PinnedControlDatagramOutcome::InputEvent {
                     accepted: false,
                     injected: false,
@@ -1296,10 +1315,7 @@ mod tests {
             }
 
             fn reset_mouse_accumulator(&mut self) {
-                self.log
-                    .lock()
-                    .expect("log lock")
-                    .push(Action::ResetAcc);
+                self.log.lock().expect("log lock").push(Action::ResetAcc);
             }
         }
 
@@ -1356,6 +1372,149 @@ mod tests {
                 Action::Inject(InputKind::MouseAccum),
                 Action::ResetAcc,
                 Action::Inject(InputKind::MouseAbs),
+            ]
+        );
+    }
+
+    #[test]
+    fn pinned_host_input_processor_deduplicates_overlapping_legs_and_preserves_release_all() {
+        struct RecordingInjector {
+            injected: Arc<Mutex<Vec<(InputKind, u64)>>>,
+            releases: Arc<std::sync::atomic::AtomicU32>,
+        }
+
+        impl plugged_in_platform::InputInjector for RecordingInjector {
+            fn inject(
+                &mut self,
+                event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                self.injected
+                    .lock()
+                    .expect("injected lock")
+                    .push((event.kind, event.seq));
+                Ok(())
+            }
+
+            fn warp_normalized(
+                &mut self,
+                _norm_x: f64,
+                _norm_y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn release_all(
+                &mut self,
+                key_state: &mut plugged_in_protocol::ReceiverKeyState,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                let _ = key_state.try_release_all(|_| Ok::<(), ()>(()));
+                self.releases
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        fn encode_piin(ev: &InputEvent) -> [u8; crate::pinned::PINNED_INPUT_WIRE_LEN] {
+            let mut buf = [0u8; crate::pinned::PINNED_INPUT_WIRE_LEN];
+            buf[0..4].copy_from_slice(&crate::pinned::MAGIC_PIIN);
+            let mut payload = [0u8; plugged_in_protocol::INPUT_EVENT_WIRE_LEN];
+            ev.encode(&mut payload);
+            buf[4..].copy_from_slice(&payload);
+            buf
+        }
+
+        let injected = Arc::new(Mutex::new(Vec::new()));
+        let releases = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let stats = Arc::new(PinnedHostStats::new());
+        let (_viewer_sim, host_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 7);
+        let mut proc = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(RecordingInjector {
+                injected: Arc::clone(&injected),
+                releases: Arc::clone(&releases),
+            })),
+            Arc::clone(&stats),
+        );
+
+        let key_down_10 = InputEvent::new(10, 100, InputKind::KeyDown, 4, 1, 0);
+        let move_11 = InputEvent::new(11, 110, InputKind::MouseAccum, 0, 5, -3);
+        let btn_12 = InputEvent::new(12, 120, InputKind::MouseButton, 0, 1, 0);
+        let release_seq_0 = InputEvent::new(0, 130, InputKind::ReleaseAll, 0, 0, 0);
+        let release_seq_15 = InputEvent::new(15, 140, InputKind::ReleaseAll, 0, 0, 0);
+        let stale_press_14 = InputEvent::new(14, 150, InputKind::KeyDown, 5, 1, 0);
+        let newer_press_16 = InputEvent::new(16, 160, InputKind::KeyDown, 5, 1, 0);
+
+        // First arrival on leg G accepted.
+        for ev in [key_down_10, move_11, btn_12] {
+            assert_eq!(
+                proc.handle_control_datagram(&host_sim, &encode_piin(&ev), ev.ts_us),
+                PinnedControlDatagramOutcome::InputEvent {
+                    accepted: true,
+                    injected: true,
+                }
+            );
+        }
+        // Duplicate arrivals on overlapping leg G+1 dropped exactly once each.
+        for ev in [key_down_10, move_11, btn_12] {
+            assert_eq!(
+                proc.handle_control_datagram(&host_sim, &encode_piin(&ev), ev.ts_us + 5),
+                PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                }
+            );
+        }
+        assert_eq!(proc.accepted_inputs(), 3);
+        assert_eq!(proc.duplicate_inputs(), 3);
+        assert_eq!(stats.input_duplicates_dropped(), 3);
+
+        // Unsequenced and sequenced ReleaseAll (including duplicate) always pass through.
+        for ev in [release_seq_0, release_seq_0, release_seq_15, release_seq_15] {
+            assert_eq!(
+                proc.handle_control_datagram(&host_sim, &encode_piin(&ev), ev.ts_us),
+                PinnedControlDatagramOutcome::InputEvent {
+                    accepted: true,
+                    injected: true,
+                }
+            );
+        }
+        assert_eq!(releases.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(proc.accepted_inputs(), 3);
+        assert_eq!(proc.duplicate_inputs(), 3);
+
+        // Delayed press older than ReleaseAll(seq=15) is fenced by TransitionOrder.
+        assert_eq!(
+            proc.handle_control_datagram(
+                &host_sim,
+                &encode_piin(&stale_press_14),
+                stale_press_14.ts_us
+            ),
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: false,
+                injected: false,
+            }
+        );
+
+        // Monotonic newer press after ReleaseAll(seq=15) passes through.
+        assert_eq!(
+            proc.handle_control_datagram(
+                &host_sim,
+                &encode_piin(&newer_press_16),
+                newer_press_16.ts_us
+            ),
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected: true,
+            }
+        );
+        assert_eq!(
+            *injected.lock().expect("injected lock"),
+            vec![
+                (InputKind::KeyDown, 10),
+                (InputKind::MouseAccum, 11),
+                (InputKind::MouseButton, 12),
+                (InputKind::KeyDown, 16),
             ]
         );
     }

@@ -481,12 +481,8 @@ pub(crate) fn run_blocking_host_encoder(
         };
         use plugged_in_media::{EncoderConfig, FastTestCardNv12Generator, VideoCodec};
 
-        let clamped_mode = resolve_capture_video_mode(
-            1920,
-            1080,
-            requested_video_mode,
-            receiver_video_capability,
-        );
+        let clamped_mode =
+            resolve_capture_video_mode(1920, 1080, requested_video_mode, receiver_video_capability);
         let width = clamped_mode.width;
         let height = clamped_mode.height;
         let fps = clamped_mode.fps;
@@ -557,7 +553,12 @@ pub(crate) fn run_blocking_host_encoder(
                 queue_depth: 4,
             };
             match MacScreenCapturer::start(cap_cfg, None) {
-                Ok(cap) => Some(cap),
+                Ok(cap) => {
+                    if let Some(ref vd) = _virtual_display {
+                        cap.attach_virtual_display(vd);
+                    }
+                    Some(cap)
+                }
                 Err(e) => {
                     host.on_host_state(
                         false,
@@ -1004,7 +1005,9 @@ pub(crate) fn run_blocking_host_encoder(
                 } else {
                     act.force_keyframe && !reconfigured
                 };
-                if dispatch && encoder.force_keyframe().is_ok_and(|accepted| accepted) && is_pipewire
+                if dispatch
+                    && encoder.force_keyframe().is_ok_and(|accepted| accepted)
+                    && is_pipewire
                 {
                     pw_idr_guard.note_dispatched(now_us);
                 }
@@ -1180,18 +1183,34 @@ fn legacy_vaapi_bitrate_reconfig_is_immediate_down_and_coalesced_up() {
     assert!(should_reconfigure_legacy_vaapi_bitrate(init, 19_900, init));
     assert!(should_reconfigure_legacy_vaapi_bitrate(init, 750, init));
     // Mid-range recovery (4_000..initial) coalesces < +50% nibbles until reaching initial.
-    assert!(!should_reconfigure_legacy_vaapi_bitrate(12_000, 12_400, init));
-    assert!(!should_reconfigure_legacy_vaapi_bitrate(12_000, 17_999, init));
-    assert!(should_reconfigure_legacy_vaapi_bitrate(12_000, 18_000, init));
-    assert!(should_reconfigure_legacy_vaapi_bitrate(19_000, 20_000, init));
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(
+        12_000, 12_400, init
+    ));
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(
+        12_000, 17_999, init
+    ));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(
+        12_000, 18_000, init
+    ));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(
+        19_000, 20_000, init
+    ));
     // Above initial bitrate requires >= +25% (or >= +5_000 kbps).
-    assert!(!should_reconfigure_legacy_vaapi_bitrate(20_000, 22_500, init));
-    assert!(!should_reconfigure_legacy_vaapi_bitrate(20_000, 24_999, init));
-    assert!(should_reconfigure_legacy_vaapi_bitrate(20_000, 25_000, init));
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(
+        20_000, 22_500, init
+    ));
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(
+        20_000, 24_999, init
+    ));
+    assert!(should_reconfigure_legacy_vaapi_bitrate(
+        20_000, 25_000, init
+    ));
     // Deep congestion recovery (< 4_000 kbps) coalesces tiny ticks and accepts >= +50% jumps.
     assert!(!should_reconfigure_legacy_vaapi_bitrate(750, 900, init));
     assert!(should_reconfigure_legacy_vaapi_bitrate(750, 1_200, init));
-    assert!(!should_reconfigure_legacy_vaapi_bitrate(7_000, 10_000, init));
+    assert!(!should_reconfigure_legacy_vaapi_bitrate(
+        7_000, 10_000, init
+    ));
     assert!(should_reconfigure_legacy_vaapi_bitrate(7_000, 10_500, init));
 }
 
@@ -1290,7 +1309,10 @@ fn legacy_vaapi_small_downward_cut_coalescing_and_fast_escape_below_4mbps() {
 #[test]
 fn resolve_capture_video_mode_defaults_to_60_and_honors_up_to_120_fps() {
     let default_mode = resolve_capture_video_mode(1920, 1080, None, None);
-    assert_eq!((default_mode.width, default_mode.height, default_mode.fps), (1920, 1080, 60));
+    assert_eq!(
+        (default_mode.width, default_mode.height, default_mode.fps),
+        (1920, 1080, 60)
+    );
 
     let cap_120_default = resolve_capture_video_mode(
         1920,
@@ -1299,7 +1321,11 @@ fn resolve_capture_video_mode_defaults_to_60_and_honors_up_to_120_fps() {
         Some(ReceiverVideoCapability::hevc_4k120()),
     );
     assert_eq!(
-        (cap_120_default.width, cap_120_default.height, cap_120_default.fps),
+        (
+            cap_120_default.width,
+            cap_120_default.height,
+            cap_120_default.fps
+        ),
         (1920, 1080, 120)
     );
 
@@ -1309,7 +1335,10 @@ fn resolve_capture_video_mode_defaults_to_60_and_honors_up_to_120_fps() {
         fps: 120,
     };
     let mode_120 = resolve_capture_video_mode(1920, 1080, Some(req_120), None);
-    assert_eq!((mode_120.width, mode_120.height, mode_120.fps), (1920, 1080, 120));
+    assert_eq!(
+        (mode_120.width, mode_120.height, mode_120.fps),
+        (1920, 1080, 120)
+    );
 
     let clamped_60 = resolve_capture_video_mode(
         1920,
@@ -1317,7 +1346,10 @@ fn resolve_capture_video_mode_defaults_to_60_and_honors_up_to_120_fps() {
         Some(req_120),
         Some(ReceiverVideoCapability::hevc_1080p60()),
     );
-    assert_eq!((clamped_60.width, clamped_60.height, clamped_60.fps), (1920, 1080, 60));
+    assert_eq!(
+        (clamped_60.width, clamped_60.height, clamped_60.fps),
+        (1920, 1080, 60)
+    );
 
     let req_240 = VideoModeRequest {
         width: 1920,
@@ -1325,7 +1357,10 @@ fn resolve_capture_video_mode_defaults_to_60_and_honors_up_to_120_fps() {
         fps: 240,
     };
     let capped_120 = resolve_capture_video_mode(1920, 1080, Some(req_240), None);
-    assert_eq!((capped_120.width, capped_120.height, capped_120.fps), (1920, 1080, 120));
+    assert_eq!(
+        (capped_120.width, capped_120.height, capped_120.fps),
+        (1920, 1080, 120)
+    );
 }
 
 #[cfg(test)]

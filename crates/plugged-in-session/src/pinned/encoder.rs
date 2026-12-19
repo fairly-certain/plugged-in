@@ -868,6 +868,9 @@ pub(super) fn run_pinned_blocking_encoder(
                 });
                 let enc = enc_res.map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
                 let cap = cap_res.map_err(|e| format!("macOS ScreenCaptureKit failed: {e}"))?;
+                if let Some(ref vd) = _virtual_display {
+                    cap.attach_virtual_display(vd);
+                }
                 (enc, Some(cap))
             }
             (None, None) => {
@@ -1386,7 +1389,9 @@ pub(super) fn run_pinned_blocking_encoder(
                 let is_virtual = mode == ScreenCastMode::Virtual;
                 let enc = if wan_hooks.media_queue.is_some() {
                     if is_virtual {
-                        LinuxVaapiHevcEncoder::new_pipewire_virtual_latest(enc_cfg, fd, node_id, false)
+                        LinuxVaapiHevcEncoder::new_pipewire_virtual_latest(
+                            enc_cfg, fd, node_id, false,
+                        )
                     } else {
                         LinuxVaapiHevcEncoder::new_pipewire_latest(enc_cfg, fd, node_id, false)
                     }
@@ -2127,15 +2132,15 @@ mod tests {
         );
         // 60 fps sessions allow early input re-phasing; 120 fps sessions pace cleanly at 120 Hz
         // so continuous input never exceeds the negotiated ceiling.
-        assert_eq!(super::input_wake_interval(60, 60), super::MIN_INPUT_WAKE_INTERVAL);
+        assert_eq!(
+            super::input_wake_interval(60, 60),
+            super::MIN_INPUT_WAKE_INTERVAL
+        );
         assert_eq!(
             super::input_wake_interval(120, 120),
             super::frame_period(120)
         );
-        assert_eq!(
-            super::input_wake_interval(120, 60),
-            super::frame_period(60)
-        );
+        assert_eq!(super::input_wake_interval(120, 60), super::frame_period(60));
     }
 
     #[test]
@@ -2425,7 +2430,13 @@ mod tests {
         assert_eq!(reconfigs_in_700ms, vec![(0, 9_822)]);
 
         // Still coalesced at 999 ms after the `9_822` reconfig.
-        assert!(!reconfig(cur_kbps, 35_000, initial_kbps, actual_1s_kbps, 999_999));
+        assert!(!reconfig(
+            cur_kbps,
+            35_000,
+            initial_kbps,
+            actual_1s_kbps,
+            999_999
+        ));
         // Once 1.0 s elapses, jumps straight from `9_822` to `35_000` in one reconfig.
         assert!(reconfig(
             cur_kbps,
@@ -2482,8 +2493,20 @@ mod tests {
         assert_eq!(cur_kbps, 6_000);
 
         // Non-doubling step below 4 Mbps still waits for the 1.0 s upward cooldown.
-        assert!(!reconfig(1_500, 2_400, initial_kbps, actual_1s_kbps, 150_000));
-        assert!(reconfig(1_500, 2_400, initial_kbps, actual_1s_kbps, 1_000_000));
+        assert!(!reconfig(
+            1_500,
+            2_400,
+            initial_kbps,
+            actual_1s_kbps,
+            150_000
+        ));
+        assert!(reconfig(
+            1_500,
+            2_400,
+            initial_kbps,
+            actual_1s_kbps,
+            1_000_000
+        ));
 
         // Once >= 4 Mbps (`cur_kbps = 6_000`), further upward recovery coalesces for 1.0 s.
         assert!(!reconfig(
@@ -2663,7 +2686,17 @@ mod tests {
                 frame_id += 1;
                 abr.note_frame_sent(now_us);
                 ack_seq += 1;
-                abr.on_video_ack(now_us, 1, ack_seq, frame_id, 0, 0, false, now_us - 20_000, 0);
+                abr.on_video_ack(
+                    now_us,
+                    1,
+                    ack_seq,
+                    frame_id,
+                    0,
+                    0,
+                    false,
+                    now_us - 20_000,
+                    0,
+                );
             }
             let is_idle =
                 !produced && super::is_paced_capture_idle(now_us, last_active_frame_us, active_fps);
