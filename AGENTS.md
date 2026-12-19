@@ -2,6 +2,7 @@
 
 ## Shared Working Tree & Orientation
 - Run `git rev-parse --show-toplevel && git status -sb` before editing. Stage ONLY explicit paths you touched; never run `git add -A`, `git stash`, or revert another agent's dirty files.
+- Note: `fairly-certain/plugged-in` is a symlink to `~/plugged-in`, so opening it directly misses the workspace `AGENTS.md`. For suite routing, remote builds (`SOMEWHERE_CONTEXT=default sw compute brief` / `sw provider list`), and workspace health checks, see `~/Development/fairly-certain/AGENTS.md` (and `~/Development/fairly-certain/fairly-certain-internal/products/plugged-in/docs/LESSONS_AND_INVARIANTS.md`).
 
 ## Clean-Room IP Hygiene (Non-Negotiable)
 - This repository is licensed under **`Apache-2.0`** (see `LICENSE`).

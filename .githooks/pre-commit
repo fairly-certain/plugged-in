@@ -9,16 +9,21 @@ trap 'rm -rf "$tmp"' EXIT
 
 git checkout-index -a -f --prefix="$tmp/"
 
-python3 "$tmp/scripts/check-macos-codesign-contract.py"
-python3 "$tmp/scripts/check-external-types.py"
+for s in check-macos-codesign-contract.py check-external-types.py; do
+  if [ ! -f "$tmp/scripts/$s" ]; then
+    echo "pre-commit: required check script missing from staged index: scripts/$s" >&2
+    exit 1
+  fi
+  python3 "$tmp/scripts/$s"
+done
 
 failed=0
 while IFS= read -r -d '' f; do
-  if ! git show ":$f" | rustfmt --edition 2024 --check; then
+  if ! rustfmt --edition 2024 --check "$tmp/$f"; then
     echo "rustfmt check failed for staged file: $f" >&2
     failed=1
   fi
-done < <(git diff --cached -z --name-only --diff-filter=ACM -- '*.rs')
+done < <(git diff --cached -z --name-only --diff-filter=ACMR -- '*.rs')
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
