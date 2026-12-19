@@ -63,6 +63,16 @@ impl PixelFormat {
     }
 }
 
+impl From<plugged_in_protocol::NegotiatedChroma> for PixelFormat {
+    #[inline]
+    fn from(chroma: plugged_in_protocol::NegotiatedChroma) -> Self {
+        match chroma {
+            plugged_in_protocol::NegotiatedChroma::Nv12 => Self::Nv12,
+            plugged_in_protocol::NegotiatedChroma::P444_8 => Self::P444_8,
+        }
+    }
+}
+
 /// YUV-to-RGB color matrix & range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -74,7 +84,7 @@ pub enum ColorMatrix {
     Bt709Video = 2,
 }
 
-/// Owned CPU biplanar YUV frame buffer (supports both 8-bit 4:2:0 `Nv12` and 10-bit 4:2:2 `P422_10`).
+/// Owned CPU biplanar YUV frame buffer (`Nv12`, `P422_10`, or `P444_8`).
 #[derive(Clone, Debug)]
 pub struct Nv12Buffer {
     pub width: u32,
@@ -93,7 +103,8 @@ impl Nv12Buffer {
         Self::with_format(width, height, PixelFormat::Nv12, matrix)
     }
 
-    /// Allocate a biplanar buffer for either `Nv12` (8-bit 4:2:0) or `P422_10` (10-bit 4:2:2).
+    /// Allocate a biplanar buffer for `Nv12` (8-bit 4:2:0), `P422_10` (10-bit 4:2:2), or
+    /// `P444_8` (8-bit 4:4:4).
     pub fn with_format(
         width: u32,
         height: u32,
@@ -142,7 +153,7 @@ impl Nv12Buffer {
     }
 }
 
-/// Borrowed view of a biplanar YUV frame's Y and interleaved UV planes (`Nv12` or `P422_10`).
+/// Borrowed view of a biplanar YUV frame's Y and interleaved UV planes (`Nv12`, `P422_10`, or `P444_8`).
 #[derive(Clone, Copy, Debug)]
 pub struct Nv12PlanesRef<'a> {
     pub width: u32,
@@ -212,11 +223,16 @@ pub struct VideoFrame {
 impl VideoFrame {
     /// Execute a closure with read-only access to the biplanar Y/UV planes (locks the
     /// `CVPixelBuffer` only for the duration of the closure on macOS).
-    pub fn with_nv12_planes<R>(&self, f: impl FnOnce(Nv12PlanesRef<'_>) -> R) -> Result<R, MediaError> {
+    pub fn with_nv12_planes<R>(
+        &self,
+        f: impl FnOnce(Nv12PlanesRef<'_>) -> R,
+    ) -> Result<R, MediaError> {
         match &self.backing {
             FrameBacking::CpuNv12(buf) => Ok(f(buf.planes())),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            FrameBacking::MacPixelBuffer(pb) => pb.with_nv12_read(self.pixel_format, self.matrix, f),
+            FrameBacking::MacPixelBuffer(pb) => {
+                pb.with_nv12_read(self.pixel_format, self.matrix, f)
+            }
             #[cfg(target_os = "linux")]
             FrameBacking::LinuxDmabuf(_) => Err(MediaError::Unavailable(
                 "LinuxDmabuf is GPU-resident; import via Vulkan DMA-BUF".into(),
@@ -401,28 +417,28 @@ impl EncodedFrame {
         has_ext_meta: bool,
         wire: &[u8],
     ) -> Result<Self, MediaError> {
-        let (capture_seq, source_pts_us, last_injected_input_seq, send_ts_us, rest) = if has_ext_meta
-        {
-            if wire.len() < EXT_META_WIRE_LEN {
-                return Err(MediaError::InvalidBitstream(
-                    "truncated extended frame metadata header".into(),
-                ));
-            }
-            let capture_seq = u64::from_le_bytes(wire[0..8].try_into().unwrap_or([0; 8]));
-            let source_pts_us = u64::from_le_bytes(wire[8..16].try_into().unwrap_or([0; 8]));
-            let last_injected_input_seq =
-                u64::from_le_bytes(wire[16..24].try_into().unwrap_or([0; 8]));
-            let send_ts_us = u64::from_le_bytes(wire[24..32].try_into().unwrap_or([0; 8]));
-            (
-                capture_seq,
-                source_pts_us,
-                last_injected_input_seq,
-                send_ts_us,
-                &wire[EXT_META_WIRE_LEN..],
-            )
-        } else {
-            (0, 0, 0, 0, wire)
-        };
+        let (capture_seq, source_pts_us, last_injected_input_seq, send_ts_us, rest) =
+            if has_ext_meta {
+                if wire.len() < EXT_META_WIRE_LEN {
+                    return Err(MediaError::InvalidBitstream(
+                        "truncated extended frame metadata header".into(),
+                    ));
+                }
+                let capture_seq = u64::from_le_bytes(wire[0..8].try_into().unwrap_or([0; 8]));
+                let source_pts_us = u64::from_le_bytes(wire[8..16].try_into().unwrap_or([0; 8]));
+                let last_injected_input_seq =
+                    u64::from_le_bytes(wire[16..24].try_into().unwrap_or([0; 8]));
+                let send_ts_us = u64::from_le_bytes(wire[24..32].try_into().unwrap_or([0; 8]));
+                (
+                    capture_seq,
+                    source_pts_us,
+                    last_injected_input_seq,
+                    send_ts_us,
+                    &wire[EXT_META_WIRE_LEN..],
+                )
+            } else {
+                (0, 0, 0, 0, wire)
+            };
 
         let (param_sets, payload_offset) = if has_param_sets {
             let (ps, consumed) = HevcParamSets::decode(rest).ok_or_else(|| {
@@ -730,5 +746,28 @@ mod tests {
             parsed.hvcc_payload,
             vec![0, 0, 0, 5, 0x02, 0x01, 0x11, 0x22, 0x33]
         );
+    }
+
+    #[test]
+    fn p444_8_geometry_and_negotiated_chroma_mapping() {
+        assert_eq!(
+            PixelFormat::from(plugged_in_protocol::NegotiatedChroma::Nv12),
+            PixelFormat::Nv12
+        );
+        assert_eq!(
+            PixelFormat::from(plugged_in_protocol::NegotiatedChroma::P444_8),
+            PixelFormat::P444_8
+        );
+
+        let buf = Nv12Buffer::with_format(16, 10, PixelFormat::P444_8, ColorMatrix::Bt709Full);
+        assert_eq!(buf.pixel_format, PixelFormat::P444_8);
+        assert_eq!(buf.pixel_format.chroma_width_div(), 1);
+        assert_eq!(buf.pixel_format.chroma_height_div(), 1);
+        assert_eq!(buf.pixel_format.bytes_per_component(), 1);
+        assert_eq!(buf.y_stride, 16);
+        assert_eq!(buf.uv_stride, 32);
+        assert_eq!(buf.y_plane.len(), 16 * 10);
+        assert_eq!(buf.uv_plane.len(), 32 * 10);
+        assert!(buf.uv_plane.iter().all(|&b| b == 128));
     }
 }

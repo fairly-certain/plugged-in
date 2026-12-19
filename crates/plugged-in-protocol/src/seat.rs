@@ -22,6 +22,72 @@ pub const SEAT_PROTOCOL_VERSION: u32 = 2;
 /// Minimum wire version accepted for rolling KVM (`SeatOffer`/`SeatAnswer`) and `SeatDescriptor` interop.
 pub const SEAT_KVM_MIN_PROTOCOL_VERSION: u32 = 1;
 
+/// Backwards-compatible video chroma capability flags exchanged in JSON signaling.
+///
+/// Legacy peers omit these fields (deserializing as `false` / 4:2:0-only `Nv12`), and
+/// 4:2:0-only platforms (e.g. Linux/AMD VA-API) keep them `false` so JSON output omits
+/// them completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VideoChromaCapabilities {
+    /// Peer supports 8-bit 4:4:4 HEVC (`'444f'` / `HEVC_Main444_AutoLevel`, e.g. Apple Silicon).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hevc_444_8: bool,
+}
+
+impl VideoChromaCapabilities {
+    /// Capabilities for a 4:2:0-only peer (Linux/AMD VA-API, Intel macOS, legacy peers).
+    #[must_use]
+    pub const fn nv12_only() -> Self {
+        Self { hevc_444_8: false }
+    }
+
+    /// Capabilities for an Apple Silicon peer supporting hardware HEVC 4:4:4 8-bit (`'444f'`).
+    #[must_use]
+    pub const fn apple_hevc_444_8() -> Self {
+        Self { hevc_444_8: true }
+    }
+
+    /// Returns `true` when no optional high-chroma capabilities are set.
+    #[must_use]
+    pub const fn is_nv12_only(self) -> bool {
+        !self.hevc_444_8
+    }
+}
+
+/// Negotiated HEVC chroma layout selected from host and viewer capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NegotiatedChroma {
+    /// 8-bit 4:2:0 (`NV12`) — universal baseline and fallback.
+    #[default]
+    Nv12,
+    /// 8-bit 4:4:4 (`'444f'`) — Apple-to-Apple hardware path.
+    P444_8,
+}
+
+/// Select the highest chroma format mutually supported by both host and viewer when
+/// high-chroma streaming is explicitly opted in (`prefer_hevc_444_8`).
+///
+/// Always falls back to [`NegotiatedChroma::Nv12`] when either peer is legacy (`None` /
+/// `false`), Linux/AMD 4:2:0-only, or has not opted in.
+#[must_use]
+pub const fn negotiate_video_chroma(
+    host: Option<VideoChromaCapabilities>,
+    viewer: Option<VideoChromaCapabilities>,
+    prefer_hevc_444_8: bool,
+) -> NegotiatedChroma {
+    if prefer_hevc_444_8
+        && let Some(h) = host
+        && let Some(v) = viewer
+        && h.hevc_444_8
+        && v.hevc_444_8
+    {
+        NegotiatedChroma::P444_8
+    } else {
+        NegotiatedChroma::Nv12
+    }
+}
+
 /// Exact ASCII hex length of a 16-byte CSPRNG `session_binding_token`.
 pub const SESSION_BINDING_TOKEN_HEX_LEN: usize = 32;
 
@@ -1158,5 +1224,81 @@ mod tests {
         let back_120: ScreenShareOffer =
             serde_json::from_value(val_120).expect("deserialize 120 fps offer");
         assert_eq!(back_120.max_fps, Some(120));
+    }
+
+    #[test]
+    fn video_chroma_capabilities_are_n_minus_1_and_n_plus_1_compatible() {
+        // Legacy peer omits all chroma fields -> defaults to NV12-only.
+        let legacy: VideoChromaCapabilities =
+            serde_json::from_value(serde_json::json!({})).expect("legacy empty object");
+        assert_eq!(legacy, VideoChromaCapabilities::nv12_only());
+        assert!(legacy.is_nv12_only());
+
+        // NV12-only serialization omits `hevc_444_8` completely (identical to N-1 wire).
+        let nv12_json = serde_json::to_value(VideoChromaCapabilities::nv12_only())
+            .expect("serialize nv12-only capabilities");
+        assert_eq!(nv12_json, serde_json::json!({}));
+
+        // Apple Silicon advertises `hevc_444_8: true`.
+        let apple = VideoChromaCapabilities::apple_hevc_444_8();
+        assert!(!apple.is_nv12_only());
+        let apple_json = serde_json::to_value(apple).expect("serialize apple capabilities");
+        assert_eq!(apple_json, serde_json::json!({ "hevc_444_8": true }));
+        let roundtrip: VideoChromaCapabilities =
+            serde_json::from_value(apple_json).expect("deserialize apple capabilities");
+        assert_eq!(roundtrip, apple);
+
+        // N+1 peer carrying unknown future chroma flags still parses cleanly.
+        let future: VideoChromaCapabilities = serde_json::from_value(serde_json::json!({
+            "hevc_444_8": true,
+            "hevc_444_10": true
+        }))
+        .expect("future fields ignored");
+        assert_eq!(future, apple);
+    }
+
+    #[test]
+    fn negotiate_video_chroma_matrix() {
+        let apple = Some(VideoChromaCapabilities::apple_hevc_444_8());
+        let linux = Some(VideoChromaCapabilities::nv12_only());
+        let legacy = None;
+
+        // Apple <-> Apple: negotiates P444_8 only when opted in.
+        assert_eq!(
+            negotiate_video_chroma(apple, apple, true),
+            NegotiatedChroma::P444_8
+        );
+        assert_eq!(
+            negotiate_video_chroma(apple, apple, false),
+            NegotiatedChroma::Nv12
+        );
+
+        // Apple <-> Linux and Linux <-> Linux always fall back to NV12.
+        assert_eq!(
+            negotiate_video_chroma(apple, linux, true),
+            NegotiatedChroma::Nv12
+        );
+        assert_eq!(
+            negotiate_video_chroma(linux, apple, true),
+            NegotiatedChroma::Nv12
+        );
+        assert_eq!(
+            negotiate_video_chroma(linux, linux, true),
+            NegotiatedChroma::Nv12
+        );
+
+        // New <-> legacy peers always fall back to NV12.
+        assert_eq!(
+            negotiate_video_chroma(apple, legacy, true),
+            NegotiatedChroma::Nv12
+        );
+        assert_eq!(
+            negotiate_video_chroma(legacy, apple, true),
+            NegotiatedChroma::Nv12
+        );
+        assert_eq!(
+            negotiate_video_chroma(legacy, legacy, true),
+            NegotiatedChroma::Nv12
+        );
     }
 }

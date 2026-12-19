@@ -10,9 +10,9 @@ pub use crate::apple::{
 };
 pub use capture::{
     CapturedMacFrame, MacCaptureConfig, MacCaptureStats, MacScreenCapturer, MacVirtualDisplay,
-    ScFrameStatus, VirtualDisplayConfig, extract_sc_pixel_buffer, has_screen_capture_permission,
-    inspect_sc_display_time_us, inspect_sc_frame_status, online_display_ids,
-    preflight_screen_capture,
+    ScFrameStatus, VirtualDisplayConfig, VirtualDisplayUpdate, extract_sc_pixel_buffer,
+    has_screen_capture_permission, inspect_sc_display_time_us, inspect_sc_frame_status,
+    online_display_ids, preflight_screen_capture,
 };
 pub use codec::MacHevcEncoder;
 /// Canonical reference-counted latency-critical guard (one OS `NSProcessInfo` activity for the

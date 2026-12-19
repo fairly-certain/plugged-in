@@ -43,8 +43,9 @@ use plugged_in_protocol::{
     SeatResponse, SeatRole, ViewerSessionGrant, is_valid_session_binding_token,
 };
 use plugged_in_protocol::{
-    CarrierTier, IrohSessionEndpoints, RelayDescriptor, RelayFallbackPolicy, SourceMode,
-    SourceResolution, resolve_source_mode,
+    CarrierTier, IrohSessionEndpoints, NegotiatedChroma, RelayDescriptor, RelayFallbackPolicy,
+    SourceMode, SourceResolution, VideoChromaCapabilities, negotiate_video_chroma,
+    resolve_source_mode,
 };
 use plugged_in_session::iroh_wan::{
     IrohDualRig, IrohDualRigConfig, IrohEndpointId, IrohRelayAuthToken, IrohRelayConfig,
@@ -52,9 +53,8 @@ use plugged_in_session::iroh_wan::{
 };
 use plugged_in_session::{
     BindLegRole, HostSourceMode, PinnedHostConfig, PinnedHostStats, PinnedViewerTransport,
-    ReceiverVideoCapability,
-    PrestartedMonitorCapture, SingleUseBindSlot, VtDataRateLimitsMode, accept_pinned_leg,
-    dial_pinned_leg_with_scope_ids, generate_session_binding_token,
+    PrestartedMonitorCapture, ReceiverVideoCapability, SingleUseBindSlot, VtDataRateLimitsMode,
+    accept_pinned_leg, dial_pinned_leg_with_scope_ids, generate_session_binding_token,
 };
 use plugged_in_session::{
     LegPair, RelayClampGovernor, SessionFlightRecorder, StressController, WaterfallSnapshot,
@@ -4332,7 +4332,13 @@ impl SeatService {
         recovery.enabled = true;
         let task_provider = Arc::clone(&provider);
         let sup_task = Arc::clone(&supervisor);
-        let offer_video_capability = resolve_offer_video_capability(offer.max_fps);
+        let (offer_video_capability, _negotiated_chroma) =
+            resolve_offer_video_capability_with_chroma(
+                offer.max_fps,
+                Some(local_chroma_capabilities()),
+                None,
+                false,
+            );
         let task = tokio::spawn(async move {
             let legs = legs_task;
             // A stop can win the race to this task's first poll: start no capture then.
@@ -5655,6 +5661,19 @@ fn validate_screen_offer(offer: &ScreenShareOffer) -> Result<ValidatedScreenOffe
     })
 }
 
+/// Hardware HEVC chroma capabilities advertised by this host platform.
+///
+/// Apple Silicon (`macOS` + `aarch64`) supports hardware `HEVC_Main444_AutoLevel` (`'444f'`);
+/// Linux/AMD VA-API and Intel Macs advertise NV12 (4:2:0) only.
+#[must_use]
+pub const fn local_chroma_capabilities() -> VideoChromaCapabilities {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        VideoChromaCapabilities::apple_hevc_444_8()
+    } else {
+        VideoChromaCapabilities::nv12_only()
+    }
+}
+
 /// Map an optional `ScreenShareOffer::max_fps` into an explicit [`ReceiverVideoCapability`].
 ///
 /// `None` stays `None` so legacy/unknown viewers keep the host's conservative 60 fps fallback.
@@ -5671,6 +5690,22 @@ fn resolve_offer_video_capability(max_fps: Option<u32>) -> Option<ReceiverVideoC
             ..base
         }
     })
+}
+
+/// Resolve both frame-rate video capability and negotiated HEVC chroma format.
+///
+/// Always negotiates [`NegotiatedChroma::Nv12`] when either peer is legacy (`None`),
+/// 4:2:0-only (Linux/AMD/Intel macOS), or has not opted into 4:4:4 (`prefer_hevc_444_8 == false`).
+#[must_use]
+pub fn resolve_offer_video_capability_with_chroma(
+    max_fps: Option<u32>,
+    host_chroma: Option<VideoChromaCapabilities>,
+    viewer_chroma: Option<VideoChromaCapabilities>,
+    prefer_hevc_444_8: bool,
+) -> (Option<ReceiverVideoCapability>, NegotiatedChroma) {
+    let cap = resolve_offer_video_capability(max_fps);
+    let chroma = negotiate_video_chroma(host_chroma, viewer_chroma, prefer_hevc_444_8);
+    (cap, chroma)
 }
 
 /// Validate a `(control, media)` candidate pair: disjoint `SocketAddr`s and at least one
@@ -6229,7 +6264,10 @@ mod tests {
             }
             frame
                 .with_nv12_planes(|p| {
-                    let wide = format!("{:?}", p.pixel_format) == "P422_10";
+                    // Use sample byte width so 8-bit formats (`Nv12` and `P444_8`) read 1-byte
+                    // luma while 10-bit-in-16-bit (`P422_10`) reads 16-bit luma without stringifying
+                    // `Debug` output.
+                    let wide = p.pixel_format.bytes_per_component() == 2;
                     inspect_luma(p.y_plane, p.y_stride, p.width, p.height, wide)
                 })
                 .map_err(|e| e.to_string())
@@ -12054,7 +12092,8 @@ mod tests {
             resolve_offer_video_capability(Some(120)),
             Some(ReceiverVideoCapability::hevc_4k120())
         );
-        let preserved_low = resolve_offer_video_capability(Some(15)).expect("low ceiling preserved");
+        let preserved_low =
+            resolve_offer_video_capability(Some(15)).expect("low ceiling preserved");
         assert_eq!(preserved_low.max_fps, 15);
         let clamped_high = resolve_offer_video_capability(Some(240)).expect("high clamp");
         assert_eq!(clamped_high.max_fps, 120);
@@ -12120,5 +12159,98 @@ mod tests {
             validate_screen_offer(&offer),
             Err(("invalid_offer", _))
         ));
+    }
+
+    #[test]
+    fn chroma_capability_negotiation_matrix_and_platform_default() {
+        let apple = Some(VideoChromaCapabilities::apple_hevc_444_8());
+        let linux = Some(VideoChromaCapabilities::nv12_only());
+        let legacy = None;
+
+        // Apple <-> Apple negotiates P444_8 only when opted in, preserving max_fps capability.
+        let (cap, chroma) =
+            resolve_offer_video_capability_with_chroma(Some(120), apple, apple, true);
+        assert_eq!(cap, Some(ReceiverVideoCapability::hevc_4k120()));
+        assert_eq!(chroma, NegotiatedChroma::P444_8);
+
+        let (cap, chroma) =
+            resolve_offer_video_capability_with_chroma(Some(120), apple, apple, false);
+        assert_eq!(cap, Some(ReceiverVideoCapability::hevc_4k120()));
+        assert_eq!(chroma, NegotiatedChroma::Nv12);
+
+        // Legacy max_fps=None fallback is preserved even when P444_8 is negotiated.
+        let (cap, chroma) = resolve_offer_video_capability_with_chroma(None, apple, apple, true);
+        assert_eq!(cap, None);
+        assert_eq!(chroma, NegotiatedChroma::P444_8);
+
+        // Cross-platform and legacy peer pairs ALWAYS fall back to NV12.
+        for (host, viewer) in [
+            (apple, linux),
+            (linux, apple),
+            (linux, linux),
+            (apple, legacy),
+            (legacy, apple),
+            (legacy, legacy),
+        ] {
+            let (_cap, chroma) =
+                resolve_offer_video_capability_with_chroma(Some(60), host, viewer, true);
+            assert_eq!(
+                chroma,
+                NegotiatedChroma::Nv12,
+                "expected NV12 for host={host:?}, viewer={viewer:?}"
+            );
+        }
+
+        // Local platform capability matches hardware HEVC 4:4:4 availability.
+        let expected_local = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            VideoChromaCapabilities::apple_hevc_444_8()
+        } else {
+            VideoChromaCapabilities::nv12_only()
+        };
+        assert_eq!(local_chroma_capabilities(), expected_local);
+    }
+
+    #[test]
+    fn pixel_sink_inspect_luma_handles_8bit_and_10bit_formats() {
+        let width = 200u32;
+        let height = 100u32;
+        let frame_id = 0x5A3Cu32;
+        let cell_w = width / 20;
+
+        let cell_on = |c: u32| match c {
+            0 | 18 => true,
+            1 | 19 => false,
+            _ => (frame_id & (1 << (c - 2))) != 0,
+        };
+
+        // 8-bit luma layout shared by both Nv12 and P444_8 (`bytes_per_component() == 1`, wide=false).
+        let mut y_8 = vec![16u8; (width * height) as usize];
+        for y in 0..48u32 {
+            for c in 0..20u32 {
+                let v = if cell_on(c) { 240u8 } else { 16u8 };
+                for x in (c * cell_w)..((c + 1) * cell_w) {
+                    y_8[(y * width + x) as usize] = v;
+                }
+            }
+        }
+        let (barcode_8, _) = inspect_luma(&y_8, width as usize, width, height, false);
+        assert_eq!(barcode_8, Some(frame_id));
+
+        // 10-bit-in-16-bit luma layout for P422_10 (`bytes_per_component() == 2`, wide=true).
+        let stride_16 = width as usize * 2;
+        let mut y_16 = vec![0u8; stride_16 * height as usize];
+        for y in 0..48u32 {
+            for c in 0..20u32 {
+                let v: u16 = if cell_on(c) { 0xF000 } else { 0x1000 };
+                let [lo, hi] = v.to_le_bytes();
+                for x in (c * cell_w)..((c + 1) * cell_w) {
+                    let off = y as usize * stride_16 + x as usize * 2;
+                    y_16[off] = lo;
+                    y_16[off + 1] = hi;
+                }
+            }
+        }
+        let (barcode_16, _) = inspect_luma(&y_16, stride_16, width, height, true);
+        assert_eq!(barcode_16, Some(frame_id));
     }
 }

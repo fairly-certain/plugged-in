@@ -116,6 +116,31 @@ impl Default for VirtualDisplayConfig {
 pub const DEFAULT_VIRTUAL_DISPLAY_MAX_WIDTH: u32 = 6016;
 pub const DEFAULT_VIRTUAL_DISPLAY_MAX_HEIGHT: u32 = 3384;
 
+type DisplayCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Outcome of [`MacVirtualDisplay::reconfigure_in_place_or_recreate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirtualDisplayUpdate {
+    /// Existing display stayed attached with the same `CGDirectDisplayID` via `apply_settings`.
+    ReusedInPlace { display_id: u32 },
+    /// A new virtual display was created (slot was empty, terminated, or `apply_settings` failed).
+    Recreated { display_id: u32 },
+}
+
+impl VirtualDisplayUpdate {
+    /// Returns the active `CGDirectDisplayID`.
+    pub const fn display_id(self) -> u32 {
+        match self {
+            Self::ReusedInPlace { display_id } | Self::Recreated { display_id } => display_id,
+        }
+    }
+
+    /// Returns `true` when the display ID stayed anchored in place without recreation.
+    pub const fn reused_in_place(self) -> bool {
+        matches!(self, Self::ReusedInPlace { .. })
+    }
+}
+
 /// RAII owner of a native macOS `CGVirtualDisplay` (headless Sidecar-style display).
 ///
 /// Releasing `MacVirtualDisplay` cleanly detaches and removes the virtual monitor from macOS.
@@ -130,6 +155,7 @@ pub struct MacVirtualDisplay {
     refresh_hz: f64,
     hi_dpi: bool,
     terminated: Arc<AtomicBool>,
+    on_terminated: Arc<Mutex<Option<DisplayCallback>>>,
 }
 
 // SAFETY: `CGVirtualDisplay` and its serial `dispatch_queue_t` are owned exclusively by
@@ -173,6 +199,8 @@ impl MacVirtualDisplay {
         let max_height = cfg.height.max(DEFAULT_VIRTUAL_DISPLAY_MAX_HEIGHT);
         let terminated = Arc::new(AtomicBool::new(false));
         let terminated_cb = Arc::clone(&terminated);
+        let on_terminated: Arc<Mutex<Option<DisplayCallback>>> = Arc::new(Mutex::new(None));
+        let on_terminated_cb = Arc::clone(&on_terminated);
 
         // SAFETY: Official Apple CoreGraphics `CGVirtualDisplay*` Objective-C classes and selectors
         // verified on macOS 14–27; every intermediate `alloc`/`init` object is released cleanly.
@@ -223,6 +251,13 @@ impl MacVirtualDisplay {
             );
             let term_block = RcBlock::new(move |_display: *mut c_void, _error: *mut c_void| {
                 terminated_cb.store(true, Ordering::Release);
+                let cb = on_terminated_cb
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                if let Some(cb) = cb {
+                    cb();
+                }
             });
 
             let desc = msg_0(msg_0(cls_desc, sel_alloc), sel_init);
@@ -319,10 +354,56 @@ impl MacVirtualDisplay {
                 refresh_hz: cfg.refresh_hz,
                 hi_dpi: cfg.hi_dpi,
                 terminated,
+                on_terminated,
             };
             this.apply_settings(cfg.width, cfg.height, cfg.refresh_hz, cfg.hi_dpi)?;
             Ok(this)
         }
+    }
+
+    /// Resize or change refresh/HiDPI settings in place on `slot` via [`Self::apply_settings`],
+    /// keeping macOS windows anchored on the same `CGDirectDisplayID`.
+    ///
+    /// Recreates the virtual display only when `slot` is empty, [`Self::is_terminated`] is true,
+    /// or `apply_settings` fails on a live display (for example exceeding its backing ceiling).
+    /// Invalid dimensions or refresh rates are rejected without tearing down a healthy display.
+    pub fn reconfigure_in_place_or_recreate(
+        slot: &mut Option<Self>,
+        cfg: VirtualDisplayConfig,
+    ) -> Result<VirtualDisplayUpdate, MediaError> {
+        if cfg.width == 0
+            || cfg.height == 0
+            || !cfg.width.is_multiple_of(2)
+            || !cfg.height.is_multiple_of(2)
+        {
+            return Err(MediaError::InvalidDimensions {
+                width: cfg.width,
+                height: cfg.height,
+            });
+        }
+        if !cfg.refresh_hz.is_finite() || !(1.0..=240.0).contains(&cfg.refresh_hz) {
+            return Err(MediaError::Unavailable(format!(
+                "invalid virtual display refresh rate: {}",
+                cfg.refresh_hz
+            )));
+        }
+
+        if let Some(existing) = slot.as_mut()
+            && !existing.is_terminated()
+            && existing
+                .apply_settings(cfg.width, cfg.height, cfg.refresh_hz, cfg.hi_dpi)
+                .is_ok()
+        {
+            return Ok(VirtualDisplayUpdate::ReusedInPlace {
+                display_id: existing.display_id(),
+            });
+        }
+
+        *slot = None;
+        let created = Self::new(cfg)?;
+        let display_id = created.display_id();
+        *slot = Some(created);
+        Ok(VirtualDisplayUpdate::Recreated { display_id })
     }
 
     /// Dynamically update resolution, refresh rate, and HiDPI mode in place via
@@ -334,6 +415,11 @@ impl MacVirtualDisplay {
         refresh_hz: f64,
         hi_dpi: bool,
     ) -> Result<(), MediaError> {
+        if self.is_terminated() {
+            return Err(MediaError::Unavailable(
+                "CGVirtualDisplay was terminated by WindowServer".into(),
+            ));
+        }
         if width == 0
             || height == 0
             || !width.is_multiple_of(2)
@@ -469,6 +555,24 @@ impl MacVirtualDisplay {
     /// Returns `true` if WindowServer terminated this virtual display asynchronously.
     pub fn is_terminated(&self) -> bool {
         self.terminated.load(Ordering::Acquire)
+    }
+
+    /// Shared termination flag set asynchronously when WindowServer terminates this display.
+    pub fn termination_signal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.terminated)
+    }
+
+    /// Register a one-shot callback invoked if WindowServer terminates this virtual display.
+    /// Fires immediately if the display is already terminated.
+    pub fn set_termination_callback(&self, cb: Option<DisplayCallback>) {
+        if let Ok(mut guard) = self.on_terminated.lock() {
+            *guard = cb;
+        }
+        if self.is_terminated()
+            && let Some(cb) = self.on_terminated.lock().ok().and_then(|mut g| g.take())
+        {
+            cb();
+        }
     }
 }
 
@@ -809,10 +913,41 @@ struct ScStreamSharedState {
     notify_cv: Condvar,
     stop_error: Mutex<Option<MediaError>>,
     stop_reason_ready: Condvar,
-    on_frame: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    virtual_display_terminated: Mutex<Option<Arc<AtomicBool>>>,
+    on_frame: Mutex<Option<DisplayCallback>>,
 }
 
 impl ScStreamSharedState {
+    fn is_virtual_display_terminated(&self) -> bool {
+        self.virtual_display_terminated
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|flag| flag.load(Ordering::Acquire)))
+            .unwrap_or(false)
+    }
+
+    fn sync_virtual_display_termination(&self) {
+        if !self.is_virtual_display_terminated() {
+            return;
+        }
+        let mut slot = self
+            .stop_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let set_reason = slot.is_none();
+        if set_reason {
+            *slot = Some(MediaError::Unavailable(
+                "CGVirtualDisplay was terminated by WindowServer".into(),
+            ));
+        }
+        let was_stopped = self.stopped.swap(true, Ordering::AcqRel);
+        drop(slot);
+        if set_reason || !was_stopped {
+            self.stop_reason_ready.notify_all();
+            self.notify_cv.notify_all();
+        }
+    }
+
     fn stop(&self, cause: MediaError) {
         let mut slot = self
             .stop_error
@@ -826,7 +961,7 @@ impl ScStreamSharedState {
         self.notify_cv.notify_all();
     }
 
-    fn new(on_frame: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+    fn new(on_frame: Option<DisplayCallback>) -> Self {
         Self {
             stopping: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -839,6 +974,7 @@ impl ScStreamSharedState {
             notify_cv: Condvar::new(),
             stop_error: Mutex::new(None),
             stop_reason_ready: Condvar::new(),
+            virtual_display_terminated: Mutex::new(None),
             on_frame: Mutex::new(on_frame),
         }
     }
@@ -1400,8 +1536,30 @@ impl MacScreenCapturer {
         }
     }
 
+    /// Link a [`MacVirtualDisplay`] to this capturer's health path so an unexpected
+    /// WindowServer termination wakes [`Self::recv_timeout`] immediately and surfaces via
+    /// [`Self::stop_cause`] as a recoverable `MediaError::Unavailable`.
+    pub fn attach_virtual_display(&self, display: &MacVirtualDisplay) {
+        if let Ok(mut guard) = self.state.virtual_display_terminated.lock() {
+            *guard = Some(display.termination_signal());
+        }
+        let weak_state = Arc::downgrade(&self.state);
+        display.set_termination_callback(Some(Arc::new(move || {
+            if let Some(state) = weak_state.upgrade() {
+                state.stop(MediaError::Unavailable(
+                    "CGVirtualDisplay was terminated by WindowServer".into(),
+                ));
+            }
+        })));
+        self.state.sync_virtual_display_termination();
+    }
+
     /// Take the latest captured zero-copy `IOSurface` frame (non-blocking, latest-wins).
     pub fn try_recv(&self) -> Option<CapturedMacFrame> {
+        self.state.sync_virtual_display_termination();
+        if self.state.is_virtual_display_terminated() {
+            return None;
+        }
         self.state.latest.lock().ok()?.take()
     }
 
@@ -1410,6 +1568,10 @@ impl MacScreenCapturer {
         let deadline = Instant::now() + timeout;
         let mut guard = self.state.latest.lock().ok()?;
         loop {
+            self.state.sync_virtual_display_termination();
+            if self.state.is_virtual_display_terminated() {
+                return None;
+            }
             if let Some(frame) = guard.take() {
                 return Some(frame);
             }
@@ -1420,6 +1582,10 @@ impl MacScreenCapturer {
             let (next_guard, res) = self.state.notify_cv.wait_timeout(guard, rem).ok()?;
             guard = next_guard;
             if res.timed_out() {
+                self.state.sync_virtual_display_termination();
+                if self.state.is_virtual_display_terminated() {
+                    return None;
+                }
                 return guard.take();
             }
         }
@@ -1436,7 +1602,8 @@ impl MacScreenCapturer {
             frames_captured: self.state.frames_captured.load(Ordering::Relaxed),
             idle_frames_skipped: self.state.idle_frames_skipped.load(Ordering::Relaxed),
             frames_overwritten: self.state.frames_overwritten.load(Ordering::Relaxed),
-            stopped: self.state.stopped.load(Ordering::Acquire),
+            stopped: self.state.stopped.load(Ordering::Acquire)
+                || self.state.is_virtual_display_terminated(),
         }
     }
 
@@ -1457,6 +1624,7 @@ impl MacScreenCapturer {
 
     /// Check before consuming a queued frame, including a cached idle refresh.
     pub fn stop_cause(&self) -> Option<MediaError> {
+        self.state.sync_virtual_display_termination();
         if !self.state.stopped.load(Ordering::Acquire) {
             return None;
         }
@@ -1570,23 +1738,65 @@ mod tests {
     }
 
     #[test]
+    fn virtual_display_termination_surfaces_as_recoverable_unavailable_error() {
+        let state = ScStreamSharedState::new(None);
+        let terminated = Arc::new(AtomicBool::new(false));
+        *state
+            .virtual_display_terminated
+            .lock()
+            .expect("vdisp term lock") = Some(Arc::clone(&terminated));
+        assert!(!state.is_virtual_display_terminated());
+        state.sync_virtual_display_termination();
+        assert!(!state.stopped.load(Ordering::Acquire));
+
+        terminated.store(true, Ordering::Release);
+        assert!(state.is_virtual_display_terminated());
+        state.sync_virtual_display_termination();
+        assert!(state.stopped.load(Ordering::Acquire));
+        let error = state.stop_error.lock().expect("stop cause");
+        assert!(
+            matches!(error.as_ref(), Some(MediaError::Unavailable(reason)) if reason.contains("terminated"))
+        );
+    }
+
+    #[test]
+    fn virtual_display_termination_does_not_overwrite_permission_denied() {
+        let state = ScStreamSharedState::new(None);
+        let terminated = Arc::new(AtomicBool::new(true));
+        *state
+            .virtual_display_terminated
+            .lock()
+            .expect("vdisp term lock") = Some(terminated);
+        state.stop(crate::decoder::screen_capture_stop(Some(-3817), true));
+        state.sync_virtual_display_termination();
+        let error = state.stop_error.lock().expect("stop cause");
+        assert!(matches!(
+            error.as_ref(),
+            Some(MediaError::PermissionDenied(_))
+        ));
+    }
+
+    #[test]
     fn macos_cg_virtual_display_creates_and_detaches_cleanly() {
         let before = online_display_ids();
-        let vdisp = MacVirtualDisplay::new(VirtualDisplayConfig {
-            width: 1920,
-            height: 1080,
-            refresh_hz: 60.0,
-            hi_dpi: true,
-            name: "Plugged-In Test Virtual Display".into(),
-            serial_num: 0x5049_9999,
-        })
-        .expect("create headless CGVirtualDisplay on macOS");
+        let mut slot = Some(
+            MacVirtualDisplay::new(VirtualDisplayConfig {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60.0,
+                hi_dpi: true,
+                name: "Plugged-In Test Virtual Display".into(),
+                serial_num: 0x5049_9999,
+            })
+            .expect("create headless CGVirtualDisplay on macOS"),
+        );
 
-        let id = vdisp.display_id();
+        let id = slot.as_ref().expect("vdisp").display_id();
         assert_ne!(
             id, 0,
             "virtual display must get a non-zero CGDirectDisplayID"
         );
+        assert!(!slot.as_ref().expect("vdisp").is_terminated());
 
         // Give WindowServer a brief moment to register the newly attached virtual display.
         let mut found = false;
@@ -1601,7 +1811,28 @@ mod tests {
             found,
             "virtual display {id} did not appear in online_display_ids (before={before:?})"
         );
-        drop(vdisp);
+
+        // Live resize keeps the same CGDirectDisplayID in place via apply_settings.
+        let update = MacVirtualDisplay::reconfigure_in_place_or_recreate(
+            &mut slot,
+            VirtualDisplayConfig {
+                width: 2560,
+                height: 1440,
+                refresh_hz: 60.0,
+                hi_dpi: true,
+                name: "Plugged-In Test Virtual Display".into(),
+                serial_num: 0x5049_9999,
+            },
+        )
+        .expect("in-place resize of live CGVirtualDisplay");
+        assert_eq!(
+            update,
+            VirtualDisplayUpdate::ReusedInPlace { display_id: id }
+        );
+        assert!(update.reused_in_place());
+        assert_eq!(update.display_id(), id);
+
+        drop(slot);
     }
 
     #[test]

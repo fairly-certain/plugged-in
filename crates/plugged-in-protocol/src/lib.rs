@@ -33,7 +33,10 @@ pub use identity::{
     ML_DSA_65_ALGORITHM, PEER_TRUST_RECORD_SCHEMA_VERSION, PeerTrustRecord, PeerTrustStore,
     TrustAuthority, is_valid_sha256_hex,
 };
-pub use input::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow, TransitionOrder};
+pub use input::{
+    INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow,
+    TransitionOrder,
+};
 pub use key_state::{
     KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KEY_STATE_SNAPSHOT_WIRE_LEN, KeyStateSnapshot, KeyTransition,
     MAGIC_PIKS, PressedKeys, ReceiverKeyState, ReleaseResult,
@@ -47,11 +50,12 @@ pub use mobile::{
 };
 pub use permissions::{PermissionEntry, PermissionKind, PermissionReport, PermissionStatus};
 pub use seat::{
-    ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, FormFactor, NetworkPath,
-    PinScheme, SEAT_KVM_MIN_PROTOCOL_VERSION, SEAT_PROTOCOL_VERSION, SESSION_BINDING_TOKEN_HEX_LEN,
-    ScreenDialDirection, ScreenPermission, ScreenReplaceAnswer, ScreenShareAnswer,
-    ScreenShareOffer, SeatAnswer, SeatDescriptor, SeatOffer, SeatReadiness, SeatRequest,
-    SeatResponse, SeatRole, SeatSummary, ViewerSessionGrant, is_valid_session_binding_token,
+    ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, FormFactor,
+    NegotiatedChroma, NetworkPath, PinScheme, SEAT_KVM_MIN_PROTOCOL_VERSION, SEAT_PROTOCOL_VERSION,
+    SESSION_BINDING_TOKEN_HEX_LEN, ScreenDialDirection, ScreenPermission, ScreenReplaceAnswer,
+    ScreenShareAnswer, ScreenShareOffer, SeatAnswer, SeatDescriptor, SeatOffer, SeatReadiness,
+    SeatRequest, SeatResponse, SeatRole, SeatSummary, VideoChromaCapabilities, ViewerSessionGrant,
+    is_valid_session_binding_token, negotiate_video_chroma,
 };
 pub use wan::{
     CarrierTier, FORBIDDEN_PUBLIC_RELAY_DOMAINS, IrohEndpointsError, IrohSessionEndpoints,

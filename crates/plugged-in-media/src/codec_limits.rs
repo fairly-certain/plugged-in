@@ -244,6 +244,16 @@ impl ReceiverVideoCapability {
         Self::preset(1920, 1080, 60, CodecLevel::H264(AvcLevel::L4_2))
     }
 
+    /// Return a copy of this capability with `pixel_format` overridden (for example
+    /// [`PixelFormat::P444_8`] after Apple-to-Apple negotiation).
+    #[must_use]
+    pub const fn with_pixel_format(self, pixel_format: PixelFormat) -> Self {
+        Self {
+            pixel_format,
+            ..self
+        }
+    }
+
     const fn preset(max_width: u32, max_height: u32, max_fps: u32, level: CodecLevel) -> Self {
         Self {
             max_width,
@@ -591,7 +601,16 @@ mod tests {
                 PixelFormat::P422_10,
                 ColorMatrix::Bt709Full,
             );
+            let _ = Nv12Buffer::with_format(
+                out.width,
+                out.height,
+                PixelFormat::P444_8,
+                ColorMatrix::Bt709Full,
+            );
         }
+        let p444_cap = ReceiverVideoCapability::hevc_4k120().with_pixel_format(PixelFormat::P444_8);
+        assert_eq!(p444_cap.pixel_format, PixelFormat::P444_8);
+        assert_eq!(p444_cap.max_fps, 120);
     }
 
     #[test]
