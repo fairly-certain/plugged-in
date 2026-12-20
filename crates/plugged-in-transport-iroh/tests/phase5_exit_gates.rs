@@ -89,14 +89,19 @@ impl RelayCanaryServer {
                     let mut buf = vec![0u8; 8192];
                     let mut rolling = Vec::new();
                     loop {
-                        match tokio::time::timeout(Duration::from_millis(200), socket.read(&mut buf))
-                            .await
+                        match tokio::time::timeout(
+                            Duration::from_millis(200),
+                            socket.read(&mut buf),
+                        )
+                        .await
                         {
                             Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
                             Ok(Ok(n)) => {
                                 b_bytes.fetch_add(n as u64, Ordering::Relaxed);
                                 rolling.extend_from_slice(&buf[..n]);
-                                if rolling.windows(VIDEO_SENTINEL.len()).any(|w| w == VIDEO_SENTINEL)
+                                if rolling
+                                    .windows(VIDEO_SENTINEL.len())
+                                    .any(|w| w == VIDEO_SENTINEL)
                                 {
                                     b_video.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -249,7 +254,10 @@ async fn exit_gate_1_wan_dual_vo_vi_direct_session_and_x25519mlkem768() {
         ("mobile VI", &mobile_dual.vi_media),
         ("mac VI", &mac_dual.vi_media),
     ] {
-        assert!(session.is_grant_verified(), "{label} must be grant-verified");
+        assert!(
+            session.is_grant_verified(),
+            "{label} must be grant-verified"
+        );
         assert_eq!(
             session.negotiated_key_exchange_group(),
             Some(rustls::NamedGroup::X25519MLKEM768),
@@ -358,6 +366,20 @@ async fn exit_gate_2_zero_restricted_bytes_on_relay_canary() {
         mac.accept_dual(TEST_TOKEN, None, None, now),
     )
     .expect("connect dual with custom relay");
+    assert!(
+        mac_dual
+            .vi_media
+            .wait_direct_media_lane(Duration::from_secs(3))
+            .await,
+        "mac direct-only media lane must establish before direct media checks"
+    );
+    assert!(
+        mobile_dual
+            .vi_media
+            .wait_direct_media_lane(Duration::from_secs(3))
+            .await,
+        "mobile direct-only media lane must establish before direct media checks"
+    );
 
     // 1) Force direct-path loss / relay-only state while attempting video + restricted clipboard.
     mac_dual.vi_media.set_direct_path_lost(true);
@@ -384,7 +406,10 @@ async fn exit_gate_2_zero_restricted_bytes_on_relay_canary() {
             .expect("media gate must not terminate session");
         assert_eq!(outcome, MediaDatagramOutcome::PausedNoDirectPath);
     }
-    assert_eq!(mac_dual.vi_media.gate_stats().media_paused_no_direct_path, 64);
+    assert_eq!(
+        mac_dual.vi_media.gate_stats().media_paused_no_direct_path,
+        64
+    );
     assert!(!mac_dual.vi_media.is_closed());
 
     // Confirm receiver gets 0 paused video datagrams.
@@ -669,8 +694,18 @@ async fn exit_gate_3_zero_public_n0_egress_and_sovereignty() {
         .expect("bind b");
     assert!(!a.vo_input().is_relay_enabled());
     assert!(!a.vi_media().is_relay_enabled());
-    assert!(a.vo_input().bound_sockets().iter().all(|s| s.ip().is_loopback()));
-    assert!(a.vi_media().bound_sockets().iter().all(|s| s.ip().is_loopback()));
+    assert!(
+        a.vo_input()
+            .bound_sockets()
+            .iter()
+            .all(|s| s.ip().is_loopback())
+    );
+    assert!(
+        a.vi_media()
+            .bound_sockets()
+            .iter()
+            .all(|s| s.ip().is_loopback())
+    );
 
     let now = now_unix_secs();
     let ticket = a.issue_ticket(TEST_TOKEN, now, 60).expect("ticket");
@@ -701,10 +736,9 @@ async fn exit_gate_3_zero_public_n0_egress_and_sovereignty() {
 async fn exit_gate_4_tls12_pre_grant_rejection_and_mobile_rebind_recovery() {
     // 1) Protocol-level TLS 1.2 ClientHello rejection via `build_pq_crypto_provider()` + TLS13.
     let provider = build_pq_crypto_provider();
-    let key_der = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(
-        &aws_lc_rs::rand::SystemRandom::new(),
-    )
-    .expect("ed25519 pkcs8");
+    let key_der =
+        aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new())
+            .expect("ed25519 pkcs8");
     let signing_key = provider
         .key_provider
         .load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(
@@ -733,11 +767,10 @@ async fn exit_gate_4_tls12_pre_grant_rejection_and_mobile_rebind_recovery() {
     // 2) Send raw TLS 1.2 ClientHello UDP datagram directly to a live `IrohEndpoint` and verify
     //    no session is accepted and the endpoint remains healthy.
     let lo: SocketAddr = "127.0.0.1:0".parse().expect("lo");
-    let ep_srv = IrohEndpoint::bind(
-        IrohEndpointConfig::new(SessionRole::Input).with_bind_addrs(vec![lo]),
-    )
-    .await
-    .expect("bind ep_srv");
+    let ep_srv =
+        IrohEndpoint::bind(IrohEndpointConfig::new(SessionRole::Input).with_bind_addrs(vec![lo]))
+            .await
+            .expect("bind ep_srv");
     let srv_addr = ep_srv.local_addr().expect("srv_addr");
 
     let rogue_udp = UdpSocket::bind("127.0.0.1:0")
@@ -766,11 +799,10 @@ async fn exit_gate_4_tls12_pre_grant_rejection_and_mobile_rebind_recovery() {
     );
 
     // 3) Pre-grant rejection & wrong-token rejection on a real QUIC connection.
-    let ep_cli = IrohEndpoint::bind(
-        IrohEndpointConfig::new(SessionRole::Input).with_bind_addrs(vec![lo]),
-    )
-    .await
-    .expect("bind ep_cli");
+    let ep_cli =
+        IrohEndpoint::bind(IrohEndpointConfig::new(SessionRole::Input).with_bind_addrs(vec![lo]))
+            .await
+            .expect("bind ep_cli");
     let srv_addrs = [srv_addr];
     let (cli_sess, srv_sess_opt) = tokio::try_join!(
         ep_cli.connect_peer(ep_srv.endpoint_id(), &srv_addrs, None),
@@ -787,11 +819,15 @@ async fn exit_gate_4_tls12_pre_grant_rejection_and_mobile_rebind_recovery() {
         Err(TransportError::Identity(_))
     ));
     assert!(matches!(
-        cli_sess.send_control(&ControlMessage::TelemetryRequest).await,
+        cli_sess
+            .send_control(&ControlMessage::TelemetryRequest)
+            .await,
         Err(TransportError::Identity(_))
     ));
     assert!(matches!(
-        cli_sess.send_clipboard_bulk(1, "text/plain", b"pre-grant").await,
+        cli_sess
+            .send_clipboard_bulk(1, "text/plain", b"pre-grant")
+            .await,
         Err(TransportError::Identity(_))
     ));
     assert_eq!(cli_sess.gate_stats().pre_grant_rejections, 3);
@@ -838,7 +874,10 @@ async fn exit_gate_4_tls12_pre_grant_rejection_and_mobile_rebind_recovery() {
         .await;
     assert_eq!(t_vo_off.action, MobileNetworkAction::SuspendMedia);
     assert_eq!(t_vi_off.action, MobileNetworkAction::SuspendMedia);
-    assert_eq!(mobile_dual.vi_media.network_path(), NetworkPath::Unavailable);
+    assert_eq!(
+        mobile_dual.vi_media.network_path(),
+        NetworkPath::Unavailable
+    );
 
     // While offline, media emission is immediately gated without dropping the session.
     assert_eq!(
@@ -850,10 +889,8 @@ async fn exit_gate_4_tls12_pre_grant_rejection_and_mobile_rebind_recovery() {
     );
 
     // Transition Offline -> Cellular (Android ConnectivityManager onAvailable).
-    let b_cell = bridge.on_android_network_available(
-        MobileNetworkKind::Cellular,
-        Some("rmnet_data0".into()),
-    );
+    let b_cell = bridge
+        .on_android_network_available(MobileNetworkKind::Cellular, Some("rmnet_data0".into()));
     assert_eq!(b_cell.action, MobileNetworkAction::RefreshAndRebind);
     let (t_vo_cell, t_vi_cell) = mobile
         .on_mobile_network_change(MobileNetworkKind::Cellular, Some("rmnet_data0".into()))

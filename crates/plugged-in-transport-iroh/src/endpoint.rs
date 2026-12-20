@@ -8,14 +8,15 @@
 
 use std::collections::HashMap;
 use std::future::{Future, IntoFuture};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{Builder, Incoming, IncomingAddr, PortmapperConfig};
-use iroh::{Endpoint, EndpointAddr, TransportAddr};
+use iroh::endpoint::{Builder, Connection, Incoming, IncomingAddr, PortmapperConfig};
+use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
 use plugged_in_protocol::{
     MobileNetworkAction, MobileNetworkKind, MobileNetworkStateMachine, MobileNetworkTransition,
 };
@@ -25,11 +26,320 @@ use plugged_in_transport::{
 };
 
 use crate::config::{
-    ClipboardRelayPolicy, IrohEndpointConfig, IrohEndpointId, IrohRelayConfig, MediaRelayPolicy,
-    alpn_for_role, validate_sovereign_relay_url,
+    ALPN_VI_DIRECT, ClipboardRelayPolicy, IrohEndpointConfig, IrohEndpointId, IrohRelayConfig,
+    MediaRelayPolicy, alpn_for_role, validate_sovereign_relay_url,
 };
 use crate::crypto::{build_iroh_transport_config, build_pq_crypto_provider};
+use crate::grant::DirectMediaOffer;
 use crate::session::IrohSession;
+
+/// Collect dialable non-wildcard direct UDP candidates for [`DirectMediaOffer`].
+///
+/// Prefers resolved non-unspecified candidates from `endpoint.addr().ip_addrs()`, then falls
+/// back to non-unspecified `bound_sockets()` (and optionally local interface IPs discovered
+/// without transmitting packets for wildcard-bound sockets). Loopback addresses are retained
+/// only when the endpoint was explicitly bound exclusively to loopback.
+fn collect_direct_media_addrs(
+    endpoint_addr_ips: impl IntoIterator<Item = SocketAddr>,
+    bound_sockets: &[SocketAddr],
+    local_interface_ips: impl Fn(bool) -> Vec<IpAddr>,
+) -> Vec<SocketAddr> {
+    let explicit_loopback_only =
+        !bound_sockets.is_empty() && bound_sockets.iter().all(|a| a.ip().is_loopback());
+
+    let mut out = Vec::new();
+    let push_unique = |out: &mut Vec<SocketAddr>, addr: SocketAddr| {
+        if addr.port() == 0 || addr.ip().is_unspecified() {
+            return;
+        }
+        if addr.ip().is_loopback() && !explicit_loopback_only {
+            return;
+        }
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    };
+
+    for addr in endpoint_addr_ips {
+        push_unique(&mut out, addr);
+    }
+
+    if out.is_empty() {
+        for addr in bound_sockets {
+            push_unique(&mut out, *addr);
+        }
+    }
+
+    if out.is_empty() {
+        for addr in bound_sockets {
+            if addr.port() != 0 && addr.ip().is_unspecified() {
+                for ip in local_interface_ips(addr.is_ipv6()) {
+                    push_unique(&mut out, SocketAddr::new(ip, addr.port()));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Zero-packet route-table probe returning the primary local IP for the requested family.
+fn probe_local_interface_ips(ipv6: bool) -> Vec<IpAddr> {
+    let (bind_addr, target_addr) = if ipv6 {
+        (
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            SocketAddr::new(IpAddr::V6("2001:db8::1".parse().expect("doc ipv6")), 9),
+        )
+    } else {
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 9),
+        )
+    };
+    let Ok(sock) = UdpSocket::bind(bind_addr) else {
+        return Vec::new();
+    };
+    if sock.connect(target_addr).is_err() {
+        return Vec::new();
+    }
+    let Ok(local) = sock.local_addr() else {
+        return Vec::new();
+    };
+    let ip = local.ip();
+    if ip.is_unspecified() || ip.is_loopback() {
+        return Vec::new();
+    }
+    vec![ip]
+}
+
+struct DirectMediaHubInner {
+    endpoint: Endpoint,
+    pending_peers: Arc<Mutex<HashMap<IrohEndpointId, tokio::sync::oneshot::Sender<Connection>>>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    accept_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    closed: AtomicBool,
+}
+
+impl Drop for DirectMediaHubInner {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.shutdown_tx.send_replace(true);
+        if let Some(abort) = self
+            .accept_abort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            abort.abort();
+        }
+        self.pending_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let ep = self.endpoint.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                ep.close().await;
+            });
+        }
+    }
+}
+
+/// Sibling `RelayMode::Disabled` endpoint used exclusively for `DirectOnlyPause` media datagrams
+/// on relay-capable `VI` endpoints.
+///
+/// Because this endpoint has zero relay transport attached, datagrams sent over connections
+/// owned by this hub can physically never traverse a relay, eliminating per-datagram
+/// `conn.paths()` lookups in steady state.
+///
+/// Dropping the last handle cancels and aborts the background accept loop and closes the
+/// sibling endpoint so no `Endpoint` clone or UDP socket leaks.
+#[derive(Clone)]
+pub(crate) struct DirectMediaHub {
+    inner: Arc<DirectMediaHubInner>,
+}
+
+impl std::fmt::Debug for DirectMediaHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectMediaHub")
+            .field("endpoint_id", &self.endpoint_id())
+            .finish()
+    }
+}
+
+impl DirectMediaHub {
+    async fn bind(config: IrohEndpointConfig) -> Result<Self, TransportError> {
+        Box::pin(async move {
+            let transport_config =
+                build_iroh_transport_config(config.path_kind, SessionRole::Media);
+            let crypto_provider = build_pq_crypto_provider();
+            let mut builder = Builder::empty()
+                .crypto_provider(crypto_provider)
+                .max_tls_tickets(0)
+                .alpns(vec![ALPN_VI_DIRECT.to_vec()])
+                .transport_config(transport_config)
+                .clear_address_lookup()
+                .portmapper_config(PortmapperConfig::Disabled)
+                .relay_mode(RelayMode::Disabled);
+
+            if !config.bind_addrs.is_empty() {
+                builder = builder.clear_ip_transports();
+                let mut seen_ips = Vec::new();
+                for addr in &config.bind_addrs {
+                    if !seen_ips.contains(&addr.ip()) {
+                        seen_ips.push(addr.ip());
+                        let ephemeral = SocketAddr::new(addr.ip(), 0);
+                        builder = builder.bind_addr(ephemeral).map_err(|e| {
+                            TransportError::Config(format!(
+                                "invalid direct-media bind_addr {ephemeral}: {e}"
+                            ))
+                        })?;
+                    }
+                }
+            }
+
+            let endpoint = builder.bind().await.map_err(|e| {
+                TransportError::Config(format!("failed to bind direct-media iroh endpoint: {e}"))
+            })?;
+            let pending_peers: Arc<
+                Mutex<HashMap<IrohEndpointId, tokio::sync::oneshot::Sender<Connection>>>,
+            > = Arc::new(Mutex::new(HashMap::new()));
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+            let accept_ep = endpoint.clone();
+            let accept_pending = Arc::clone(&pending_peers);
+            let accept_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        incoming_opt = accept_ep.accept() => {
+                            let Some(incoming) = incoming_opt else {
+                                break;
+                            };
+                            let pending = Arc::clone(&accept_pending);
+                            let mut conn_shutdown = shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                let conn = tokio::select! {
+                                    biased;
+                                    changed = conn_shutdown.changed() => {
+                                        let _ = changed;
+                                        return;
+                                    }
+                                    res = incoming => {
+                                        let Ok(conn) = res else {
+                                            return;
+                                        };
+                                        conn
+                                    }
+                                };
+                                let peer_id = IrohEndpointId::from_iroh(conn.remote_id());
+                                let sender = pending
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&peer_id);
+                                if let Some(tx) = sender {
+                                    if tx.send(conn).is_err() {
+                                        // Waiter already cancelled or closed.
+                                    }
+                                } else {
+                                    conn.close(7u32.into(), b"unexpected-direct-media-peer");
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            Ok(Self {
+                inner: Arc::new(DirectMediaHubInner {
+                    endpoint,
+                    pending_peers,
+                    shutdown_tx,
+                    accept_abort: Mutex::new(Some(accept_task.abort_handle())),
+                    closed: AtomicBool::new(false),
+                }),
+            })
+        })
+        .await
+    }
+
+    pub(crate) fn endpoint(&self) -> &Endpoint {
+        &self.inner.endpoint
+    }
+
+    pub(crate) fn endpoint_id(&self) -> IrohEndpointId {
+        IrohEndpointId::from_iroh(self.inner.endpoint.id())
+    }
+
+    pub(crate) fn local_offer(&self) -> Option<DirectMediaOffer> {
+        let endpoint_addr = self.inner.endpoint.addr();
+        let bound = self.inner.endpoint.bound_sockets();
+        let direct_addrs = collect_direct_media_addrs(
+            endpoint_addr.ip_addrs().copied(),
+            &bound,
+            probe_local_interface_ips,
+        );
+        if direct_addrs.is_empty() {
+            return None;
+        }
+        Some(DirectMediaOffer {
+            endpoint_id: self.endpoint_id(),
+            direct_addrs,
+        })
+    }
+
+    pub(crate) fn register_expected_peer(
+        &self,
+        peer_id: IrohEndpointId,
+    ) -> tokio::sync::oneshot::Receiver<Connection> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if !self.inner.closed.load(Ordering::Acquire) {
+            self.inner
+                .pending_peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(peer_id, tx);
+        }
+        rx
+    }
+
+    pub(crate) fn cancel_expected_peer(&self, peer_id: IrohEndpointId) {
+        self.inner
+            .pending_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&peer_id);
+    }
+
+    pub(crate) async fn network_change(&self) {
+        self.inner.endpoint.network_change().await;
+    }
+
+    pub(crate) async fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.shutdown_tx.send_replace(true);
+        if let Some(abort) = self
+            .inner
+            .accept_abort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            abort.abort();
+        }
+        self.inner
+            .pending_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.inner.endpoint.close().await;
+    }
+}
 
 /// Pending incoming `iroh` handshake returned by [`IrohEndpoint::accept_incoming`].
 pub struct IrohIncoming {
@@ -39,6 +349,7 @@ pub struct IrohIncoming {
     relay_configured: bool,
     media_relay_policy: MediaRelayPolicy,
     clipboard_relay_policy: ClipboardRelayPolicy,
+    direct_media_hub: Option<DirectMediaHub>,
     sessions: Arc<Mutex<Vec<IrohSession>>>,
     mobile_offline: bool,
 }
@@ -107,6 +418,7 @@ impl IntoFuture for IrohIncoming {
                     self.media_relay_policy,
                     self.clipboard_relay_policy,
                     self.mobile_offline,
+                    self.direct_media_hub,
                 );
                 register_active_session(&self.sessions, &session);
                 Ok(session)
@@ -144,6 +456,7 @@ pub struct IrohEndpoint {
     relay_config: IrohRelayConfig,
     media_relay_policy: MediaRelayPolicy,
     clipboard_relay_policy: ClipboardRelayPolicy,
+    direct_media_hub: Option<DirectMediaHub>,
     mobile_origin: Instant,
     mobile_state: Arc<Mutex<MobileNetworkStateMachine>>,
     sessions: Arc<Mutex<Vec<IrohSession>>>,
@@ -163,6 +476,10 @@ impl std::fmt::Debug for IrohEndpoint {
 impl IrohEndpoint {
     /// Bind a new sovereign single-role `iroh 1.6` endpoint from [`Builder::empty()`].
     pub async fn bind(config: IrohEndpointConfig) -> Result<Self, TransportError> {
+        Box::pin(Self::bind_inner(config)).await
+    }
+
+    async fn bind_inner(config: IrohEndpointConfig) -> Result<Self, TransportError> {
         let relay_mode = config
             .relay_config
             .to_iroh_relay_mode_with_token(config.relay_auth_token.as_ref())?;
@@ -213,6 +530,18 @@ impl IrohEndpoint {
             .await
             .map_err(|e| TransportError::Config(format!("failed to bind iroh endpoint: {e}")))?;
 
+        // For relay-capable `VI` endpoints enforcing `DirectOnlyPause`, bind a sibling
+        // `RelayMode::Disabled` endpoint so steady-state direct video sends never acquire
+        // iroh's `conn.paths()` mutex or risk leaking onto the relay during failover.
+        let direct_media_hub = if config.role == SessionRole::Media
+            && config.relay_config.is_relay_enabled()
+            && config.media_relay_policy == MediaRelayPolicy::DirectOnlyPause
+        {
+            Some(DirectMediaHub::bind(config.clone()).await?)
+        } else {
+            None
+        };
+
         Ok(Self {
             endpoint,
             role: config.role,
@@ -220,6 +549,7 @@ impl IrohEndpoint {
             relay_config: config.relay_config,
             media_relay_policy: config.media_relay_policy,
             clipboard_relay_policy: config.clipboard_relay_policy,
+            direct_media_hub,
             mobile_origin: Instant::now(),
             mobile_state: Arc::new(Mutex::new(MobileNetworkStateMachine::new(
                 MobileNetworkKind::Wifi,
@@ -323,6 +653,7 @@ impl IrohEndpoint {
             self.media_relay_policy,
             self.clipboard_relay_policy,
             offline,
+            self.direct_media_hub.clone(),
         );
         register_active_session(&self.sessions, &session);
         Ok(session)
@@ -365,6 +696,9 @@ impl IrohEndpoint {
                 tokio::time::sleep(Duration::from_millis(transition.debounce_remaining_ms)).await;
             }
             self.endpoint.network_change().await;
+            if let Some(ref hub) = self.direct_media_hub {
+                hub.network_change().await;
+            }
             let done_ms =
                 u64::try_from(self.mobile_origin.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.mobile_state
@@ -380,6 +714,9 @@ impl IrohEndpoint {
     /// already debounce (desktop `RebindCoordinator`, ~75 ms).
     pub async fn network_change(&self) {
         self.endpoint.network_change().await;
+        if let Some(ref hub) = self.direct_media_hub {
+            hub.network_change().await;
+        }
     }
 
     /// Current mobile network kind tracked by this endpoint.
@@ -393,6 +730,9 @@ impl IrohEndpoint {
 
     /// Gracefully close the underlying `iroh::Endpoint` and wait for connection close frames.
     pub async fn close_gracefully(&self) {
+        if let Some(ref hub) = self.direct_media_hub {
+            hub.close().await;
+        }
         self.endpoint.close().await;
     }
 
@@ -425,9 +765,13 @@ impl TransportEndpoint for IrohEndpoint {
 
     fn rebind(&self) -> Result<(), TransportError> {
         let ep = self.endpoint.clone();
+        let hub = self.direct_media_hub.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 ep.network_change().await;
+                if let Some(hub) = hub {
+                    hub.network_change().await;
+                }
             });
             Ok(())
         } else {
@@ -440,8 +784,12 @@ impl TransportEndpoint for IrohEndpoint {
 
     fn rebind_and_flush(&self) -> impl Future<Output = Result<(), TransportError>> + Send {
         let ep = self.endpoint.clone();
+        let hub = self.direct_media_hub.clone();
         async move {
             ep.network_change().await;
+            if let Some(hub) = hub {
+                hub.network_change().await;
+            }
             Ok(())
         }
     }
@@ -472,6 +820,7 @@ impl TransportEndpoint for IrohEndpoint {
                 relay_configured: this.relay_config.is_relay_enabled(),
                 media_relay_policy: this.media_relay_policy,
                 clipboard_relay_policy: this.clipboard_relay_policy,
+                direct_media_hub: this.direct_media_hub.clone(),
                 sessions: Arc::clone(&this.sessions),
                 mobile_offline: offline,
             })
@@ -519,8 +868,12 @@ impl TransportEndpoint for IrohEndpoint {
 
     fn close(&self) {
         let ep = self.endpoint.clone();
+        let hub = self.direct_media_hub.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                if let Some(hub) = hub {
+                    hub.close().await;
+                }
                 ep.close().await;
             });
         }
@@ -528,8 +881,123 @@ impl TransportEndpoint for IrohEndpoint {
 
     fn wait_idle(&self) -> impl Future<Output = ()> + Send {
         let ep = self.endpoint.clone();
+        let hub = self.direct_media_hub.clone();
         async move {
+            if let Some(hub) = hub {
+                hub.close().await;
+            }
             ep.close().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_media_offer_filters_wildcards_and_keeps_loopback_only_when_explicit() {
+        // 1. Wildcard binds with no resolved candidates must advertise nothing.
+        let wild_bound: Vec<SocketAddr> = vec![
+            "0.0.0.0:41000".parse().unwrap(),
+            "[::]:41000".parse().unwrap(),
+        ];
+        assert!(
+            collect_direct_media_addrs(std::iter::empty(), &wild_bound, |_| Vec::new()).is_empty()
+        );
+
+        // 2. Wildcard binds filter out unspecified and loopback candidates from endpoint.addr().
+        let resolved: Vec<SocketAddr> = vec![
+            "0.0.0.0:41000".parse().unwrap(),
+            "127.0.0.1:41000".parse().unwrap(),
+            "192.0.2.10:41000".parse().unwrap(),
+            "[::]:41000".parse().unwrap(),
+            "[::1]:41000".parse().unwrap(),
+            "[2001:db8::1]:41000".parse().unwrap(),
+            "192.0.2.11:0".parse().unwrap(),
+        ];
+        let filtered = collect_direct_media_addrs(resolved, &wild_bound, |_| Vec::new());
+        assert_eq!(
+            filtered,
+            vec![
+                "192.0.2.10:41000".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::1]:41000".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        // 3. Fallback to probed local interface IP uses the wildcard bound port.
+        let probed = collect_direct_media_addrs(std::iter::empty(), &wild_bound, |ipv6| {
+            if ipv6 {
+                vec!["2001:db8::9".parse().unwrap()]
+            } else {
+                vec!["198.51.100.7".parse().unwrap()]
+            }
+        });
+        assert_eq!(
+            probed,
+            vec![
+                "198.51.100.7:41000".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::9]:41000".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        // 4. Explicit loopback bind retains loopback addresses.
+        let lo_bound: Vec<SocketAddr> = vec!["127.0.0.1:42000".parse().unwrap()];
+        let lo_addrs = collect_direct_media_addrs(std::iter::empty(), &lo_bound, |_| Vec::new());
+        assert_eq!(lo_addrs, lo_bound);
+    }
+
+    #[tokio::test]
+    async fn wildcard_bound_direct_media_hub_never_advertises_unspecified_addrs() {
+        let cfg = IrohEndpointConfig::new(SessionRole::Media)
+            .with_relay_config(IrohRelayConfig::Custom(vec![
+                "http://127.0.0.1:49999".into(),
+            ]))
+            .with_media_relay_policy(MediaRelayPolicy::DirectOnlyPause);
+        let hub = DirectMediaHub::bind(cfg).await.expect("bind hub");
+        if let Some(offer) = hub.local_offer() {
+            for addr in &offer.direct_addrs {
+                assert!(
+                    !addr.ip().is_unspecified(),
+                    "wildcard address must never be advertised: {addr}"
+                );
+                assert_ne!(addr.port(), 0);
+            }
+        }
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_direct_media_hub_terminates_accept_task_and_closes_endpoint() {
+        let cfg = IrohEndpointConfig::new(SessionRole::Media)
+            .with_bind_addrs(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+            .with_relay_config(IrohRelayConfig::Custom(vec![
+                "http://127.0.0.1:49999".into(),
+            ]))
+            .with_media_relay_policy(MediaRelayPolicy::DirectOnlyPause);
+        let ep = IrohEndpoint::bind(cfg).await.expect("bind endpoint");
+        let hub = ep.direct_media_hub.clone().expect("direct media hub");
+        let sibling_ep = hub.endpoint().clone();
+        let abort_handle = hub
+            .inner
+            .accept_abort
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("accept abort handle");
+        assert!(!abort_handle.is_finished());
+        assert!(!sibling_ep.is_closed());
+
+        // Drop all owning handles without calling `.close()` / `.close_gracefully()`.
+        drop(hub);
+        drop(ep);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !abort_handle.is_finished() || !sibling_ep.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropping DirectMediaHub must terminate accept loop and close sibling endpoint");
     }
 }

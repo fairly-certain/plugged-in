@@ -19,6 +19,11 @@ pub const ALPN_VO: &[u8] = b"plugged-in-vo/2";
 /// Dedicated ALPN for the `SessionRole::Media` (`VI`) iroh endpoint.
 pub const ALPN_VI: &[u8] = b"plugged-in-vi/2";
 
+/// Dedicated ALPN for the sibling relay-disabled (`RelayMode::Disabled`) direct-only media lane
+/// used by `DirectOnlyPause` relay-capable `VI` endpoints to eliminate per-datagram `conn.paths()`
+/// locking and make relay leakage physically impossible.
+pub const ALPN_VI_DIRECT: &[u8] = b"plugged-in-vi-direct/2";
+
 /// Current version for [`IrohPeerTicket`].
 pub const IROH_TICKET_VERSION: u8 = 2;
 
@@ -352,10 +357,7 @@ pub enum MediaRelayPolicy {
     DirectOnlyPause,
     /// Explicitly user-opted low-rate fallback over an operator-configured custom relay,
     /// strictly clamped to `1–2 Mbps` and `<= 30 fps`.
-    ExplicitLowRateFallback {
-        max_bitrate_bps: u32,
-        max_fps: u8,
-    },
+    ExplicitLowRateFallback { max_bitrate_bps: u32, max_fps: u8 },
 }
 
 impl MediaRelayPolicy {
@@ -688,7 +690,12 @@ mod tests {
             MediaRelayPolicy::from_relay_fallback(RelayFallbackPolicy::DirectOnlyPause),
             MediaRelayPolicy::DirectOnlyPause
         );
-        for host in ["foo.iroh.network", "n0.computer", "x.iroh.link", "myiroh.network"] {
+        for host in [
+            "foo.iroh.network",
+            "n0.computer",
+            "x.iroh.link",
+            "myiroh.network",
+        ] {
             assert_eq!(
                 is_forbidden_public_n0_host(host),
                 plugged_in_protocol::is_forbidden_public_relay_host(host)

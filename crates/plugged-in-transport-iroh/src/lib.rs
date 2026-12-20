@@ -43,10 +43,10 @@ pub mod grant;
 pub mod session;
 
 pub use config::{
-    ALPN_VI, ALPN_VO, ClipboardRelayPolicy, FORBIDDEN_PUBLIC_N0_DOMAINS, IROH_TICKET_VERSION, IrohEndpointConfig,
-    IrohEndpointId, IrohPeerTicket, IrohRelayAuthToken, IrohRelayConfig, IrohSecretKey,
-    LOW_RATE_RELAY_MAX_BITRATE_BPS, LOW_RATE_RELAY_MAX_FPS, LOW_RATE_RELAY_MIN_BITRATE_BPS,
-    MediaRelayPolicy, alpn_for_role, is_forbidden_public_n0_host,
+    ALPN_VI, ALPN_VI_DIRECT, ALPN_VO, ClipboardRelayPolicy, FORBIDDEN_PUBLIC_N0_DOMAINS,
+    IROH_TICKET_VERSION, IrohEndpointConfig, IrohEndpointId, IrohPeerTicket, IrohRelayAuthToken,
+    IrohRelayConfig, IrohSecretKey, LOW_RATE_RELAY_MAX_BITRATE_BPS, LOW_RATE_RELAY_MAX_FPS,
+    LOW_RATE_RELAY_MIN_BITRATE_BPS, MediaRelayPolicy, alpn_for_role, is_forbidden_public_n0_host,
     validate_sovereign_relay_url_str,
 };
 pub use crypto::{build_pq_crypto_provider, configured_kx_groups};

@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use iroh::TransportAddr;
 use iroh::endpoint::{
     Connection, ConnectionError, PathId, PathList, RecvStream, SendDatagramError,
 };
+use iroh::{EndpointAddr, TransportAddr};
 use noq_proto::StreamAffinity;
 use plugged_in_protocol::{
     CarrierTier, ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, NetworkPath,
@@ -29,9 +29,10 @@ use plugged_in_transport::{
     TransportPathStats, TransportSession, TransportStats, TransportUdpStats,
 };
 
-use crate::config::{ClipboardRelayPolicy, IrohEndpointId, MediaRelayPolicy};
+use crate::config::{ALPN_VI_DIRECT, ClipboardRelayPolicy, IrohEndpointId, MediaRelayPolicy};
 use crate::crypto::negotiated_key_exchange_group;
-use crate::grant::{SessionGrant, exchange_grant_client, verify_grant_server};
+use crate::endpoint::DirectMediaHub;
+use crate::grant::{DirectMediaOffer, SessionGrant, exchange_grant_client, verify_grant_server};
 
 /// Cap on a received bulk clipboard payload (matching `plugged-in-transport`).
 const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
@@ -272,10 +273,17 @@ impl PathGateState {
     /// Steady-state packets avoid `PathGateState`'s own mutex acquisitions (iroh still reads its
     /// internal path state in `conn.paths()`), while relay-configured connections enforce
     /// `DirectOnlyPause` / recovery with zero watcher lag.
-    fn check_direct_fast(&self, conn: &Connection, counters: &GateCounters) -> bool {
+    fn check_direct_fast(
+        &self,
+        conn: &Connection,
+        counters: &GateCounters,
+        #[cfg(test)] paths_call_count: &AtomicU64,
+    ) -> bool {
         if self.is_overridden_offline_or_lost() {
             return false;
         }
+        #[cfg(test)]
+        paths_call_count.fetch_add(1, Ordering::Relaxed);
         let paths = conn.paths();
         let selected_direct_id = paths
             .iter()
@@ -399,18 +407,91 @@ async fn read_bulk_exact(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectLaneStatus {
+    Pending,
+    Active,
+    Failed,
+}
+
+#[derive(Debug)]
+struct DirectLaneState {
+    generation: u64,
+    status: DirectLaneStatus,
+    conn: Option<Connection>,
+}
+
+impl DirectLaneState {
+    fn new(direct_lane_required: bool) -> Self {
+        Self {
+            generation: 0,
+            status: if direct_lane_required {
+                DirectLaneStatus::Pending
+            } else {
+                DirectLaneStatus::Failed
+            },
+            conn: None,
+        }
+    }
+}
+
+fn mark_direct_media_lost_if_generation(inner: &SessionInner, expected_gen: u64) {
+    let changed = {
+        let mut state = inner
+            .direct_lane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation == expected_gen
+            && (state.status != DirectLaneStatus::Failed || state.conn.is_some())
+        {
+            state.status = DirectLaneStatus::Failed;
+            state.conn = None;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        inner.direct_media_notify.notify_waiters();
+    }
+}
+
+fn mark_direct_media_failed_if_pending(inner: &SessionInner) {
+    let changed = {
+        let mut state = inner
+            .direct_lane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.status == DirectLaneStatus::Pending && state.conn.is_none() {
+            state.status = DirectLaneStatus::Failed;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        inner.direct_media_notify.notify_waiters();
+    }
+}
+
 #[derive(Debug)]
 struct SessionInner {
     #[cfg(test)]
     bulk_pause: Mutex<Option<Arc<tokio::sync::Notify>>>,
     #[cfg(test)]
     bulk_header_received: tokio::sync::Notify,
+    #[cfg(test)]
+    paths_call_count: AtomicU64,
     conn: Connection,
     local_id: IrohEndpointId,
     role: SessionRole,
     relay_configured: bool,
     media_relay_policy: MediaRelayPolicy,
     clipboard_relay_policy: ClipboardRelayPolicy,
+    direct_lane_required: bool,
+    direct_media_hub: Option<DirectMediaHub>,
+    direct_lane: std::sync::RwLock<DirectLaneState>,
+    direct_media_notify: tokio::sync::Notify,
     grant_verified: AtomicBool,
     verified_grant: Mutex<Option<SessionGrant>>,
     path_gate: Arc<PathGateState>,
@@ -432,7 +513,202 @@ pub struct IrohSession {
 
 impl IrohSession {
     pub fn close_with_reason(&self, code: u32, reason: &[u8]) {
+        self.close_direct_media_conn(code, reason);
         self.inner.conn.close(code.into(), reason);
+    }
+
+    fn direct_lane_snapshot(&self) -> (u64, DirectLaneStatus, Option<Connection>) {
+        let state = self
+            .inner
+            .direct_lane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.generation, state.status, state.conn.clone())
+    }
+
+    fn active_media_conn(&self) -> Option<Connection> {
+        let state = self
+            .inner
+            .direct_lane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.status == DirectLaneStatus::Active
+            && let Some(conn) = state.conn.as_ref()
+        {
+            return Some(conn.clone());
+        }
+        drop(state);
+        if self.inner.direct_lane_required {
+            None
+        } else {
+            Some(self.inner.conn.clone())
+        }
+    }
+
+    fn install_direct_media_conn(&self, conn: Connection) -> bool {
+        if self.inner.conn.close_reason().is_some() {
+            conn.close(
+                plugged_in_transport::APP_CLOSE_NORMAL.into(),
+                b"primary-closed",
+            );
+            return false;
+        }
+        let (lane_gen, prev_conn) = {
+            let mut state = self
+                .inner
+                .direct_lane
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.inner.conn.close_reason().is_some() {
+                drop(state);
+                conn.close(
+                    plugged_in_transport::APP_CLOSE_NORMAL.into(),
+                    b"primary-closed",
+                );
+                return false;
+            }
+            let prev = state.conn.take();
+            state.generation = state.generation.wrapping_add(1);
+            let lane_gen = state.generation;
+            state.status = DirectLaneStatus::Active;
+            state.conn = Some(conn.clone());
+            (lane_gen, prev)
+        };
+        if let Some(old) = prev_conn {
+            old.close(
+                plugged_in_transport::APP_CLOSE_NORMAL.into(),
+                b"direct-lane-replaced",
+            );
+        }
+        self.inner.direct_media_notify.notify_waiters();
+
+        // Watch both primary and direct-only lane closure using a Weak reference so the
+        // watcher never retains `SessionInner` (or `DirectMediaHub`) independently of callers,
+        // and stale generation events never clobber a replacement lane.
+        let weak_inner = Arc::downgrade(&self.inner);
+        let primary_conn = self.inner.conn.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = primary_conn.closed() => {
+                    conn.close(
+                        plugged_in_transport::APP_CLOSE_NORMAL.into(),
+                        b"primary-closed",
+                    );
+                    if let Some(inner) = weak_inner.upgrade() {
+                        mark_direct_media_lost_if_generation(&inner, lane_gen);
+                    }
+                }
+                _ = conn.closed() => {
+                    if let Some(inner) = weak_inner.upgrade() {
+                        mark_direct_media_lost_if_generation(&inner, lane_gen);
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    fn mark_direct_media_lost_if_matches(&self, expected_gen: u64, expected_stable_id: usize) {
+        let changed = {
+            let mut state = self
+                .inner
+                .direct_lane
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation == expected_gen
+                && state
+                    .conn
+                    .as_ref()
+                    .is_some_and(|c| c.stable_id() == expected_stable_id)
+            {
+                state.status = DirectLaneStatus::Failed;
+                state.conn = None;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.inner.direct_media_notify.notify_waiters();
+        }
+    }
+
+    fn close_direct_media_conn(&self, code: u32, reason: &[u8]) {
+        let conn = {
+            let mut state = self
+                .inner
+                .direct_lane
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.generation = state.generation.wrapping_add(1);
+            state.status = DirectLaneStatus::Failed;
+            state.conn.take()
+        };
+        if let Some(c) = conn {
+            c.close(code.into(), reason);
+        }
+        self.inner.direct_media_notify.notify_waiters();
+    }
+
+    /// Returns `true` when the dedicated `RelayMode::Disabled` direct-only media lane is active.
+    #[must_use]
+    pub fn is_direct_media_lane_active(&self) -> bool {
+        let state = self
+            .inner
+            .direct_lane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.status == DirectLaneStatus::Active && state.conn.is_some()
+    }
+
+    /// Wait up to `timeout` for the dedicated `RelayMode::Disabled` direct-only media lane to
+    /// finish connecting. Returns `true` once active, `false` on timeout, failure, or close.
+    pub async fn wait_direct_media_lane(&self, timeout: Duration) -> bool {
+        if !self.inner.direct_lane_required {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.inner.direct_media_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let status = self
+                .inner
+                .direct_lane
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .status;
+            match status {
+                DirectLaneStatus::Active => return true,
+                DirectLaneStatus::Failed => return false,
+                DirectLaneStatus::Pending => {
+                    if self.inner.conn.close_reason().is_some() {
+                        return false;
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return self.is_direct_media_lane_active();
+            }
+            if tokio::time::timeout(deadline - now, &mut notified)
+                .await
+                .is_err()
+            {
+                return self.is_direct_media_lane_active();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paths_call_count(&self) -> u64 {
+        self.inner.paths_call_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_close_direct_media_lane(&self) {
+        self.close_direct_media_conn(99, b"test-direct-lane-drop");
     }
 
     #[must_use]
@@ -451,6 +727,7 @@ impl IrohSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_connection(
         conn: Connection,
         local_id: IrohEndpointId,
@@ -459,6 +736,7 @@ impl IrohSession {
         media_relay_policy: MediaRelayPolicy,
         clipboard_relay_policy: ClipboardRelayPolicy,
         mobile_offline: bool,
+        direct_media_hub: Option<DirectMediaHub>,
     ) -> Self {
         let path_gate = Arc::new(PathGateState::new(mobile_offline));
         let counters = Arc::new(GateCounters::default());
@@ -492,18 +770,26 @@ impl IrohSession {
             watch_gate.mark_closed();
         });
 
+        let direct_lane_required = direct_media_hub.is_some();
+
         Self {
             inner: Arc::new(SessionInner {
                 #[cfg(test)]
                 bulk_pause: Mutex::default(),
                 #[cfg(test)]
                 bulk_header_received: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                paths_call_count: AtomicU64::new(0),
                 conn,
                 local_id,
                 role,
                 relay_configured,
                 media_relay_policy,
                 clipboard_relay_policy,
+                direct_lane_required,
+                direct_media_hub,
+                direct_lane: std::sync::RwLock::new(DirectLaneState::new(direct_lane_required)),
+                direct_media_notify: tokio::sync::Notify::new(),
                 grant_verified: AtomicBool::new(false),
                 verified_grant: Mutex::new(None),
                 path_gate,
@@ -566,14 +852,20 @@ impl IrohSession {
         now_unix_secs: u64,
         expires_at_unix_secs: u64,
     ) -> Result<SessionGrant, TransportError> {
-        let grant = exchange_grant_client(
+        let local_offer = self
+            .inner
+            .direct_media_hub
+            .as_ref()
+            .and_then(DirectMediaHub::local_offer);
+        let (grant, peer_offer) = Box::pin(exchange_grant_client(
             &self.inner.conn,
             self.inner.local_id,
             self.inner.role,
             session_binding_token,
             now_unix_secs,
             expires_at_unix_secs,
-        )
+            local_offer,
+        ))
         .await?;
         *self
             .inner
@@ -581,6 +873,12 @@ impl IrohSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grant.clone());
         self.inner.grant_verified.store(true, Ordering::Release);
+
+        if let (Some(hub), Some(offer)) = (self.inner.direct_media_hub.clone(), peer_offer) {
+            self.spawn_direct_media_dial(hub, offer);
+        } else if self.inner.direct_lane_required {
+            mark_direct_media_failed_if_pending(&self.inner);
+        }
         Ok(grant)
     }
 
@@ -591,14 +889,29 @@ impl IrohSession {
         expected_peer: Option<IrohEndpointId>,
         now_unix_secs: u64,
     ) -> Result<SessionGrant, TransportError> {
-        let grant = verify_grant_server(
+        let local_offer = self
+            .inner
+            .direct_media_hub
+            .as_ref()
+            .and_then(DirectMediaHub::local_offer);
+        let hub_for_reg = self.inner.direct_media_hub.clone();
+        let mut accept_rx: Option<(IrohEndpointId, tokio::sync::oneshot::Receiver<Connection>)> =
+            None;
+        let (grant, _) = Box::pin(verify_grant_server(
             &self.inner.conn,
             self.inner.local_id,
             self.inner.role,
             expected_token,
             expected_peer,
             now_unix_secs,
-        )
+            local_offer,
+            |client_offer: &DirectMediaOffer| {
+                if let Some(ref hub) = hub_for_reg {
+                    let rx = hub.register_expected_peer(client_offer.endpoint_id);
+                    accept_rx = Some((client_offer.endpoint_id, rx));
+                }
+            },
+        ))
         .await?;
         *self
             .inner
@@ -606,7 +919,115 @@ impl IrohSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grant.clone());
         self.inner.grant_verified.store(true, Ordering::Release);
+
+        if let (Some(hub), Some((peer_id, rx))) = (self.inner.direct_media_hub.clone(), accept_rx) {
+            self.spawn_direct_media_accept(hub, peer_id, rx);
+        } else if self.inner.direct_lane_required {
+            mark_direct_media_failed_if_pending(&self.inner);
+        }
         Ok(grant)
+    }
+
+    fn spawn_direct_media_dial(&self, hub: DirectMediaHub, peer_offer: DirectMediaOffer) {
+        let weak_inner = Arc::downgrade(&self.inner);
+        let primary_conn = self.inner.conn.clone();
+        tokio::spawn(async move {
+            let Ok(peer_iroh_id) = peer_offer.endpoint_id.to_iroh() else {
+                if let Some(inner) = weak_inner.upgrade() {
+                    mark_direct_media_failed_if_pending(&inner);
+                }
+                return;
+            };
+            // Strictly IP-only non-wildcard candidates on a `RelayMode::Disabled` endpoint.
+            let addrs: Vec<TransportAddr> = peer_offer
+                .direct_addrs
+                .into_iter()
+                .filter(|a| a.port() != 0 && !a.ip().is_unspecified())
+                .map(TransportAddr::Ip)
+                .collect();
+            if addrs.is_empty() {
+                if let Some(inner) = weak_inner.upgrade() {
+                    mark_direct_media_failed_if_pending(&inner);
+                }
+                return;
+            }
+            let endpoint_addr = EndpointAddr::from_parts(peer_iroh_id, addrs);
+            let connect_res = tokio::select! {
+                res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    hub.endpoint().connect(endpoint_addr, ALPN_VI_DIRECT),
+                ) => res,
+                _ = primary_conn.closed() => return,
+            };
+            match connect_res {
+                Ok(Ok(conn)) if conn.remote_id() == peer_iroh_id => {
+                    if let Some(inner) = weak_inner.upgrade() {
+                        let session = IrohSession { inner };
+                        session.install_direct_media_conn(conn);
+                    } else {
+                        conn.close(
+                            plugged_in_transport::APP_CLOSE_NORMAL.into(),
+                            b"session-dropped",
+                        );
+                    }
+                }
+                Ok(Ok(conn)) => {
+                    conn.close(7u32.into(), b"direct-media-peer-mismatch");
+                    if let Some(inner) = weak_inner.upgrade() {
+                        mark_direct_media_failed_if_pending(&inner);
+                    }
+                }
+                _ => {
+                    if let Some(inner) = weak_inner.upgrade() {
+                        mark_direct_media_failed_if_pending(&inner);
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_direct_media_accept(
+        &self,
+        hub: DirectMediaHub,
+        peer_id: IrohEndpointId,
+        rx: tokio::sync::oneshot::Receiver<Connection>,
+    ) {
+        let weak_inner = Arc::downgrade(&self.inner);
+        let primary_conn = self.inner.conn.clone();
+        tokio::spawn(async move {
+            let accept_res = tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(5), rx) => res,
+                _ = primary_conn.closed() => {
+                    hub.cancel_expected_peer(peer_id);
+                    return;
+                }
+            };
+            match accept_res {
+                Ok(Ok(conn)) if IrohEndpointId::from_iroh(conn.remote_id()) == peer_id => {
+                    if let Some(inner) = weak_inner.upgrade() {
+                        let session = IrohSession { inner };
+                        session.install_direct_media_conn(conn);
+                    } else {
+                        conn.close(
+                            plugged_in_transport::APP_CLOSE_NORMAL.into(),
+                            b"session-dropped",
+                        );
+                    }
+                }
+                Ok(Ok(conn)) => {
+                    conn.close(7u32.into(), b"direct-media-peer-mismatch");
+                    if let Some(inner) = weak_inner.upgrade() {
+                        mark_direct_media_failed_if_pending(&inner);
+                    }
+                }
+                _ => {
+                    hub.cancel_expected_peer(peer_id);
+                    if let Some(inner) = weak_inner.upgrade() {
+                        mark_direct_media_failed_if_pending(&inner);
+                    }
+                }
+            }
+        });
     }
 
     /// Dialer side of a reliable 4-byte commit handshake on a fresh bidirectional QUIC stream
@@ -677,6 +1098,22 @@ impl IrohSession {
     /// mobile offline nor simulated direct-path loss is active).
     #[must_use]
     pub fn has_active_direct_path(&self) -> bool {
+        if self.inner.path_gate.is_overridden_offline_or_lost() {
+            return false;
+        }
+        if self.inner.direct_lane_required {
+            let (lane_gen, status, conn_opt) = self.direct_lane_snapshot();
+            if status != DirectLaneStatus::Active {
+                return false;
+            }
+            if let Some(dconn) = conn_opt {
+                if dconn.close_reason().is_none() {
+                    return true;
+                }
+                self.mark_direct_media_lost_if_matches(lane_gen, dconn.stable_id());
+            }
+            return false;
+        }
         self.inner
             .path_gate
             .refresh_from_conn(&self.inner.conn, &self.inner.counters);
@@ -709,7 +1146,24 @@ impl IrohSession {
                 CarrierTier::Unavailable
             };
         }
-        let paths = self.inner.conn.paths();
+        let active_conn = if self.inner.direct_lane_required {
+            match self.active_media_conn() {
+                Some(conn) => conn,
+                None => {
+                    return if self.inner.relay_configured {
+                        CarrierTier::IrohRelay {
+                            capped_recovery: capped,
+                        }
+                    } else {
+                        CarrierTier::Unavailable
+                    };
+                }
+            }
+        } else {
+            self.inner.conn.clone()
+        };
+
+        let paths = active_conn.paths();
         match paths
             .iter()
             .find(|p| p.is_selected())
@@ -775,25 +1229,91 @@ impl IrohSession {
 
     /// Send a media datagram with explicit direct-path gating per [`MediaRelayPolicy`].
     ///
-    /// When no relay transport is configured, uses the lock-free atomic direct-path gate
-    /// populated in `from_connection` and kept current by `conn.paths_stream()`. When a relay
-    /// transport IS configured, validates synchronously against `conn.paths()` via a zero-mutex
-    /// steady-state fast path so direct-to-relay failover and recovery never lag behind the
-    /// watcher or bypass `DirectOnlyPause` / relay rate limiting.
+    /// When `direct_lane_required` is true (relay-capable `VI` endpoints with
+    /// [`MediaRelayPolicy::DirectOnlyPause`]), datagrams are sent **exclusively** on the sibling
+    /// `RelayMode::Disabled` direct-only media connection with zero `conn.paths()` lookups and
+    /// zero `Connection::clone()` per datagram (acquires a read guard on `direct_lane`).
+    /// While the direct-only lane is still connecting (`Pending`) or after failure/closure
+    /// (`Failed`), sends immediately return [`MediaDatagramOutcome::PausedNoDirectPath`] and
+    /// never fall back onto the relay-capable primary connection.
     ///
-    /// Under the default [`MediaRelayPolicy::DirectOnlyPause`], returns
-    /// `Ok(MediaDatagramOutcome::PausedNoDirectPath)` whenever no direct UDP path is active,
-    /// without terminating the session or disrupting `VO` input/control.
+    /// When no relay transport is configured, the primary connection itself is
+    /// `RelayMode::Disabled`, so sending directly on primary is transport-enforced direct-only
+    /// with zero `conn.paths()` calls.
     /// Exhausted relay credit returns `TransportError::Io` with `ErrorKind::WouldBlock`.
     pub fn send_media_datagram(
         &self,
         payload: Bytes,
     ) -> Result<MediaDatagramOutcome, TransportError> {
         self.require_grant_verified()?;
+
+        // Strict direct-only lane mode: NEVER send on the relay-capable primary connection.
+        // Zero `conn.paths()` lookups and zero `Connection::clone()` per datagram (acquires a
+        // read guard on `direct_lane`).
+        if self.inner.direct_lane_required {
+            if self.inner.path_gate.is_overridden_offline_or_lost() {
+                self.inner
+                    .counters
+                    .media_paused_no_direct_path
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(MediaDatagramOutcome::PausedNoDirectPath);
+            }
+            let (lane_gen, stable_id, send_res) = {
+                let guard = self
+                    .inner
+                    .direct_lane
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.status != DirectLaneStatus::Active {
+                    drop(guard);
+                    self.inner
+                        .counters
+                        .media_paused_no_direct_path
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(MediaDatagramOutcome::PausedNoDirectPath);
+                }
+                if let Some(dconn) = guard.conn.as_ref() {
+                    (
+                        guard.generation,
+                        dconn.stable_id(),
+                        send_datagram_checked(dconn, payload),
+                    )
+                } else {
+                    drop(guard);
+                    self.inner
+                        .counters
+                        .media_paused_no_direct_path
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(MediaDatagramOutcome::PausedNoDirectPath);
+                }
+            };
+            return match send_res {
+                Ok(()) => {
+                    self.inner
+                        .counters
+                        .media_direct_sent
+                        .fetch_add(1, Ordering::Relaxed);
+                    Ok(MediaDatagramOutcome::SentDirect)
+                }
+                Err(err) if matches!(err, TransportError::OversizedDatagram { .. }) => Err(err),
+                Err(_) => {
+                    self.mark_direct_media_lost_if_matches(lane_gen, stable_id);
+                    self.inner
+                        .counters
+                        .media_paused_no_direct_path
+                        .fetch_add(1, Ordering::Relaxed);
+                    Ok(MediaDatagramOutcome::PausedNoDirectPath)
+                }
+            };
+        }
+
         let direct = if self.inner.relay_configured {
-            self.inner
-                .path_gate
-                .check_direct_fast(&self.inner.conn, &self.inner.counters)
+            self.inner.path_gate.check_direct_fast(
+                &self.inner.conn,
+                &self.inner.counters,
+                #[cfg(test)]
+                &self.inner.paths_call_count,
+            )
         } else {
             self.inner.path_gate.is_direct_allowed()
         };
@@ -1067,7 +1587,10 @@ impl IrohCommitResponder {
 
 impl TransportSession for IrohSession {
     fn remote_addr(&self) -> SocketAddr {
-        let paths = self.inner.conn.paths();
+        let active_conn = self
+            .active_media_conn()
+            .unwrap_or_else(|| self.inner.conn.clone());
+        let paths = active_conn.paths();
         for path in paths.iter() {
             if path.is_selected()
                 && let TransportAddr::Ip(addr) = path.remote_addr()
@@ -1089,7 +1612,10 @@ impl TransportSession for IrohSession {
     }
 
     fn rtt(&self) -> Duration {
-        let paths = self.inner.conn.paths();
+        let Some(conn) = self.active_media_conn() else {
+            return Duration::ZERO;
+        };
+        let paths = conn.paths();
         paths
             .iter()
             .find(|p| p.is_selected())
@@ -1098,11 +1624,14 @@ impl TransportSession for IrohSession {
     }
 
     fn max_datagram_size(&self) -> Option<usize> {
-        self.inner.conn.max_datagram_size()
+        self.active_media_conn()?.max_datagram_size()
     }
 
     fn datagram_send_buffer_space(&self) -> usize {
-        let space = self.inner.conn.datagram_send_buffer_space();
+        let Some(conn) = self.active_media_conn() else {
+            return 0;
+        };
+        let space = conn.datagram_send_buffer_space();
         // Let the frame sender wait for relay credit before it hands us a slice.
         if let MediaRelayPolicy::ExplicitLowRateFallback {
             max_bitrate_bps,
@@ -1124,8 +1653,17 @@ impl TransportSession for IrohSession {
     }
 
     fn stats(&self) -> TransportStats {
-        let raw = self.inner.conn.stats();
-        let paths = self.inner.conn.paths();
+        let Some(conn) = self.active_media_conn() else {
+            return TransportStats {
+                path: TransportPathStats::default(),
+                udp_tx: TransportUdpStats::default(),
+                udp_rx: TransportUdpStats::default(),
+                network_path: self.network_path(),
+                carrier_tier: self.carrier_tier(),
+            };
+        };
+        let raw = conn.stats();
+        let paths = conn.paths();
         let selected_path = paths
             .iter()
             .find(|p| p.is_selected())
@@ -1184,7 +1722,24 @@ impl TransportSession for IrohSession {
             };
         }
 
-        let paths = self.inner.conn.paths();
+        let active_conn = if self.inner.direct_lane_required {
+            match self.active_media_conn() {
+                Some(conn) => conn,
+                None => {
+                    return if self.inner.relay_configured {
+                        NetworkPath::TailscaleDerp {
+                            region: "iroh-custom-relay".into(),
+                        }
+                    } else {
+                        NetworkPath::Unavailable
+                    };
+                }
+            }
+        } else {
+            self.inner.conn.clone()
+        };
+
+        let paths = active_conn.paths();
         if let Some(selected) = paths.iter().find(|p| p.is_selected()) {
             match selected.remote_addr() {
                 TransportAddr::Ip(sock) => {
@@ -1220,11 +1775,57 @@ impl TransportSession for IrohSession {
         let this = self.clone();
         async move {
             this.require_grant_verified()?;
-            this.inner
-                .conn
-                .read_datagram()
-                .await
-                .map_err(connection_error_to_transport)
+            if !this.inner.direct_lane_required {
+                return this
+                    .inner
+                    .conn
+                    .read_datagram()
+                    .await
+                    .map_err(connection_error_to_transport);
+            }
+            loop {
+                // Enable notify BEFORE reading the slot so lane-change wakeups are never missed.
+                let notified = this.inner.direct_media_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let (lane_gen, status, dconn_opt) = this.direct_lane_snapshot();
+                if status == DirectLaneStatus::Active
+                    && let Some(dconn) = dconn_opt
+                {
+                    let stable_id = dconn.stable_id();
+                    tokio::select! {
+                        () = &mut notified => continue,
+                        res = dconn.read_datagram() => match res {
+                            Ok(bytes) => return Ok(bytes),
+                            Err(_) => {
+                                // Only mark lost if this exact generation/connection is still current.
+                                this.mark_direct_media_lost_if_matches(lane_gen, stable_id);
+                                continue;
+                            }
+                        },
+                        _ = this.inner.conn.closed() => {
+                            let err = this
+                                .inner
+                                .conn
+                                .close_reason()
+                                .unwrap_or(ConnectionError::LocallyClosed);
+                            return Err(connection_error_to_transport(err));
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        () = &mut notified => continue,
+                        _ = this.inner.conn.closed() => {
+                            let err = this
+                                .inner
+                                .conn
+                                .close_reason()
+                                .unwrap_or(ConnectionError::LocallyClosed);
+                            return Err(connection_error_to_transport(err));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1466,17 +2067,25 @@ mod tests {
         let client = IrohEndpoint::bind(config()).await.unwrap();
         let server = IrohEndpoint::bind(config()).await.unwrap();
         let addrs = server.bound_sockets();
-        let (tx, rx) = tokio::try_join!(
-            client.connect_peer(server.endpoint_id(), &addrs, None),
-            server.accept(),
-        )
+        let (tx, rx) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                client.connect_peer(server.endpoint_id(), &addrs, None),
+                server.accept(),
+            )
+        })
+        .await
+        .expect("loopback connect timed out")
         .unwrap();
         let rx = rx.unwrap();
         let token = "0123456789abcdef0123456789abcdef";
-        tokio::try_join!(
-            tx.exchange_post_handshake_grant(token, 100, 160),
-            rx.verify_post_handshake_grant(token, Some(client.endpoint_id()), 100),
-        )
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                tx.exchange_post_handshake_grant(token, 100, 160),
+                rx.verify_post_handshake_grant(token, Some(client.endpoint_id()), 100),
+            )
+        })
+        .await
+        .expect("loopback grant timed out")
         .unwrap();
         (client, server, tx, rx)
     }
@@ -1772,19 +2381,25 @@ mod tests {
     #[tokio::test]
     async fn relay_configured_session_recovers_synchronously_from_stale_false_gate() {
         let (_client, _server, tx, rx) = connected_loopback_pair().await;
-        // Build a view of the same connection with `relay_configured = true` and simulate a
-        // lagging path watcher whose cached state is stale `false` (and mismatched tag).
+        // Build a view of the same connection with `relay_configured = true` (non-direct-lane
+        // mode) and simulate a lagging path watcher whose cached state is stale `false`.
         let relay_inner = Arc::new(SessionInner {
             #[cfg(test)]
             bulk_pause: Mutex::default(),
             #[cfg(test)]
             bulk_header_received: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            paths_call_count: AtomicU64::new(0),
             conn: tx.inner.conn.clone(),
             local_id: tx.inner.local_id,
             role: SessionRole::Media,
             relay_configured: true,
             media_relay_policy: MediaRelayPolicy::DirectOnlyPause,
             clipboard_relay_policy: tx.inner.clipboard_relay_policy,
+            direct_lane_required: false,
+            direct_media_hub: None,
+            direct_lane: std::sync::RwLock::new(DirectLaneState::new(false)),
+            direct_media_notify: tokio::sync::Notify::new(),
             grant_verified: AtomicBool::new(true),
             verified_grant: Mutex::new(None),
             path_gate: Arc::new(PathGateState::new(false)),
@@ -1794,8 +2409,8 @@ mod tests {
         let relay_session = IrohSession { inner: relay_inner };
         assert!(!relay_session.inner.path_gate.is_direct_allowed());
 
-        // Sending on a relay-configured session must synchronously inspect `conn.paths()`,
-        // recover from stale `false`, and deliver directly without waiting for a watcher.
+        // Sending on a non-direct-lane relay-configured session must synchronously inspect
+        // `conn.paths()`, recover from stale `false`, and deliver directly.
         let outcome = relay_session
             .send_media_datagram(Bytes::from_static(b"sync-recover"))
             .unwrap();
@@ -1803,5 +2418,526 @@ mod tests {
         assert!(relay_session.inner.path_gate.is_direct_allowed());
         let received = rx.recv_raw_datagram().await.unwrap();
         assert_eq!(received.as_ref(), b"sync-recover");
+    }
+
+    async fn connected_relay_media_pair() -> (
+        crate::IrohEndpoint,
+        crate::IrohEndpoint,
+        IrohSession,
+        IrohSession,
+    ) {
+        use crate::{IrohEndpoint, IrohEndpointConfig, IrohRelayConfig};
+        use plugged_in_transport::TransportEndpoint;
+
+        // Sovereign loopback relay URL (never contacted in direct loopback tests; enables
+        // relay-capable `DirectOnlyPause` direct-media-lane binding).
+        let relay = IrohRelayConfig::Custom(vec!["http://127.0.0.1:49999".into()]);
+        let config = || {
+            IrohEndpointConfig::new(SessionRole::Media)
+                .with_bind_addrs(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+                .with_relay_config(relay.clone())
+                .with_media_relay_policy(MediaRelayPolicy::DirectOnlyPause)
+        };
+        let client = IrohEndpoint::bind(config()).await.unwrap();
+        let server = IrohEndpoint::bind(config()).await.unwrap();
+        let addrs = server.bound_sockets();
+        let (tx, rx) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                client.connect_peer(server.endpoint_id(), &addrs, None),
+                server.accept(),
+            )
+        })
+        .await
+        .expect("relay media connect timed out")
+        .unwrap();
+        let rx = rx.unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                tx.exchange_post_handshake_grant(token, 100, 160),
+                rx.verify_post_handshake_grant(token, Some(client.endpoint_id()), 100),
+            )
+        })
+        .await
+        .expect("relay media grant timed out")
+        .unwrap();
+        assert!(
+            tx.wait_direct_media_lane(Duration::from_secs(3)).await,
+            "client direct-only media lane must establish"
+        );
+        assert!(
+            rx.wait_direct_media_lane(Duration::from_secs(3)).await,
+            "server direct-only media lane must establish"
+        );
+        (client, server, tx, rx)
+    }
+
+    #[tokio::test]
+    async fn direct_only_pause_startup_pauses_before_lane_ready_and_never_uses_primary() {
+        use crate::{IrohEndpoint, IrohEndpointConfig, IrohRelayConfig};
+        use plugged_in_transport::TransportEndpoint;
+
+        let relay = IrohRelayConfig::Custom(vec!["http://127.0.0.1:49999".into()]);
+        let config = || {
+            IrohEndpointConfig::new(SessionRole::Media)
+                .with_bind_addrs(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+                .with_relay_config(relay.clone())
+                .with_media_relay_policy(MediaRelayPolicy::DirectOnlyPause)
+        };
+        let client = IrohEndpoint::bind(config()).await.unwrap();
+        let server = IrohEndpoint::bind(config()).await.unwrap();
+        let addrs = server.bound_sockets();
+        let (tx, rx) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                client.connect_peer(server.endpoint_id(), &addrs, None),
+                server.accept(),
+            )
+        })
+        .await
+        .expect("connect timeout")
+        .unwrap();
+        let rx = rx.unwrap();
+
+        // Mark grant verified directly WITHOUT exchanging a direct-media offer so the lane
+        // stays strictly `Pending` while the primary connection is already live on loopback IP.
+        tx.inner.grant_verified.store(true, Ordering::Release);
+        rx.inner.grant_verified.store(true, Ordering::Release);
+        assert!(tx.inner.direct_lane_required);
+        assert!(!tx.is_direct_media_lane_active());
+        assert!(!tx.has_active_direct_path());
+
+        // MTU / send-buffer credit / RTT must not report primary while paused in direct-lane mode.
+        assert_eq!(tx.max_datagram_size(), None);
+        assert_eq!(tx.datagram_send_buffer_space(), 0);
+        assert_eq!(tx.rtt(), Duration::ZERO);
+
+        // Sending while `Pending` must immediately return `PausedNoDirectPath` and send 0 bytes.
+        for _ in 0..16 {
+            assert_eq!(
+                tx.send_media_datagram(Bytes::from_static(b"startup-must-not-leak"))
+                    .unwrap(),
+                MediaDatagramOutcome::PausedNoDirectPath
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), rx.recv_raw_datagram())
+                .await
+                .is_err(),
+            "zero media datagrams may traverse primary during startup Pending state"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), rx.inner.conn.read_datagram())
+                .await
+                .is_err(),
+            "primary connection must carry zero media datagrams"
+        );
+
+        tx.close();
+        rx.close();
+        client.close_gracefully().await;
+        server.close_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn direct_only_pause_failed_establishment_stays_paused_forever() {
+        use crate::{IrohEndpoint, IrohEndpointConfig, IrohRelayConfig};
+        use plugged_in_transport::TransportEndpoint;
+
+        // Client is a relay-capable DirectOnlyPause VI endpoint; server is a relay-disabled
+        // peer that emits NO DirectMediaOffer (equivalent to a v2 peer or failed direct lane).
+        let relay = IrohRelayConfig::Custom(vec!["http://127.0.0.1:49999".into()]);
+        let client = IrohEndpoint::bind(
+            IrohEndpointConfig::new(SessionRole::Media)
+                .with_bind_addrs(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+                .with_relay_config(relay)
+                .with_media_relay_policy(MediaRelayPolicy::DirectOnlyPause),
+        )
+        .await
+        .unwrap();
+        let server = IrohEndpoint::bind(
+            IrohEndpointConfig::new(SessionRole::Media)
+                .with_bind_addrs(vec![SocketAddr::from(([127, 0, 0, 1], 0))]),
+        )
+        .await
+        .unwrap();
+        let addrs = server.bound_sockets();
+        let (tx, rx) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                client.connect_peer(server.endpoint_id(), &addrs, None),
+                server.accept(),
+            )
+        })
+        .await
+        .expect("connect timeout")
+        .unwrap();
+        let rx = rx.unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                tx.exchange_post_handshake_grant(token, 100, 160),
+                rx.verify_post_handshake_grant(token, Some(client.endpoint_id()), 100),
+            )
+        })
+        .await
+        .expect("grant timeout")
+        .unwrap();
+
+        // Since server had no DirectMediaOffer, client's direct lane transitions immediately
+        // to `Failed` and `wait_direct_media_lane` returns `false` without timing out.
+        assert!(!tx.wait_direct_media_lane(Duration::from_secs(2)).await);
+        assert!(!tx.has_active_direct_path());
+        for _ in 0..16 {
+            assert_eq!(
+                tx.send_media_datagram(Bytes::from_static(b"failed-lane-must-pause"))
+                    .unwrap(),
+                MediaDatagramOutcome::PausedNoDirectPath
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), rx.recv_raw_datagram())
+                .await
+                .is_err(),
+            "failed direct-lane establishment must never leak media over primary"
+        );
+
+        tx.close();
+        rx.close();
+        client.close_gracefully().await;
+        server.close_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn primary_closure_tears_down_direct_lane_and_watcher_uses_weak_ref() {
+        let (client, server, tx, rx) = connected_relay_media_pair().await;
+        let (_gen, status, dconn) = tx.direct_lane_snapshot();
+        assert_eq!(status, DirectLaneStatus::Active);
+        let dconn = dconn.expect("active direct conn");
+        let weak_inner = Arc::downgrade(&tx.inner);
+
+        // Close ONLY the primary connection directly (simulating peer primary drop).
+        tx.inner.conn.close(42u32.into(), b"primary-drop-test");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = dconn.closed().await;
+            while tx.is_direct_media_lane_active() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("primary closure must immediately close direct lane and clear state");
+        assert!(dconn.close_reason().is_some());
+
+        // Drop `tx` and `client` (which tracks live sessions for mobile offline broadcasts).
+        // The lane watcher holds only a `Weak<SessionInner>`, so nothing retains it.
+        drop(tx);
+        client.close_gracefully().await;
+        drop(client);
+        assert!(
+            weak_inner.upgrade().is_none(),
+            "lane watcher must not retain SessionInner after handles drop"
+        );
+
+        // Also confirm a live, unclosed session's watcher holds only `Weak<SessionInner>`:
+        // dropping all caller + endpoint handles frees `SessionInner` even while `rx` is open.
+        let rx_weak = Arc::downgrade(&rx.inner);
+        let rx_primary = rx.inner.conn.clone();
+        drop(rx);
+        server.close_gracefully().await;
+        drop(server);
+        assert!(
+            rx_weak.upgrade().is_none(),
+            "active lane watcher must not retain SessionInner after handles drop"
+        );
+        rx_primary.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn direct_lane_replacement_preserves_new_lane_and_wakes_receiver() {
+        let (client, server, tx, rx) = connected_relay_media_pair().await;
+        let (gen1, _, old_tx_conn) = tx.direct_lane_snapshot();
+        let old_tx_conn = old_tx_conn.expect("tx lane 1");
+        let old_tx_id = old_tx_conn.stable_id();
+
+        // Start a receive BEFORE replacing the lane so we verify `recv_raw_datagram()` wakes
+        // on `direct_media_notify` when a new direct lane is installed.
+        let recv_task = tokio::spawn({
+            let rx = rx.clone();
+            async move { rx.recv_raw_datagram().await }
+        });
+        tokio::task::yield_now().await;
+
+        // Dial a fresh direct-only connection between the two sibling hubs.
+        let tx_hub = tx.inner.direct_media_hub.clone().expect("tx hub");
+        let rx_hub = rx.inner.direct_media_hub.clone().expect("rx hub");
+        let rx_offer = rx_hub.local_offer().expect("rx offer");
+        let rx_accept = rx_hub.register_expected_peer(tx_hub.endpoint_id());
+        let rx_addr = EndpointAddr::from_parts(
+            rx_offer.endpoint_id.to_iroh().unwrap(),
+            rx_offer.direct_addrs.into_iter().map(TransportAddr::Ip),
+        );
+        let (new_tx_conn, new_rx_conn) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(
+                async {
+                    tx_hub
+                        .endpoint()
+                        .connect(rx_addr, ALPN_VI_DIRECT)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+                async { rx_accept.await.map_err(|e| e.to_string()) },
+            )
+        })
+        .await
+        .expect("replacement dial timed out")
+        .expect("replacement dial ok");
+
+        assert!(rx.install_direct_media_conn(new_rx_conn));
+        assert!(tx.install_direct_media_conn(new_tx_conn));
+        let (gen2, status2, cur_tx_conn) = tx.direct_lane_snapshot();
+        assert_eq!(status2, DirectLaneStatus::Active);
+        assert!(gen2 > gen1);
+        let cur_tx_id = cur_tx_conn.expect("tx lane 2").stable_id();
+        assert_ne!(cur_tx_id, old_tx_id);
+
+        // Wait for the old lane to close and verify stale watcher / stale error checks never
+        // clobber the replacement lane.
+        tokio::time::timeout(Duration::from_secs(2), old_tx_conn.closed())
+            .await
+            .expect("old direct lane must close when replaced");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tx.mark_direct_media_lost_if_matches(gen1, old_tx_id);
+        assert!(tx.is_direct_media_lane_active());
+        assert_eq!(tx.direct_lane_snapshot().0, gen2);
+
+        // Sending on the replacement lane must wake the waiting `recv_raw_datagram()` task.
+        assert_eq!(
+            tx.send_media_datagram(Bytes::from_static(b"after-reconnect"))
+                .unwrap(),
+            MediaDatagramOutcome::SentDirect
+        );
+        let got = tokio::time::timeout(Duration::from_secs(2), recv_task)
+            .await
+            .expect("recv timeout after lane replacement")
+            .expect("recv join")
+            .expect("recv ok");
+        assert_eq!(got.as_ref(), b"after-reconnect");
+
+        // Active media connection getters report live values from the direct lane.
+        assert!(tx.max_datagram_size().is_some());
+        assert!(tx.datagram_send_buffer_space() > 0);
+        assert_eq!(
+            tx.max_datagram_size(),
+            tx.active_media_conn().unwrap().max_datagram_size()
+        );
+        assert_eq!(tx.stats().network_path, tx.network_path());
+
+        tx.close();
+        rx.close();
+        client.close_gracefully().await;
+        server.close_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn relay_direct_only_pause_uses_zero_paths_calls_and_never_leaks_on_drop() {
+        let (client, server, tx, rx) = connected_relay_media_pair().await;
+        assert!(tx.has_relay_transport());
+        assert!(rx.has_relay_transport());
+        assert!(tx.is_direct_media_lane_active());
+        assert!(rx.is_direct_media_lane_active());
+
+        // Reset counter after handshake and verify steady-state sends invoke conn.paths() 0 times.
+        let before = tx.paths_call_count();
+        for i in 0..64u32 {
+            let payload = Bytes::copy_from_slice(&i.to_le_bytes());
+            let outcome = tx
+                .send_media_datagram(payload)
+                .expect("send over direct-only lane");
+            assert_eq!(outcome, MediaDatagramOutcome::SentDirect);
+        }
+        assert_eq!(
+            tx.paths_call_count() - before,
+            0,
+            "direct-only media lane must not call conn.paths() per datagram"
+        );
+        // Confirm at least the first datagram arrived on the receiver over the direct lane.
+        let got = tokio::time::timeout(Duration::from_secs(2), rx.recv_raw_datagram())
+            .await
+            .expect("recv timeout")
+            .expect("recv ok");
+        assert_eq!(got.len(), 4);
+
+        // Drain any already-in-flight direct-lane datagrams, then verify zero leakage of
+        // `must-not-leak` sent after the direct-only lane dropped.
+        tx.force_close_direct_media_lane();
+        assert!(!tx.is_direct_media_lane_active());
+        assert!(!tx.has_active_direct_path());
+        for _ in 0..32 {
+            let outcome = tx
+                .send_media_datagram(Bytes::from_static(b"must-not-leak"))
+                .expect("paused send must not error");
+            assert_eq!(outcome, MediaDatagramOutcome::PausedNoDirectPath);
+        }
+        while let Ok(Ok(bytes)) =
+            tokio::time::timeout(Duration::from_millis(80), rx.recv_raw_datagram()).await
+        {
+            assert_ne!(
+                bytes.as_ref(),
+                b"must-not-leak",
+                "no video datagrams may leak over primary relay-capable connection after direct drop"
+            );
+        }
+
+        tx.close();
+        rx.close();
+        client.close_gracefully().await;
+        server.close_gracefully().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn benchmark_10k_datagrams_paths_gate_vs_direct_media_lane() {
+        const N: usize = 10_000;
+        const ROUNDS: usize = 5;
+        let payload = Bytes::from(vec![0x5Au8; 1100]);
+
+        let (client, server, tx_direct, rx_direct) = connected_relay_media_pair().await;
+
+        // Build a view over the same primary connection WITHOUT a direct-only lane to measure
+        // the exact legacy `check_direct_fast()` (`conn.paths()` lock + clone per packet) cost.
+        let tx_legacy = IrohSession {
+            inner: Arc::new(SessionInner {
+                #[cfg(test)]
+                bulk_pause: Mutex::default(),
+                #[cfg(test)]
+                bulk_header_received: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                paths_call_count: AtomicU64::new(0),
+                conn: tx_direct.inner.conn.clone(),
+                local_id: tx_direct.inner.local_id,
+                role: SessionRole::Media,
+                relay_configured: true,
+                media_relay_policy: MediaRelayPolicy::DirectOnlyPause,
+                clipboard_relay_policy: tx_direct.inner.clipboard_relay_policy,
+                direct_lane_required: false,
+                direct_media_hub: None,
+                direct_lane: std::sync::RwLock::new(DirectLaneState::new(false)),
+                direct_media_notify: tokio::sync::Notify::new(),
+                grant_verified: AtomicBool::new(true),
+                verified_grant: Mutex::new(None),
+                path_gate: Arc::new(PathGateState::new(false)),
+                counters: Arc::new(GateCounters::default()),
+                low_rate_limiter: Mutex::new(LowRateLimiter::default()),
+            }),
+        };
+
+        // Drain both direct-lane and primary connections on the receiver and count delivered
+        // packets separately from sender enqueue time.
+        let drain_stop = Arc::new(AtomicBool::new(false));
+        let received_direct = Arc::new(AtomicU64::new(0));
+        let received_primary = Arc::new(AtomicU64::new(0));
+        let direct_drainer = tokio::spawn({
+            let flag = Arc::clone(&drain_stop);
+            let rx = rx_direct.clone();
+            let count = Arc::clone(&received_direct);
+            async move {
+                while !flag.load(Ordering::Relaxed) {
+                    if let Ok(Ok(_)) =
+                        tokio::time::timeout(Duration::from_millis(20), rx.recv_raw_datagram())
+                            .await
+                    {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        let primary_drainer = tokio::spawn({
+            let flag = Arc::clone(&drain_stop);
+            let conn = rx_direct.inner.conn.clone();
+            let count = Arc::clone(&received_primary);
+            async move {
+                while !flag.load(Ordering::Relaxed) {
+                    if let Ok(Ok(_)) =
+                        tokio::time::timeout(Duration::from_millis(20), conn.read_datagram()).await
+                    {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+
+        // Warm both paths once, then run ROUNDS of N datagrams and report medians.
+        assert_eq!(
+            tx_legacy.send_media_datagram(payload.clone()).unwrap(),
+            MediaDatagramOutcome::SentDirect
+        );
+        assert_eq!(
+            tx_direct.send_media_datagram(payload.clone()).unwrap(),
+            MediaDatagramOutcome::SentDirect
+        );
+        let legacy_before = tx_legacy.paths_call_count();
+        let direct_before = tx_direct.paths_call_count();
+
+        let mut legacy_samples = Vec::with_capacity(ROUNDS);
+        let mut direct_samples = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let t_legacy = Instant::now();
+            for _ in 0..N {
+                assert_eq!(
+                    tx_legacy.send_media_datagram(payload.clone()).unwrap(),
+                    MediaDatagramOutcome::SentDirect
+                );
+            }
+            legacy_samples.push(t_legacy.elapsed());
+
+            let t_direct = Instant::now();
+            for _ in 0..N {
+                assert_eq!(
+                    tx_direct.send_media_datagram(payload.clone()).unwrap(),
+                    MediaDatagramOutcome::SentDirect
+                );
+            }
+            direct_samples.push(t_direct.elapsed());
+        }
+        let drain_start = Instant::now();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drain_stop.store(true, Ordering::Relaxed);
+        let _ = direct_drainer.await;
+        let _ = primary_drainer.await;
+        let drain_elapsed = drain_start.elapsed();
+
+        legacy_samples.sort_unstable();
+        direct_samples.sort_unstable();
+        let legacy_elapsed = legacy_samples[legacy_samples.len() / 2];
+        let direct_elapsed = direct_samples[direct_samples.len() / 2];
+        let legacy_paths = tx_legacy.paths_call_count() - legacy_before;
+        let direct_paths = tx_direct.paths_call_count() - direct_before;
+        let rx_direct_count = received_direct.load(Ordering::Relaxed);
+        let rx_primary_count = received_primary.load(Ordering::Relaxed);
+
+        assert_eq!(legacy_paths, (N * ROUNDS) as u64);
+        assert_eq!(direct_paths, 0);
+        assert!(
+            rx_direct_count > 0,
+            "expected peer to actually receive direct-lane datagrams"
+        );
+        assert!(
+            rx_primary_count > 0,
+            "expected peer to actually receive legacy primary datagrams"
+        );
+
+        let legacy_ns = legacy_elapsed.as_nanos() as f64 / N as f64;
+        let direct_ns = direct_elapsed.as_nanos() as f64 / N as f64;
+        eprintln!(
+            "iroh 10k datagrams (multi_thread, median of {ROUNDS}, enqueue only): legacy conn.paths() = {:?} ({legacy_ns:.1} ns/dgram, paths_calls={legacy_paths}) vs direct-only lane = {:?} ({direct_ns:.1} ns/dgram, paths_calls={direct_paths}) => {:.2}x faster | delivery (after {:?} drain): direct_rx={rx_direct_count}/{}, primary_rx={rx_primary_count}/{}",
+            legacy_elapsed,
+            direct_elapsed,
+            legacy_ns / direct_ns.max(1.0),
+            drain_elapsed,
+            N * ROUNDS + 1,
+            N * ROUNDS + 1,
+        );
+
+        tx_direct.close();
+        rx_direct.close();
+        client.close_gracefully().await;
+        server.close_gracefully().await;
     }
 }

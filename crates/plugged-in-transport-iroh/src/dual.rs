@@ -117,10 +117,8 @@ impl IrohDualRig {
             .with_relay_auth_token(config.relay_auth_token);
         vi_cfg.enable_portmapper = config.enable_portmapper;
 
-        let (vo_input, vi_media) = tokio::try_join!(
-            IrohEndpoint::bind(vo_cfg),
-            IrohEndpoint::bind(vi_cfg),
-        )?;
+        let (vo_input, vi_media) =
+            tokio::try_join!(IrohEndpoint::bind(vo_cfg), IrohEndpoint::bind(vi_cfg),)?;
 
         if vo_input.endpoint_id() == vi_media.endpoint_id() {
             vo_input.close_gracefully().await;
@@ -250,7 +248,10 @@ impl IrohDualRig {
     /// The JSON wire form carries only `vo_endpoint_id`, `vi_endpoint_id`, `relay_urls`, and
     /// `admission_token`; the bound sockets ride along in-process only (`#[serde(skip)]`).
     #[must_use]
-    pub fn session_endpoints(&self, admission_token: Option<String>) -> plugged_in_protocol::IrohSessionEndpoints {
+    pub fn session_endpoints(
+        &self,
+        admission_token: Option<String>,
+    ) -> plugged_in_protocol::IrohSessionEndpoints {
         plugged_in_protocol::IrohSessionEndpoints {
             vo_endpoint_id: self.vo_input.endpoint_id().to_hex(),
             vi_endpoint_id: self.vi_media.endpoint_id().to_hex(),
