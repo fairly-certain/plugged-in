@@ -380,6 +380,108 @@ pub fn read_drag_pasteboard_file_urls() -> Vec<PathBuf> {
     })
 }
 
+/// Inspect `NSPasteboard.generalPasteboard` and return any local `public.file-url` entries.
+///
+/// Mirrors [`read_drag_pasteboard_file_urls`] for remote-to-local file copy/paste symmetry.
+pub fn read_general_pasteboard_file_urls() -> Result<Vec<PathBuf>, String> {
+    autoreleasepool(|_| {
+        let pb_cls = class(c"NSPasteboard")?;
+        // SAFETY: `+[NSPasteboard generalPasteboard]` takes no arguments and returns an
+        // autoreleased `NSPasteboard *` that `msg_send!` retains.
+        let pb: Option<Retained<AnyObject>> = unsafe { msg_send![pb_cls, generalPasteboard] };
+        let pb = pb.ok_or_else(|| "NSPasteboard generalPasteboard returned nil".to_string())?;
+        Ok(read_file_urls_from_pasteboard(&pb))
+    })
+}
+
+/// Metadata describing a single lazy file promise ready for `NSFilePromiseProvider` /
+/// `NSDraggingSession`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePromiseDescriptor {
+    /// Validated single-component file basename (no path separators or NUL bytes).
+    pub file_name: String,
+    /// Uniform Type Identifier (UTI) inferred for the promised item.
+    pub uti: String,
+    /// Backing lazy path (typically inside [`MacLoopbackNfsMount`]).
+    pub lazy_path: PathBuf,
+}
+
+/// Infer a Uniform Type Identifier (UTI) for `path` from directory metadata or file extension.
+#[must_use]
+pub fn infer_uti_for_path(path: &Path) -> &'static str {
+    if path.is_dir() {
+        return "public.folder";
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return "public.data";
+    };
+    if ext.eq_ignore_ascii_case("pdf") {
+        "com.adobe.pdf"
+    } else if ext.eq_ignore_ascii_case("png") {
+        "public.png"
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        "public.jpeg"
+    } else if ext.eq_ignore_ascii_case("txt") {
+        "public.plain-text"
+    } else if ext.eq_ignore_ascii_case("json") {
+        "public.json"
+    } else if ext.eq_ignore_ascii_case("zip") {
+        "public.zip-archive"
+    } else {
+        "public.data"
+    }
+}
+
+/// Validate `paths` and build [`FilePromiseDescriptor`] entries ready for `NSFilePromiseProvider`
+/// / `NSDraggingSession`.
+pub fn build_file_promise_descriptors(
+    paths: &[PathBuf],
+) -> Result<Vec<FilePromiseDescriptor>, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    if paths.is_empty() {
+        return Err("no paths provided for file promise descriptors".to_string());
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if path.as_os_str().as_bytes().contains(&0) {
+            return Err(format!(
+                "file promise path must not contain NUL byte: {}",
+                path.display()
+            ));
+        }
+        let raw_name = path.file_name().ok_or_else(|| {
+            format!(
+                "file promise path must have a valid basename: {}",
+                path.display()
+            )
+        })?;
+        let file_name = raw_name
+            .to_str()
+            .ok_or_else(|| {
+                format!(
+                    "file promise basename is not valid UTF-8: {}",
+                    path.display()
+                )
+            })?
+            .to_string();
+        if file_name.is_empty()
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains(['/', '\\', '\0'])
+        {
+            return Err(format!("unsafe file promise basename: {file_name:?}"));
+        }
+        let uti = infer_uti_for_path(path).to_string();
+        out.push(FilePromiseDescriptor {
+            file_name,
+            uti,
+            lazy_path: path.clone(),
+        });
+    }
+    Ok(out)
+}
+
 /// Publish local file URLs (typically pointing into [`MacLoopbackNfsMount`]) onto
 /// `NSPasteboard.generalPasteboard` so `Cmd+V` into Finder/Chrome/Slack/editors stays lazy.
 pub fn publish_lazy_file_urls_to_clipboard(paths: &[PathBuf]) -> Result<(), String> {
@@ -825,5 +927,72 @@ mod tests {
         .expect("idempotent unmount");
         assert_eq!(shutdown_calls, 1);
         assert_eq!(removed_dirs, 1);
+    }
+
+    #[test]
+    fn infer_uti_for_path_maps_extensions_and_directories() {
+        assert_eq!(
+            infer_uti_for_path(Path::new("/tmp/doc.pdf")),
+            "com.adobe.pdf"
+        );
+        assert_eq!(
+            infer_uti_for_path(Path::new("/tmp/DOC.PDF")),
+            "com.adobe.pdf"
+        );
+        assert_eq!(infer_uti_for_path(Path::new("/tmp/img.png")), "public.png");
+        assert_eq!(infer_uti_for_path(Path::new("/tmp/a.jpg")), "public.jpeg");
+        assert_eq!(infer_uti_for_path(Path::new("/tmp/a.JPEG")), "public.jpeg");
+        assert_eq!(
+            infer_uti_for_path(Path::new("/tmp/readme.txt")),
+            "public.plain-text"
+        );
+        assert_eq!(
+            infer_uti_for_path(Path::new("/tmp/cfg.json")),
+            "public.json"
+        );
+        assert_eq!(
+            infer_uti_for_path(Path::new("/tmp/arc.zip")),
+            "public.zip-archive"
+        );
+        assert_eq!(
+            infer_uti_for_path(Path::new("/tmp/blob.bin")),
+            "public.data"
+        );
+        assert_eq!(infer_uti_for_path(Path::new("/tmp/noext")), "public.data");
+
+        let dir = std::env::temp_dir().join(format!("plugged-in-uti-dir-{}", std::process::id()));
+        let _ = fs::remove_dir(&dir);
+        fs::create_dir(&dir).expect("create temp dir");
+        assert_eq!(infer_uti_for_path(&dir), "public.folder");
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn build_file_promise_descriptors_validates_names_and_rejects_bad_paths() {
+        assert!(build_file_promise_descriptors(&[]).is_err());
+        assert!(build_file_promise_descriptors(&[PathBuf::from("/")]).is_err());
+        assert!(build_file_promise_descriptors(&[PathBuf::from("/tmp/..")]).is_err());
+        assert!(build_file_promise_descriptors(&[PathBuf::from("bad\\name.txt")]).is_err());
+
+        let paths = vec![
+            PathBuf::from("/tmp/report.pdf"),
+            PathBuf::from("/tmp/data.json"),
+        ];
+        let descriptors = build_file_promise_descriptors(&paths).expect("valid descriptors");
+        assert_eq!(
+            descriptors,
+            vec![
+                FilePromiseDescriptor {
+                    file_name: "report.pdf".to_string(),
+                    uti: "com.adobe.pdf".to_string(),
+                    lazy_path: PathBuf::from("/tmp/report.pdf"),
+                },
+                FilePromiseDescriptor {
+                    file_name: "data.json".to_string(),
+                    uti: "public.json".to_string(),
+                    lazy_path: PathBuf::from("/tmp/data.json"),
+                },
+            ]
+        );
     }
 }

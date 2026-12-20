@@ -23,7 +23,9 @@ pub use display_mode::{
     MacDisplayModeBackend, display_id_for_uuid, display_uuid_for_id, online_display_uuids,
 };
 pub use drag_drop::{
-    MacLoopbackNfsMount, publish_lazy_file_urls_to_clipboard, read_drag_pasteboard_file_urls,
+    FilePromiseDescriptor, MacLoopbackNfsMount, build_file_promise_descriptors, infer_uti_for_path,
+    publish_lazy_file_urls_to_clipboard, read_drag_pasteboard_file_urls,
+    read_general_pasteboard_file_urls,
 };
 pub use driver::MacSyntheticDriver;
 pub use ffi::{

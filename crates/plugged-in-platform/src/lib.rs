@@ -53,6 +53,14 @@ pub use lazy_fs::{
     LAZY_FS_ROOT_HANDLE, LazyFsEntry, LazyFsError, LazyRemoteFs, MemoryLazyFs,
     host_supports_lazy_mount,
 };
+#[cfg(target_os = "linux")]
+pub use linux::drag_drop::{
+    decode_uri_list, encode_uri_list, publish_file_uris_to_clipboard, read_file_uris_from_clipboard,
+};
+#[cfg(target_os = "linux")]
+pub use linux::uhid_touchpad::{
+    LinuxUhidTouchpad, TouchpadContact, encode_ptp_input_report, is_uhid_available,
+};
 #[cfg(target_os = "macos")]
 pub use macos::viewer_tap::{
     MacViewerInputTap, MacViewerTapEvent, MacViewerTapMode, is_macos_system_chord,

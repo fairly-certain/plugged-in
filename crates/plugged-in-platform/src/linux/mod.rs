@@ -4,17 +4,22 @@ pub mod capture;
 pub mod clipboard;
 mod cursor;
 pub mod display_mode;
+pub mod drag_drop;
 pub mod driver;
 pub mod fuse_mount;
 pub mod power;
 pub mod remote_desktop;
 pub mod screencast;
 pub mod uhid;
+pub mod uhid_touchpad;
 pub mod uinput;
 
 pub use capture::{LinuxCaptureControl, run_wayland_capture};
 pub use clipboard::LinuxClipboard;
 pub use display_mode::LinuxDisplayModeBackend;
+pub use drag_drop::{
+    decode_uri_list, encode_uri_list, publish_file_uris_to_clipboard, read_file_uris_from_clipboard,
+};
 pub use driver::LinuxSyntheticDriver;
 pub use fuse_mount::{LinuxFuseMount, LinuxFuseMountConfig};
 pub use power::LinuxPowerBackend;
@@ -32,6 +37,7 @@ pub use uhid::{
     PtpScrollFrames, PtpTwoFingerScrollTranslator, encode_ptp_input_report, ptp_report_descriptor,
     uhid_touchpad_env_enabled, uhid_touchpad_opt_in_enabled,
 };
+pub use uhid_touchpad::{TouchpadContact, is_uhid_available};
 pub use uinput::LinuxUinputInjector;
 
 // Each portal worker owns a short-lived Tokio runtime. ashpd's default proxy
