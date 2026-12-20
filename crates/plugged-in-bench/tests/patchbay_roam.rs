@@ -2394,7 +2394,7 @@ mod linux {
             pair.dial_vi.granted_buffers(),
         );
         ensure!(
-            vi_buf.send_bytes < vo_buf.send_bytes && vi_buf.recv_bytes >= vo_buf.recv_bytes,
+            vi_buf.send_bytes >= vo_buf.send_bytes && vi_buf.recv_bytes >= vo_buf.recv_bytes,
             "kernel buffers must follow the role profiles (VO {vo_buf:?}, VI {vi_buf:?})"
         );
         let host_vi_buf = pair.listen_vi.granted_buffers();
