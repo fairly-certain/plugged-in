@@ -334,6 +334,11 @@ unsafe extern "C" {
         decompression_session_out: *mut VTDecompressionSessionRef,
     ) -> OSStatus;
 
+    pub fn VTDecompressionSessionCanAcceptFormatDescription(
+        session: VTDecompressionSessionRef,
+        new_format_desc: CMFormatDescriptionRef,
+    ) -> u8;
+
     pub fn VTDecompressionSessionDecodeFrame(
         session: VTDecompressionSessionRef,
         sample_buffer: CMSampleBufferRef,

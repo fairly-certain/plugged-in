@@ -229,7 +229,15 @@ impl VirtualAbrV4 {
             self.stress_until_us = now_us.saturating_add(1_500_000);
             let eff_q = q_inst.max(silence_ms - min_rtt).max(35.0);
             let severe = q_inst > cliff_q * 1.4 || silence_tripped;
-            let ratio = if severe {
+            let ratio = if min_rtt < LAN_RTT_THRESHOLD_MS {
+                // On LAN links (`min_rtt < 12 ms`), avoid collapsing bitrate by 88% during a
+                // transient 100-180 ms Wi-Fi background scan pause.
+                if severe {
+                    (min_rtt / (min_rtt + eff_q * 1.6)).clamp(0.35, 0.55)
+                } else {
+                    (min_rtt / (min_rtt + eff_q)).clamp(0.45, 0.65)
+                }
+            } else if severe {
                 (min_rtt / (min_rtt + eff_q * 1.6)).clamp(0.12, 0.35)
             } else {
                 (min_rtt / (min_rtt + eff_q)).clamp(0.18, 0.48)
@@ -471,9 +479,13 @@ const CLIFF_CONFIRM_SAMPLES: u32 = 2;
 /// one 102.4 ms 802.11 DTIM beacon sleep interval (matching `VirtualAbrV4::on_tick`'s 120 ms
 /// silence grace) so periodic 100 ms Wi-Fi power-save holds don't false-trigger a blackout cut.
 const DTIM_SILENCE_FLOOR_MS: f64 = 120.0;
+/// RTT threshold (ms) below which a link is classified as LAN for Wi-Fi scan protection.
+const LAN_RTT_THRESHOLD_MS: f64 = 12.0;
 /// Window (250 ms) after a zero-loss cut during which a return to `min_rtt + 15 ms` triggers
 /// fast false-alarm bitrate recovery.
 const FALSE_ALARM_RECOVERY_WINDOW_US: u64 = 250_000;
+/// Extended recovery window (350 ms) for brief LAN Wi-Fi scans with 1-2 dropped frames.
+const LAN_FALSE_ALARM_RECOVERY_WINDOW_US: u64 = 350_000;
 /// Margin above `min_rtt` considered "recovered to baseline" for fast false-alarm recovery.
 const FALSE_ALARM_RTT_MARGIN_MS: f64 = 15.0;
 /// Fraction of pre-cut bitrate restored upon fast false-alarm recovery.
@@ -483,6 +495,7 @@ const FALSE_ALARM_RESTORE_RATIO: f64 = 0.80;
 struct FalseAlarmRecovery {
     pre_cut_mbps: f64,
     cut_at_us: u64,
+    drops_in_window: u32,
 }
 
 /// Live sender-side ABR + IDR recovery coordinator wrapping [`VirtualAbrV4`].
@@ -517,6 +530,8 @@ pub struct LiveVideoAbr {
     pending_recovery_frame_id: Option<u32>,
     last_idr_sent_us: u64,
     congestion_events: u64,
+    lan_window_drops: u32,
+    lan_window_start_us: u64,
 }
 
 impl LiveVideoAbr {
@@ -552,6 +567,8 @@ impl LiveVideoAbr {
             pending_recovery_frame_id: None,
             last_idr_sent_us: 0,
             congestion_events: 0,
+            lan_window_drops: 0,
+            lan_window_start_us: 0,
         }
     }
 
@@ -639,6 +656,8 @@ impl LiveVideoAbr {
         self.consecutive_elevated = 0;
         self.pending_false_alarm = None;
         self.saw_loss_since_tick = false;
+        self.lan_window_drops = 0;
+        self.lan_window_start_us = 0;
         self.last_media_progress_us = now_us;
         self.resume_grace_until_us = now_us.saturating_add(IDLE_RESUME_GRACE_US);
     }
@@ -646,6 +665,15 @@ impl LiveVideoAbr {
     /// Record a QUIC congestion event counter snapshot (distinct from reassembly drops).
     pub fn set_quic_congestion_events(&mut self, ce: u64) {
         self.congestion_events = ce;
+    }
+
+    fn false_alarm_window_us(&self) -> u64 {
+        let min_rtt = self.inner.min_rtt();
+        if min_rtt.is_finite() && min_rtt < LAN_RTT_THRESHOLD_MS {
+            LAN_FALSE_ALARM_RECOVERY_WINDOW_US
+        } else {
+            FALSE_ALARM_RECOVERY_WINDOW_US
+        }
     }
 
     /// Anchor the active-send silence timer on first transmitted frame so a total initial
@@ -686,8 +714,9 @@ impl LiveVideoAbr {
         self.last_ack_seq = Some(ack_seq);
 
         // Expire any stale false-alarm recovery window before evaluating this ACK.
+        let fa_window_us = self.false_alarm_window_us();
         if let Some(fa) = self.pending_false_alarm
-            && now_us.saturating_sub(fa.cut_at_us) > FALSE_ALARM_RECOVERY_WINDOW_US
+            && now_us.saturating_sub(fa.cut_at_us) > fa_window_us
         {
             self.pending_false_alarm = None;
         }
@@ -721,11 +750,46 @@ impl LiveVideoAbr {
 
         // Never treat FEC-repaired loss (`delta_fec > 0 && delta_drop == 0`) or an isolated
         // `delta_ce == 1` as `genuine_loss` bypassing cliff confirmation, resume grace, or
-        // fast false-alarm recovery.
-        let genuine_loss = delta_drop > 0 || (delta_ce >= 2 && self.inner.excess_queue_ms() > 15.0);
+        // fast false-alarm recovery. On LAN (`min_rtt < 12 ms`), allow at most 2 cumulative
+        // dropped frames across the 350 ms recovery window so a brief Wi-Fi background scan
+        // keeps fast recovery armed while sustained 1-drop-per-ACK congestion cancels it.
+        let min_rtt_before = self.inner.min_rtt();
+        let is_lan = min_rtt_before.is_finite() && min_rtt_before < LAN_RTT_THRESHOLD_MS;
+        let ce_loss = delta_ce >= 2 && self.inner.excess_queue_ms() > 15.0;
+        let genuine_loss = delta_drop > 0 || ce_loss;
+        if self.lan_window_drops > 0
+            && now_us.saturating_sub(self.lan_window_start_us) > LAN_FALSE_ALARM_RECOVERY_WINDOW_US
+        {
+            self.lan_window_drops = 0;
+            self.lan_window_start_us = 0;
+        }
+        if is_lan && delta_drop > 0 {
+            if self.lan_window_drops == 0 {
+                self.lan_window_start_us = now_us;
+            }
+            self.lan_window_drops = self.lan_window_drops.saturating_add(delta_drop);
+        } else if !is_lan {
+            self.lan_window_drops = 0;
+            self.lan_window_start_us = 0;
+        }
+        let lan_brief_drop = if let Some(fa) = &mut self.pending_false_alarm {
+            // Anchor the 2-drop cumulative budget directly to the active recovery
+            // window so an earlier pre-cliff drop timestamp can never expire and
+            // refill the budget mid-recovery.
+            if is_lan && delta_drop > 0 && !ce_loss {
+                fa.drops_in_window = fa.drops_in_window.saturating_add(delta_drop);
+                fa.drops_in_window <= 2
+            } else {
+                false
+            }
+        } else {
+            is_lan && delta_drop > 0 && !ce_loss && self.lan_window_drops <= 2
+        };
         if genuine_loss {
             self.saw_loss_since_tick = true;
-            self.pending_false_alarm = None;
+            if !lan_brief_drop {
+                self.pending_false_alarm = None;
+            }
         }
 
         // Extract RTT ONLY when the receiver echoed a NEW sender probe timestamp and
@@ -746,6 +810,7 @@ impl LiveVideoAbr {
             None
         };
 
+        let pre_ack_mbps = self.inner.current_mbps;
         if needs_keyframe || delta_drop > 0 {
             self.keyframe_latched = true;
             if delta_drop > 0 {
@@ -778,11 +843,13 @@ impl LiveVideoAbr {
         let min_rtt = self.inner.min_rtt();
         let in_resume_grace = now_us < self.resume_grace_until_us;
 
-        // Fast false-alarm recovery: if a recent zero-loss cliff/silence cut was triggered by an
-        // isolated 100 ms DTIM beacon hold and RTT snaps back within `min_rtt + 15 ms` with zero
-        // loss within 250 ms, restore 80% of pre-cut bitrate and clear post-cut hold/queue state.
+        // Fast false-alarm recovery: if a recent cliff/silence cut was triggered by an isolated
+        // DTIM beacon hold or brief LAN Wi-Fi scan (1-2 dropped frames) and RTT snaps back
+        // within `min_rtt + 15 ms` with zero drops and no keyframe request, restore 80% of
+        // pre-cut bitrate and clear post-cut hold/queue state.
         if let Some(fa) = self.pending_false_alarm
             && !genuine_loss
+            && !needs_keyframe
             && min_rtt.is_finite()
             && rtt_ms <= min_rtt + FALSE_ALARM_RTT_MARGIN_MS
         {
@@ -796,6 +863,8 @@ impl LiveVideoAbr {
             self.inner.clean_ticks = 0;
             self.pending_false_alarm = None;
             self.consecutive_elevated = 0;
+            self.lan_window_drops = 0;
+            self.lan_window_start_us = 0;
         }
 
         // Suppress wake-up RTT spike pollution during the idle-to-active resume grace window.
@@ -821,10 +890,23 @@ impl LiveVideoAbr {
             if genuine_loss || self.consecutive_elevated >= CLIFF_CONFIRM_SAMPLES {
                 let pre_cut_mbps = self.inner.current_mbps;
                 let drain = self.inner.check_fast_cliff(now_us, Some(rtt_ms), 0.0);
-                if drain.is_some() && !genuine_loss && self.inner.current_mbps < pre_cut_mbps {
+                if drain.is_some()
+                    && (!genuine_loss || lan_brief_drop)
+                    && self.inner.current_mbps < pre_ack_mbps
+                {
+                    let restore_base = if lan_brief_drop {
+                        pre_ack_mbps
+                    } else {
+                        pre_cut_mbps
+                    };
                     self.pending_false_alarm.get_or_insert(FalseAlarmRecovery {
-                        pre_cut_mbps,
+                        pre_cut_mbps: restore_base,
                         cut_at_us: now_us,
+                        drops_in_window: if lan_brief_drop {
+                            self.lan_window_drops.max(delta_drop)
+                        } else {
+                            0
+                        },
                     });
                 }
                 return drain;
@@ -862,8 +944,9 @@ impl LiveVideoAbr {
             self.consecutive_elevated = 0;
         }
 
+        let fa_window_us = self.false_alarm_window_us();
         if let Some(fa) = self.pending_false_alarm
-            && now_us.saturating_sub(fa.cut_at_us) > FALSE_ALARM_RECOVERY_WINDOW_US
+            && now_us.saturating_sub(fa.cut_at_us) > fa_window_us
         {
             self.pending_false_alarm = None;
         }
@@ -912,6 +995,7 @@ impl LiveVideoAbr {
                                 self.pending_false_alarm.get_or_insert(FalseAlarmRecovery {
                                     pre_cut_mbps,
                                     cut_at_us: now_us,
+                                    drops_in_window: 0,
                                 });
                             }
                             drain
@@ -950,6 +1034,7 @@ impl LiveVideoAbr {
                     self.pending_false_alarm.get_or_insert(FalseAlarmRecovery {
                         pre_cut_mbps: pre_tick_mbps,
                         cut_at_us: now_us,
+                        drops_in_window: 0,
                     });
                 }
             }
@@ -2164,6 +2249,220 @@ mod tests {
         assert_eq!(act.fec_group_size, 0);
         assert!(abr.inner.in_startup);
         assert_eq!(abr.idr_retry_cooldown_us(), 60_000); // clamped (5 + 30 -> 60 ms)
+    }
+
+    #[test]
+    fn lan_wifi_scan_with_one_lost_frame_uses_gentler_floor_and_recovers_to_80pct() {
+        // Part A: VirtualAbrV4 LAN cliff floor (`min_rtt = 3 ms`, 150 ms scan queue) clamps to
+        // 0.35x instead of collapsing by 88% to 0.12x; WAN (`min_rtt = 30 ms`) keeps 0.12x.
+        let mut lan = VirtualAbrV4::new(0.75, 50.0);
+        lan.current_mbps = 40.0;
+        lan.on_tick(50_000, &[3.0], 0.0, 0);
+        assert!(lan.check_fast_cliff(100_000, Some(153.0), 0.0).is_some());
+        assert!(
+            lan.current_mbps >= 14.0 - 1e-6,
+            "3 ms LAN severe cliff cut must floor at 0.35x (got {} Mbps from 40 Mbps)",
+            lan.current_mbps
+        );
+
+        let mut wan = VirtualAbrV4::new(0.75, 50.0);
+        wan.current_mbps = 40.0;
+        wan.on_tick(50_000, &[30.0], 0.0, 0);
+        assert!(wan.check_fast_cliff(100_000, Some(1_030.0), 0.0).is_some());
+        assert!(
+            (wan.current_mbps - 4.8).abs() < 1e-6,
+            "WAN severe cliff cut must keep 0.12x floor (got {} Mbps)",
+            wan.current_mbps
+        );
+
+        // Part B: LiveVideoAbr 3 ms LAN streaming at 40 Mbps hits a 150 ms Wi-Fi background scan
+        // with 1 dropped frame (both cliff-cut-on-ACK and silence-cut-before-ACK paths), then
+        // recovers to >= 80% (32 Mbps) promptly once ACKs return to baseline RTT with 0 drops.
+        let mut abr = LiveVideoAbr::new(1, 40_000, 750, 50_000);
+        let mut now_us: u64 = 0;
+        let mut seq: u32 = 0;
+        for _ in 1..=10 {
+            now_us += 16_667;
+            seq += 1;
+            abr.on_video_ack(now_us, 1, seq, seq, 0, 0, false, now_us - 3_000, 0);
+            let _ = abr.poll_action(now_us, false);
+        }
+        let pre_scan_kbps = abr.current_kbps();
+        assert!((abr.min_rtt_ms() - 3.0).abs() < 0.1);
+
+        // 150 ms Wi-Fi scan pause returns with 1 lost frame and 152 ms fresh held probe RTT.
+        now_us += 150_000;
+        seq += 1;
+        let drain = abr.on_video_ack(now_us, 1, seq, seq - 1, 0, 1, true, now_us - 152_000, 0);
+        assert!(drain.is_some());
+        let cut_kbps = abr.current_kbps();
+        assert!(
+            cut_kbps >= (pre_scan_kbps as f64 * 0.29) as u32,
+            "LAN scan cut must not collapse by 88% (cut={cut_kbps}, pre={pre_scan_kbps})"
+        );
+        let _ = abr.poll_action(now_us, false);
+
+        // Subsequent ACK still waiting for keyframe must NOT restore early.
+        now_us += 16_667;
+        seq += 1;
+        abr.on_video_ack(now_us, 1, seq, seq - 1, 0, 1, true, now_us - 3_500, 0);
+        assert_eq!(abr.current_kbps(), cut_kbps);
+
+        // Recovery ACK ~300 ms after cut (inside 350 ms LAN window, past 250 ms WAN window):
+        // zero new drops, !needs_keyframe, baseline RTT -> restores to >= 80% of pre-scan bitrate.
+        now_us += 280_000;
+        seq += 1;
+        abr.on_video_ack(now_us, 1, seq, seq, 0, 1, false, now_us - 3_500, 0);
+        let restored_kbps = abr.current_kbps();
+        assert!(
+            restored_kbps >= (pre_scan_kbps as f64 * 0.80).round() as u32,
+            "LAN Wi-Fi scan with 1 lost frame must recover to >= 80% (restored={restored_kbps}, pre={pre_scan_kbps})"
+        );
+
+        // Part B2: Silence cut fires during the scan before the ACK with 1 lost frame arrives.
+        let mut sc = LiveVideoAbr::new(1, 40_000, 750, 50_000);
+        let mut s_now: u64 = 0;
+        let mut s_seq: u32 = 0;
+        for _ in 1..=10 {
+            s_now += 16_667;
+            s_seq += 1;
+            sc.on_video_ack(s_now, 1, s_seq, s_seq, 0, 0, false, s_now - 3_000, 0);
+            let _ = sc.poll_action(s_now, false);
+        }
+        let s_pre = sc.current_kbps();
+        s_now += 130_000;
+        let _ = sc.poll_action(s_now, false);
+        s_now += 16_667;
+        let _ = sc.poll_action(s_now, false);
+        assert!(sc.current_kbps() < s_pre, "silence cut should have fired");
+        // First post-scan ACK reports 1 dropped frame + normal RTT, then next clean ACK restores.
+        s_now += 10_000;
+        s_seq += 1;
+        sc.on_video_ack(s_now, 1, s_seq, s_seq - 1, 0, 1, true, s_now - 3_500, 0);
+        s_now += 16_667;
+        s_seq += 1;
+        sc.on_video_ack(s_now, 1, s_seq, s_seq, 0, 1, false, s_now - 3_500, 0);
+        assert!(
+            sc.current_kbps() >= (s_pre as f64 * 0.80).round() as u32,
+            "silence-cut LAN scan with 1 lost frame must recover to >= 80% (got {}, pre={s_pre})",
+            sc.current_kbps()
+        );
+
+        // Part C: Heavy burst (> 2 drops) on LAN still clears pending_false_alarm permanently.
+        let mut burst = LiveVideoAbr::new(1, 40_000, 750, 50_000);
+        let mut b_now: u64 = 0;
+        let mut b_seq: u32 = 0;
+        for _ in 1..=10 {
+            b_now += 16_667;
+            b_seq += 1;
+            burst.on_video_ack(b_now, 1, b_seq, b_seq, 0, 0, false, b_now - 3_000, 0);
+            let _ = burst.poll_action(b_now, false);
+        }
+        let b_pre = burst.current_kbps();
+        b_now += 150_000;
+        b_seq += 1;
+        let _ = burst.on_video_ack(b_now, 1, b_seq, b_seq - 3, 0, 3, true, b_now - 152_000, 0);
+        let b_cut = burst.current_kbps();
+        assert!(b_cut < b_pre / 2);
+        b_now += 16_667;
+        b_seq += 1;
+        burst.on_video_ack(b_now, 1, b_seq, b_seq, 0, 3, false, b_now - 3_500, 0);
+        assert_eq!(burst.current_kbps(), b_cut);
+
+        // Part D: Three consecutive 1-drop ACKs on LAN exceed the 2-drop cumulative budget
+        // across the recovery window and cancel pending_false_alarm so a later clean ACK
+        // neither restores 80% nor clears the congestion hold.
+        let mut rep = LiveVideoAbr::new(1, 40_000, 750, 50_000);
+        let mut r_now: u64 = 0;
+        let mut r_seq: u32 = 0;
+        for _ in 1..=10 {
+            r_now += 16_667;
+            r_seq += 1;
+            rep.on_video_ack(r_now, 1, r_seq, r_seq, 0, 0, false, r_now - 3_000, 0);
+            let _ = rep.poll_action(r_now, false);
+        }
+        // Drop #1 with cliff spike arms pending_false_alarm (1/2 cumulative drops).
+        r_now += 150_000;
+        r_seq += 1;
+        let _ = rep.on_video_ack(r_now, 1, r_seq, r_seq - 1, 0, 1, true, r_now - 152_000, 0);
+        assert!(rep.pending_false_alarm.is_some());
+        // Drop #2 (2/2 cumulative drops).
+        r_now += 20_000;
+        r_seq += 1;
+        let _ = rep.on_video_ack(r_now, 1, r_seq, r_seq - 2, 0, 2, true, r_now - 50_000, 0);
+        assert!(rep.pending_false_alarm.is_some());
+        // Drop #3 (3 > 2 cumulative drops) cancels pending_false_alarm.
+        r_now += 20_000;
+        r_seq += 1;
+        let _ = rep.on_video_ack(r_now, 1, r_seq, r_seq - 3, 0, 3, true, r_now - 40_000, 0);
+        assert!(rep.pending_false_alarm.is_none());
+        let r_cut = rep.current_kbps();
+        let hold_before_clean = rep.inner.hold_until_us;
+        // Subsequent clean ACK must NOT restore 80% or cancel the hold window.
+        r_now += 20_000;
+        r_seq += 1;
+        rep.on_video_ack(r_now, 1, r_seq, r_seq, 0, 3, false, r_now - 3_500, 0);
+        assert_eq!(rep.current_kbps(), r_cut);
+        assert_eq!(rep.inner.hold_until_us, hold_before_clean);
+
+        // Part E: Boundary case — an isolated drop at t=0 starts the pre-cliff window, a
+        // cliff+drop at t=340 ms arms recovery, then drops at t=360 ms and t=380 ms (past
+        // t=0 + 350 ms) must NOT reset the active recovery window's drop budget.
+        let mut bnd = LiveVideoAbr::new(1, 40_000, 750, 50_000);
+        let mut t_us: u64 = 1_000_000;
+        let mut t_seq: u32 = 0;
+        for _ in 1..=10 {
+            t_us += 16_667;
+            t_seq += 1;
+            bnd.on_video_ack(t_us, 1, t_seq, t_seq, 0, 0, false, t_us - 3_000, 0);
+            let _ = bnd.poll_action(t_us, false);
+        }
+        // t = +0 ms: isolated drop #1 (no cliff) starts lan_window_start_us.
+        let drop0_us = t_us + 20_000;
+        t_seq += 1;
+        bnd.on_video_ack(
+            drop0_us,
+            1,
+            t_seq,
+            t_seq - 1,
+            0,
+            1,
+            false,
+            drop0_us - 3_000,
+            0,
+        );
+        // t = +340 ms: cliff + drop #2 arms pending_false_alarm (drops_in_window = 2).
+        let cliff_us = drop0_us + 340_000;
+        t_seq += 1;
+        let _ = bnd.on_video_ack(
+            cliff_us,
+            1,
+            t_seq,
+            t_seq - 2,
+            0,
+            2,
+            true,
+            cliff_us - 152_000,
+            0,
+        );
+        assert!(bnd.pending_false_alarm.is_some());
+        // t = +360 ms (past drop0_us + 350 ms!): drop #3 MUST cancel pending_false_alarm.
+        let d3_us = drop0_us + 360_000;
+        t_seq += 1;
+        let _ = bnd.on_video_ack(d3_us, 1, t_seq, t_seq - 3, 0, 3, true, d3_us - 40_000, 0);
+        assert!(bnd.pending_false_alarm.is_none());
+        let bnd_cut = bnd.current_kbps();
+        // t = +380 ms: drop #4 keeps pending_false_alarm cleared; clean ACK at +400 ms cannot restore.
+        let d4_us = drop0_us + 380_000;
+        t_seq += 1;
+        let _ = bnd.on_video_ack(d4_us, 1, t_seq, t_seq - 4, 0, 4, true, d4_us - 40_000, 0);
+        assert!(bnd.pending_false_alarm.is_none());
+        let bnd_after_d4 = bnd.current_kbps();
+        assert!(bnd_after_d4 <= bnd_cut);
+        let clean_us = drop0_us + 400_000;
+        t_seq += 1;
+        bnd.on_video_ack(clean_us, 1, t_seq, t_seq, 0, 4, false, clean_us - 3_500, 0);
+        assert_eq!(bnd.current_kbps(), bnd_after_d4);
     }
 
     #[test]

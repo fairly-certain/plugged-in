@@ -598,8 +598,6 @@ impl MacHevcDecoder {
             return Ok(());
         }
 
-        self.teardown_session();
-
         let ptrs: [*const u8; 3] = [ps.vps.as_ptr(), ps.sps.as_ptr(), ps.pps.as_ptr()];
         let sizes: [usize; 3] = [ps.vps.len(), ps.sps.len(), ps.pps.len()];
         let mut format_desc: ffi::CMFormatDescriptionRef = ptr::null();
@@ -622,6 +620,27 @@ impl MacHevcDecoder {
                 status: st,
             });
         }
+
+        // Reuse the live VideoToolbox session when only non-structural parameters (such as HRD
+        // bitrate/CPB fields inside VPS/SPS) changed, avoiding XPC teardown/recreation churn.
+        if let Some(existing_session) = self.session {
+            // SAFETY: `existing_session` is a live `VTDecompressionSessionRef` owned by `self`
+            // and `format_desc` is a valid newly created `CMFormatDescriptionRef`.
+            let can_accept = unsafe {
+                ffi::VTDecompressionSessionCanAcceptFormatDescription(existing_session, format_desc)
+                    != 0
+            };
+            if can_accept {
+                if let Some(old_desc) = self.format_desc.replace(format_desc) {
+                    // SAFETY: Releases the replaced owned `CMFormatDescriptionRef`.
+                    unsafe { ffi::CFRelease(old_desc.cast()) };
+                }
+                self.last_param_sets = Some(ps.clone());
+                return Ok(());
+            }
+        }
+
+        self.teardown_session();
 
         // Request Metal-compatible, IOSurface-backed NV12 output buffers directly from VideoToolbox.
         let dst_attrs = new_cf_dict(4);
@@ -919,8 +938,6 @@ impl MacAvcDecoder {
             return Ok(());
         }
 
-        self.teardown_session();
-
         let ptrs: [*const u8; 2] = [ps.sps.as_ptr(), ps.pps.as_ptr()];
         let sizes: [usize; 2] = [ps.sps.len(), ps.pps.len()];
         let mut format_desc: ffi::CMFormatDescriptionRef = ptr::null();
@@ -943,6 +960,27 @@ impl MacAvcDecoder {
                 status: st,
             });
         }
+
+        // Reuse the live VideoToolbox session when only non-structural parameters (such as HRD
+        // bitrate/CPB fields inside SPS) changed, avoiding XPC teardown/recreation churn.
+        if let Some(existing_session) = self.session {
+            // SAFETY: `existing_session` is a live `VTDecompressionSessionRef` owned by `self`
+            // and `format_desc` is a valid newly created `CMFormatDescriptionRef`.
+            let can_accept = unsafe {
+                ffi::VTDecompressionSessionCanAcceptFormatDescription(existing_session, format_desc)
+                    != 0
+            };
+            if can_accept {
+                if let Some(old_desc) = self.format_desc.replace(format_desc) {
+                    // SAFETY: Releases the replaced owned `CMFormatDescriptionRef`.
+                    unsafe { ffi::CFRelease(old_desc.cast()) };
+                }
+                self.last_param_sets = Some(ps.clone());
+                return Ok(());
+            }
+        }
+
+        self.teardown_session();
 
         let dst_attrs = new_cf_dict(4);
         let _dst_guard = CfGuard(dst_attrs.cast());
