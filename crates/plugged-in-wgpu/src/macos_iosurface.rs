@@ -11,6 +11,85 @@ use objc2_metal::{
 };
 use plugged_in_media::PixelFormat;
 
+use crate::iosurface_cache::{IosurfaceCache, IosurfaceCacheKey};
+
+/// Return the non-zero kernel `IOSurfaceID`, or `None` if `iosurface_ptr` is null or ID is `0`.
+fn iosurface_id(iosurface_ptr: *mut c_void) -> Option<u32> {
+    if iosurface_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `iosurface_ptr` is non-null and supplied by a retained `MacPixelBuffer` for the
+    // duration of `bind_frame`. `IOSurfaceRef::id` wraps `IOSurfaceGetID`, a read-only IOSurface
+    // framework lookup that does not take ownership or retain the pointer.
+    let id = unsafe { (&*iosurface_ptr.cast::<IOSurfaceRef>()).id() };
+    (id != 0).then_some(id)
+}
+
+struct CachedIosurface {
+    _y_tex: wgpu::Texture,
+    _uv_tex: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+/// Bounded LRU cache of Metal-imported `IOSurface` textures and `wgpu::BindGroup`s.
+///
+/// VideoToolbox reuses a small fixed pool of `IOSurface`-backed `CVPixelBuffer`s per stream;
+/// caching by `(IOSurfaceGetID, width, height, pixel_format)` avoids allocating and destroying
+/// 2 `MTLTextureDescriptor`s, 2 `MTLTexture`s, 2 `wgpu::Texture`s, 2 views, and 1 `BindGroup`
+/// on every steady-state frame.
+#[derive(Default)]
+pub struct IosurfaceImportCache {
+    cache: IosurfaceCache<CachedIosurface>,
+}
+
+/// Result of looking up or importing an `IOSurface` into [`IosurfaceImportCache`].
+pub enum IosurfaceImport<'a> {
+    /// Returned from cache (`hit = true`) or newly imported and cached (`hit = false`).
+    Cached(&'a wgpu::BindGroup, bool),
+    /// `IOSurfaceGetID` returned `0` (or pointer was null); caller should fall back to uncached
+    /// import.
+    Uncacheable,
+    /// Metal texture import failed.
+    Failed,
+}
+
+impl IosurfaceImportCache {
+    pub fn clear(&mut self) {
+        self.cache.clear();
+    }
+
+    /// Look up or import `(y_tex, uv_tex, bind_group)` for `iosurface_ptr`.
+    pub fn get_or_import(
+        &mut self,
+        device: &wgpu::Device,
+        iosurface_ptr: *mut c_void,
+        width: u32,
+        height: u32,
+        pixel_format: PixelFormat,
+        make_bind_group: impl FnOnce(&wgpu::Texture, &wgpu::Texture) -> wgpu::BindGroup,
+    ) -> IosurfaceImport<'_> {
+        let Some(id) = iosurface_id(iosurface_ptr) else {
+            return IosurfaceImport::Uncacheable;
+        };
+        let Some(key) = IosurfaceCacheKey::new(id, width, height, pixel_format) else {
+            return IosurfaceImport::Failed;
+        };
+        let Some((entry, hit)) = self.cache.get_or_insert_with(key, || {
+            let (y_tex, uv_tex) =
+                import_iosurface_biplanar(device, iosurface_ptr, width, height, pixel_format)?;
+            let bind_group = make_bind_group(&y_tex, &uv_tex);
+            Some(CachedIosurface {
+                _y_tex: y_tex,
+                _uv_tex: uv_tex,
+                bind_group,
+            })
+        }) else {
+            return IosurfaceImport::Failed;
+        };
+        IosurfaceImport::Cached(&entry.bind_group, hit)
+    }
+}
+
 /// Import a planar biplanar `IOSurfaceRef` (`Nv12` 8-bit 4:2:0 or `P422_10` 10-bit 4:2:2 `'xf22'`)
 /// as two zero-copy `wgpu::Texture`s `(y_tex, uv_tex)`.
 ///
@@ -50,12 +129,13 @@ pub fn import_iosurface_biplanar(
         let mtl_dev = hal_dev.raw_device();
         let iosurface_ref: &IOSurfaceRef = &*iosurface_ptr.cast::<IOSurfaceRef>();
 
-        let y_desc = MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            mtl_y_fmt,
-            width as usize,
-            height as usize,
-            false,
-        );
+        let y_desc =
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                mtl_y_fmt,
+                width as usize,
+                height as usize,
+                false,
+            );
         y_desc.setUsage(MTLTextureUsage::ShaderRead);
         let y_mtl = mtl_dev.newTextureWithDescriptor_iosurface_plane(&y_desc, iosurface_ref, 0)?;
 

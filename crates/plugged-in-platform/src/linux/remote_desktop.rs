@@ -6,10 +6,11 @@
 //! region coordinates, it bypasses `libinput` pointer acceleration completely—eliminating
 //! cursor-vs-model divergence at every speed (300–6000 px/s).
 
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -400,20 +401,236 @@ fn parse_mutter_logical_monitors(gdbus_out: &str) -> Option<Vec<DisplayRect>> {
     if rects.is_empty() { None } else { Some(rects) }
 }
 
+/// Maximum number of queued commands drained in a single batch before flushing once and
+/// re-entering `tokio::select!` so EIS lifecycle events are never starved under sustained input.
+const EIS_MAX_BATCH_DRAIN: usize = 64;
+/// Preallocated lock-free SPSC ring capacity for EIS injector commands (zero heap allocations on
+/// high-rate motion/scroll bursts).
+const EIS_CMD_QUEUE_CAPACITY: usize = 1024;
+/// Bounded writable-readiness retry budget when `reis::Connection::flush()` hits `WouldBlock`.
+const EIS_FLUSH_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+
+const EIS_CMD_QUEUED: u8 = 0;
+const EIS_CMD_CLAIMED: u8 = 1;
+const EIS_CMD_CANCELLED: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscreteCancelOutcome {
+    CancelledBeforeClaim,
+    AlreadyClaimed,
+    AlreadyCancelled,
+}
+
+fn try_claim_discrete(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            EIS_CMD_QUEUED,
+            EIS_CMD_CLAIMED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+fn try_cancel_discrete(state: &AtomicU8) -> DiscreteCancelOutcome {
+    match state.compare_exchange(
+        EIS_CMD_QUEUED,
+        EIS_CMD_CANCELLED,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => DiscreteCancelOutcome::CancelledBeforeClaim,
+        Err(EIS_CMD_CLAIMED) => DiscreteCancelOutcome::AlreadyClaimed,
+        Err(_) => DiscreteCancelOutcome::AlreadyCancelled,
+    }
+}
+
+fn wait_fd_writable(
+    fd: std::os::unix::io::RawFd,
+    timeout: std::time::Duration,
+) -> std::io::Result<bool> {
+    let timeout_ms = i32::try_from(timeout.as_millis())
+        .unwrap_or(i32::MAX)
+        .max(1);
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to one valid `pollfd` entry for the duration of the syscall.
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if rc == 0 {
+        return Ok(false);
+    }
+    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+    }
+    Ok((pfd.revents & libc::POLLOUT) != 0)
+}
+
+fn flush_eis_with_retry(
+    mut flush_once: impl FnMut() -> std::io::Result<()>,
+    mut wait_writable: impl FnMut(std::time::Duration) -> std::io::Result<bool>,
+    budget: std::time::Duration,
+) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match flush_once() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(err);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(err);
+                }
+                match wait_writable(deadline - now) {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "EIS socket remained unwritable past flush budget",
+                        ));
+                    }
+                    Err(wait_err) if wait_err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(wait_err) => return Err(wait_err),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 enum EisCmd {
     Event {
         event: InputEvent,
         ack: Option<SyncSender<Result<(), PlatformError>>>,
-        cancelled: Option<Arc<AtomicBool>>,
+        cancel_state: Option<Arc<AtomicU8>>,
     },
     WarpNorm(f64, f64),
     ResetAcc,
     Shutdown,
 }
 
+struct EisCmdChannelState {
+    notify: tokio::sync::Notify,
+    closed: AtomicBool,
+}
+
+struct EisCmdSender {
+    producer: rtrb::Producer<EisCmd>,
+    state: Arc<EisCmdChannelState>,
+}
+
+struct EisCmdReceiver {
+    consumer: rtrb::Consumer<EisCmd>,
+    state: Arc<EisCmdChannelState>,
+}
+
+enum EisTryRecv {
+    Cmd(EisCmd),
+    Empty,
+    Closed,
+}
+
+fn eis_cmd_channel(capacity: usize) -> (EisCmdSender, EisCmdReceiver) {
+    let (producer, consumer) = rtrb::RingBuffer::new(capacity);
+    let state = Arc::new(EisCmdChannelState {
+        notify: tokio::sync::Notify::new(),
+        closed: AtomicBool::new(false),
+    });
+    (
+        EisCmdSender {
+            producer,
+            state: Arc::clone(&state),
+        },
+        EisCmdReceiver { consumer, state },
+    )
+}
+
+impl EisCmdSender {
+    fn try_send(&mut self, cmd: EisCmd) -> Result<(), PlatformError> {
+        if self.producer.is_abandoned() || self.state.closed.load(Ordering::Acquire) {
+            return Err(PlatformError::Unavailable(
+                "EIS injector worker disconnected".into(),
+            ));
+        }
+        self.producer
+            .push(cmd)
+            .map_err(|_| PlatformError::Unavailable("EIS injector command queue full".into()))?;
+        self.state.notify.notify_one();
+        Ok(())
+    }
+
+    fn close_with_shutdown(&mut self) {
+        let _ = self.producer.push(EisCmd::Shutdown);
+        self.state.closed.store(true, Ordering::Release);
+        self.state.notify.notify_one();
+    }
+}
+
+impl Drop for EisCmdSender {
+    fn drop(&mut self) {
+        self.state.closed.store(true, Ordering::Release);
+        self.state.notify.notify_one();
+    }
+}
+
+impl EisCmdReceiver {
+    async fn recv(&mut self) -> Option<EisCmd> {
+        loop {
+            let notified = self.state.notify.notified();
+            // Register BEFORE checking the ring and `closed` flag so no wakeup can be lost.
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Ok(cmd) = self.consumer.pop() {
+                return Some(cmd);
+            }
+            if self.state.closed.load(Ordering::Acquire) || self.consumer.is_abandoned() {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    fn try_recv(&mut self) -> EisTryRecv {
+        match self.consumer.pop() {
+            Ok(cmd) => EisTryRecv::Cmd(cmd),
+            Err(rtrb::PopError::Empty) => {
+                if self.state.closed.load(Ordering::Acquire) || self.consumer.is_abandoned() {
+                    EisTryRecv::Closed
+                } else {
+                    EisTryRecv::Empty
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn blocking_recv(&mut self) -> Option<EisCmd> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test current_thread rt");
+        rt.block_on(self.recv())
+    }
+}
+
+impl Drop for EisCmdReceiver {
+    fn drop(&mut self) {
+        self.state.closed.store(true, Ordering::Release);
+    }
+}
+
 /// Compositor-native Wayland input injector using `RemoteDesktop.ConnectToEIS` (`reis`).
 pub struct LinuxRemoteDesktopInjector {
-    tx: Option<SyncSender<EisCmd>>,
+    tx: Option<EisCmdSender>,
     topology: DisplayTopology,
     handle: Option<JoinHandle<()>>,
 }
@@ -422,7 +639,7 @@ impl LinuxRemoteDesktopInjector {
     /// Connect to `org.freedesktop.portal.RemoteDesktop` -> `ConnectToEIS` and bind
     /// `PointerAbsolute | Pointer | Keyboard | Button | Scroll` on the EIS seat.
     pub fn new(policy: ModifierPolicy) -> Result<Self, PlatformError> {
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EisCmd>(1024);
+        let (cmd_tx, cmd_rx) = eis_cmd_channel(EIS_CMD_QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<DisplayTopology, PlatformError>>();
 
         let handle = thread::Builder::new()
@@ -462,10 +679,10 @@ impl LinuxRemoteDesktopInjector {
 
 impl Drop for LinuxRemoteDesktopInjector {
     fn drop(&mut self) {
-        // Drop the sender BEFORE joining the worker so even a full command queue signals
-        // `TryRecvError::Disconnected` instead of hanging teardown indefinitely.
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.try_send(EisCmd::Shutdown);
+        // Close the ring BEFORE joining the worker so even a full command queue signals EOF
+        // instead of hanging teardown indefinitely.
+        if let Some(mut tx) = self.tx.take() {
+            tx.close_with_shutdown();
             drop(tx);
         }
         if let Some(h) = self.handle.take() {
@@ -476,36 +693,77 @@ impl Drop for LinuxRemoteDesktopInjector {
 
 impl InputInjector for LinuxRemoteDesktopInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<(), PlatformError> {
-        let Some(ref tx) = self.tx else {
+        let Some(ref mut tx) = self.tx else {
             return Err(PlatformError::Unavailable(
                 "EIS injector already shut down".into(),
             ));
         };
         if is_discrete_eis_event(event.kind) {
             let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(), PlatformError>>(1);
-            let cancelled = Arc::new(AtomicBool::new(false));
+            let is_press = matches!(event.kind, InputKind::KeyDown)
+                || (event.kind == InputKind::MouseButton && event.val_a != 0);
+            let cancel_state = is_press.then(|| Arc::new(AtomicU8::new(EIS_CMD_QUEUED)));
             tx.try_send(EisCmd::Event {
                 event: *event,
                 ack: Some(ack_tx),
-                cancelled: Some(Arc::clone(&cancelled)),
-            })
-            .map_err(|err| match err {
-                mpsc::TrySendError::Full(_) => {
-                    PlatformError::Unavailable("EIS injector command queue full".into())
-                }
-                mpsc::TrySendError::Disconnected(_) => {
-                    PlatformError::Unavailable("EIS injector worker disconnected".into())
-                }
+                cancel_state: cancel_state.clone(),
             })?;
             return match ack_rx.recv_timeout(EIS_DISCRETE_ACK_TIMEOUT) {
                 Ok(res) => res,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // Cancel any queued discrete press so a late worker drain cannot inject an
-                    // untracked key/button after we returned Err.
-                    cancelled.store(true, Ordering::Release);
-                    Err(PlatformError::Unavailable(
-                        "EIS injector timed out awaiting discrete event flush ack".into(),
-                    ))
+                    if let Some(state) = cancel_state {
+                        let msg = match try_cancel_discrete(&state) {
+                            DiscreteCancelOutcome::CancelledBeforeClaim => {
+                                "EIS injector timed out awaiting discrete event flush ack (cancelled before injection)"
+                            }
+                            DiscreteCancelOutcome::AlreadyClaimed => {
+                                // Worker already claimed this press and is executing its bounded
+                                // flush retry (`EIS_FLUSH_RETRY_BUDGET`). Wait for the real flush
+                                // result so a live press is never reported as failed while active.
+                                let reconcile_wait =
+                                    EIS_FLUSH_RETRY_BUDGET + std::time::Duration::from_millis(20);
+                                match ack_rx.recv_timeout(reconcile_wait) {
+                                    Ok(res) => return res,
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                        return Err(PlatformError::Unavailable(
+                                            "EIS injector worker disconnected while reconciling claimed discrete press"
+                                                .into(),
+                                        ));
+                                    }
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                                        // Best-effort release so an unacknowledged claimed press
+                                        // cannot remain stuck down if the worker recovers later.
+                                        let release = match event.kind {
+                                            InputKind::KeyDown => Some(InputEvent {
+                                                kind: InputKind::KeyUp,
+                                                ..*event
+                                            }),
+                                            InputKind::MouseButton if event.val_a != 0 => {
+                                                Some(InputEvent { val_a: 0, ..*event })
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(rel) = release {
+                                            let _ = tx.try_send(EisCmd::Event {
+                                                event: rel,
+                                                ack: None,
+                                                cancel_state: None,
+                                            });
+                                        }
+                                        "EIS injector timed out awaiting claimed discrete press reconciliation"
+                                    }
+                                }
+                            }
+                            DiscreteCancelOutcome::AlreadyCancelled => {
+                                "EIS injector timed out awaiting discrete event flush ack (already cancelled)"
+                            }
+                        };
+                        Err(PlatformError::Unavailable(msg.into()))
+                    } else {
+                        Err(PlatformError::Unavailable(
+                            "EIS injector timed out awaiting discrete event flush ack".into(),
+                        ))
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => Err(PlatformError::Unavailable(
                     "EIS injector worker disconnected before discrete event ack".into(),
@@ -515,54 +773,472 @@ impl InputInjector for LinuxRemoteDesktopInjector {
         tx.try_send(EisCmd::Event {
             event: *event,
             ack: None,
-            cancelled: None,
-        })
-        .map_err(|err| match err {
-            mpsc::TrySendError::Full(_) => {
-                PlatformError::Unavailable("EIS injector command queue full".into())
-            }
-            mpsc::TrySendError::Disconnected(_) => {
-                PlatformError::Unavailable("EIS injector worker disconnected".into())
-            }
+            cancel_state: None,
         })
     }
 
     fn warp_normalized(&mut self, norm_x: f64, norm_y: f64) -> Result<(), PlatformError> {
-        let Some(ref tx) = self.tx else {
+        let Some(ref mut tx) = self.tx else {
             return Err(PlatformError::Unavailable(
                 "EIS injector already shut down".into(),
             ));
         };
         tx.try_send(EisCmd::WarpNorm(norm_x, norm_y))
-            .map_err(|err| match err {
-                mpsc::TrySendError::Full(_) => {
-                    PlatformError::Unavailable("EIS injector command queue full".into())
-                }
-                mpsc::TrySendError::Disconnected(_) => {
-                    PlatformError::Unavailable("EIS injector worker disconnected".into())
-                }
-            })
     }
 
     fn reset_mouse_accumulator(&mut self) {
-        if let Some(ref tx) = self.tx {
+        if let Some(ref mut tx) = self.tx {
             let _ = tx.try_send(EisCmd::ResetAcc);
         }
     }
 }
 
+enum EisLoopAction {
+    Continue,
+    Exit,
+    Fatal(PlatformError),
+}
+
+trait EisLoopHandler<E> {
+    fn on_ei_event(&mut self, ev: E) -> EisLoopAction;
+    fn on_cmd(&mut self, cmd: EisCmd, needs_flush: &mut bool) -> EisLoopAction;
+    fn flush_batch(&mut self) -> Result<(), PlatformError>;
+    fn on_shutdown(&mut self);
+}
+
+/// Fair event-driven `tokio::select!` loop awaiting both EIS protocol events and injector
+/// commands directly with zero timer sleeps. After waking on a command, drains up to
+/// `EIS_MAX_BATCH_DRAIN` immediately queued commands and flushes once so bursts stay coalesced
+/// while neither source can starve the other (or shutdown teardown).
+async fn run_eis_select_loop<S, E, H>(
+    ei_stream: &mut S,
+    cmd_rx: &mut EisCmdReceiver,
+    handler: &mut H,
+) -> Result<(), PlatformError>
+where
+    S: futures_util::Stream<Item = Result<E, PlatformError>> + Unpin,
+    H: EisLoopHandler<E>,
+{
+    loop {
+        tokio::select! {
+            maybe_ev = ei_stream.next() => {
+                match maybe_ev {
+                    Some(Ok(ev)) => {
+                        match handler.on_ei_event(ev) {
+                            EisLoopAction::Continue => {}
+                            EisLoopAction::Exit => return Ok(()),
+                            EisLoopAction::Fatal(err) => {
+                                handler.on_shutdown();
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Some(Err(e)) => {
+                        handler.on_shutdown();
+                        return Err(e);
+                    }
+                    None => {
+                        handler.on_shutdown();
+                        return Ok(());
+                    }
+                }
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(first_cmd) = maybe_cmd else {
+                    handler.on_shutdown();
+                    return Ok(());
+                };
+                let mut needs_flush = false;
+                let mut cmd = first_cmd;
+                let mut processed = 0usize;
+                loop {
+                    match handler.on_cmd(cmd, &mut needs_flush) {
+                        EisLoopAction::Continue => {}
+                        EisLoopAction::Exit => {
+                            if needs_flush {
+                                if let Err(err) = handler.flush_batch() {
+                                    handler.on_shutdown();
+                                    return Err(err);
+                                }
+                                needs_flush = false;
+                            }
+                            let _ = needs_flush;
+                            return Ok(());
+                        }
+                        EisLoopAction::Fatal(err) => {
+                            // Never retry flushing unsent bytes after a fatal flush failure.
+                            handler.on_shutdown();
+                            return Err(err);
+                        }
+                    }
+                    processed += 1;
+                    if processed >= EIS_MAX_BATCH_DRAIN {
+                        break;
+                    }
+                    match cmd_rx.try_recv() {
+                        EisTryRecv::Cmd(next_cmd) => cmd = next_cmd,
+                        EisTryRecv::Empty => break,
+                        EisTryRecv::Closed => {
+                            if needs_flush {
+                                if let Err(err) = handler.flush_batch() {
+                                    handler.on_shutdown();
+                                    return Err(err);
+                                }
+                                needs_flush = false;
+                            }
+                            let _ = needs_flush;
+                            handler.on_shutdown();
+                            return Ok(());
+                        }
+                    }
+                }
+                if needs_flush {
+                    if let Err(err) = handler.flush_batch() {
+                        handler.on_shutdown();
+                        return Err(err);
+                    }
+                    needs_flush = false;
+                }
+                let _ = needs_flush;
+                if processed >= EIS_MAX_BATCH_DRAIN {
+                    // Yield after a saturated batch so the current-thread Tokio runtime services
+                    // its I/O reactor (EIS socket readiness) even under continuous ring traffic.
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+}
+
+struct LiveEisHandler {
+    ei_ctx: ei::Context,
+    conn: reis::event::Connection,
+    devices: EisDeviceRegistry,
+    reg_x: i32,
+    reg_y: i32,
+    reg_w: u32,
+    reg_h: u32,
+    policy: ModifierPolicy,
+    mouse_acc: MouseAccumulator,
+    scroll_planner: EisScrollPlanner,
+    uhid_scroll: super::uhid::LinuxUhidScrollSink,
+}
+
+impl LiveEisHandler {
+    fn flush_conn(&self, context: &str) -> Result<(), PlatformError> {
+        flush_eis_with_retry(
+            || self.conn.flush().map_err(std::io::Error::from),
+            |rem| wait_fd_writable(self.ei_ctx.as_raw_fd(), rem),
+            EIS_FLUSH_RETRY_BUDGET,
+        )
+        .map_err(|e| PlatformError::Unavailable(format!("EIS {context} flush failed: {e}")))
+    }
+}
+
+impl EisLoopHandler<EiEvent> for LiveEisHandler {
+    fn on_ei_event(&mut self, ev: EiEvent) -> EisLoopAction {
+        match ev {
+            EiEvent::DeviceAdded(added) => {
+                if let Some(first_region) = added.device.regions().first() {
+                    self.reg_x = first_region.x as i32;
+                    self.reg_y = first_region.y as i32;
+                    self.reg_w = first_region.width;
+                    self.reg_h = first_region.height;
+                }
+                self.devices.on_device_added(added.device);
+                EisLoopAction::Continue
+            }
+            EiEvent::DevicePaused(paused) => {
+                if self.devices.on_device_paused(&paused.device) {
+                    self.scroll_planner.reset();
+                    self.uhid_scroll.release_all();
+                }
+                EisLoopAction::Continue
+            }
+            EiEvent::DeviceResumed(resumed) => {
+                let conn = &self.conn;
+                let started = self.devices.on_device_resumed(&resumed.device, |dev, seq| {
+                    dev.device().start_emulating(conn.serial(), seq);
+                });
+                if started && let Err(err) = self.flush_conn("start_emulating") {
+                    return EisLoopAction::Fatal(err);
+                }
+                EisLoopAction::Continue
+            }
+            EiEvent::DeviceRemoved(removed) => {
+                if self.devices.on_device_removed(&removed.device) {
+                    self.scroll_planner.reset();
+                    self.uhid_scroll.release_all();
+                }
+                EisLoopAction::Continue
+            }
+            EiEvent::Disconnected(d) => {
+                self.uhid_scroll.release_all();
+                eprintln!(
+                    "plugged-in EIS disconnected: reason={:?}, last_serial={}, explanation={:?}",
+                    d.reason, d.last_serial, d.explanation
+                );
+                EisLoopAction::Exit
+            }
+            _ => EisLoopAction::Continue,
+        }
+    }
+
+    fn on_cmd(&mut self, cmd: EisCmd, needs_flush: &mut bool) -> EisLoopAction {
+        match cmd {
+            EisCmd::Shutdown => {
+                self.uhid_scroll.release_all();
+                return EisLoopAction::Exit;
+            }
+            EisCmd::ResetAcc => self.mouse_acc.reset(),
+            EisCmd::WarpNorm(nx, ny) => {
+                if let Some(slot) = self
+                    .devices
+                    .emulating_slot_for(DeviceCapability::PointerAbsolute)
+                    && let Some(ptr_abs) = slot.device.interface::<ei::PointerAbsolute>()
+                {
+                    let x = self.reg_x as f32
+                        + (nx.clamp(0.0, 1.0) as f32) * (self.reg_w.saturating_sub(1) as f32);
+                    let y = self.reg_y as f32
+                        + (ny.clamp(0.0, 1.0) as f32) * (self.reg_h.saturating_sub(1) as f32);
+                    ptr_abs.motion_absolute(x, y);
+                    slot.device
+                        .device()
+                        .frame(self.conn.serial(), now_monotonic_us());
+                    *needs_flush = true;
+                }
+            }
+            EisCmd::Event {
+                event: ev,
+                ack,
+                cancel_state,
+            } => {
+                let claimed = cancel_state
+                    .as_ref()
+                    .is_none_or(|state| try_claim_discrete(state));
+                let mut fatal_err: Option<PlatformError> = None;
+                let res = if !claimed {
+                    Err(PlatformError::Unavailable(
+                        "EIS discrete press cancelled after ack timeout".into(),
+                    ))
+                } else {
+                    match ev.kind {
+                        InputKind::MouseAbs => {
+                            if let Some(slot) = self
+                                .devices
+                                .emulating_slot_for(DeviceCapability::PointerAbsolute)
+                                && let Some(ptr_abs) =
+                                    slot.device.interface::<ei::PointerAbsolute>()
+                            {
+                                let nx = (ev.val_a as f32 / 65_535.0).clamp(0.0, 1.0);
+                                let ny = (ev.val_b as f32 / 65_535.0).clamp(0.0, 1.0);
+                                let x =
+                                    self.reg_x as f32 + nx * (self.reg_w.saturating_sub(1) as f32);
+                                let y =
+                                    self.reg_y as f32 + ny * (self.reg_h.saturating_sub(1) as f32);
+                                ptr_abs.motion_absolute(x, y);
+                                slot.device
+                                    .device()
+                                    .frame(self.conn.serial(), now_monotonic_us());
+                                *needs_flush = true;
+                            }
+                            Ok(())
+                        }
+                        InputKind::MouseAccum => {
+                            if let Some((dx, dy)) =
+                                self.mouse_acc.apply_remote(ev.seq, ev.val_a, ev.val_b)
+                                && let Some(slot) =
+                                    self.devices.emulating_slot_for(DeviceCapability::Pointer)
+                                && let Some(ptr) = slot.device.interface::<ei::Pointer>()
+                            {
+                                ptr.motion_relative(dx as f32, dy as f32);
+                                slot.device
+                                    .device()
+                                    .frame(self.conn.serial(), now_monotonic_us());
+                                *needs_flush = true;
+                            }
+                            Ok(())
+                        }
+                        InputKind::MouseButton => match self
+                            .devices
+                            .slot_for(DeviceCapability::Button)
+                        {
+                            Some(slot) if !slot.is_emulating() => Err(PlatformError::Unavailable(
+                                "EIS button device is paused or not yet emulating".into(),
+                            )),
+                            Some(slot) => {
+                                if let Some(btn) = slot.device.interface::<ei::Button>() {
+                                    let evdev_btn = 0x110u32 + (ev.code as u32);
+                                    let state = if ev.val_a != 0 {
+                                        ei::button::ButtonState::Press
+                                    } else {
+                                        ei::button::ButtonState::Released
+                                    };
+                                    btn.button(evdev_btn, state);
+                                    slot.device
+                                        .device()
+                                        .frame(self.conn.serial(), now_monotonic_us());
+                                    *needs_flush = true;
+                                    let flush_res = self.flush_conn("mouse button");
+                                    if flush_res.is_ok() {
+                                        *needs_flush = false;
+                                    } else if let Err(ref e) = flush_res {
+                                        fatal_err = Some(PlatformError::Unavailable(e.to_string()));
+                                    }
+                                    flush_res
+                                } else {
+                                    Err(PlatformError::Unavailable(
+                                        "EIS seat has no button interface".into(),
+                                    ))
+                                }
+                            }
+                            None => Err(PlatformError::Unavailable(
+                                "EIS seat has no button interface".into(),
+                            )),
+                        },
+                        InputKind::KeyDown | InputKind::KeyUp => {
+                            let mapped = self.policy.map_hid(ev.code as u8);
+                            if let Some(evdev) = hid_to_evdev(mapped) {
+                                match self.devices.slot_for(DeviceCapability::Keyboard) {
+                                    Some(slot) if !slot.is_emulating() => {
+                                        Err(PlatformError::Unavailable(
+                                            "EIS keyboard device is paused or not yet emulating"
+                                                .into(),
+                                        ))
+                                    }
+                                    Some(slot) => {
+                                        if let Some(kbd) = slot.device.interface::<ei::Keyboard>() {
+                                            let state = if ev.kind == InputKind::KeyDown {
+                                                ei::keyboard::KeyState::Press
+                                            } else {
+                                                ei::keyboard::KeyState::Released
+                                            };
+                                            kbd.key(evdev as u32, state);
+                                            slot.device
+                                                .device()
+                                                .frame(self.conn.serial(), now_monotonic_us());
+                                            *needs_flush = true;
+                                            let flush_res = self.flush_conn("keyboard");
+                                            if flush_res.is_ok() {
+                                                *needs_flush = false;
+                                            } else if let Err(ref e) = flush_res {
+                                                fatal_err =
+                                                    Some(PlatformError::Unavailable(e.to_string()));
+                                            }
+                                            flush_res
+                                        } else {
+                                            Err(PlatformError::Unavailable(
+                                                "EIS seat has no keyboard interface".into(),
+                                            ))
+                                        }
+                                    }
+                                    None => Err(PlatformError::Unavailable(
+                                        "EIS seat has no keyboard interface".into(),
+                                    )),
+                                }
+                            } else {
+                                Err(PlatformError::Unavailable(format!(
+                                    "EIS key has no Linux evdev mapping for HID {mapped:#04x}"
+                                )))
+                            }
+                        }
+                        InputKind::ReleaseAll => {
+                            self.uhid_scroll.release_all();
+                            let flush_res = self.flush_conn("release_all");
+                            if flush_res.is_ok() {
+                                *needs_flush = false;
+                            } else if let Err(ref e) = flush_res {
+                                fatal_err = Some(PlatformError::Unavailable(e.to_string()));
+                            }
+                            flush_res
+                        }
+                        InputKind::ScrollContinuous => {
+                            if self
+                                .uhid_scroll
+                                .try_handle_continuous(ev.code, ev.val_a, ev.val_b)
+                            {
+                                Ok(())
+                            } else {
+                                if let Some(slot) =
+                                    self.devices.emulating_slot_for(DeviceCapability::Scroll)
+                                    && let Some(scr) = slot.device.interface::<ei::Scroll>()
+                                {
+                                    let plan = self
+                                        .scroll_planner
+                                        .plan_continuous(ev.code, ev.val_a, ev.val_b);
+                                    if let Some((dx, dy)) = plan.scroll {
+                                        scr.scroll(dx, dy);
+                                        slot.device
+                                            .device()
+                                            .frame(self.conn.serial(), now_monotonic_us());
+                                        *needs_flush = true;
+                                    }
+                                    if let Some((stop_x, stop_y, is_cancel)) = plan.scroll_stop {
+                                        scr.scroll_stop(
+                                            u32::from(stop_x),
+                                            u32::from(stop_y),
+                                            u32::from(is_cancel),
+                                        );
+                                        slot.device
+                                            .device()
+                                            .frame(self.conn.serial(), now_monotonic_us());
+                                        *needs_flush = true;
+                                    }
+                                }
+                                Ok(())
+                            }
+                        }
+                        InputKind::ScrollDiscrete => {
+                            if let Some(slot) =
+                                self.devices.emulating_slot_for(DeviceCapability::Scroll)
+                                && let Some(scr) = slot.device.interface::<ei::Scroll>()
+                                && let Some((dx, dy)) =
+                                    EisScrollPlanner::plan_discrete(ev.val_a, ev.val_b)
+                            {
+                                scr.scroll_discrete(dx, dy);
+                                slot.device
+                                    .device()
+                                    .frame(self.conn.serial(), now_monotonic_us());
+                                *needs_flush = true;
+                            }
+                            Ok(())
+                        }
+                        _ => Ok(()),
+                    }
+                };
+                if let Some(reply) = ack {
+                    let _ = reply.send(res);
+                }
+                if let Some(err) = fatal_err {
+                    return EisLoopAction::Fatal(err);
+                }
+            }
+        }
+        EisLoopAction::Continue
+    }
+
+    fn flush_batch(&mut self) -> Result<(), PlatformError> {
+        self.flush_conn("batch")
+    }
+
+    fn on_shutdown(&mut self) {
+        self.uhid_scroll.release_all();
+    }
+}
+
 async fn run_eis_injector_loop(
     policy: ModifierPolicy,
-    cmd_rx: mpsc::Receiver<EisCmd>,
+    mut cmd_rx: EisCmdReceiver,
     ready_tx: mpsc::Sender<Result<DisplayTopology, PlatformError>>,
 ) -> Result<(), PlatformError> {
     let setup = setup_eis_sender().await;
     // The EIS file descriptor does not own the portal connection. Keep the
     // session alive until the loop exits, including when input is idle.
     let EisSetup {
+        ei_ctx,
         conn,
-        mut ei_stream,
-        mut devices,
+        ei_stream,
+        devices,
         region_bounds,
         _portal_session,
     } = match setup {
@@ -586,298 +1262,34 @@ async fn run_eis_injector_loop(
         }
     };
 
-    let (mut reg_x, mut reg_y, mut reg_w, mut reg_h) = region_bounds;
-    let mut mouse_acc = MouseAccumulator::new();
-    let mut scroll_planner = EisScrollPlanner::default();
-    let mut uhid_scroll = super::uhid::LinuxUhidScrollSink::from_env();
+    let (reg_x, reg_y, reg_w, reg_h) = region_bounds;
+    let mut handler = LiveEisHandler {
+        ei_ctx,
+        conn,
+        devices,
+        reg_x,
+        reg_y,
+        reg_w,
+        reg_h,
+        policy,
+        mouse_acc: MouseAccumulator::new(),
+        scroll_planner: EisScrollPlanner::default(),
+        uhid_scroll: super::uhid::LinuxUhidScrollSink::from_env(),
+    };
+    let mut mapped_stream = ei_stream.map(|item| {
+        item.map_err(|e| {
+            eprintln!("plugged-in EIS stream error: {e}");
+            PlatformError::Unavailable(format!("EIS stream error: {e}"))
+        })
+    });
 
-    loop {
-        // Pump any pending EIS protocol events non-blockingly first.
-        loop {
-            match tokio::time::timeout(std::time::Duration::from_micros(50), ei_stream.next()).await
-            {
-                Ok(Some(Ok(ev))) => match ev {
-                    EiEvent::DeviceAdded(added) => {
-                        if let Some(first_region) = added.device.regions().first() {
-                            reg_x = first_region.x as i32;
-                            reg_y = first_region.y as i32;
-                            reg_w = first_region.width;
-                            reg_h = first_region.height;
-                        }
-                        devices.on_device_added(added.device);
-                    }
-                    EiEvent::DevicePaused(paused) => {
-                        if devices.on_device_paused(&paused.device) {
-                            scroll_planner.reset();
-                            uhid_scroll.release_all();
-                        }
-                    }
-                    EiEvent::DeviceResumed(resumed) => {
-                        devices.on_device_resumed(&resumed.device, |dev, seq| {
-                            dev.device().start_emulating(conn.serial(), seq);
-                            let _ = conn.flush();
-                        });
-                    }
-                    EiEvent::DeviceRemoved(removed) => {
-                        if devices.on_device_removed(&removed.device) {
-                            scroll_planner.reset();
-                            uhid_scroll.release_all();
-                        }
-                    }
-                    EiEvent::Disconnected(d) => {
-                        uhid_scroll.release_all();
-                        eprintln!(
-                            "plugged-in EIS disconnected: reason={:?}, last_serial={}, explanation={:?}",
-                            d.reason, d.last_serial, d.explanation
-                        );
-                        return Ok(());
-                    }
-                    _ => {}
-                },
-                Ok(Some(Err(e))) => {
-                    eprintln!("plugged-in EIS stream error: {e}");
-                    return Err(PlatformError::Unavailable(format!("EIS stream error: {e}")));
-                }
-                Ok(None) => {
-                    eprintln!("plugged-in EIS stream closed by server");
-                    return Ok(());
-                }
-                Err(_timeout) => break,
-            }
-        }
-
-        // Drain incoming commands from the engine thread.
-        let mut did_work = false;
-        loop {
-            let cmd = match cmd_rx.try_recv() {
-                Ok(cmd) => cmd,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
-            };
-            did_work = true;
-            match cmd {
-                EisCmd::Shutdown => {
-                    uhid_scroll.release_all();
-                    return Ok(());
-                }
-                EisCmd::ResetAcc => mouse_acc.reset(),
-                EisCmd::WarpNorm(nx, ny) => {
-                    if let Some(slot) =
-                        devices.emulating_slot_for(DeviceCapability::PointerAbsolute)
-                        && let Some(ptr_abs) = slot.device.interface::<ei::PointerAbsolute>()
-                    {
-                        let x = reg_x as f32
-                            + (nx.clamp(0.0, 1.0) as f32) * (reg_w.saturating_sub(1) as f32);
-                        let y = reg_y as f32
-                            + (ny.clamp(0.0, 1.0) as f32) * (reg_h.saturating_sub(1) as f32);
-                        ptr_abs.motion_absolute(x, y);
-                        slot.device
-                            .device()
-                            .frame(conn.serial(), now_monotonic_us());
-                        let _ = conn.flush();
-                    }
-                }
-                EisCmd::Event {
-                    event: ev,
-                    ack,
-                    cancelled,
-                } => {
-                    let is_press = matches!(ev.kind, InputKind::KeyDown)
-                        || (ev.kind == InputKind::MouseButton && ev.val_a != 0);
-                    let res = if is_press
-                        && cancelled
-                            .as_ref()
-                            .is_some_and(|c| c.load(Ordering::Acquire))
-                    {
-                        Err(PlatformError::Unavailable(
-                            "EIS discrete press cancelled after ack timeout".into(),
-                        ))
-                    } else {
-                        match ev.kind {
-                            InputKind::MouseAbs => {
-                                if let Some(slot) =
-                                    devices.emulating_slot_for(DeviceCapability::PointerAbsolute)
-                                    && let Some(ptr_abs) =
-                                        slot.device.interface::<ei::PointerAbsolute>()
-                                {
-                                    let nx = (ev.val_a as f32 / 65_535.0).clamp(0.0, 1.0);
-                                    let ny = (ev.val_b as f32 / 65_535.0).clamp(0.0, 1.0);
-                                    let x = reg_x as f32 + nx * (reg_w.saturating_sub(1) as f32);
-                                    let y = reg_y as f32 + ny * (reg_h.saturating_sub(1) as f32);
-                                    ptr_abs.motion_absolute(x, y);
-                                    slot.device
-                                        .device()
-                                        .frame(conn.serial(), now_monotonic_us());
-                                    let _ = conn.flush();
-                                }
-                                Ok(())
-                            }
-                            InputKind::MouseAccum => {
-                                if let Some((dx, dy)) =
-                                    mouse_acc.apply_remote(ev.seq, ev.val_a, ev.val_b)
-                                    && let Some(slot) =
-                                        devices.emulating_slot_for(DeviceCapability::Pointer)
-                                    && let Some(ptr) = slot.device.interface::<ei::Pointer>()
-                                {
-                                    ptr.motion_relative(dx as f32, dy as f32);
-                                    slot.device
-                                        .device()
-                                        .frame(conn.serial(), now_monotonic_us());
-                                    let _ = conn.flush();
-                                }
-                                Ok(())
-                            }
-                            InputKind::MouseButton => match devices
-                                .slot_for(DeviceCapability::Button)
-                            {
-                                Some(slot) if !slot.is_emulating() => {
-                                    Err(PlatformError::Unavailable(
-                                        "EIS button device is paused or not yet emulating".into(),
-                                    ))
-                                }
-                                Some(slot) => {
-                                    if let Some(btn) = slot.device.interface::<ei::Button>() {
-                                        let evdev_btn = 0x110u32 + (ev.code as u32);
-                                        let state = if ev.val_a != 0 {
-                                            ei::button::ButtonState::Press
-                                        } else {
-                                            ei::button::ButtonState::Released
-                                        };
-                                        btn.button(evdev_btn, state);
-                                        slot.device
-                                            .device()
-                                            .frame(conn.serial(), now_monotonic_us());
-                                        conn.flush().map_err(|e| {
-                                            PlatformError::Unavailable(format!(
-                                                "EIS mouse button flush failed: {e}"
-                                            ))
-                                        })
-                                    } else {
-                                        Err(PlatformError::Unavailable(
-                                            "EIS seat has no button interface".into(),
-                                        ))
-                                    }
-                                }
-                                None => Err(PlatformError::Unavailable(
-                                    "EIS seat has no button interface".into(),
-                                )),
-                            },
-                            InputKind::KeyDown | InputKind::KeyUp => {
-                                let mapped = policy.map_hid(ev.code as u8);
-                                if let Some(evdev) = hid_to_evdev(mapped) {
-                                    match devices.slot_for(DeviceCapability::Keyboard) {
-                                        Some(slot) if !slot.is_emulating() => {
-                                            Err(PlatformError::Unavailable(
-                                                "EIS keyboard device is paused or not yet emulating"
-                                                    .into(),
-                                            ))
-                                        }
-                                        Some(slot) => {
-                                            if let Some(kbd) =
-                                                slot.device.interface::<ei::Keyboard>()
-                                            {
-                                                let state = if ev.kind == InputKind::KeyDown {
-                                                    ei::keyboard::KeyState::Press
-                                                } else {
-                                                    ei::keyboard::KeyState::Released
-                                                };
-                                                kbd.key(evdev as u32, state);
-                                                slot.device
-                                                    .device()
-                                                    .frame(conn.serial(), now_monotonic_us());
-                                                conn.flush().map_err(|e| {
-                                                    PlatformError::Unavailable(format!(
-                                                        "EIS keyboard flush failed: {e}"
-                                                    ))
-                                                })
-                                            } else {
-                                                Err(PlatformError::Unavailable(
-                                                    "EIS seat has no keyboard interface".into(),
-                                                ))
-                                            }
-                                        }
-                                        None => Err(PlatformError::Unavailable(
-                                            "EIS seat has no keyboard interface".into(),
-                                        )),
-                                    }
-                                } else {
-                                    Err(PlatformError::Unavailable(format!(
-                                        "EIS key has no Linux evdev mapping for HID {mapped:#04x}"
-                                    )))
-                                }
-                            }
-                            InputKind::ReleaseAll => {
-                                uhid_scroll.release_all();
-                                conn.flush().map_err(|e| {
-                                    PlatformError::Unavailable(format!(
-                                        "EIS release_all flush failed: {e}"
-                                    ))
-                                })
-                            }
-                            InputKind::ScrollContinuous => {
-                                if uhid_scroll.try_handle_continuous(ev.code, ev.val_a, ev.val_b) {
-                                    Ok(())
-                                } else {
-                                    if let Some(slot) =
-                                        devices.emulating_slot_for(DeviceCapability::Scroll)
-                                        && let Some(scr) = slot.device.interface::<ei::Scroll>()
-                                    {
-                                        let plan = scroll_planner
-                                            .plan_continuous(ev.code, ev.val_a, ev.val_b);
-                                        if let Some((dx, dy)) = plan.scroll {
-                                            scr.scroll(dx, dy);
-                                            slot.device
-                                                .device()
-                                                .frame(conn.serial(), now_monotonic_us());
-                                            let _ = conn.flush();
-                                        }
-                                        if let Some((stop_x, stop_y, is_cancel)) = plan.scroll_stop
-                                        {
-                                            scr.scroll_stop(
-                                                u32::from(stop_x),
-                                                u32::from(stop_y),
-                                                u32::from(is_cancel),
-                                            );
-                                            slot.device
-                                                .device()
-                                                .frame(conn.serial(), now_monotonic_us());
-                                            let _ = conn.flush();
-                                        }
-                                    }
-                                    Ok(())
-                                }
-                            }
-                            InputKind::ScrollDiscrete => {
-                                if let Some(slot) =
-                                    devices.emulating_slot_for(DeviceCapability::Scroll)
-                                    && let Some(scr) = slot.device.interface::<ei::Scroll>()
-                                    && let Some((dx, dy)) =
-                                        EisScrollPlanner::plan_discrete(ev.val_a, ev.val_b)
-                                {
-                                    scr.scroll_discrete(dx, dy);
-                                    slot.device
-                                        .device()
-                                        .frame(conn.serial(), now_monotonic_us());
-                                    let _ = conn.flush();
-                                }
-                                Ok(())
-                            }
-                            _ => Ok(()),
-                        }
-                    };
-                    if let Some(reply) = ack {
-                        let _ = reply.send(res);
-                    }
-                }
-            }
-        }
-        if !did_work {
-            tokio::time::sleep(std::time::Duration::from_micros(400)).await;
-        }
-    }
+    let res = run_eis_select_loop(&mut mapped_stream, &mut cmd_rx, &mut handler).await;
+    drop(_portal_session);
+    res
 }
 
 struct EisSetup {
+    ei_ctx: ei::Context,
     conn: reis::event::Connection,
     ei_stream: reis::tokio::EiConvertEventStream,
     devices: EisDeviceRegistry,
@@ -1038,6 +1450,7 @@ async fn setup_eis_sender() -> Result<EisSetup, PlatformError> {
     }
 
     Ok(EisSetup {
+        ei_ctx,
         conn,
         ei_stream,
         devices,
@@ -1053,16 +1466,16 @@ mod tests {
 
     #[test]
     fn eis_discrete_release_flush_failure_returns_err_and_keeps_key_dirty_for_retry() {
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EisCmd>(16);
+        let (cmd_tx, mut cmd_rx) = eis_cmd_channel(16);
         let worker = thread::spawn(move || {
             let mut key_up_attempts = 0u32;
-            while let Ok(cmd) = cmd_rx.recv() {
+            while let Some(cmd) = cmd_rx.blocking_recv() {
                 match cmd {
                     EisCmd::Shutdown => break,
                     EisCmd::Event {
                         event,
                         ack,
-                        cancelled: _,
+                        cancel_state: _,
                     } => match event.kind {
                         InputKind::MouseAbs | InputKind::MouseAccum => {
                             assert!(
@@ -1161,10 +1574,10 @@ mod tests {
 
     #[test]
     fn eis_discrete_event_returns_err_when_worker_disconnects_before_ack() {
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EisCmd>(4);
+        let (cmd_tx, mut cmd_rx) = eis_cmd_channel(4);
         let worker = thread::spawn(move || {
             // Read the command and exit without replying (simulates EIS disconnect mid-flight).
-            let _ = cmd_rx.recv();
+            let _ = cmd_rx.blocking_recv();
         });
         let mut injector = LinuxRemoteDesktopInjector {
             tx: Some(cmd_tx),
@@ -1183,20 +1596,22 @@ mod tests {
 
     #[test]
     fn eis_ack_timeout_cancels_queued_press_and_full_queue_drop_exits_cleanly() {
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EisCmd>(1);
+        let (cmd_tx, mut cmd_rx) = eis_cmd_channel(1);
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let worker_saw_cancelled = Arc::new(AtomicBool::new(false));
         let saw_clone = Arc::clone(&worker_saw_cancelled);
         let worker = thread::spawn(move || {
             let _ = release_rx.recv();
-            while let Ok(cmd) = cmd_rx.recv() {
+            while let Some(cmd) = cmd_rx.blocking_recv() {
                 if let EisCmd::Event {
-                    event, cancelled, ..
+                    event,
+                    cancel_state,
+                    ..
                 } = cmd
                     && event.kind == InputKind::KeyDown
-                    && cancelled
+                    && cancel_state
                         .as_ref()
-                        .is_some_and(|c| c.load(Ordering::Acquire))
+                        .is_some_and(|state| !try_claim_discrete(state))
                 {
                     saw_clone.store(true, Ordering::Release);
                 }
@@ -1409,5 +1824,347 @@ mod tests {
         assert!(reg.on_device_removed(&ptr_dev));
         assert!(reg.slot_for(DeviceCapability::Scroll).is_none());
         assert!(!reg.has_any_pointer());
+    }
+
+    struct TestEisHandler {
+        ei_events: Arc<std::sync::atomic::AtomicUsize>,
+        received: Arc<std::sync::Mutex<Vec<InputKind>>>,
+        flush_count: Arc<std::sync::atomic::AtomicUsize>,
+        shutdown_count: Arc<std::sync::atomic::AtomicUsize>,
+        fail_flush: bool,
+    }
+
+    impl EisLoopHandler<()> for TestEisHandler {
+        fn on_ei_event(&mut self, (): ()) -> EisLoopAction {
+            self.ei_events.fetch_add(1, Ordering::Relaxed);
+            EisLoopAction::Continue
+        }
+
+        fn on_cmd(&mut self, cmd: EisCmd, needs_flush: &mut bool) -> EisLoopAction {
+            match cmd {
+                EisCmd::Shutdown => EisLoopAction::Exit,
+                EisCmd::Event { event, ack, .. } => {
+                    self.received.lock().unwrap().push(event.kind);
+                    if let Some(reply) = ack {
+                        if self.fail_flush {
+                            *needs_flush = true;
+                            let err = PlatformError::Unavailable("simulated flush failure".into());
+                            let _ = reply.send(Err(PlatformError::Unavailable(err.to_string())));
+                            return EisLoopAction::Fatal(err);
+                        }
+                        *needs_flush = false;
+                        self.flush_count.fetch_add(1, Ordering::Relaxed);
+                        let _ = reply.send(Ok(()));
+                    } else {
+                        *needs_flush = true;
+                    }
+                    EisLoopAction::Continue
+                }
+                EisCmd::WarpNorm(_, _) | EisCmd::ResetAcc => {
+                    *needs_flush = true;
+                    EisLoopAction::Continue
+                }
+            }
+        }
+
+        fn flush_batch(&mut self) -> Result<(), PlatformError> {
+            self.flush_count.fetch_add(1, Ordering::Relaxed);
+            if self.fail_flush {
+                Err(PlatformError::Unavailable(
+                    "simulated batch flush failure".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn on_shutdown(&mut self) {
+            self.shutdown_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn eis_select_loop_delivers_commands_promptly_and_coalesces_batches() {
+        let (mut cmd_tx, mut cmd_rx) = eis_cmd_channel(16);
+        let mut ei_stream = futures_util::stream::pending::<Result<(), PlatformError>>();
+
+        let received = Arc::new(std::sync::Mutex::new(Vec::<InputKind>::new()));
+        let flush_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shutdown_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut handler = TestEisHandler {
+            ei_events: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            received: Arc::clone(&received),
+            flush_count: Arc::clone(&flush_count),
+            shutdown_count: Arc::clone(&shutdown_count),
+            fail_flush: false,
+        };
+
+        let task = tokio::spawn(async move {
+            run_eis_select_loop(&mut ei_stream, &mut cmd_rx, &mut handler).await
+        });
+
+        // Pre-queue a burst of motion events before the task runs — they must coalesce into 1 flush.
+        for seq in 0..4u32 {
+            cmd_tx
+                .try_send(EisCmd::Event {
+                    event: InputEvent::new(
+                        u64::from(seq),
+                        0,
+                        InputKind::MouseAbs,
+                        0,
+                        seq as i32,
+                        seq as i32,
+                    ),
+                    ack: None,
+                    cancel_state: None,
+                })
+                .unwrap();
+        }
+        // Queue a discrete event with ack and verify it completes promptly without timer sleeps.
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let started = std::time::Instant::now();
+        cmd_tx
+            .try_send(EisCmd::Event {
+                event: InputEvent::new(4, 0, InputKind::KeyDown, u16::from(KEY_A), 1, 0),
+                ack: Some(ack_tx),
+                cancel_state: None,
+            })
+            .unwrap();
+        let ack_res = tokio::task::spawn_blocking(move || {
+            ack_rx.recv_timeout(std::time::Duration::from_millis(50))
+        })
+        .await
+        .unwrap()
+        .expect("discrete event ack arrived promptly");
+        assert!(ack_res.is_ok());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "command delivery took too long: {:?}",
+            started.elapsed()
+        );
+
+        // Drop sender -> loop must shut down cleanly and run on_shutdown once.
+        drop(cmd_tx);
+        let loop_res = tokio::time::timeout(std::time::Duration::from_millis(50), task)
+            .await
+            .expect("select loop exited promptly on channel drop")
+            .unwrap();
+        assert!(loop_res.is_ok());
+        assert_eq!(shutdown_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                InputKind::MouseAbs,
+                InputKind::MouseAbs,
+                InputKind::MouseAbs,
+                InputKind::MouseAbs,
+                InputKind::KeyDown,
+            ]
+        );
+        // The 4 MouseAbs events coalesced before KeyDown flushed once -> total 1 flush.
+        assert_eq!(flush_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn eis_select_loop_exits_cleanly_on_shutdown_and_stream_end() {
+        let (cmd_tx, mut cmd_rx) = eis_cmd_channel(4);
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<Result<(), PlatformError>>(4);
+        let mut ei_stream = Box::pin(futures_util::stream::unfold(ev_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+
+        let shut = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handler = TestEisHandler {
+            ei_events: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            received: Arc::new(std::sync::Mutex::new(Vec::new())),
+            flush_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shutdown_count: Arc::clone(&shut),
+            fail_flush: false,
+        };
+        let task = tokio::spawn(async move {
+            run_eis_select_loop(&mut ei_stream, &mut cmd_rx, &mut handler).await
+        });
+
+        drop(ev_tx);
+        let res = tokio::time::timeout(std::time::Duration::from_millis(50), task)
+            .await
+            .expect("select loop exited promptly on EIS stream EOF")
+            .unwrap();
+        assert!(res.is_ok());
+        assert_eq!(shut.load(Ordering::Relaxed), 1);
+        drop(cmd_tx);
+    }
+
+    #[tokio::test]
+    async fn eis_select_loop_is_fair_when_both_sources_are_continuously_ready() {
+        let (mut cmd_tx, mut cmd_rx) = eis_cmd_channel(EIS_CMD_QUEUE_CAPACITY);
+        let mut ei_stream = futures_util::stream::repeat_with(|| Ok(()));
+
+        let ei_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let received = Arc::new(std::sync::Mutex::new(Vec::<InputKind>::new()));
+        let flush_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shutdown_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Pre-fill > 32 motion events followed by Shutdown so both branches are ready on every poll.
+        for seq in 0..80u32 {
+            cmd_tx
+                .try_send(EisCmd::Event {
+                    event: InputEvent::new(
+                        u64::from(seq),
+                        0,
+                        InputKind::MouseAbs,
+                        0,
+                        seq as i32,
+                        seq as i32,
+                    ),
+                    ack: None,
+                    cancel_state: None,
+                })
+                .unwrap();
+        }
+        cmd_tx.try_send(EisCmd::Shutdown).unwrap();
+
+        let mut handler = TestEisHandler {
+            ei_events: Arc::clone(&ei_events),
+            received: Arc::clone(&received),
+            flush_count: Arc::clone(&flush_count),
+            shutdown_count: Arc::clone(&shutdown_count),
+            fail_flush: false,
+        };
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            run_eis_select_loop(&mut ei_stream, &mut cmd_rx, &mut handler),
+        )
+        .await
+        .expect("fair select loop must not starve commands or shutdown");
+        assert!(res.is_ok());
+        assert_eq!(received.lock().unwrap().len(), 80);
+    }
+
+    #[tokio::test]
+    async fn eis_select_loop_propagates_batch_and_discrete_flush_failures_as_terminal() {
+        // Batch flush failure exits loop with Err and runs on_shutdown.
+        let (mut cmd_tx, mut cmd_rx) = eis_cmd_channel(8);
+        let mut ei_stream = futures_util::stream::pending::<Result<(), PlatformError>>();
+        let shut = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handler = TestEisHandler {
+            ei_events: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            received: Arc::new(std::sync::Mutex::new(Vec::new())),
+            flush_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shutdown_count: Arc::clone(&shut),
+            fail_flush: true,
+        };
+        cmd_tx
+            .try_send(EisCmd::Event {
+                event: InputEvent::new(1, 0, InputKind::MouseAbs, 0, 1, 2),
+                ack: None,
+                cancel_state: None,
+            })
+            .unwrap();
+        let res = run_eis_select_loop(&mut ei_stream, &mut cmd_rx, &mut handler).await;
+        assert!(res.is_err());
+        assert_eq!(shut.load(Ordering::Relaxed), 1);
+
+        // Discrete flush failure fails ack and exits loop terminally without calling flush_batch again.
+        let (mut cmd_tx, mut cmd_rx) = eis_cmd_channel(8);
+        let mut ei_stream = futures_util::stream::pending::<Result<(), PlatformError>>();
+        let shut = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handler = TestEisHandler {
+            ei_events: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            received: Arc::new(std::sync::Mutex::new(Vec::new())),
+            flush_count: Arc::clone(&flushes),
+            shutdown_count: Arc::clone(&shut),
+            fail_flush: true,
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        cmd_tx
+            .try_send(EisCmd::Event {
+                event: InputEvent::new(2, 0, InputKind::KeyDown, u16::from(KEY_A), 1, 0),
+                ack: Some(ack_tx),
+                cancel_state: None,
+            })
+            .unwrap();
+        let res = run_eis_select_loop(&mut ei_stream, &mut cmd_rx, &mut handler).await;
+        assert!(res.is_err());
+        assert!(ack_rx.recv().unwrap().is_err());
+        assert_eq!(shut.load(Ordering::Relaxed), 1);
+        assert_eq!(flushes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn eis_flush_retry_handles_would_block_interrupted_and_terminal_errors() {
+        // Recovers after WouldBlock + Interrupted once socket becomes writable.
+        let mut calls = 0u32;
+        let mut waits = 0u32;
+        let ok = flush_eis_with_retry(
+            || {
+                calls += 1;
+                match calls {
+                    1 => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                    2 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                    _ => Ok(()),
+                }
+            },
+            |_| {
+                waits += 1;
+                Ok(true)
+            },
+            std::time::Duration::from_millis(50),
+        );
+        assert!(ok.is_ok());
+        assert_eq!(calls, 3);
+        assert_eq!(waits, 1);
+
+        // Fails cleanly when socket stays unwritable past budget.
+        let unwritable = flush_eis_with_retry(
+            || Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            |_| Ok(false),
+            std::time::Duration::from_millis(20),
+        );
+        assert!(matches!(
+            unwritable,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+
+        // Fails immediately on BrokenPipe without waiting.
+        let mut pipe_waits = 0u32;
+        let broken = flush_eis_with_retry(
+            || Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            |_| {
+                pipe_waits += 1;
+                Ok(true)
+            },
+            std::time::Duration::from_millis(50),
+        );
+        assert!(matches!(
+            broken,
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(pipe_waits, 0);
+    }
+
+    #[test]
+    fn eis_discrete_cancel_state_transitions_are_atomic_and_mutually_exclusive() {
+        let state = AtomicU8::new(EIS_CMD_QUEUED);
+        assert!(try_claim_discrete(&state));
+        assert!(!try_claim_discrete(&state));
+        assert_eq!(
+            try_cancel_discrete(&state),
+            DiscreteCancelOutcome::AlreadyClaimed
+        );
+
+        let state2 = AtomicU8::new(EIS_CMD_QUEUED);
+        assert_eq!(
+            try_cancel_discrete(&state2),
+            DiscreteCancelOutcome::CancelledBeforeClaim
+        );
+        assert!(!try_claim_discrete(&state2));
+        assert_eq!(
+            try_cancel_discrete(&state2),
+            DiscreteCancelOutcome::AlreadyCancelled
+        );
     }
 }

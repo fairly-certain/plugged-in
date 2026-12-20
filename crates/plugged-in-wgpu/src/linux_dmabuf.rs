@@ -77,10 +77,7 @@ impl DmabufImportCache {
                 dmabuf.drm_fourcc
             ));
         }
-        if dmabuf.num_planes != 2
-            || dmabuf.planes[0].stride == 0
-            || dmabuf.planes[1].stride == 0
-        {
+        if dmabuf.num_planes != 2 || dmabuf.planes[0].stride == 0 || dmabuf.planes[1].stride == 0 {
             return Err(format!(
                 "invalid NV12 DMA-BUF layout (planes={}, strides=[{}, {}])",
                 dmabuf.num_planes, dmabuf.planes[0].stride, dmabuf.planes[1].stride
@@ -145,14 +142,14 @@ fn import_nv12_dmabuf_texture(
     {
         return Err("wgpu device missing VULKAN_EXTERNAL_MEMORY_DMA_BUF feature".into());
     }
-    if !device.features().contains(wgpu::Features::TEXTURE_FORMAT_NV12) {
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
+    {
         return Err("wgpu device missing TEXTURE_FORMAT_NV12 feature".into());
     }
     if dmabuf.num_planes != 2 {
-        return Err(format!(
-            "expected 2 NV12 planes, got {}",
-            dmabuf.num_planes
-        ));
+        return Err(format!("expected 2 NV12 planes, got {}", dmabuf.num_planes));
     }
     if !dmabuf.is_single_bo() {
         return Err("disjoint multi-BO NV12 DMA-BUF not yet supported".into());
@@ -275,9 +272,7 @@ fn import_nv12_dmabuf_texture(
             vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
 
         let img_info = vk::ImageCreateInfo::default()
-            .flags(
-                vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
-            )
+            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::G8_B8R8_2PLANE_420_UNORM)
             .extent(vk::Extent3D {

@@ -152,11 +152,27 @@ impl LowRateLimiter {
     }
 }
 
+fn path_id_tag(id: Option<PathId>) -> u64 {
+    match id {
+        None => 0,
+        Some(path_id) => {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            path_id.hash(&mut hasher);
+            // Reserve 0 exclusively for `None`.
+            let h = hasher.finish();
+            if h == 0 { u64::MAX } else { h }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PathGateState {
     has_selected_direct: AtomicBool,
+    selected_direct_path_tag: AtomicU64,
     mobile_offline: AtomicBool,
     direct_path_lost_override: AtomicBool,
+    refresh_lock: Mutex<()>,
     last_direct_socket_addr: Mutex<Option<SocketAddr>>,
     selected_direct_path_id: Mutex<Option<PathId>>,
 }
@@ -165,32 +181,25 @@ impl PathGateState {
     fn new(mobile_offline: bool) -> Self {
         Self {
             has_selected_direct: AtomicBool::new(false),
+            selected_direct_path_tag: AtomicU64::new(0),
             mobile_offline: AtomicBool::new(mobile_offline),
             direct_path_lost_override: AtomicBool::new(false),
+            refresh_lock: Mutex::new(()),
             last_direct_socket_addr: Mutex::new(None),
             selected_direct_path_id: Mutex::new(None),
         }
     }
 
-    fn refresh_from_paths(&self, paths: &PathList<'_>, counters: &GateCounters) -> bool {
-        let mut selected_direct_id: Option<PathId> = None;
-        let mut any_direct_addr: Option<SocketAddr> = None;
-
-        for path in paths.iter() {
-            if path.is_ip() {
-                if let TransportAddr::Ip(sock) = path.remote_addr()
-                    && (path.is_selected() || any_direct_addr.is_none())
-                {
-                    any_direct_addr = Some(*sock);
-                }
-                if path.is_selected() {
-                    selected_direct_id = Some(path.id());
-                }
-            }
-        }
-
+    fn apply_snapshot_locked(
+        &self,
+        selected_direct_id: Option<PathId>,
+        any_direct_addr: Option<SocketAddr>,
+        counters: &GateCounters,
+    ) -> bool {
         let is_direct = selected_direct_id.is_some();
+        let tag = path_id_tag(selected_direct_id);
         let prev = self.has_selected_direct.swap(is_direct, Ordering::AcqRel);
+        self.selected_direct_path_tag.store(tag, Ordering::Release);
         if prev != is_direct {
             counters
                 .direct_path_transitions
@@ -209,10 +218,94 @@ impl PathGateState {
         is_direct
     }
 
+    fn extract_direct_snapshot(paths: &PathList<'_>) -> (Option<PathId>, Option<SocketAddr>) {
+        let mut selected_direct_id: Option<PathId> = None;
+        let mut any_direct_addr: Option<SocketAddr> = None;
+
+        for path in paths.iter() {
+            if path.is_ip() {
+                if let TransportAddr::Ip(sock) = path.remote_addr()
+                    && (path.is_selected() || any_direct_addr.is_none())
+                {
+                    any_direct_addr = Some(*sock);
+                }
+                if path.is_selected() {
+                    selected_direct_id = Some(path.id());
+                }
+            }
+        }
+
+        (selected_direct_id, any_direct_addr)
+    }
+
+    /// Re-read `conn.paths()` while holding `refresh_lock` so concurrent refreshes cannot
+    /// overwrite newer path state with older snapshots.
+    fn refresh_from_conn(&self, conn: &Connection, counters: &GateCounters) -> bool {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let paths = conn.paths();
+        let (selected_direct_id, any_direct_addr) = Self::extract_direct_snapshot(&paths);
+        self.apply_snapshot_locked(selected_direct_id, any_direct_addr, counters)
+    }
+
+    fn mark_closed(&self) {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.has_selected_direct.store(false, Ordering::Release);
+        self.selected_direct_path_tag.store(0, Ordering::Release);
+        *self
+            .selected_direct_path_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn is_overridden_offline_or_lost(&self) -> bool {
+        self.mobile_offline.load(Ordering::Acquire)
+            || self.direct_path_lost_override.load(Ordering::Acquire)
+    }
+
+    /// Synchronously validate the current `conn.paths()` snapshot against cached atomic state.
+    /// Steady-state packets avoid `PathGateState`'s own mutex acquisitions (iroh still reads its
+    /// internal path state in `conn.paths()`), while relay-configured connections enforce
+    /// `DirectOnlyPause` / recovery with zero watcher lag.
+    fn check_direct_fast(&self, conn: &Connection, counters: &GateCounters) -> bool {
+        if self.is_overridden_offline_or_lost() {
+            return false;
+        }
+        let paths = conn.paths();
+        let selected_direct_id = paths
+            .iter()
+            .find(|p| p.is_ip() && p.is_selected())
+            .map(|p| p.id());
+        self.check_direct_snapshot_fast(selected_direct_id, || {
+            self.refresh_from_conn(conn, counters)
+        })
+    }
+
+    fn check_direct_snapshot_fast(
+        &self,
+        selected_direct_id: Option<PathId>,
+        refresh: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.is_overridden_offline_or_lost() {
+            return false;
+        }
+        let is_direct = selected_direct_id.is_some();
+        let tag = path_id_tag(selected_direct_id);
+        let cached_direct = self.has_selected_direct.load(Ordering::Acquire);
+        let cached_tag = self.selected_direct_path_tag.load(Ordering::Acquire);
+        if is_direct == cached_direct && tag == cached_tag {
+            return is_direct;
+        }
+        refresh() && !self.is_overridden_offline_or_lost()
+    }
+
     fn is_direct_allowed(&self) -> bool {
-        self.has_selected_direct.load(Ordering::Acquire)
-            && !self.mobile_offline.load(Ordering::Acquire)
-            && !self.direct_path_lost_override.load(Ordering::Acquire)
+        self.has_selected_direct.load(Ordering::Acquire) && !self.is_overridden_offline_or_lost()
     }
 
     fn selected_direct_path_id(&self) -> Option<PathId> {
@@ -369,7 +462,7 @@ impl IrohSession {
     ) -> Self {
         let path_gate = Arc::new(PathGateState::new(mobile_offline));
         let counters = Arc::new(GateCounters::default());
-        path_gate.refresh_from_paths(&conn.paths(), &counters);
+        path_gate.refresh_from_conn(&conn, &counters);
 
         // Spawn reactive path-watcher task subscribed to `conn.paths_stream()`.
         // Exits automatically when the connection closes.
@@ -379,7 +472,7 @@ impl IrohSession {
         tokio::spawn(async move {
             let mut stream = watch_conn.paths_stream();
             loop {
-                let is_direct = watch_gate.refresh_from_paths(&watch_conn.paths(), &watch_counters);
+                let is_direct = watch_gate.refresh_from_conn(&watch_conn, &watch_counters);
                 if is_direct {
                     if stream
                         .wait_none(|p| p.is_ip() && p.is_selected())
@@ -396,9 +489,7 @@ impl IrohSession {
                     break;
                 }
             }
-            watch_gate
-                .has_selected_direct
-                .store(false, Ordering::Release);
+            watch_gate.mark_closed();
         });
 
         Self {
@@ -588,7 +679,7 @@ impl IrohSession {
     pub fn has_active_direct_path(&self) -> bool {
         self.inner
             .path_gate
-            .refresh_from_paths(&self.inner.conn.paths(), &self.inner.counters);
+            .refresh_from_conn(&self.inner.conn, &self.inner.counters);
         self.inner.path_gate.is_direct_allowed()
     }
 
@@ -684,6 +775,12 @@ impl IrohSession {
 
     /// Send a media datagram with explicit direct-path gating per [`MediaRelayPolicy`].
     ///
+    /// When no relay transport is configured, uses the lock-free atomic direct-path gate
+    /// populated in `from_connection` and kept current by `conn.paths_stream()`. When a relay
+    /// transport IS configured, validates synchronously against `conn.paths()` via a zero-mutex
+    /// steady-state fast path so direct-to-relay failover and recovery never lag behind the
+    /// watcher or bypass `DirectOnlyPause` / relay rate limiting.
+    ///
     /// Under the default [`MediaRelayPolicy::DirectOnlyPause`], returns
     /// `Ok(MediaDatagramOutcome::PausedNoDirectPath)` whenever no direct UDP path is active,
     /// without terminating the session or disrupting `VO` input/control.
@@ -693,8 +790,22 @@ impl IrohSession {
         payload: Bytes,
     ) -> Result<MediaDatagramOutcome, TransportError> {
         self.require_grant_verified()?;
-        if self.has_active_direct_path() {
-            send_datagram_checked(&self.inner.conn, payload)?;
+        let direct = if self.inner.relay_configured {
+            self.inner
+                .path_gate
+                .check_direct_fast(&self.inner.conn, &self.inner.counters)
+        } else {
+            self.inner.path_gate.is_direct_allowed()
+        };
+        if direct {
+            if let Err(err) = send_datagram_checked(&self.inner.conn, payload) {
+                if !matches!(err, TransportError::OversizedDatagram { .. }) {
+                    self.inner
+                        .path_gate
+                        .refresh_from_conn(&self.inner.conn, &self.inner.counters);
+                }
+                return Err(err);
+            }
             self.inner
                 .counters
                 .media_direct_sent
@@ -751,7 +862,7 @@ impl IrohSession {
         self.require_grant_verified()?;
         self.inner
             .path_gate
-            .refresh_from_paths(&self.inner.conn.paths(), &self.inner.counters);
+            .refresh_from_conn(&self.inner.conn, &self.inner.counters);
 
         match self.inner.clipboard_relay_policy {
             ClipboardRelayPolicy::HardNoRelay => {
@@ -1526,5 +1637,171 @@ mod tests {
         limiter
             .admit(now + Duration::from_millis(5), 1, BITRATE, FPS)
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_media_datagram_uses_atomic_path_gate_and_respects_overrides() {
+        let (_client, _server, tx, rx) = connected_loopback_pair().await;
+
+        // Initial path state is synced in `from_connection`, so the atomic fast path sends direct.
+        assert!(tx.inner.path_gate.is_direct_allowed());
+        let sent = tx
+            .send_media_datagram(Bytes::from_static(b"slice-1"))
+            .unwrap();
+        assert_eq!(sent, MediaDatagramOutcome::SentDirect);
+        let received = rx.recv_raw_datagram().await.unwrap();
+        assert_eq!(received.as_ref(), b"slice-1");
+
+        // `set_direct_path_lost(true)` immediately gates the atomic fast path.
+        tx.set_direct_path_lost(true);
+        assert!(!tx.inner.path_gate.is_direct_allowed());
+        assert_eq!(
+            tx.send_media_datagram(Bytes::from_static(b"slice-lost"))
+                .unwrap(),
+            MediaDatagramOutcome::PausedNoDirectPath
+        );
+        tx.set_direct_path_lost(false);
+        assert!(tx.inner.path_gate.is_direct_allowed());
+
+        // `set_mobile_offline(true)` immediately gates the atomic fast path.
+        tx.set_mobile_offline(true);
+        assert!(!tx.inner.path_gate.is_direct_allowed());
+        assert_eq!(
+            tx.send_media_datagram(Bytes::from_static(b"slice-offline"))
+                .unwrap(),
+            MediaDatagramOutcome::PausedNoDirectPath
+        );
+        tx.set_mobile_offline(false);
+        assert!(tx.inner.path_gate.is_direct_allowed());
+
+        let resumed = tx
+            .send_media_datagram(Bytes::from_static(b"slice-2"))
+            .unwrap();
+        assert_eq!(resumed, MediaDatagramOutcome::SentDirect);
+        let received = rx.recv_raw_datagram().await.unwrap();
+        assert_eq!(received.as_ref(), b"slice-2");
+
+        let stats = tx.gate_stats();
+        assert_eq!(stats.media_direct_sent, 2);
+        assert_eq!(stats.media_paused_no_direct_path, 2);
+    }
+
+    #[test]
+    fn path_gate_fast_check_skips_refresh_in_steady_state_and_enforces_transitions() {
+        let gate = PathGateState::new(false);
+        let counters = GateCounters::default();
+        let addr_a: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let addr_b: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+
+        // Initial transition None -> Some(1) invokes refresh and flips direct allowed to true.
+        let mut refreshes = 0u32;
+        let allowed = gate.check_direct_snapshot_fast(Some(PathId::from(1u32)), || {
+            refreshes += 1;
+            gate.apply_snapshot_locked(Some(PathId::from(1u32)), Some(addr_a), &counters)
+        });
+        assert!(allowed);
+        assert_eq!(refreshes, 1);
+        assert_eq!(counters.snapshot().direct_path_transitions, 1);
+        assert_eq!(gate.selected_direct_path_id(), Some(PathId::from(1u32)));
+
+        // Steady-state packets on the same selected direct path take the lock-free fast path.
+        for _ in 0..8 {
+            let steady = gate.check_direct_snapshot_fast(Some(PathId::from(1u32)), || {
+                panic!("steady-state direct path must not trigger refresh/locks")
+            });
+            assert!(steady);
+        }
+        assert_eq!(refreshes, 1);
+
+        // Direct-to-relay failover (snapshot reports None while atomic state is still stale true)
+        // must immediately return false and update cached state.
+        let failover = gate.check_direct_snapshot_fast(None, || {
+            refreshes += 1;
+            gate.apply_snapshot_locked(None, None, &counters)
+        });
+        assert!(!failover);
+        assert!(!gate.is_direct_allowed());
+        assert_eq!(refreshes, 2);
+        assert_eq!(counters.snapshot().direct_path_transitions, 2);
+
+        // Steady-state relay path skips refresh too.
+        assert!(!gate.check_direct_snapshot_fast(None, || {
+            panic!("steady-state relay path must not trigger refresh/locks")
+        }));
+
+        // Recovery (snapshot reports Some(2) while atomic state is still stale false)
+        // immediately returns true and records the new path ID.
+        let recovered = gate.check_direct_snapshot_fast(Some(PathId::from(2u32)), || {
+            refreshes += 1;
+            gate.apply_snapshot_locked(Some(PathId::from(2u32)), Some(addr_b), &counters)
+        });
+        assert!(recovered);
+        assert_eq!(refreshes, 3);
+        assert_eq!(counters.snapshot().direct_path_transitions, 3);
+        assert_eq!(gate.selected_direct_path_id(), Some(PathId::from(2u32)));
+
+        // Direct-to-direct path migration (PathId 2 -> 3) triggers refresh to update cached ID
+        // without incrementing `direct_path_transitions`.
+        let migrated = gate.check_direct_snapshot_fast(Some(PathId::from(3u32)), || {
+            refreshes += 1;
+            gate.apply_snapshot_locked(Some(PathId::from(3u32)), Some(addr_b), &counters)
+        });
+        assert!(migrated);
+        assert_eq!(refreshes, 4);
+        assert_eq!(counters.snapshot().direct_path_transitions, 3);
+        assert_eq!(gate.selected_direct_path_id(), Some(PathId::from(3u32)));
+
+        // Offline/lost overrides immediately reject without invoking refresh.
+        gate.direct_path_lost_override
+            .store(true, Ordering::Release);
+        assert!(
+            !gate.check_direct_snapshot_fast(Some(PathId::from(3u32)), || {
+                panic!("lost override must short-circuit before refresh")
+            })
+        );
+        gate.direct_path_lost_override
+            .store(false, Ordering::Release);
+        gate.mobile_offline.store(true, Ordering::Release);
+        assert!(
+            !gate.check_direct_snapshot_fast(Some(PathId::from(3u32)), || {
+                panic!("mobile offline must short-circuit before refresh")
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_configured_session_recovers_synchronously_from_stale_false_gate() {
+        let (_client, _server, tx, rx) = connected_loopback_pair().await;
+        // Build a view of the same connection with `relay_configured = true` and simulate a
+        // lagging path watcher whose cached state is stale `false` (and mismatched tag).
+        let relay_inner = Arc::new(SessionInner {
+            #[cfg(test)]
+            bulk_pause: Mutex::default(),
+            #[cfg(test)]
+            bulk_header_received: tokio::sync::Notify::new(),
+            conn: tx.inner.conn.clone(),
+            local_id: tx.inner.local_id,
+            role: SessionRole::Media,
+            relay_configured: true,
+            media_relay_policy: MediaRelayPolicy::DirectOnlyPause,
+            clipboard_relay_policy: tx.inner.clipboard_relay_policy,
+            grant_verified: AtomicBool::new(true),
+            verified_grant: Mutex::new(None),
+            path_gate: Arc::new(PathGateState::new(false)),
+            counters: Arc::new(GateCounters::default()),
+            low_rate_limiter: Mutex::new(LowRateLimiter::default()),
+        });
+        let relay_session = IrohSession { inner: relay_inner };
+        assert!(!relay_session.inner.path_gate.is_direct_allowed());
+
+        // Sending on a relay-configured session must synchronously inspect `conn.paths()`,
+        // recover from stale `false`, and deliver directly without waiting for a watcher.
+        let outcome = relay_session
+            .send_media_datagram(Bytes::from_static(b"sync-recover"))
+            .unwrap();
+        assert_eq!(outcome, MediaDatagramOutcome::SentDirect);
+        assert!(relay_session.inner.path_gate.is_direct_allowed());
+        let received = rx.recv_raw_datagram().await.unwrap();
+        assert_eq!(received.as_ref(), b"sync-recover");
     }
 }

@@ -5,6 +5,8 @@
 //! Includes [`HeadlessVideoRenderer`] for windowless GPU verification & PNG artifact
 //! capture on macOS (Metal zero-copy `IOSurface`) and Linux (Vulkan).
 
+#[cfg(any(target_os = "macos", test))]
+mod iosurface_cache;
 #[cfg(target_os = "linux")]
 mod linux_dmabuf;
 #[cfg(target_os = "macos")]
@@ -241,7 +243,9 @@ pub struct Nv12Renderer {
     sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
     last_matrix: Option<ColorMatrix>,
-    dims: (u32, u32, PixelFormat),
+    /// Geometry and format of the CPU-writable upload textures (`y_tex`, `uv_tex`, `bind_group`).
+    /// Never overwritten by zero-copy `IOSurface` or `DMA-BUF` imports.
+    cpu_dims: (u32, u32, PixelFormat),
     y_tex: Option<wgpu::Texture>,
     uv_tex: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
@@ -249,6 +253,12 @@ pub struct Nv12Renderer {
     dmabuf_cache: linux_dmabuf::DmabufImportCache,
     #[cfg(target_os = "linux")]
     active_dmabuf_bg: Option<wgpu::BindGroup>,
+    #[cfg(target_os = "macos")]
+    active_iosurface_bg: Option<wgpu::BindGroup>,
+    #[cfg(target_os = "macos")]
+    active_uncached_iosurface: Option<(wgpu::Texture, wgpu::Texture, wgpu::BindGroup)>,
+    #[cfg(target_os = "macos")]
+    iosurface_cache: macos_iosurface::IosurfaceImportCache,
     retired: bool,
     #[cfg(target_os = "macos")]
     retained_pb: Option<plugged_in_media::macos::MacPixelBuffer>,
@@ -357,7 +367,7 @@ impl Nv12Renderer {
             sampler,
             uniform_buf,
             last_matrix: None,
-            dims: (0, 0, PixelFormat::Nv12),
+            cpu_dims: (0, 0, PixelFormat::Nv12),
             y_tex: None,
             uv_tex: None,
             bind_group: None,
@@ -365,6 +375,12 @@ impl Nv12Renderer {
             dmabuf_cache: linux_dmabuf::DmabufImportCache::default(),
             #[cfg(target_os = "linux")]
             active_dmabuf_bg: None,
+            #[cfg(target_os = "macos")]
+            active_iosurface_bg: None,
+            #[cfg(target_os = "macos")]
+            active_uncached_iosurface: None,
+            #[cfg(target_os = "macos")]
+            iosurface_cache: macos_iosurface::IosurfaceImportCache::default(),
             retired: false,
             #[cfg(target_os = "macos")]
             retained_pb: None,
@@ -385,6 +401,16 @@ impl Nv12Renderer {
     /// `true` once [`Self::mark_retired`] has been called.
     pub fn is_retired(&self) -> bool {
         self.retired
+    }
+
+    /// Release cached zero-copy surface imports once the GPU is idle during teardown.
+    fn clear_surface_caches(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.active_iosurface_bg = None;
+            self.active_uncached_iosurface = None;
+            self.iosurface_cache.clear();
+        }
     }
 
     fn write_color_matrix(&mut self, queue: &wgpu::Queue, matrix: ColorMatrix) {
@@ -452,8 +478,14 @@ impl Nv12Renderer {
         height: u32,
         pixel_format: PixelFormat,
     ) {
-        if self.dims == (width, height, pixel_format) && self.bind_group.is_some() {
+        if self.cpu_dims == (width, height, pixel_format) && self.bind_group.is_some() {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.active_iosurface_bg = None;
+            self.active_uncached_iosurface = None;
+            self.iosurface_cache.clear();
         }
         let uv_width = width / pixel_format.chroma_width_div();
         let uv_height = height / pixel_format.chroma_height_div();
@@ -498,7 +530,7 @@ impl Nv12Renderer {
 
         let bind_group = self.make_bind_group(device, &y_tex, &uv_tex);
 
-        self.dims = (width, height, pixel_format);
+        self.cpu_dims = (width, height, pixel_format);
         self.y_tex = Some(y_tex);
         self.uv_tex = Some(uv_tex);
         self.bind_group = Some(bind_group);
@@ -524,21 +556,76 @@ impl Nv12Renderer {
         #[cfg(target_os = "macos")]
         if let FrameBacking::MacPixelBuffer(pb) = &frame.backing
             && pb.has_iosurface()
-            && let Some((y_tex, uv_tex)) = macos_iosurface::import_iosurface_biplanar(
+        {
+            let bgl = &self.bind_group_layout;
+            let sampler = &self.sampler;
+            let uniform_buf = &self.uniform_buf;
+            match self.iosurface_cache.get_or_import(
                 device,
                 pb.iosurface_ptr(),
                 frame.width,
                 frame.height,
                 frame.pixel_format,
-            )
+                |y_tex, uv_tex| {
+                    let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("plugged-in-iosurface-nv12-bg"),
+                        layout: bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&y_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&uv_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: uniform_buf.as_entire_binding(),
+                            },
+                        ],
+                    })
+                },
+            ) {
+                macos_iosurface::IosurfaceImport::Cached(bg, _cache_hit) => {
+                    let bg = bg.clone();
+                    self.active_iosurface_bg = Some(bg);
+                    self.active_uncached_iosurface = None;
+                    self.retained_pb = Some(pb.clone());
+                    return Ok(true);
+                }
+                macos_iosurface::IosurfaceImport::Uncacheable => {
+                    // Fall back to uncached import when `IOSurfaceRef::id() == 0` without
+                    // replacing the CPU-writable `y_tex`/`uv_tex`/`bind_group` slot.
+                    if let Some((y_tex, uv_tex)) = macos_iosurface::import_iosurface_biplanar(
+                        device,
+                        pb.iosurface_ptr(),
+                        frame.width,
+                        frame.height,
+                        frame.pixel_format,
+                    ) {
+                        let bg = self.make_bind_group(device, &y_tex, &uv_tex);
+                        self.active_iosurface_bg = None;
+                        self.active_uncached_iosurface = Some((y_tex, uv_tex, bg));
+                        self.retained_pb = Some(pb.clone());
+                        return Ok(true);
+                    }
+                }
+                macos_iosurface::IosurfaceImport::Failed => {}
+            }
+        }
+
+        #[cfg(target_os = "macos")]
         {
-            let bg = self.make_bind_group(device, &y_tex, &uv_tex);
-            self.dims = (frame.width, frame.height, frame.pixel_format);
-            self.y_tex = Some(y_tex);
-            self.uv_tex = Some(uv_tex);
-            self.bind_group = Some(bg);
-            self.retained_pb = Some(pb.clone());
-            return Ok(true);
+            self.active_iosurface_bg = None;
+            self.active_uncached_iosurface = None;
+            self.retained_pb = None;
         }
 
         #[cfg(target_os = "linux")]
@@ -574,7 +661,6 @@ impl Nv12Renderer {
                 })
                 .map_err(MediaError::Unavailable)?;
             let bg = bg.clone();
-            self.dims = (frame.width, frame.height, frame.pixel_format);
             self.active_dmabuf_bg = Some(bg);
             self.retained_dmabuf = Some(dmabuf.clone());
             return Ok(true);
@@ -599,6 +685,17 @@ impl Nv12Renderer {
         queue: &wgpu::Queue,
         planes: Nv12PlanesRef<'_>,
     ) {
+        #[cfg(target_os = "macos")]
+        {
+            self.active_iosurface_bg = None;
+            self.active_uncached_iosurface = None;
+            self.retained_pb = None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.active_dmabuf_bg = None;
+            self.retained_dmabuf = None;
+        }
         self.ensure_textures(device, planes.width, planes.height, planes.pixel_format);
         self.write_color_matrix(queue, planes.matrix);
         let uv_width = planes.width / planes.pixel_format.chroma_width_div();
@@ -657,7 +754,13 @@ impl Nv12Renderer {
     pub fn encode_pass(&self, encoder: &mut wgpu::CommandEncoder, target_view: &wgpu::TextureView) {
         #[cfg(target_os = "linux")]
         let bg_opt = self.active_dmabuf_bg.as_ref().or(self.bind_group.as_ref());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let bg_opt = self
+            .active_iosurface_bg
+            .as_ref()
+            .or_else(|| self.active_uncached_iosurface.as_ref().map(|(_, _, bg)| bg))
+            .or(self.bind_group.as_ref());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let bg_opt = self.bind_group.as_ref();
 
         let Some(bg) = bg_opt else {
@@ -950,10 +1053,20 @@ impl<S: Send + 'static> RendererCore<S> {
     }
 }
 
-fn retire_gpu_state(gpu: GpuState, health: Arc<GpuHealth>) {
-    if !health.is_lost() {
-        let _ = wait_for_gpu(&gpu.device, &health, None, "retire");
+fn clear_caches_if_idle(lost: bool, wait_result: Result<(), WgpuMediaError>, clear: impl FnOnce()) {
+    if !lost && wait_result.is_ok() {
+        clear();
     }
+}
+
+fn retire_gpu_state(mut gpu: GpuState, health: Arc<GpuHealth>) {
+    let lost = health.is_lost();
+    let wait_result = if lost {
+        Err(health.lost_error())
+    } else {
+        wait_for_gpu(&gpu.device, &health, None, "retire")
+    };
+    clear_caches_if_idle(lost, wait_result, || gpu.nv12.clear_surface_caches());
     // Releases textures, device, queue (whose drop waits for GPU idle), and finally any retained
     // `IOSurface` / `DMA-BUF` backing frame on this worker only.
     drop(gpu);
@@ -1375,8 +1488,7 @@ mod tests {
             .block_on(HeadlessVideoRenderer::new())
             .expect("init headless wgpu Metal/Vulkan renderer");
 
-        let (yuv, ref_rgba) =
-            generate_test_card_with_format(640, 360, 0x4448, PixelFormat::P444_8);
+        let (yuv, ref_rgba) = generate_test_card_with_format(640, 360, 0x4448, PixelFormat::P444_8);
         let frame = VideoFrame {
             frame_id: 0x4448,
             width: 640,
@@ -1389,15 +1501,10 @@ mod tests {
             backing: FrameBacking::CpuNv12(yuv),
         };
 
-        let timing = renderer
-            .render_frame(&frame)
-            .expect("render P444_8 on GPU");
+        let timing = renderer.render_frame(&frame).expect("render P444_8 on GPU");
         let rendered_rgba = renderer.readback_rgba().expect("readback RGBA");
         let report = verify_rendered_rgba(&ref_rgba, &rendered_rgba, 640, 360, 0x4448);
-        assert!(
-            report.barcode_ok,
-            "GPU P444_8 barcode mismatch: {report:?}"
-        );
+        assert!(report.barcode_ok, "GPU P444_8 barcode mismatch: {report:?}");
         assert!(
             report.psnr_db > 45.0,
             "GPU P444_8 full-chroma PSNR should exceed 45 dB: {:.2} dB (timing={timing:?})",
@@ -1733,5 +1840,189 @@ mod tests {
             |gpu, _health| drop(gpu),
         );
         assert!(matches!(op5, Err(WgpuMediaError::DeviceLost(_))));
+    }
+
+    #[test]
+    fn retire_only_clears_surface_caches_when_wait_for_gpu_succeeds() {
+        let mut cleared = false;
+        clear_caches_if_idle(true, Ok(()), || cleared = true);
+        assert!(!cleared, "lost device must not clear surface caches early");
+
+        clear_caches_if_idle(
+            false,
+            Err(WgpuMediaError::GpuTimeout {
+                stage: "retire",
+                waited_ms: 1_000,
+            }),
+            || cleared = true,
+        );
+        assert!(
+            !cleared,
+            "timed-out wait_for_gpu must not clear surface caches early"
+        );
+
+        clear_caches_if_idle(
+            false,
+            Err(WgpuMediaError::DeviceLost("hang".into())),
+            || cleared = true,
+        );
+        assert!(
+            !cleared,
+            "device loss during wait_for_gpu must not clear surface caches early"
+        );
+
+        clear_caches_if_idle(false, Ok(()), || cleared = true);
+        assert!(cleared, "idle Ok(()) wait must clear surface caches");
+    }
+
+    #[test]
+    fn cpu_upload_textures_recreate_after_mixed_backing_size_transitions() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new())
+            .expect("init headless wgpu Metal/Vulkan renderer");
+
+        let (nv12_720, _) = generate_test_card(1280, 720, 0x720);
+        let frame_720 = VideoFrame {
+            frame_id: 0x720,
+            width: 1280,
+            height: 720,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12_720),
+        };
+        assert!(!renderer.render_frame(&frame_720).unwrap().used_zero_copy);
+
+        // Simulate an imported 1080p zero-copy frame binding (must NOT alter `cpu_dims` or replace
+        // CPU upload textures `y_tex`/`uv_tex`/`bind_group`).
+        let (cpu_dims_before, y_size_before, y_usage_before) = renderer
+            .core
+            .with_gpu_on(
+                native_teardown_registry(),
+                TEARDOWN_BUDGET,
+                |gpu, _health, _last_err| {
+                    let y = gpu.nv12.y_tex.as_ref().expect("720p y_tex allocated");
+                    let dims = gpu.nv12.cpu_dims;
+                    let size = (y.size().width, y.size().height);
+                    let usage = y.usage();
+                    #[cfg(target_os = "macos")]
+                    {
+                        let tex_y = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("sim-iosurface-y"),
+                            size: wgpu::Extent3d {
+                                width: 1920,
+                                height: 1080,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::R8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        });
+                        let tex_uv = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("sim-iosurface-uv"),
+                            size: wgpu::Extent3d {
+                                width: 960,
+                                height: 540,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rg8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        });
+                        let bg = gpu.nv12.make_bind_group(&gpu.device, &tex_y, &tex_uv);
+                        gpu.nv12.active_uncached_iosurface = Some((tex_y, tex_uv, bg));
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let tex_y = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("sim-dmabuf-y"),
+                            size: wgpu::Extent3d {
+                                width: 1920,
+                                height: 1080,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::R8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        });
+                        let tex_uv = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("sim-dmabuf-uv"),
+                            size: wgpu::Extent3d {
+                                width: 960,
+                                height: 540,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rg8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        });
+                        gpu.nv12.active_dmabuf_bg =
+                            Some(gpu.nv12.make_bind_group(&gpu.device, &tex_y, &tex_uv));
+                    }
+                    Ok((dims, size, usage))
+                },
+                |gpu| gpu.nv12.mark_retired(),
+                retire_gpu_state,
+            )
+            .unwrap();
+        assert_eq!(cpu_dims_before, (1280, 720, PixelFormat::Nv12));
+        assert_eq!(y_size_before, (1280, 720));
+        assert!(y_usage_before.contains(wgpu::TextureUsages::COPY_DST));
+
+        // Transitioning to a 1080p CPU frame MUST recreate CPU textures at 1920x1080 with COPY_DST.
+        let (nv12_1080, _) = generate_test_card(1920, 1080, 0x1080);
+        let frame_1080 = VideoFrame {
+            frame_id: 0x1080,
+            width: 1920,
+            height: 1080,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12_1080),
+        };
+        assert!(!renderer.render_frame(&frame_1080).unwrap().used_zero_copy);
+        assert_eq!(renderer.last_device_error(), None);
+
+        let (cpu_dims_after, y_size_after, y_usage_after) = renderer
+            .core
+            .with_gpu_on(
+                native_teardown_registry(),
+                TEARDOWN_BUDGET,
+                |gpu, _health, _last_err| {
+                    let y = gpu.nv12.y_tex.as_ref().expect("1080p y_tex allocated");
+                    Ok((
+                        gpu.nv12.cpu_dims,
+                        (y.size().width, y.size().height),
+                        y.usage(),
+                    ))
+                },
+                |gpu| gpu.nv12.mark_retired(),
+                retire_gpu_state,
+            )
+            .unwrap();
+        assert_eq!(cpu_dims_after, (1920, 1080, PixelFormat::Nv12));
+        assert_eq!(y_size_after, (1920, 1080));
+        assert!(y_usage_after.contains(wgpu::TextureUsages::COPY_DST));
+        assert_eq!(renderer.last_device_error(), None);
     }
 }
