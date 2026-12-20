@@ -715,14 +715,14 @@ impl LiveVideoAbr {
         let delta_loss_or_fec = delta_drop.saturating_add(delta_fec);
         if delta_decoded > 0 || delta_loss_or_fec > 0 {
             let frames_total = delta_decoded.saturating_add(delta_drop).max(1);
-            self.inner.observe_frame_loss(frames_total, delta_loss_or_fec);
+            self.inner
+                .observe_frame_loss(frames_total, delta_loss_or_fec);
         }
 
         // Never treat FEC-repaired loss (`delta_fec > 0 && delta_drop == 0`) or an isolated
         // `delta_ce == 1` as `genuine_loss` bypassing cliff confirmation, resume grace, or
         // fast false-alarm recovery.
-        let genuine_loss =
-            delta_drop > 0 || (delta_ce >= 2 && self.inner.excess_queue_ms() > 15.0);
+        let genuine_loss = delta_drop > 0 || (delta_ce >= 2 && self.inner.excess_queue_ms() > 15.0);
         if genuine_loss {
             self.saw_loss_since_tick = true;
             self.pending_false_alarm = None;
@@ -937,8 +937,7 @@ impl LiveVideoAbr {
             {
                 let pre_tick_mbps = self.inner.current_mbps;
                 let min_rtt = self.inner.min_rtt();
-                let eff_silence = if self.last_ack_seq.is_none() || (in_resume_grace && !had_loss)
-                {
+                let eff_silence = if self.last_ack_seq.is_none() || (in_resume_grace && !had_loss) {
                     0.0
                 } else if self.keyframe_latched && min_rtt.is_finite() {
                     (silence_ms - min_rtt).max(0.0)
@@ -1871,17 +1870,7 @@ mod tests {
         let mut now_us: u64 = 250_000;
         let mut seq: u32 = 1;
         let mut frame_id: u32 = 1;
-        abr.on_video_ack(
-            now_us,
-            1,
-            seq,
-            frame_id,
-            0,
-            0,
-            false,
-            now_us - 55_000,
-            0,
-        );
+        abr.on_video_ack(now_us, 1, seq, frame_id, 0, 0, false, now_us - 55_000, 0);
         assert!(
             (abr.min_rtt_ms() - 55.0).abs() < 0.1,
             "first real VACK must replace provisional 20 ms seed (got {})",
@@ -2115,7 +2104,8 @@ mod tests {
             "Near-3G must stabilize at 20 or 30 fps (got {phase1_fps} fps at {phase1_kbps} kbps)"
         );
         assert_eq!(
-            phase1_act.fec_group_size, 4,
+            phase1_act.fec_group_size,
+            4,
             "Near-3G >= 1.5% loss must escalate to 25% FEC (group 4, loss_rate={:.4})",
             abr.inner.ema_loss_rate()
         );

@@ -117,7 +117,8 @@ pub struct GstApi {
     _lib_glib: Library,
     _lib_gobject: Library,
 
-    pub gst_init_check: unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char, *mut *mut c_void) -> c_int,
+    pub gst_init_check:
+        unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char, *mut *mut c_void) -> c_int,
     pub gst_parse_launch: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut c_void,
     pub gst_bin_get_by_name: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     pub gst_element_set_state: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
@@ -137,7 +138,8 @@ pub struct GstApi {
     pub gst_object_unref: unsafe extern "C" fn(*mut c_void),
     pub gst_mini_object_unref: unsafe extern "C" fn(*mut c_void),
 
-    pub gst_buffer_new_allocate: unsafe extern "C" fn(*mut c_void, usize, *mut c_void) -> *mut c_void,
+    pub gst_buffer_new_allocate:
+        unsafe extern "C" fn(*mut c_void, usize, *mut c_void) -> *mut c_void,
     pub gst_buffer_fill: unsafe extern "C" fn(*mut c_void, usize, *const c_void, usize) -> usize,
     pub gst_buffer_n_memory: unsafe extern "C" fn(*mut c_void) -> c_uint,
     pub gst_buffer_peek_memory: unsafe extern "C" fn(*mut c_void, c_uint) -> *mut c_void,
@@ -413,7 +415,11 @@ impl GstApi {
                 unsafe extern "C" fn(u64, c_int, c_uint) -> *mut c_void
             ),
             g_free: load_sym!(lib_glib, b"g_free\0", unsafe extern "C" fn(*mut c_void)),
-            g_error_free: load_sym!(lib_glib, b"g_error_free\0", unsafe extern "C" fn(*mut c_void)),
+            g_error_free: load_sym!(
+                lib_glib,
+                b"g_error_free\0",
+                unsafe extern "C" fn(*mut c_void)
+            ),
             g_value_init: load_sym!(
                 lib_gobject,
                 b"g_value_init\0",
@@ -492,7 +498,11 @@ impl GstApi {
 
     /// # Safety
     /// `bin` must be a live `GstBin`/`GstPipeline` pointer.
-    pub unsafe fn bin_get_by_name(&self, bin: *mut c_void, name: &str) -> Result<*mut c_void, String> {
+    pub unsafe fn bin_get_by_name(
+        &self,
+        bin: *mut c_void,
+        name: &str,
+    ) -> Result<*mut c_void, String> {
         let c_name = CString::new(name).map_err(|_| "element name contained NUL".to_string())?;
         // SAFETY: Caller guarantees `bin` is a live GstBin/GstPipeline and `c_name` is NUL-terminated.
         let elem = unsafe { (self.gst_bin_get_by_name)(bin, c_name.as_ptr()) };
@@ -636,10 +646,7 @@ pub fn parse_drm_format_caps(caps_str: &str) -> (u32, u64) {
     let rest = &caps_str[idx + "drm-format=".len()..];
     let rest = rest.strip_prefix("(string)").unwrap_or(rest);
     let rest = rest.trim_start_matches('"');
-    let token = rest
-        .split([',', '"', ' ', ';'])
-        .next()
-        .unwrap_or("NV12");
+    let token = rest.split([',', '"', ' ', ';']).next().unwrap_or("NV12");
     let (fourcc_str, mod_str) = match token.split_once(':') {
         Some((f, m)) => (f, Some(m)),
         None => (token, None),
@@ -651,7 +658,10 @@ pub fn parse_drm_format_caps(caps_str: &str) -> (u32, u64) {
     let fourcc = u32::from_le_bytes(f_bytes);
     let modifier = mod_str
         .and_then(|m| {
-            let hex = m.strip_prefix("0x").or_else(|| m.strip_prefix("0X")).unwrap_or(m);
+            let hex = m
+                .strip_prefix("0x")
+                .or_else(|| m.strip_prefix("0X"))
+                .unwrap_or(m);
             u64::from_str_radix(hex, 16).ok()
         })
         .unwrap_or(0);
@@ -698,7 +708,9 @@ pub fn wait_dmabuf_read_ready(dmabuf_fd: i32, timeout_ms: i32) -> Result<(), Str
         // SAFETY: `pfd` points to a single valid `pollfd` for the exported sync_file fd.
         let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
         if prc > 0 {
-            if (pfd.revents & libc::POLLIN) != 0 && (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) == 0 {
+            if (pfd.revents & libc::POLLIN) != 0
+                && (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) == 0
+            {
                 break Ok(());
             }
             break Err(format!("sync_file poll revents={:#x}", pfd.revents));

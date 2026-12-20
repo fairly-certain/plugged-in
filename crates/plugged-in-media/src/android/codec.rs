@@ -506,7 +506,13 @@ impl AndroidHevcDecoder {
         // SAFETY: `codec` is unconfigured, `fmt` is populated, `surface_ptr` is either null or a
         // retained `ANativeWindow*` held in `self.active_window` across the codec's lifetime.
         let cfg_status = unsafe {
-            AMediaCodec_configure(codec.as_ptr(), fmt.as_ptr(), surface_ptr, ptr::null_mut(), 0)
+            AMediaCodec_configure(
+                codec.as_ptr(),
+                fmt.as_ptr(),
+                surface_ptr,
+                ptr::null_mut(),
+                0,
+            )
         };
         // SAFETY: `fmt` is no longer needed after `AMediaCodec_configure`.
         let _ = unsafe { AMediaFormat_delete(fmt.as_ptr()) };
@@ -720,13 +726,19 @@ impl VideoDecoder for AndroidHevcDecoder {
         let idx = input_idx as usize;
         let mut buf_cap: usize = 0;
         // SAFETY: `idx` was just dequeued from `codec`; `buf_cap` receives the buffer capacity.
-        let buf_ptr =
-            unsafe { AMediaCodec_getInputBuffer(codec.as_ptr(), idx, &mut buf_cap) };
+        let buf_ptr = unsafe { AMediaCodec_getInputBuffer(codec.as_ptr(), idx, &mut buf_cap) };
         if buf_ptr.is_null() || buf_cap < self.annex_b_buf.len() {
             // Return the unused input buffer to the codec with size 0 so it doesn't leak.
             // SAFETY: `idx` is a valid dequeued input buffer index.
             let _ = unsafe {
-                AMediaCodec_queueInputBuffer(codec.as_ptr(), idx, 0, 0, u64::from(frame.frame_id), 0)
+                AMediaCodec_queueInputBuffer(
+                    codec.as_ptr(),
+                    idx,
+                    0,
+                    0,
+                    u64::from(frame.frame_id),
+                    0,
+                )
             };
             return Err(MediaError::InvalidBitstream(format!(
                 "AMediaCodec input buffer too small (cap={buf_cap}, needed={})",
