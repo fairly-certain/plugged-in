@@ -5863,6 +5863,7 @@ mod tests {
                 mode_pref: plugged_in_protocol::TransferMode::LazyMount,
                 publish_to_clipboard: false,
                 rpc_timeout: crate::pifs_service::PIFS_DEFAULT_RPC_TIMEOUT,
+                allowed_capabilities: None,
             },
             Arc::clone(&stats),
         ));
@@ -6107,6 +6108,7 @@ mod tests {
                 mode_pref: plugged_in_protocol::TransferMode::LazyMount,
                 publish_to_clipboard: false,
                 rpc_timeout: crate::pifs_service::PIFS_DEFAULT_RPC_TIMEOUT,
+                allowed_capabilities: None,
             },
             Arc::clone(&stats),
         ));
@@ -6278,6 +6280,7 @@ mod tests {
                     mode_pref: plugged_in_protocol::TransferMode::LazyMount,
                     publish_to_clipboard: false,
                     rpc_timeout: crate::pifs_service::PIFS_DEFAULT_RPC_TIMEOUT,
+                    allowed_capabilities: None,
                 },
             ),
         );
@@ -6745,15 +6748,42 @@ mod tests {
         assert_eq!(progress_rx.borrow().bytes_transferred, 0);
         assert_eq!(stats.pifs_drops_accepted(), 0);
 
-        // 2. Host direction: PinnedHostPifsSender immediate cancel records true via send_replace.
+        // 2. Host direction: cancel the actual transfer_id exposed by progress_rx
+        // immediately after submitting and verify it aborts before sending bytes.
         let host_sender = crate::pifs_service::PinnedHostPifsSender::new(
             host_ctrl,
             true,
             clamp,
             stop_tx.subscribe(),
         );
-        let host_cancel_res = host_sender.cancel_file_drop(u64::MAX - 1);
-        assert!(!host_cancel_res);
+        let (host_result_rx, host_progress_rx) = host_sender.send_file_drop_with_progress(
+            vec![file],
+            plugged_in_protocol::DropOrigin::CanvasDrop,
+            None,
+            16 * 1024 * 1024,
+            false,
+        );
+        let host_tid = host_progress_rx.borrow().transfer_id;
+        assert_ne!(host_tid, 0);
+        assert!(
+            host_sender.cancel_file_drop(host_tid),
+            "immediate host cancel_file_drop must match newly submitted transfer"
+        );
+        let host_outcome = tokio::time::timeout(Duration::from_secs(5), host_result_rx)
+            .await
+            .expect("host outcome timeout")
+            .expect("host_result_rx");
+        assert!(
+            matches!(
+                host_outcome,
+                crate::pifs_service::ViewerFileDropOutcome::Failed(
+                    crate::pifs_service::PifsError::Revoked
+                )
+            ),
+            "expected immediate host cancel to return Revoked, got {host_outcome:?}"
+        );
+        assert_eq!(host_progress_rx.borrow().bytes_transferred, 0);
+        assert!(!host_sender.cancel_file_drop(u64::MAX - 1));
 
         let mgr_td = Arc::clone(&mgr);
         let _ = tokio::task::spawn_blocking(move || mgr_td.teardown()).await;
@@ -6797,6 +6827,7 @@ mod tests {
                     mode_pref: plugged_in_protocol::TransferMode::LazyMount,
                     publish_to_clipboard: false,
                     rpc_timeout: crate::pifs_service::PIFS_DEFAULT_RPC_TIMEOUT,
+                    allowed_capabilities: None,
                 },
             ),
         );

@@ -1,15 +1,13 @@
 //! Clean-room Linux `text/uri-list` (RFC 2483 / RFC 3986) encoder, decoder, and desktop
 //! clipboard file-URI helpers for Wayland (`wl-copy`/`wl-paste`) and X11 (`xclip`).
 
-#![forbid(unsafe_code)]
-
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -210,9 +208,69 @@ fn select_clipboard_reader() -> Result<(&'static str, &'static [&'static str]), 
     }
 }
 
-enum ReadPipeChunk {
-    Stdout(Vec<u8>),
-    Stderr(Vec<u8>),
+const PIPE_READ_CHUNK_BYTES: usize = 16 * 1024;
+
+fn set_nonblocking(fd: RawFd) -> Result<(), String> {
+    // SAFETY: `fd` is a valid open pipe file descriptor owned by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(format!(
+            "fcntl(F_GETFL) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `fd` is a valid open pipe file descriptor and we preserve existing status flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(format!(
+            "fcntl(F_SETFL, O_NONBLOCK) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn remaining_poll_timeout_ms(deadline: Instant) -> Option<libc::c_int> {
+    let now = Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    let step = (deadline - now).min(CLIPBOARD_CMD_POLL_INTERVAL);
+    let ms = step.as_millis().max(1).min(libc::c_int::MAX as u128);
+    Some(ms as libc::c_int)
+}
+
+fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> std::io::Result<libc::c_int> {
+    // SAFETY: `fds` is a valid mutable slice whose length fits in `nfds_t`, and every `fd` in
+    // `fds` is an open pipe descriptor owned by the caller for the duration of this call.
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(rc)
+    }
+}
+
+fn drain_nonblocking_pipe(pipe: &mut impl Read, buf: &mut Vec<u8>, max_bytes: usize) -> bool {
+    let mut chunk = [0u8; PIPE_READ_CHUNK_BYTES];
+    loop {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            return true;
+        }
+        let to_read = remaining.min(chunk.len());
+        match pipe.read(&mut chunk[..to_read]) {
+            Ok(0) => return true,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() >= max_bytes {
+                    return true;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return false,
+            Err(_) => return true,
+        }
+    }
 }
 
 fn publish_uri_list_with_command(
@@ -237,38 +295,22 @@ fn publish_uri_list_with_command(
         .spawn()
         .map_err(|e| map_spawn_error(program, &e))?;
 
-    let mut writer_rx = child.stdin.take().map(|mut stdin| {
-        let payload = uri_list.as_bytes().to_vec();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let res = stdin.write_all(&payload);
-            drop(stdin);
-            let _ = tx.send(res);
-        });
-        rx
-    });
+    let mut stdin = child.stdin.take();
+    if let Some(ref s) = stdin
+        && let Err(e) = set_nonblocking(s.as_raw_fd())
+    {
+        drop(stdin.take());
+        kill_and_reap(&mut child);
+        return Err(format!("failed configuring stdin pipe for {program}: {e}"));
+    }
 
+    let payload = uri_list.as_bytes();
+    let mut written = 0usize;
     let mut exit_status = None;
+
     loop {
-        if let Some(rx) = writer_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(Ok(())) => writer_rx = None,
-                Ok(Err(e)) => {
-                    if exit_status.is_none() {
-                        kill_and_reap(&mut child);
-                    }
-                    return Err(format!("failed writing URI list to {program}: {e}"));
-                }
-                Err(TryRecvError::Disconnected) => {
-                    if exit_status.is_none() {
-                        kill_and_reap(&mut child);
-                    }
-                    return Err(format!(
-                        "failed writing URI list to {program}: writer thread stopped"
-                    ));
-                }
-                Err(TryRecvError::Empty) => {}
-            }
+        if stdin.is_some() && written >= payload.len() {
+            drop(stdin.take());
         }
 
         if exit_status.is_none() {
@@ -276,13 +318,14 @@ fn publish_uri_list_with_command(
                 Ok(Some(status)) => exit_status = Some(status),
                 Ok(None) => {}
                 Err(e) => {
+                    drop(stdin.take());
                     kill_and_reap(&mut child);
                     return Err(format!("failed waiting on {program}: {e}"));
                 }
             }
         }
 
-        if writer_rx.is_none()
+        if stdin.is_none()
             && let Some(status) = exit_status
         {
             if !status.success() {
@@ -291,8 +334,8 @@ fn publish_uri_list_with_command(
             return Ok(());
         }
 
-        let now = Instant::now();
-        if now >= deadline {
+        let Some(timeout_ms) = remaining_poll_timeout_ms(deadline) else {
+            drop(stdin.take());
             if exit_status.is_none() {
                 kill_and_reap(&mut child);
             }
@@ -300,29 +343,62 @@ fn publish_uri_list_with_command(
                 "{program} timed out after {}ms",
                 timeout.as_millis()
             ));
-        }
+        };
 
-        let wait_step = (deadline - now).min(CLIPBOARD_CMD_POLL_INTERVAL);
-        if let Some(rx) = writer_rx.as_ref() {
-            match rx.recv_timeout(wait_step) {
-                Ok(Ok(())) => writer_rx = None,
-                Ok(Err(e)) => {
+        if let Some(ref mut s) = stdin {
+            let mut pfd = [libc::pollfd {
+                fd: s.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            }];
+            match poll_fds(&mut pfd, timeout_ms) {
+                Ok(0) => continue,
+                Ok(_) => {
+                    if pfd[0].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) == 0 {
+                        continue;
+                    }
+                    loop {
+                        match s.write(&payload[written..]) {
+                            Ok(0) => {
+                                drop(stdin.take());
+                                if exit_status.is_none() {
+                                    kill_and_reap(&mut child);
+                                }
+                                return Err(format!(
+                                    "failed writing URI list to {program}: write returned 0 bytes"
+                                ));
+                            }
+                            Ok(n) => {
+                                written += n;
+                                if written >= payload.len() {
+                                    drop(stdin.take());
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) => {
+                                drop(stdin.take());
+                                if exit_status.is_none() {
+                                    kill_and_reap(&mut child);
+                                }
+                                return Err(format!("failed writing URI list to {program}: {e}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    drop(stdin.take());
                     if exit_status.is_none() {
                         kill_and_reap(&mut child);
                     }
-                    return Err(format!("failed writing URI list to {program}: {e}"));
+                    return Err(format!("failed polling stdin pipe for {program}: {e}"));
                 }
-                Err(RecvTimeoutError::Disconnected) => {
-                    if exit_status.is_none() {
-                        kill_and_reap(&mut child);
-                    }
-                    return Err(format!(
-                        "failed writing URI list to {program}: writer thread stopped"
-                    ));
-                }
-                Err(RecvTimeoutError::Timeout) => {}
             }
         } else {
+            let wait_step = (deadline.saturating_duration_since(Instant::now()))
+                .min(CLIPBOARD_CMD_POLL_INTERVAL);
             thread::sleep(wait_step);
         }
     }
@@ -342,64 +418,47 @@ fn read_uri_list_with_command(
         .spawn()
         .map_err(|e| map_spawn_error(program, &e))?;
 
-    let (tx, rx) = mpsc::channel();
-    let mut pending_readers = 0usize;
-    if let Some(stdout) = child.stdout.take() {
-        let tx = tx.clone();
-        pending_readers += 1;
-        thread::spawn(move || {
-            let mut out = Vec::new();
-            let _ = stdout
-                .take(MAX_CLIPBOARD_URI_LIST_BYTES as u64 + 1)
-                .read_to_end(&mut out);
-            let _ = tx.send(ReadPipeChunk::Stdout(out));
-        });
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    if let Some(ref p) = stdout_pipe
+        && let Err(e) = set_nonblocking(p.as_raw_fd())
+    {
+        drop(stdout_pipe.take());
+        drop(stderr_pipe.take());
+        kill_and_reap(&mut child);
+        return Err(format!("failed configuring stdout pipe for {program}: {e}"));
     }
-    if let Some(stderr) = child.stderr.take() {
-        let tx = tx.clone();
-        pending_readers += 1;
-        thread::spawn(move || {
-            let mut err = Vec::new();
-            let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut err);
-            let _ = tx.send(ReadPipeChunk::Stderr(err));
-        });
+    if let Some(ref p) = stderr_pipe
+        && let Err(e) = set_nonblocking(p.as_raw_fd())
+    {
+        drop(stdout_pipe.take());
+        drop(stderr_pipe.take());
+        kill_and_reap(&mut child);
+        return Err(format!("failed configuring stderr pipe for {program}: {e}"));
     }
-    drop(tx);
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut exit_status = None;
+    let stdout_cap = MAX_CLIPBOARD_URI_LIST_BYTES + 1;
+    let stderr_cap = MAX_STDERR_BYTES as usize;
 
     loop {
-        while pending_readers > 0 {
-            match rx.try_recv() {
-                Ok(ReadPipeChunk::Stdout(bytes)) => {
-                    stdout = bytes;
-                    pending_readers -= 1;
-                }
-                Ok(ReadPipeChunk::Stderr(bytes)) => {
-                    stderr = bytes;
-                    pending_readers -= 1;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    pending_readers = 0;
-                }
-                Err(TryRecvError::Empty) => break,
-            }
-        }
-
         if exit_status.is_none() {
             match child.try_wait() {
                 Ok(Some(status)) => exit_status = Some(status),
                 Ok(None) => {}
                 Err(e) => {
+                    drop(stdout_pipe.take());
+                    drop(stderr_pipe.take());
                     kill_and_reap(&mut child);
                     return Err(format!("failed waiting on {program}: {e}"));
                 }
             }
         }
 
-        if pending_readers == 0
+        if stdout_pipe.is_none()
+            && stderr_pipe.is_none()
             && let Some(status) = exit_status
         {
             if !status.success() {
@@ -420,36 +479,79 @@ fn read_uri_list_with_command(
             return Ok(decode_uri_list(&text));
         }
 
-        let now = Instant::now();
-        if now >= deadline {
+        let Some(timeout_ms) = remaining_poll_timeout_ms(deadline) else {
+            drop(stdout_pipe.take());
+            drop(stderr_pipe.take());
             if exit_status.is_none() {
                 kill_and_reap(&mut child);
             }
-            // Detach any remaining pipe reader so an inherited grandchild fd cannot stall us.
             return Err(format!(
                 "{program} timed out after {}ms",
                 timeout.as_millis()
             ));
+        };
+
+        let mut fds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 2];
+        let mut nfds = 0usize;
+        let mut stdout_idx = None;
+        let mut stderr_idx = None;
+        if let Some(ref p) = stdout_pipe {
+            fds[nfds] = libc::pollfd {
+                fd: p.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            stdout_idx = Some(nfds);
+            nfds += 1;
+        }
+        if let Some(ref p) = stderr_pipe {
+            fds[nfds] = libc::pollfd {
+                fd: p.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            stderr_idx = Some(nfds);
+            nfds += 1;
         }
 
-        let wait_step = (deadline - now).min(CLIPBOARD_CMD_POLL_INTERVAL);
-        if pending_readers > 0 {
-            match rx.recv_timeout(wait_step) {
-                Ok(ReadPipeChunk::Stdout(bytes)) => {
-                    stdout = bytes;
-                    pending_readers -= 1;
-                }
-                Ok(ReadPipeChunk::Stderr(bytes)) => {
-                    stderr = bytes;
-                    pending_readers -= 1;
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    pending_readers = 0;
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-        } else {
+        if nfds == 0 {
+            let wait_step = (deadline.saturating_duration_since(Instant::now()))
+                .min(CLIPBOARD_CMD_POLL_INTERVAL);
             thread::sleep(wait_step);
+            continue;
+        }
+
+        match poll_fds(&mut fds[..nfds], timeout_ms) {
+            Ok(0) => continue,
+            Ok(_) => {
+                if let Some(idx) = stdout_idx
+                    && fds[idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+                    && let Some(ref mut p) = stdout_pipe
+                    && drain_nonblocking_pipe(p, &mut stdout, stdout_cap)
+                {
+                    drop(stdout_pipe.take());
+                }
+                if let Some(idx) = stderr_idx
+                    && fds[idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+                    && let Some(ref mut p) = stderr_pipe
+                    && drain_nonblocking_pipe(p, &mut stderr, stderr_cap)
+                {
+                    drop(stderr_pipe.take());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                drop(stdout_pipe.take());
+                drop(stderr_pipe.take());
+                if exit_status.is_none() {
+                    kill_and_reap(&mut child);
+                }
+                return Err(format!("failed polling pipes for {program}: {e}"));
+            }
         }
     }
 }

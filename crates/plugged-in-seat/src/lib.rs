@@ -4313,6 +4313,9 @@ impl SeatService {
         let host_caps = host_pifs_capabilities();
         let effective_pifs =
             resolve_host_pifs_answer(granted_permissions, offer.pifs_capabilities, host_caps);
+        // Always record negotiated PIFS capabilities on stats BEFORE launching the host streamer,
+        // including PifsCapabilities::none() for ViewOnly or explicitly disabled sessions.
+        stats.set_pifs_capabilities(effective_pifs);
         let started_at = Instant::now();
         let supervisor = ScreenCleanupSupervisor::new(
             offer.session_id.clone(),
@@ -4410,6 +4413,7 @@ impl SeatService {
                 // B2 & L2: attach session-owned HostPifsManager when effective PIFS capabilities
                 // are non-empty (Interactive sessions where the viewer omitted capabilities or
                 // advertised overlapping capabilities; disabled for ViewOnly or explicit none()).
+                stats_task.set_pifs_capabilities(effective_pifs);
                 let pifs_manager = if !effective_pifs.is_empty() {
                     let mgr_cfg = plugged_in_session::HostPifsManagerConfig {
                         mode_pref: if effective_pifs.lazy_mount {
@@ -4418,6 +4422,7 @@ impl SeatService {
                             plugged_in_protocol::TransferMode::EagerStream
                         },
                         publish_to_clipboard: cfg!(target_os = "macos"),
+                        allowed_capabilities: Some(effective_pifs),
                         ..plugged_in_session::HostPifsManagerConfig::default()
                     };
                     let mgr = Arc::new(plugged_in_session::HostPifsManager::new(
@@ -12378,7 +12383,15 @@ mod tests {
                 st.active_screen.as_ref().map(|a| Arc::clone(&a.stats))
             }
             .expect("active screen session");
-            wait_until(Duration::from_secs(3), || stats.pifs_config().is_some()).await
+            let ok = wait_until(Duration::from_secs(3), || stats.pifs_config().is_some()).await;
+            if ok {
+                assert_eq!(stats.pifs_capabilities(), Some(host_caps));
+                assert_eq!(
+                    stats.pifs_config().and_then(|c| c.allowed_capabilities),
+                    Some(host_caps)
+                );
+            }
+            ok
         };
         assert!(
             has_pifs_cfg,
@@ -12426,6 +12439,14 @@ mod tests {
             vo_connected.1.pifs_config().is_none(),
             "ViewOnly session must leave HostPifsManager disabled"
         );
+        assert_eq!(
+            vo_connected.1.pifs_capabilities(),
+            Some(plugged_in_protocol::PifsCapabilities::none())
+        );
+        assert!(
+            vo_connected.1.pifs_sender().is_none(),
+            "ViewOnly session must not publish host PIFS sender"
+        );
         c2.close();
         m2.close();
         drop(transport2);
@@ -12467,6 +12488,14 @@ mod tests {
         assert!(
             none_connected.1.pifs_config().is_none(),
             "Interactive offer with explicit PifsCapabilities::none() must leave HostPifsManager disabled"
+        );
+        assert_eq!(
+            none_connected.1.pifs_capabilities(),
+            Some(plugged_in_protocol::PifsCapabilities::none())
+        );
+        assert!(
+            none_connected.1.pifs_sender().is_none(),
+            "disabled PIFS session must not publish host PIFS sender"
         );
         c3.close();
         m3.close();

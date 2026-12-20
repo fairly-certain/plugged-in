@@ -2806,8 +2806,13 @@ async fn run_streamer(
                     ));
                     (pifs_shutdown_tx, handle)
                 });
-            // Bidirectional T2.2: publish host-to-viewer `PIFS` sender whenever `VO` is Quinn.
-            pifs_sender_shutdown = control_session.as_quinn().cloned().map(|quinn_ctrl| {
+            // Bidirectional T2.2: publish host-to-viewer `PIFS` sender whenever `VO` is Quinn
+            // and negotiated capabilities do not explicitly disable PIFS transfers.
+            pifs_sender_shutdown = control_session.as_quinn().cloned().and_then(|quinn_ctrl| {
+                let caps = stats.pifs_capabilities();
+                if matches!(caps, Some(c) if c.is_empty()) {
+                    return None;
+                }
                 let (sender_shutdown_tx, sender_shutdown_rx) = tokio::sync::watch::channel(false);
                 let mut sender = crate::pifs_service::PinnedHostPifsSender::new(
                     quinn_ctrl,
@@ -2815,11 +2820,11 @@ async fn run_streamer(
                     Arc::clone(&relay_clamp),
                     sender_shutdown_rx,
                 );
-                if let Some(caps) = stats.pifs_capabilities() {
+                if let Some(caps) = caps {
                     sender = sender.with_capabilities(caps);
                 }
                 stats.set_pifs_sender(sender);
-                sender_shutdown_tx
+                Some(sender_shutdown_tx)
             });
             let mut last_media_stats_publish: Option<Instant> = None;
 
