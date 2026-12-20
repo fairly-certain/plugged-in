@@ -90,14 +90,73 @@ fn full_ring_never_overwrites_or_replays_on_wrap() {
 #[test]
 fn short_full_queue_recovers_but_repeated_stalls_fail_closed() {
     let mut p = OutputProgress::default();
-    assert!(!p.restart(false, 0).unwrap());
-    assert!(!p.restart(false, 99_999).unwrap());
-    assert!(!p.restart(true, 100_000).unwrap());
-    assert!(!p.restart(false, 105_000).unwrap());
-    assert!(p.restart(false, 205_000).unwrap());
-    assert!(!p.restart(true, 210_000).unwrap());
-    assert!(!p.restart(false, 300_000).unwrap());
-    assert!(p.restart(false, 400_000).is_err());
+    // Startup grace suppresses stall detection for 400 ms after device start.
+    p.mark_started(0);
+    assert!(!p.restart(false, 100_000).unwrap());
+    assert!(!p.restart(false, 399_999).unwrap());
+    // After startup grace, a full queue shorter than 250 ms recovers.
+    assert!(!p.restart(false, 400_000).unwrap());
+    assert!(!p.restart(false, 649_999).unwrap());
+    assert!(!p.restart(true, 650_000).unwrap());
+    // Up to 3 restarts in 10 s are allowed; the 4th fails closed.
+    assert!(!p.restart(false, 700_000).unwrap());
+    assert!(p.restart(false, 950_000).unwrap());
+    assert!(!p.restart(false, 1_000_000).unwrap());
+    assert!(p.restart(false, 1_250_000).unwrap());
+    assert!(!p.restart(false, 2_000_000).unwrap());
+    assert!(p.restart(false, 2_250_000).unwrap());
+    assert!(!p.restart(false, 3_000_000).unwrap());
+    assert!(p.restart(false, 3_250_000).is_err());
+    // Once the earliest restart falls outside the 10 s window, recovery works again.
+    let mut p2 = OutputProgress::default();
+    assert!(!p2.restart(false, 700_000).unwrap());
+    assert!(p2.restart(false, 950_000).unwrap());
+    assert!(!p2.restart(false, 1_000_000).unwrap());
+    assert!(p2.restart(false, 1_250_000).unwrap());
+    assert!(!p2.restart(false, 2_000_000).unwrap());
+    assert!(p2.restart(false, 2_250_000).unwrap());
+    assert!(!p2.restart(false, 11_000_000).unwrap());
+    assert!(p2.restart(false, 11_250_000).unwrap());
+}
+
+#[test]
+fn flush_silence_drops_queued_frames_without_stopping_or_counting_underruns() {
+    let silenced = Arc::new(AtomicBool::new(false));
+    let metrics = Arc::new(DeviceClockMetrics::new());
+    let ring = Ring::with_controls(silenced, Arc::clone(&metrics));
+    let old_tone = [500i16; SAMPLES];
+    let new_tone = [900i16; SAMPLES];
+    let mut out = [7i16; 256];
+
+    // Prime with 4 blocks (960 frames) and pull once.
+    for _ in 0..4 {
+        assert!(ring.push(&old_tone));
+    }
+    ring.pull_at(&mut out, 1_000);
+    assert_eq!(out, [500; 256]);
+    assert_eq!(ring.occupancy(), (960 - 128, 960 - 128));
+
+    // Flush without setting stopping/silenced: logical occupancy drops to 0
+    // while physical frames remain untouched until the consumer advances tail.
+    ring.flush_silence();
+    assert_eq!(ring.occupancy(), (960 - 128, 0));
+
+    // Consumer advances tail to floor, emits silence, and re-primes without underrun.
+    out.fill(99);
+    ring.pull_at(&mut out, 6_000);
+    assert_eq!(out, [0; 256]);
+    assert_eq!(ring.occupancy(), (0, 0));
+    assert_eq!(metrics.snapshot().underruns, 0);
+    assert_eq!(metrics.snapshot().priming_pulls, 1);
+
+    // Push fresh audio after flush and verify it plays cleanly (old frames gone).
+    for _ in 0..4 {
+        assert!(ring.push(&new_tone));
+    }
+    ring.pull_at(&mut out, 11_000);
+    assert_eq!(out[..2], [0, 0]);
+    assert_eq!(out[96..], [900; 160]);
+    assert_eq!(metrics.snapshot().underruns, 0);
 }
 
 #[cfg(target_os = "macos")]
@@ -231,4 +290,40 @@ fn device_starvation_counts_once_per_outage_and_separates_priming_and_overflow()
     assert_eq!(snap.underruns, 1);
     assert_eq!(snap.priming_pulls, 2);
     assert_eq!(snap.last_pull_us, 70_000);
+}
+
+#[test]
+fn flush_silence_does_not_alias_valid_frames_across_usize_wrap() {
+    let ring = Ring::new();
+    let start = usize::MAX - (FRAMES / 2);
+    ring.head.store(start, Ordering::Release);
+    ring.tail.store(start, Ordering::Release);
+    ring.floor.store(start, Ordering::Release);
+
+    // Push 1 block (wrapping head past usize::MAX -> 0), flush it, and consume the flush.
+    let stale = [111i16; SAMPLES];
+    assert!(ring.push(&stale));
+    ring.flush_silence();
+    let stale_floor = ring.floor.load(Ordering::Acquire);
+    let mut out = [9i16; SAMPLES];
+    ring.pull_at(&mut out, 1_000);
+    assert_eq!(out, [0; SAMPLES]);
+    assert_eq!(ring.occupancy(), (0, 0));
+
+    // Simulate the ring advancing all the way around so tail..head brackets `stale_floor`
+    // again while no new flush is pending: `flush_seq == seen_flush_seq`, so the old
+    // `floor` value must NOT drop valid frames or skew occupancy().
+    let bracket_tail = stale_floor.wrapping_sub(FRAMES);
+    ring.tail.store(bracket_tail, Ordering::Release);
+    ring.head.store(bracket_tail, Ordering::Release);
+    let live = [777i16; SAMPLES];
+    for _ in 0..4 {
+        assert!(ring.push(&live));
+    }
+    assert_eq!(ring.occupancy(), (4 * FRAMES, 4 * FRAMES));
+    ring.pull_at(&mut out, 6_000);
+    // First 48 stereo frames (96 samples) ramp in via the 1 ms anti-click resume taper;
+    // the remainder plays the uncorrupted live signal at full amplitude.
+    assert!(out[96..].iter().all(|&v| v == 777));
+    assert_eq!(ring.occupancy(), (3 * FRAMES, 3 * FRAMES));
 }

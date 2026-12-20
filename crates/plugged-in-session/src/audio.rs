@@ -81,7 +81,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 const RENEW: Duration = Duration::from_millis(100);
-const LEASE: Duration = Duration::from_millis(500);
+const LEASE: Duration = Duration::from_millis(1000);
 const MAX_AGE: Duration = Duration::from_millis(10);
 const CAPACITY: usize = 2;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -684,9 +684,19 @@ mod tests {
         ] {
             a.receive(&packet(index), start + Duration::from_micros(us));
         }
+        // With the 1000 ms lease, the 525 ms peak lag inside this short trace
+        // stays alive instead of tripping on a Wi-Fi scan, but progress remains
+        // capped strictly by source blocks rather than arrival rate.
+        assert_eq!(a.status.get(), SoundState::Receiving);
+        assert_eq!(a.last, Some(start + Duration::from_micros(3_645_133)));
+        a.receive(&packet(460), start + Duration::from_micros(4_326_163));
+        assert_eq!(a.last, Some(start + Duration::from_micros(3_890_378)));
+        // Once arrival lag reaches LEASE despite continuing packets, playback stops.
+        let cutoff = start + Duration::from_micros(3_890_378) + LEASE;
+        a.receive(&packet(461), cutoff);
         assert_eq!(a.status.get(), SoundState::Interrupted);
         let before = sink.0.lock().unwrap().len();
-        a.receive(&packet(460), start + Duration::from_micros(4326163));
+        a.receive(&packet(462), cutoff + Duration::from_millis(50));
         assert_eq!(sink.0.lock().unwrap().len(), before);
         assert_eq!(sink.0.lock().unwrap().last(), Some(&"stop"));
     }
@@ -979,7 +989,7 @@ mod tests {
         assert_eq!(before_loss, 10);
 
         // Renew ticks continue at 100 ms intervals with zero incoming packets.
-        // Stop must occur strictly within 1.2 s (specifically at 500 ms LEASE).
+        // Stop must occur strictly within 1.2 s (specifically at 1000 ms LEASE).
         let mut stopped_at = None;
         for step in 1..=12u64 {
             let t = now + Duration::from_millis(45 + step * 100);

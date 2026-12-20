@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 #[cfg(target_os = "macos")]
@@ -208,6 +208,9 @@ struct Ring {
     frames: [AtomicU32; CAPACITY],
     head: AtomicUsize,
     tail: AtomicUsize,
+    floor: AtomicUsize,
+    flush_seq: AtomicU64,
+    seen_flush_seq: AtomicU64,
     primed: AtomicBool,
     resume: AtomicBool,
     stopping: AtomicBool,
@@ -232,6 +235,9 @@ impl Ring {
             frames: [const { AtomicU32::new(0) }; CAPACITY],
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
+            floor: AtomicUsize::new(0),
+            flush_seq: AtomicU64::new(0),
+            seen_flush_seq: AtomicU64::new(0),
             primed: AtomicBool::new(false),
             resume: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -242,6 +248,39 @@ impl Ring {
 
     fn silence_for_stop(&self) {
         self.stopping.store(true, Ordering::Release);
+    }
+
+    /// Discard queued PCM without stopping the AudioUnit or suspending
+    /// Bluetooth A2DP. The consumer thread remains the sole writer of `tail`,
+    /// advancing it to `floor` on its next pull when `flush_seq` advances.
+    fn flush_silence(&self) {
+        let head = self.head.load(Ordering::Relaxed);
+        self.floor.store(head, Ordering::Release);
+        self.flush_seq.fetch_add(1, Ordering::Release);
+        self.primed.store(false, Ordering::Relaxed);
+        self.resume.store(true, Ordering::Relaxed);
+    }
+
+    /// Return `(physical, logical)` buffered frame counts, where `logical`
+    /// excludes frames already invalidated by a pending `flush_silence`.
+    fn occupancy(&self) -> (usize, usize) {
+        let seen = self.seen_flush_seq.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        let seq = self.flush_seq.load(Ordering::Acquire);
+        let floor = self.floor.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        let physical = head.wrapping_sub(tail);
+        let logical = if seq != seen {
+            let drop_count = floor.wrapping_sub(tail);
+            if drop_count <= physical {
+                head.wrapping_sub(floor)
+            } else {
+                physical
+            }
+        } else {
+            physical
+        };
+        (physical, logical)
     }
 
     fn push(&self, pcm: &[i16]) -> bool {
@@ -275,13 +314,35 @@ impl Ring {
             self.metrics.record_silenced_pull(now_us);
             return;
         }
-        let tail = self.tail.load(Ordering::Relaxed);
-        let ready = self.head.load(Ordering::Acquire).wrapping_sub(tail);
+        let mut tail = self.tail.load(Ordering::Relaxed);
+        // Load `flush_seq` (Acquire) before `floor` and `head` so a pending
+        // flush only applies while `seq != seen_flush_seq`, preventing a stale
+        // `floor` from aliasing valid frames after `usize` counter wrap.
+        let mut seq = self.flush_seq.load(Ordering::Acquire);
+        let seen_seq = self.seen_flush_seq.load(Ordering::Relaxed);
+        let mut primed = self.primed.load(Ordering::Relaxed);
+        let head = if seq != seen_seq {
+            let floor = self.floor.load(Ordering::Acquire);
+            let head = self.head.load(Ordering::Acquire);
+            let drop_count = floor.wrapping_sub(tail);
+            if drop_count != 0 && drop_count <= head.wrapping_sub(tail) {
+                tail = floor;
+                self.tail.store(tail, Ordering::Release);
+            }
+            self.seen_flush_seq.store(seq, Ordering::Release);
+            self.primed.store(false, Ordering::Relaxed);
+            self.resume.store(true, Ordering::Relaxed);
+            primed = false;
+            head
+        } else {
+            self.head.load(Ordering::Acquire)
+        };
+        let ready = head.wrapping_sub(tail);
         let wanted = out.len() / 2;
         // Rebuild 20 ms after a shortfall. Larger device pulls need at
         // least one full callback buffered, bounded by the producer limit.
         let threshold = wanted.clamp(4 * FRAMES, CAPACITY - FRAMES);
-        if !self.primed.load(Ordering::Relaxed) && ready < threshold {
+        if !primed && ready < threshold {
             out.fill(0);
             self.metrics.record_priming_pull(now_us);
             return;
@@ -320,11 +381,28 @@ impl Ring {
                 }
             }
         }
-        // Recheck the silence/stop fence before committing PCM or starvation counters so a
-        // concurrent mute() or Device::clear() racing this callback emits silence without
-        // recording a spurious underrun. Once this callback returns, only frames already inside
-        // Core Audio's active hardware IO buffer can still play before AudioOutputUnitStop returns.
+        // Recheck the silence/stop/flush fence before committing PCM or starvation counters so a
+        // concurrent mute(), flush_silence(), or Device::clear() racing this callback emits silence
+        // without recording a spurious underrun. Once this callback returns, only frames already
+        // inside Core Audio's active hardware IO buffer can still play before AudioOutputUnitStop
+        // returns.
         if self.stopping.load(Ordering::Acquire) || self.silenced.load(Ordering::Acquire) {
+            out.fill(0);
+            self.primed.store(false, Ordering::Relaxed);
+            self.resume.store(true, Ordering::Relaxed);
+            self.metrics.record_silenced_pull(now_us);
+            return;
+        }
+        let recheck_seq = self.flush_seq.load(Ordering::Acquire);
+        if recheck_seq != seq {
+            let recheck_floor = self.floor.load(Ordering::Acquire);
+            let recheck_head = self.head.load(Ordering::Acquire);
+            let recheck_drop = recheck_floor.wrapping_sub(tail);
+            if recheck_drop != 0 && recheck_drop <= recheck_head.wrapping_sub(tail) {
+                self.tail.store(recheck_floor, Ordering::Release);
+            }
+            seq = recheck_seq;
+            self.seen_flush_seq.store(seq, Ordering::Release);
             out.fill(0);
             self.primed.store(false, Ordering::Relaxed);
             self.resume.store(true, Ordering::Relaxed);
@@ -498,30 +576,59 @@ impl Drop for Device {
     }
 }
 
-// A device that consumes nothing for 100 ms needs a fresh output.
+// Bluetooth A2DP can take >100 ms to fire its first HAL render callback after
+// AudioOutputUnitStart. Allow a 400 ms startup grace, require 250 ms full
+// before restarting, and allow up to 3 restarts in 10 seconds before failing.
+const STARTUP_GRACE_US: u64 = 400_000;
+const STALL_THRESHOLD_US: u64 = 250_000;
+const RESTART_WINDOW_US: u64 = 10_000_000;
+const MAX_RESTARTS_IN_WINDOW: usize = 3;
+
 #[derive(Default)]
 struct OutputProgress {
+    started_at: Option<u64>,
     full_since: Option<u64>,
-    last_restart: Option<u64>,
+    restarts: [Option<u64>; MAX_RESTARTS_IN_WINDOW],
 }
 
 impl OutputProgress {
+    fn mark_started(&mut self, now_us: u64) {
+        self.started_at = Some(now_us);
+        self.full_since = None;
+    }
+
     fn restart(&mut self, accepted: bool, now_us: u64) -> Result<bool, String> {
         if accepted {
             self.full_since = None;
             return Ok(false);
         }
-        if now_us.saturating_sub(*self.full_since.get_or_insert(now_us)) < 100_000 {
+        if self
+            .started_at
+            .is_some_and(|t| now_us.saturating_sub(t) < STARTUP_GRACE_US)
+        {
+            self.full_since = None;
             return Ok(false);
         }
-        if self
-            .last_restart
-            .is_some_and(|t| now_us.saturating_sub(t) < 5_000_000)
-        {
+        if now_us.saturating_sub(*self.full_since.get_or_insert(now_us)) < STALL_THRESHOLD_US {
+            return Ok(false);
+        }
+        let recent = self
+            .restarts
+            .iter()
+            .filter(|slot| slot.is_some_and(|t| now_us.saturating_sub(t) < RESTART_WINDOW_US))
+            .count();
+        if recent >= MAX_RESTARTS_IN_WINDOW {
             return Err("AudioUnit repeatedly stopped consuming samples".into());
         }
+        if let Some(slot) = self
+            .restarts
+            .iter_mut()
+            .find(|slot| slot.is_none_or(|t| now_us.saturating_sub(t) >= RESTART_WINDOW_US))
+        {
+            *slot = Some(now_us);
+        }
+        self.started_at = None;
         self.full_since = None;
-        self.last_restart = Some(now_us);
         Ok(true)
     }
 }
@@ -576,6 +683,20 @@ impl Output {
         self.metrics.snapshot()
     }
 
+    /// Discard queued PCM and reset decoder/reserve state without stopping
+    /// the CoreAudio unit or suspending Bluetooth A2DP.
+    pub fn silence_buffer(&mut self) -> Result<(), String> {
+        self.previous = None;
+        if let Some(dec) = &mut self.opus {
+            dec.reset();
+        }
+        self.reserve.reset();
+        if let Some(device) = &self.device {
+            device.ring.flush_silence();
+        }
+        Ok(())
+    }
+
     /// Synchronously discard all queued data and codec history.
     pub fn clear(&mut self) -> Result<(), String> {
         self.previous = None;
@@ -624,13 +745,11 @@ impl Output {
     /// Leave compressed packets in the reorder queue when PCM is full.
     /// Keep the stall watchdog active even while no writes are attempted.
     pub fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
-        let frames = self.device.as_ref().map_or(0, |device| {
-            let ring = &device.ring;
-            ring.head
-                .load(Ordering::Relaxed)
-                .wrapping_sub(ring.tail.load(Ordering::Acquire))
-        });
-        if frames >= CAPACITY - FRAMES {
+        let (physical, logical) = self
+            .device
+            .as_ref()
+            .map_or((0, 0), |device| device.ring.occupancy());
+        if physical >= CAPACITY - FRAMES {
             if self.progress.restart(false, crate::now_monotonic_us())? {
                 self.metrics.record_device_restart();
                 if let Some(mut device) = self.device.take() {
@@ -640,7 +759,7 @@ impl Output {
             }
             return Ok(None);
         }
-        Ok(Some(frames))
+        Ok(Some(logical))
     }
 
     pub fn play(&mut self, tick: Tick) -> Result<(), String> {
@@ -695,12 +814,17 @@ impl Output {
             reserve::adjust(&pcm, frames, &mut adjusted);
             &adjusted[..frames * 2]
         };
+        let was_running = self.device.as_ref().is_some_and(|d| d.running);
         let accepted = self
             .device
             .as_mut()
             .expect("prepared device")
             .submit(samples)?;
-        if self.progress.restart(accepted, crate::now_monotonic_us())? {
+        let now_us = crate::now_monotonic_us();
+        if !was_running && self.device.as_ref().is_some_and(|d| d.running) {
+            self.progress.mark_started(now_us);
+        }
+        if self.progress.restart(accepted, now_us)? {
             // Discard the stalled queue. Only a subsequent due tick may
             // open output again. No packet replay or change to permission.
             self.metrics.record_device_restart();

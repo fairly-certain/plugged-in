@@ -2,7 +2,7 @@
 //! source. The seat owns this guard and drops it on Stop or disconnect.
 
 use crate::audio::AudioSource;
-use plugged_in_media::audio::{Codec, SAMPLES, Track};
+use plugged_in_media::audio::{Codec, PERIOD_US, SAMPLES, Track};
 use plugged_in_media::linux::opus::Encoder;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
@@ -105,7 +105,7 @@ struct Process {
 impl Process {
     fn open(cmd: &mut Command) -> io::Result<Self> {
         let (reader, writer) = UnixStream::pair()?;
-        reader.set_read_timeout(Some(Duration::from_millis(10)))?;
+        reader.set_read_timeout(Some(Duration::from_millis(5)))?;
         plugged_in_platform::linux::kill_on_parent_exit(cmd);
         let child = cmd
             .stdin(Stdio::null())
@@ -130,6 +130,10 @@ impl Process {
             }
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    fn try_exited(&mut self) -> Result<Option<std::process::ExitStatus>, String> {
+        self.child.try_wait().map_err(|e| e.to_string())
     }
 }
 
@@ -214,45 +218,174 @@ fn record(
         "-",
     ]))
     .map_err(|e| format!("pw-record: {e}"))?;
-    let mut buf = [0; SAMPLES * 2];
+    let mut assembler = BlockAssembler::new(Instant::now());
     let mut pcm = [0; SAMPLES];
+    let silence_pcm = [0i16; SAMPLES];
     let mut packet = [0; SAMPLES * 2];
-    let mut filled = 0;
-    let mut index = 0;
-    let mut first = Instant::now();
-    let mut progress = first;
+    let mut read_buf = [0u8; SAMPLES * 2];
+    let mut last_exit_check = Instant::now();
     while source.requested() {
-        if progress.elapsed() >= Duration::from_secs(3) {
-            return Err("output monitor stalled".into());
-        }
-        let Some(n) = monitor.read(&mut buf[filled..])? else {
+        let Some(n) = monitor.read(&mut read_buf)? else {
+            // Game silence / PipeWire sink suspend stops stdout writes while
+            // pw-record remains healthy. Only fail if the child actually exited;
+            // while alive and silent, emit timed 5 ms Opus silence blocks and
+            // preserve monotonic sequence progress so the viewer's source-progress
+            // clock and 1 s lease never expire across repeated silence transitions.
+            let now = Instant::now();
+            if now.saturating_duration_since(last_exit_check) >= Duration::from_millis(100) {
+                last_exit_check = now;
+                if let Some(status) = monitor.try_exited()? {
+                    return Err(format!("output monitor exited: {status}"));
+                }
+            }
+            for index in assembler.poll_silence(now) {
+                if !source.requested() {
+                    break;
+                }
+                let count = encoder.encode(&silence_pcm, &mut packet)?;
+                let framed = track
+                    .packet(index, &packet[..count])
+                    .ok_or("invalid Opus block")?;
+                if source.submit(framed, Instant::now()) {
+                    started.store(true, Ordering::Release);
+                }
+            }
             continue;
         };
         if n == 0 {
             return Err("output monitor closed".into());
         }
-        if filled == 0 {
-            first = Instant::now();
+        let now = Instant::now();
+        for (index, first, block) in assembler.push(&read_buf[..n], now) {
+            for (sample, bytes) in pcm.iter_mut().zip(block.as_chunks::<2>().0) {
+                *sample = i16::from_ne_bytes(*bytes);
+            }
+            let count = encoder.encode(&pcm, &mut packet)?;
+            let framed = track
+                .packet(index, &packet[..count])
+                .ok_or("invalid Opus block")?;
+            if source.submit(framed, first) {
+                started.store(true, Ordering::Release);
+            }
         }
-        filled += n;
-        if filled != buf.len() {
-            continue;
-        }
-        for (sample, bytes) in pcm.iter_mut().zip(buf.as_chunks::<2>().0) {
-            *sample = i16::from_ne_bytes(*bytes);
-        }
-        let count = encoder.encode(&pcm, &mut packet)?;
-        let framed = track
-            .packet(index, &packet[..count])
-            .ok_or("invalid Opus block")?;
-        progress = Instant::now();
-        if source.submit(framed, first) {
-            started.store(true, Ordering::Release);
-        }
-        index += 1;
-        filled = 0;
     }
     Ok(())
+}
+
+/// Wait 50 ms without PipeWire output before treating capture as silent
+/// (strictly above 1024-frame 21.33 ms and 2048-frame 42.67 ms PipeWire
+/// quantums, while staying 20x below the 1000 ms playback lease).
+const SILENCE_START: Duration = Duration::from_millis(50);
+const SILENCE_PERIOD: Duration = Duration::from_micros(PERIOD_US);
+/// Allow up to 6 blocks (30 ms) of normal PipeWire quantum jitter (e.g. 512-frame
+/// 10.67 ms or 1024-frame 21.33 ms callbacks) without skipping indices; only
+/// realign `index` once sustained sub-20 ms gaps accumulate >= 30 ms of deficit.
+const DRIFT_REALIGN_BLOCKS: u64 = 6;
+
+/// Stateful PCM block assembler and silence-cadence tracker shared between the
+/// live PipeWire reader loop and deterministic unit tests.
+struct BlockAssembler {
+    buf: [u8; SAMPLES * 2],
+    filled: usize,
+    first: Instant,
+    index: u64,
+    stream_origin: Option<Instant>,
+    last_real_audio: Instant,
+    next_silence: Option<Instant>,
+}
+
+impl BlockAssembler {
+    fn new(now: Instant) -> Self {
+        Self {
+            buf: [0; SAMPLES * 2],
+            filled: 0,
+            first: now,
+            index: 0,
+            stream_origin: None,
+            last_real_audio: now,
+            next_silence: None,
+        }
+    }
+
+    fn poll_silence(&mut self, now: Instant) -> Vec<u64> {
+        if now.saturating_duration_since(self.last_real_audio) < SILENCE_START {
+            return Vec::new();
+        }
+        self.filled = 0;
+        let blocks = silence_blocks_due(now, &mut self.next_silence, SILENCE_PERIOD);
+        if blocks == 0 {
+            return Vec::new();
+        }
+        let origin = *self.stream_origin.get_or_insert(now);
+        self.index = advance_index_to_elapsed(self.index, origin, now, blocks);
+        let mut out = Vec::with_capacity(blocks);
+        for _ in 0..blocks {
+            out.push(self.index);
+            self.index += 1;
+        }
+        out
+    }
+
+    fn push(&mut self, mut bytes: &[u8], now: Instant) -> Vec<(u64, Instant, [u8; SAMPLES * 2])> {
+        // Only discard partial pre-gap bytes after a genuine >= 50 ms pause
+        // (strictly above 1024-frame 21.33 ms and 2048-frame 42.67 ms PipeWire callbacks).
+        if self.filled > 0 && now.saturating_duration_since(self.last_real_audio) >= SILENCE_START {
+            self.filled = 0;
+        }
+        self.last_real_audio = now;
+        self.next_silence = None;
+
+        let mut ready = Vec::new();
+        while !bytes.is_empty() {
+            if self.filled == 0 {
+                self.first = now;
+            }
+            let take = bytes.len().min(self.buf.len() - self.filled);
+            self.buf[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
+            self.filled += take;
+            bytes = &bytes[take..];
+            if self.filled == self.buf.len() {
+                let origin = *self.stream_origin.get_or_insert(self.first);
+                let elapsed = elapsed_blocks(origin, self.first);
+                if elapsed.saturating_sub(self.index) >= DRIFT_REALIGN_BLOCKS {
+                    self.index = elapsed;
+                }
+                let index = self.index;
+                self.index += 1;
+                self.filled = 0;
+                ready.push((index, self.first, self.buf));
+            }
+        }
+        ready
+    }
+}
+
+fn elapsed_blocks(origin: Instant, now: Instant) -> u64 {
+    (now.saturating_duration_since(origin).as_micros() / u128::from(PERIOD_US))
+        .min(u128::from(u64::MAX)) as u64
+}
+
+/// Align `index` to elapsed stream time (`(now - origin) / PERIOD_US`) so
+/// entering or resuming from silence never accumulates sequence-progress deficit
+/// on the viewer's clock, while still emitting at most `blocks` packets.
+fn advance_index_to_elapsed(index: u64, origin: Instant, now: Instant, blocks: usize) -> u64 {
+    let lead = (blocks as u64).saturating_sub(1);
+    index.max(elapsed_blocks(origin, now).saturating_sub(lead))
+}
+
+/// Number of timed silence blocks due at `now` (bounded to at most 2 per wake
+/// so the 2-slot `AudioSource` queue never overflows on a scheduling hiccup).
+fn silence_blocks_due(now: Instant, next_due: &mut Option<Instant>, period: Duration) -> usize {
+    let due = next_due.get_or_insert(now);
+    let mut blocks = 0;
+    while now >= *due && blocks < 2 {
+        blocks += 1;
+        *due += period;
+    }
+    if now >= *due {
+        *due = now + period;
+    }
+    blocks
 }
 
 #[cfg(test)]
@@ -287,5 +420,231 @@ mod tests {
         for invalid in ["", "--help", "@DEFAULT_SOURCE@", ".*", "a\nb"] {
             assert!(!valid_name(invalid));
         }
+    }
+
+    #[test]
+    fn process_distinguishes_live_silent_child_from_exited_child() {
+        let mut silent = Process::open(Command::new("/bin/sh").args(["-c", "sleep 2"]))
+            .expect("spawn silent process");
+        let mut buf = [0u8; 16];
+        assert_eq!(silent.read(&mut buf).unwrap(), None);
+        assert!(silent.try_exited().unwrap().is_none());
+        drop(silent);
+
+        let mut exited = Process::open(Command::new("/bin/sh").args(["-c", "exit 3"]))
+            .expect("spawn exiting process");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let status = loop {
+            if let Some(status) = exited.try_exited().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "child did not exit in time");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.code(), Some(3));
+    }
+
+    #[test]
+    fn silence_cadence_emits_steady_5ms_blocks_without_bursting() {
+        let period = Duration::from_micros(PERIOD_US);
+        let t0 = Instant::now();
+        let mut next = None;
+        assert_eq!(silence_blocks_due(t0, &mut next, period), 1);
+        assert_eq!(
+            silence_blocks_due(t0 + Duration::from_millis(4), &mut next, period),
+            0
+        );
+        assert_eq!(
+            silence_blocks_due(t0 + Duration::from_millis(5), &mut next, period),
+            1
+        );
+        // A long scheduling stall caps catch-up to 2 blocks and rebases cleanly.
+        assert_eq!(
+            silence_blocks_due(t0 + Duration::from_millis(100), &mut next, period),
+            2
+        );
+        assert_eq!(
+            silence_blocks_due(t0 + Duration::from_millis(101), &mut next, period),
+            0
+        );
+    }
+
+    #[test]
+    fn repeated_audio_silence_cycles_preserve_viewer_source_progress_clock() {
+        use crate::audio::{AudioPlayback, AudioSink, SoundState};
+        use std::num::NonZeroU64;
+
+        struct NoopSink;
+        impl AudioSink for NoopSink {
+            fn packet(&self, _: &[u8]) {}
+            fn mute(&self, _: bool) {}
+            fn stop(&self) {}
+        }
+
+        let track = Track {
+            codec: Codec::Opus,
+            generation: NonZeroU64::MIN,
+        };
+        let mut viewer = AudioPlayback::new(track, Arc::new(NoopSink));
+        let period = Duration::from_micros(PERIOD_US);
+        let origin = Instant::now();
+        let mut index = 0u64;
+
+        // Simulate 100 cycles (10 seconds total) of 50 ms real audio followed by
+        // 50 ms silence where silence blocks start after the 20 ms SILENCE_START
+        // threshold. Without sequence alignment this would exhaust the 1 s lease
+        // after ~6.7 s.
+        for cycle in 0..100u64 {
+            let cycle_start = origin + Duration::from_millis(cycle * 100);
+            let mut next_silence = None;
+            // 50 ms real audio (10 blocks at 5 ms).
+            for step in 0..10u64 {
+                let now = cycle_start + Duration::from_millis(step * 5);
+                if step == 0 && cycle > 0 {
+                    index = advance_index_to_elapsed(index, origin, now, 1);
+                }
+                let pkt = track.packet(index, &[1]).unwrap();
+                viewer.receive(&pkt, now);
+                index += 1;
+            }
+            // 50 ms silence: silent at 20 ms, then 5 ms cadence through 45 ms.
+            for ms in (70..100u64).step_by(5) {
+                let now = cycle_start + Duration::from_millis(ms);
+                let blocks = silence_blocks_due(now, &mut next_silence, period);
+                if blocks > 0 {
+                    index = advance_index_to_elapsed(index, origin, now, blocks);
+                    for _ in 0..blocks {
+                        let pkt = track.packet(index, &[0]).unwrap();
+                        viewer.receive(&pkt, now);
+                        index += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                viewer.status.get(),
+                SoundState::Receiving,
+                "cycle {cycle} unexpectedly interrupted viewer playback"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_reads_and_512_frame_pipewire_callbacks_preserve_audio_and_alignment() {
+        use crate::audio::{AudioPlayback, AudioSink, SoundState};
+        use std::num::NonZeroU64;
+
+        struct NoopSink;
+        impl AudioSink for NoopSink {
+            fn packet(&self, _: &[u8]) {}
+            fn mute(&self, _: bool) {}
+            fn stop(&self) {}
+        }
+
+        let track = Track {
+            codec: Codec::Opus,
+            generation: NonZeroU64::MIN,
+        };
+
+        // Case 1: Continuous 512-frame PipeWire callbacks (2048 bytes every 10.67 ms
+        // at 48 kHz) must NOT discard any stereo frames or skip any sequence index.
+        let origin = Instant::now();
+        let mut continuous = BlockAssembler::new(origin);
+        let mut expected_idx = 0u64;
+        let mut total_blocks = 0usize;
+        let mut next_sample = 0u16;
+        for cb in 0..30u64 {
+            let now = origin + Duration::from_micros(cb * 10_667);
+            let mut chunk = vec![0u8; 512 * 4];
+            for slot in chunk.as_chunks_mut::<2>().0 {
+                *slot = next_sample.to_ne_bytes();
+                next_sample = next_sample.wrapping_add(1);
+            }
+            for (idx, _first, block) in continuous.push(&chunk, now) {
+                assert_eq!(
+                    idx, expected_idx,
+                    "continuous 512-frame capture skipped an index"
+                );
+                expected_idx += 1;
+                total_blocks += 1;
+                assert_eq!(block.len(), SAMPLES * 2);
+            }
+        }
+        // 30 * 512 frames = 15_360 frames = exactly 64 full 240-frame blocks.
+        assert_eq!(total_blocks, 64);
+
+        // Case 2: Production BlockAssembler fed 512-byte (128-frame) partial reads
+        // with mid-block 10 ms silence gaps across 200 cycles (10 seconds) stays
+        // Receiving on AudioPlayback without exhausting the 1 s lease.
+        let mut viewer = AudioPlayback::new(track, Arc::new(NoopSink));
+        let mut gappy = BlockAssembler::new(origin);
+        let partial = [0x11u8; 512]; // 128 stereo frames (does not divide 960 bytes evenly)
+        for cycle in 0..200u64 {
+            let cycle_start = origin + Duration::from_millis(cycle * 50);
+            // 13 partial reads (~34.7 ms, ends mid-block!) followed by ~15 ms gap.
+            for step in 0..13u64 {
+                let now = cycle_start + Duration::from_micros(step * 2_667);
+                for (idx, first, _block) in gappy.push(&partial, now) {
+                    let pkt = track.packet(idx, &[1]).unwrap();
+                    viewer.receive(&pkt, first);
+                }
+            }
+            assert_eq!(
+                viewer.status.get(),
+                SoundState::Receiving,
+                "cycle {cycle} unexpectedly interrupted viewer playback across mid-block gaps"
+            );
+        }
+
+        // Case 3: Continuous 1024-frame PipeWire callbacks (4096 bytes every 21.33 ms
+        // at 48 kHz) WITH intervening 5 ms poll_silence() ticks must emit zero false
+        // silence blocks and preserve all 128 blocks byte-for-byte with consecutive indices.
+        let mut q1024 = BlockAssembler::new(origin);
+        let mut expected_1024_idx = 0u64;
+        let mut produced_pcm = Vec::with_capacity(30 * 1024 * 4);
+        let mut expected_pcm = Vec::with_capacity(30 * 1024 * 4);
+        let mut sample_1024 = 1u16;
+        for cb in 0..30u64 {
+            let cb_now = origin + Duration::from_micros(cb * 21_333);
+            if cb > 0 {
+                let prev = origin + Duration::from_micros((cb - 1) * 21_333);
+                for ms in [5u64, 10, 15, 20] {
+                    let poll_at = prev + Duration::from_millis(ms);
+                    if poll_at < cb_now {
+                        assert!(
+                            q1024.poll_silence(poll_at).is_empty(),
+                            "continuous 1024-frame callback {cb} triggered false silence at +{ms} ms"
+                        );
+                    }
+                }
+            }
+            let mut chunk = vec![0u8; 1024 * 4];
+            for slot in chunk.as_chunks_mut::<2>().0 {
+                *slot = sample_1024.to_ne_bytes();
+                sample_1024 = sample_1024.wrapping_add(1);
+            }
+            expected_pcm.extend_from_slice(&chunk);
+            for (idx, _first, block) in q1024.push(&chunk, cb_now) {
+                assert_eq!(
+                    idx, expected_1024_idx,
+                    "continuous 1024-frame capture skipped an index"
+                );
+                expected_1024_idx += 1;
+                produced_pcm.extend_from_slice(&block);
+            }
+        }
+        assert_eq!(expected_1024_idx, 128);
+        assert_eq!(produced_pcm, expected_pcm);
+
+        // Case 4: Genuine >= 50 ms silence mid-block discards stale pre-gap bytes and
+        // stamps the post-gap block with the post-gap timestamp.
+        let mut mid = BlockAssembler::new(origin);
+        let pre = [0xAAu8; 512];
+        assert!(mid.push(&pre, origin).is_empty());
+        let after_gap = origin + Duration::from_millis(55);
+        let post = [0x55u8; SAMPLES * 2];
+        let ready = mid.push(&post, after_gap);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].1, after_gap);
+        assert!(ready[0].2.iter().all(|&b| b == 0x55));
     }
 }

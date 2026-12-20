@@ -21,11 +21,20 @@ const STALE_CHANNEL_AGE_US: u64 = 35_000;
 /// Bound stale queued or unprimed playout independently of packet arrival or
 /// `AudioPlayback`'s lease. Keeps host-loss audio strictly well under 1.2 s.
 const STALE_PLAYOUT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Sustained silence limit before stopping and disposing the CoreAudio unit.
+/// Short pauses (e.g. 250–700 ms Wi-Fi scans) silence the ring without tearing
+/// down Bluetooth A2DP.
+const DEVICE_IDLE_STOP_TIMEOUT: Duration = Duration::from_millis(900);
+/// If `output.play()` blocks for at least this long (e.g. Bluetooth A2DP
+/// `AudioOutputUnitStart`), refresh the stale timer so the blocking open itself
+/// cannot immediately trigger `flush_stale()`.
+const BLOCKING_PLAY_REFRESH_THRESHOLD: Duration = Duration::from_millis(50);
 /// Inter-packet arrival gap threshold (5x the 5 ms packet period) recorded as
 /// an active delivery gap on the single receiver monotonic clock.
 const ARRIVAL_GAP_THRESHOLD_US: u64 = 25_000;
 
 trait PlaybackOutput {
+    fn silence_buffer(&mut self) -> Result<(), String>;
     fn clear(&mut self) -> Result<(), String>;
     fn concealment_wait(&self) -> Option<Duration>;
     fn conceal_if_due(&mut self) -> Result<(), String>;
@@ -35,6 +44,10 @@ trait PlaybackOutput {
 
 #[cfg(target_os = "macos")]
 impl PlaybackOutput for Output {
+    fn silence_buffer(&mut self) -> Result<(), String> {
+        Output::silence_buffer(self)
+    }
+
     fn clear(&mut self) -> Result<(), String> {
         Output::clear(self)
     }
@@ -355,13 +368,16 @@ fn run<O: PlaybackOutput>(
     let mut prev_counts = Counts::default();
     let idle = Duration::from_secs(60);
     let mut wait = idle;
+    let idle_stop_timeout = (stale_timeout * 3).min(DEVICE_IDLE_STOP_TIMEOUT);
     let mut last_fresh_packet: Option<Instant> = None;
+    let mut silenced_since: Option<Instant> = None;
     let mut prev_arrival_us: Option<u64> = None;
 
     let flush_stale = |queue: &mut Playout,
                        prev_counts: &mut Counts,
                        output: &mut O,
                        last_fresh_packet: &mut Option<Instant>,
+                       silenced_since: &mut Option<Instant>,
                        prev_arrival_us: Option<u64>|
      -> Result<(), String> {
         // Preserve the arrival clock across starvation. Only deliberate mute
@@ -372,7 +388,10 @@ fn run<O: PlaybackOutput>(
             queue.flush_preserving_fence_at(telemetry.highest_seen_next());
         }
         telemetry.sync_playout(prev_counts, queue.counts());
-        output.clear()?;
+        // Silence the ring in place without stopping the AudioUnit or tearing
+        // down Bluetooth A2DP. Sustained silence stops the device later.
+        output.silence_buffer()?;
+        *silenced_since = *last_fresh_packet;
         *last_fresh_packet = None;
         telemetry.record_stale_flush();
         Ok(())
@@ -410,11 +429,13 @@ fn run<O: PlaybackOutput>(
                                 &mut prev_counts,
                                 &mut output,
                                 &mut last_fresh_packet,
+                                &mut silenced_since,
                                 prev_arrival_us,
                             )?;
                         }
                         if queue.push(rx_us, &packet) {
                             last_fresh_packet = Some(Instant::now());
+                            silenced_since = None;
                             telemetry.record_arrival(rx_us, &mut prev_arrival_us);
                         }
                     }
@@ -423,6 +444,7 @@ fn run<O: PlaybackOutput>(
                         telemetry.sync_playout(&mut prev_counts, queue.counts());
                         output.clear()?;
                         last_fresh_packet = None;
+                        silenced_since = None;
                         prev_arrival_us = None;
                         let _ = ack.send(());
                     }
@@ -432,17 +454,21 @@ fn run<O: PlaybackOutput>(
                     }
                 }
             }
-            if !paused.load(Ordering::Acquire)
-                && !shutdown.load(Ordering::Acquire)
-                && last_fresh_packet.is_some_and(|at| at.elapsed() >= stale_timeout)
-            {
-                flush_stale(
-                    &mut queue,
-                    &mut prev_counts,
-                    &mut output,
-                    &mut last_fresh_packet,
-                    prev_arrival_us,
-                )?;
+            if !paused.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
+                if last_fresh_packet.is_some_and(|at| at.elapsed() >= stale_timeout) {
+                    flush_stale(
+                        &mut queue,
+                        &mut prev_counts,
+                        &mut output,
+                        &mut last_fresh_packet,
+                        &mut silenced_since,
+                        prev_arrival_us,
+                    )?;
+                }
+                if silenced_since.is_some_and(|at| at.elapsed() >= idle_stop_timeout) {
+                    output.clear()?;
+                    silenced_since = None;
+                }
             }
             wait = idle;
             for _ in 0..8 {
@@ -456,7 +482,59 @@ fn run<O: PlaybackOutput>(
                 if matches!(tick, Tick::Wait) {
                     break;
                 }
+                let pre_block_fence = telemetry.highest_seen_next();
+                let play_start = Instant::now();
                 output.play(tick)?;
+                if play_start.elapsed() >= BLOCKING_PLAY_REFRESH_THRESHOLD {
+                    // Discard the stale PCM pushed before a blocking device open
+                    // (e.g. Bluetooth A2DP startup) and flush only pre-block queued
+                    // packets without stopping the newly started AudioUnit; preserve
+                    // fresh packets that arrived in `rx` while blocked.
+                    queue.flush_preserving_fence_at(pre_block_fence);
+                    telemetry.sync_playout(&mut prev_counts, queue.counts());
+                    output.silence_buffer()?;
+                    last_fresh_packet = Some(Instant::now());
+                    silenced_since = None;
+                    let drain_now_us = now_monotonic_us();
+                    for _ in 0..BATCH {
+                        let Ok(msg) = rx.try_recv() else {
+                            break;
+                        };
+                        match msg {
+                            Message::Packet(rx_us, packet)
+                                if !paused.load(Ordering::Acquire)
+                                    && !shutdown.load(Ordering::Acquire) =>
+                            {
+                                if let Some((index, _)) = track.parse(&packet) {
+                                    telemetry.record_seen_index(index);
+                                }
+                                if drain_now_us.saturating_sub(rx_us) >= STALE_CHANNEL_AGE_US {
+                                    telemetry.record_channel_dropped_stale();
+                                    continue;
+                                }
+                                if queue.push(rx_us, &packet) {
+                                    last_fresh_packet = Some(Instant::now());
+                                    telemetry.record_arrival(rx_us, &mut prev_arrival_us);
+                                }
+                            }
+                            Message::Flush(ack) => {
+                                queue.flush_preserving_fence_at(telemetry.highest_seen_next());
+                                telemetry.sync_playout(&mut prev_counts, queue.counts());
+                                output.clear()?;
+                                last_fresh_packet = None;
+                                silenced_since = None;
+                                prev_arrival_us = None;
+                                let _ = ack.send(());
+                                break;
+                            }
+                            Message::Stop => return Ok(()),
+                            Message::Packet(..) => {
+                                telemetry.record_channel_dropped_muted();
+                            }
+                        }
+                    }
+                    break;
+                }
             }
             telemetry.sync_playout(&mut prev_counts, queue.counts());
             if !paused.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
@@ -470,6 +548,8 @@ fn run<O: PlaybackOutput>(
                 }
                 if let Some(at) = last_fresh_packet {
                     wait = wait.min(stale_timeout.saturating_sub(at.elapsed()));
+                } else if let Some(at) = silenced_since {
+                    wait = wait.min(idle_stop_timeout.saturating_sub(at.elapsed()));
                 }
             }
         }
@@ -501,8 +581,10 @@ mod tests {
         buffered_frames: AtomicUsize,
         primed: AtomicBool,
         running: AtomicBool,
+        silence_calls: AtomicUsize,
         clear_calls: AtomicUsize,
         played_ticks: AtomicUsize,
+        first_play_delay: Mutex<Option<Duration>>,
         silenced: Arc<AtomicBool>,
         metrics: Arc<DeviceClockMetrics>,
     }
@@ -539,6 +621,14 @@ mod tests {
     }
 
     impl PlaybackOutput for FakeOutput {
+        fn silence_buffer(&mut self) -> Result<(), String> {
+            self.state.primed.store(false, Ordering::Release);
+            self.state.buffered_frames.store(0, Ordering::Release);
+            self.state.silence_calls.fetch_add(1, Ordering::AcqRel);
+            self.conceal_budget = 0;
+            Ok(())
+        }
+
         fn clear(&mut self) -> Result<(), String> {
             self.state.running.store(false, Ordering::Release);
             self.state.primed.store(false, Ordering::Release);
@@ -578,6 +668,9 @@ mod tests {
             if matches!(tick, Tick::Wait) {
                 return Ok(());
             }
+            if let Some(delay) = self.state.first_play_delay.lock().unwrap().take() {
+                thread::sleep(delay);
+            }
             self.conceal_budget = 0;
             self.state.running.store(true, Ordering::Release);
             self.state
@@ -589,6 +682,13 @@ mod tests {
     }
 
     fn spawn_fake(stale_timeout: Duration) -> (AudioPlayback, Arc<FakeDeviceState>) {
+        spawn_fake_with_delay(stale_timeout, None)
+    }
+
+    fn spawn_fake_with_delay(
+        stale_timeout: Duration,
+        first_play_delay: Option<Duration>,
+    ) -> (AudioPlayback, Arc<FakeDeviceState>) {
         let holder: Arc<Mutex<Option<Arc<FakeDeviceState>>>> = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&holder);
         let playback = playback_with_output(TRACK, stale_timeout, move |silenced, metrics| {
@@ -596,8 +696,10 @@ mod tests {
                 buffered_frames: AtomicUsize::new(0),
                 primed: AtomicBool::new(false),
                 running: AtomicBool::new(false),
+                silence_calls: AtomicUsize::new(0),
                 clear_calls: AtomicUsize::new(0),
                 played_ticks: AtomicUsize::new(0),
+                first_play_delay: Mutex::new(first_play_delay),
                 silenced,
                 metrics,
             });
@@ -836,8 +938,10 @@ mod tests {
             buffered_frames: AtomicUsize::new(0),
             primed: AtomicBool::new(false),
             running: AtomicBool::new(false),
+            silence_calls: AtomicUsize::new(0),
             clear_calls: AtomicUsize::new(0),
             played_ticks: AtomicUsize::new(0),
+            first_play_delay: Mutex::new(None),
             silenced: Arc::clone(&paused),
             metrics: Arc::clone(&metrics),
         });
@@ -920,8 +1024,10 @@ mod tests {
             buffered_frames: AtomicUsize::new(0),
             primed: AtomicBool::new(false),
             running: AtomicBool::new(false),
+            silence_calls: AtomicUsize::new(0),
             clear_calls: AtomicUsize::new(0),
             played_ticks: AtomicUsize::new(0),
+            first_play_delay: Mutex::new(None),
             silenced: Arc::clone(&paused),
             metrics: Arc::clone(&metrics),
         });
@@ -985,5 +1091,52 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         let _ = tx.send(Message::Stop);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn brief_pause_silences_ring_without_stopping_device_and_blocking_open_does_not_self_kill() {
+        let stale_timeout = Duration::from_millis(60);
+        let (mut playback, device) =
+            spawn_fake_with_delay(stale_timeout, Some(Duration::from_millis(80)));
+        let now = Instant::now();
+
+        // First play() blocks for 80 ms (simulating Bluetooth A2DP startup).
+        // A fresh packet sent near the end of that blocking open must survive
+        // the pre-block fence flush and play cleanly instead of being dropped
+        // as late.
+        playback.receive(&packet(0), now);
+        thread::sleep(Duration::from_millis(65));
+        playback.receive(&packet(15), now + Duration::from_millis(65));
+        assert!(wait_until(Duration::from_millis(250), || {
+            device.played_ticks.load(Ordering::Acquire) == 2
+                && device.silence_calls.load(Ordering::Acquire) == 1
+        }));
+        assert_eq!(playback.telemetry().unwrap().playout.late, 0);
+        assert_eq!(device.clear_calls.load(Ordering::Acquire), 0);
+        assert!(device.running.load(Ordering::Acquire));
+
+        // After stale_timeout (60 ms) elapses, ring is silenced again without
+        // stopping the device (idle stop is 3x = 180 ms).
+        assert!(wait_until(Duration::from_millis(140), || {
+            device.silence_calls.load(Ordering::Acquire) == 2
+        }));
+        assert!(device.running.load(Ordering::Acquire));
+        assert_eq!(device.clear_calls.load(Ordering::Acquire), 0);
+        assert_eq!(device.buffered_frames.load(Ordering::Acquire), 0);
+
+        // A fresh packet arriving before idle_stop_timeout resumes without clear().
+        playback.receive(&packet(20), now + Duration::from_millis(200));
+        assert!(wait_until(Duration::from_millis(100), || {
+            device.played_ticks.load(Ordering::Acquire) == 3
+        }));
+        assert_eq!(device.clear_calls.load(Ordering::Acquire), 0);
+        assert!(device.running.load(Ordering::Acquire));
+
+        // Sustained silence past idle_stop_timeout stops and clears the device.
+        assert!(wait_until(Duration::from_millis(350), || {
+            !device.running.load(Ordering::Acquire)
+                && device.clear_calls.load(Ordering::Acquire) >= 1
+        }));
+        playback.stop();
     }
 }
