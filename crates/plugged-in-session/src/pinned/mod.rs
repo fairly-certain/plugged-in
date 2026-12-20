@@ -3810,7 +3810,7 @@ mod tests {
             2
         );
         assert_eq!(
-            pinned_input_copies(&InputEvent::new(0, 0, InputKind::ReleaseAll, 0, 0, 0)),
+            pinned_input_copies(&InputEvent::new(1, 0, InputKind::ReleaseAll, 0, 0, 0)),
             3
         );
         assert_eq!(

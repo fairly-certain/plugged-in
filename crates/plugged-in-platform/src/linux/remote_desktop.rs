@@ -809,7 +809,7 @@ impl InputInjector for LinuxRemoteDesktopInjector {
             };
             self.inject(&ev)
         });
-        let release_ev = InputEvent::new(0, 0, InputKind::ReleaseAll, 0, 0, 0);
+        let release_ev = InputEvent::new(1, now_monotonic_us(), InputKind::ReleaseAll, 0, 0, 0);
         let uhid_res = self.inject(&release_ev);
         if let Some(e) = res.first_error {
             return Err(e);
