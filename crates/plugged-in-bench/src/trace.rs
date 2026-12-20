@@ -1176,7 +1176,11 @@ fn create_unique_staging_file(path: &Path) -> Result<(PathBuf, File), String> {
         tmp.push(unique_generation_id());
         tmp.push(".tmp");
         let tmp_path = PathBuf::from(tmp);
-        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
             Ok(f) => return Ok((tmp_path, f)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => {

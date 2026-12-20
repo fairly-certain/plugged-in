@@ -270,49 +270,49 @@ pub fn generate_scenario(seed: u64, duration_s: u64) -> ScenarioSpec {
     // Initial bottleneck baseline per archetype.
     let (mut avail_mbps, avail_lo, avail_hi, mut queue_budget_ms): (f64, f64, f64, f64) =
         match regime {
-        RegimeArchetype::GigabitLan => (
-            rng.random_range(350.0..=850.0),
-            200.0,
-            950.0,
-            rng.random_range(22.0..=48.0),
-        ),
-        RegimeArchetype::HomeWifi6Awdl => (
-            rng.random_range(38.0..=78.0),
-            28.0,
-            90.0,
-            rng.random_range(45.0..=95.0),
-        ),
-        RegimeArchetype::CafeWifiContended => (
-            rng.random_range(18.0..=32.0),
-            12.0,
-            36.0,
-            rng.random_range(65.0..=135.0),
-        ),
-        RegimeArchetype::Lte4g => (
-            rng.random_range(10.0..=18.0),
-            6.5,
-            22.0,
-            rng.random_range(85.0..=185.0),
-        ),
-        RegimeArchetype::ElevatorCliff => (
-            elevator_high_mbps,
-            2.4,
-            65.0,
-            rng.random_range(105.0..=195.0),
-        ),
-        RegimeArchetype::DerpRelay => (
-            rng.random_range(30.0..=54.0),
-            22.0,
-            60.0,
-            rng.random_range(70.0..=145.0),
-        ),
-        RegimeArchetype::MixedHybrid => (
-            rng.random_range(22.0..=55.0),
-            4.5,
-            80.0,
-            rng.random_range(55.0..=160.0),
-        ),
-    };
+            RegimeArchetype::GigabitLan => (
+                rng.random_range(350.0..=850.0),
+                200.0,
+                950.0,
+                rng.random_range(22.0..=48.0),
+            ),
+            RegimeArchetype::HomeWifi6Awdl => (
+                rng.random_range(38.0..=78.0),
+                28.0,
+                90.0,
+                rng.random_range(45.0..=95.0),
+            ),
+            RegimeArchetype::CafeWifiContended => (
+                rng.random_range(18.0..=32.0),
+                12.0,
+                36.0,
+                rng.random_range(65.0..=135.0),
+            ),
+            RegimeArchetype::Lte4g => (
+                rng.random_range(10.0..=18.0),
+                6.5,
+                22.0,
+                rng.random_range(85.0..=185.0),
+            ),
+            RegimeArchetype::ElevatorCliff => (
+                elevator_high_mbps,
+                2.4,
+                65.0,
+                rng.random_range(105.0..=195.0),
+            ),
+            RegimeArchetype::DerpRelay => (
+                rng.random_range(30.0..=54.0),
+                22.0,
+                60.0,
+                rng.random_range(70.0..=145.0),
+            ),
+            RegimeArchetype::MixedHybrid => (
+                rng.random_range(22.0..=55.0),
+                4.5,
+                80.0,
+                rng.random_range(55.0..=160.0),
+            ),
+        };
 
     // Competing flow burst state (cubic/BBR download bursts).
     let mut competing_mbps = 0.0f64;
@@ -401,9 +401,8 @@ pub fn generate_scenario(seed: u64, duration_s: u64) -> ScenarioSpec {
         };
 
         // --- Axis 1: Bottleneck & Queue ---
-        let in_elevator_cliff = regime == RegimeArchetype::ElevatorCliff
-            && t >= cliff_start_tick
-            && t < cliff_end_tick;
+        let in_elevator_cliff =
+            regime == RegimeArchetype::ElevatorCliff && t >= cliff_start_tick && t < cliff_end_tick;
 
         if regime == RegimeArchetype::ElevatorCliff {
             let target = if t < cliff_start_tick {
@@ -414,7 +413,8 @@ pub fn generate_scenario(seed: u64, duration_s: u64) -> ScenarioSpec {
                 elevator_recov_mbps
             };
             let walk = rng.random_range(-0.18..=0.18);
-            avail_mbps = (avail_mbps + 0.65 * (target - avail_mbps) + walk).clamp(avail_lo, avail_hi);
+            avail_mbps =
+                (avail_mbps + 0.65 * (target - avail_mbps) + walk).clamp(avail_lo, avail_hi);
         } else {
             let sigma: f64 = match eff_regime {
                 RegimeArchetype::GigabitLan => 0.008,
@@ -794,13 +794,14 @@ impl SharedBottleneckLink {
         self.next_free_tx_us = finish_tx_us;
 
         let ecn_marked = queued_us * 100 >= budget_us * 70;
-        let radio_dropped = self.video_ge_c2s.next_dropped(rng, r.loss_prob, r.burst_stay);
+        let radio_dropped = self
+            .video_ge_c2s
+            .next_dropped(rng, r.loss_prob, r.burst_stay);
         if radio_dropped {
             return VideoTxOutcome {
                 deliver_at_us: None,
                 ecn_marked,
-                feedback_at_us: finish_tx_us
-                    .saturating_add(prop_us.saturating_mul(2).max(10_000)),
+                feedback_at_us: finish_tx_us.saturating_add(prop_us.saturating_mul(2).max(10_000)),
                 queued_us,
             };
         }
@@ -834,7 +835,10 @@ impl SharedBottleneckLink {
         is_tracked_probe: bool,
         rng: &mut ChaCha8Rng,
     ) -> Option<(u64, Option<u64>)> {
-        if self.input_ge_c2s.next_dropped(rng, r.loss_prob, r.burst_stay) {
+        if self
+            .input_ge_c2s
+            .next_dropped(rng, r.loss_prob, r.burst_stay)
+        {
             return None;
         }
 
@@ -842,7 +846,9 @@ impl SharedBottleneckLink {
         let budget_us = (b.queue_budget_ms * 1_000.0) as u64;
         // Input uses WMM AC_VO / DSCP EF priority queue headroom so brief BE/VI video bursts
         // don't tail-drop 32B input packets, while still incurring full serialization & blackout delay.
-        let vo_budget_us = budget_us.saturating_add(budget_us / 4).saturating_add(15_000);
+        let vo_budget_us = budget_us
+            .saturating_add(budget_us / 4)
+            .saturating_add(15_000);
         let start = self.next_free_tx_us.max(send_us);
         let queued_us = start.saturating_sub(send_us);
         if queued_us > vo_budget_us {
@@ -872,8 +878,8 @@ impl SharedBottleneckLink {
         } else {
             0.0
         };
-        let qos_us = ((r.qos_vo_penalty_ms + r.qos_be_bloat_ms * queue_load_ratio * 0.35)
-            * 1_000.0) as u64;
+        let qos_us =
+            ((r.qos_vo_penalty_ms + r.qos_be_bloat_ms * queue_load_ratio * 0.35) * 1_000.0) as u64;
         let sched_us = (d.sched_spike_ms * 1_000.0) as u64;
         let prop_us = (r.base_one_way_ms * 1_000.0) as u64;
 
@@ -1140,9 +1146,9 @@ impl ReceiverSimState {
                 } => {
                     // Ordered reliable control stream delivers final quiescent accumulator
                     // flush for `old_epoch` before closing it and entering `new_epoch`.
-                    if let Some((dx, dy, _)) =
-                        self.fsm
-                            .apply_mouse_accum(old_epoch, s_seq, s_ax, s_ay, now_us)
+                    if let Some((dx, dy, _)) = self
+                        .fsm
+                        .apply_mouse_accum(old_epoch, s_seq, s_ax, s_ay, now_us)
                     {
                         self.injected_mouse_total.0 = self.injected_mouse_total.0.wrapping_add(dx);
                         self.injected_mouse_total.1 = self.injected_mouse_total.1.wrapping_add(dy);
@@ -1207,9 +1213,10 @@ impl ReceiverSimState {
 
                         match ev.kind {
                             InputKind::MouseAccum => {
-                                if let Some((dx, dy, _)) = self.fsm.apply_mouse_accum(
-                                    ev.epoch, ev.seq, ev.val_a, ev.val_b, now_us,
-                                ) {
+                                if let Some((dx, dy, _)) = self
+                                    .fsm
+                                    .apply_mouse_accum(ev.epoch, ev.seq, ev.val_a, ev.val_b, now_us)
+                                {
                                     if ev.epoch != self.active_epoch {
                                         self.stale_epoch_injected += 1;
                                     } else {
@@ -1221,9 +1228,10 @@ impl ReceiverSimState {
                                 }
                             }
                             InputKind::MouseAbs => {
-                                if let Some((px, _)) = self.fsm.apply_mouse_abs(
-                                    ev.epoch, ev.seq, ev.val_a, ev.val_b,
-                                ) {
+                                if let Some((px, _)) = self
+                                    .fsm
+                                    .apply_mouse_abs(ev.epoch, ev.seq, ev.val_a, ev.val_b)
+                                {
                                     if ev.epoch != self.active_epoch {
                                         self.stale_epoch_injected += 1;
                                     } else {
@@ -1560,8 +1568,7 @@ fn simulate_core(
                 } else {
                     0.0
                 };
-                let rtt_slope =
-                    ((abr.ema_queue_ms() - prev_ema_queue_ms) / 50.0).clamp(-1.0, 1.0);
+                let rtt_slope = ((abr.ema_queue_ms() - prev_ema_queue_ms) / 50.0).clamp(-1.0, 1.0);
                 prev_ema_queue_ms = abr.ema_queue_ms();
 
                 // Causal matured-event unrecovered input loss: uses only observed RTT floor
@@ -1847,7 +1854,10 @@ fn simulate_core(
         }
 
         // 6. Discrete key chord event packed through REAL `TwoLanePacker` (actual bytes sent!).
-        if let Some(pos) = scheduled_keys.iter().position(|&(_, _, fire_t)| tick >= fire_t) {
+        if let Some(pos) = scheduled_keys
+            .iter()
+            .position(|&(_, _, fire_t)| tick >= fire_t)
+        {
             let (k, is_down, _) = scheduled_keys.swap_remove(pos);
             let kind = if is_down {
                 sender_keys.insert(k);
@@ -2039,9 +2049,9 @@ fn simulate_core(
                 if paused {
                     continue;
                 }
-                let bytes_per_frame =
-                    ((current_mbps * 1_000_000.0 / 8.0) / f64::from(current_fps.max(1))).round()
-                        as usize;
+                let bytes_per_frame = ((current_mbps * 1_000_000.0 / 8.0)
+                    / f64::from(current_fps.max(1)))
+                .round() as usize;
                 let data_slices = (bytes_per_frame / VIDEO_SLICE_BYTES).max(1);
                 let parity_slices = if policy == AbrPolicy::VirtualAbrV4 && current_fec_pct > 0 {
                     ((data_slices * usize::from(current_fec_pct)).div_ceil(100)).max(1)
@@ -2199,8 +2209,12 @@ fn simulate_core(
     stuck_keys += rx.keys.pressed_buttons().count_ones();
 
     let mouse_drift = (
-        expected_mouse_total.0.wrapping_sub(rx.injected_mouse_total.0),
-        expected_mouse_total.1.wrapping_sub(rx.injected_mouse_total.1),
+        expected_mouse_total
+            .0
+            .wrapping_sub(rx.injected_mouse_total.0),
+        expected_mouse_total
+            .1
+            .wrapping_sub(rx.injected_mouse_total.1),
     );
 
     // Post-episode aggregation: evaluate input delivery across all tracked probes that had an
@@ -2211,9 +2225,8 @@ fn simulate_core(
     for &(seq, sent_tick) in &tracked_seq_ticks {
         let horizon_end = (sent_tick + 16).min(num_ticks);
         let obstructed = sent_tick + 16 >= num_ticks
-            || ((sent_tick + 1)..horizon_end).any(|k| {
-                spec.workload[k].border_transition || spec.device[k].sleep_blackhole
-            });
+            || ((sent_tick + 1)..horizon_end)
+                .any(|k| spec.workload[k].border_transition || spec.device[k].sleep_blackhole);
         if obstructed {
             continue;
         }
@@ -2704,7 +2717,11 @@ mod tests {
             seen_regimes.insert(spec.regime);
             let m = run_scenario(&spec, AbrPolicy::VirtualAbrV4);
 
-            assert_eq!(m.stuck_keys, 0, "seed {seed} ({:?}) had stuck keys", spec.regime);
+            assert_eq!(
+                m.stuck_keys, 0,
+                "seed {seed} ({:?}) had stuck keys",
+                spec.regime
+            );
             assert_eq!(
                 m.abs_backward_snaps, 0,
                 "seed {seed} ({:?}) had backward MouseAbs snaps",

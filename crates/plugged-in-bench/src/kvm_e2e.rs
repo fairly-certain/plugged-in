@@ -19,9 +19,7 @@ use plugged_in_platform::{
     DisplayBounds, ModifierPolicy, SeatLease, SyntheticMouseDriver, native_synthetic_driver,
     now_monotonic_us,
 };
-use plugged_in_protocol::{
-    Edge, InputEvent, InputKind, MouseAccumulator, ReceiverTelemetry, hid,
-};
+use plugged_in_protocol::{Edge, InputEvent, InputKind, MouseAccumulator, ReceiverTelemetry, hid};
 use plugged_in_transport::PathKind;
 use serde::Serialize;
 
@@ -145,11 +143,7 @@ fn edge_bounds(driver: &dyn SyntheticMouseDriver, edge: Edge) -> DisplayBounds {
     }
 }
 
-async fn wait_for_focus(
-    sender: &Engine,
-    want_remote: bool,
-    timeout: Duration,
-) -> Option<f64> {
+async fn wait_for_focus(sender: &Engine, want_remote: bool, timeout: Duration) -> Option<f64> {
     let start = Instant::now();
     while start.elapsed() < timeout {
         let snap = sender.snapshot();
@@ -240,7 +234,9 @@ async fn drive_cross_edge(
         Edge::Bottom => (b.x + norm * (b.width - 1.0), b.y + b.height - 70.0),
         Edge::Top => (b.x + norm * (b.width - 1.0), b.y + 70.0),
     };
-    driver.warp_abs(start_x, start_y).map_err(|e| e.to_string())?;
+    driver
+        .warp_abs(start_x, start_y)
+        .map_err(|e| e.to_string())?;
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     // Smooth approach to the exact edge (70px), then sustained barrier push (120px outward).
@@ -251,7 +247,9 @@ async fn drive_cross_edge(
         if matches!(sender.snapshot().focus, FocusOwner::Remote { .. }) {
             return Ok(Some(t_push.elapsed().as_secs_f64() * 1000.0));
         }
-        driver.move_rel(sx * 12, sy * 12).map_err(|e| e.to_string())?;
+        driver
+            .move_rel(sx * 12, sy * 12)
+            .map_err(|e| e.to_string())?;
         tokio::time::sleep(interval).await;
     }
     Ok(wait_for_focus(sender, true, Duration::from_millis(250)).await)
@@ -274,7 +272,9 @@ async fn drive_return_from_remote(
         if matches!(sender.snapshot().focus, FocusOwner::Local) {
             return Ok(Some(t_push.elapsed().as_secs_f64() * 1000.0));
         }
-        driver.move_rel(rx * 18, ry * 18).map_err(|e| e.to_string())?;
+        driver
+            .move_rel(rx * 18, ry * 18)
+            .map_err(|e| e.to_string())?;
         tokio::time::sleep(interval).await;
     }
     Ok(wait_for_focus(sender, false, Duration::from_millis(250)).await)
@@ -559,8 +559,8 @@ async fn run_real_os_suite(
         return;
     }
     tokio::time::sleep(Duration::from_millis(40)).await;
-    report.dead_corner_rejected =
-        matches!(sender.snapshot().focus, FocusOwner::Local) && sender.snapshot().edge_crossings == 0;
+    report.dead_corner_rejected = matches!(sender.snapshot().focus, FocusOwner::Local)
+        && sender.snapshot().edge_crossings == 0;
 
     // -------------------------------------------------------------------------
     // 2. Edge breakout at norm=0.35 -> vertical shift -> return alignment oracle
@@ -659,9 +659,7 @@ async fn run_real_os_suite(
     // -------------------------------------------------------------------------
     // 3. Figure-8 precision sweep (0 drift) + live KVM Ping RTT under active motion
     // -------------------------------------------------------------------------
-    if let Ok(Some(ms)) =
-        drive_cross_edge(driver, sender, opts.trigger_edge, 0.50, opts.hz).await
-    {
+    if let Ok(Some(ms)) = drive_cross_edge(driver, sender, opts.trigger_edge, 0.50, opts.hz).await {
         enter_latencies.push(ms);
     } else {
         notes.push("Test 3 focus enter failed".into());
@@ -928,7 +926,10 @@ async fn run_virtual_suite(
 }
 
 fn print_human_report(r: &KvmE2eReport) {
-    println!("\n=== plugged-in Closed-Loop KVM E2E Report ({}) ===", r.mode);
+    println!(
+        "\n=== plugged-in Closed-Loop KVM E2E Report ({}) ===",
+        r.mode
+    );
     println!(
         "  Target: {} | Edge: {} | Rate: {} Hz | Result: {}",
         r.target,
@@ -937,10 +938,7 @@ fn print_human_report(r: &KvmE2eReport) {
         if r.passed { "PASS" } else { "FAIL" }
     );
     println!("  Oracles:");
-    println!(
-        "    dead_corner_rejected      : {}",
-        r.dead_corner_rejected
-    );
+    println!("    dead_corner_rejected      : {}", r.dead_corner_rejected);
     println!(
         "    enter_norm_alignment      : actual={:.3} expected={:.3} (err={:.3}, budget <=0.08)",
         r.enter_norm_actual, r.enter_norm_expected, r.enter_norm_err
@@ -1058,7 +1056,8 @@ pub async fn run_kvm_drive(args: &[String]) {
                     && let Some((xs, ys)) = spec.split_once(',')
                     && let (Ok(dx), Ok(dy)) = (xs.parse::<i32>(), ys.parse::<i32>())
                 {
-                    let steps = ((duration_ms as f64 * hz as f64) / 1000.0).round().max(1.0) as usize;
+                    let steps =
+                        ((duration_ms as f64 * hz as f64) / 1000.0).round().max(1.0) as usize;
                     drive_smooth_rel(driver.as_mut(), dx, dy, steps, hz)
                         .await
                         .expect("move failed");
@@ -1222,7 +1221,9 @@ pub async fn run_kvm_border_bench(
 ) {
     let _seat_lease = SeatLease::acquire("plugged-in-bench-border").unwrap_or_else(|e| {
         eprintln!("Refusing to start kvm-border-bench while another seat owner is active: {e}");
-        eprintln!("Stop the active owner (or yield plugged-in-agent) to avoid CGEventTap collisions.");
+        eprintln!(
+            "Stop the active owner (or yield plugged-in-agent) to avoid CGEventTap collisions."
+        );
         std::process::exit(1);
     });
     let host = Arc::new(SilentHost);

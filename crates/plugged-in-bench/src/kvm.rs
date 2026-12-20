@@ -115,7 +115,9 @@ pub fn run_kvm_probe() {
             }
         }
         let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "(unset)".into());
-        println!("OS: Linux | Wayland InputCapture (ashpd + reis) ready | WAYLAND_DISPLAY={wayland}");
+        println!(
+            "OS: Linux | Wayland InputCapture (ashpd + reis) ready | WAYLAND_DISPLAY={wayland}"
+        );
     }
     let topo = native_display_topology();
     let (tw, th) = topo.bounding_size();

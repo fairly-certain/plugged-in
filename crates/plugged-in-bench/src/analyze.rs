@@ -204,7 +204,8 @@ pub fn fit_clock_skew(events: &[TraceEvent]) -> ClockFit {
             // Compare predicted offset at the midpoint of the network samples.
             let net_at_t0 = net_fit.offset_us;
             let usb_at_net_t0 = fit.offset_us
-                + fit.skew_ppm * ((net_fit.t0_host_us as f64 - fit.t0_host_us as f64) / 1_000_000.0);
+                + fit.skew_ppm
+                    * ((net_fit.t0_host_us as f64 - fit.t0_host_us as f64) / 1_000_000.0);
             fit.measured_asymmetry_us = Some(net_at_t0 - usb_at_net_t0);
         }
     }
@@ -501,7 +502,10 @@ struct SessionMetaSummary {
 }
 
 /// Prefer viewer `SessionMeta`, then host `SessionMeta`, then any `NetWindow` path.
-fn summarize_session_meta(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) -> SessionMetaSummary {
+fn summarize_session_meta(
+    host_events: &[TraceEvent],
+    viewer_events: &[TraceEvent],
+) -> SessionMetaSummary {
     let mut out = SessionMetaSummary::default();
     let ordered = viewer_events
         .iter()
@@ -596,8 +600,14 @@ fn merge_env_tags(
         }
     };
     fill(&mut state.awdl_state, ev.tags.get("awdl_state").cloned());
-    fill(&mut state.host_thermal, ev.tags.get("host_thermal").cloned());
-    fill(&mut state.viewer_thermal, ev.tags.get("viewer_thermal").cloned());
+    fill(
+        &mut state.host_thermal,
+        ev.tags.get("host_thermal").cloned(),
+    );
+    fill(
+        &mut state.viewer_thermal,
+        ev.tags.get("viewer_thermal").cloned(),
+    );
     if let Some((role, thermal)) = device_thermal {
         match role {
             TraceRole::Host => fill(&mut state.host_thermal, Some(thermal)),
@@ -611,7 +621,10 @@ fn merge_env_tags(
         env.foreground_set = true;
     }
     if !env.readback_mode_set
-        && let Some(mode) = ev.tags.get("readback_mode").and_then(|m| ReadbackMode::parse(m))
+        && let Some(mode) = ev
+            .tags
+            .get("readback_mode")
+            .and_then(|m| ReadbackMode::parse(m))
     {
         state.readback_mode = mode;
         env.readback_mode_set = true;
@@ -643,13 +656,17 @@ fn bulk_session_meta(events: &[TraceEvent], role: TraceRole) -> Option<&TraceEve
 /// Merge host + viewer bulk `SessionMeta` into a [`BulkTransferScore`]. Viewer owns completion,
 /// digest and receive duration (host duration is the fallback); host owns yield accounting.
 /// `None` when no bulk workload ran.
-fn extract_bulk_transfer(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) -> Option<BulkTransferScore> {
+fn extract_bulk_transfer(
+    host_events: &[TraceEvent],
+    viewer_events: &[TraceEvent],
+) -> Option<BulkTransferScore> {
     let viewer = bulk_session_meta(viewer_events, TraceRole::Viewer);
     let host = bulk_session_meta(host_events, TraceRole::Host);
     if viewer.is_none() && host.is_none() {
         return None;
     }
-    let counter = |ev: Option<&TraceEvent>, key: &str| ev.and_then(|e| e.counters.get(key).copied());
+    let counter =
+        |ev: Option<&TraceEvent>, key: &str| ev.and_then(|e| e.counters.get(key).copied());
     let target = counter(viewer, "bulk_target_bytes")
         .filter(|&b| b > 0)
         .or_else(|| counter(host, "bulk_target_bytes"))
@@ -672,13 +689,20 @@ fn extract_bulk_transfer(host_events: &[TraceEvent], viewer_events: &[TraceEvent
         bulk_yield_events: counter(host, "bulk_yield_events").unwrap_or(0),
         bulk_total_yield_ms: counter(host, "bulk_total_yield_ms").unwrap_or(0),
         bulk_yielding,
-        bulk_completed: viewer.and_then(|v| tag_is_true(v, "bulk_completed")).unwrap_or(false),
-        bulk_digest_ok: viewer.and_then(|v| tag_is_true(v, "bulk_digest_ok")).unwrap_or(false),
+        bulk_completed: viewer
+            .and_then(|v| tag_is_true(v, "bulk_completed"))
+            .unwrap_or(false),
+        bulk_digest_ok: viewer
+            .and_then(|v| tag_is_true(v, "bulk_digest_ok"))
+            .unwrap_or(false),
     })
 }
 
 /// Worst-case static visual score across every event tagged with `visual_psnr_db` + `visual_ssim`.
-fn extract_static_visual(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) -> Option<StaticVisualScore> {
+fn extract_static_visual(
+    host_events: &[TraceEvent],
+    viewer_events: &[TraceEvent],
+) -> Option<StaticVisualScore> {
     let mut worst: Option<StaticVisualScore> = None;
     for ev in host_events.iter().chain(viewer_events.iter()) {
         let (Some(psnr_db), Some(ssim)) = (
@@ -715,13 +739,18 @@ fn extract_static_visual(host_events: &[TraceEvent], viewer_events: &[TraceEvent
 
 /// Load a `schema_version: 1` JSONL trace file from disk.
 pub fn load_trace_jsonl(path: &Path) -> Result<Vec<TraceEvent>, String> {
-    let file = File::open(path)
-        .map_err(|e| format!("failed to open trace '{}': {e}", path.display()))?;
+    let file =
+        File::open(path).map_err(|e| format!("failed to open trace '{}': {e}", path.display()))?;
     let reader = BufReader::new(file);
     let mut events = Vec::new();
     for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res
-            .map_err(|e| format!("I/O error reading '{}' line {}: {e}", path.display(), idx + 1))?;
+        let line = line_res.map_err(|e| {
+            format!(
+                "I/O error reading '{}' line {}: {e}",
+                path.display(),
+                idx + 1
+            )
+        })?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -852,9 +881,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
                 ..
             } => {
                 attributed_drops += 1;
-                *drops_by_stage
-                    .entry(stage.as_str().to_owned())
-                    .or_insert(0) += 1;
+                *drops_by_stage.entry(stage.as_str().to_owned()).or_insert(0) += 1;
                 if *capture_seq > 0 {
                     host_capture_seqs_dropped.insert(*capture_seq);
                 }
@@ -875,9 +902,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
                     idle_net_mbps_samples.push(*active_mbps);
                 }
             }
-            TraceEventKind::InputTrace {
-                kind, key_code, ..
-            } => {
+            TraceEventKind::InputTrace { kind, key_code, .. } => {
                 let key_id = ev.tags.get("key").cloned().or_else(|| {
                     if *key_code > 0 {
                         Some(format!("hid:{key_code}"))
@@ -1058,8 +1083,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
                 if *seq > 0 && send_ts > 0 {
                     viewer_inputs.push((*seq, send_ts));
                 }
-                if let Some(stimulus_id) =
-                    parse_tag::<u64>(ev, "stimulus_id").filter(|&id| id > 0)
+                if let Some(stimulus_id) = parse_tag::<u64>(ev, "stimulus_id").filter(|&id| id > 0)
                 {
                     hover_stimuli.push(HoverStimulus {
                         stimulus_id,
@@ -1121,9 +1145,7 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
                 frame_id, stage, ..
             } => {
                 attributed_drops += 1;
-                *drops_by_stage
-                    .entry(stage.as_str().to_owned())
-                    .or_insert(0) += 1;
+                *drops_by_stage.entry(stage.as_str().to_owned()).or_insert(0) += 1;
                 if let Some(fid) = frame_id {
                     dropped_frame_ids.insert(*fid);
                 } else {
@@ -1259,8 +1281,8 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
         }
         let mut report = oracle.evaluate();
         if pixel_hover_required {
-            report.passes_gate &= report.matched_with_zone == report.stimuli_sent
-                && hover_gap_reasons.is_empty();
+            report.passes_gate &=
+                report.matched_with_zone == report.stimuli_sent && hover_gap_reasons.is_empty();
         }
         Some(report)
     };
@@ -1467,24 +1489,17 @@ pub fn analyze_traces(host_events: &[TraceEvent], viewer_events: &[TraceEvent]) 
             .copied()
             .unwrap_or(vf.viewer_present_call_us);
         if disp_ts > 0 {
-            active_present_by_frame.entry(vf.frame_id).or_insert(disp_ts);
+            active_present_by_frame
+                .entry(vf.frame_id)
+                .or_insert(disp_ts);
         }
     }
     let active_delivered_fps = if active_present_by_frame.len() >= 2 {
-        let min_ts = active_present_by_frame
-            .values()
-            .copied()
-            .min()
-            .unwrap_or(0);
-        let max_ts = active_present_by_frame
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(0);
+        let min_ts = active_present_by_frame.values().copied().min().unwrap_or(0);
+        let max_ts = active_present_by_frame.values().copied().max().unwrap_or(0);
         let span_us = max_ts.saturating_sub(min_ts);
-        (span_us > 0).then(|| {
-            ((active_present_by_frame.len() - 1) as f64) * 1_000_000.0 / (span_us as f64)
-        })
+        (span_us > 0)
+            .then(|| ((active_present_by_frame.len() - 1) as f64) * 1_000_000.0 / (span_us as f64))
     } else {
         None
     };
@@ -1644,7 +1659,10 @@ fn classify_bottlenecks(
     }
     if let Some(w) = wire_span_ms {
         latency_candidates.push(("network.wire_span".to_owned(), w.p95_ms));
-        jitter_candidates.push(("network.wire_span".to_owned(), (w.p99_ms - w.p50_ms).max(0.0)));
+        jitter_candidates.push((
+            "network.wire_span".to_owned(),
+            (w.p99_ms - w.p50_ms).max(0.0),
+        ));
     }
     if let Some(v) = vsync_ms {
         latency_candidates.push(("compositor.present_call_to_vsync".to_owned(), v.p95_ms));
@@ -1817,12 +1835,7 @@ pub fn compare_scorecards(baseline: &Scorecard, candidate: &Scorecard) -> Scorec
         ));
     }
     if let (Some(b), Some(c)) = (&baseline.cursor_plane_ms, &candidate.cursor_plane_ms) {
-        metrics.push(diff_metric(
-            "cursor_plane_p99_ms",
-            b.p99_ms,
-            c.p99_ms,
-            true,
-        ));
+        metrics.push(diff_metric("cursor_plane_p99_ms", b.p99_ms, c.p99_ms, true));
     }
     metrics.push(diff_metric(
         "true_drop_rate_pct",
@@ -1945,13 +1958,15 @@ pub fn format_scorecard_report(sc: &Scorecard) -> String {
         sc.bottlenecks.top_pacing_jitter_spread_ms,
         sc.bottlenecks.top_freeze_or_drop_cause
     ));
-    let net_path_json =
-        serde_json::to_string(&sc.network_path).unwrap_or_else(|_| sc.network_path.slug().to_owned());
+    let net_path_json = serde_json::to_string(&sc.network_path)
+        .unwrap_or_else(|_| sc.network_path.slug().to_owned());
     out.push_str(&format!(
         "Network Path:          {} (handshake={}, first_frame={})\n",
         net_path_json,
-        sc.handshake_ms.map_or("n/a".to_owned(), |v| format!("{v:.1} ms")),
-        sc.time_to_first_frame_ms.map_or("n/a".to_owned(), |v| format!("{v:.1} ms")),
+        sc.handshake_ms
+            .map_or("n/a".to_owned(), |v| format!("{v:.1} ms")),
+        sc.time_to_first_frame_ms
+            .map_or("n/a".to_owned(), |v| format!("{v:.1} ms")),
     ));
     if let Some(h) = &sc.hover_oracle {
         out.push_str(&format!(
@@ -2193,7 +2208,10 @@ impl GateProfile {
                     ));
                 }
                 if scorecard.max_freeze_ms > 25.0 {
-                    failures.push(format!("max_freeze={:.1} ms > 25.0 ms", scorecard.max_freeze_ms));
+                    failures.push(format!(
+                        "max_freeze={:.1} ms > 25.0 ms",
+                        scorecard.max_freeze_ms
+                    ));
                 }
                 if scorecard.to_present_call_ms.p95_ms > 12.0 {
                     failures.push(format!(
@@ -2300,9 +2318,9 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
             }
             "--gate" => {
                 i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "--gate requires a profile (loopback-120, wan-120, wan-60)".to_owned())?;
+                let raw = args.get(i).ok_or_else(|| {
+                    "--gate requires a profile (loopback-120, wan-120, wan-60)".to_owned()
+                })?;
                 gate_profile = Some(GateProfile::parse(raw)?);
             }
             "--allow-gap" => {
@@ -2346,9 +2364,13 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
     if hover_failed {
         println!("HOVER_GATE: FAIL (wrong matches or P95 censored by misses)");
     }
-    let mut failed =
-        scorecard.stuck_keys > 0 || (scorecard.telemetry_gap && !allow_gap) || hover_failed
-            || scorecard.static_visual.as_ref().is_some_and(|v| !v.lan_gate());
+    let mut failed = scorecard.stuck_keys > 0
+        || (scorecard.telemetry_gap && !allow_gap)
+        || hover_failed
+        || scorecard
+            .static_visual
+            .as_ref()
+            .is_some_and(|v| !v.lan_gate());
 
     if let Some(profile) = gate_profile {
         let gate_failures = profile.evaluate(&scorecard);
@@ -2676,8 +2698,11 @@ mod tests {
         };
         write_jsonl(&host_p, &host_cand);
         write_jsonl(&viewer_p, &viewer_cand);
-        fs::write(&base_p, serde_json::to_string_pretty(&base_sc).expect("json"))
-            .expect("write baseline");
+        fs::write(
+            &base_p,
+            serde_json::to_string_pretty(&base_sc).expect("json"),
+        )
+        .expect("write baseline");
 
         let cli_args = vec![
             host_p.to_string_lossy().into_owned(),
@@ -2830,7 +2855,8 @@ mod tests {
         for ev in viewer.iter_mut() {
             if let TraceEventKind::InputTrace { seq, .. } = ev.event {
                 ev.tags.insert("stimulus_id".to_owned(), seq.to_string());
-                ev.tags.insert("hover_zone".to_owned(), (seq % 16).to_string());
+                ev.tags
+                    .insert("hover_zone".to_owned(), (seq % 16).to_string());
             }
         }
     }
@@ -2897,22 +2923,32 @@ mod tests {
     fn pixel_hover_requires_every_visible_zone_even_with_perfect_echoes() {
         let (host, mut viewer) = make_clean_pair(60, 0.0, 10_000.0, false, None);
         tag_hover_stimuli(&mut viewer);
-        viewer[0].tags.insert("pixel_hover_required".into(), "true".into());
+        viewer[0]
+            .tags
+            .insert("pixel_hover_required".into(), "true".into());
         viewer[0].counters.insert("pixel_hover_sent".into(), 60);
         let report = |events: &[TraceEvent]| analyze_traces(&host, events).hover_oracle.unwrap();
         assert_eq!(report(&viewer).matched, 0);
         for id in 1..=60 {
             let frame = frame_viewer_mut(&mut viewer, id);
-            frame.tags.insert("observed_stimulus_id".into(), id.to_string());
-            frame.tags.insert("observed_zone".into(), (id % 16).to_string());
+            frame
+                .tags
+                .insert("observed_stimulus_id".into(), id.to_string());
+            frame
+                .tags
+                .insert("observed_zone".into(), (id % 16).to_string());
         }
         assert!(report(&viewer).passes_gate);
-        frame_viewer_mut(&mut viewer, 10).tags.remove("observed_zone");
+        frame_viewer_mut(&mut viewer, 10)
+            .tags
+            .remove("observed_zone");
         let missing = report(&viewer);
         assert_eq!(missing.misses, 1);
         assert!(!missing.p95_censored_by_misses);
         assert!(!missing.passes_gate);
-        frame_viewer_mut(&mut viewer, 10).tags.insert("observed_zone".into(), "2".into());
+        frame_viewer_mut(&mut viewer, 10)
+            .tags
+            .insert("observed_zone".into(), "2".into());
         assert_eq!(report(&viewer).wrong_matches, 1);
         assert!(!report(&viewer).passes_gate);
     }
@@ -2953,8 +2989,10 @@ mod tests {
         tag_hover_stimuli(&mut viewer);
         let wrong_zone = 11; // stimulus 10 targets zone 10
         let fv = frame_viewer_mut(&mut viewer, 10);
-        fv.tags.insert("observed_stimulus_id".to_owned(), "10".to_owned());
-        fv.tags.insert("observed_zone".to_owned(), wrong_zone.to_string());
+        fv.tags
+            .insert("observed_stimulus_id".to_owned(), "10".to_owned());
+        fv.tags
+            .insert("observed_zone".to_owned(), wrong_zone.to_string());
         let sc = analyze_traces(&host, &viewer);
         let h = sc.hover_oracle.as_ref().expect("hover oracle");
         assert_eq!(h.wrong_matches, 1);
@@ -3017,14 +3055,20 @@ mod tests {
     fn synthetic_readback_requires_complete_evidence_even_with_clean_hover() {
         let (host, mut viewer) = make_clean_pair(30, 0.0, 10_000.0, false, None);
         tag_hover_stimuli(&mut viewer);
-        viewer[0].tags.insert("visual_required".into(), "true".into());
+        viewer[0]
+            .tags
+            .insert("visual_required".into(), "true".into());
         assert!(analyze_traces(&host, &viewer).telemetry_gap);
         viewer[0].tags.insert("visual_psnr_db".into(), "39".into());
         viewer[0].tags.insert("visual_ssim".into(), "0.98".into());
         assert_eq!(write_pair_and_run_cli("missing-barcode", &host, &viewer), 1);
-        viewer[0].tags.insert("visual_barcode_ok".into(), "true".into());
+        viewer[0]
+            .tags
+            .insert("visual_barcode_ok".into(), "true".into());
         assert_eq!(write_pair_and_run_cli("complete-image", &host, &viewer), 0);
-        viewer[0].tags.insert("readback_error".into(), "partial".into());
+        viewer[0]
+            .tags
+            .insert("readback_error".into(), "partial".into());
         assert!(analyze_traces(&host, &viewer).telemetry_gap);
     }
 
@@ -3033,20 +3077,24 @@ mod tests {
         // (d) Golden-pair tags with blurred text fail static quality; motion still passes.
         let (mut host, viewer) = make_clean_pair(30, 0.0, 10_000.0, false, None);
         host.push(
-            TraceEvent::new(400_000, TraceRole::Host, TraceEventKind::FrameHost {
-                capture_seq: 0,
-                frame_id: 0,
-                is_keyframe: false,
-                is_idle_keepalive: true,
-                wire_bytes: 0,
-                wire_with_fec_bytes: 0,
-                slice_count: 0,
-                fec_group: 0,
-                abr_kbps: 0,
-                last_injected_input_seq: 0,
-                source_pts_us: 0,
-                host_total_us: 0,
-            })
+            TraceEvent::new(
+                400_000,
+                TraceRole::Host,
+                TraceEventKind::FrameHost {
+                    capture_seq: 0,
+                    frame_id: 0,
+                    is_keyframe: false,
+                    is_idle_keepalive: true,
+                    wire_bytes: 0,
+                    wire_with_fec_bytes: 0,
+                    slice_count: 0,
+                    fec_group: 0,
+                    abr_kbps: 0,
+                    last_injected_input_seq: 0,
+                    source_pts_us: 0,
+                    host_total_us: 0,
+                },
+            )
             .with_tag("visual_psnr_db", "31.5")
             .with_tag("visual_ssim", "0.91")
             .with_tag("visual_text_psnr_db", "24.0")
@@ -3074,20 +3122,24 @@ mod tests {
             .expect("frame 11");
         viewer2.swap(i10, i11);
         host2.push(
-            TraceEvent::new(400_000, TraceRole::Host, TraceEventKind::FrameHost {
-                capture_seq: 0,
-                frame_id: 0,
-                is_keyframe: false,
-                is_idle_keepalive: true,
-                wire_bytes: 0,
-                wire_with_fec_bytes: 0,
-                slice_count: 0,
-                fec_group: 0,
-                abr_kbps: 0,
-                last_injected_input_seq: 0,
-                source_pts_us: 0,
-                host_total_us: 0,
-            })
+            TraceEvent::new(
+                400_000,
+                TraceRole::Host,
+                TraceEventKind::FrameHost {
+                    capture_seq: 0,
+                    frame_id: 0,
+                    is_keyframe: false,
+                    is_idle_keepalive: true,
+                    wire_bytes: 0,
+                    wire_with_fec_bytes: 0,
+                    slice_count: 0,
+                    fec_group: 0,
+                    abr_kbps: 0,
+                    last_injected_input_seq: 0,
+                    source_pts_us: 0,
+                    host_total_us: 0,
+                },
+            )
             .with_tag("visual_psnr_db", "99.99")
             .with_tag("visual_ssim", "1.0")
             .with_tag("visual_barcode_ok", "true"),
@@ -3100,7 +3152,11 @@ mod tests {
 
         // A/B diff carries PSNR/SSIM when both sides have static scores.
         let diff = compare_scorecards(&sc2, &sc);
-        assert!(diff.metrics.iter().any(|m| m.metric == "psnr_db" && m.status == DiffStatus::Regression));
+        assert!(
+            diff.metrics
+                .iter()
+                .any(|m| m.metric == "psnr_db" && m.status == DiffStatus::Regression)
+        );
         assert!(diff.metrics.iter().any(|m| m.metric == "ssim"));
 
         let report = format_scorecard_report(&sc2);
@@ -3111,22 +3167,26 @@ mod tests {
     #[test]
     fn env_state_foreground_and_readback_mode_are_first_value_wins() {
         let meta = |ts| {
-            TraceEvent::new(ts, TraceRole::Viewer, TraceEventKind::SessionMeta {
-                git_sha: "abc".to_owned(),
-                os: "macos".to_owned(),
-                codec: "hevc".to_owned(),
-                source: "reactive".to_owned(),
-                width: 1920,
-                height: 1080,
-                target_fps: 60,
-                path_kind: "direct_lan".to_owned(),
-                hybrid_pq: true,
-                protocol: "seat-v2".to_owned(),
-                sndbuf_bytes: 0,
-                rcvbuf_bytes: 0,
-                handshake_ms: 1.0,
-                time_to_first_frame_ms: 1.0,
-            })
+            TraceEvent::new(
+                ts,
+                TraceRole::Viewer,
+                TraceEventKind::SessionMeta {
+                    git_sha: "abc".to_owned(),
+                    os: "macos".to_owned(),
+                    codec: "hevc".to_owned(),
+                    source: "reactive".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    target_fps: 60,
+                    path_kind: "direct_lan".to_owned(),
+                    hybrid_pq: true,
+                    protocol: "seat-v2".to_owned(),
+                    sndbuf_bytes: 0,
+                    rcvbuf_bytes: 0,
+                    handshake_ms: 1.0,
+                    time_to_first_frame_ms: 1.0,
+                },
+            )
         };
 
         // Earlier values win over later contradicting ones.
@@ -3154,7 +3214,11 @@ mod tests {
 
         // A first event that omits them leaves them open for a later event to fill.
         let mut env = EnvAccumulator::default();
-        assert!(merge_env_tags(&mut env, &meta(1).with_tag("awdl_state", "down"), None));
+        assert!(merge_env_tags(
+            &mut env,
+            &meta(1).with_tag("awdl_state", "down"),
+            None
+        ));
         assert!(!env.foreground_set && !env.readback_mode_set);
         assert!(merge_env_tags(
             &mut env,
@@ -3180,44 +3244,57 @@ mod tests {
         // (e)
         let (mut host, mut viewer) = make_clean_pair(10, 0.0, 10_000.0, false, None);
         let meta = |role, path_kind: &str, hs: f64, ttff: f64| {
-            TraceEvent::new(1, role, TraceEventKind::SessionMeta {
-                git_sha: "abc".to_owned(),
-                os: "macos".to_owned(),
-                codec: "hevc".to_owned(),
-                source: "reactive".to_owned(),
-                width: 1920,
-                height: 1080,
-                target_fps: 60,
-                path_kind: path_kind.to_owned(),
-                hybrid_pq: true,
-                protocol: "seat-v2".to_owned(),
-                sndbuf_bytes: 0,
-                rcvbuf_bytes: 0,
-                handshake_ms: hs,
-                time_to_first_frame_ms: ttff,
-            })
+            TraceEvent::new(
+                1,
+                role,
+                TraceEventKind::SessionMeta {
+                    git_sha: "abc".to_owned(),
+                    os: "macos".to_owned(),
+                    codec: "hevc".to_owned(),
+                    source: "reactive".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    target_fps: 60,
+                    path_kind: path_kind.to_owned(),
+                    hybrid_pq: true,
+                    protocol: "seat-v2".to_owned(),
+                    sndbuf_bytes: 0,
+                    rcvbuf_bytes: 0,
+                    handshake_ms: hs,
+                    time_to_first_frame_ms: ttff,
+                },
+            )
         };
-        host.push(meta(TraceRole::Host, "direct_lan", 99.0, 99.0).with_tag("host_thermal", "serious"));
+        host.push(
+            meta(TraceRole::Host, "direct_lan", 99.0, 99.0).with_tag("host_thermal", "serious"),
+        );
         viewer.push(
             meta(TraceRole::Viewer, "tailscale_derp", 42.5, 61.0)
-                .with_tag("network_path_json", r#"{"kind":"tailscale_derp","region":"fra"}"#)
+                .with_tag(
+                    "network_path_json",
+                    r#"{"kind":"tailscale_derp","region":"fra"}"#,
+                )
                 .with_tag("hover_timeout_ms", "300")
                 .with_tag("awdl_state", "down")
                 .with_tag("foreground", "true")
                 .with_tag("readback_mode", "final_frame_only")
                 .with_tag("readback_overhead_us", "850"),
         );
-        viewer.push(TraceEvent::new(2, TraceRole::Viewer, TraceEventKind::DeviceWindow {
-            thermal_state: "Fair".to_owned(),
-            temp_c: 50.0,
-            cpu_pct: 10.0,
-            wifi_rssi_dbm: -50,
-            cellular_rat: String::new(),
-            battery_pct: 90,
-            rss_mb: 100.0,
-            open_fds: 10,
-            threads: 8,
-        }));
+        viewer.push(TraceEvent::new(
+            2,
+            TraceRole::Viewer,
+            TraceEventKind::DeviceWindow {
+                thermal_state: "Fair".to_owned(),
+                temp_c: 50.0,
+                cpu_pct: 10.0,
+                wifi_rssi_dbm: -50,
+                cellular_rat: String::new(),
+                battery_pct: 90,
+                rss_mb: 100.0,
+                open_fds: 10,
+                threads: 8,
+            },
+        ));
         tag_hover_stimuli(&mut viewer);
 
         let sc = analyze_traces(&host, &viewer);
@@ -3268,22 +3345,29 @@ mod tests {
 
         // NetWindow path is the fallback when no SessionMeta path parses.
         let (host_nw, mut viewer_nw) = make_clean_pair(5, 0.0, 0.0, false, None);
-        viewer_nw.push(TraceEvent::new(3, TraceRole::Viewer, TraceEventKind::NetWindow {
-            path_kind: "tailscale_direct".to_owned(),
-            hybrid_pq: true,
-            mtu: 1280,
-            rtt_p50_ms: 2.0,
-            rtt_p99_ms: 4.0,
-            congestion_events: 0,
-            packet_loss_pct: 0.0,
-            abr_target_kbps: 15_000,
-            abr_switches: 0,
-            idr_count: 0,
-            freeze_ms: 0,
-            active_mbps: 10.0,
-        }));
+        viewer_nw.push(TraceEvent::new(
+            3,
+            TraceRole::Viewer,
+            TraceEventKind::NetWindow {
+                path_kind: "tailscale_direct".to_owned(),
+                hybrid_pq: true,
+                mtu: 1280,
+                rtt_p50_ms: 2.0,
+                rtt_p99_ms: 4.0,
+                congestion_events: 0,
+                packet_loss_pct: 0.0,
+                abr_target_kbps: 15_000,
+                abr_switches: 0,
+                idr_count: 0,
+                freeze_ms: 0,
+                active_mbps: 10.0,
+            },
+        ));
         let sc_nw = analyze_traces(&host_nw, &viewer_nw);
-        assert_eq!(sc_nw.network_path, plugged_in_protocol::NetworkPath::TailscaleDirect);
+        assert_eq!(
+            sc_nw.network_path,
+            plugged_in_protocol::NetworkPath::TailscaleDirect
+        );
         assert!(sc_nw.env_state.is_none());
         assert!(sc_nw.handshake_ms.is_none());
 
@@ -3302,12 +3386,21 @@ mod tests {
         }
         let legacy: Scorecard =
             serde_json::from_value(serde_json::Value::Object(old)).expect("legacy scorecard");
-        assert_eq!(legacy.network_path, plugged_in_protocol::NetworkPath::Unavailable);
+        assert_eq!(
+            legacy.network_path,
+            plugged_in_protocol::NetworkPath::Unavailable
+        );
         assert!(legacy.hover_oracle.is_none() && legacy.env_state.is_none());
 
         let report = format_scorecard_report(&sc);
-        assert!(report.contains(r#"Network Path:          {"kind":"tailscale_derp","region":"fra"}"#), "{report}");
-        assert!(report.contains("Env State:             awdl=down"), "{report}");
+        assert!(
+            report.contains(r#"Network Path:          {"kind":"tailscale_derp","region":"fra"}"#),
+            "{report}"
+        );
+        assert!(
+            report.contains("Env State:             awdl=down"),
+            "{report}"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -3447,7 +3540,10 @@ mod tests {
             "expected viewer frames, got {}",
             sc.domain_audit.viewer_received_frames
         );
-        assert_eq!(sc.stuck_keys, 0, "matched KeyDown/KeyUp must yield 0 stuck keys");
+        assert_eq!(
+            sc.stuck_keys, 0,
+            "matched KeyDown/KeyUp must yield 0 stuck keys"
+        );
         assert!(
             sc.domain_audit.host_unexplained_p95_ms <= 1.0,
             "host unexplained P95 {:.2} ms > 1.0 ms",
@@ -3462,29 +3558,36 @@ mod tests {
             sc.passive_input_to_display_ms.is_some(),
             "expected passive_input_to_display_ms from host-echoed last_injected_input_seq"
         );
-        assert!(sc.zero_copy_pct >= 99.0, "macOS VT decode should be zero-copy");
+        assert!(
+            sc.zero_copy_pct >= 99.0,
+            "macOS VT decode should be zero-copy"
+        );
 
         let _ = fs::remove_file(&trace_path);
         let _ = fs::remove_file(&flight_path);
     }
 
     fn bulk_meta_event(role: TraceRole) -> TraceEvent {
-        TraceEvent::new(5, role, TraceEventKind::SessionMeta {
-            git_sha: String::new(),
-            os: "macos".to_owned(),
-            codec: "hevc".to_owned(),
-            source: "synthetic".to_owned(),
-            width: 1920,
-            height: 1080,
-            target_fps: 60,
-            path_kind: "direct_lan".to_owned(),
-            hybrid_pq: false,
-            protocol: "seat-v2".to_owned(),
-            sndbuf_bytes: 0,
-            rcvbuf_bytes: 0,
-            handshake_ms: 10.0,
-            time_to_first_frame_ms: 20.0,
-        })
+        TraceEvent::new(
+            5,
+            role,
+            TraceEventKind::SessionMeta {
+                git_sha: String::new(),
+                os: "macos".to_owned(),
+                codec: "hevc".to_owned(),
+                source: "synthetic".to_owned(),
+                width: 1920,
+                height: 1080,
+                target_fps: 60,
+                path_kind: "direct_lan".to_owned(),
+                hybrid_pq: false,
+                protocol: "seat-v2".to_owned(),
+                sndbuf_bytes: 0,
+                rcvbuf_bytes: 0,
+                handshake_ms: 10.0,
+                time_to_first_frame_ms: 20.0,
+            },
+        )
     }
 
     #[test]
@@ -3498,7 +3601,10 @@ mod tests {
         let plain = analyze_traces(&host, &viewer);
         assert_eq!(plain.bulk_transfer, None);
         let json = serde_json::to_value(&plain).expect("json");
-        assert!(json.get("bulk_transfer").is_none(), "non-bulk scorecards stay unchanged");
+        assert!(
+            json.get("bulk_transfer").is_none(),
+            "non-bulk scorecards stay unchanged"
+        );
 
         host.push(
             bulk_meta_event(TraceRole::Host)
@@ -3552,7 +3658,10 @@ mod tests {
 
     #[test]
     fn scorecard_gate_profiles_accept_passing_metrics_and_flag_regressions() {
-        assert_eq!(GateProfile::parse("loopback-120"), Ok(GateProfile::Loopback120));
+        assert_eq!(
+            GateProfile::parse("loopback-120"),
+            Ok(GateProfile::Loopback120)
+        );
         assert_eq!(GateProfile::parse("wan-120"), Ok(GateProfile::Wan120));
         assert_eq!(GateProfile::parse("wan-60"), Ok(GateProfile::Wan60));
         assert!(GateProfile::parse("unknown").is_err());
@@ -3619,7 +3728,11 @@ mod tests {
         idle_only.domain_audit.viewer_presented_frames = 0;
         idle_only.domain_audit.host_idle_keepalives = 60;
         idle_only.active_delivered_fps = None;
-        for profile in [GateProfile::Loopback120, GateProfile::Wan120, GateProfile::Wan60] {
+        for profile in [
+            GateProfile::Loopback120,
+            GateProfile::Wan120,
+            GateProfile::Wan60,
+        ] {
             let idle_reasons = profile.evaluate(&idle_only);
             assert!(
                 idle_reasons.iter().any(|r| r.contains("idle-only")),

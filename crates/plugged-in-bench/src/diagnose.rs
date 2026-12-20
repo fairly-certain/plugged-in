@@ -125,34 +125,32 @@ async fn run_diagnosed_case(
                     let len = bytes.len();
                     if (INPUT_EVENT_WIRE_LEN..=INPUT_EVENT_WIRE_LEN * 4).contains(&len)
                         && len % INPUT_EVENT_WIRE_LEN == 0
-                        && let Some(primary) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
-                            {
-                                let mut st = stats.lock().await;
-                                if opt_v4 && len > INPUT_EVENT_WIRE_LEN {
-                                    for chunk in bytes[INPUT_EVENT_WIRE_LEN..]
-                                        .as_chunks::<INPUT_EVENT_WIRE_LEN>().0.iter()
-                                        .rev()
+                        && let Some(primary) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN])
+                    {
+                        {
+                            let mut st = stats.lock().await;
+                            if opt_v4 && len > INPUT_EVENT_WIRE_LEN {
+                                for chunk in bytes[INPUT_EVENT_WIRE_LEN..]
+                                    .as_chunks::<INPUT_EVENT_WIRE_LEN>()
+                                    .0
+                                    .iter()
+                                    .rev()
+                                {
+                                    if let Some(prev) = InputEvent::decode(chunk)
+                                        && st.seen.mark_seen(prev.seq)
                                     {
-                                        if let Some(prev) = InputEvent::decode(chunk)
-                                            && st.seen.mark_seen(prev.seq) {
-                                                st.recovered_hits += 1;
-                                            }
+                                        st.recovered_hits += 1;
                                     }
                                 }
-                                if st.seen.mark_seen(primary.seq) {
-                                    st.direct_hits += 1;
-                                }
                             }
-                            let reply = InputEvent::new(
-                                primary.seq,
-                                primary.ts_us,
-                                InputKind::Pong,
-                                0,
-                                0,
-                                0,
-                            );
-                            let _ = session.send_input_datagram(&reply);
+                            if st.seen.mark_seen(primary.seq) {
+                                st.direct_hits += 1;
+                            }
                         }
+                        let reply =
+                            InputEvent::new(primary.seq, primary.ts_us, InputKind::Pong, 0, 0, 0);
+                        let _ = session.send_input_datagram(&reply);
+                    }
                 }
             });
         }
@@ -373,7 +371,12 @@ async fn run_diagnosed_case(
             };
             let next_mbps = if opt_v4 {
                 let st = video_sess_stats.stats();
-                abr_v4.on_tick(Instant::now(), &batch, silence_ms, st.path.congestion_events)
+                abr_v4.on_tick(
+                    Instant::now(),
+                    &batch,
+                    silence_ms,
+                    st.path.congestion_events,
+                )
             } else {
                 if batch.is_empty() && seq <= 15 {
                     continue;
@@ -439,8 +442,15 @@ async fn run_diagnosed_case(
     }
 }
 
-pub async fn run_diagnose_suite() -> (DiagnoseResult, DiagnoseResult, DiagnoseResult, DiagnoseResult) {
-    println!("=== plugged-in Drop-Decomposition, Shared-Channel Contention & Hill-Climb A/B (v4) ===\n");
+pub async fn run_diagnose_suite() -> (
+    DiagnoseResult,
+    DiagnoseResult,
+    DiagnoseResult,
+    DiagnoseResult,
+) {
+    println!(
+        "=== plugged-in Drop-Decomposition, Shared-Channel Contention & Hill-Climb A/B (v4) ===\n"
+    );
 
     let probe_in = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
     let probe_vid = QuicPeer::bind_with_traffic_class(
@@ -459,20 +469,84 @@ pub async fn run_diagnose_suite() -> (DiagnoseResult, DiagnoseResult, DiagnoseRe
     probe_in.close();
     probe_vid.close();
 
-    let _ = run_diagnosed_case("lte_4g        | BASE (32B + ABRv1)", LinkCondition::LTE_4G, false, 0.0, false, 5).await;
-    let lte_opt = run_diagnosed_case("lte_4g        | OPTv4(4xStr+ABRv4)", LinkCondition::LTE_4G, false, 0.0, true, 5).await;
+    let _ = run_diagnosed_case(
+        "lte_4g        | BASE (32B + ABRv1)",
+        LinkCondition::LTE_4G,
+        false,
+        0.0,
+        false,
+        5,
+    )
+    .await;
+    let lte_opt = run_diagnosed_case(
+        "lte_4g        | OPTv4(4xStr+ABRv4)",
+        LinkCondition::LTE_4G,
+        false,
+        0.0,
+        true,
+        5,
+    )
+    .await;
 
     // Measure both sides of the comparison over sustained contention. A
     // five-second sample can end during the first ABR recovery cycle.
     const WIFI_SECS: u64 = 15;
-    let _ = run_diagnosed_case("wifi+15M_bg   | BASE (32B + ABRv1)", LinkCondition::CAFE_WIFI, false, 15.0, false, WIFI_SECS).await;
-    let wifi_opt = run_diagnosed_case("wifi+15M_bg   | OPTv4(4xStr+ABRv4)", LinkCondition::CAFE_WIFI, false, 15.0, true, WIFI_SECS).await;
+    let _ = run_diagnosed_case(
+        "wifi+15M_bg   | BASE (32B + ABRv1)",
+        LinkCondition::CAFE_WIFI,
+        false,
+        15.0,
+        false,
+        WIFI_SECS,
+    )
+    .await;
+    let wifi_opt = run_diagnosed_case(
+        "wifi+15M_bg   | OPTv4(4xStr+ABRv4)",
+        LinkCondition::CAFE_WIFI,
+        false,
+        15.0,
+        true,
+        WIFI_SECS,
+    )
+    .await;
 
-    let _ = run_diagnosed_case("shared_ch_awdl| BASE (32B + ABRv1)", LinkCondition::SHARED_CHANNEL_AWDL, false, 8.0, false, 5).await;
-    let chan_opt = run_diagnosed_case("shared_ch_awdl| OPTv4(4xStr+ABRv4)", LinkCondition::SHARED_CHANNEL_AWDL, false, 8.0, true, 5).await;
+    let _ = run_diagnosed_case(
+        "shared_ch_awdl| BASE (32B + ABRv1)",
+        LinkCondition::SHARED_CHANNEL_AWDL,
+        false,
+        8.0,
+        false,
+        5,
+    )
+    .await;
+    let chan_opt = run_diagnosed_case(
+        "shared_ch_awdl| OPTv4(4xStr+ABRv4)",
+        LinkCondition::SHARED_CHANNEL_AWDL,
+        false,
+        8.0,
+        true,
+        5,
+    )
+    .await;
 
-    let _ = run_diagnosed_case("elevator      | BASE (32B + ABRv1)", LinkCondition::MOBILE_5G, true, 0.0, false, 5).await;
-    let elev_opt = run_diagnosed_case("elevator      | OPTv4(4xStr+ABRv4)", LinkCondition::MOBILE_5G, true, 0.0, true, 5).await;
+    let _ = run_diagnosed_case(
+        "elevator      | BASE (32B + ABRv1)",
+        LinkCondition::MOBILE_5G,
+        true,
+        0.0,
+        false,
+        5,
+    )
+    .await;
+    let elev_opt = run_diagnosed_case(
+        "elevator      | OPTv4(4xStr+ABRv4)",
+        LinkCondition::MOBILE_5G,
+        true,
+        0.0,
+        true,
+        5,
+    )
+    .await;
 
     (lte_opt, wifi_opt, chan_opt, elev_opt)
 }

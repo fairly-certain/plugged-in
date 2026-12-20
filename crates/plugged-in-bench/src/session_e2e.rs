@@ -3498,8 +3498,8 @@ fn run_host_role(cfg: &SessionE2eConfig) -> Result<i32, String> {
         return run_host_role_pinned(cfg);
     }
     let dummy_listen = alloc_loopback_port_pair()?;
-    let mut session_cfg =
-        SessionConfig::new(dummy_listen).with_receiver_video_capability(cfg.pinned_video_capability());
+    let mut session_cfg = SessionConfig::new(dummy_listen)
+        .with_receiver_video_capability(cfg.pinned_video_capability());
     session_cfg.initial_host_source = cfg.source;
     session_cfg.use_noop_injector = cfg.source == HostSourceMode::Synthetic;
     if cfg.source == HostSourceMode::Synthetic

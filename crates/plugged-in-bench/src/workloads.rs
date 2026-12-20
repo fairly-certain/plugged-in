@@ -73,12 +73,13 @@ async fn bench_clipboard_storm_mode(split: bool) -> (f64, f64, f64) {
             tokio::spawn(async move {
                 while let Ok(bytes) = s_dgram.recv_raw_datagram().await {
                     if bytes.len() == INPUT_EVENT_WIRE_LEN
-                        && let Some(ev) = InputEvent::decode(&bytes) {
-                            let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
-                            if s_dgram.send_input_datagram(&reply).is_err() {
-                                break;
-                            }
+                        && let Some(ev) = InputEvent::decode(&bytes)
+                    {
+                        let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
+                        if s_dgram.send_input_datagram(&reply).is_err() {
+                            break;
                         }
+                    }
                 }
             });
             tokio::spawn(async move {
@@ -135,9 +136,10 @@ async fn bench_clipboard_storm_mode(split: bool) -> (f64, f64, f64) {
         let _ = input_sess.send_input_datagram(&ping);
         if let Ok(Ok(pong)) =
             tokio::time::timeout(Duration::from_millis(100), input_sess.recv_input_datagram()).await
-            && pong.seq == seq {
-                rtts_us.push((origin.elapsed().as_micros() as u64).saturating_sub(pong.ts_us));
-            }
+            && pong.seq == seq
+        {
+            rtts_us.push((origin.elapsed().as_micros() as u64).saturating_sub(pong.ts_us));
+        }
     }
 
     let mbps = bulk_task.await.unwrap_or(0.0);
@@ -170,12 +172,12 @@ fn bench_mouse_coalesce() -> (f64, (i32, i32)) {
     let mut seq = 0u64;
 
     let flush_mouse = |dx: &mut i32,
-                           dy: &mut i32,
-                           s_acc: &mut MouseAccumulator,
-                           r_acc: &mut MouseAccumulator,
-                           rx_tot: &mut (i32, i32),
-                           pkts: &mut u64,
-                           seq: &mut u64| {
+                       dy: &mut i32,
+                       s_acc: &mut MouseAccumulator,
+                       r_acc: &mut MouseAccumulator,
+                       rx_tot: &mut (i32, i32),
+                       pkts: &mut u64,
+                       seq: &mut u64| {
         if *dx != 0 || *dy != 0 {
             *seq += 1;
             let (ax, ay) = s_acc.push_delta(*dx, *dy);
@@ -252,10 +254,11 @@ async fn bench_idle_vrr() -> (f64, f64) {
         if let Ok(Some(session)) = server.accept().await {
             while let Ok(bytes) = session.recv_raw_datagram().await {
                 if bytes.len() == INPUT_EVENT_WIRE_LEN
-                    && let Some(ev) = InputEvent::decode(&bytes) {
-                        let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
-                        let _ = session.send_input_datagram(&reply);
-                    }
+                    && let Some(ev) = InputEvent::decode(&bytes)
+                {
+                    let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
+                    let _ = session.send_input_datagram(&reply);
+                }
             }
         }
     });
@@ -332,10 +335,13 @@ async fn bench_roam_recovery() -> f64 {
     };
     let proxy = spawn_udp_netem(srv_addr, lan_cond).await;
     let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
-    let sess = tokio::time::timeout(Duration::from_secs(2), client.connect(proxy.listen_addr, PathKind::DirectLan))
-        .await
-        .expect("roam connect timed out")
-        .unwrap();
+    let sess = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.connect(proxy.listen_addr, PathKind::DirectLan),
+    )
+    .await
+    .expect("roam connect timed out")
+    .unwrap();
 
     // Verify healthy pre-blackhole (probe up to 5 times in case the very first 1-RTT
     // datagram overtakes the client's Finished packet under netem jitter).
@@ -390,19 +396,21 @@ async fn bench_phone_hybrid() -> f64 {
     let srv = tokio::spawn(async move {
         if let Ok(Some(session)) = server.accept().await {
             let s_dgram = session.clone();
-            tokio::spawn(async move {
-                while s_dgram.recv_raw_datagram().await.is_ok() {}
-            });
+            tokio::spawn(async move { while s_dgram.recv_raw_datagram().await.is_ok() {} });
             if let Ok(mut ctrl) = session.accept_control_channel().await
-                && let Ok(msg) = ctrl.recv().await {
-                    let _ = ctrl.send(&msg).await;
-                }
+                && let Ok(msg) = ctrl.recv().await
+            {
+                let _ = ctrl.send(&msg).await;
+            }
         }
     });
 
     let proxy = spawn_udp_netem(srv_addr, LinkCondition::LTE_4G).await;
     let phone = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
-    let sess = phone.connect(proxy.listen_addr, PathKind::Tailscale).await.unwrap();
+    let sess = phone
+        .connect(proxy.listen_addr, PathKind::Tailscale)
+        .await
+        .unwrap();
     let mut ctrl = sess.open_control_channel().await.unwrap();
 
     // Stream 120Hz phone touch deltas in background while executing high-priority auth RPC.
@@ -718,7 +726,15 @@ fn bench_two_lane_packing_oracle() -> PackingOracleReport {
     for i in 0..500u64 {
         let seq = 3 + i;
         let ts = 6_000 + i * 4_000;
-        let ev = InputEvent::new_in_epoch(seq, ts, 1, InputKind::MouseAbs, 0, 10_000 + (i as i32 * 50), 32_768);
+        let ev = InputEvent::new_in_epoch(
+            seq,
+            ts,
+            1,
+            InputKind::MouseAbs,
+            0,
+            10_000 + (i as i32 * 50),
+            32_768,
+        );
         let n = packer.pack(ev, ts, &mut out);
         total_bytes += (n * INPUT_EVENT_WIRE_LEN) as u64;
         if n == 1 {
@@ -796,7 +812,10 @@ pub async fn run_all_workloads() -> WorkloadResults {
     println!(
         "[4] 500ms Sleep/Roam Blackhole + rebind() Recovery: {roam_rebind_ms:.2}ms (budget < 60ms)"
     );
-    assert!(roam_rebind_ms < 60.0, "FAIL: roam recovery exceeded 60ms budget!");
+    assert!(
+        roam_rebind_ms < 60.0,
+        "FAIL: roam recovery exceeded 60ms budget!"
+    );
 
     let phone_auth_rtt_ms = bench_phone_hybrid().await;
     println!(

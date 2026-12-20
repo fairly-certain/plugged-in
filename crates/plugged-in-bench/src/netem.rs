@@ -192,7 +192,11 @@ impl NetemHandle {
 }
 
 pub async fn spawn_udp_netem(upstream: SocketAddr, initial: LinkCondition) -> NetemHandle {
-    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind netem front"));
+    let front = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind netem front"),
+    );
     let listen_addr = front.local_addr().unwrap();
 
     let condition = Arc::new(Mutex::new(initial));
@@ -247,9 +251,9 @@ pub async fn spawn_udp_netem(upstream: SocketAddr, initial: LinkCondition) -> Ne
                             .map_or(Duration::ZERO, |wake_at| {
                                 wake_at.saturating_duration_since(now_r)
                             });
-                        let prop = Duration::from_micros(
-                            (cond.one_way_ms * 1000.0) as u64 + jitter_us,
-                        ) + hold_delay;
+                        let prop =
+                            Duration::from_micros((cond.one_way_ms * 1000.0) as u64 + jitter_us)
+                                + hold_delay;
                         let pkt = rbuf[..rn].to_vec();
                         let dst = front_r.clone();
                         tokio::spawn(async move {
@@ -302,10 +306,11 @@ pub async fn spawn_udp_netem(upstream: SocketAddr, initial: LinkCondition) -> Ne
                 let tx_us = ((n as f64 * 8.0) / cond.bandwidth_mbps).max(1.0);
                 let start = next_free_tx.max(now);
                 let queued = start.saturating_duration_since(now);
-                let max_queue = cond.periodic_hold_spec().map_or(
-                    Duration::from_millis(120),
-                    |(_, hold)| hold + Duration::from_millis(120),
-                );
+                let max_queue = cond
+                    .periodic_hold_spec()
+                    .map_or(Duration::from_millis(120), |(_, hold)| {
+                        hold + Duration::from_millis(120)
+                    });
                 if queued > max_queue {
                     drop_bw_c2s.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -446,7 +451,10 @@ mod tests {
             }
             let sent_at = Instant::now();
             send_times_tx.push(sent_at);
-            let _ = send_sock.send(&seq.to_le_bytes()).await.expect("send probe");
+            let _ = send_sock
+                .send(&seq.to_le_bytes())
+                .await
+                .expect("send probe");
             // Drain any replies ready so far.
             let mut buf = [0u8; 16];
             while let Ok(Ok(n)) =

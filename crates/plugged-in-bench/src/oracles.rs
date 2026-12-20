@@ -75,7 +75,8 @@ impl ReactiveFrameStamp {
     #[must_use]
     pub fn to_pixels(self, width: u32, height: u32) -> (u32, u32) {
         let (xn, yn) = self.to_norm();
-        let px = ((xn * width.saturating_sub(1) as f32).round() as u32).min(width.saturating_sub(1));
+        let px =
+            ((xn * width.saturating_sub(1) as f32).round() as u32).min(width.saturating_sub(1));
         let py =
             ((yn * height.saturating_sub(1) as f32).round() as u32).min(height.saturating_sub(1));
         (px, py)
@@ -381,11 +382,7 @@ impl MouseReactiveTestCard {
 /// calibrates an adaptive luma threshold from the preamble/trailer cells, and verifies
 /// both calibration markers and the CRC-8 checksum.
 #[must_use]
-pub fn decode_reactive_header(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-) -> Option<ReactiveFrameStamp> {
+pub fn decode_reactive_header(rgba: &[u8], width: u32, height: u32) -> Option<ReactiveFrameStamp> {
     let bits = sample_strip_bits(rgba, width, height, REACTIVE_STRIP_Y)?;
 
     let mut cursor_x_q16 = 0u16;
@@ -639,8 +636,7 @@ pub fn compare_golden_pair(
 
 /// Top-left Y origin of the 64-bit unique-stimulus strip (directly below the reactive header
 /// strip, sharing its X origin, 8×8 cell geometry and calibration preamble/trailer).
-pub const UNIQUE_STIMULUS_STRIP_Y: u32 =
-    REACTIVE_STRIP_Y + REACTIVE_ROWS * REACTIVE_BLOCK_PX + 8;
+pub const UNIQUE_STIMULUS_STRIP_Y: u32 = REACTIVE_STRIP_Y + REACTIVE_ROWS * REACTIVE_BLOCK_PX + 8;
 
 /// CRC-8 init for the unique-stimulus strip (distinct from the reactive header's `0xA5`).
 const UNIQUE_STRIP_CRC_INIT: u8 = 0x5A;
@@ -806,7 +802,13 @@ const DIGITS_3X5: [[u8; 5]; 10] = [
     [0b111, 0b101, 0b111, 0b001, 0b111],
 ];
 
-fn fill_rect(rgba: &mut [u8], width: u32, height: u32, rect: (u32, u32, u32, u32), rgb: (u8, u8, u8)) {
+fn fill_rect(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: (u32, u32, u32, u32),
+    rgb: (u8, u8, u8),
+) {
     let (x0, y0, x1, y1) = rect;
     for y in y0..y1.min(height) {
         for x in x0..x1.min(width) {
@@ -831,7 +833,11 @@ fn draw_hover_zone_grid(rgba: &mut [u8], width: u32, height: u32, highlight: Opt
         }
         let lit = highlight == Some(zone);
         fill_rect(rgba, width, height, (x0, y0, x1, y1), (210, 214, 224));
-        let body = if lit { HOVER_HIGHLIGHT_RGB } else { (34, 38, 50) };
+        let body = if lit {
+            HOVER_HIGHLIGHT_RGB
+        } else {
+            (34, 38, 50)
+        };
         fill_rect(rgba, width, height, (x0 + 2, y0 + 2, x1 - 2, y1 - 2), body);
 
         let ink = if lit { (12, 12, 12) } else { (248, 248, 248) };
@@ -851,7 +857,13 @@ fn draw_hover_zone_grid(rgba: &mut [u8], width: u32, height: u32, highlight: Opt
                     }
                     let px0 = gx + col * scale;
                     let py0 = gy + row as u32 * scale;
-                    fill_rect(rgba, width, height, (px0, py0, px0 + scale, py0 + scale), ink);
+                    fill_rect(
+                        rgba,
+                        width,
+                        height,
+                        (px0, py0, px0 + scale, py0 + scale),
+                        ink,
+                    );
                 }
             }
             gx += glyph_w + scale;
@@ -1155,7 +1167,12 @@ impl HoverOracle {
         let mut samples: Vec<f64> = self
             .stimuli
             .iter()
-            .map(|s| matched_dt.get(&s.stimulus_id).copied().unwrap_or(timeout_ms))
+            .map(|s| {
+                matched_dt
+                    .get(&s.stimulus_id)
+                    .copied()
+                    .unwrap_or(timeout_ms)
+            })
             .collect();
         samples.sort_by(f64::total_cmp);
         let pct = |q: f64| -> f64 {
@@ -1593,7 +1610,8 @@ pub fn probe_local_thermal_state() -> String {
             .filter_map(|e| std::fs::read_to_string(e.path().join("temp")).ok())
             .filter_map(|s| s.trim().parse::<i64>().ok())
             .max();
-        max.map_or("nominal", classify_linux_thermal_millic).to_owned()
+        max.map_or("nominal", classify_linux_thermal_millic)
+            .to_owned()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -2357,7 +2375,12 @@ mod tests {
         }
         for id in 1..=n {
             if !missed.contains(&id) {
-                oracle.record_observation(obs(id, id * 150 + 20, Some((id % 16) as u16), id as u32));
+                oracle.record_observation(obs(
+                    id,
+                    id * 150 + 20,
+                    Some((id % 16) as u16),
+                    id as u32,
+                ));
             }
         }
         oracle.evaluate()
@@ -2400,7 +2423,8 @@ mod tests {
         // Superseded stimulus: frames jump 4 -> 6, so 5 is a miss and never matches frame 6.
         let mut skip = HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS);
         for id in 1..=6 {
-            skip.record_stimulus(stim(id, id * 100, id as u16)).expect("stim");
+            skip.record_stimulus(stim(id, id * 100, id as u16))
+                .expect("stim");
         }
         for id in [1u64, 2, 3, 4, 6] {
             skip.record_observation(obs(id, id * 100 + 15, None, id as u32));
@@ -2409,7 +2433,11 @@ mod tests {
         assert_eq!((skip.matched, skip.misses, skip.wrong_matches), (5, 1, 0));
 
         // No stimuli never vacuously passes.
-        assert!(!HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS).evaluate().passes_gate);
+        assert!(
+            !HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS)
+                .evaluate()
+                .passes_gate
+        );
     }
 
     #[test]
@@ -2433,7 +2461,10 @@ mod tests {
         }
         ghost.record_observation(obs(999, 5_000, None, 21));
         let ghost = ghost.evaluate();
-        assert_eq!((ghost.matched, ghost.misses, ghost.wrong_matches), (20, 0, 1));
+        assert_eq!(
+            (ghost.matched, ghost.misses, ghost.wrong_matches),
+            (20, 0, 1)
+        );
         assert!(!ghost.p95_censored_by_misses);
         assert!(!ghost.passes_gate, "any wrong match must fail the gate");
 
@@ -2451,12 +2482,21 @@ mod tests {
     fn hover_unique_ids_reject_stale_duplicate_and_out_of_order_frames() {
         // (c)
         let mut oracle = HoverOracle::new(DEFAULT_HOVER_TIMEOUT_MS);
-        assert!(oracle.record_stimulus(stim(0, 0, 0)).is_err(), "id 0 rejected");
+        assert!(
+            oracle.record_stimulus(stim(0, 0, 0)).is_err(),
+            "id 0 rejected"
+        );
         oracle.record_stimulus(stim(1, 100, 1)).expect("stim");
         oracle.record_stimulus(stim(2, 250, 2)).expect("stim");
         oracle.record_stimulus(stim(3, 400, 3)).expect("stim");
-        assert!(oracle.record_stimulus(stim(3, 550, 4)).is_err(), "duplicate id rejected");
-        assert!(oracle.record_stimulus(stim(2, 550, 4)).is_err(), "decreasing id rejected");
+        assert!(
+            oracle.record_stimulus(stim(3, 550, 4)).is_err(),
+            "duplicate id rejected"
+        );
+        assert!(
+            oracle.record_stimulus(stim(2, 550, 4)).is_err(),
+            "decreasing id rejected"
+        );
 
         // Frame showing stimulus 2 displayed before stimulus 2 was sent: impossible causality.
         oracle.record_observation(obs(2, 240, None, 1));
@@ -2467,7 +2507,11 @@ mod tests {
         let r = oracle.evaluate();
         assert_eq!(r.stale_rejections, 3);
         assert_eq!(r.wrong_matches, 0);
-        assert_eq!((r.matched, r.misses), (2, 1), "stale frames never match stimulus 2");
+        assert_eq!(
+            (r.matched, r.misses),
+            (2, 1),
+            "stale frames never match stimulus 2"
+        );
         assert!((r.reaction_p50_ms - 30.0).abs() < 1e-9);
         assert!(r.reaction_max_ms >= DEFAULT_HOVER_TIMEOUT_MS);
         assert!(r.p95_censored_by_misses);
@@ -2492,7 +2536,10 @@ mod tests {
             for b in (a + 1)..HOVER_ZONE_COUNT {
                 let (ax0, ay0, ax1, ay1) = hover_zone_rect_px(a, 640, 360);
                 let (bx0, by0, bx1, by1) = hover_zone_rect_px(b, 640, 360);
-                assert!(ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0, "{a} vs {b}");
+                assert!(
+                    ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0,
+                    "{a} vs {b}"
+                );
             }
         }
     }
@@ -2590,7 +2637,10 @@ mod tests {
         assert_eq!(decode_barcode_rgba(&rgba, 640, 360), Some(321));
         assert_eq!(decode_reactive_header(&rgba, 640, 360), Some(stamp));
         assert!(locate_target_box(&rgba, 640, 360).is_some());
-        assert_eq!(decode_unique_stimulus_strip(&rgba, 640, 360), Some(stimulus));
+        assert_eq!(
+            decode_unique_stimulus_strip(&rgba, 640, 360),
+            Some(stimulus)
+        );
         assert_eq!(locate_highlighted_zone(&rgba, 640, 360), Some(11));
         assert_eq!(
             card.base().render_hover_rgba(321, stamp, stimulus),
@@ -2605,7 +2655,10 @@ mod tests {
                 *c = (*c as i32 + noise).clamp(0, 255) as u8;
             }
         }
-        assert_eq!(decode_unique_stimulus_strip(&rgba, 640, 360), Some(stimulus));
+        assert_eq!(
+            decode_unique_stimulus_strip(&rgba, 640, 360),
+            Some(stimulus)
+        );
         assert_eq!(decode_reactive_header(&rgba, 640, 360), Some(stamp));
         assert_eq!(locate_highlighted_zone(&rgba, 640, 360), Some(11));
 
@@ -2669,14 +2722,21 @@ mod tests {
         let back: EnvState = serde_json::from_value(json).expect("round trip");
         assert_eq!(back, env);
 
-        for mode in [ReadbackMode::FinalFrameOnly, ReadbackMode::PeriodicGolden, ReadbackMode::Off] {
+        for mode in [
+            ReadbackMode::FinalFrameOnly,
+            ReadbackMode::PeriodicGolden,
+            ReadbackMode::Off,
+        ] {
             assert_eq!(ReadbackMode::parse(mode.as_str()), Some(mode));
             assert_eq!(
                 serde_json::to_value(mode).expect("json"),
                 serde_json::Value::String(mode.as_str().to_owned())
             );
         }
-        assert_eq!(ReadbackMode::parse("periodic-golden"), Some(ReadbackMode::PeriodicGolden));
+        assert_eq!(
+            ReadbackMode::parse("periodic-golden"),
+            Some(ReadbackMode::PeriodicGolden)
+        );
         assert_eq!(ReadbackMode::parse("bogus"), None);
 
         let up = "awdl0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tstatus: active\n";
