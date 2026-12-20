@@ -520,11 +520,16 @@ impl MacCursorSampler {
         let mut last_geom = None;
         for attempt in 0..2 {
             let gen_before = DISPLAY_RECONFIG_GEN.load(Ordering::Acquire);
-            // SAFETY: Read-only CoreGraphics query with no arguments.
             let display_id = if attempt == 0 {
-                resolved_id.unwrap_or_else(|| unsafe { CGMainDisplayID() })
+                resolved_id.unwrap_or_else(|| {
+                    // SAFETY: Read-only CoreGraphics query with no arguments.
+                    unsafe { CGMainDisplayID() }
+                })
             } else {
-                target_display_id.unwrap_or_else(|| unsafe { CGMainDisplayID() })
+                target_display_id.unwrap_or_else(|| {
+                    // SAFETY: Read-only CoreGraphics query with no arguments.
+                    unsafe { CGMainDisplayID() }
+                })
             };
             let geom = display_geometry_for_id(Some(display_id))?;
             last_geom = Some(geom);
