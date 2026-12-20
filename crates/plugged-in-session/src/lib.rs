@@ -59,15 +59,20 @@ pub use directory::{
 };
 pub use leg_pair::{LegPair, LegSession, LegTransport};
 pub use pifs_service::{
-    ActiveLazyMountGuard, ClientPifsResult, HostPifsConfig, HostPifsManager, HostPifsManagerConfig,
-    IncomingPifsOutcome, LazyMountState, LazyOfferClosure, LazyOfferHandle,
-    PIFS_DEFAULT_MAX_QUOTA_BYTES, PIFS_DEFAULT_MOUNT_ACK_TIMEOUT, PIFS_DEFAULT_OFFER_TIMEOUT,
+    ActiveLazyMountGuard, ActiveLazyMountSummary, ClientPifsConfig, ClientPifsResult,
+    HostPifsConfig, HostPifsManager, HostPifsManagerConfig, IncomingPifsEvent, IncomingPifsOutcome,
+    LazyMountState, LazyOfferClosure, LazyOfferHandle, PIFS_DEFAULT_BURST_BYTES,
+    PIFS_DEFAULT_MAX_BYTES_PER_SEC, PIFS_DEFAULT_MAX_QUOTA_BYTES, PIFS_DEFAULT_MOUNT_ACK_TIMEOUT,
+    PIFS_DEFAULT_OFFER_TIMEOUT, PIFS_DEFAULT_PACED_CHUNK_BYTES, PIFS_DEFAULT_PROGRESS_INTERVAL,
     PIFS_DEFAULT_RPC_TIMEOUT, PIFS_MAX_ACTIVE_LAZY_MOUNTS, PIFS_MAX_CONCURRENT_TRANSFERS,
-    PIFS_MAX_RECURSION_DEPTH, PifsError, PifsOfferCatalog, PifsPolicy, PifsRemoteLazyFs,
-    StagedFile, StagedFileDrop, ViewerFileDropOutcome, ViewerFileDropRequest,
-    handle_incoming_pifs_channel, handle_incoming_pifs_channel_with_timeout,
-    receive_file_offer_eager, run_host_pifs_acceptor, send_file_offer, send_file_offer_eager,
-    send_file_offer_on_channel, serve_lazy_catalog, top_level_staged_paths,
+    PIFS_MAX_RECURSION_DEPTH, PifsDirection, PifsError, PifsOfferCatalog, PifsPacingConfig,
+    PifsPolicy, PifsReceiverConfig, PifsReceiverManager, PifsReceiverManagerConfig,
+    PifsRemoteLazyFs, PifsTransferProgress, PinnedHostPifsSender, StagedFile, StagedFileDrop,
+    ViewerFileDropOutcome, ViewerFileDropRequest, handle_incoming_pifs_channel,
+    handle_incoming_pifs_channel_with_timeout, next_pifs_transfer_id, receive_file_offer_eager,
+    run_host_pifs_acceptor, run_viewer_pifs_acceptor, send_file_offer, send_file_offer_eager,
+    send_file_offer_on_channel, send_file_offer_with_config, serve_lazy_catalog,
+    top_level_staged_paths,
 };
 pub use pinned::{
     PINNED_BULK_WORKLOAD_MIME, PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE,

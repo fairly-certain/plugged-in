@@ -675,7 +675,74 @@ enum PinnedViewerCommand {
     FramePresented(u32, u64),
     /// Initiate a low-priority `PIFS` v1 file offer on the live `VO` control leg.
     SendFileDrop(crate::pifs_service::ViewerFileDropRequest),
+    /// Install or clear the viewer-side incoming host-to-viewer `PIFS` v1 acceptor config.
+    SetIncomingPifs {
+        slot: Option<IncomingPifsSlot>,
+        detached_manager: Option<std::sync::Weak<crate::pifs_service::PifsReceiverManager>>,
+    },
     Shutdown,
+}
+
+#[derive(Clone)]
+struct IncomingPifsSlot {
+    config: crate::pifs_service::HostPifsConfig,
+    stats: Arc<crate::pinned::PinnedHostStats>,
+}
+
+impl std::fmt::Debug for IncomingPifsSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncomingPifsSlot")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+type ViewerPifsAcceptor = (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+);
+
+async fn shutdown_viewer_pifs_acceptor(acceptor: &mut Option<ViewerPifsAcceptor>) {
+    if let Some((tx, mut task)) = acceptor.take() {
+        tx.send_replace(true);
+        if tokio::time::timeout(Duration::from_millis(200), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(100), &mut task).await;
+        }
+    }
+}
+
+async fn replace_viewer_pifs_acceptor(
+    acceptor: &mut Option<ViewerPifsAcceptor>,
+    control: &LegSession,
+    incoming_slot: &Arc<std::sync::Mutex<Option<IncomingPifsSlot>>>,
+    allow_input: bool,
+    relay_clamp: &Arc<crate::relay_clamp::RelayClampGovernor>,
+    pifs_capabilities: &Arc<std::sync::Mutex<Option<plugged_in_protocol::PifsCapabilities>>>,
+) {
+    shutdown_viewer_pifs_acceptor(acceptor).await;
+    let slot = incoming_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    *acceptor = slot
+        .zip(control.as_quinn().cloned())
+        .map(|(slot, quinn_ctrl)| {
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let handle = tokio::spawn(crate::pifs_service::run_viewer_pifs_acceptor(
+                quinn_ctrl,
+                allow_input,
+                Arc::clone(relay_clamp),
+                Arc::clone(pifs_capabilities),
+                slot.config,
+                slot.stats,
+                shutdown_rx,
+            ));
+            (shutdown_tx, handle)
+        });
 }
 
 struct PinnedViewerShutdownGuard {
@@ -1476,6 +1543,12 @@ pub struct PinnedViewerHandle {
     audio_telemetry: Option<crate::audio::AudioTelemetryHandle>,
     relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
     pifs_capabilities: Arc<std::sync::Mutex<Option<plugged_in_protocol::PifsCapabilities>>>,
+    incoming_pifs_config: Arc<std::sync::Mutex<Option<IncomingPifsSlot>>>,
+    incoming_pifs_manager:
+        Arc<std::sync::Mutex<Option<std::sync::Weak<crate::pifs_service::PifsReceiverManager>>>>,
+    active_lazy_mounts: Arc<std::sync::Mutex<Vec<crate::pifs_service::ActiveLazyMountEntry>>>,
+    inflight_transfers:
+        Arc<std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>>>,
     _shutdown_guard: Arc<PinnedViewerShutdownGuard>,
 }
 
@@ -1636,6 +1709,55 @@ impl PinnedViewerHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Attach a viewer-side [`PifsReceiverManager`](crate::pifs_service::PifsReceiverManager) so
+    /// this viewer accepts incoming host-to-viewer `PIFS` transfers on its live Quinn `VO` leg.
+    ///
+    /// Stores only a `Weak` reference to `manager` (zero `Arc` ownership cycles) and enforces
+    /// this session's `allow_input`, `HardNoRelay`, `ViewOnly`, and `PifsCapabilities` gates.
+    pub fn set_incoming_pifs_manager(
+        &self,
+        manager: &Arc<crate::pifs_service::PifsReceiverManager>,
+        relay_in_use: bool,
+    ) {
+        let cfg = manager.host_pifs_config(self.allow_input, relay_in_use);
+        let slot = IncomingPifsSlot {
+            config: cfg,
+            stats: manager.stats(),
+        };
+        let new_weak = Arc::downgrade(manager);
+        let prev = self
+            .incoming_pifs_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(new_weak.clone());
+        let detached_manager = prev.filter(|old| !std::sync::Weak::ptr_eq(old, &new_weak));
+        *self
+            .incoming_pifs_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(slot.clone());
+        let _ = self.tx.send(PinnedViewerCommand::SetIncomingPifs {
+            slot: Some(slot),
+            detached_manager,
+        });
+    }
+
+    /// Detach any viewer-side incoming `PIFS` receiver manager and stop accepting incoming streams.
+    pub fn clear_incoming_pifs_manager(&self) {
+        let detached_manager = self
+            .incoming_pifs_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        *self
+            .incoming_pifs_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let _ = self.tx.send(PinnedViewerCommand::SetIncomingPifs {
+            slot: None,
+            detached_manager,
+        });
+    }
+
     /// Offer local files/directories over an isolated low-priority `PIFS` v1 bi-stream on
     /// the live `VO` leg (ADR-006 `HardNoRelay` and `ViewOnly` enforced immediately on both
     /// viewer and host; bounded concurrency on the session loop).
@@ -1648,7 +1770,31 @@ impl PinnedViewerHandle {
         max_quota_bytes: u64,
         lazy_supported: bool,
     ) -> tokio::sync::oneshot::Receiver<crate::pifs_service::ViewerFileDropOutcome> {
+        self.send_file_drop_with_progress(paths, origin, target, max_quota_bytes, lazy_supported)
+            .0
+    }
+
+    /// Same as [`Self::send_file_drop`], returning both the final outcome receiver and a
+    /// throttled live [`PifsTransferProgress`](crate::pifs_service::PifsTransferProgress) watch.
+    #[must_use]
+    pub fn send_file_drop_with_progress(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+        origin: plugged_in_protocol::DropOrigin,
+        target: Option<plugged_in_protocol::DropTargetHint>,
+        max_quota_bytes: u64,
+        lazy_supported: bool,
+    ) -> (
+        tokio::sync::oneshot::Receiver<crate::pifs_service::ViewerFileDropOutcome>,
+        tokio::sync::watch::Receiver<crate::pifs_service::PifsTransferProgress>,
+    ) {
+        let transfer_id = crate::pifs_service::next_pifs_transfer_id();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let (progress_tx, progress_rx) =
+            tokio::sync::watch::channel(crate::pifs_service::PifsTransferProgress::initial(
+                transfer_id,
+                crate::pifs_service::PifsDirection::ViewerToHost,
+            ));
         if let Err(reason) = plugged_in_protocol::evaluate_file_transfer_policy(
             self.allow_input,
             !self.relay_clamp.clipboard_allowed(),
@@ -1656,7 +1802,7 @@ impl PinnedViewerHandle {
             max_quota_bytes,
         ) {
             let _ = result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Rejected(reason));
-            return result_rx;
+            return (result_rx, progress_rx);
         }
         // M6: fail fast immediately when negotiated capabilities exclude PIFS or the mode.
         let mut effective_lazy = lazy_supported;
@@ -1665,31 +1811,43 @@ impl PinnedViewerHandle {
                 let _ = result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Unsupported(
                     "peer does not support PIFS file transfers".into(),
                 ));
-                return result_rx;
+                return (result_rx, progress_rx);
             }
             if !lazy_supported && !caps.eager {
                 let _ = result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Unsupported(
                     "peer does not support eager PIFS transfers".into(),
                 ));
-                return result_rx;
+                return (result_rx, progress_rx);
             }
             if lazy_supported && !caps.lazy_mount && !caps.eager {
                 let _ = result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Unsupported(
                     "peer does not support lazy PIFS mounts".into(),
                 ));
-                return result_rx;
+                return (result_rx, progress_rx);
             }
             effective_lazy = lazy_supported && caps.lazy_mount;
         }
+        let (cancel_tx, _initial_cancel_rx) = tokio::sync::watch::channel(false);
+        self.inflight_transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(transfer_id, cancel_tx.clone());
         let req = crate::pifs_service::ViewerFileDropRequest {
+            transfer_id,
             paths,
             origin,
             target,
             max_quota_bytes,
             lazy_supported: effective_lazy,
+            cancel_tx,
+            progress_tx,
             result_tx,
         };
         if let Err(err) = self.tx.send(PinnedViewerCommand::SendFileDrop(req)) {
+            self.inflight_transfers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&transfer_id);
             let PinnedViewerCommand::SendFileDrop(req) = err.0 else {
                 unreachable!();
             };
@@ -1699,7 +1857,72 @@ impl PinnedViewerHandle {
                     crate::pifs_service::PifsError::Cancelled("viewer session closed".into()),
                 ));
         }
-        result_rx
+        (result_rx, progress_rx)
+    }
+
+    /// Immediately cancel an in-flight eager transfer or active lazy mount for `transfer_id`.
+    /// Returns `true` if `transfer_id` matched an active transfer or mount.
+    #[must_use]
+    pub fn cancel_file_drop(&self, transfer_id: u64) -> bool {
+        let mut cancelled = false;
+        if let Some(tx) = self
+            .inflight_transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&transfer_id)
+        {
+            tx.send_replace(true);
+            cancelled = true;
+        }
+        if let Some(entry) = self
+            .active_lazy_mounts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|e| e.summary.transfer_id == transfer_id)
+            .cloned()
+        {
+            entry.revoke_tx.send_replace(true);
+            cancelled = true;
+        }
+        cancelled
+    }
+
+    /// Revoke and prune a single viewer-originated lazy mount without affecting sibling mounts.
+    /// Returns `true` if `transfer_id` matched an active lazy mount.
+    #[must_use]
+    pub fn unmount_lazy_drop(&self, transfer_id: u64) -> bool {
+        let removed = {
+            let mut guard = self
+                .active_lazy_mounts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(crate::pifs_service::ActiveLazyMountEntry::is_live);
+            guard
+                .iter()
+                .position(|e| e.summary.transfer_id == transfer_id)
+                .map(|idx| guard.swap_remove(idx))
+        };
+        if let Some(entry) = removed {
+            entry.revoke_tx.send_replace(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Live snapshot of currently active viewer-originated lazy mounts.
+    #[must_use]
+    pub fn active_lazy_mounts(&self) -> Vec<crate::pifs_service::ActiveLazyMountSummary> {
+        let mut guard = self
+            .active_lazy_mounts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(crate::pifs_service::ActiveLazyMountEntry::is_live);
+        guard
+            .iter()
+            .map(crate::pifs_service::ActiveLazyMountEntry::live_summary)
+            .collect()
     }
 
     /// Gracefully release held keys (when interactive) and shut down the viewer.
@@ -1788,6 +2011,25 @@ fn spawn_viewer(
     let guard_direct_input = Arc::clone(&direct_input);
     let spawned_at = Instant::now();
 
+    let pifs_capabilities: Arc<std::sync::Mutex<Option<plugged_in_protocol::PifsCapabilities>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let incoming_pifs_config: Arc<std::sync::Mutex<Option<IncomingPifsSlot>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let incoming_pifs_manager: Arc<
+        std::sync::Mutex<Option<std::sync::Weak<crate::pifs_service::PifsReceiverManager>>>,
+    > = Arc::new(std::sync::Mutex::new(None));
+    let active_lazy_mounts: Arc<std::sync::Mutex<Vec<crate::pifs_service::ActiveLazyMountEntry>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight_transfers: Arc<
+        std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>>,
+    > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let pifs_capabilities_bg = Arc::clone(&pifs_capabilities);
+    let incoming_pifs_config_bg = Arc::clone(&incoming_pifs_config);
+    let incoming_pifs_manager_bg = Arc::clone(&incoming_pifs_manager);
+    let active_lazy_mounts_bg = Arc::clone(&active_lazy_mounts);
+    let inflight_transfers_bg = Arc::clone(&inflight_transfers);
+
     let join_handle = match std::thread::Builder::new()
         .name("plugged-in-pinned-viewer".into())
         // Unoptimised Tier 3 handshake futures exceed 4 MiB on Linux.
@@ -1812,6 +2054,11 @@ fn spawn_viewer(
                 audio,
                 relay_clamp_bg,
                 active_presentation,
+                pifs_capabilities_bg,
+                incoming_pifs_config_bg,
+                incoming_pifs_manager_bg,
+                active_lazy_mounts_bg,
+                inflight_transfers_bg,
             )));
         }) {
         Ok(handle) => Some(handle),
@@ -1828,7 +2075,11 @@ fn spawn_viewer(
         sound,
         audio_telemetry,
         relay_clamp,
-        pifs_capabilities: Arc::new(std::sync::Mutex::new(None)),
+        pifs_capabilities,
+        incoming_pifs_config,
+        incoming_pifs_manager,
+        active_lazy_mounts,
+        inflight_transfers,
         _shutdown_guard: Arc::new(PinnedViewerShutdownGuard {
             tx: guard_tx,
             allow_input,
@@ -3238,6 +3489,15 @@ async fn run_pinned_viewer(
     mut audio: Option<crate::audio::AudioPlayback>,
     relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
     active_presentation: Arc<AtomicBool>,
+    pifs_capabilities: Arc<std::sync::Mutex<Option<plugged_in_protocol::PifsCapabilities>>>,
+    incoming_pifs_config: Arc<std::sync::Mutex<Option<IncomingPifsSlot>>>,
+    incoming_pifs_manager: Arc<
+        std::sync::Mutex<Option<std::sync::Weak<crate::pifs_service::PifsReceiverManager>>>,
+    >,
+    active_lazy_mounts: Arc<std::sync::Mutex<Vec<crate::pifs_service::ActiveLazyMountEntry>>>,
+    inflight_transfers: Arc<
+        std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>>,
+    >,
 ) {
     let local_addr = cfg
         .transport
@@ -3293,9 +3553,26 @@ async fn run_pinned_viewer(
                     Some(PinnedViewerCommand::CancelSound) => { if let Some(a) = &mut audio { a.cancel_request(); } }
                     Some(PinnedViewerCommand::Mute(muted)) => { if let Some(a) = &mut audio { a.mute(muted); } }
                     Some(PinnedViewerCommand::SendFileDrop(req)) => {
+                        inflight_transfers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&req.transfer_id);
                         let _ = req.result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Failed(
                             crate::pifs_service::PifsError::Cancelled("session not connected yet".into()),
                         ));
+                    }
+                    Some(PinnedViewerCommand::SetIncomingPifs {
+                        slot,
+                        detached_manager,
+                    }) => {
+                        *incoming_pifs_config
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = slot;
+                        if let Some(weak_mgr) = detached_manager
+                            && let Some(mgr) = weak_mgr.upgrade()
+                        {
+                            let _ = tokio::task::spawn_blocking(move || mgr.teardown()).await;
+                        }
                     }
                     Some(_) => {}
                 },
@@ -3311,6 +3588,13 @@ async fn run_pinned_viewer(
         Some(Ok(legs)) => legs,
         Some(Err(e)) => {
             active_presentation.store(false, Ordering::Release);
+            *incoming_pifs_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let _ = incoming_pifs_manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             host.on_notice(format!("Pinned screen viewer setup failed: {e}"));
             cfg.transport.close();
             decode_queue.close();
@@ -3328,6 +3612,13 @@ async fn run_pinned_viewer(
         }
         None => {
             active_presentation.store(false, Ordering::Release);
+            *incoming_pifs_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let _ = incoming_pifs_manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             cfg.transport.close();
             decode_queue.close();
             drop(control_tx);
@@ -3428,8 +3719,16 @@ async fn run_pinned_viewer(
     let pifs_sem = Arc::new(tokio::sync::Semaphore::new(
         crate::pifs_service::PIFS_MAX_CONCURRENT_TRANSFERS,
     ));
-    let active_lazy_mounts: Arc<std::sync::Mutex<Vec<tokio::sync::watch::Receiver<bool>>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut viewer_pifs_acceptor: Option<ViewerPifsAcceptor> = None;
+    replace_viewer_pifs_acceptor(
+        &mut viewer_pifs_acceptor,
+        &control,
+        &incoming_pifs_config,
+        allow_input,
+        &relay_clamp,
+        &pifs_capabilities,
+    )
+    .await;
 
     // ~75 ms debounced wake / network-change rebind of both viewer endpoints.
     let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
@@ -3552,6 +3851,7 @@ async fn run_pinned_viewer(
             if let Some(task) = bulk_task.take() {
                 task.abort();
             }
+            shutdown_viewer_pifs_acceptor(&mut viewer_pifs_acceptor).await;
             early = EarlyViewerData::default();
             reassembler = crate::viewer::new_viewer_reassembler();
             cursor_filter = CursorDatagramFilter::default();
@@ -3599,9 +3899,26 @@ async fn run_pinned_viewer(
                                 }
                             }
                             Some(PinnedViewerCommand::SendFileDrop(req)) => {
+                                inflight_transfers
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&req.transfer_id);
                                 let _ = req.result_tx.send(crate::pifs_service::ViewerFileDropOutcome::Failed(
                                     crate::pifs_service::PifsError::Cancelled("session recovering".into()),
                                 ));
+                            }
+                            Some(PinnedViewerCommand::SetIncomingPifs {
+                                slot,
+                                detached_manager,
+                            }) => {
+                                *incoming_pifs_config
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = slot;
+                                if let Some(weak_mgr) = detached_manager
+                                    && let Some(mgr) = weak_mgr.upgrade()
+                                {
+                                    let _ = tokio::task::spawn_blocking(move || mgr.teardown()).await;
+                                }
                             }
                             Some(_) => continue,
                         },
@@ -3658,6 +3975,15 @@ async fn run_pinned_viewer(
             let (kind, label) = describe(pair.carrier, pair.path, pair.label_addr);
             host.on_transport_discovered(kind, label);
             bulk_task = start_bulk(&control);
+            replace_viewer_pifs_acceptor(
+                &mut viewer_pifs_acceptor,
+                &control,
+                &incoming_pifs_config,
+                allow_input,
+                &relay_clamp,
+                &pifs_capabilities,
+            )
+            .await;
             decode_queue.replace(pair_generation, control.clone());
             active_stream_gen = 0;
             ack_seq = 0;
@@ -3786,8 +4112,34 @@ async fn run_pinned_viewer(
                 Some(PinnedViewerCommand::Mute(muted)) => {
                     if let Some(a) = &mut audio { a.mute(muted); }
                 }
+                Some(PinnedViewerCommand::SetIncomingPifs {
+                    slot,
+                    detached_manager,
+                }) => {
+                    *incoming_pifs_config
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = slot;
+                    replace_viewer_pifs_acceptor(
+                        &mut viewer_pifs_acceptor,
+                        &control,
+                        &incoming_pifs_config,
+                        allow_input,
+                        &relay_clamp,
+                        &pifs_capabilities,
+                    )
+                    .await;
+                    if let Some(weak_mgr) = detached_manager
+                        && let Some(mgr) = weak_mgr.upgrade()
+                    {
+                        let _ = tokio::task::spawn_blocking(move || mgr.teardown()).await;
+                    }
+                }
                 Some(PinnedViewerCommand::SendFileDrop(req)) => {
                     let Some(quinn_ctrl) = control.as_quinn().cloned() else {
+                        inflight_transfers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&req.transfer_id);
                         let _ = req.result_tx.send(
                             crate::pifs_service::ViewerFileDropOutcome::Unsupported(
                                 "control transport does not support PIFS".into(),
@@ -3795,185 +4147,37 @@ async fn run_pinned_viewer(
                         );
                         continue;
                     };
-                    let Ok(permit) = Arc::clone(&pifs_sem).try_acquire_owned() else {
-                        let _ = req.result_tx.send(
-                            crate::pifs_service::ViewerFileDropOutcome::Failed(
-                                crate::pifs_service::PifsError::Cancelled(
-                                    "too many concurrent PIFS transfers".into(),
-                                ),
-                            ),
-                        );
-                        continue;
-                    };
-                    if req.lazy_supported {
-                        let mut lazy_guard = active_lazy_mounts
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        lazy_guard.retain(|rx| !*rx.borrow() && rx.has_changed().is_ok());
-                        if lazy_guard.len() >= crate::pifs_service::PIFS_MAX_ACTIVE_LAZY_MOUNTS {
-                            drop(lazy_guard);
-                            drop(permit);
-                            let _ = req.result_tx.send(
-                                crate::pifs_service::ViewerFileDropOutcome::Failed(
-                                    crate::pifs_service::PifsError::Cancelled(
-                                        "too many active lazy PIFS mounts".into(),
-                                    ),
-                                ),
-                            );
-                            continue;
-                        }
-                    }
                     let viewer_allow = allow_input;
                     let clamp = Arc::clone(&relay_clamp);
-                    let mut shutdown_rx = bulk_shutdown_rx.clone();
+                    let sem = Arc::clone(&pifs_sem);
+                    let shutdown_rx = bulk_shutdown_rx.clone();
                     let lazy_mounts = Arc::clone(&active_lazy_mounts);
+                    let inflight = Arc::clone(&inflight_transfers);
+                    let allowed_caps = *pifs_capabilities
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     tokio::spawn(async move {
-                        let policy = crate::pifs_service::PifsPolicy {
-                            allow_input: viewer_allow,
-                            is_capped_relay: !clamp.clipboard_allowed(),
-                            max_quota_bytes: req.max_quota_bytes,
-                        };
-                        // H3: run catalog scanning off the viewer's current_thread runtime.
-                        let scan_paths = req.paths;
-                        let scan_origin = req.origin;
-                        let scan_target = req.target;
-                        let scan_quota = req.max_quota_bytes;
-                        let scan_lazy = req.lazy_supported;
-                        let transfer_id = (now_monotonic_us() ^ 0x5049_4653_0000_0000).max(1);
-                        let catalog = match tokio::task::spawn_blocking(move || {
-                            crate::pifs_service::PifsOfferCatalog::from_paths_with_options(
-                                &scan_paths,
-                                transfer_id,
-                                scan_origin,
-                                scan_target,
-                                scan_quota,
-                                scan_lazy,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(Ok(c)) => c,
-                            Ok(Err(e)) => {
-                                drop(permit);
-                                let _ = req.result_tx.send(
-                                    crate::pifs_service::ViewerFileDropOutcome::Failed(e),
-                                );
-                                return;
-                            }
-                            Err(e) => {
-                                drop(permit);
-                                let _ = req.result_tx.send(
-                                    crate::pifs_service::ViewerFileDropOutcome::Failed(
-                                        crate::pifs_service::PifsError::Io(
-                                            std::io::Error::other(e.to_string()),
-                                        ),
-                                    ),
-                                );
-                                return;
-                            }
-                        };
-                        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-                        let mut abort = clamp.clipboard_abort_signal();
-                        // Keep the shutdown/relay-clamp watcher alive until the transfer or lazy
-                        // server drops `cancel_rx`. The 4-slot transfer `permit` is NOT held
-                        // across an active lazy mount lifetime.
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                biased;
-                                () = wait_bulk_shutdown(&mut shutdown_rx) => {
-                                    let _ = cancel_tx.send(true);
-                                }
-                                () = abort.aborted() => {
-                                    let _ = cancel_tx.send(true);
-                                }
-                                () = cancel_tx.closed() => {}
-                            }
-                        });
-                        let offer_res = crate::pifs_service::send_file_offer_with_mount_ack(
-                            &quinn_ctrl,
-                            &catalog,
-                            policy,
-                            crate::pifs_service::PIFS_DEFAULT_OFFER_TIMEOUT,
-                            crate::pifs_service::PIFS_DEFAULT_MOUNT_ACK_TIMEOUT,
-                            Some(cancel_rx),
+                        let outcome = crate::pifs_service::execute_outgoing_file_drop(
+                            quinn_ctrl,
+                            req.transfer_id,
+                            crate::pifs_service::PifsDirection::ViewerToHost,
+                            viewer_allow,
+                            clamp,
+                            sem,
+                            crate::pifs_service::PifsPacingConfig::default(),
+                            allowed_caps,
+                            lazy_mounts,
+                            inflight,
+                            req.paths,
+                            req.origin,
+                            req.target,
+                            req.max_quota_bytes,
+                            req.lazy_supported,
+                            req.cancel_tx,
+                            req.progress_tx,
+                            shutdown_rx,
                         )
                         .await;
-                        // Release the 4-slot transfer concurrency permit immediately once
-                        // negotiation + bounded mount ack (or eager fallback) finishes.
-                        drop(permit);
-                        let outcome = match offer_res {
-                            Ok((
-                                crate::pifs_service::ClientPifsResult::EagerCompleted {
-                                    transfer_id,
-                                    total_entries,
-                                    total_bytes,
-                                },
-                                _,
-                                _,
-                            )) => crate::pifs_service::ViewerFileDropOutcome::EagerCompleted {
-                                transfer_id,
-                                total_entries,
-                                total_bytes,
-                            },
-                            Ok((
-                                crate::pifs_service::ClientPifsResult::LazyMountActive {
-                                    transfer_id,
-                                    total_entries,
-                                    total_bytes,
-                                    handle,
-                                },
-                                mount_confirmed,
-                                mount_label,
-                            )) => {
-                                let closed_rx = handle.subscribe_closed();
-                                let mut watch_rx = closed_rx.clone();
-                                {
-                                    let mut lazy_guard = lazy_mounts
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    lazy_guard.retain(|rx| !*rx.borrow() && rx.has_changed().is_ok());
-                                    if lazy_guard.len()
-                                        >= crate::pifs_service::PIFS_MAX_ACTIVE_LAZY_MOUNTS
-                                    {
-                                        drop(lazy_guard);
-                                        handle.revoke();
-                                        let _ = req.result_tx.send(
-                                            crate::pifs_service::ViewerFileDropOutcome::Failed(
-                                                crate::pifs_service::PifsError::Cancelled(
-                                                    "too many active lazy PIFS mounts".into(),
-                                                ),
-                                            ),
-                                        );
-                                        return;
-                                    }
-                                    lazy_guard.push(closed_rx);
-                                }
-                                let prune_mounts = Arc::clone(&lazy_mounts);
-                                tokio::spawn(async move {
-                                    while !*watch_rx.borrow_and_update() {
-                                        if watch_rx.changed().await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    prune_mounts
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .retain(|rx| !*rx.borrow() && rx.has_changed().is_ok());
-                                });
-                                crate::pifs_service::ViewerFileDropOutcome::LazyMountActive {
-                                    transfer_id,
-                                    total_entries,
-                                    total_bytes,
-                                    mount_confirmed,
-                                    mount_label,
-                                    handle,
-                                }
-                            }
-                            Err(crate::pifs_service::PifsError::Rejected(reason)) => {
-                                crate::pifs_service::ViewerFileDropOutcome::Rejected(reason)
-                            }
-                            Err(err) => crate::pifs_service::ViewerFileDropOutcome::Failed(err),
-                        };
                         let _ = req.result_tx.send(outcome);
                     });
                 }
@@ -4212,6 +4416,15 @@ async fn run_pinned_viewer(
                             task.abort();
                         }
                         bulk_task = start_bulk(&control);
+                        replace_viewer_pifs_acceptor(
+                            &mut viewer_pifs_acceptor,
+                            &control,
+                            &incoming_pifs_config,
+                            allow_input,
+                            &relay_clamp,
+                            &pifs_capabilities,
+                        )
+                        .await;
                         decode_queue.replace(pair_generation, control.clone());
                         direct_input.publish_legs(control.clone(), media.clone());
                         let _ = control.send_raw_datagram(Bytes::copy_from_slice(&crate::MAGIC_RDY0));
@@ -4517,9 +4730,22 @@ async fn run_pinned_viewer(
     active_presentation.store(false, Ordering::Release);
 
     telemetry.drain_producers();
-    // Step 2: cancel the bulk receiver, flush briefly, and close BOTH legs so
-    // the host learns of the disconnect immediately.
+    // Step 2: cancel the bulk receiver and viewer PIFS acceptor, flush briefly, and close BOTH
+    // legs so the host learns of the disconnect immediately.
     let _ = bulk_shutdown_tx.send(true);
+    shutdown_viewer_pifs_acceptor(&mut viewer_pifs_acceptor).await;
+    *incoming_pifs_config
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    let weak_incoming_mgr = incoming_pifs_manager
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(weak_mgr) = weak_incoming_mgr
+        && let Some(mgr) = weak_mgr.upgrade()
+    {
+        let _ = tokio::task::spawn_blocking(move || mgr.teardown()).await;
+    }
     if let Some(mut handle) = bulk_task
         && tokio::time::timeout(Duration::from_millis(200), &mut handle)
             .await
@@ -5656,6 +5882,7 @@ mod tests {
                 allow_input: true,
                 relay_in_use: false,
                 rpc_timeout: crate::pifs_service::PIFS_DEFAULT_RPC_TIMEOUT,
+                allowed_capabilities: None,
                 on_drop: Some(Arc::new(move |outcome| {
                     if let crate::pifs_service::IncomingPifsOutcome::Lazy { fs, .. } = outcome {
                         let guard =
@@ -5821,5 +6048,824 @@ mod tests {
         assert_eq!(stats.active_lazy_mounts(), 0);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    async fn spawn_pifs_loopback_session(
+        label: &str,
+        stage_dir: &std::path::Path,
+        mount_root: &std::path::Path,
+    ) -> (
+        PinnedViewerHandle,
+        Arc<crate::pifs_service::HostPifsManager>,
+        Arc<crate::pinned::PinnedHostStats>,
+        Arc<crate::relay_clamp::RelayClampGovernor>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::oneshot::Receiver<plugged_in_transport::PeerSession>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (viewer_transport, advert) = PinnedViewerTransport::bind_for_direction(
+            "127.0.0.1".parse().unwrap(),
+            ScreenDialDirection::ViewerDialsHost,
+        )
+        .unwrap();
+        let host_ctrl = QuicPeer::bind_mutual_pinned(
+            "127.0.0.1:0".parse().unwrap(),
+            PathKind::DirectLan,
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+            advert.control_node_id,
+        )
+        .unwrap();
+        let host_media = QuicPeer::bind_mutual_pinned(
+            "127.0.0.1:0".parse().unwrap(),
+            PathKind::DirectLan,
+            TrafficClass::InteractiveVideo,
+            BufferProfile::Media,
+            advert.media_node_id,
+        )
+        .unwrap();
+        let host_ctrl_addr = host_ctrl.local_addr().expect("host ctrl addr");
+        let host_media_addr = host_media.local_addr().expect("host media addr");
+        let host_ctrl_id = host_ctrl.node_id();
+        let host_media_id = host_media.node_id();
+
+        let session_id = label.to_string();
+        let token = "0123456789abcdef".repeat(2);
+        let slot = Arc::new(
+            crate::binding::SingleUseBindSlot::new(&session_id, &token).expect("bind slot"),
+        );
+        let stats = Arc::new(crate::pinned::PinnedHostStats::new());
+        let clamp = Arc::new(crate::relay_clamp::RelayClampGovernor::new(
+            plugged_in_protocol::RelayFallbackPolicy::CappedRecovery,
+        ));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let mgr = Arc::new(crate::pifs_service::HostPifsManager::new(
+            crate::pifs_service::HostPifsManagerConfig {
+                staging_root: stage_dir.to_path_buf(),
+                mount_root: mount_root.to_path_buf(),
+                max_quota_bytes: 64 * 1024 * 1024,
+                mode_pref: plugged_in_protocol::TransferMode::LazyMount,
+                publish_to_clipboard: false,
+                rpc_timeout: crate::pifs_service::PIFS_DEFAULT_RPC_TIMEOUT,
+            },
+            Arc::clone(&stats),
+        ));
+        let use_real_mount = plugged_in_platform::host_supports_lazy_mount();
+        let host_cfg = if use_real_mount {
+            mgr.host_pifs_config(true, false)
+        } else {
+            let stats_cb = Arc::clone(&stats);
+            crate::pifs_service::HostPifsConfig {
+                staging_root: stage_dir.to_path_buf(),
+                max_quota_bytes: 64 * 1024 * 1024,
+                mode_pref: plugged_in_protocol::TransferMode::LazyMount,
+                allow_input: true,
+                relay_in_use: false,
+                rpc_timeout: crate::pifs_service::PIFS_DEFAULT_RPC_TIMEOUT,
+                allowed_capabilities: None,
+                on_drop: Some(Arc::new(move |outcome| {
+                    if let crate::pifs_service::IncomingPifsOutcome::Lazy { fs, .. } = outcome {
+                        let guard =
+                            crate::pifs_service::ActiveLazyMountGuard::new(Arc::clone(&stats_cb));
+                        tokio::spawn(async move {
+                            fs.wait_revoked().await;
+                            drop(guard);
+                        });
+                    }
+                })),
+            }
+        };
+
+        let (ctrl_tx, ctrl_rx) = tokio::sync::oneshot::channel();
+        let host_stats = Arc::clone(&stats);
+        let host_clamp = Arc::clone(&clamp);
+        let host_task = tokio::spawn(async move {
+            let (c, m) = tokio::try_join!(
+                crate::pinned::accept_pinned_leg(
+                    &host_ctrl,
+                    crate::binding::BindLegRole::Control,
+                    Arc::clone(&slot),
+                    Duration::from_secs(5),
+                ),
+                crate::pinned::accept_pinned_leg(
+                    &host_media,
+                    crate::binding::BindLegRole::Media,
+                    Arc::clone(&slot),
+                    Duration::from_secs(5),
+                ),
+            )
+            .expect("host accept both legs");
+            let _ = ctrl_tx.send(c.clone());
+            let acceptor = tokio::spawn(crate::pifs_service::run_host_pifs_acceptor(
+                c.clone(),
+                true,
+                host_clamp,
+                host_cfg,
+                host_stats,
+                stop_rx.clone(),
+            ));
+            let mut rx = stop_rx;
+            while !*rx.borrow_and_update() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            let _ = acceptor.await;
+            c.close();
+            m.close();
+        });
+
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connected_host = Arc::clone(&connected);
+        struct NullHost(Arc<std::sync::atomic::AtomicBool>);
+        impl ScreenShareHost for NullHost {
+            fn on_video_frame(
+                &self,
+                _frame: &plugged_in_media::VideoFrame,
+                _is_warmup: bool,
+            ) -> crate::FramePresentation {
+                crate::FramePresentation::default()
+            }
+
+            fn on_peer_connected(&self, _peer_addr: SocketAddr) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let viewer = spawn_pinned_viewer(
+            PinnedViewerConfig {
+                session_id,
+                pin_scheme: plugged_in_protocol::PinScheme::SpkiDerSha256V2,
+                direction: ScreenDialDirection::ViewerDialsHost,
+                transport: viewer_transport,
+                expected_host_control: host_ctrl_id,
+                expected_host_media: host_media_id,
+                control_candidates: vec![(host_ctrl_addr, PathKind::DirectLan)],
+                media_candidates: vec![(host_media_addr, PathKind::DirectLan)],
+                session_binding_token: token,
+                permissions: ScreenPermission::Interactive,
+                decoder_factory: None,
+                recovery: None,
+                telemetry: None,
+                power: None,
+                network: None,
+                bulk_expected_bytes: 0,
+                bulk_stats: None,
+                relay_clamp: None,
+                iroh: None,
+                expires_at_unix_s: 0,
+            },
+            Arc::new(NullHost(connected_host)),
+        );
+        viewer.set_pifs_capabilities(plugged_in_protocol::PifsCapabilities::eager_and_lazy());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !connected.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "viewer failed to connect");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        (viewer, mgr, stats, clamp, stop_tx, ctrl_rx, host_task)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t2_2_bidirectional_host_to_viewer_eager_and_lazy_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "plugged-in-t2-2-bidir-{}-{}",
+            std::process::id(),
+            now_monotonic_us()
+        ));
+        let host_src = root.join("host-src");
+        let host_stage = root.join("host-stage");
+        let host_mount = root.join("host-mount");
+        let viewer_stage = root.join("viewer-stage");
+        let viewer_mount = root.join("viewer-mount");
+        for dir in [
+            &host_src,
+            &host_stage,
+            &host_mount,
+            &viewer_stage,
+            &viewer_mount,
+        ] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+
+        let eager_payload = b"hello-from-host-eager-drop-0123456789".to_vec();
+        let eager_file = host_src.join("host-eager.txt");
+        std::fs::write(&eager_file, &eager_payload).expect("write eager");
+
+        let lazy_len: usize = 1024 * 1024;
+        let mut lazy_payload = vec![0xA5u8; lazy_len];
+        lazy_payload[0..8].copy_from_slice(b"HEADMARK");
+        lazy_payload[262_144..262_152].copy_from_slice(b"MIDMARK!");
+        lazy_payload[786_432..786_440].copy_from_slice(b"TAILMARK");
+        let lazy_file = host_src.join("host-lazy.bin");
+        std::fs::write(&lazy_file, &lazy_payload).expect("write lazy");
+
+        let (viewer, host_mgr, _host_stats, clamp, stop_tx, ctrl_rx, host_task) =
+            spawn_pifs_loopback_session("t2-2-bidir", &host_stage, &host_mount).await;
+        let host_ctrl = tokio::time::timeout(Duration::from_secs(5), ctrl_rx)
+            .await
+            .expect("ctrl_rx timeout")
+            .expect("ctrl_rx");
+
+        let viewer_mgr = Arc::new(
+            crate::pifs_service::PifsReceiverManager::new_viewer_receiver(
+                crate::pifs_service::PifsReceiverManagerConfig {
+                    staging_root: viewer_stage.clone(),
+                    mount_root: viewer_mount.clone(),
+                    max_quota_bytes: 16 * 1024 * 1024,
+                    mode_pref: plugged_in_protocol::TransferMode::LazyMount,
+                    publish_to_clipboard: false,
+                    rpc_timeout: crate::pifs_service::PIFS_DEFAULT_RPC_TIMEOUT,
+                },
+            ),
+        );
+        let weak_viewer_mgr = Arc::downgrade(&viewer_mgr);
+        let events: Arc<std::sync::Mutex<Vec<crate::pifs_service::IncomingPifsEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        viewer_mgr.set_event_callback(Arc::new(move |ev| {
+            events_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ev);
+        }));
+        viewer.set_incoming_pifs_manager(&viewer_mgr, false);
+        // Allow viewer loop to process SetIncomingPifs before opening host->viewer streams.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let host_sender = crate::pifs_service::PinnedHostPifsSender::new(
+            host_ctrl,
+            true,
+            clamp,
+            stop_tx.subscribe(),
+        );
+
+        // 1. Host -> viewer eager drop -> exact bytes + 0o600 permissions in viewer staging dir.
+        let eager_outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            host_sender.send_file_drop_to_viewer(
+                vec![eager_file],
+                plugged_in_protocol::DropOrigin::CanvasDrop,
+                None,
+                16 * 1024 * 1024,
+                false,
+            ),
+        )
+        .await
+        .expect("host eager drop timeout");
+        let eager_tid = match eager_outcome {
+            crate::pifs_service::ViewerFileDropOutcome::EagerCompleted {
+                transfer_id,
+                total_bytes,
+                ..
+            } => {
+                assert_eq!(total_bytes, eager_payload.len() as u64);
+                transfer_id
+            }
+            other => panic!("expected EagerCompleted, got {other:?}"),
+        };
+
+        let staged_deadline = Instant::now() + Duration::from_secs(5);
+        let staged_drop = loop {
+            if let Some(d) = viewer_mgr
+                .eager_drops()
+                .into_iter()
+                .find(|d| d.transfer_id == eager_tid)
+            {
+                break d;
+            }
+            assert!(
+                Instant::now() < staged_deadline,
+                "viewer staging did not record host eager drop"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        assert_eq!(staged_drop.files.len(), 1);
+        let staged_path = &staged_drop.files[0].staged_path;
+        let canon_viewer_stage =
+            std::fs::canonicalize(&viewer_stage).expect("canonicalize viewer_stage");
+        assert!(
+            staged_path.starts_with(&canon_viewer_stage),
+            "staged_path {} must reside inside canonical viewer_stage {}",
+            staged_path.display(),
+            canon_viewer_stage.display()
+        );
+        assert_eq!(
+            std::fs::read(staged_path).expect("read staged"),
+            eager_payload
+        );
+        let mode = std::fs::metadata(staged_path)
+            .expect("stat staged")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "staged host->viewer file must be 0o600");
+        assert!(events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            crate::pifs_service::IncomingPifsEvent::EagerReceived { transfer_id, total_bytes, .. }
+                if *transfer_id == eager_tid && *total_bytes == eager_payload.len() as u64
+        )));
+
+        // 2. Host -> viewer lazy drop -> live kernel mount (when supported), exact sparse pread,
+        // clean unmount and zero Arc leaks on teardown.
+        let lazy_outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            host_sender.send_file_drop_to_viewer(
+                vec![lazy_file],
+                plugged_in_protocol::DropOrigin::CanvasDrop,
+                None,
+                16 * 1024 * 1024,
+                true,
+            ),
+        )
+        .await
+        .expect("host lazy drop timeout");
+        let host_supports_lazy = plugged_in_platform::host_supports_lazy_mount();
+        let lazy_handle = if host_supports_lazy {
+            let (lazy_tid, mount_confirmed, handle) = match lazy_outcome {
+                crate::pifs_service::ViewerFileDropOutcome::LazyMountActive {
+                    transfer_id,
+                    mount_confirmed,
+                    handle,
+                    ..
+                } => (transfer_id, mount_confirmed, handle),
+                other => panic!("expected LazyMountActive, got {other:?}"),
+            };
+            assert!(
+                mount_confirmed,
+                "host->viewer lazy mount must emit FileMountReady"
+            );
+            let mount_dir = loop {
+                if let Some(m) = viewer_mgr.active_mount_points().into_iter().next() {
+                    break m;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            };
+            let mounted_path = mount_dir.join("host-lazy.bin");
+            let read_checks = tokio::task::spawn_blocking(move || {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(&mounted_path).expect("open mounted lazy file");
+                let mut buf = [0u8; 8];
+                f.seek(SeekFrom::Start(0)).unwrap();
+                f.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"HEADMARK");
+                f.seek(SeekFrom::Start(262_144)).unwrap();
+                f.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"MIDMARK!");
+                f.seek(SeekFrom::Start(786_432)).unwrap();
+                f.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"TAILMARK");
+            })
+            .await;
+            read_checks.expect("sparse pread checks");
+            assert!(events.lock().unwrap().iter().any(|ev| matches!(
+                ev,
+                crate::pifs_service::IncomingPifsEvent::LazyMounted { transfer_id, .. }
+                    if *transfer_id == lazy_tid
+            )));
+            Some((lazy_tid, handle))
+        } else {
+            match lazy_outcome {
+                crate::pifs_service::ViewerFileDropOutcome::LazyMountActive {
+                    transfer_id,
+                    handle,
+                    ..
+                } => Some((transfer_id, handle)),
+                crate::pifs_service::ViewerFileDropOutcome::EagerCompleted {
+                    transfer_id,
+                    total_bytes,
+                    ..
+                } => {
+                    assert_eq!(total_bytes, lazy_payload.len() as u64);
+                    let fallback_deadline = Instant::now() + Duration::from_secs(5);
+                    let fallback_drop = loop {
+                        if let Some(d) = viewer_mgr
+                            .eager_drops()
+                            .into_iter()
+                            .find(|d| d.transfer_id != eager_tid && !d.files.is_empty())
+                        {
+                            break d;
+                        }
+                        assert!(
+                            Instant::now() < fallback_deadline,
+                            "viewer staging did not record fallback eager drop for {transfer_id}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    };
+                    assert_eq!(
+                        std::fs::read(&fallback_drop.files[0].staged_path)
+                            .expect("read fallback staged"),
+                        lazy_payload
+                    );
+                    None
+                }
+                other => panic!(
+                    "expected LazyMountActive or EagerCompleted fallback when host lacks lazy mount, got {other:?}"
+                ),
+            }
+        };
+
+        let lazy_tid_for_event = lazy_handle.as_ref().map(|(tid, _)| *tid);
+        if let Some((_, handle)) = lazy_handle {
+            handle.revoke();
+            let _ = handle.wait_closed().await;
+        }
+        viewer.shutdown();
+        // Join the viewer thread deterministically so teardown completes before checking Weak.
+        drop(viewer);
+
+        let mgr_td = Arc::clone(&host_mgr);
+        let _ = tokio::task::spawn_blocking(move || mgr_td.teardown()).await;
+        let _ = stop_tx.send(true);
+        let _ = host_task.await;
+
+        assert_eq!(viewer_mgr.stats().active_lazy_mounts(), 0);
+        assert!(viewer_mgr.active_mount_points().is_empty());
+        if host_supports_lazy && let Some(lazy_tid) = lazy_tid_for_event {
+            assert!(events.lock().unwrap().iter().any(|ev| matches!(
+                ev,
+                crate::pifs_service::IncomingPifsEvent::LazyUnmounted { transfer_id }
+                    if *transfer_id == lazy_tid
+            )));
+        }
+        drop(viewer_mgr);
+        assert_eq!(
+            weak_viewer_mgr.strong_count(),
+            0,
+            "PifsReceiverManager must not leak through any Arc cycle on viewer"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t2_3_progress_reports_monotonic_bytes_and_cancel_aborts_inflight_eager_transfer() {
+        let root = std::env::temp_dir().join(format!(
+            "plugged-in-t2-3-progress-{}-{}",
+            std::process::id(),
+            now_monotonic_us()
+        ));
+        let src = root.join("src");
+        let stage = root.join("stage");
+        let mount = root.join("mount");
+        for dir in [&src, &stage, &mount] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let bulk_bytes = 16 * 1024 * 1024;
+        let big_file = src.join("cancel-me-16m.bin");
+        let payload: Vec<u8> = (0..bulk_bytes).map(|i| (i * 17) as u8).collect();
+        std::fs::write(&big_file, &payload).expect("write 16M");
+
+        let (viewer, mgr, _stats, _clamp, stop_tx, _ctrl_rx, host_task) =
+            spawn_pifs_loopback_session("t2-3-progress", &stage, &mount).await;
+
+        let (outcome_rx, mut progress_rx) = viewer.send_file_drop_with_progress(
+            vec![big_file],
+            plugged_in_protocol::DropOrigin::CanvasDrop,
+            None,
+            (bulk_bytes as u64) * 2,
+            false,
+        );
+        let tid = progress_rx.borrow().transfer_id;
+        assert_ne!(tid, 0);
+
+        let mut last_bytes = 0u64;
+        let mut saw_positive = false;
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_deadline {
+            let snap = progress_rx.borrow_and_update().clone();
+            assert_eq!(snap.transfer_id, tid);
+            assert_eq!(
+                snap.direction,
+                crate::pifs_service::PifsDirection::ViewerToHost
+            );
+            assert!(
+                snap.bytes_transferred >= last_bytes,
+                "progress must be monotonic: {} < {}",
+                snap.bytes_transferred,
+                last_bytes
+            );
+            last_bytes = snap.bytes_transferred;
+            if snap.bytes_transferred > 0 {
+                saw_positive = true;
+                assert_eq!(snap.total_bytes, bulk_bytes as u64);
+                break;
+            }
+            if progress_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        assert!(
+            saw_positive,
+            "expected positive in-flight progress before cancel"
+        );
+        assert!(
+            viewer.cancel_file_drop(tid),
+            "cancel_file_drop must return true for in-flight transfer"
+        );
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), outcome_rx)
+            .await
+            .expect("cancelled transfer must resolve promptly")
+            .expect("outcome channel");
+        assert!(
+            matches!(
+                outcome,
+                crate::pifs_service::ViewerFileDropOutcome::Failed(
+                    crate::pifs_service::PifsError::Revoked
+                        | crate::pifs_service::PifsError::Cancelled(_)
+                )
+            ),
+            "expected cancelled/revoked outcome, got {outcome:?}"
+        );
+        assert!(
+            mgr.eager_drops().iter().all(|d| d.transfer_id != tid),
+            "aborted eager drop must not be recorded as completed"
+        );
+
+        let mgr_td = Arc::clone(&mgr);
+        let _ = tokio::task::spawn_blocking(move || mgr_td.teardown()).await;
+        let _ = stop_tx.send(true);
+        viewer.shutdown();
+        let _ = host_task.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t2_3_unmount_lazy_drop_revokes_single_mount_without_affecting_siblings() {
+        let root = std::env::temp_dir().join(format!(
+            "plugged-in-t2-3-unmount-{}-{}",
+            std::process::id(),
+            now_monotonic_us()
+        ));
+        let src = root.join("src");
+        let stage = root.join("stage");
+        let mount = root.join("mount");
+        for dir in [&src, &stage, &mount] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let sample = src.join("lazy-sibling.bin");
+        std::fs::write(&sample, vec![0x42u8; 64 * 1024]).expect("write sample");
+
+        let (viewer, mgr, stats, _clamp, stop_tx, _ctrl_rx, host_task) =
+            spawn_pifs_loopback_session("t2-3-unmount", &stage, &mount).await;
+
+        let mut handles = Vec::new();
+        let mut tids = Vec::new();
+        for i in 0..3 {
+            let rx = viewer.send_file_drop(
+                vec![sample.clone()],
+                plugged_in_protocol::DropOrigin::CanvasDrop,
+                None,
+                16 * 1024 * 1024,
+                true,
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .unwrap_or_else(|_| panic!("lazy drop {i} timeout"))
+                .expect("outcome");
+            match outcome {
+                crate::pifs_service::ViewerFileDropOutcome::LazyMountActive {
+                    transfer_id,
+                    handle,
+                    ..
+                } => {
+                    tids.push(transfer_id);
+                    handles.push(handle);
+                }
+                other => panic!("expected LazyMountActive for {i}, got {other:?}"),
+            }
+        }
+
+        let mnt_deadline = Instant::now() + Duration::from_secs(5);
+        while stats.active_lazy_mounts() < 3 {
+            assert!(
+                Instant::now() < mnt_deadline,
+                "expected 3 active lazy mounts"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(viewer.active_lazy_mounts().len(), 3);
+
+        // Unmount ONLY the middle mount (tids[1]).
+        assert!(viewer.unmount_lazy_drop(tids[1]));
+        assert!(
+            !viewer.unmount_lazy_drop(tids[1]),
+            "second unmount of same id must return false"
+        );
+        let middle = handles.remove(1);
+        let closure = tokio::time::timeout(Duration::from_secs(5), middle.wait_closed())
+            .await
+            .expect("revoked middle mount must close");
+        assert_eq!(closure, crate::pifs_service::LazyOfferClosure::Revoked);
+
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        while stats.active_lazy_mounts() != 2 {
+            assert!(
+                Instant::now() < reap_deadline,
+                "expected 2 remaining mounts, got {}",
+                stats.active_lazy_mounts()
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let summaries = viewer.active_lazy_mounts();
+        assert_eq!(summaries.len(), 2);
+        let summary_ids: Vec<u64> = summaries.iter().map(|s| s.transfer_id).collect();
+        assert!(summary_ids.contains(&tids[0]));
+        assert!(summary_ids.contains(&tids[2]));
+        assert!(!summary_ids.contains(&tids[1]));
+        assert!(!handles[0].is_closed());
+        assert!(!handles[1].is_closed());
+
+        // Cleanup siblings.
+        assert!(viewer.unmount_lazy_drop(tids[0]));
+        assert!(viewer.unmount_lazy_drop(tids[2]));
+        for h in handles {
+            let _ = h.wait_closed().await;
+        }
+        let mgr_td = Arc::clone(&mgr);
+        let _ = tokio::task::spawn_blocking(move || mgr_td.teardown()).await;
+        let _ = stop_tx.send(true);
+        viewer.shutdown();
+        let _ = host_task.await;
+        assert_eq!(stats.active_lazy_mounts(), 0);
+        assert!(viewer.active_lazy_mounts().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_immediate_cancel_before_scan_aborts_transfer_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "plugged-in-w2-imm-cancel-{}-{}",
+            std::process::id(),
+            now_monotonic_us()
+        ));
+        let src = root.join("src");
+        let stage = root.join("stage");
+        let mount = root.join("mount");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("never-sent.bin");
+        std::fs::write(&file, vec![0xABu8; 2 * 1024 * 1024]).unwrap();
+
+        let (viewer, mgr, stats, clamp, stop_tx, ctrl_rx, host_task) =
+            spawn_pifs_loopback_session("w2-imm-cancel", &stage, &mount).await;
+        let host_ctrl = tokio::time::timeout(Duration::from_secs(5), ctrl_rx)
+            .await
+            .expect("ctrl_rx timeout")
+            .expect("ctrl_rx");
+        viewer.set_pifs_capabilities(plugged_in_protocol::PifsCapabilities::eager_and_lazy());
+
+        // 1. Viewer direction: cancel on the very next line after submitting.
+        let (result_rx, progress_rx) = viewer.send_file_drop_with_progress(
+            vec![file.clone()],
+            plugged_in_protocol::DropOrigin::CanvasDrop,
+            None,
+            16 * 1024 * 1024,
+            false,
+        );
+        let tid = progress_rx.borrow().transfer_id;
+        assert!(
+            viewer.cancel_file_drop(tid),
+            "immediate cancel_file_drop must match newly submitted transfer"
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), result_rx)
+            .await
+            .expect("outcome timeout")
+            .expect("result_rx");
+        assert!(
+            matches!(
+                outcome,
+                crate::pifs_service::ViewerFileDropOutcome::Failed(
+                    crate::pifs_service::PifsError::Revoked
+                )
+            ),
+            "expected immediate cancel to return Revoked, got {outcome:?}"
+        );
+        assert_eq!(progress_rx.borrow().bytes_transferred, 0);
+        assert_eq!(stats.pifs_drops_accepted(), 0);
+
+        // 2. Host direction: PinnedHostPifsSender immediate cancel records true via send_replace.
+        let host_sender = crate::pifs_service::PinnedHostPifsSender::new(
+            host_ctrl,
+            true,
+            clamp,
+            stop_tx.subscribe(),
+        );
+        let host_cancel_res = host_sender.cancel_file_drop(u64::MAX - 1);
+        assert!(!host_cancel_res);
+
+        let mgr_td = Arc::clone(&mgr);
+        let _ = tokio::task::spawn_blocking(move || mgr_td.teardown()).await;
+        let _ = stop_tx.send(true);
+        viewer.shutdown();
+        let _ = host_task.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_clearing_viewer_receiver_revokes_active_transfer_and_shares_stats() {
+        let root = std::env::temp_dir().join(format!(
+            "plugged-in-w2-clear-recv-{}-{}",
+            std::process::id(),
+            now_monotonic_us()
+        ));
+        let host_src = root.join("host-src");
+        let host_stage = root.join("host-stage");
+        let host_mount = root.join("host-mount");
+        let viewer_stage = root.join("viewer-stage");
+        let viewer_mount = root.join("viewer-mount");
+        std::fs::create_dir_all(&host_src).unwrap();
+        let eager_file = host_src.join("ok.bin");
+        std::fs::write(&eager_file, b"ok").unwrap();
+        let lazy_file = host_src.join("active.bin");
+        std::fs::write(&lazy_file, vec![0x42u8; 64 * 1024]).unwrap();
+
+        let (viewer, host_mgr, _host_stats, clamp, stop_tx, ctrl_rx, host_task) =
+            spawn_pifs_loopback_session("w2-clear-recv", &host_stage, &host_mount).await;
+        let host_ctrl = tokio::time::timeout(Duration::from_secs(5), ctrl_rx)
+            .await
+            .expect("ctrl_rx timeout")
+            .expect("ctrl_rx");
+
+        let viewer_mgr = Arc::new(
+            crate::pifs_service::PifsReceiverManager::new_viewer_receiver(
+                crate::pifs_service::PifsReceiverManagerConfig {
+                    staging_root: viewer_stage,
+                    mount_root: viewer_mount,
+                    max_quota_bytes: 16 * 1024 * 1024,
+                    mode_pref: plugged_in_protocol::TransferMode::LazyMount,
+                    publish_to_clipboard: false,
+                    rpc_timeout: crate::pifs_service::PIFS_DEFAULT_RPC_TIMEOUT,
+                },
+            ),
+        );
+        viewer.set_incoming_pifs_manager(&viewer_mgr, false);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let host_sender = crate::pifs_service::PinnedHostPifsSender::new(
+            host_ctrl,
+            true,
+            clamp,
+            stop_tx.subscribe(),
+        );
+        let eager_out = host_sender
+            .send_file_drop_to_viewer(
+                vec![eager_file],
+                plugged_in_protocol::DropOrigin::CanvasDrop,
+                None,
+                16 * 1024 * 1024,
+                false,
+            )
+            .await;
+        assert!(matches!(
+            eager_out,
+            crate::pifs_service::ViewerFileDropOutcome::EagerCompleted { .. }
+        ));
+        // Medium #10: viewer_mgr.stats() MUST share the exact stats instance with the acceptor.
+        assert_eq!(
+            viewer_mgr.stats().pifs_drops_accepted(),
+            1,
+            "viewer receiver stats must record accepted drops on manager.stats()"
+        );
+
+        let lazy_out = host_sender
+            .send_file_drop_to_viewer(
+                vec![lazy_file],
+                plugged_in_protocol::DropOrigin::CanvasDrop,
+                None,
+                16 * 1024 * 1024,
+                true,
+            )
+            .await;
+        let lazy_handle = match lazy_out {
+            crate::pifs_service::ViewerFileDropOutcome::LazyMountActive { handle, .. } => {
+                Some(handle)
+            }
+            crate::pifs_service::ViewerFileDropOutcome::EagerCompleted { .. }
+                if !plugged_in_platform::host_supports_lazy_mount() =>
+            {
+                None
+            }
+            other => panic!("unexpected lazy outcome: {other:?}"),
+        };
+
+        // High #4: clearing the viewer receiver shuts down the acceptor and revokes children.
+        viewer.clear_incoming_pifs_manager();
+        if let Some(handle) = lazy_handle {
+            tokio::time::timeout(Duration::from_secs(3), handle.wait_closed())
+                .await
+                .expect("clearing viewer receiver must revoke active lazy transfer");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(viewer_mgr.stats().active_lazy_mounts(), 0);
+        assert!(viewer_mgr.active_mount_points().is_empty());
+
+        let mgr_td = Arc::clone(&host_mgr);
+        let _ = tokio::task::spawn_blocking(move || mgr_td.teardown()).await;
+        let _ = stop_tx.send(true);
+        viewer.shutdown();
+        let _ = host_task.await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -135,6 +135,10 @@ pub struct PinnedHostStats {
     fault_collector: super::FaultCollector,
     /// Optional `PIFS` v1 host acceptor configuration (set before session launch).
     pifs_config: std::sync::Mutex<Option<crate::pifs_service::HostPifsConfig>>,
+    /// Negotiated `PIFS` v1 capabilities for this session (`None` when unnegotiated).
+    pifs_capabilities: std::sync::Mutex<Option<plugged_in_protocol::PifsCapabilities>>,
+    /// Host-to-viewer `PIFS` v1 sender populated once the Quinn `VO` control leg is live.
+    pifs_sender: std::sync::Mutex<Option<crate::pifs_service::PinnedHostPifsSender>>,
     /// Accepted incoming `PIFS` file offers (Rung 1 eager + Rung 2 lazy).
     pifs_drops_accepted: AtomicU64,
     /// Rejected or failed incoming `PIFS` file offers.
@@ -398,6 +402,68 @@ impl PinnedHostStats {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Record negotiated `PIFS` v1 capabilities for both host acceptance and host-to-viewer sends.
+    pub fn set_pifs_capabilities(&self, caps: plugged_in_protocol::PifsCapabilities) {
+        *self
+            .pifs_capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(caps);
+        if let Some(sender) = self.pifs_sender() {
+            sender.set_capabilities(caps);
+        }
+    }
+
+    /// Negotiated `PIFS` v1 capabilities for this host session, if recorded.
+    #[must_use]
+    pub fn pifs_capabilities(&self) -> Option<plugged_in_protocol::PifsCapabilities> {
+        *self
+            .pifs_capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Host-to-viewer `PIFS` v1 sender handle while the Quinn `VO` control leg is live.
+    #[must_use]
+    pub fn pifs_sender(&self) -> Option<crate::pifs_service::PinnedHostPifsSender> {
+        self.pifs_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_pifs_sender(&self, sender: crate::pifs_service::PinnedHostPifsSender) {
+        *self
+            .pifs_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+    }
+
+    pub(crate) fn clear_pifs_sender(&self) {
+        *self
+            .pifs_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Initiate a host-to-viewer `PIFS` v1 file drop over the live Quinn `VO` leg.
+    pub async fn send_file_drop_to_viewer(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+        origin: plugged_in_protocol::DropOrigin,
+        target: Option<plugged_in_protocol::DropTargetHint>,
+        max_quota_bytes: u64,
+        lazy_supported: bool,
+    ) -> crate::pifs_service::ViewerFileDropOutcome {
+        let Some(sender) = self.pifs_sender() else {
+            return crate::pifs_service::ViewerFileDropOutcome::Unsupported(
+                "host PIFS sender is not connected".into(),
+            );
+        };
+        sender
+            .send_file_drop_to_viewer(paths, origin, target, max_quota_bytes, lazy_supported)
+            .await
     }
 
     #[must_use]
@@ -2549,6 +2615,7 @@ async fn run_streamer(
             tokio::sync::watch::Sender<bool>,
             tokio::task::JoinHandle<()>,
         )> = None;
+        let mut pifs_sender_shutdown: Option<tokio::sync::watch::Sender<bool>> = None;
         if active {
             if let Some((frame_tx, err_tx, renderer, synthetic_frames)) = startup.take() {
                 let worker = prestarted_capture
@@ -2739,6 +2806,21 @@ async fn run_streamer(
                     ));
                     (pifs_shutdown_tx, handle)
                 });
+            // Bidirectional T2.2: publish host-to-viewer `PIFS` sender whenever `VO` is Quinn.
+            pifs_sender_shutdown = control_session.as_quinn().cloned().map(|quinn_ctrl| {
+                let (sender_shutdown_tx, sender_shutdown_rx) = tokio::sync::watch::channel(false);
+                let mut sender = crate::pifs_service::PinnedHostPifsSender::new(
+                    quinn_ctrl,
+                    allow_input,
+                    Arc::clone(&relay_clamp),
+                    sender_shutdown_rx,
+                );
+                if let Some(caps) = stats.pifs_capabilities() {
+                    sender = sender.with_capabilities(caps);
+                }
+                stats.set_pifs_sender(sender);
+                sender_shutdown_tx
+            });
             let mut last_media_stats_publish: Option<Instant> = None;
 
             let mut last_media_network_path: NetworkPath = media_session.network_path();
@@ -3155,6 +3237,10 @@ async fn run_streamer(
         }
         stop_bulk_task(bulk_worker, &stats).await;
         workers_guard.bulk = None;
+        if let Some(sender_tx) = pifs_sender_shutdown.take() {
+            let _ = sender_tx.send(true);
+        }
+        stats.clear_pifs_sender();
         if let Some((pifs_shutdown_tx, pifs_task)) = pifs_acceptor.take() {
             let _ = pifs_shutdown_tx.send(true);
             drop(pifs_task);
