@@ -5,10 +5,21 @@
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 CARGO ?= cargo
+# Release/dist builds always unset Ohm's RUSTFLAGS/CARGO_BUILD_BUILD_DIR overrides so Cargo
+# uses stock toolchain and linker settings, even when invoked recursively or from an Ohm shell.
+DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
+# Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
+# pure local development goals. Stock Rust, empty goals, codesign/hooks, and mixed
+# invocations containing any non-dev goal are left untouched.
+OHM_DEV_GOALS := check fmt clippy test
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
+ifneq ($(strip $(MAKECMDGOALS)),)
+ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
 export CARGO_BUILD_BUILD_DIR ?= $(HOME)/.cache/ohm-build-dir
 ifeq ($(UNAME_S)-$(UNAME_M),Linux-x86_64)
 export RUSTFLAGS :=
+endif
+endif
 endif
 endif
 ifeq ($(UNAME_S),Linux)

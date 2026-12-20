@@ -113,7 +113,8 @@ if [[ "$install_deps" == 1 ]]; then
 fi
 
 echo "Building plugged-in-agent (release)..."
-cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p plugged-in-agent --release
+env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+  cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p plugged-in-agent --release
 
 BIN_DIR="$HOME/.local/bin"
 UNIT_DIR="$HOME/.config/systemd/user"

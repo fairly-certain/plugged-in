@@ -49,13 +49,21 @@ if [[ -z "$CODESIGN_IDENTITY" ]]; then
 fi
 
 case "$PROFILE" in
-  release) CARGO_FLAGS=(--release); TARGET_SUBDIR="release" ;;
-  dev|debug) CARGO_FLAGS=(); TARGET_SUBDIR="debug" ;;
+  release)
+    CARGO_FLAGS=(--release)
+    CARGO_ENV=(env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR)
+    TARGET_SUBDIR="release"
+    ;;
+  dev|debug)
+    CARGO_FLAGS=()
+    CARGO_ENV=()
+    TARGET_SUBDIR="debug"
+    ;;
   *) echo "Unsupported profile: $PROFILE" >&2; exit 2 ;;
 esac
 
 echo "Building plugged-in-agent ($PROFILE)..."
-cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p plugged-in-agent "${CARGO_FLAGS[@]}"
+${CARGO_ENV[@]+"${CARGO_ENV[@]}"} cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p plugged-in-agent ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
 
 BIN_PATH="$REPO_DIR/target/$TARGET_SUBDIR/plugged-in-agent"
 if [[ ! -x "$BIN_PATH" ]]; then

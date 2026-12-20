@@ -60,7 +60,8 @@ elif rustup target list --installed | grep -qx "aarch64-apple-ios-sim"; then
 fi
 
 echo "==> [2/3] Building libplugged_in_ffi.a (aarch64-apple-ios, release)..."
-cargo build \
+env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+  cargo build \
   --manifest-path "${REPO_ROOT}/Cargo.toml" \
   --release \
   --target aarch64-apple-ios \
@@ -80,7 +81,8 @@ XCFRAMEWORK_ARGS=(
 
 if [[ "${BUILD_SIM}" -eq 1 ]]; then
   echo "==> [2b/3] Building libplugged_in_ffi.a (aarch64-apple-ios-sim, release)..."
-  cargo build \
+  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+    cargo build \
     --manifest-path "${REPO_ROOT}/Cargo.toml" \
     --release \
     --target aarch64-apple-ios-sim \

@@ -297,13 +297,15 @@ if [[ "${1:-}" == "--fast" ]]; then
   exit 0
 fi
 
+DIST_CARGO_ENV=(env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR)
+
 echo "==> [5/7] Tier-1 + Realistic Workload Regression Suite"
-"${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- suite
+"${DIST_CARGO_ENV[@]}" "${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- suite
 
 echo "==> [6/7] OPTv4 Network Diagnosis Gate"
-"${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- diagnose
+"${DIST_CARGO_ENV[@]}" "${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- diagnose
 
 echo "==> [7/7] Domain-Randomized 4-Axis Fuzz Netem Gate (20 seeds)"
-"${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- fuzz-netem --seeds 20 --duration-s 10 --gate
+"${DIST_CARGO_ENV[@]}" "${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- fuzz-netem --seeds 20 --duration-s 10 --gate
 
 echo "ALL CHECKS PASSED."
