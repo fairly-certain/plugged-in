@@ -4421,7 +4421,7 @@ impl SeatService {
                         } else {
                             plugged_in_protocol::TransferMode::EagerStream
                         },
-                        publish_to_clipboard: cfg!(target_os = "macos"),
+                        publish_to_clipboard: cfg!(any(target_os = "macos", target_os = "linux")),
                         allowed_capabilities: Some(effective_pifs),
                         ..plugged_in_session::HostPifsManagerConfig::default()
                     };

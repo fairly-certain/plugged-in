@@ -14,6 +14,7 @@ mod kvm;
 mod kvm_e2e;
 mod netem;
 mod oracles;
+mod pifs_bench;
 mod session_e2e;
 mod sim_gen;
 mod trace;
@@ -297,7 +298,8 @@ fn oracle_zero_stuck_keys(scenarios: usize) -> usize {
 
         if rng.random_bool(0.5) {
             receiver.reconcile(sender_keys, sender_buttons, now_us + 1_000, |_| {});
-            if receiver.pressed_keys() != sender_keys || receiver.pressed_buttons() != sender_buttons
+            if receiver.pressed_keys() != sender_keys
+                || receiver.pressed_buttons() != sender_buttons
             {
                 total_stuck += 1;
             }
@@ -320,7 +322,10 @@ fn run_sim() {
         "[1] Hot-path 100k InputEvents (rtrb -> encode -> sim -> decode): {:.1} ns/event, heap_allocs = {}",
         ns_per_event, hot_allocs
     );
-    assert_eq!(hot_allocs, 0, "FAIL: hot path must perform 0 heap allocations!");
+    assert_eq!(
+        hot_allocs, 0,
+        "FAIL: hot path must perform 0 heap allocations!"
+    );
 
     println!("\n[2] Network Fault-Injection Soak (10,000 events @ 1000Hz):");
     for profile in [
@@ -463,7 +468,10 @@ async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, tc: Tr
     };
     let client = QuicPeer::bind_with_traffic_class(bind, path, tc).expect("bind QUIC client");
     let t0 = Instant::now();
-    let session = client.connect(target, path).await.expect("connect QUIC peer");
+    let session = client
+        .connect(target, path)
+        .await
+        .expect("connect QUIC peer");
     let handshake_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let max_dgram = session.max_datagram_size();
 
@@ -553,10 +561,7 @@ async fn run_client_bench(target: SocketAddr, path: PathKind, count: u64, tc: Tr
     println!("=== plugged-in QUIC Hardware Benchmark ===");
     println!(
         "Target: {} ({:?}) | max_datagram={:?}B | handshake={:.2}ms",
-        target,
-        path,
-        max_dgram,
-        handshake_ms
+        target, path, max_dgram, handshake_ms
     );
     println!(
         "Samples: {}/{} (dropped={}) | RTT P50={:.3}ms P95={:.3}ms P99={:.3}ms | Est. 1-way P50={:.3}ms P99={:.3}ms",
@@ -630,13 +635,23 @@ async fn run_load_bench(
     };
     let input_peer =
         QuicPeer::bind_with_traffic_class(mk_bind(input_port), path, input_tc).expect("bind input");
-    let input_sess = input_peer.connect(target, path).await.expect("connect input");
+    let input_sess = input_peer
+        .connect(target, path)
+        .await
+        .expect("connect input");
 
     let (video_peer_opt, video_sess) = if split_conns {
         let vp = QuicPeer::bind_with_traffic_class(mk_bind(video_port), path, video_tc)
             .expect("bind video");
-        let role = if use_abr { SessionRole::Media } else { SessionRole::Input };
-        let vs = vp.connect_with_role(target, path, role).await.expect("connect video");
+        let role = if use_abr {
+            SessionRole::Media
+        } else {
+            SessionRole::Input
+        };
+        let vs = vp
+            .connect_with_role(target, path, role)
+            .await
+            .expect("connect video");
         (Some(vp), vs)
     } else {
         (None, input_sess.clone())
@@ -696,7 +711,8 @@ async fn run_load_bench(
                 tokio::time::sleep(wait).await;
             }
             let cur_mbps = f64::from_bits(vid_mbps_reader.load(Ordering::Relaxed));
-            let cur_slices = (((cur_mbps * 1_000_000.0 / 8.0) / 120.0).round() as usize / slice_bytes).max(1);
+            let cur_slices =
+                (((cur_mbps * 1_000_000.0 / 8.0) / 120.0).round() as usize / slice_bytes).max(1);
             if (paced || use_abr) && cur_slices > 1 {
                 let mut sent_in_frame = 0usize;
                 for tick in 0..SUB_TICKS {
@@ -717,7 +733,8 @@ async fn run_load_bench(
                     }
                     if tick + 1 < SUB_TICKS {
                         let sub_target = Duration::from_micros(
-                            frame_idx * frame_us + ((tick as u64 + 1) * frame_us) / SUB_TICKS as u64,
+                            frame_idx * frame_us
+                                + ((tick as u64 + 1) * frame_us) / SUB_TICKS as u64,
                         );
                         if let Some(wait) = sub_target.checked_sub(start.elapsed()) {
                             tokio::time::sleep(wait).await;
@@ -880,12 +897,13 @@ async fn run_degrade_scenario(
                 while let Ok(bytes) = session.recv_raw_datagram().await {
                     if (bytes.len() == INPUT_EVENT_WIRE_LEN
                         || bytes.len() == INPUT_EVENT_WIRE_LEN * 2)
-                        && let Some(ev) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN]) {
-                            let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
-                            if session.send_input_datagram(&reply).is_err() {
-                                break;
-                            }
+                        && let Some(ev) = InputEvent::decode(&bytes[..INPUT_EVENT_WIRE_LEN])
+                    {
+                        let reply = InputEvent::new(ev.seq, ev.ts_us, InputKind::Pong, 0, 0, 0);
+                        if session.send_input_datagram(&reply).is_err() {
+                            break;
                         }
+                    }
                 }
             });
         }
@@ -899,12 +917,22 @@ async fn run_degrade_scenario(
 
     let input_peer = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
     let video_peer = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::Tailscale).unwrap();
-    let input_sess = input_peer.connect(proxy_addr, PathKind::Tailscale).await.unwrap();
-    let video_sess = video_peer.connect(proxy_addr, PathKind::Tailscale).await.unwrap();
+    let input_sess = input_peer
+        .connect(proxy_addr, PathKind::Tailscale)
+        .await
+        .unwrap();
+    let video_sess = video_peer
+        .connect(proxy_addr, PathKind::Tailscale)
+        .await
+        .unwrap();
 
     let live_mbps_bits = Arc::new(AtomicU64::new(target_mbps.to_bits()));
     let vid_mbps_reader = live_mbps_bits.clone();
-    let slice_bytes = video_sess.max_datagram_size().unwrap_or(1120).saturating_sub(16).min(1120);
+    let slice_bytes = video_sess
+        .max_datagram_size()
+        .unwrap_or(1120)
+        .saturating_sub(16)
+        .min(1120);
     let slice_payload = Bytes::from(vec![0xCDu8; slice_bytes]);
 
     let video_task = tokio::spawn(async move {
@@ -979,7 +1007,9 @@ async fn run_degrade_scenario(
         let _ = input_sess.send_redundant_input_datagram(&ping, prev_ev.as_ref());
         prev_ev = Some(ping);
 
-        match tokio::time::timeout(Duration::from_millis(250), input_sess.recv_input_datagram()).await {
+        match tokio::time::timeout(Duration::from_millis(250), input_sess.recv_input_datagram())
+            .await
+        {
             Ok(Ok(pong)) if pong.seq == seq => {
                 let rtt_us = (origin.elapsed().as_micros() as u64).saturating_sub(pong.ts_us);
                 rtts_us.push(rtt_us);
@@ -1030,13 +1060,69 @@ async fn run_degrade_scenario(
 
 async fn run_degrade_suite() {
     println!("=== plugged-in Degraded / Mobile Link & Adaptive Bitrate (ABR) Suite ===\n");
-    run_degrade_scenario("cafe_wifi (25M, 2% loss)", LinkCondition::CAFE_WIFI, false, false, 30.0, 4).await;
-    run_degrade_scenario("cafe_wifi (25M, 2% loss)", LinkCondition::CAFE_WIFI, false, true, 30.0, 4).await;
-    run_degrade_scenario("lte_4g (12M, 32ms, 1.5%)", LinkCondition::LTE_4G, false, false, 30.0, 4).await;
-    run_degrade_scenario("lte_4g (12M, 32ms, 1.5%)", LinkCondition::LTE_4G, false, true, 30.0, 4).await;
-    run_degrade_scenario("derp_relay (40M, 42ms)", LinkCondition::DERP_RELAY, false, true, 30.0, 4).await;
-    run_degrade_scenario("elevator (50M->3M->50M)", LinkCondition::MOBILE_5G, true, false, 30.0, 6).await;
-    run_degrade_scenario("elevator (50M->3M->50M)", LinkCondition::MOBILE_5G, true, true, 30.0, 6).await;
+    run_degrade_scenario(
+        "cafe_wifi (25M, 2% loss)",
+        LinkCondition::CAFE_WIFI,
+        false,
+        false,
+        30.0,
+        4,
+    )
+    .await;
+    run_degrade_scenario(
+        "cafe_wifi (25M, 2% loss)",
+        LinkCondition::CAFE_WIFI,
+        false,
+        true,
+        30.0,
+        4,
+    )
+    .await;
+    run_degrade_scenario(
+        "lte_4g (12M, 32ms, 1.5%)",
+        LinkCondition::LTE_4G,
+        false,
+        false,
+        30.0,
+        4,
+    )
+    .await;
+    run_degrade_scenario(
+        "lte_4g (12M, 32ms, 1.5%)",
+        LinkCondition::LTE_4G,
+        false,
+        true,
+        30.0,
+        4,
+    )
+    .await;
+    run_degrade_scenario(
+        "derp_relay (40M, 42ms)",
+        LinkCondition::DERP_RELAY,
+        false,
+        true,
+        30.0,
+        4,
+    )
+    .await;
+    run_degrade_scenario(
+        "elevator (50M->3M->50M)",
+        LinkCondition::MOBILE_5G,
+        true,
+        false,
+        30.0,
+        6,
+    )
+    .await;
+    run_degrade_scenario(
+        "elevator (50M->3M->50M)",
+        LinkCondition::MOBILE_5G,
+        true,
+        true,
+        30.0,
+        6,
+    )
+    .await;
 }
 
 fn run_raw_udp_loopback(count: u64) {
@@ -1080,7 +1166,10 @@ fn run_udp_echo_server(bind_addr: SocketAddr) {
     use std::net::UdpSocket;
     let sock = UdpSocket::bind(bind_addr).expect("bind raw UDP echo");
     let _ = plugged_in_platform::apply_udp_qos(&sock, TrafficClass::InteractiveVoice);
-    println!("plugged-in raw UDP echo listening on {}", sock.local_addr().unwrap());
+    println!(
+        "plugged-in raw UDP echo listening on {}",
+        sock.local_addr().unwrap()
+    );
     let mut buf = [0u8; 2048];
     loop {
         if let Ok((n, peer)) = sock.recv_from(&mut buf) {
@@ -1089,7 +1178,14 @@ fn run_udp_echo_server(bind_addr: SocketAddr) {
     }
 }
 
-fn run_wire_floor_probe(target: SocketAddr, label: &str, size: usize, hz: u32, count: usize, tc: TrafficClass) {
+fn run_wire_floor_probe(
+    target: SocketAddr,
+    label: &str,
+    size: usize,
+    hz: u32,
+    count: usize,
+    tc: TrafficClass,
+) {
     use std::collections::HashMap;
     use std::net::UdpSocket;
 
@@ -1172,13 +1268,62 @@ fn run_wire_floor_probe(target: SocketAddr, label: &str, size: usize, hz: u32, c
 
 fn run_wire_floor_suite(target: SocketAddr) {
     println!("=== plugged-in Physical Wire-Floor Matrix (target={target}) ===");
-    run_wire_floor_probe(target, "32B  250Hz BE", 32, 250, 250, TrafficClass::BestEffort);
-    run_wire_floor_probe(target, "32B  250Hz VI", 32, 250, 250, TrafficClass::InteractiveVideo);
-    run_wire_floor_probe(target, "32B  250Hz VO", 32, 250, 250, TrafficClass::InteractiveVoice);
-    run_wire_floor_probe(target, "128B 250Hz VO", 128, 250, 250, TrafficClass::InteractiveVoice);
-    run_wire_floor_probe(target, "32B 1000Hz VO", 32, 1000, 600, TrafficClass::InteractiveVoice);
-    run_wire_floor_probe(target, "128B 1000Hz VO", 128, 1000, 600, TrafficClass::InteractiveVoice);
-    run_wire_floor_probe(target, "32B 1000Hz BE", 32, 1000, 600, TrafficClass::BestEffort);
+    run_wire_floor_probe(
+        target,
+        "32B  250Hz BE",
+        32,
+        250,
+        250,
+        TrafficClass::BestEffort,
+    );
+    run_wire_floor_probe(
+        target,
+        "32B  250Hz VI",
+        32,
+        250,
+        250,
+        TrafficClass::InteractiveVideo,
+    );
+    run_wire_floor_probe(
+        target,
+        "32B  250Hz VO",
+        32,
+        250,
+        250,
+        TrafficClass::InteractiveVoice,
+    );
+    run_wire_floor_probe(
+        target,
+        "128B 250Hz VO",
+        128,
+        250,
+        250,
+        TrafficClass::InteractiveVoice,
+    );
+    run_wire_floor_probe(
+        target,
+        "32B 1000Hz VO",
+        32,
+        1000,
+        600,
+        TrafficClass::InteractiveVoice,
+    );
+    run_wire_floor_probe(
+        target,
+        "128B 1000Hz VO",
+        128,
+        1000,
+        600,
+        TrafficClass::InteractiveVoice,
+    );
+    run_wire_floor_probe(
+        target,
+        "32B 1000Hz BE",
+        32,
+        1000,
+        600,
+        TrafficClass::BestEffort,
+    );
 }
 
 fn run_breakdown(count: u64) {
@@ -1225,7 +1370,10 @@ fn main() {
                 .enable_all()
                 .build()
                 .unwrap();
-            rt.block_on(run_loopback_on_current_rt(count, "QUIC loopback (current_thread)"));
+            rt.block_on(run_loopback_on_current_rt(
+                count,
+                "QUIC loopback (current_thread)",
+            ));
         }
         "breakdown" => {
             let count = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2_000);
@@ -1266,7 +1414,9 @@ fn main() {
         "client" => {
             let target: SocketAddr = args
                 .get(2)
-                .expect("usage: plugged-in-bench client <ip:port> [lan|tailscale] [count] [be|vi|vo]")
+                .expect(
+                    "usage: plugged-in-bench client <ip:port> [lan|tailscale] [count] [be|vi|vo]",
+                )
                 .parse()
                 .expect("valid target SocketAddr");
             let path = match args.get(3).map(String::as_str).unwrap_or("lan") {
@@ -1296,7 +1446,10 @@ fn main() {
             let secs: u64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(5);
             let split = args.get(6).map(String::as_str) == Some("split");
             let (input_tc, video_tc) = match args.get(7).map(String::as_str).unwrap_or("be") {
-                "vo" => (TrafficClass::InteractiveVoice, TrafficClass::InteractiveVideo),
+                "vo" => (
+                    TrafficClass::InteractiveVoice,
+                    TrafficClass::InteractiveVideo,
+                ),
                 _ => (TrafficClass::BestEffort, TrafficClass::BestEffort),
             };
             let pacing_arg = args.get(8).map(String::as_str).unwrap_or("burst");
@@ -1405,10 +1558,22 @@ fn main() {
             let rt = tokio::runtime::Runtime::new().unwrap();
             let (lte, wifi, chan, elev) = rt.block_on(diagnose::run_diagnose_suite());
             println!("\n=== OPTv4 TIGHTENED GATE CHECK ===");
-            println!("  lte_4g:         vid={:.1}M (>= 5.4M), loss={:.2}% (<= 0.40%), bw_drops={}, P99={:.1}ms", lte.vid_mbps, lte.unrecovered_loss_pct, lte.bw_drops, lte.p99_ms);
-            println!("  wifi+15M_bg:    vid={:.4}M (>= 5.2M), loss={:.2}% (<= 0.10%), bw_drops={}, P99={:.1}ms", wifi.vid_mbps, wifi.unrecovered_loss_pct, wifi.bw_drops, wifi.p99_ms);
-            println!("  shared_ch_awdl: vid={:.1}M (>= 17.5M), loss={:.2}% (<= 0.10%), bw_drops={}, P99={:.1}ms", chan.vid_mbps, chan.unrecovered_loss_pct, chan.bw_drops, chan.p99_ms);
-            println!("  elevator:       vid={:.1}M, loss={:.2}% (<= 0.25%), bw_drops={}, P99={:.1}ms", elev.vid_mbps, elev.unrecovered_loss_pct, elev.bw_drops, elev.p99_ms);
+            println!(
+                "  lte_4g:         vid={:.1}M (>= 5.4M), loss={:.2}% (<= 0.40%), bw_drops={}, P99={:.1}ms",
+                lte.vid_mbps, lte.unrecovered_loss_pct, lte.bw_drops, lte.p99_ms
+            );
+            println!(
+                "  wifi+15M_bg:    vid={:.4}M (>= 5.2M), loss={:.2}% (<= 0.10%), bw_drops={}, P99={:.1}ms",
+                wifi.vid_mbps, wifi.unrecovered_loss_pct, wifi.bw_drops, wifi.p99_ms
+            );
+            println!(
+                "  shared_ch_awdl: vid={:.1}M (>= 17.5M), loss={:.2}% (<= 0.10%), bw_drops={}, P99={:.1}ms",
+                chan.vid_mbps, chan.unrecovered_loss_pct, chan.bw_drops, chan.p99_ms
+            );
+            println!(
+                "  elevator:       vid={:.1}M, loss={:.2}% (<= 0.25%), bw_drops={}, P99={:.1}ms",
+                elev.vid_mbps, elev.unrecovered_loss_pct, elev.bw_drops, elev.p99_ms
+            );
             assert!(lte.vid_mbps >= 5.4 && lte.unrecovered_loss_pct <= 0.40);
             assert!(wifi.vid_mbps >= 5.2 && wifi.unrecovered_loss_pct <= 0.10);
             assert!(chan.vid_mbps >= 17.5 && chan.unrecovered_loss_pct <= 0.10);
@@ -1483,7 +1648,9 @@ fn main() {
         }
         #[cfg(not(feature = "gpu-bench"))]
         "video-e2e" | "video-serve" | "video-send" => {
-            eprintln!("error: '{cmd}' requires the `gpu-bench` feature (disabled for headless/mobile builds)");
+            eprintln!(
+                "error: '{cmd}' requires the `gpu-bench` feature (disabled for headless/mobile builds)"
+            );
             std::process::exit(2);
         }
         "suite" => {
@@ -1571,8 +1738,7 @@ fn main() {
             println!("\nALL REGRESSION BUDGETS PASSED.");
         }
         "fuzz-netem" => {
-            const USAGE: &str =
-                "Usage: plugged-in-bench fuzz-netem [--seeds N>=1] [--duration-s S>=1] [--seed U64] [--gate]";
+            const USAGE: &str = "Usage: plugged-in-bench fuzz-netem [--seeds N>=1] [--duration-s S>=1] [--seed U64] [--gate]";
             let usage_err = |msg: &str| -> ! {
                 eprintln!("fuzz-netem: {msg}\n{USAGE}");
                 std::process::exit(2);
@@ -1627,8 +1793,7 @@ fn main() {
             }
         }
         "record-trace" => {
-            const USAGE: &str =
-                "Usage: plugged-in-bench record-trace <ip:port> [--duration-s S>=1] [--tag TAG] [--out PATH]";
+            const USAGE: &str = "Usage: plugged-in-bench record-trace <ip:port> [--duration-s S>=1] [--tag TAG] [--out PATH]";
             let usage_err = |msg: &str| -> ! {
                 eprintln!("record-trace: {msg}\n{USAGE}");
                 std::process::exit(2);
@@ -1672,9 +1837,8 @@ fn main() {
                 }
                 i += 1;
             }
-            let out_path = out_path.unwrap_or_else(|| {
-                std::path::PathBuf::from(format!("{tag}.trace.jsonl"))
-            });
+            let out_path =
+                out_path.unwrap_or_else(|| std::path::PathBuf::from(format!("{tag}.trace.jsonl")));
             match trace::record_live_trace(target, duration_s, &tag, &out_path) {
                 Ok(tr) => {
                     let tx: u32 = tr.samples.iter().map(|s| s.tx_packets).sum();
@@ -1720,8 +1884,7 @@ fn main() {
             }
         }
         "export-dataset" => {
-            const USAGE: &str =
-                "Usage: plugged-in-bench export-dataset [--seeds N>=1] [--duration-s S>=1] [--seed U64] [--out DIR]";
+            const USAGE: &str = "Usage: plugged-in-bench export-dataset [--seeds N>=1] [--duration-s S>=1] [--seed U64] [--out DIR]";
             let usage_err = |msg: &str| -> ! {
                 eprintln!("export-dataset: {msg}\n{USAGE}");
                 std::process::exit(2);
@@ -1811,9 +1974,22 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        "pifs-load" => match pifs_bench::run_pifs_load_cli(&args[2..]) {
+            Ok(code) => {
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            Err(err) => {
+                eprintln!("pifs-load failed: {err}");
+                std::process::exit(2);
+            }
+        },
         other => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|transport-gate|fuzz-netem|record-trace|replay-trace|export-dataset|analyze-trace|session-e2e|video-e2e|video-serve|video-send|suite]");
+            eprintln!(
+                "Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|transport-gate|fuzz-netem|record-trace|replay-trace|export-dataset|analyze-trace|session-e2e|pifs-load|video-e2e|video-serve|video-send|suite]"
+            );
             std::process::exit(2);
         }
     }

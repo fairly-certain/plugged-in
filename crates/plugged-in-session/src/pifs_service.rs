@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::io::{Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc as std_mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc as std_mpsc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use plugged_in_platform::{LAZY_FS_ROOT_HANDLE, LazyFsEntry, LazyFsError, LazyRemoteFs};
@@ -84,6 +84,11 @@ const DEFAULT_MOUNT_LABEL: &str = "Plugged-In Share";
 /// Maximum number of collision disambiguation attempts (`stem (2).ext`, ...) during eager
 /// non-clobbering finalisation.
 const MAX_EAGER_COLLISION_RETRIES: usize = 1000;
+
+/// Bounded wait for an in-flight clipboard publication during teardown or lazy unmount
+/// (safely exceeds the 3 second timeout used by `linux/drag_drop.rs` plus path resolution and
+/// child cleanup).
+const PIFS_CLIPBOARD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounded capacity of the internal [`PifsRemoteLazyFs`] driver request queue.
 const LAZY_RPC_QUEUE_CAP: usize = 32;
@@ -854,6 +859,15 @@ pub fn top_level_staged_paths(staged: &StagedFileDrop) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Build top-level paths under `mount_point` from root `readdir` entries for clipboard publish.
+#[must_use]
+pub fn lazy_mount_top_level_paths(mount_point: &Path, entries: &[LazyFsEntry]) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .map(|entry| mount_point.join(&entry.name))
+        .collect()
+}
+
 /// Live host-side kernel mount acknowledgement state for a Rung 2 lazy offer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LazyMountState {
@@ -1155,7 +1169,7 @@ impl Default for HostPifsManagerConfig {
             mount_root: default_pifs_mount_root(),
             max_quota_bytes: PIFS_DEFAULT_MAX_QUOTA_BYTES,
             mode_pref: TransferMode::LazyMount,
-            publish_to_clipboard: cfg!(target_os = "macos"),
+            publish_to_clipboard: cfg!(any(target_os = "macos", target_os = "linux")),
             rpc_timeout: PIFS_DEFAULT_RPC_TIMEOUT,
             allowed_capabilities: None,
         }
@@ -1337,6 +1351,312 @@ struct HostPifsManagerInner {
 
 type IncomingPifsEventCallback = Arc<dyn Fn(IncomingPifsEvent) + Send + Sync>;
 
+type ClipboardPublishFn = Arc<dyn Fn(&[PathBuf]) -> Result<(), String> + Send + Sync>;
+
+fn platform_clipboard_publish_fn() -> ClipboardPublishFn {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(|paths| {
+            plugged_in_platform::macos::drag_drop::publish_lazy_file_urls_to_clipboard(paths)
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(|paths| {
+            plugged_in_platform::linux::drag_drop::publish_file_uris_to_clipboard(paths)
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Arc::new(|_paths| Ok(()))
+    }
+}
+
+struct PendingClipboardPublish {
+    generation: u64,
+    transfer_id: u64,
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct ClipboardQueueState {
+    closed: bool,
+    latest_gen: u64,
+    pending: Option<PendingClipboardPublish>,
+    cancelled_transfers: HashSet<u64>,
+    in_flight_transfer: Option<u64>,
+    worker_running: bool,
+}
+
+struct ClipboardPublisherInner {
+    state: Mutex<ClipboardQueueState>,
+    cv: Condvar,
+    publish_fn: ClipboardPublishFn,
+}
+
+/// Session-owned serialized clipboard publisher.
+///
+/// Guarantees:
+/// - Runs at most one clipboard publication at a time on a single `pifs-clipboard` worker thread
+///   started lazily on first enqueue.
+/// - Supersedes any older queued drop whenever a newer drop arrives so stale drops can never
+///   overwrite newer clipboard contents.
+/// - Coordinates [`Self::shutdown`] (and per-transfer cancellation on unmount) with in-flight
+///   publication under a bounded deadline so publication neither outlives the session nor
+///   overlaps unmounting.
+struct ClipboardPublisher {
+    inner: Arc<ClipboardPublisherInner>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ClipboardPublisher {
+    fn new(publish_fn: ClipboardPublishFn) -> Self {
+        Self {
+            inner: Arc::new(ClipboardPublisherInner {
+                state: Mutex::new(ClipboardQueueState::default()),
+                cv: Condvar::new(),
+                publish_fn,
+            }),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn reserve_generation(&self) -> Option<u64> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return None;
+        }
+        state.latest_gen = state.latest_gen.wrapping_add(1);
+        Some(state.latest_gen)
+    }
+
+    fn enqueue_reserved(&self, reserved_gen: u64, transfer_id: u64, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut worker_slot = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let need_spawn = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed
+                || state.cancelled_transfers.contains(&transfer_id)
+                || reserved_gen < state.latest_gen
+            {
+                return;
+            }
+            state.pending = Some(PendingClipboardPublish {
+                generation: reserved_gen,
+                transfer_id,
+                paths,
+            });
+            self.inner.cv.notify_all();
+            if state.worker_running {
+                false
+            } else {
+                state.worker_running = true;
+                true
+            }
+        };
+        if need_spawn {
+            if let Some(prev) = worker_slot.take() {
+                let _ = prev.join();
+            }
+            let inner = Arc::clone(&self.inner);
+            match std::thread::Builder::new()
+                .name("pifs-clipboard".to_string())
+                .spawn(move || Self::worker_loop(inner))
+            {
+                Ok(handle) => {
+                    *worker_slot = Some(handle);
+                }
+                Err(err) => {
+                    let mut state = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.worker_running = false;
+                    state.pending = None;
+                    self.inner.cv.notify_all();
+                    eprintln!(
+                        "[plugged-in-session] PIFS clipboard worker spawn failed for transfer {transfer_id}: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn cancel_transfer_and_wait(&self, transfer_id: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.cancelled_transfers.insert(transfer_id);
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|queued| queued.transfer_id == transfer_id)
+        {
+            state.pending = None;
+        }
+        while state.in_flight_transfer == Some(transfer_id) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, res) = self
+                .inner
+                .cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            if res.timed_out() && state.in_flight_transfer == Some(transfer_id) {
+                break;
+            }
+        }
+        state.in_flight_transfer != Some(transfer_id)
+    }
+
+    fn shutdown(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (handle, finished) = {
+            let mut worker_slot = self
+                .worker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.closed = true;
+            state.latest_gen = state.latest_gen.wrapping_add(1);
+            state.pending = None;
+            self.inner.cv.notify_all();
+            let handle = worker_slot.take();
+            drop(worker_slot);
+
+            while state.in_flight_transfer.is_some() || state.worker_running {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, res) = self
+                    .inner
+                    .cv
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = next;
+                if res.timed_out() && (state.in_flight_transfer.is_some() || state.worker_running) {
+                    break;
+                }
+            }
+            let finished = state.in_flight_transfer.is_none() && !state.worker_running;
+            if finished {
+                state.cancelled_transfers.clear();
+            }
+            (handle, finished)
+        };
+        if let Some(handle) = handle {
+            if finished {
+                let _ = handle.join();
+            } else {
+                eprintln!(
+                    "[plugged-in-session] PIFS clipboard worker did not finish within {timeout:?}; proceeding with teardown"
+                );
+                drop(handle);
+            }
+        }
+        finished
+    }
+
+    fn worker_loop(inner: Arc<ClipboardPublisherInner>) {
+        struct WorkerRunningGuard {
+            inner: Arc<ClipboardPublisherInner>,
+        }
+        impl Drop for WorkerRunningGuard {
+            fn drop(&mut self) {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.in_flight_transfer = None;
+                state.worker_running = false;
+                self.inner.cv.notify_all();
+            }
+        }
+
+        let _exit_guard = WorkerRunningGuard {
+            inner: Arc::clone(&inner),
+        };
+
+        loop {
+            let item = {
+                let mut state = inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if let Some(queued) = state.pending.take() {
+                        if state.closed
+                            || state.cancelled_transfers.contains(&queued.transfer_id)
+                            || queued.generation < state.latest_gen
+                        {
+                            continue;
+                        }
+                        state.in_flight_transfer = Some(queued.transfer_id);
+                        break Some((queued.transfer_id, queued.paths));
+                    }
+                    if state.closed {
+                        break None;
+                    }
+                    state = inner
+                        .cv
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+
+            let Some((transfer_id, paths)) = item else {
+                break;
+            };
+
+            if let Err(err) = (inner.publish_fn)(&paths) {
+                eprintln!(
+                    "[plugged-in-session] PIFS transfer {transfer_id} clipboard publish failed: {err}"
+                );
+            }
+
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.in_flight_transfer = None;
+            inner.cv.notify_all();
+            if state.closed && state.pending.is_none() {
+                break;
+            }
+        }
+    }
+}
+
 /// Session-owned production manager for incoming `PIFS` v1 eager drops and live lazy kernel
 /// mounts (`LinuxFuseMount` on Linux, `MacLoopbackNfsMount` on macOS).
 ///
@@ -1354,6 +1674,7 @@ pub struct HostPifsManager {
     stats: Arc<PinnedHostStats>,
     inner: Arc<Mutex<HostPifsManagerInner>>,
     on_event: Mutex<Option<IncomingPifsEventCallback>>,
+    clipboard: ClipboardPublisher,
 }
 
 impl fmt::Debug for HostPifsManager {
@@ -1389,6 +1710,14 @@ impl HostPifsManager {
     /// Construct a new session-owned manager bound to `stats`.
     #[must_use]
     pub fn new(config: HostPifsManagerConfig, stats: Arc<PinnedHostStats>) -> Self {
+        Self::new_with_clipboard_publisher(config, stats, platform_clipboard_publish_fn())
+    }
+
+    fn new_with_clipboard_publisher(
+        config: HostPifsManagerConfig,
+        stats: Arc<PinnedHostStats>,
+        publish_fn: ClipboardPublishFn,
+    ) -> Self {
         Self {
             config,
             stats,
@@ -1399,7 +1728,15 @@ impl HostPifsManager {
                 failed_mounts: Vec::new(),
             })),
             on_event: Mutex::new(None),
+            clipboard: ClipboardPublisher::new(publish_fn),
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
     }
 
     /// Construct a viewer-side [`PifsReceiverManager`] with its own isolated stats counter.
@@ -1526,27 +1863,29 @@ impl HostPifsManager {
                     drop.files.len(),
                     drop.staging_dir.display()
                 );
-                #[cfg(target_os = "macos")]
-                if self.config.publish_to_clipboard && !paths.is_empty() {
-                    let _ =
-                        plugged_in_platform::macos::drag_drop::publish_lazy_file_urls_to_clipboard(
-                            &paths,
-                        );
-                }
-                #[cfg(not(target_os = "macos"))]
-                let _ = paths;
-
+                let transfer_id = drop.transfer_id;
                 let event = IncomingPifsEvent::EagerReceived {
-                    transfer_id: drop.transfer_id,
+                    transfer_id,
                     files: drop.files.clone(),
                     total_bytes,
                 };
-                {
+                let reserved_gen = {
                     let mut inner = self
                         .inner
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let reserved_gen =
+                        if self.config.publish_to_clipboard && !paths.is_empty() && !inner.closed {
+                            self.clipboard.reserve_generation()
+                        } else {
+                            None
+                        };
                     inner.eager_drops.push(drop);
+                    reserved_gen
+                };
+                if let Some(reserved_gen) = reserved_gen {
+                    self.clipboard
+                        .enqueue_reserved(reserved_gen, transfer_id, paths);
                 }
                 self.emit_event(event);
             }
@@ -1655,14 +1994,19 @@ impl HostPifsManager {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| mount_dir.clone());
 
-        let late_mount = {
+        let (late_mount, clipboard_gen) = {
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if inner.closed {
-                Some((active_mount, guard))
+                (Some((active_mount, guard)), None)
             } else {
+                let reserved_gen = if self.config.publish_to_clipboard {
+                    self.clipboard.reserve_generation()
+                } else {
+                    None
+                };
                 inner.mounts.push(MountedLazySession {
                     transfer_id,
                     mount_dir: mount_dir.clone(),
@@ -1670,7 +2014,7 @@ impl HostPifsManager {
                     mount: Some(active_mount),
                     _guard: Some(guard),
                 });
-                None
+                (None, reserved_gen)
             }
         };
 
@@ -1725,21 +2069,16 @@ impl HostPifsManager {
                     .await;
                 });
             }
-            #[cfg(target_os = "macos")]
-            if self.config.publish_to_clipboard && !remote_fs.is_revoked() {
+            if let Some(reserved_gen) = clipboard_gen
+                && !self.is_closed()
+                && !remote_fs.is_revoked()
+            {
                 match remote_fs.readdir(LAZY_FS_ROOT_HANDLE) {
-                    Ok(entries) if !remote_fs.is_revoked() => {
-                        let urls: Vec<PathBuf> = entries
-                            .into_iter()
-                            .map(|e| mount_point.join(e.name))
-                            .collect();
-                        if !urls.is_empty()
-                            && let Err(err) =
-                                plugged_in_platform::macos::drag_drop::publish_lazy_file_urls_to_clipboard(&urls)
-                        {
-                            eprintln!(
-                                "[plugged-in-session] PIFS lazy mount {transfer_id} clipboard publish failed: {err}"
-                            );
+                    Ok(entries) if !self.is_closed() && !remote_fs.is_revoked() => {
+                        let paths = lazy_mount_top_level_paths(&mount_point, &entries);
+                        if !paths.is_empty() {
+                            self.clipboard
+                                .enqueue_reserved(reserved_gen, transfer_id, paths);
                         }
                     }
                     Ok(_) => {}
@@ -1772,6 +2111,15 @@ impl HostPifsManager {
         };
 
         session.remote_fs.revoke();
+        if !self
+            .clipboard
+            .cancel_transfer_and_wait(session.transfer_id, PIFS_CLIPBOARD_SHUTDOWN_TIMEOUT)
+        {
+            eprintln!(
+                "[plugged-in-session] PIFS lazy mount {} clipboard publish did not drain within {PIFS_CLIPBOARD_SHUTDOWN_TIMEOUT:?}; proceeding with unmount",
+                session.transfer_id
+            );
+        }
         if let Some(mount) = session.mount.take() {
             match mount.unmount() {
                 Ok(()) => {}
@@ -1882,12 +2230,14 @@ impl HostPifsManager {
             all.extend(std::mem::take(&mut inner.failed_mounts));
             all
         };
-        if sessions.is_empty() {
-            return;
-        }
-        // Revoke all streams first so any blocked kernel reader unblocks immediately.
+        // Revoke all streams first so any blocked kernel reader or root readdir unblocks at once.
         for session in &sessions {
             session.remote_fs.revoke();
+        }
+        // Close the clipboard queue and wait for any in-flight publish before unmounting.
+        self.clipboard.shutdown(PIFS_CLIPBOARD_SHUTDOWN_TIMEOUT);
+        if sessions.is_empty() {
+            return;
         }
         let mut still_failed = Vec::new();
         let mut unmounted_ids = Vec::new();
@@ -7269,6 +7619,88 @@ mod tests {
         );
     }
 
+    #[test]
+    fn t2_1_clipboard_path_helpers_collect_exact_top_level_eager_and_lazy_paths() {
+        let staging_dir = PathBuf::from("/tmp/pi-clip-eager-test");
+        let staged = StagedFileDrop {
+            transfer_id: 99,
+            origin: DropOrigin::CanvasDrop,
+            target: None,
+            staging_dir: staging_dir.clone(),
+            files: vec![
+                StagedFile {
+                    handle: 2,
+                    name: "folder".into(),
+                    rel_path: "folder".into(),
+                    staged_path: staging_dir.join("folder"),
+                    size_bytes: 0,
+                    is_dir: true,
+                    mtime_unix_s: 0,
+                },
+                StagedFile {
+                    handle: 3,
+                    name: "nested.txt".into(),
+                    rel_path: "folder/nested.txt".into(),
+                    staged_path: staging_dir.join("folder/nested.txt"),
+                    size_bytes: 5,
+                    is_dir: false,
+                    mtime_unix_s: 0,
+                },
+                StagedFile {
+                    handle: 4,
+                    name: "note.md".into(),
+                    rel_path: "note.md".into(),
+                    staged_path: staging_dir.join("note.md"),
+                    size_bytes: 12,
+                    is_dir: false,
+                    mtime_unix_s: 0,
+                },
+            ],
+        };
+        assert_eq!(
+            top_level_staged_paths(&staged),
+            vec![staging_dir.join("folder"), staging_dir.join("note.md")]
+        );
+
+        let mount_point = PathBuf::from("/tmp/pi-clip-lazy-mount");
+        let lazy_entries = vec![
+            LazyFsEntry {
+                handle: 2,
+                parent_handle: LAZY_FS_ROOT_HANDLE,
+                name: "folder".into(),
+                size_bytes: 0,
+                is_dir: true,
+                mtime_unix_s: 0,
+            },
+            LazyFsEntry {
+                handle: 3,
+                parent_handle: LAZY_FS_ROOT_HANDLE,
+                name: "report.pdf".into(),
+                size_bytes: 4096,
+                is_dir: false,
+                mtime_unix_s: 0,
+            },
+        ];
+        assert_eq!(
+            lazy_mount_top_level_paths(&mount_point, &lazy_entries),
+            vec![mount_point.join("folder"), mount_point.join("report.pdf")]
+        );
+
+        // With `publish_to_clipboard: false`, HostPifsManager records the eager drop cleanly
+        // without touching the developer's desktop clipboard.
+        let mgr = Arc::new(HostPifsManager::new(
+            HostPifsManagerConfig {
+                staging_root: staging_dir.clone(),
+                mount_root: mount_point,
+                publish_to_clipboard: false,
+                ..HostPifsManagerConfig::default()
+            },
+            Arc::new(PinnedHostStats::new()),
+        ));
+        mgr.handle_outcome(IncomingPifsOutcome::Eager(staged));
+        assert_eq!(mgr.eager_drop_count(), 1);
+    }
+
     #[tokio::test]
     async fn r2_send_file_offer_deadline_covers_open_send_and_recv() {
         let src_dir = unique_temp_dir("r2-deadline-src");
@@ -8692,5 +9124,352 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&stage_dir);
+    }
+
+    fn test_staged_drop(transfer_id: u64, root: &Path, name: &str) -> StagedFileDrop {
+        let staging_dir = root.join(transfer_id.to_string());
+        let staged_path = staging_dir.join(name);
+        StagedFileDrop {
+            transfer_id,
+            origin: DropOrigin::CanvasDrop,
+            target: None,
+            staging_dir,
+            files: vec![StagedFile {
+                handle: FIRST_ENTRY_HANDLE,
+                name: name.to_string(),
+                rel_path: name.to_string(),
+                staged_path,
+                size_bytes: 1,
+                is_dir: false,
+                mtime_unix_s: 0,
+            }],
+        }
+    }
+
+    #[test]
+    fn f6_clipboard_publisher_supersedes_queued_drop_with_newer_drop() {
+        let root = unique_temp_dir("f6-clip-supersede");
+        let drop1 = test_staged_drop(1, &root, "first.txt");
+        let drop2 = test_staged_drop(2, &root, "second.txt");
+        let drop3 = test_staged_drop(3, &root, "third.txt");
+        let path1 = top_level_staged_paths(&drop1)[0].clone();
+        let path3 = top_level_staged_paths(&drop3)[0].clone();
+
+        let published: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let (first_started_tx, first_started_rx) = std_mpsc::channel::<()>();
+        let (release_first_tx, release_first_rx) = std_mpsc::channel::<()>();
+        let release_first_rx = Arc::new(Mutex::new(release_first_rx));
+        let (third_done_tx, third_done_rx) = std_mpsc::channel::<()>();
+
+        let pub_log = Arc::clone(&published);
+        let p1_match = path1.clone();
+        let p3_match = path3.clone();
+        let publish_fn: ClipboardPublishFn = Arc::new(move |paths| {
+            pub_log.lock().unwrap().push(paths.to_vec());
+            if paths == std::slice::from_ref(&p1_match) {
+                let _ = first_started_tx.send(());
+                let _ = release_first_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+            } else if paths == std::slice::from_ref(&p3_match) {
+                let _ = third_done_tx.send(());
+            }
+            Ok(())
+        });
+
+        let mgr = Arc::new(HostPifsManager::new_with_clipboard_publisher(
+            HostPifsManagerConfig {
+                staging_root: root.clone(),
+                mount_root: root.join("mounts"),
+                publish_to_clipboard: true,
+                ..HostPifsManagerConfig::default()
+            },
+            Arc::new(PinnedHostStats::new()),
+            publish_fn,
+        ));
+
+        mgr.handle_outcome(IncomingPifsOutcome::Eager(drop1));
+        first_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drop #1 did not start publishing");
+
+        // Enqueue drop #2 then drop #3 while drop #1 holds the single clipboard worker.
+        // Drop #3 must supersede drop #2 so drop #2 is never published.
+        mgr.handle_outcome(IncomingPifsOutcome::Eager(drop2));
+        mgr.handle_outcome(IncomingPifsOutcome::Eager(drop3));
+
+        release_first_tx
+            .send(())
+            .expect("failed to release drop #1");
+        third_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drop #3 did not publish");
+
+        mgr.teardown();
+
+        let recorded = published.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![vec![path1], vec![path3]],
+            "superseded drop #2 must be skipped and drop #3 must publish last"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn f6_teardown_waits_for_inflight_publish_and_blocks_post_teardown_enqueue() {
+        let root = unique_temp_dir("f6-clip-teardown");
+        let src_dir = root.join("src");
+        let stage_dir = root.join("stage");
+        let mount_root = root.join("mounts");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("hello.txt");
+        fs::write(&src_file, b"hello").unwrap();
+
+        let drop1 = test_staged_drop(10, &stage_dir, "first.txt");
+        let drop_after = test_staged_drop(11, &stage_dir, "after.txt");
+        let path1 = top_level_staged_paths(&drop1)[0].clone();
+        let path_after = top_level_staged_paths(&drop_after)[0].clone();
+
+        let published: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let first_finished = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std_mpsc::channel::<()>();
+        let (release_tx, release_rx) = std_mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let pub_log = Arc::clone(&published);
+        let pub_finished = Arc::clone(&first_finished);
+        let p1_match = path1.clone();
+        let publish_fn: ClipboardPublishFn = Arc::new(move |paths| {
+            pub_log.lock().unwrap().push(paths.to_vec());
+            if paths == std::slice::from_ref(&p1_match) {
+                let _ = started_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+                pub_finished.store(true, Ordering::Release);
+            }
+            Ok(())
+        });
+
+        let stats = Arc::new(PinnedHostStats::new());
+        let mgr = Arc::new(HostPifsManager::new_with_clipboard_publisher(
+            HostPifsManagerConfig {
+                staging_root: stage_dir.clone(),
+                mount_root: mount_root.clone(),
+                publish_to_clipboard: true,
+                ..HostPifsManagerConfig::default()
+            },
+            Arc::clone(&stats),
+            publish_fn,
+        ));
+
+        // Attach a stub active lazy mount so teardown must coordinate clipboard shutdown before
+        // unmounting and dropping the ActiveLazyMountGuard.
+        let catalog = PifsOfferCatalog::from_paths(&[src_file], 1024 * 1024).unwrap();
+        let policy = PifsPolicy {
+            allow_input: true,
+            is_capped_relay: false,
+            max_quota_bytes: 1024 * 1024,
+        };
+        let (cli, srv) = loopback_pair().await;
+        let (cli_res, host_res) = tokio::join!(
+            send_file_offer(&cli, &catalog, policy, PIFS_DEFAULT_OFFER_TIMEOUT, None),
+            async {
+                let chan = srv.accept_pifs_channel().await.unwrap();
+                handle_incoming_pifs_channel(
+                    chan,
+                    policy,
+                    &stage_dir,
+                    TransferMode::LazyMount,
+                    None,
+                    |_| {},
+                )
+                .await
+                .unwrap()
+            }
+        );
+        let _lazy_handle = match cli_res.unwrap() {
+            ClientPifsResult::LazyMountActive { handle, .. } => handle,
+            ClientPifsResult::EagerCompleted { .. } => panic!("expected LazyMountActive"),
+        };
+        let (tid, remote_fs) = match host_res {
+            IncomingPifsOutcome::Lazy {
+                transfer_id, fs, ..
+            } => (transfer_id, fs),
+            IncomingPifsOutcome::Eager(_) => panic!("expected Lazy"),
+        };
+        let stub_dir = mount_root.join(format!("stub-{tid}"));
+        fs::create_dir_all(&stub_dir).unwrap();
+        let guard = ActiveLazyMountGuard::new(Arc::clone(&stats));
+        mgr.inner.lock().unwrap().mounts.push(MountedLazySession {
+            transfer_id: tid,
+            mount_dir: stub_dir.clone(),
+            remote_fs,
+            mount: Some(ActiveLazyMount::TestFail {
+                mount_point: stub_dir,
+                fail_remaining: 0,
+            }),
+            _guard: Some(guard),
+        });
+        assert_eq!(stats.active_lazy_mounts(), 1);
+
+        mgr.handle_outcome(IncomingPifsOutcome::Eager(drop1));
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("in-flight publish did not start");
+
+        let (teardown_done_tx, teardown_done_rx) = std_mpsc::channel::<()>();
+        let mgr_for_td = Arc::clone(&mgr);
+        let td_thread = std::thread::spawn(move || {
+            mgr_for_td.teardown();
+            let _ = teardown_done_tx.send(());
+        });
+
+        // Teardown must stay blocked while the in-flight publish is running, keeping the mount
+        // guard active until publication finishes.
+        assert!(
+            teardown_done_rx
+                .recv_timeout(Duration::from_millis(120))
+                .is_err(),
+            "teardown returned before in-flight clipboard publish finished"
+        );
+        assert!(
+            !first_finished.load(Ordering::Acquire),
+            "test invariant broken: publish should still be blocked"
+        );
+        assert_eq!(
+            stats.active_lazy_mounts(),
+            1,
+            "lazy mount must not unmount before in-flight clipboard publish finishes"
+        );
+
+        // Enqueue attempts while closing / after teardown must be ignored.
+        assert_eq!(mgr.clipboard.reserve_generation(), None);
+        mgr.clipboard
+            .enqueue_reserved(u64::MAX, 11, vec![path_after]);
+        release_tx.send(()).expect("failed to release publish");
+
+        teardown_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("teardown did not finish after publish completed");
+        td_thread.join().unwrap();
+        assert!(first_finished.load(Ordering::Acquire));
+        assert_eq!(stats.active_lazy_mounts(), 0);
+
+        mgr.handle_outcome(IncomingPifsOutcome::Eager(drop_after));
+        assert_eq!(
+            *published.lock().unwrap(),
+            vec![vec![path1]],
+            "post-teardown enqueue must produce zero extra clipboard calls"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f6_older_lazy_drop_cannot_overwrite_newer_eager_drop() {
+        let root = unique_temp_dir("f6-clip-ordering");
+        let drop10 = test_staged_drop(10, &root, "lazy10.txt");
+        let drop11 = test_staged_drop(11, &root, "eager11.txt");
+        let path10 = top_level_staged_paths(&drop10)[0].clone();
+        let path11 = top_level_staged_paths(&drop11)[0].clone();
+
+        let published: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = std_mpsc::channel::<()>();
+        let pub_log = Arc::clone(&published);
+        let p11_match = path11.clone();
+        let publish_fn: ClipboardPublishFn = Arc::new(move |paths| {
+            pub_log.lock().unwrap().push(paths.to_vec());
+            if paths == std::slice::from_ref(&p11_match) {
+                let _ = done_tx.send(());
+            }
+            Ok(())
+        });
+
+        let mgr = HostPifsManager::new_with_clipboard_publisher(
+            HostPifsManagerConfig {
+                staging_root: root.clone(),
+                mount_root: root.join("mounts"),
+                publish_to_clipboard: true,
+                ..HostPifsManagerConfig::default()
+            },
+            Arc::new(PinnedHostStats::new()),
+            publish_fn,
+        );
+
+        let gen10 = mgr
+            .clipboard
+            .reserve_generation()
+            .expect("gen for lazy drop #10");
+        let gen11 = mgr
+            .clipboard
+            .reserve_generation()
+            .expect("gen for eager drop #11");
+        assert!(gen10 < gen11);
+
+        mgr.clipboard
+            .enqueue_reserved(gen11, 11, vec![path11.clone()]);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("eager drop #11 did not publish");
+
+        // Late enqueue from older lazy drop #10 must be dropped cleanly.
+        mgr.clipboard.enqueue_reserved(gen10, 10, vec![path10]);
+        assert!(mgr.clipboard.shutdown(PIFS_CLIPBOARD_SHUTDOWN_TIMEOUT));
+
+        assert_eq!(
+            *published.lock().unwrap(),
+            vec![vec![path11]],
+            "stale lazy drop #10 must have 0 publishes and must not overwrite eager drop #11"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f6_cancel_transfer_blocks_late_enqueue_race() {
+        let root = unique_temp_dir("f6-clip-cancel-race");
+        let drop42 = test_staged_drop(42, &root, "lazy42.txt");
+        let path42 = top_level_staged_paths(&drop42)[0].clone();
+
+        let published: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let pub_log = Arc::clone(&published);
+        let publish_fn: ClipboardPublishFn = Arc::new(move |paths| {
+            pub_log.lock().unwrap().push(paths.to_vec());
+            Ok(())
+        });
+
+        let mgr = HostPifsManager::new_with_clipboard_publisher(
+            HostPifsManagerConfig {
+                staging_root: root.clone(),
+                mount_root: root.join("mounts"),
+                publish_to_clipboard: true,
+                ..HostPifsManagerConfig::default()
+            },
+            Arc::new(PinnedHostStats::new()),
+            publish_fn,
+        );
+
+        let gen42 = mgr
+            .clipboard
+            .reserve_generation()
+            .expect("gen for transfer #42");
+        assert!(
+            mgr.clipboard
+                .cancel_transfer_and_wait(42, PIFS_CLIPBOARD_SHUTDOWN_TIMEOUT)
+        );
+        mgr.clipboard.enqueue_reserved(gen42, 42, vec![path42]);
+        assert!(mgr.clipboard.shutdown(PIFS_CLIPBOARD_SHUTDOWN_TIMEOUT));
+
+        assert!(
+            published.lock().unwrap().is_empty(),
+            "cancelled transfer #42 must produce 0 publishes on late enqueue"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
