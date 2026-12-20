@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::ptr;
 
 use crate::apple::ffi;
+use crate::avc::{AvcAccessUnit, AvcParamSets};
 use crate::now_monotonic_us;
 use crate::types::{
     ColorMatrix, EncodedFrame, FrameBacking, HevcParamSets, MediaError, Nv12PlanesRef, PixelFormat,
@@ -839,6 +840,350 @@ impl MacHevcDecoder {
 impl Drop for MacHevcDecoder {
     fn drop(&mut self) {
         // Retire the token first: from here on every callback of this decoder resolves to nothing.
+        DECODE_CONTEXTS.retire(self.callback_token);
+        self.teardown_session();
+    }
+}
+
+/// Apple Silicon / A-series low-latency hardware H.264 / AVC decoder (`VTDecompressionSession`,
+/// `kCMVideoCodecType_H264`) outputting Metal-compatible `IOSurface`-backed [`MacPixelBuffer`]s
+/// on both macOS and iPadOS/iOS.
+pub struct MacAvcDecoder {
+    session: Option<ffi::VTDecompressionSessionRef>,
+    format_desc: Option<ffi::CMFormatDescriptionRef>,
+    last_param_sets: Option<AvcParamSets>,
+    session_creates: u64,
+    ctx: std::sync::Arc<DecodeContext>,
+    callback_token: usize,
+    matrix: ColorMatrix,
+}
+
+/// Cross-Apple alias for [`MacAvcDecoder`] used by shared macOS + iPadOS/iOS code.
+pub type AppleAvcDecoder = MacAvcDecoder;
+
+// SAFETY: `VTDecompressionSessionRef` and `CMFormatDescriptionRef` are exclusively owned by
+// `MacAvcDecoder` (all decode/reconfigure operations require `&mut self`, callbacks reach the
+// shared `DecodeContext` only through its registry token, and `Drop` retires that token).
+unsafe impl Send for MacAvcDecoder {}
+
+impl MacAvcDecoder {
+    /// Construct a new VideoToolbox H.264 decoder (lazily creates `VTDecompressionSession` on
+    /// the first access unit carrying SPS + PPS).
+    pub fn new(matrix: ColorMatrix) -> Self {
+        let ctx = std::sync::Arc::new(DecodeContext {
+            fence: CallbackFence::new(),
+        });
+        let callback_token = DECODE_CONTEXTS.register(std::sync::Arc::clone(&ctx));
+        Self {
+            session: None,
+            format_desc: None,
+            last_param_sets: None,
+            session_creates: 0,
+            ctx,
+            callback_token,
+            matrix,
+        }
+    }
+
+    /// Number of times `VTDecompressionSessionCreate` has been called on this decoder.
+    pub fn session_creates(&self) -> u64 {
+        self.session_creates
+    }
+
+    /// Cumulative count of late/abandoned output callbacks discarded by this decoder.
+    pub fn late_callbacks(&self) -> u64 {
+        self.ctx.fence.late_callbacks()
+    }
+
+    fn teardown_session(&mut self) {
+        self.ctx.fence.invalidate();
+        if let Some(session) = self.session.take() {
+            let session = RetiredDecompressionSession(session);
+            let _ = run_bounded_teardown("vt-avc-decoder-invalidate", TEARDOWN_BUDGET, move || {
+                session.invalidate_and_release();
+            });
+        }
+        if let Some(desc) = self.format_desc.take() {
+            // SAFETY: Releases owned `CMFormatDescriptionRef`.
+            unsafe { ffi::CFRelease(desc.cast()) };
+        }
+    }
+
+    fn init_with_param_sets(&mut self, ps: &AvcParamSets) -> Result<(), MediaError> {
+        if ps.is_empty() {
+            return Err(MediaError::InvalidBitstream(
+                "empty H.264 parameter sets".into(),
+            ));
+        }
+        if self.last_param_sets.as_ref() == Some(ps) && self.session.is_some() {
+            return Ok(());
+        }
+
+        self.teardown_session();
+
+        let ptrs: [*const u8; 2] = [ps.sps.as_ptr(), ps.pps.as_ptr()];
+        let sizes: [usize; 2] = [ps.sps.len(), ps.pps.len()];
+        let mut format_desc: ffi::CMFormatDescriptionRef = ptr::null();
+
+        // SAFETY: `ptrs` and `sizes` hold 2 valid H.264 parameter sets (SPS, PPS);
+        // NAL unit length header size is 4 bytes (AVCC).
+        let st = unsafe {
+            ffi::CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                ptr::null(),
+                2,
+                ptrs.as_ptr(),
+                sizes.as_ptr(),
+                4,
+                &mut format_desc,
+            )
+        };
+        if st != 0 || format_desc.is_null() {
+            return Err(MediaError::OsStatus {
+                context: "CMVideoFormatDescriptionCreateFromH264ParameterSets",
+                status: st,
+            });
+        }
+
+        let dst_attrs = new_cf_dict(4);
+        let _dst_guard = CfGuard(dst_attrs.cast());
+        let iosurface_props = new_cf_dict(0);
+        let _ios_guard = CfGuard(iosurface_props.cast());
+        let pix_fmt = cf_number_i32(cv_pixel_format_for(PixelFormat::Nv12, self.matrix) as i32);
+        let _pix_guard = CfGuard(pix_fmt.cast());
+
+        // SAFETY: Setting standard CoreVideo destination buffer keys with valid CF values.
+        unsafe {
+            ffi::CFDictionarySetValue(
+                dst_attrs,
+                ffi::kCVPixelBufferPixelFormatTypeKey.cast(),
+                pix_fmt.cast(),
+            );
+            ffi::CFDictionarySetValue(
+                dst_attrs,
+                ffi::kCVPixelBufferIOSurfacePropertiesKey.cast(),
+                iosurface_props.cast(),
+            );
+            ffi::CFDictionarySetValue(
+                dst_attrs,
+                ffi::kCVPixelBufferMetalCompatibilityKey.cast(),
+                ffi::kCFBooleanTrue.cast(),
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        let decoder_spec = new_cf_dict(2);
+        #[cfg(target_os = "macos")]
+        let _decoder_spec_guard = CfGuard(decoder_spec.cast());
+        #[cfg(target_os = "macos")]
+        // SAFETY: Setting VideoToolbox SDK hardware decoder specification constants on a valid
+        // mutable CFDictionary. On iOS/iPadOS these keys are unavailable and hardware decode is
+        // selected by default.
+        unsafe {
+            ffi::CFDictionarySetValue(
+                decoder_spec,
+                ffi::kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder.cast(),
+                ffi::kCFBooleanTrue.cast(),
+            );
+            ffi::CFDictionarySetValue(
+                decoder_spec,
+                ffi::kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder.cast(),
+                ffi::kCFBooleanTrue.cast(),
+            );
+        }
+        #[cfg(target_os = "macos")]
+        let decoder_spec_ref: ffi::CFDictionaryRef = decoder_spec.cast();
+        #[cfg(not(target_os = "macos"))]
+        let decoder_spec_ref: ffi::CFDictionaryRef = ptr::null();
+
+        let cb_rec = ffi::VTDecompressionOutputCallbackRecord {
+            decompression_output_callback: Some(vt_decode_callback),
+            decompression_output_ref_con: ptr::without_provenance_mut(self.callback_token),
+        };
+
+        let mut session: ffi::VTDecompressionSessionRef = ptr::null_mut();
+        // SAFETY: Valid `format_desc`, `decoder_spec_ref`, and destination attributes; callback
+        // refcon is an opaque registry token that is never dereferenced.
+        let status = unsafe {
+            ffi::VTDecompressionSessionCreate(
+                ptr::null(),
+                format_desc,
+                decoder_spec_ref,
+                dst_attrs.cast(),
+                &raw const cb_rec,
+                &mut session,
+            )
+        };
+        if status != 0 || session.is_null() {
+            // SAFETY: Balance `format_desc` created above on failure.
+            unsafe { ffi::CFRelease(format_desc.cast()) };
+            return Err(MediaError::OsStatus {
+                context: "VTDecompressionSessionCreate(H264)",
+                status,
+            });
+        }
+
+        // Request real-time low-latency decoding and disable power-efficiency downclocking.
+        // SAFETY: `session` is a live `VTDecompressionSessionRef` and keys/values are SDK constants.
+        unsafe {
+            let _ = ffi::VTSessionSetProperty(
+                session.cast(),
+                ffi::kVTDecompressionPropertyKey_RealTime,
+                ffi::kCFBooleanTrue,
+            );
+            let _ = ffi::VTSessionSetProperty(
+                session.cast(),
+                kVTDecompressionPropertyKey_MaximizePowerEfficiency,
+                ffi::kCFBooleanFalse,
+            );
+        }
+
+        self.format_desc = Some(format_desc);
+        self.session = Some(session);
+        self.last_param_sets = Some(ps.clone());
+        self.session_creates += 1;
+        Ok(())
+    }
+
+    /// Decode a parsed H.264 / AVC [`AvcAccessUnit`] synchronously into a GPU-resident
+    /// `IOSurface`-backed [`VideoFrame`].
+    pub fn decode_au(
+        &mut self,
+        au: &AvcAccessUnit,
+        frame_id: u32,
+        capture_ts_us: u64,
+    ) -> Result<VideoFrame, MediaError> {
+        if let Some(ps) = &au.param_sets
+            && !ps.is_empty()
+        {
+            self.init_with_param_sets(ps)?;
+        }
+
+        let (Some(session), Some(format_desc)) = (self.session, self.format_desc) else {
+            return Err(MediaError::AwaitingKeyframe);
+        };
+
+        let len = au.avcc_payload.len();
+        if len == 0 {
+            return Err(MediaError::InvalidBitstream(
+                "empty H.264 AVCC payload".into(),
+            ));
+        }
+
+        let mut block: ffi::CMBlockBufferRef = ptr::null_mut();
+        // SAFETY: Allocates CoreMedia-owned block buffer of exact length `len`.
+        let st = unsafe {
+            ffi::CMBlockBufferCreateWithMemoryBlock(
+                ptr::null(),
+                ptr::null_mut(),
+                len,
+                ptr::null(),
+                ptr::null(),
+                0,
+                len,
+                ffi::kCMBlockBufferAssureMemoryNowFlag,
+                &mut block,
+            )
+        };
+        if st != 0 || block.is_null() {
+            return Err(MediaError::OsStatus {
+                context: "CMBlockBufferCreateWithMemoryBlock(H264)",
+                status: st,
+            });
+        }
+        let _block_guard = CfGuard(block.cast());
+
+        // SAFETY: `block` has assured memory of length `len`, matching `au.avcc_payload`.
+        let rep = unsafe {
+            ffi::CMBlockBufferReplaceDataBytes(
+                au.avcc_payload.as_ptr().cast::<c_void>(),
+                block,
+                0,
+                len,
+            )
+        };
+        if rep != 0 {
+            return Err(MediaError::OsStatus {
+                context: "CMBlockBufferReplaceDataBytes(H264)",
+                status: rep,
+            });
+        }
+
+        let timing = ffi::CMSampleTimingInfo {
+            duration: ffi::CMTime::INVALID,
+            presentation_time_stamp: ffi::CMTime::new(frame_id as i64, 1000),
+            decode_time_stamp: ffi::CMTime::INVALID,
+        };
+        let sample_size = len;
+        let mut sample: ffi::CMSampleBufferRef = ptr::null_mut();
+
+        // SAFETY: All pointers (`block`, `format_desc`, `timing`, `sample_size`) are valid.
+        let s_st = unsafe {
+            ffi::CMSampleBufferCreateReady(
+                ptr::null(),
+                block,
+                format_desc,
+                1,
+                1,
+                &raw const timing,
+                1,
+                &raw const sample_size,
+                &mut sample,
+            )
+        };
+        if s_st != 0 || sample.is_null() {
+            return Err(MediaError::OsStatus {
+                context: "CMSampleBufferCreateReady(H264)",
+                status: s_st,
+            });
+        }
+        let _sample_guard = CfGuard(sample.cast());
+
+        let ticket = self.ctx.fence.begin(());
+        // SAFETY: `session` and `sample` are valid; `ticket` is an opaque token never dereferenced.
+        let d_st = unsafe {
+            ffi::VTDecompressionSessionDecodeFrame(
+                session,
+                sample,
+                0,
+                ptr::without_provenance_mut(ticket),
+                ptr::null_mut(),
+            )
+        };
+        if d_st != 0 {
+            self.ctx.fence.cancel(ticket);
+            return Err(MediaError::OsStatus {
+                context: "VTDecompressionSessionDecodeFrame(H264)",
+                status: d_st,
+            });
+        }
+
+        let decode_done_us = now_monotonic_us();
+        let pb = self
+            .ctx
+            .fence
+            .wait(ticket, std::time::Duration::ZERO)
+            .map_err(|_| {
+                MediaError::InvalidBitstream(
+                    "VideoToolbox H.264 decoder produced no output frame".into(),
+                )
+            })??;
+
+        Ok(VideoFrame {
+            frame_id,
+            width: pb.width(),
+            height: pb.height(),
+            pixel_format: PixelFormat::Nv12,
+            matrix: self.matrix,
+            is_keyframe: au.is_keyframe,
+            capture_ts_us,
+            decode_done_us,
+            backing: FrameBacking::MacPixelBuffer(pb),
+        })
+    }
+}
+
+impl Drop for MacAvcDecoder {
+    fn drop(&mut self) {
         DECODE_CONTEXTS.retire(self.callback_token);
         self.teardown_session();
     }

@@ -5,8 +5,8 @@ pub mod codec;
 pub mod ffi;
 
 pub use crate::apple::{
-    AppleHevcDecoder, ApplePixelBuffer, MacHevcDecoder, MacPixelBuffer,
-    ca_media_time_to_monotonic_us, elevate_media_thread_qos,
+    AppleAvcDecoder, AppleHevcDecoder, ApplePixelBuffer, MacAvcDecoder, MacHevcDecoder,
+    MacPixelBuffer, ca_media_time_to_monotonic_us, elevate_media_thread_qos,
 };
 pub use capture::{
     CapturedMacFrame, MacCaptureConfig, MacCaptureStats, MacScreenCapturer, MacVirtualDisplay,

@@ -5,7 +5,10 @@
 pub mod codec;
 pub mod ffi;
 
-pub use codec::{AppleHevcDecoder, ApplePixelBuffer, MacHevcDecoder, MacPixelBuffer};
+pub use codec::{
+    AppleAvcDecoder, AppleHevcDecoder, ApplePixelBuffer, MacAvcDecoder, MacHevcDecoder,
+    MacPixelBuffer,
+};
 
 /// Convert an Apple `CACurrentMediaTime()` / `CAMetalDrawable.presentedTime` timestamp (seconds
 /// on the Mach monotonic clock) into [`crate::now_monotonic_us`] microseconds so compositor

@@ -149,11 +149,7 @@ unsafe extern "C" {
         value_ptr: *const c_void,
     ) -> CFNumberRef;
 
-    pub fn CFNumberGetValue(
-        number: CFNumberRef,
-        the_type: CFIndex,
-        value_ptr: *mut c_void,
-    ) -> u8;
+    pub fn CFNumberGetValue(number: CFNumberRef, the_type: CFIndex, value_ptr: *mut c_void) -> u8;
 
     pub fn CFArrayCreate(
         allocator: CFAllocatorRef,
@@ -223,9 +219,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub static kCMSampleAttachmentKey_NotSync: CFStringRef;
 
-    pub fn CMSampleBufferGetFormatDescription(
-        sbuf: CMSampleBufferRef,
-    ) -> CMFormatDescriptionRef;
+    pub fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
 
     pub fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
 
@@ -243,6 +237,15 @@ unsafe extern "C" {
         parameter_set_size_out: *mut usize,
         parameter_set_count_out: *mut usize,
         nal_unit_header_length_out: *mut i32,
+    ) -> OSStatus;
+
+    pub fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        allocator: CFAllocatorRef,
+        parameter_set_count: usize,
+        parameter_set_pointers: *const *const u8,
+        parameter_set_sizes: *const usize,
+        nal_unit_header_length: i32,
+        format_description_out: *mut CMFormatDescriptionRef,
     ) -> OSStatus;
 
     pub fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
@@ -299,6 +302,10 @@ unsafe extern "C" {
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
     pub static kVTDecompressionPropertyKey_RealTime: CFStringRef;
+    #[cfg(target_os = "macos")]
+    pub static kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: CFStringRef;
+    #[cfg(target_os = "macos")]
+    pub static kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: CFStringRef;
 
     pub fn VTSessionCopyProperty(
         session: CFTypeRef,

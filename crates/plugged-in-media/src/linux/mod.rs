@@ -6,11 +6,13 @@
 //! eliminating subprocess forks, UDP loopback AU splitting, 1 MB pipe readback, and
 //! 3.11 MB/frame CPU copies.
 
+pub mod avc;
 pub mod encode;
 pub mod gst_ffi;
 pub mod opus;
 mod range;
 
+pub use avc::{LinuxVaapiAvcDecoder, prewarm_vaapi_avc_decoder_plugins};
 pub use encode::{LinuxEncoderSource, LinuxVaapiHevcEncoder, prewarm_vaapi_encoder_plugins};
 
 /// Pre-warm GStreamer `dlopen` + VA-API HEVC decoder plugin (`vah265dec`) once per Linux process.
@@ -195,7 +197,10 @@ impl ReaderExitState {
     }
 }
 
-struct ReaderExitGuard(Arc<ReaderExitState>, Option<Arc<dyn Fn() + Send + Sync>>);
+pub(super) struct ReaderExitGuard(
+    pub(super) Arc<ReaderExitState>,
+    pub(super) Option<Arc<dyn Fn() + Send + Sync>>,
+);
 
 impl Drop for ReaderExitGuard {
     fn drop(&mut self) {
@@ -472,6 +477,26 @@ pub struct LinuxDmabufFrame {
 }
 
 impl LinuxDmabufFrame {
+    pub(super) fn from_parts(
+        sample: Arc<OwnedGstSample>,
+        width: u32,
+        height: u32,
+        drm_fourcc: u32,
+        drm_modifier: u64,
+        num_planes: usize,
+        planes: [LinuxDmabufPlane; 2],
+    ) -> Self {
+        Self {
+            sample,
+            width,
+            height,
+            drm_fourcc,
+            drm_modifier,
+            num_planes,
+            planes,
+        }
+    }
+
     /// Wait for Linux kernel implicit write fences (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE` + `poll`)
     /// on all unique backing DMA-BUF objects before Vulkan reads from them.
     pub fn wait_read_ready(&self, timeout_ms: i32) -> Result<(), MediaError> {
@@ -527,7 +552,7 @@ impl LinuxDmabufFrame {
     }
 }
 
-fn stat_fd_dev_ino(fd: i32) -> (u64, u64) {
+pub(super) fn stat_fd_dev_ino(fd: i32) -> (u64, u64) {
     if fd < 0 {
         return (0, 0);
     }
@@ -541,11 +566,11 @@ fn stat_fd_dev_ino(fd: i32) -> (u64, u64) {
     }
 }
 
-struct SubmittedMeta {
-    frame_id: u32,
-    capture_ts_us: u64,
-    reasm_done_us: u64,
-    is_keyframe: bool,
+pub(super) struct SubmittedMeta {
+    pub(super) frame_id: u32,
+    pub(super) capture_ts_us: u64,
+    pub(super) reasm_done_us: u64,
+    pub(super) is_keyframe: bool,
 }
 
 /// Decoded Linux VA-API frame along with receiver-side timing metadata.
@@ -566,13 +591,13 @@ pub enum LinuxDecoderMode {
     VulkanSubprocess,
 }
 
-struct InProcessPipeline {
-    api: &'static GstApi,
-    pipeline: *mut c_void,
-    appsrc: *mut c_void,
-    appsink: *mut c_void,
-    stop_flag: Arc<AtomicBool>,
-    send_eos_on_stop: bool,
+pub(super) struct InProcessPipeline {
+    pub(super) api: &'static GstApi,
+    pub(super) pipeline: *mut c_void,
+    pub(super) appsrc: *mut c_void,
+    pub(super) appsink: *mut c_void,
+    pub(super) stop_flag: Arc<AtomicBool>,
+    pub(super) send_eos_on_stop: bool,
 }
 
 // SAFETY: GStreamer pipeline/element handles are accessed under exclusive `&mut self` on the
@@ -1424,7 +1449,7 @@ impl Drop for LinuxVaapiHevcDecoder {
 }
 
 // gst_ffi returns strings. Preserve hard sync-file errors for recovery.
-fn decoder_fence_error(error: MediaError) -> MediaError {
+pub(super) fn decoder_fence_error(error: MediaError) -> MediaError {
     match error {
         MediaError::Unavailable(msg) if msg.starts_with("DMA-BUF fence timed out after ") => {
             MediaError::FrameDropped(msg)

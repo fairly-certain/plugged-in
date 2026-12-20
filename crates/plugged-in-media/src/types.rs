@@ -9,6 +9,8 @@ use thiserror::Error;
 pub enum VideoCodec {
     /// H.265 / HEVC (primary: Apple Silicon VideoToolbox, NVENC, VA-API, iOS/Android).
     Hevc = 1,
+    /// H.264 / AVC (in-process VA-API `vah264dec` on Linux, VideoToolbox `avc1` on Apple).
+    Avc = 2,
 }
 
 /// Pixel memory layout for uncompressed video frames.

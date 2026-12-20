@@ -7,6 +7,7 @@ use std::time::Instant;
 
 pub mod abr;
 pub mod audio;
+pub mod avc;
 pub mod bounded_native;
 pub mod codec_limits;
 pub mod decoder;
@@ -38,6 +39,10 @@ pub fn now_monotonic_us() -> u64 {
 }
 
 pub use abr::{LiveAbrAction, LiveVideoAbr, VirtualAbrV4};
+pub use avc::{
+    AVC_AUD_NALU, AvcAccessUnit, AvcDecoder, AvcOutputMode, AvcParamSets, avc_au_to_annex_b,
+    parse_avc_annex_b, parse_avc_sps_dimensions, remove_emulation_prevention,
+};
 pub use bounded_native::{
     AbandonedWorker, CALLBACK_WAIT_BUDGET, TEARDOWN_BUDGET, TeardownOutcome,
     abandoned_native_worker_count, abandoned_native_worker_total, abandoned_native_workers,
@@ -77,6 +82,6 @@ pub use wire::{
     CursorDatagramFilter, DEFAULT_REORDER_GRACE_US, FLAG_FEC_STRIDED, FLAG_HAS_EXT_META,
     FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT, FLAG_KEYFRAME, FrameReassembler, ReassemblerDrop,
     ReassemblerDropReason, ReassemblerStats, SliceConfig, VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC,
-    uses_deferred_parity,
     VideoSliceHeader, slice_encoded_frame, slice_encoded_frame_cb, slice_encoded_frame_cb_with_ext,
+    uses_deferred_parity,
 };
