@@ -13,7 +13,7 @@
 //!   staging directory and enforcing exact declared `size_bytes` and `max_quota_bytes`.
 //! - All code is 100% safe Rust (`#![forbid(unsafe_code)]`) with zero new dependencies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -21,14 +21,16 @@ use std::io::{Read, Write};
 use std::io::{Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak, mpsc as std_mpsc};
+#[cfg(test)]
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use plugged_in_platform::{LAZY_FS_ROOT_HANDLE, LazyFsEntry, LazyFsError, LazyRemoteFs};
 use plugged_in_protocol::{
-    DropOrigin, DropTargetHint, FileAccept, FileCancel, FileChunk, FileComplete, FileEntryMeta,
-    FileOffer, FileReject, FileRejectReason, FsError, FsErrorCode, FsReadDirReq, FsReadDirResp,
-    FsReadRangeReq, FsReadRangeResp, FsStatReq, FsStatResp, PIFS_MAX_CHUNK_BYTES,
+    CarrierTier, DropOrigin, DropTargetHint, FileAccept, FileCancel, FileChunk, FileComplete,
+    FileEntryMeta, FileOffer, FileReject, FileRejectReason, FsError, FsErrorCode, FsReadDirReq,
+    FsReadDirResp, FsReadRangeReq, FsReadRangeResp, FsStatReq, FsStatResp, PIFS_MAX_CHUNK_BYTES,
     PIFS_MAX_ENTRIES_PER_OFFER, PIFS_MAX_MOUNT_FAIL_REASON_BYTES, PIFS_MAX_MOUNT_LABEL_BYTES,
     PIFS_MAX_NAME_BYTES, PIFS_MAX_READDIR_ENTRIES, PifsCapabilities, PifsMessage, TransferMode,
     evaluate_file_transfer_policy, is_valid_mount_label, validate_safe_basename,
@@ -91,7 +93,28 @@ const MAX_EAGER_COLLISION_RETRIES: usize = 1000;
 const PIFS_CLIPBOARD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounded capacity of the internal [`PifsRemoteLazyFs`] driver request queue.
-const LAZY_RPC_QUEUE_CAP: usize = 32;
+const LAZY_RPC_QUEUE_CAP: usize = 64;
+
+/// Maximum number of pipelined `FsReadRangeReq`s allowed in flight on a single lazy channel.
+const LAZY_MAX_INFLIGHT_RPCS: usize = 32;
+
+/// Maximum number of concurrent blocking `FsReadRangeReq` workers on the sender side.
+const LAZY_MAX_CONCURRENT_SERVER_READS: usize = 32;
+
+/// Maximum number of queued lazy server requests waiting for concurrency or outbound capacity.
+const LAZY_MAX_PENDING_SERVER_REQS: usize = 64;
+
+/// Maximum number of open read-only file descriptors cached per active lazy offer.
+const LAZY_FD_CACHE_CAPACITY: usize = 32;
+
+/// Bounded queue depth for the dedicated blocking eager-staging writer task.
+const EAGER_WRITER_QUEUE_CAP: usize = 64;
+
+/// Bounded wait when sending best-effort `FileCancel` before resetting a stalled stream.
+const PIFS_CANCEL_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Maximum number of abandoned multi-slice `req_id`s remembered to safely discard late replies.
+const LAZY_MAX_ABANDONED_REQ_IDS: usize = 1024;
 
 /// First handle reserved for offered files/directories (`1` is [`LAZY_FS_ROOT_HANDLE`]).
 const FIRST_ENTRY_HANDLE: u64 = 2;
@@ -257,6 +280,39 @@ impl Default for ClientPifsConfig {
             offer_timeout: PIFS_DEFAULT_OFFER_TIMEOUT,
             mount_ack_timeout: PIFS_DEFAULT_MOUNT_ACK_TIMEOUT,
         }
+    }
+}
+
+/// Whether eager pacing may lift the default rate cap on `DirectLan` paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PifsPacingPolicy {
+    /// Automatic pacing (`PifsPacingConfig::default()` with `DirectLan` boost enabled).
+    Auto,
+    /// Caller-supplied pacing override respected verbatim even if field values match default.
+    Explicit(PifsPacingConfig),
+}
+
+/// Resolve effective eager pacing for `session`.
+///
+/// Explicit caller configs ([`PifsPacingPolicy::Explicit`]) are respected verbatim even when
+/// their field values match [`PifsPacingConfig::default`]. Automatic pacing lifts the artificial
+/// `48 MiB/s` rate cap strictly on [`CarrierTier::DirectLan`] while keeping `64 KiB` chunks and
+/// cooperative yields so Quinn send queues stay shallow for `VO` control datagrams.
+fn resolve_eager_pacing(policy: PifsPacingPolicy, session: &PeerSession) -> PifsPacingConfig {
+    let config = match policy {
+        PifsPacingPolicy::Explicit(config) => return config,
+        PifsPacingPolicy::Auto => PifsPacingConfig::default(),
+    };
+    if matches!(
+        session.stats().effective_carrier_tier(),
+        CarrierTier::DirectLan
+    ) {
+        PifsPacingConfig {
+            max_bytes_per_sec: 0,
+            ..config
+        }
+    } else {
+        config
     }
 }
 
@@ -511,6 +567,42 @@ fn mtime_unix_ns(meta: &fs::Metadata) -> u128 {
 struct FileSnapshot {
     size_bytes: u64,
     mtime_unix_ns: u128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_unix_ns: i128,
+}
+
+impl FileSnapshot {
+    fn from_metadata(meta: &fs::Metadata, size_bytes: u64) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ctime_unix_ns = i128::from(meta.ctime())
+                .saturating_mul(1_000_000_000)
+                .saturating_add(i128::from(meta.ctime_nsec()));
+            Self {
+                size_bytes,
+                mtime_unix_ns: mtime_unix_ns(meta),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_unix_ns,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                size_bytes,
+                mtime_unix_ns: mtime_unix_ns(meta),
+            }
+        }
+    }
+
+    fn matches_metadata(&self, meta: &fs::Metadata) -> bool {
+        meta.is_file() && Self::from_metadata(meta, meta.len()) == *self
+    }
 }
 
 fn basename_string(path: &Path) -> Result<String, PifsError> {
@@ -729,13 +821,8 @@ impl CatalogBuilder {
         self.handles.insert(handle, path.to_path_buf());
         self.meta_by_handle.insert(handle, entry);
         if !is_dir {
-            self.snapshot_by_handle.insert(
-                handle,
-                FileSnapshot {
-                    size_bytes,
-                    mtime_unix_ns: mtime_unix_ns(&meta),
-                },
-            );
+            self.snapshot_by_handle
+                .insert(handle, FileSnapshot::from_metadata(&meta, size_bytes));
         }
         self.children.entry(parent_handle).or_default().push(handle);
 
@@ -2482,12 +2569,14 @@ async fn send_reject_and_finish(tx: &mut PifsSender, transfer_id: u64, reason: F
 }
 
 async fn send_cancel_and_reset(tx: &mut PifsSender, transfer_id: u64, reason: &str) {
-    let _ = tx
-        .send(&PifsMessage::FileCancel(FileCancel {
+    let _ = tokio::time::timeout(
+        PIFS_CANCEL_SEND_TIMEOUT,
+        tx.send(&PifsMessage::FileCancel(FileCancel {
             transfer_id,
             reason: sanitize_cancel_reason(reason),
-        }))
-        .await;
+        })),
+    )
+    .await;
     tx.cancel();
 }
 
@@ -2612,12 +2701,15 @@ pub async fn send_file_offer(
         offer_timeout,
         ..ClientPifsConfig::default()
     };
-    send_file_offer_with_config(
+    send_file_offer_with_config_policy_and_caps(
         session,
         catalog,
+        catalog.offer.transfer_id,
         policy,
         config,
+        PifsPacingPolicy::Auto,
         PifsDirection::ViewerToHost,
+        None,
         cancel_rx,
         None,
     )
@@ -2658,6 +2750,34 @@ async fn send_file_offer_with_config_and_caps(
     config: ClientPifsConfig,
     direction: PifsDirection,
     allowed_caps: Option<PifsCapabilities>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    progress_tx: Option<watch::Sender<PifsTransferProgress>>,
+) -> Result<ClientPifsResult, PifsError> {
+    send_file_offer_with_config_policy_and_caps(
+        session,
+        catalog,
+        public_transfer_id,
+        policy,
+        config,
+        PifsPacingPolicy::Explicit(config.pacing),
+        direction,
+        allowed_caps,
+        cancel_rx,
+        progress_tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_file_offer_with_config_policy_and_caps(
+    session: &PeerSession,
+    catalog: &PifsOfferCatalog,
+    public_transfer_id: u64,
+    policy: PifsPolicy,
+    config: ClientPifsConfig,
+    pacing_policy: PifsPacingPolicy,
+    direction: PifsDirection,
+    allowed_caps: Option<PifsCapabilities>,
     mut cancel_rx: Option<watch::Receiver<bool>>,
     progress_tx: Option<watch::Sender<PifsTransferProgress>>,
 ) -> Result<ClientPifsResult, PifsError> {
@@ -2692,13 +2812,14 @@ async fn send_file_offer_with_config_and_caps(
             }
         }
     };
+    let effective_pacing = resolve_eager_pacing(pacing_policy, session);
     send_file_offer_on_channel_until(
         channel,
         catalog,
         public_transfer_id,
         policy,
         deadline,
-        config.pacing,
+        effective_pacing,
         direction,
         allowed_caps,
         cancel_rx,
@@ -2760,12 +2881,13 @@ pub(crate) async fn send_file_offer_with_mount_ack(
         mount_ack_timeout,
         ..ClientPifsConfig::default()
     };
-    send_file_offer_with_mount_ack_paced(
+    send_file_offer_with_mount_ack_paced_policy(
         session,
         catalog,
         catalog.offer.transfer_id,
         policy,
         config,
+        PifsPacingPolicy::Auto,
         PifsDirection::ViewerToHost,
         None,
         cancel_rx,
@@ -2774,6 +2896,7 @@ pub(crate) async fn send_file_offer_with_mount_ack(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_file_offer_with_mount_ack_paced(
     session: &PeerSession,
@@ -2783,15 +2906,44 @@ pub(crate) async fn send_file_offer_with_mount_ack_paced(
     config: ClientPifsConfig,
     direction: PifsDirection,
     allowed_caps: Option<PifsCapabilities>,
-    mut cancel_rx: Option<watch::Receiver<bool>>,
+    cancel_rx: Option<watch::Receiver<bool>>,
     progress_tx: Option<watch::Sender<PifsTransferProgress>>,
 ) -> Result<(ClientPifsResult, bool, Option<String>), PifsError> {
-    let res = send_file_offer_with_config_and_caps(
+    send_file_offer_with_mount_ack_paced_policy(
         session,
         catalog,
         public_transfer_id,
         policy,
         config,
+        PifsPacingPolicy::Explicit(config.pacing),
+        direction,
+        allowed_caps,
+        cancel_rx,
+        progress_tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_file_offer_with_mount_ack_paced_policy(
+    session: &PeerSession,
+    catalog: &PifsOfferCatalog,
+    public_transfer_id: u64,
+    policy: PifsPolicy,
+    config: ClientPifsConfig,
+    pacing_policy: PifsPacingPolicy,
+    direction: PifsDirection,
+    allowed_caps: Option<PifsCapabilities>,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+    progress_tx: Option<watch::Sender<PifsTransferProgress>>,
+) -> Result<(ClientPifsResult, bool, Option<String>), PifsError> {
+    let res = send_file_offer_with_config_policy_and_caps(
+        session,
+        catalog,
+        public_transfer_id,
+        policy,
+        config,
+        pacing_policy,
         direction,
         allowed_caps,
         cancel_rx.clone(),
@@ -2862,12 +3014,13 @@ pub(crate) async fn send_file_offer_with_mount_ack_paced(
                 "[plugged-in-session] PIFS lazy mount {transfer_id} failed on host ({reason}); falling back to eager transfer"
             );
             let eager_catalog = catalog.for_eager_fallback();
-            let eager_res = send_file_offer_with_config_and_caps(
+            let eager_res = send_file_offer_with_config_policy_and_caps(
                 session,
                 &eager_catalog,
                 public_transfer_id,
                 policy,
                 config,
+                pacing_policy,
                 direction,
                 allowed_caps,
                 cancel_rx,
@@ -3443,30 +3596,532 @@ async fn serve_lazy_catalog_managed(
     closure
 }
 
-async fn serve_lazy_catalog_loop(
+struct CachedReadFile {
+    handle: u64,
+    file: Arc<File>,
+    snapshot: FileSnapshot,
+}
+
+/// Bounded LRU read-only FD cache keyed by validated offer handle (`>= 2`).
+///
+/// Only caches regular files opened with `O_NOFOLLOW` that matched the offer snapshot captured
+/// at scan time. On Unix, concurrent callers share `Arc<File>` and issue positional `pread`
+/// calls (`FileExt::read_at`) with zero seek-offset contention.
+struct LazyFdCache {
+    capacity: usize,
+    closed: bool,
+    entries: Vec<CachedReadFile>,
+}
+
+impl LazyFdCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            closed: false,
+            entries: Vec::with_capacity(capacity.min(LAZY_FD_CACHE_CAPACITY)),
+        }
+    }
+
+    fn get(&mut self, handle: u64, snapshot: FileSnapshot) -> Option<Arc<File>> {
+        if self.closed {
+            return None;
+        }
+        let pos = self.entries.iter().position(|e| e.handle == handle)?;
+        if self.entries[pos].snapshot != snapshot {
+            self.entries.remove(pos);
+            return None;
+        }
+        let entry = self.entries.remove(pos);
+        let file = Arc::clone(&entry.file);
+        self.entries.push(entry);
+        Some(file)
+    }
+
+    fn insert(&mut self, handle: u64, snapshot: FileSnapshot, file: Arc<File>) {
+        if self.closed || self.capacity == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.handle == handle) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        self.entries.push(CachedReadFile {
+            handle,
+            file,
+            snapshot,
+        });
+    }
+
+    fn remove(&mut self, handle: u64) {
+        if let Some(pos) = self.entries.iter().position(|e| e.handle == handle) {
+            self.entries.remove(pos);
+        }
+    }
+
+    /// Permanently close the cache and drop all cached descriptors so late blocking workers
+    /// cannot repopulate it after teardown.
+    fn close_and_clear(&mut self) {
+        self.closed = true;
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+struct PooledReadBuf {
+    pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    buf: Option<Vec<u8>>,
+}
+
+impl PooledReadBuf {
+    fn checkout(pool: &Arc<Mutex<Vec<Vec<u8>>>>) -> Self {
+        let buf = pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| vec![0u8; PIFS_MAX_CHUNK_BYTES]);
+        Self {
+            pool: Arc::clone(pool),
+            buf: Some(buf),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buf.as_deref_mut().expect("pooled buffer present")
+    }
+}
+
+impl Drop for PooledReadBuf {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            let mut guard = self
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() < LAZY_MAX_CONCURRENT_SERVER_READS {
+                guard.push(buf);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum OutboundStop {
+    None,
+    Finish,
+    Cancel(String),
+}
+
+async fn run_lazy_server_sender(
     mut tx: PifsSender,
+    transfer_id: u64,
+    mut out_rx: mpsc::Receiver<PifsMessage>,
+    mut stop_rx: watch::Receiver<OutboundStop>,
+) -> Result<(), TransportError> {
+    loop {
+        let next_msg = tokio::select! {
+            biased;
+            changed = stop_rx.changed() => {
+                if changed.is_err() {
+                    tx.cancel();
+                    return Ok(());
+                }
+                let stop = stop_rx.borrow().clone();
+                match stop {
+                    OutboundStop::None => continue,
+                    OutboundStop::Finish => {
+                        let _ = tx.finish();
+                        return Ok(());
+                    }
+                    OutboundStop::Cancel(reason) => {
+                        send_cancel_and_reset(&mut tx, transfer_id, &reason).await;
+                        return Ok(());
+                    }
+                }
+            }
+            msg = out_rx.recv() => msg,
+        };
+        let Some(msg) = next_msg else {
+            let _ = tx.finish();
+            return Ok(());
+        };
+        tokio::select! {
+            biased;
+            changed = stop_rx.changed() => {
+                if changed.is_err() {
+                    tx.cancel();
+                    return Ok(());
+                }
+                let stop = stop_rx.borrow().clone();
+                match stop {
+                    OutboundStop::None => {}
+                    OutboundStop::Finish => {
+                        let _ = tx.finish();
+                        return Ok(());
+                    }
+                    OutboundStop::Cancel(reason) => {
+                        send_cancel_and_reset(&mut tx, transfer_id, &reason).await;
+                        return Ok(());
+                    }
+                }
+            }
+            res = tx.send(&msg) => {
+                if let Err(e) = res {
+                    tx.cancel();
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+struct LazyServerCleanupGuard {
+    fd_cache: Arc<Mutex<LazyFdCache>>,
+    cancel_reads: Arc<AtomicBool>,
+    cleaned: bool,
+}
+
+impl LazyServerCleanupGuard {
+    fn new(fd_cache: Arc<Mutex<LazyFdCache>>, cancel_reads: Arc<AtomicBool>) -> Self {
+        Self {
+            fd_cache,
+            cancel_reads,
+            cleaned: false,
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        self.cancel_reads.store(true, Ordering::Release);
+        self.fd_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_and_clear();
+    }
+}
+
+impl Drop for LazyServerCleanupGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[cfg(test)]
+struct LazyServerTestHook {
+    started: Arc<std::sync::atomic::AtomicUsize>,
+    all_started: Arc<tokio::sync::Notify>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+fn enqueue_lazy_out(
+    out_tx: &mpsc::Sender<PifsMessage>,
+    out_queue: &mut VecDeque<PifsMessage>,
+    msg: PifsMessage,
+) -> bool {
+    if out_queue.is_empty() {
+        match out_tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                out_queue.push_back(returned);
+                return true;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+    out_queue.push_back(msg);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_lazy_request(
+    msg: PifsMessage,
+    catalog: &PifsOfferCatalog,
+    fd_cache: &Arc<Mutex<LazyFdCache>>,
+    cancel_reads: &Arc<AtomicBool>,
+    buf_pool: &Arc<Mutex<Vec<Vec<u8>>>>,
+    read_tasks: &mut tokio::task::JoinSet<PifsMessage>,
+    out_tx: &mpsc::Sender<PifsMessage>,
+    out_queue: &mut VecDeque<PifsMessage>,
+    #[cfg(test)] read_hook: Option<&Arc<LazyServerTestHook>>,
+) -> bool {
+    match msg {
+        PifsMessage::FsStatReq(FsStatReq { handle }) => {
+            let resp = if handle == LAZY_FS_ROOT_HANDLE {
+                PifsMessage::FsStatResp(FsStatResp {
+                    entry: FileEntryMeta {
+                        handle: LAZY_FS_ROOT_HANDLE,
+                        name: "root".to_owned(),
+                        rel_path: String::new(),
+                        size_bytes: 0,
+                        is_dir: true,
+                        mtime_unix_s: 0,
+                        mime_hint: None,
+                    },
+                })
+            } else if let Some(entry) = catalog.meta_by_handle.get(&handle) {
+                PifsMessage::FsStatResp(FsStatResp {
+                    entry: entry.clone(),
+                })
+            } else {
+                PifsMessage::FsError(FsError {
+                    req_id: 0,
+                    code: FsErrorCode::NotFound,
+                })
+            };
+            enqueue_lazy_out(out_tx, out_queue, resp)
+        }
+        PifsMessage::FsReadDirReq(FsReadDirReq {
+            dir_handle,
+            cursor,
+            max_entries,
+        }) => {
+            let resp = if dir_handle != LAZY_FS_ROOT_HANDLE
+                && !catalog
+                    .meta_by_handle
+                    .get(&dir_handle)
+                    .is_some_and(|m| m.is_dir)
+            {
+                let code = if catalog.meta_by_handle.contains_key(&dir_handle) {
+                    FsErrorCode::PermissionDenied
+                } else {
+                    FsErrorCode::NotFound
+                };
+                PifsMessage::FsError(FsError { req_id: 0, code })
+            } else {
+                let kids = catalog
+                    .children
+                    .get(&dir_handle)
+                    .map_or(&[][..], Vec::as_slice);
+                let start = usize::try_from(cursor)
+                    .unwrap_or(usize::MAX)
+                    .min(kids.len());
+                let limit = usize::from(max_entries.min(PIFS_MAX_READDIR_ENTRIES));
+                let end = start.saturating_add(limit).min(kids.len());
+                let entries = kids[start..end]
+                    .iter()
+                    .filter_map(|h| catalog.meta_by_handle.get(h).cloned())
+                    .collect();
+                PifsMessage::FsReadDirResp(FsReadDirResp {
+                    entries,
+                    eof: end >= kids.len(),
+                })
+            };
+            enqueue_lazy_out(out_tx, out_queue, resp)
+        }
+        PifsMessage::FsReadRangeReq(FsReadRangeReq {
+            req_id,
+            handle,
+            offset,
+            len,
+        }) => {
+            let lookup = catalog.meta_by_handle.get(&handle).map(|meta| {
+                (
+                    meta.is_dir,
+                    catalog.handles.get(&handle).cloned(),
+                    catalog.snapshot_by_handle.get(&handle).copied(),
+                )
+            });
+            match lookup {
+                None | Some((false, None, _)) => enqueue_lazy_out(
+                    out_tx,
+                    out_queue,
+                    PifsMessage::FsError(FsError {
+                        req_id,
+                        code: FsErrorCode::NotFound,
+                    }),
+                ),
+                Some((true, _, _)) => enqueue_lazy_out(
+                    out_tx,
+                    out_queue,
+                    PifsMessage::FsError(FsError {
+                        req_id,
+                        code: FsErrorCode::PermissionDenied,
+                    }),
+                ),
+                Some((false, Some(_), None)) => enqueue_lazy_out(
+                    out_tx,
+                    out_queue,
+                    PifsMessage::FsError(FsError {
+                        req_id,
+                        code: FsErrorCode::IoError,
+                    }),
+                ),
+                Some((false, Some(path), Some(snapshot))) => {
+                    let worker_cache = Arc::clone(fd_cache);
+                    let worker_cancel = Arc::clone(cancel_reads);
+                    let worker_pool = Arc::clone(buf_pool);
+                    #[cfg(test)]
+                    let worker_hook = read_hook.cloned();
+                    // H3 + Round 2: execute concurrent range reads off the async runtime
+                    // using a shared read-only FD cache, cooperative cancellation, and pooled
+                    // read buffers.
+                    read_tasks.spawn_blocking(move || {
+                        #[cfg(test)]
+                        if let Some(ref hook) = worker_hook {
+                            if hook.started.fetch_add(1, Ordering::AcqRel) + 1
+                                >= LAZY_MAX_CONCURRENT_SERVER_READS
+                            {
+                                hook.all_started.notify_one();
+                            }
+                            let (lock, cvar) = &*hook.release;
+                            let mut released = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            while !*released {
+                                released = cvar
+                                    .wait(released)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                        }
+                        let mut read_buf = PooledReadBuf::checkout(&worker_pool);
+                        serve_range_read_blocking_with_cancel(
+                            handle,
+                            &path,
+                            snapshot,
+                            Some(&worker_cache),
+                            Some(&worker_cancel),
+                            req_id,
+                            offset,
+                            len,
+                            read_buf.as_mut_slice(),
+                        )
+                    });
+                    true
+                }
+            }
+        }
+        _ => unreachable!("only lazy data/metadata requests may be dispatched"),
+    }
+}
+
+async fn serve_lazy_catalog_loop(
+    tx: PifsSender,
+    rx: PifsReceiver,
+    catalog: &PifsOfferCatalog,
+    revoke_rx: Option<watch::Receiver<bool>>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    mount_state_tx: &Option<watch::Sender<LazyMountState>>,
+) -> LazyOfferClosure {
+    let fd_cache = Arc::new(Mutex::new(LazyFdCache::new(LAZY_FD_CACHE_CAPACITY)));
+    let cancel_reads = Arc::new(AtomicBool::new(false));
+    serve_lazy_catalog_loop_inner(
+        tx,
+        rx,
+        catalog,
+        revoke_rx,
+        cancel_rx,
+        mount_state_tx,
+        fd_cache,
+        cancel_reads,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_lazy_catalog_loop_inner(
+    tx: PifsSender,
     mut rx: PifsReceiver,
     catalog: &PifsOfferCatalog,
     mut revoke_rx: Option<watch::Receiver<bool>>,
     mut cancel_rx: Option<watch::Receiver<bool>>,
     mount_state_tx: &Option<watch::Sender<LazyMountState>>,
+    fd_cache: Arc<Mutex<LazyFdCache>>,
+    cancel_reads: Arc<AtomicBool>,
+    #[cfg(test)] read_hook: Option<Arc<LazyServerTestHook>>,
 ) -> LazyOfferClosure {
     let transfer_id = catalog.offer.transfer_id;
     let mut revoked = is_revoked_now(&revoke_rx) || is_revoked_now(&cancel_rx);
-    let mut read_buf = vec![0u8; PIFS_MAX_CHUNK_BYTES];
+    let mut cleanup_guard =
+        LazyServerCleanupGuard::new(Arc::clone(&fd_cache), Arc::clone(&cancel_reads));
+    let buf_pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut read_tasks: tokio::task::JoinSet<PifsMessage> = tokio::task::JoinSet::new();
+
+    let (out_tx, out_rx) = mpsc::channel::<PifsMessage>(LAZY_MAX_CONCURRENT_SERVER_READS + 4);
+    let (stop_tx, stop_rx) = watch::channel(OutboundStop::None);
+    let mut send_handle = tokio::spawn(run_lazy_server_sender(tx, transfer_id, out_rx, stop_rx));
+    let mut out_queue: VecDeque<PifsMessage> = VecDeque::new();
+    let mut pending_reqs: VecDeque<PifsMessage> = VecDeque::new();
+
+    let finish_sender = |stop_tx: &watch::Sender<OutboundStop>, reason: OutboundStop| {
+        let _ = stop_tx.send(reason);
+    };
 
     loop {
         if revoked {
-            let _ = tx
-                .send(&PifsMessage::FileCancel(FileCancel {
-                    transfer_id,
-                    reason: "revoked".into(),
-                }))
-                .await;
-            let _ = tx.finish();
+            cleanup_guard.cleanup();
+            drop(read_tasks);
+            finish_sender(&stop_tx, OutboundStop::Cancel("revoked".into()));
+            let _ = send_handle.await;
             return LazyOfferClosure::Revoked;
         }
 
+        // Flush queued outbound frames without blocking whenever the sender queue has capacity.
+        while let Some(front) = out_queue.pop_front() {
+            match out_tx.try_send(front) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    out_queue.push_front(returned);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    cleanup_guard.cleanup();
+                    drop(read_tasks);
+                    let res = send_handle.await;
+                    return match res {
+                        Ok(Err(e)) => LazyOfferClosure::Failed(e.to_string()),
+                        _ => LazyOfferClosure::Failed("lazy outbound sender closed".into()),
+                    };
+                }
+            }
+        }
+
+        // Drain queued requests whenever outbound capacity and worker slots allow.
+        while out_queue.is_empty() {
+            let can_dispatch = match pending_reqs.front() {
+                Some(PifsMessage::FsReadRangeReq(_)) => {
+                    read_tasks.len() < LAZY_MAX_CONCURRENT_SERVER_READS
+                }
+                Some(_) => true,
+                None => false,
+            };
+            if !can_dispatch {
+                break;
+            }
+            let queued = pending_reqs.pop_front().expect("front checked");
+            if !dispatch_lazy_request(
+                queued,
+                catalog,
+                &fd_cache,
+                &cancel_reads,
+                &buf_pool,
+                &mut read_tasks,
+                &out_tx,
+                &mut out_queue,
+                #[cfg(test)]
+                read_hook.as_ref(),
+            ) {
+                cleanup_guard.cleanup();
+                drop(read_tasks);
+                let res = send_handle.await;
+                return match res {
+                    Ok(Err(e)) => LazyOfferClosure::Failed(e.to_string()),
+                    _ => LazyOfferClosure::Failed("lazy outbound sender closed".into()),
+                };
+            }
+        }
+
+        let send_backpressured = !out_queue.is_empty();
+        // Always poll `rx.recv()` even when all read workers are busy or outbound is backpressured
+        // so peer `FileCancel`, `FileMountFailed`, EOF, and protocol errors are handled promptly.
         let next = tokio::select! {
             biased;
             () = wait_revoked(&mut revoke_rx) => {
@@ -3477,17 +4132,86 @@ async fn serve_lazy_catalog_loop(
                 revoked = true;
                 continue;
             }
+            send_res = &mut send_handle => {
+                cleanup_guard.cleanup();
+                drop(read_tasks);
+                return match send_res {
+                    Ok(Err(e)) => LazyOfferClosure::Failed(e.to_string()),
+                    Err(e) => LazyOfferClosure::Failed(format!("lazy sender task failed: {e}")),
+                    Ok(Ok(())) => LazyOfferClosure::Failed("lazy outbound sender exited".into()),
+                };
+            }
+            permit = out_tx.reserve(), if send_backpressured => {
+                if let Ok(permit) = permit
+                    && let Some(front) = out_queue.pop_front()
+                {
+                    permit.send(front);
+                } else if out_tx.is_closed() {
+                    cleanup_guard.cleanup();
+                    drop(read_tasks);
+                    let res = send_handle.await;
+                    return match res {
+                        Ok(Err(e)) => LazyOfferClosure::Failed(e.to_string()),
+                        _ => LazyOfferClosure::Failed("lazy outbound sender closed".into()),
+                    };
+                }
+                continue;
+            }
+            done = read_tasks.join_next(), if !read_tasks.is_empty() && !send_backpressured => {
+                let resp = match done {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(e)) => {
+                        cleanup_guard.cleanup();
+                        drop(read_tasks);
+                        finish_sender(&stop_tx, OutboundStop::Cancel("worker failed".into()));
+                        let _ = send_handle.await;
+                        return LazyOfferClosure::Failed(format!(
+                            "lazy read_range worker failed: {e}"
+                        ));
+                    }
+                    None => continue,
+                };
+                if is_revoked_now(&revoke_rx) || is_revoked_now(&cancel_rx) {
+                    revoked = true;
+                    continue;
+                }
+                if !enqueue_lazy_out(&out_tx, &mut out_queue, resp) {
+                    cleanup_guard.cleanup();
+                    drop(read_tasks);
+                    let res = send_handle.await;
+                    return match res {
+                        Ok(Err(e)) => LazyOfferClosure::Failed(e.to_string()),
+                        _ => LazyOfferClosure::Failed("lazy outbound sender closed".into()),
+                    };
+                }
+                continue;
+            }
             res = rx.recv() => res,
         };
 
         let msg = match next {
             Ok(Some(m)) => m,
             Ok(None) => {
-                let _ = tx.finish();
+                cleanup_guard.cleanup();
+                drop(read_tasks);
+                finish_sender(&stop_tx, OutboundStop::Finish);
+                let _ = send_handle.await;
                 return LazyOfferClosure::HostClosed;
             }
-            Err(TransportError::BulkCancelled) => return LazyOfferClosure::Revoked,
-            Err(e) => return LazyOfferClosure::Failed(e.to_string()),
+            Err(TransportError::BulkCancelled) => {
+                cleanup_guard.cleanup();
+                drop(read_tasks);
+                finish_sender(&stop_tx, OutboundStop::Cancel("revoked".into()));
+                let _ = send_handle.await;
+                return LazyOfferClosure::Revoked;
+            }
+            Err(e) => {
+                cleanup_guard.cleanup();
+                drop(read_tasks);
+                finish_sender(&stop_tx, OutboundStop::Cancel("recv error".into()));
+                let _ = send_handle.await;
+                return LazyOfferClosure::Failed(e.to_string());
+            }
         };
 
         if is_revoked_now(&revoke_rx) || is_revoked_now(&cancel_rx) {
@@ -3495,144 +4219,60 @@ async fn serve_lazy_catalog_loop(
                 PifsMessage::FsReadRangeReq(r) => r.req_id,
                 _ => 0,
             };
-            let _ = tx
-                .send(&PifsMessage::FsError(FsError {
-                    req_id,
-                    code: FsErrorCode::Revoked,
-                }))
-                .await;
-            let _ = tx.finish();
+            cleanup_guard.cleanup();
+            drop(read_tasks);
+            let _ = out_tx.try_send(PifsMessage::FsError(FsError {
+                req_id,
+                code: FsErrorCode::Revoked,
+            }));
+            finish_sender(&stop_tx, OutboundStop::Cancel("revoked".into()));
+            let _ = send_handle.await;
             return LazyOfferClosure::Revoked;
         }
 
         match msg {
-            PifsMessage::FsStatReq(FsStatReq { handle }) => {
-                let resp = if handle == LAZY_FS_ROOT_HANDLE {
-                    PifsMessage::FsStatResp(FsStatResp {
-                        entry: FileEntryMeta {
-                            handle: LAZY_FS_ROOT_HANDLE,
-                            name: "root".to_owned(),
-                            rel_path: String::new(),
-                            size_bytes: 0,
-                            is_dir: true,
-                            mtime_unix_s: 0,
-                            mime_hint: None,
-                        },
-                    })
-                } else if let Some(entry) = catalog.meta_by_handle.get(&handle) {
-                    PifsMessage::FsStatResp(FsStatResp {
-                        entry: entry.clone(),
-                    })
-                } else {
-                    PifsMessage::FsError(FsError {
-                        req_id: 0,
-                        code: FsErrorCode::NotFound,
-                    })
-                };
-                if let Err(e) = tx.send(&resp).await {
-                    return LazyOfferClosure::Failed(e.to_string());
-                }
-            }
-            PifsMessage::FsReadDirReq(FsReadDirReq {
-                dir_handle,
-                cursor,
-                max_entries,
-            }) => {
-                let resp = if dir_handle != LAZY_FS_ROOT_HANDLE
-                    && !catalog
-                        .meta_by_handle
-                        .get(&dir_handle)
-                        .is_some_and(|m| m.is_dir)
-                {
-                    let code = if catalog.meta_by_handle.contains_key(&dir_handle) {
-                        FsErrorCode::PermissionDenied
-                    } else {
-                        FsErrorCode::NotFound
-                    };
-                    PifsMessage::FsError(FsError { req_id: 0, code })
-                } else {
-                    let kids = catalog
-                        .children
-                        .get(&dir_handle)
-                        .map_or(&[][..], Vec::as_slice);
-                    let start = usize::try_from(cursor)
-                        .unwrap_or(usize::MAX)
-                        .min(kids.len());
-                    let limit = usize::from(max_entries.min(PIFS_MAX_READDIR_ENTRIES));
-                    let end = start.saturating_add(limit).min(kids.len());
-                    let entries = kids[start..end]
-                        .iter()
-                        .filter_map(|h| catalog.meta_by_handle.get(h).cloned())
-                        .collect();
-                    PifsMessage::FsReadDirResp(FsReadDirResp {
-                        entries,
-                        eof: end >= kids.len(),
-                    })
-                };
-                if let Err(e) = tx.send(&resp).await {
-                    return LazyOfferClosure::Failed(e.to_string());
-                }
-            }
-            PifsMessage::FsReadRangeReq(FsReadRangeReq {
-                req_id,
-                handle,
-                offset,
-                len,
-            }) => {
-                let lookup = catalog.meta_by_handle.get(&handle).map(|meta| {
-                    (
-                        meta.is_dir,
-                        catalog.handles.get(&handle).cloned(),
-                        catalog.snapshot_by_handle.get(&handle).copied(),
-                        meta.size_bytes,
-                    )
-                });
-                let resp = match lookup {
-                    None => PifsMessage::FsError(FsError {
-                        req_id,
-                        code: FsErrorCode::NotFound,
-                    }),
-                    Some((true, _, _, _)) => PifsMessage::FsError(FsError {
-                        req_id,
-                        code: FsErrorCode::PermissionDenied,
-                    }),
-                    Some((false, None, _, _)) => PifsMessage::FsError(FsError {
-                        req_id,
-                        code: FsErrorCode::NotFound,
-                    }),
-                    Some((false, Some(path), snapshot_opt, size_bytes)) => {
-                        let snapshot = snapshot_opt.unwrap_or(FileSnapshot {
-                            size_bytes,
-                            mtime_unix_ns: 0,
-                        });
-                        // H3: perform file open/fstat/read_at on spawn_blocking so slow disks
-                        // never stall the viewer's current_thread runtime.
-                        let (returned_buf, msg) = match tokio::task::spawn_blocking(move || {
-                            let m = serve_range_read_blocking(
-                                &path,
-                                snapshot,
-                                req_id,
-                                offset,
-                                len,
-                                &mut read_buf,
-                            );
-                            (read_buf, m)
-                        })
-                        .await
-                        {
-                            Ok(pair) => pair,
-                            Err(e) => {
-                                return LazyOfferClosure::Failed(format!(
-                                    "lazy read_range worker failed: {e}"
-                                ));
-                            }
-                        };
-                        read_buf = returned_buf;
-                        msg
+            req @ (PifsMessage::FsStatReq(_)
+            | PifsMessage::FsReadDirReq(_)
+            | PifsMessage::FsReadRangeReq(_)) => {
+                let must_queue = !pending_reqs.is_empty()
+                    || !out_queue.is_empty()
+                    || (matches!(req, PifsMessage::FsReadRangeReq(_))
+                        && read_tasks.len() >= LAZY_MAX_CONCURRENT_SERVER_READS);
+                if must_queue {
+                    if pending_reqs.len() >= LAZY_MAX_PENDING_SERVER_REQS {
+                        cleanup_guard.cleanup();
+                        drop(read_tasks);
+                        finish_sender(
+                            &stop_tx,
+                            OutboundStop::Cancel("pending request queue overflow".into()),
+                        );
+                        let _ = send_handle.await;
+                        return LazyOfferClosure::Failed(
+                            "lazy server pending request queue overflow".into(),
+                        );
                     }
-                };
-                if let Err(e) = tx.send(&resp).await {
-                    return LazyOfferClosure::Failed(e.to_string());
+                    pending_reqs.push_back(req);
+                    continue;
+                }
+                if !dispatch_lazy_request(
+                    req,
+                    catalog,
+                    &fd_cache,
+                    &cancel_reads,
+                    &buf_pool,
+                    &mut read_tasks,
+                    &out_tx,
+                    &mut out_queue,
+                    #[cfg(test)]
+                    read_hook.as_ref(),
+                ) {
+                    cleanup_guard.cleanup();
+                    drop(read_tasks);
+                    let res = send_handle.await;
+                    return match res {
+                        Ok(Err(e)) => LazyOfferClosure::Failed(e.to_string()),
+                        _ => LazyOfferClosure::Failed("lazy outbound sender closed".into()),
+                    };
                 }
             }
             PifsMessage::FileMountReady {
@@ -3640,13 +4280,13 @@ async fn serve_lazy_catalog_loop(
                 mount_label,
             } => {
                 if msg_tid != transfer_id {
-                    let _ = tx
-                        .send(&PifsMessage::FileCancel(FileCancel {
-                            transfer_id,
-                            reason: "mismatched transfer_id in FileMountReady".into(),
-                        }))
-                        .await;
-                    tx.cancel();
+                    cleanup_guard.cleanup();
+                    drop(read_tasks);
+                    finish_sender(
+                        &stop_tx,
+                        OutboundStop::Cancel("mismatched transfer_id in FileMountReady".into()),
+                    );
+                    let _ = send_handle.await;
                     return LazyOfferClosure::Failed(format!(
                         "mismatched transfer_id in FileMountReady: expected {transfer_id}, got {msg_tid}"
                     ));
@@ -3662,13 +4302,13 @@ async fn serve_lazy_catalog_loop(
                 fallback_eager,
             } => {
                 if msg_tid != transfer_id {
-                    let _ = tx
-                        .send(&PifsMessage::FileCancel(FileCancel {
-                            transfer_id,
-                            reason: "mismatched transfer_id in FileMountFailed".into(),
-                        }))
-                        .await;
-                    tx.cancel();
+                    cleanup_guard.cleanup();
+                    drop(read_tasks);
+                    finish_sender(
+                        &stop_tx,
+                        OutboundStop::Cancel("mismatched transfer_id in FileMountFailed".into()),
+                    );
+                    let _ = send_handle.await;
                     return LazyOfferClosure::Failed(format!(
                         "mismatched transfer_id in FileMountFailed: expected {transfer_id}, got {msg_tid}"
                     ));
@@ -3680,21 +4320,29 @@ async fn serve_lazy_catalog_loop(
                         fallback_eager,
                     },
                 );
-                let _ = tx.finish();
+                cleanup_guard.cleanup();
+                drop(read_tasks);
+                finish_sender(&stop_tx, OutboundStop::Finish);
+                let _ = send_handle.await;
                 return LazyOfferClosure::Cancelled(reason);
             }
             PifsMessage::FileCancel(c) => {
-                let _ = tx.finish();
+                cleanup_guard.cleanup();
+                drop(read_tasks);
+                finish_sender(&stop_tx, OutboundStop::Finish);
+                let _ = send_handle.await;
                 return LazyOfferClosure::Cancelled(c.reason);
             }
             other => {
-                let _ = tx
-                    .send(&PifsMessage::FileCancel(FileCancel {
-                        transfer_id,
-                        reason: sanitize_cancel_reason(&format!("unexpected msg: {other:?}")),
-                    }))
-                    .await;
-                tx.cancel();
+                cleanup_guard.cleanup();
+                drop(read_tasks);
+                finish_sender(
+                    &stop_tx,
+                    OutboundStop::Cancel(sanitize_cancel_reason(&format!(
+                        "unexpected msg: {other:?}"
+                    ))),
+                );
+                let _ = send_handle.await;
                 return LazyOfferClosure::Failed(format!(
                     "unexpected message in lazy server loop: {other:?}"
                 ));
@@ -3703,14 +4351,151 @@ async fn serve_lazy_catalog_loop(
     }
 }
 
-fn serve_range_read_blocking(
+fn open_verified_range_file(
+    handle: u64,
     path: &Path,
     snapshot: FileSnapshot,
+    fd_cache: Option<&Mutex<LazyFdCache>>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Arc<File>, FsErrorCode> {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(FsErrorCode::Revoked);
+    }
+    #[cfg(unix)]
+    if let Some(cache) = fd_cache {
+        let cached = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(handle, snapshot);
+        if let Some(cached) = cached {
+            // Re-validate path with `lstat` (no `open()`) so deletions, symlink swaps, or atomic
+            // rename replacements cannot serve stale cached content.
+            let path_meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(_) => {
+                    cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(handle);
+                    return Err(FsErrorCode::IoError);
+                }
+            };
+            if path_meta.file_type().is_symlink() || !snapshot.matches_metadata(&path_meta) {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(handle);
+                return Err(FsErrorCode::IoError);
+            }
+            match cached.metadata() {
+                Ok(fmeta) if snapshot.matches_metadata(&fmeta) => {
+                    return Ok(cached);
+                }
+                _ => {
+                    cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(handle);
+                    return Err(FsErrorCode::IoError);
+                }
+            }
+        }
+    }
+
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(FsErrorCode::Revoked);
+    }
+
+    // Re-validate path with `lstat` before opening on cache miss so ancestor directory swaps
+    // or symlink/rename replacements fail closed before opening the target inode.
+    let pre_path_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(FsErrorCode::NotFound);
+        }
+        Err(_) => return Err(FsErrorCode::IoError),
+    };
+    if pre_path_meta.file_type().is_symlink() || !pre_path_meta.is_file() {
+        return Err(FsErrorCode::PermissionDenied);
+    }
+    if !snapshot.matches_metadata(&pre_path_meta) {
+        return Err(FsErrorCode::IoError);
+    }
+
+    // M7: open with O_NOFOLLOW so post-offer symlink swaps fail atomically in the kernel.
+    let file = match open_regular_nofollow(path) {
+        Ok(f) => f,
+        Err(PifsError::SymlinkRejected(_) | PifsError::SpecialFileRejected(_)) => {
+            return Err(FsErrorCode::PermissionDenied);
+        }
+        Err(PifsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(FsErrorCode::NotFound);
+        }
+        Err(_) => return Err(FsErrorCode::IoError),
+    };
+
+    // M7: fstat the opened fd and verify it is still a regular file matching the exact
+    // snapshot captured when the offer was scanned.
+    let fmeta = file.metadata().map_err(|_| FsErrorCode::IoError)?;
+    if !fmeta.is_file() {
+        return Err(FsErrorCode::PermissionDenied);
+    }
+    if !snapshot.matches_metadata(&fmeta) {
+        // FsErrorCode has no dedicated Stale variant on the v1 wire format; map to IoError.
+        return Err(FsErrorCode::IoError);
+    }
+
+    let arc = Arc::new(file);
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(FsErrorCode::Revoked);
+    }
+    #[cfg(unix)]
+    if let Some(cache) = fd_cache {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(handle, snapshot, Arc::clone(&arc));
+    }
+    #[cfg(not(unix))]
+    let _ = (handle, fd_cache);
+    Ok(arc)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn serve_range_read_blocking(
+    handle: u64,
+    path: &Path,
+    snapshot: FileSnapshot,
+    fd_cache: Option<&Mutex<LazyFdCache>>,
     req_id: u64,
     offset: u64,
     len: u32,
     buf: &mut [u8],
 ) -> PifsMessage {
+    serve_range_read_blocking_with_cancel(
+        handle, path, snapshot, fd_cache, None, req_id, offset, len, buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_range_read_blocking_with_cancel(
+    handle: u64,
+    path: &Path,
+    snapshot: FileSnapshot,
+    fd_cache: Option<&Mutex<LazyFdCache>>,
+    cancel_flag: Option<&AtomicBool>,
+    req_id: u64,
+    offset: u64,
+    len: u32,
+    buf: &mut [u8],
+) -> PifsMessage {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return PifsMessage::FsError(FsError {
+            req_id,
+            code: FsErrorCode::Revoked,
+        });
+    }
     if offset > snapshot.size_bytes {
         return PifsMessage::FsError(FsError {
             req_id,
@@ -3726,53 +4511,10 @@ fn serve_range_read_blocking(
         });
     }
 
-    // M7: open with O_NOFOLLOW so post-offer symlink swaps fail atomically in the kernel.
-    let file = match open_regular_nofollow(path) {
+    let file = match open_verified_range_file(handle, path, snapshot, fd_cache, cancel_flag) {
         Ok(f) => f,
-        Err(PifsError::SymlinkRejected(_) | PifsError::SpecialFileRejected(_)) => {
-            return PifsMessage::FsError(FsError {
-                req_id,
-                code: FsErrorCode::PermissionDenied,
-            });
-        }
-        Err(PifsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return PifsMessage::FsError(FsError {
-                req_id,
-                code: FsErrorCode::NotFound,
-            });
-        }
-        Err(_) => {
-            return PifsMessage::FsError(FsError {
-                req_id,
-                code: FsErrorCode::IoError,
-            });
-        }
+        Err(code) => return PifsMessage::FsError(FsError { req_id, code }),
     };
-
-    // M7: fstat the opened fd and verify it is still a regular file matching the exact
-    // (size_bytes, mtime_unix_ns) snapshot captured when the offer was scanned.
-    let fmeta = match file.metadata() {
-        Ok(m) => m,
-        Err(_) => {
-            return PifsMessage::FsError(FsError {
-                req_id,
-                code: FsErrorCode::IoError,
-            });
-        }
-    };
-    if !fmeta.is_file() {
-        return PifsMessage::FsError(FsError {
-            req_id,
-            code: FsErrorCode::PermissionDenied,
-        });
-    }
-    if fmeta.len() != snapshot.size_bytes || mtime_unix_ns(&fmeta) != snapshot.mtime_unix_ns {
-        // FsErrorCode has no dedicated Stale variant on the v1 wire format; map to IoError.
-        return PifsMessage::FsError(FsError {
-            req_id,
-            code: FsErrorCode::IoError,
-        });
-    }
 
     let max_read = (len as usize)
         .min(PIFS_MAX_CHUNK_BYTES)
@@ -3784,11 +4526,23 @@ fn serve_range_read_blocking(
     {
         use std::os::unix::fs::FileExt;
         while total_read < max_read {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return PifsMessage::FsError(FsError {
+                    req_id,
+                    code: FsErrorCode::Revoked,
+                });
+            }
             match file.read_at(&mut buf[total_read..max_read], offset + total_read as u64) {
                 Ok(0) => break,
                 Ok(n) => total_read += n,
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
+                    if let Some(cache) = fd_cache {
+                        cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(handle);
+                    }
                     return PifsMessage::FsError(FsError {
                         req_id,
                         code: FsErrorCode::IoError,
@@ -3796,10 +4550,39 @@ fn serve_range_read_blocking(
                 }
             }
         }
+        // Re-verify both the opened fd and the offered path after `read_at` so concurrent
+        // modifications or ancestor directory swaps evict the cached FD and fail closed instead
+        // of returning torn/stale content.
+        let post_fmeta_ok = file
+            .metadata()
+            .is_ok_and(|fmeta| snapshot.matches_metadata(&fmeta));
+        let post_path_meta_ok = fs::symlink_metadata(path).is_ok_and(|pmeta| {
+            !pmeta.file_type().is_symlink() && snapshot.matches_metadata(&pmeta)
+        });
+        if !post_fmeta_ok || !post_path_meta_ok {
+            if let Some(cache) = fd_cache {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(handle);
+            }
+            return PifsMessage::FsError(FsError {
+                req_id,
+                code: FsErrorCode::IoError,
+            });
+        }
     }
     #[cfg(not(unix))]
     {
-        let mut file = file;
+        let mut file = match Arc::try_unwrap(file) {
+            Ok(f) => f,
+            Err(_) => {
+                return PifsMessage::FsError(FsError {
+                    req_id,
+                    code: FsErrorCode::IoError,
+                });
+            }
+        };
         if file.seek(SeekFrom::Start(offset)).is_err() {
             return PifsMessage::FsError(FsError {
                 req_id,
@@ -3807,6 +4590,12 @@ fn serve_range_read_blocking(
             });
         }
         while total_read < max_read {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return PifsMessage::FsError(FsError {
+                    req_id,
+                    code: FsErrorCode::Revoked,
+                });
+            }
             match file.read(&mut buf[total_read..max_read]) {
                 Ok(0) => break,
                 Ok(n) => total_read += n,
@@ -3848,6 +4637,7 @@ fn validate_incoming_offer(offer: &FileOffer) -> Result<ValidatedOfferMap, PifsE
 
     let mut entries_by_handle: HashMap<u64, FileEntryMeta> = HashMap::new();
     let mut handle_by_rel: HashMap<String, u64> = HashMap::new();
+    let mut max_handle: u64 = FIRST_ENTRY_HANDLE - 1;
 
     for entry in &offer.entries {
         if entry.handle < FIRST_ENTRY_HANDLE {
@@ -3868,24 +4658,78 @@ fn validate_incoming_offer(offer: &FileOffer) -> Result<ValidatedOfferMap, PifsE
         {
             return Err(PifsError::DuplicateHandle(entry.handle));
         }
+        max_handle = max_handle.max(entry.handle);
     }
 
-    // Build parent handles and reject any entry whose ancestor is a regular file.
+    let mut next_synth_handle = max_handle.wrapping_add(1).max(FIRST_ENTRY_HANDLE);
+    let mut alloc_synth_handle = |entries: &HashMap<u64, FileEntryMeta>| -> Result<u64, PifsError> {
+        let start = next_synth_handle;
+        loop {
+            let candidate = next_synth_handle;
+            next_synth_handle = next_synth_handle.wrapping_add(1).max(FIRST_ENTRY_HANDLE);
+            if candidate >= FIRST_ENTRY_HANDLE && !entries.contains_key(&candidate) {
+                return Ok(candidate);
+            }
+            if next_synth_handle == start {
+                return Err(PifsError::Rejected(FileRejectReason::UnsafePath));
+            }
+        }
+    };
+
+    // Walk all ancestor prefixes, reject any regular-file ancestor, synthesise missing
+    // intermediate directory entries keyed by their full relative path (so e.g. `a/report.txt`
+    // and `b/report.txt` never collapse into root), and reject sibling collisions under the
+    // real parent handle.
     let mut parent_by_handle = HashMap::new();
+    let mut seen_children: HashMap<u64, HashSet<String>> = HashMap::new();
+
     for entry in &offer.entries {
-        let parent_handle = match entry.rel_path.rsplit_once('/') {
-            None => LAZY_FS_ROOT_HANDLE,
-            Some((parent_rel, _)) => match handle_by_rel.get(parent_rel) {
-                Some(&ph) => {
-                    if !entries_by_handle.get(&ph).is_some_and(|p| p.is_dir) {
+        let mut cur_parent = LAZY_FS_ROOT_HANDLE;
+        if let Some((parent_rel, _)) = entry.rel_path.rsplit_once('/') {
+            let mut prefix = String::with_capacity(parent_rel.len());
+            for seg in parent_rel.split('/') {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                if let Some(&existing_h) = handle_by_rel.get(&prefix) {
+                    if !entries_by_handle.get(&existing_h).is_some_and(|p| p.is_dir) {
                         return Err(PifsError::Rejected(FileRejectReason::UnsafePath));
                     }
-                    ph
+                    cur_parent = existing_h;
+                } else {
+                    let synth_h = alloc_synth_handle(&entries_by_handle)?;
+                    let synth_meta = FileEntryMeta {
+                        handle: synth_h,
+                        name: seg.to_owned(),
+                        rel_path: prefix.clone(),
+                        size_bytes: 0,
+                        is_dir: true,
+                        mtime_unix_s: 0,
+                        mime_hint: None,
+                    };
+                    if !seen_children
+                        .entry(cur_parent)
+                        .or_default()
+                        .insert(synth_meta.name.clone())
+                    {
+                        return Err(PifsError::DuplicatePath(prefix));
+                    }
+                    parent_by_handle.insert(synth_h, cur_parent);
+                    handle_by_rel.insert(prefix.clone(), synth_h);
+                    entries_by_handle.insert(synth_h, synth_meta);
+                    cur_parent = synth_h;
                 }
-                None => LAZY_FS_ROOT_HANDLE,
-            },
-        };
-        parent_by_handle.insert(entry.handle, parent_handle);
+            }
+        }
+        if !seen_children
+            .entry(cur_parent)
+            .or_default()
+            .insert(entry.name.clone())
+        {
+            return Err(PifsError::DuplicatePath(entry.rel_path.clone()));
+        }
+        parent_by_handle.insert(entry.handle, cur_parent);
     }
 
     let total_bytes = offer.total_bytes().map_err(PifsError::Rejected)?;
@@ -4053,13 +4897,14 @@ where
             IncomingPifsOutcome::Eager(staged)
         }
         TransferMode::LazyMount => {
+            let metadata = LazyOfferMetadataIndex::from_validated(&validated);
             let fs = PifsRemoteLazyFs::new(
                 tx,
                 rx,
                 transfer_id,
                 offer.origin,
                 offer.target,
-                validated.parent_by_handle,
+                metadata,
                 rpc_timeout,
                 revoke_rx,
             );
@@ -4195,25 +5040,30 @@ fn create_exclusive_mount_dir(
     create_exclusive_private_dir(canon_mount_root, "mount", transfer_id, &NEXT_MOUNT_SEQ)
 }
 
-async fn receive_eager_into_staging(
-    tx: &mut PifsSender,
-    rx: &mut PifsReceiver,
-    offer: &FileOffer,
-    validated: &ValidatedOfferMap,
-    policy: PifsPolicy,
+enum EagerWriterCmd {
+    Write { handle: u64, data: Vec<u8> },
+    Complete { handle: u64 },
+    Finalize,
+}
+
+struct EagerStagingSetup {
+    staging_dir: PathBuf,
+    canon_staging: PathBuf,
+    active_files: HashMap<u64, ActiveTempFile>,
+    staged_entries: Vec<StagedFile>,
+}
+
+fn prepare_eager_staging_blocking(
     staging_root: &Path,
-    revoke_rx: &mut Option<watch::Receiver<bool>>,
-) -> Result<StagedFileDrop, PifsError> {
+    offer: &FileOffer,
+) -> Result<EagerStagingSetup, PifsError> {
     let transfer_id = offer.transfer_id;
     let canon_staging_root = create_private_dir_recursive(staging_root)?;
     let staging_dir = create_exclusive_staging_dir(&canon_staging_root, transfer_id)?;
-    let created_staging_dir = true;
     let canon_staging = match fs::canonicalize(&staging_dir) {
         Ok(p) => p,
         Err(err) => {
-            if created_staging_dir {
-                let _ = fs::remove_dir_all(&staging_dir);
-            }
+            let _ = fs::remove_dir_all(&staging_dir);
             return Err(PifsError::Io(err));
         }
     };
@@ -4221,11 +5071,11 @@ async fn receive_eager_into_staging(
     let mut active_files: HashMap<u64, ActiveTempFile> = HashMap::new();
     let mut staged_entries: Vec<StagedFile> = Vec::with_capacity(offer.entries.len());
 
-    let result: Result<(), PifsError> = async {
+    let prep_res: Result<(), PifsError> = (|| {
         // Pre-create private directories (`0o700`) and record directory entries.
         for entry in &offer.entries {
-            let rel = Path::new(&entry.rel_path);
             if entry.is_dir {
+                let rel = Path::new(&entry.rel_path);
                 let dir_path = create_private_dir_all(&staging_dir, rel)?;
                 verify_inside_root(&canon_staging, &dir_path)?;
                 staged_entries.push(StagedFile {
@@ -4273,17 +5123,254 @@ async fn receive_eager_into_staging(
                 },
             );
         }
+        Ok(())
+    })();
 
-        let mut total_received: u64 = 0;
-        let expected_file_count = active_files.len();
-        let mut completed_count = 0usize;
+    if let Err(err) = prep_res {
+        for (_, active) in active_files {
+            drop(active.file);
+            let _ = fs::remove_file(&active.temp_path);
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
 
+    Ok(EagerStagingSetup {
+        staging_dir,
+        canon_staging,
+        active_files,
+        staged_entries,
+    })
+}
+
+fn cleanup_staging_blocking(mut active_files: HashMap<u64, ActiveTempFile>, staging_dir: &Path) {
+    for (_, active) in active_files.drain() {
+        drop(active.file);
+        let _ = fs::remove_file(&active.temp_path);
+    }
+    let _ = fs::remove_dir_all(staging_dir);
+}
+
+/// Owning RAII guard that removes an eager staging directory on drop unless explicitly disarmed
+/// when ownership transfers to [`StagedFileDrop`].
+struct StagingDirGuard {
+    staging_dir: Option<PathBuf>,
+}
+
+impl StagingDirGuard {
+    const fn new(staging_dir: PathBuf) -> Self {
+        Self {
+            staging_dir: Some(staging_dir),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.staging_dir
+            .as_deref()
+            .expect("StagingDirGuard used after disarm")
+    }
+
+    fn disarm(mut self) -> PathBuf {
+        self.staging_dir
+            .take()
+            .expect("StagingDirGuard already disarmed")
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.staging_dir.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+fn run_eager_writer_blocking(
+    staging_root: PathBuf,
+    offer: FileOffer,
+    mut writer_rx: mpsc::Receiver<EagerWriterCmd>,
+) -> Result<(StagingDirGuard, Vec<StagedFile>), PifsError> {
+    let setup = prepare_eager_staging_blocking(&staging_root, &offer)?;
+    let EagerStagingSetup {
+        staging_dir,
+        canon_staging,
+        mut active_files,
+        mut staged_entries,
+    } = setup;
+    let staging_guard = StagingDirGuard::new(staging_dir);
+
+    let mut finalized = false;
+    let write_res: Result<(), PifsError> = (|| {
+        while let Some(cmd) = writer_rx.blocking_recv() {
+            match cmd {
+                EagerWriterCmd::Write { handle, data } => {
+                    let active = active_files
+                        .get_mut(&handle)
+                        .ok_or(PifsError::InvalidHandle(handle))?;
+                    active.file.write_all(&data)?;
+                    active.received = active
+                        .received
+                        .checked_add(data.len() as u64)
+                        .ok_or(PifsError::Rejected(FileRejectReason::QuotaExceeded))?;
+                }
+                EagerWriterCmd::Complete { handle } => {
+                    let active = active_files
+                        .get_mut(&handle)
+                        .ok_or(PifsError::InvalidHandle(handle))?;
+                    active.file.flush()?;
+                    active.completed = true;
+                }
+                EagerWriterCmd::Finalize => {
+                    finalized = true;
+                    break;
+                }
+            }
+        }
+
+        if !finalized {
+            return Err(PifsError::Cancelled(
+                "eager writer closed before finalisation".into(),
+            ));
+        }
+
+        // Verify every regular file completed, close temp handles, and atomically finalise
+        // without clobbering (H1: catches pre-existing, case-insensitive, and Unicode collisions).
+        for entry in &offer.entries {
+            if entry.is_dir {
+                continue;
+            }
+            let active = active_files
+                .remove(&entry.handle)
+                .ok_or(PifsError::MissingCompletion(entry.handle))?;
+            if !active.completed || active.received != active.expected_size {
+                let _ = fs::remove_file(&active.temp_path);
+                return Err(PifsError::MissingCompletion(entry.handle));
+            }
+            drop(active.file);
+            let parent = active
+                .final_path
+                .parent()
+                .ok_or(PifsError::Rejected(FileRejectReason::UnsafePath))?;
+            verify_inside_root(&canon_staging, parent)?;
+            if let Ok(meta) = fs::symlink_metadata(&active.final_path)
+                && meta.file_type().is_symlink()
+            {
+                let _ = fs::remove_file(&active.temp_path);
+                return Err(PifsError::SymlinkRejected(active.final_path));
+            }
+            let final_path = finalize_non_clobbering(&active.temp_path, parent, &entry.name)?;
+            let actual_name = final_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map_or_else(|| entry.name.clone(), ToOwned::to_owned);
+            staged_entries.push(StagedFile {
+                handle: entry.handle,
+                name: actual_name,
+                rel_path: entry.rel_path.clone(),
+                staged_path: final_path,
+                size_bytes: active.received,
+                is_dir: false,
+                mtime_unix_s: entry.mtime_unix_s,
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        cleanup_staging_blocking(active_files, staging_guard.path());
+        return Err(err);
+    }
+
+    Ok((staging_guard, staged_entries))
+}
+
+async fn resolve_writer_early_exit(
+    writer_handle: &mut tokio::task::JoinHandle<
+        Result<(StagingDirGuard, Vec<StagedFile>), PifsError>,
+    >,
+    fallback_msg: &str,
+) -> PifsError {
+    match writer_handle.await {
+        Ok(Err(err)) => err,
+        Ok(Ok((guard, _))) => {
+            drop(guard);
+            PifsError::Io(std::io::Error::other(fallback_msg))
+        }
+        Err(join_err) => PifsError::Io(std::io::Error::other(join_err.to_string())),
+    }
+}
+
+struct ExpectedFileState {
+    expected_size: u64,
+    received: u64,
+    completed: bool,
+}
+
+async fn receive_eager_into_staging(
+    tx: &mut PifsSender,
+    rx: &mut PifsReceiver,
+    offer: &FileOffer,
+    _validated: &ValidatedOfferMap,
+    policy: PifsPolicy,
+    staging_root: &Path,
+    revoke_rx: &mut Option<watch::Receiver<bool>>,
+) -> Result<StagedFileDrop, PifsError> {
+    let transfer_id = offer.transfer_id;
+    let mut expected_files: HashMap<u64, ExpectedFileState> = offer
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| {
+            (
+                e.handle,
+                ExpectedFileState {
+                    expected_size: e.size_bytes,
+                    received: 0,
+                    completed: false,
+                },
+            )
+        })
+        .collect();
+
+    let (writer_tx, writer_rx) = mpsc::channel::<EagerWriterCmd>(EAGER_WRITER_QUEUE_CAP);
+    let writer_root = staging_root.to_path_buf();
+    let writer_offer = offer.clone();
+    // Round 2: keep all eager staging I/O (mkdir, temp create, write_all, flush, rename, cleanup)
+    // on a dedicated blocking thread fed by a bounded channel for backpressure without stalling
+    // Tokio runtime workers.
+    let mut writer_handle = tokio::task::spawn_blocking(move || {
+        run_eager_writer_blocking(writer_root, writer_offer, writer_rx)
+    });
+
+    let mut total_received: u64 = 0;
+    let expected_file_count = expected_files.len();
+    let mut completed_count = 0usize;
+    let mut writer_awaited = false;
+
+    let recv_res: Result<(), PifsError> = async {
         while completed_count < expected_file_count {
             let msg = tokio::select! {
                 biased;
                 () = wait_revoked(revoke_rx) => {
                     send_cancel_and_reset(tx, transfer_id, "revoked").await;
                     return Err(PifsError::Revoked);
+                }
+                wres = &mut writer_handle => {
+                    writer_awaited = true;
+                    let err = match wres {
+                        Ok(Err(e)) => e,
+                        Ok(Ok((guard, _))) => {
+                            drop(guard);
+                            PifsError::Io(std::io::Error::other(
+                                "eager writer exited before completion",
+                            ))
+                        }
+                        Err(join_err) => {
+                            PifsError::Io(std::io::Error::other(join_err.to_string()))
+                        }
+                    };
+                    send_cancel_and_reset(tx, transfer_id, "eager writer failed").await;
+                    return Err(err);
                 }
                 res = rx.recv() => {
                     match res? {
@@ -4299,7 +5386,7 @@ async fn receive_eager_into_staging(
                         send_cancel_and_reset(tx, transfer_id, "transfer_id mismatch").await;
                         return Err(PifsError::Protocol("transfer_id mismatch in chunk".into()));
                     }
-                    let Some(active) = active_files.get_mut(&chunk.handle) else {
+                    let Some(active) = expected_files.get_mut(&chunk.handle) else {
                         send_cancel_and_reset(tx, transfer_id, "unknown file handle").await;
                         return Err(PifsError::InvalidHandle(chunk.handle));
                     };
@@ -4345,7 +5432,29 @@ async fn receive_eager_into_staging(
                         });
                     }
                     if !chunk.data.is_empty() {
-                        active.file.write_all(&chunk.data)?;
+                        tokio::select! {
+                            biased;
+                            () = wait_revoked(revoke_rx) => {
+                                send_cancel_and_reset(tx, transfer_id, "revoked").await;
+                                return Err(PifsError::Revoked);
+                            }
+                            sent = writer_tx.send(EagerWriterCmd::Write {
+                                handle: chunk.handle,
+                                data: chunk.data,
+                            }) => {
+                                if sent.is_err() {
+                                    writer_awaited = true;
+                                    let err = resolve_writer_early_exit(
+                                        &mut writer_handle,
+                                        "eager writer exited early",
+                                    )
+                                    .await;
+                                    send_cancel_and_reset(tx, transfer_id, "eager writer failed")
+                                        .await;
+                                    return Err(err);
+                                }
+                            }
+                        }
                     }
                     active.received = new_file_bytes;
                     total_received = new_total;
@@ -4357,7 +5466,7 @@ async fn receive_eager_into_staging(
                             "transfer_id mismatch in FileComplete".into(),
                         ));
                     }
-                    let Some(active) = active_files.get_mut(&done.handle) else {
+                    let Some(active) = expected_files.get_mut(&done.handle) else {
                         send_cancel_and_reset(tx, transfer_id, "unknown handle in FileComplete")
                             .await;
                         return Err(PifsError::InvalidHandle(done.handle));
@@ -4376,7 +5485,26 @@ async fn receive_eager_into_staging(
                             actual: active.received,
                         });
                     }
-                    active.file.flush()?;
+                    tokio::select! {
+                        biased;
+                        () = wait_revoked(revoke_rx) => {
+                            send_cancel_and_reset(tx, transfer_id, "revoked").await;
+                            return Err(PifsError::Revoked);
+                        }
+                        sent = writer_tx.send(EagerWriterCmd::Complete { handle: done.handle }) => {
+                            if sent.is_err() {
+                                writer_awaited = true;
+                                let err = resolve_writer_early_exit(
+                                    &mut writer_handle,
+                                    "eager writer exited early",
+                                )
+                                .await;
+                                send_cancel_and_reset(tx, transfer_id, "eager writer failed")
+                                    .await;
+                                return Err(err);
+                            }
+                        }
+                    }
                     active.completed = true;
                     completed_count += 1;
                 }
@@ -4392,83 +5520,99 @@ async fn receive_eager_into_staging(
             }
         }
 
-        // Verify every regular file completed, close temp handles, and atomically finalise
-        // without clobbering (H1: catches pre-existing, case-insensitive, and Unicode collisions).
         for entry in &offer.entries {
             if entry.is_dir {
                 continue;
             }
-            let active = active_files
-                .remove(&entry.handle)
+            let active = expected_files
+                .get(&entry.handle)
                 .ok_or(PifsError::MissingCompletion(entry.handle))?;
             if !active.completed || active.received != active.expected_size {
-                let _ = fs::remove_file(&active.temp_path);
                 return Err(PifsError::MissingCompletion(entry.handle));
             }
-            drop(active.file);
-            let parent = active
-                .final_path
-                .parent()
-                .ok_or(PifsError::Rejected(FileRejectReason::UnsafePath))?;
-            verify_inside_root(&canon_staging, parent)?;
-            if let Ok(meta) = fs::symlink_metadata(&active.final_path)
-                && meta.file_type().is_symlink()
-            {
-                let _ = fs::remove_file(&active.temp_path);
-                return Err(PifsError::SymlinkRejected(active.final_path));
-            }
-            let final_path = finalize_non_clobbering(&active.temp_path, parent, &entry.name)?;
-            let actual_name = final_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map_or_else(|| entry.name.clone(), ToOwned::to_owned);
-            let meta = validated.entries_by_handle.get(&entry.handle);
-            staged_entries.push(StagedFile {
-                handle: entry.handle,
-                name: actual_name,
-                rel_path: entry.rel_path.clone(),
-                staged_path: final_path,
-                size_bytes: active.received,
-                is_dir: false,
-                mtime_unix_s: meta.map_or(entry.mtime_unix_s, |m| m.mtime_unix_s),
-            });
         }
 
-        // M2: consume sender's graceful FIN cleanly and disarm StopOnDropRecv before finishing,
-        // while aborting immediately if revoked (e.g. receiver cleared or relay clamp engaged).
         tokio::select! {
             biased;
             () = wait_revoked(revoke_rx) => {
                 send_cancel_and_reset(tx, transfer_id, "revoked").await;
                 return Err(PifsError::Revoked);
             }
-            res = rx.drain_clean_eof() => {
-                res?;
+            sent = writer_tx.send(EagerWriterCmd::Finalize) => {
+                if sent.is_err() {
+                    writer_awaited = true;
+                    let err = resolve_writer_early_exit(
+                        &mut writer_handle,
+                        "eager writer exited early",
+                    )
+                    .await;
+                    send_cancel_and_reset(tx, transfer_id, "eager writer failed").await;
+                    return Err(err);
+                }
             }
         }
-        let _ = tx.finish();
         Ok(())
     }
     .await;
 
-    if let Err(err) = result {
-        // Best-effort cleanup of temp files and staging dir on failure/cancel/oversize attack,
-        // ONLY removing the staging directory when this call exclusively created it.
-        for (_, active) in active_files {
-            drop(active.file);
-            let _ = fs::remove_file(&active.temp_path);
+    drop(writer_tx);
+    if writer_awaited {
+        return Err(recv_res.expect_err("writer_awaited implies error"));
+    }
+
+    let writer_res = match (&mut writer_handle).await {
+        Ok(res) => res,
+        Err(join_err) => Err(PifsError::Io(std::io::Error::other(join_err.to_string()))),
+    };
+
+    let (staging_guard, staged_entries) = match (recv_res, writer_res) {
+        (Ok(()), Ok(pair)) => pair,
+        (Err(err), Ok((guard, _))) => {
+            let dir = guard.disarm();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_dir_all(&dir);
+            })
+            .await;
+            return Err(err);
         }
-        if created_staging_dir {
-            let _ = fs::remove_dir_all(&staging_dir);
+        (Ok(()), Err(err)) => return Err(err),
+        (Err(recv_err), Err(writer_err)) => {
+            // Prefer the blocking writer's real I/O error if the async loop only noticed the
+            // closed channel.
+            if matches!(recv_err, PifsError::Io(_)) {
+                return Err(writer_err);
+            }
+            return Err(recv_err);
         }
+    };
+
+    // M2: consume sender's graceful FIN cleanly and disarm StopOnDropRecv before finishing,
+    // while aborting immediately if revoked (e.g. receiver cleared or relay clamp engaged).
+    let drain_res: Result<(), PifsError> = tokio::select! {
+        biased;
+        () = wait_revoked(revoke_rx) => {
+            send_cancel_and_reset(tx, transfer_id, "revoked").await;
+            Err(PifsError::Revoked)
+        }
+        res = rx.drain_clean_eof() => {
+            res.map_err(PifsError::from)
+        }
+    };
+    if let Err(err) = drain_res {
+        let dir = staging_guard.disarm();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = fs::remove_dir_all(&dir);
+        })
+        .await;
         return Err(err);
     }
+    let _ = tx.finish();
 
     Ok(StagedFileDrop {
         transfer_id,
         origin: offer.origin,
         target: offer.target,
-        staging_dir,
+        staging_dir: staging_guard.disarm(),
         files: staged_entries,
     })
 }
@@ -4483,24 +5627,317 @@ enum HostMountNotice {
     },
 }
 
+struct RpcReplyState {
+    value: Option<Result<PifsMessage, LazyFsError>>,
+    closed: bool,
+}
+
+struct RpcReplyTx {
+    inner: Arc<(Mutex<RpcReplyState>, Condvar)>,
+}
+
+struct RpcReplyRx {
+    inner: Arc<(Mutex<RpcReplyState>, Condvar)>,
+}
+
+enum RpcRecvTimeout {
+    Timeout,
+}
+
+fn rpc_reply_channel() -> (RpcReplyTx, RpcReplyRx) {
+    let inner = Arc::new((
+        Mutex::new(RpcReplyState {
+            value: None,
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+    (
+        RpcReplyTx {
+            inner: Arc::clone(&inner),
+        },
+        RpcReplyRx { inner },
+    )
+}
+
+impl RpcReplyTx {
+    fn is_closed(&self) -> bool {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
+    }
+
+    fn send(&self, value: Result<PifsMessage, LazyFsError>) {
+        let mut guard = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed || guard.value.is_some() {
+            return;
+        }
+        guard.value = Some(value);
+        self.inner.1.notify_one();
+    }
+}
+
+impl Drop for RpcReplyTx {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.closed {
+            guard.closed = true;
+            self.inner.1.notify_one();
+        }
+    }
+}
+
+impl RpcReplyRx {
+    fn try_recv(&self) -> Option<Result<PifsMessage, LazyFsError>> {
+        let mut guard = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(value) = guard.value.take() {
+            return Some(value);
+        }
+        if guard.closed {
+            return Some(Err(LazyFsError::Revoked));
+        }
+        None
+    }
+
+    fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Result<PifsMessage, LazyFsError>, RpcRecvTimeout> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(value) = guard.value.take() {
+                return Ok(value);
+            }
+            if guard.closed {
+                return Ok(Err(LazyFsError::Revoked));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RpcRecvTimeout::Timeout);
+            }
+            let (next_guard, wait_res) = self
+                .inner
+                .1
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+            if let Some(value) = guard.value.take() {
+                return Ok(value);
+            }
+            if guard.closed {
+                return Ok(Err(LazyFsError::Revoked));
+            }
+            if wait_res.timed_out() && Instant::now() >= deadline {
+                return Err(RpcRecvTimeout::Timeout);
+            }
+        }
+    }
+}
+
+impl Drop for RpcReplyRx {
+    fn drop(&mut self) {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed = true;
+    }
+}
+
+struct AbandonedReqTracker {
+    cap: usize,
+    set: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl AbandonedReqTracker {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            set: HashSet::with_capacity(cap.min(LAZY_MAX_ABANDONED_REQ_IDS)),
+            order: VecDeque::with_capacity(cap.min(LAZY_MAX_ABANDONED_REQ_IDS)),
+        }
+    }
+
+    fn insert(&mut self, req_id: u64) {
+        if self.cap == 0 || !self.set.insert(req_id) {
+            return;
+        }
+        self.order.push_back(req_id);
+        while self.set.len() > self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        // Keep queue bounded if many entries were already removed on late reply arrival.
+        if self.order.len() > self.cap.saturating_mul(2) {
+            self.order.retain(|id| self.set.contains(id));
+        }
+    }
+
+    fn remove(&mut self, req_id: u64) -> bool {
+        self.set.remove(&req_id)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
 struct LazyDriverCmd {
     msg: PifsMessage,
     deadline: Instant,
-    reply_tx: std_mpsc::SyncSender<Result<PifsMessage, LazyFsError>>,
+    reply_tx: RpcReplyTx,
+}
+
+/// Immutable in-memory metadata index built from validated `FileOffer.entries`.
+///
+/// Serves `stat`, `lookup`, and `readdir` at 0-RTT without network round-trips while preserving
+/// exact `NotFound` / `NotADirectory` semantics and deterministic name ordering.
+struct LazyOfferMetadataIndex {
+    entries_by_handle: HashMap<u64, LazyFsEntry>,
+    children_by_parent: HashMap<u64, Vec<u64>>,
+    child_by_name: HashMap<u64, HashMap<String, u64>>,
+}
+
+impl LazyOfferMetadataIndex {
+    fn from_validated(validated: &ValidatedOfferMap) -> Self {
+        let mut entries_by_handle = HashMap::with_capacity(validated.entries_by_handle.len() + 1);
+        let mut children_by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut child_by_name: HashMap<u64, HashMap<String, u64>> = HashMap::new();
+
+        entries_by_handle.insert(
+            LAZY_FS_ROOT_HANDLE,
+            LazyFsEntry {
+                handle: LAZY_FS_ROOT_HANDLE,
+                parent_handle: LAZY_FS_ROOT_HANDLE,
+                name: String::new(),
+                size_bytes: 0,
+                is_dir: true,
+                mtime_unix_s: 0,
+            },
+        );
+        children_by_parent.insert(LAZY_FS_ROOT_HANDLE, Vec::new());
+
+        for (&handle, meta) in &validated.entries_by_handle {
+            let parent_handle = validated
+                .parent_by_handle
+                .get(&handle)
+                .copied()
+                .unwrap_or(LAZY_FS_ROOT_HANDLE);
+            let entry = LazyFsEntry::from_pifs(meta, parent_handle);
+            let is_dir = entry.is_dir;
+            let name = entry.name.clone();
+            entries_by_handle.insert(handle, entry);
+            children_by_parent
+                .entry(parent_handle)
+                .or_default()
+                .push(handle);
+            child_by_name
+                .entry(parent_handle)
+                .or_default()
+                .insert(name, handle);
+            if is_dir {
+                children_by_parent.entry(handle).or_default();
+            }
+        }
+
+        for kids in children_by_parent.values_mut() {
+            kids.sort_by(|a, b| {
+                let na = entries_by_handle.get(a).map(|e| e.name.as_str());
+                let nb = entries_by_handle.get(b).map(|e| e.name.as_str());
+                na.cmp(&nb)
+            });
+        }
+
+        Self {
+            entries_by_handle,
+            children_by_parent,
+            child_by_name,
+        }
+    }
+
+    fn stat(&self, handle: u64) -> Result<LazyFsEntry, LazyFsError> {
+        self.entries_by_handle
+            .get(&handle)
+            .cloned()
+            .ok_or(LazyFsError::NotFound)
+    }
+
+    fn lookup(&self, parent_handle: u64, name: &str) -> Result<LazyFsEntry, LazyFsError> {
+        let parent = self
+            .entries_by_handle
+            .get(&parent_handle)
+            .ok_or(LazyFsError::NotFound)?;
+        if !parent.is_dir {
+            return Err(LazyFsError::NotADirectory);
+        }
+        let child_handle = self
+            .child_by_name
+            .get(&parent_handle)
+            .and_then(|kids| kids.get(name))
+            .copied()
+            .ok_or(LazyFsError::NotFound)?;
+        self.entries_by_handle
+            .get(&child_handle)
+            .cloned()
+            .ok_or(LazyFsError::NotFound)
+    }
+
+    fn readdir(&self, dir_handle: u64) -> Result<Vec<LazyFsEntry>, LazyFsError> {
+        let parent = self
+            .entries_by_handle
+            .get(&dir_handle)
+            .ok_or(LazyFsError::NotFound)?;
+        if !parent.is_dir {
+            return Err(LazyFsError::NotADirectory);
+        }
+        let Some(kids) = self.children_by_parent.get(&dir_handle) else {
+            return Ok(Vec::new());
+        };
+        Ok(kids
+            .iter()
+            .filter_map(|h| self.entries_by_handle.get(h).cloned())
+            .collect())
+    }
 }
 
 /// Host-side Rung 2 lazy virtual-filesystem client implementing [`LazyRemoteFs`].
 ///
 /// Safe to invoke synchronously from unprivileged FUSE3 or loopback NFSv3 worker threads
-/// without deadlocking the Tokio executor: RPCs ride a bounded channel to an isolated
-/// async driver task owning the [`PifsChannel`]. Calling [`PifsRemoteLazyFs::revoke`] (or
-/// tearing down the session / clamping to relay) immediately wakes every waiter with
+/// without deadlocking the Tokio executor: metadata (`stat`/`lookup`/`readdir`) is served at
+/// 0-RTT from the immutable `FileOffer.entries` index, and range reads multiplex up to
+/// `LAZY_MAX_INFLIGHT_RPCS` concurrent `req_id`s over a bounded channel to an isolated async
+/// driver task owning the [`PifsChannel`]. Calling [`PifsRemoteLazyFs::revoke`] (or tearing
+/// down the session / clamping to relay) immediately wakes every waiter with
 /// [`LazyFsError::Revoked`].
 pub struct PifsRemoteLazyFs {
     transfer_id: u64,
     origin: DropOrigin,
     target: Option<DropTargetHint>,
-    parent_by_handle: HashMap<u64, u64>,
+    metadata: LazyOfferMetadataIndex,
     cmd_tx: mpsc::Sender<LazyDriverCmd>,
     mount_notice_tx: mpsc::UnboundedSender<HostMountNotice>,
     revoked: Arc<AtomicBool>,
@@ -4534,9 +5971,35 @@ impl PifsRemoteLazyFs {
         transfer_id: u64,
         origin: DropOrigin,
         target: Option<DropTargetHint>,
-        parent_by_handle: HashMap<u64, u64>,
+        metadata: LazyOfferMetadataIndex,
         rpc_timeout: Duration,
         external_revoke: Option<watch::Receiver<bool>>,
+    ) -> Arc<Self> {
+        Self::new_inner(
+            tx,
+            rx,
+            transfer_id,
+            origin,
+            target,
+            metadata,
+            rpc_timeout,
+            external_revoke,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        tx: PifsSender,
+        rx: PifsReceiver,
+        transfer_id: u64,
+        origin: DropOrigin,
+        target: Option<DropTargetHint>,
+        metadata: LazyOfferMetadataIndex,
+        rpc_timeout: Duration,
+        external_revoke: Option<watch::Receiver<bool>>,
+        #[cfg(test)] stall_send_after_first: Option<Arc<tokio::sync::Notify>>,
     ) -> Arc<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel(LAZY_RPC_QUEUE_CAP);
         let (mount_notice_tx, mount_notice_rx) = mpsc::unbounded_channel();
@@ -4559,13 +6022,15 @@ impl PifsRemoteLazyFs {
             external_revoke,
             driver_revoked,
             driver_revoke_tx,
+            #[cfg(test)]
+            stall_send_after_first,
         ));
 
         Arc::new(Self {
             transfer_id,
             origin,
             target,
-            parent_by_handle,
+            metadata,
             cmd_tx,
             mount_notice_tx,
             revoked,
@@ -4637,7 +6102,7 @@ impl PifsRemoteLazyFs {
         }
     }
 
-    fn send_rpc(&self, msg: PifsMessage, deadline: Instant) -> Result<PifsMessage, LazyFsError> {
+    fn submit_rpc(&self, msg: PifsMessage, deadline: Instant) -> Result<RpcReplyRx, LazyFsError> {
         if self.is_revoked() {
             return Err(LazyFsError::Revoked);
         }
@@ -4647,7 +6112,7 @@ impl PifsRemoteLazyFs {
             return Err(LazyFsError::Io("lazy fs RPC timed out".into()));
         }
 
-        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let (reply_tx, reply_rx) = rpc_reply_channel();
         let in_runtime = tokio::runtime::Handle::try_current().is_ok();
         let mut cmd = Some(LazyDriverCmd {
             msg,
@@ -4682,23 +6147,41 @@ impl PifsRemoteLazyFs {
             }
         }
 
+        Ok(reply_rx)
+    }
+
+    fn await_rpc_reply(
+        &self,
+        reply_rx: RpcReplyRx,
+        deadline: Instant,
+    ) -> Result<PifsMessage, LazyFsError> {
+        if let Some(res) = reply_rx.try_recv() {
+            return res;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            if let Some(res) = reply_rx.try_recv() {
+                return res;
+            }
             self.revoke();
             return Err(LazyFsError::Io("lazy fs RPC timed out".into()));
         }
         match reply_rx.recv_timeout(remaining) {
             Ok(res) => res,
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                if self.is_revoked() {
-                    Err(LazyFsError::Revoked)
-                } else {
-                    self.revoke();
-                    Err(LazyFsError::Io("lazy fs RPC timed out".into()))
+            Err(RpcRecvTimeout::Timeout) => {
+                // Prefer any driver reply delivered right at the deadline boundary.
+                if let Some(res) = reply_rx.try_recv() {
+                    return res;
                 }
+                self.revoke();
+                Err(LazyFsError::Io("lazy fs RPC timed out".into()))
             }
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(LazyFsError::Revoked),
         }
+    }
+
+    fn send_rpc(&self, msg: PifsMessage, deadline: Instant) -> Result<PifsMessage, LazyFsError> {
+        let reply_rx = self.submit_rpc(msg, deadline)?;
+        self.await_rpc_reply(reply_rx, deadline)
     }
 }
 
@@ -4748,36 +6231,182 @@ async fn flush_mount_notices(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_lazy_driver(
-    mut tx: PifsSender,
-    mut rx: PifsReceiver,
-    transfer_id: u64,
-    mut cmd_rx: mpsc::Receiver<LazyDriverCmd>,
-    mut mount_notice_rx: mpsc::UnboundedReceiver<HostMountNotice>,
-    mut revoke_rx: watch::Receiver<bool>,
-    mut external_revoke: Option<watch::Receiver<bool>>,
-    revoked: Arc<AtomicBool>,
-    revoke_tx: watch::Sender<bool>,
+struct PendingRpc {
+    deadline: tokio::time::Instant,
+    reply_tx: RpcReplyTx,
+}
+
+fn rpc_req_id_for_request(msg: &PifsMessage) -> Option<u64> {
+    match msg {
+        PifsMessage::FsReadRangeReq(r) => Some(r.req_id),
+        _ => None,
+    }
+}
+
+fn rpc_req_id_for_response(msg: &PifsMessage) -> Option<u64> {
+    match msg {
+        PifsMessage::FsReadRangeResp(r) => Some(r.req_id),
+        PifsMessage::FsError(e) => Some(e.req_id),
+        _ => None,
+    }
+}
+
+fn classify_pending_rpc_error(
+    deadline: tokio::time::Instant,
+    timed_out_at: Option<tokio::time::Instant>,
+) -> LazyFsError {
+    match timed_out_at {
+        Some(now) if deadline <= now => LazyFsError::Io("lazy fs RPC timed out".into()),
+        _ => LazyFsError::Revoked,
+    }
+}
+
+fn fail_all_pending(
+    cmd_rx: &mut mpsc::Receiver<LazyDriverCmd>,
+    in_flight: &mut HashMap<u64, PendingRpc>,
+    timed_out_at: Option<tokio::time::Instant>,
 ) {
+    // Close admission FIRST so no concurrent `submit_rpc` can succeed after draining.
+    cmd_rx.close();
+    for (_, pending) in in_flight.drain() {
+        if pending.reply_tx.is_closed() {
+            continue;
+        }
+        pending.reply_tx.send(Err(classify_pending_rpc_error(
+            pending.deadline,
+            timed_out_at,
+        )));
+    }
+    while let Ok(pending) = cmd_rx.try_recv() {
+        if pending.reply_tx.is_closed() {
+            continue;
+        }
+        let async_deadline = tokio::time::Instant::from_std(pending.deadline);
+        pending.reply_tx.send(Err(classify_pending_rpc_error(
+            async_deadline,
+            timed_out_at,
+        )));
+    }
+}
+
+fn prune_abandoned_in_flight(
+    in_flight: &mut HashMap<u64, PendingRpc>,
+    abandoned: &mut AbandonedReqTracker,
+) {
+    let closed_ids: Vec<u64> = in_flight
+        .iter()
+        .filter(|(_, p)| p.reply_tx.is_closed())
+        .map(|(&id, _)| id)
+        .collect();
+    for id in closed_ids {
+        in_flight.remove(&id);
+        abandoned.insert(id);
+    }
+}
+
+async fn run_lazy_driver_sender(
+    mut tx: PifsSender,
+    transfer_id: u64,
+    mut out_rx: mpsc::Receiver<PifsMessage>,
+    mut mount_notice_rx: mpsc::UnboundedReceiver<HostMountNotice>,
+    mut stop_rx: watch::Receiver<OutboundStop>,
+    #[cfg(test)] stall_send_after_first: Option<Arc<tokio::sync::Notify>>,
+) -> Result<(), TransportError> {
     let mut sent_mount_failed = false;
-    let fail_pending = |cmd_rx: &mut mpsc::Receiver<LazyDriverCmd>,
-                        current: Option<(
-        std_mpsc::SyncSender<Result<PifsMessage, LazyFsError>>,
-        LazyFsError,
-    )>| {
-        if let Some((reply, err)) = current {
-            let _ = reply.send(Err(err));
-        }
-        while let Ok(pending) = cmd_rx.try_recv() {
-            let _ = pending.reply_tx.send(Err(LazyFsError::Revoked));
-        }
-    };
+    #[cfg(test)]
+    let mut sent_read_reqs = 0usize;
+
+    let stop_action = |stop_rx: &watch::Receiver<OutboundStop>| stop_rx.borrow().clone();
 
     loop {
-        if *revoke_rx.borrow() || is_revoked_now(&external_revoke) {
-            revoked.store(true, Ordering::Release);
-            let _ = revoke_tx.send(true);
+        let next_ev = tokio::select! {
+            biased;
+            changed = stop_rx.changed() => {
+                if changed.is_err() {
+                    tx.cancel();
+                    return Ok(());
+                }
+                match stop_action(&stop_rx) {
+                    OutboundStop::None => continue,
+                    OutboundStop::Finish => {
+                        flush_mount_notices(
+                            &mut tx,
+                            transfer_id,
+                            &mut mount_notice_rx,
+                            &mut sent_mount_failed,
+                        )
+                        .await;
+                        let _ = tx.finish();
+                        return Ok(());
+                    }
+                    OutboundStop::Cancel(reason) => {
+                        flush_mount_notices(
+                            &mut tx,
+                            transfer_id,
+                            &mut mount_notice_rx,
+                            &mut sent_mount_failed,
+                        )
+                        .await;
+                        if sent_mount_failed {
+                            let _ = tx.finish();
+                        } else {
+                            send_cancel_and_reset(&mut tx, transfer_id, &reason).await;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            notice = mount_notice_rx.recv() => {
+                if let Some(notice) = notice {
+                    // Deliver an already-dequeued mount notice with a bounded timeout even if
+                    // revoke arrives simultaneously so automatic eager fallback is not lost.
+                    if let Err(e) = send_host_mount_notice(
+                        &mut tx,
+                        transfer_id,
+                        notice,
+                        &mut sent_mount_failed,
+                    )
+                    .await
+                    {
+                        tx.cancel();
+                        return Err(e);
+                    }
+                    match stop_action(&stop_rx) {
+                        OutboundStop::None => {}
+                        OutboundStop::Finish => {
+                            flush_mount_notices(
+                                &mut tx,
+                                transfer_id,
+                                &mut mount_notice_rx,
+                                &mut sent_mount_failed,
+                            )
+                            .await;
+                            let _ = tx.finish();
+                            return Ok(());
+                        }
+                        OutboundStop::Cancel(reason) => {
+                            flush_mount_notices(
+                                &mut tx,
+                                transfer_id,
+                                &mut mount_notice_rx,
+                                &mut sent_mount_failed,
+                            )
+                            .await;
+                            if sent_mount_failed {
+                                let _ = tx.finish();
+                            } else {
+                                send_cancel_and_reset(&mut tx, transfer_id, &reason).await;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                continue;
+            }
+            msg = out_rx.recv() => msg,
+        };
+
+        let Some(msg) = next_ev else {
             flush_mount_notices(
                 &mut tx,
                 transfer_id,
@@ -4785,208 +6414,329 @@ async fn run_lazy_driver(
                 &mut sent_mount_failed,
             )
             .await;
-            if sent_mount_failed {
-                let _ = tx.finish();
-            } else {
-                send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
-            }
-            rx.cancel();
-            fail_pending(&mut cmd_rx, None);
-            return;
-        }
+            let _ = tx.finish();
+            return Ok(());
+        };
 
-        let cmd = tokio::select! {
-            biased;
-            notice = mount_notice_rx.recv() => {
-                if let Some(notice) = notice
-                    && send_host_mount_notice(
-                        &mut tx,
-                        transfer_id,
-                        notice,
-                        &mut sent_mount_failed,
-                    )
-                    .await
-                    .is_err()
-                {
-                    revoked.store(true, Ordering::Release);
-                    let _ = revoke_tx.send(true);
-                    tx.cancel();
-                    rx.cancel();
-                    fail_pending(&mut cmd_rx, None);
-                    return;
-                }
-                continue;
-            }
-            () = wait_revoked(&mut external_revoke) => {
-                revoked.store(true, Ordering::Release);
-                let _ = revoke_tx.send(true);
-                flush_mount_notices(
-                    &mut tx,
-                    transfer_id,
-                    &mut mount_notice_rx,
-                    &mut sent_mount_failed,
-                )
-                .await;
-                if sent_mount_failed {
-                    let _ = tx.finish();
-                } else {
-                    send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
-                }
-                rx.cancel();
-                fail_pending(&mut cmd_rx, None);
-                return;
-            }
-            changed = revoke_rx.changed() => {
-                if changed.is_err() || *revoke_rx.borrow() {
-                    revoked.store(true, Ordering::Release);
-                    flush_mount_notices(
-                        &mut tx,
-                        transfer_id,
-                        &mut mount_notice_rx,
-                        &mut sent_mount_failed,
-                    )
-                    .await;
-                    if sent_mount_failed {
-                        let _ = tx.finish();
-                    } else {
-                        send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
-                    }
-                    rx.cancel();
-                    fail_pending(&mut cmd_rx, None);
-                    return;
-                }
-                continue;
-            }
-            maybe_cmd = cmd_rx.recv() => match maybe_cmd {
-                Some(c) => c,
-                None => {
-                    flush_mount_notices(
-                        &mut tx,
-                        transfer_id,
-                        &mut mount_notice_rx,
-                        &mut sent_mount_failed,
-                    )
-                    .await;
-                    let _ = tx.finish();
-                    return;
-                }
-            },
-            // Detect peer `FileCancel` / stream close immediately while idle so
-            // `HostPifsManager`'s revocation watcher reaps the mount without waiting
-            // for another kernel RPC.
-            _incoming = rx.recv() => {
-                revoked.store(true, Ordering::Release);
-                let _ = revoke_tx.send(true);
-                tx.cancel();
-                rx.cancel();
-                fail_pending(&mut cmd_rx, None);
-                return;
+        #[cfg(test)]
+        let should_stall = {
+            if matches!(msg, PifsMessage::FsReadRangeReq(_)) {
+                sent_read_reqs += 1;
+                stall_send_after_first.is_some() && sent_read_reqs >= 2
+            } else {
+                false
             }
         };
 
-        // H2: single absolute deadline shared across queue admission, send, and recv.
-        let async_deadline = tokio::time::Instant::from_std(cmd.deadline);
-        if tokio::time::Instant::now() >= async_deadline {
-            revoked.store(true, Ordering::Release);
-            let _ = revoke_tx.send(true);
-            tx.cancel();
-            rx.cancel();
-            fail_pending(
+        let send_fut = async {
+            #[cfg(test)]
+            if should_stall && let Some(ref gate) = stall_send_after_first {
+                gate.notified().await;
+            }
+            tx.send(&msg).await
+        };
+
+        tokio::select! {
+            biased;
+            changed = stop_rx.changed() => {
+                if changed.is_err() {
+                    tx.cancel();
+                    return Ok(());
+                }
+                match stop_action(&stop_rx) {
+                    OutboundStop::None => {}
+                    OutboundStop::Finish => {
+                        flush_mount_notices(
+                            &mut tx,
+                            transfer_id,
+                            &mut mount_notice_rx,
+                            &mut sent_mount_failed,
+                        )
+                        .await;
+                        let _ = tx.finish();
+                        return Ok(());
+                    }
+                    OutboundStop::Cancel(reason) => {
+                        flush_mount_notices(
+                            &mut tx,
+                            transfer_id,
+                            &mut mount_notice_rx,
+                            &mut sent_mount_failed,
+                        )
+                        .await;
+                        if sent_mount_failed {
+                            let _ = tx.finish();
+                        } else {
+                            send_cancel_and_reset(&mut tx, transfer_id, &reason).await;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            res = send_fut => {
+                if let Err(e) = res {
+                    tx.cancel();
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_lazy_driver(
+    tx: PifsSender,
+    mut rx: PifsReceiver,
+    transfer_id: u64,
+    mut cmd_rx: mpsc::Receiver<LazyDriverCmd>,
+    mount_notice_rx: mpsc::UnboundedReceiver<HostMountNotice>,
+    mut revoke_rx: watch::Receiver<bool>,
+    mut external_revoke: Option<watch::Receiver<bool>>,
+    revoked: Arc<AtomicBool>,
+    revoke_tx: watch::Sender<bool>,
+    #[cfg(test)] stall_send_after_first: Option<Arc<tokio::sync::Notify>>,
+) {
+    let mut in_flight: HashMap<u64, PendingRpc> = HashMap::new();
+    let mut abandoned = AbandonedReqTracker::new(LAZY_MAX_ABANDONED_REQ_IDS);
+    let (out_tx, out_rx) = mpsc::channel::<PifsMessage>(LAZY_MAX_INFLIGHT_RPCS + 4);
+    let (stop_tx, stop_rx) = watch::channel(OutboundStop::None);
+    let mut send_handle = tokio::spawn(run_lazy_driver_sender(
+        tx,
+        transfer_id,
+        out_rx,
+        mount_notice_rx,
+        stop_rx,
+        #[cfg(test)]
+        stall_send_after_first,
+    ));
+
+    let teardown = |cmd_rx: &mut mpsc::Receiver<LazyDriverCmd>,
+                    in_flight: &mut HashMap<u64, PendingRpc>,
+                    rx: &mut PifsReceiver,
+                    stop_tx: &watch::Sender<OutboundStop>,
+                    timed_out_at: Option<tokio::time::Instant>,
+                    stop: OutboundStop| {
+        // Wake all pending callers FIRST so timed-out RPCs deterministically receive `Io`
+        // before observing `revoked == true`, and never block on best-effort wire cancellation.
+        fail_all_pending(cmd_rx, in_flight, timed_out_at);
+        revoked.store(true, Ordering::Release);
+        let _ = revoke_tx.send(true);
+        let _ = stop_tx.send(stop);
+        rx.cancel();
+    };
+
+    loop {
+        prune_abandoned_in_flight(&mut in_flight, &mut abandoned);
+
+        if *revoke_rx.borrow() || is_revoked_now(&external_revoke) {
+            let now = tokio::time::Instant::now();
+            teardown(
                 &mut cmd_rx,
-                Some((
-                    cmd.reply_tx,
-                    LazyFsError::Io("lazy fs RPC timed out".into()),
-                )),
+                &mut in_flight,
+                &mut rx,
+                &stop_tx,
+                Some(now),
+                OutboundStop::Cancel("revoked".into()),
             );
             return;
         }
 
-        match tokio::time::timeout_at(async_deadline, tx.send(&cmd.msg)).await {
-            Ok(Ok(())) => {}
-            Err(_elapsed) => {
-                revoked.store(true, Ordering::Release);
-                let _ = revoke_tx.send(true);
-                tx.cancel();
-                rx.cancel();
-                fail_pending(
-                    &mut cmd_rx,
-                    Some((
-                        cmd.reply_tx,
-                        LazyFsError::Io("lazy fs RPC send timed out".into()),
-                    )),
-                );
-                return;
-            }
-            Ok(Err(_)) => {
-                revoked.store(true, Ordering::Release);
-                let _ = revoke_tx.send(true);
-                tx.cancel();
-                rx.cancel();
-                fail_pending(&mut cmd_rx, Some((cmd.reply_tx, LazyFsError::Revoked)));
-                return;
-            }
-        }
+        let can_accept_cmd = in_flight.len() < LAZY_MAX_INFLIGHT_RPCS && out_tx.capacity() > 0;
+        let earliest_deadline = in_flight.values().map(|p| p.deadline).min();
 
-        let resp = tokio::select! {
+        let next_event = tokio::select! {
             biased;
             () = wait_revoked(&mut external_revoke) => {
-                revoked.store(true, Ordering::Release);
-                let _ = revoke_tx.send(true);
-                send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
-                rx.cancel();
-                fail_pending(&mut cmd_rx, Some((cmd.reply_tx, LazyFsError::Revoked)));
+                let now = tokio::time::Instant::now();
+                teardown(
+                    &mut cmd_rx,
+                    &mut in_flight,
+                    &mut rx,
+                    &stop_tx,
+                    Some(now),
+                    OutboundStop::Cancel("revoked".into()),
+                );
                 return;
             }
             changed = revoke_rx.changed() => {
                 if changed.is_err() || *revoke_rx.borrow() {
-                    revoked.store(true, Ordering::Release);
-                    send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
-                    rx.cancel();
-                    fail_pending(&mut cmd_rx, Some((cmd.reply_tx, LazyFsError::Revoked)));
+                    let now = tokio::time::Instant::now();
+                    teardown(
+                        &mut cmd_rx,
+                        &mut in_flight,
+                        &mut rx,
+                        &stop_tx,
+                        Some(now),
+                        OutboundStop::Cancel("revoked".into()),
+                    );
                     return;
                 }
                 continue;
             }
-            incoming = tokio::time::timeout_at(async_deadline, rx.recv()) => incoming,
-        };
-
-        match resp {
-            Err(_elapsed) => {
-                revoked.store(true, Ordering::Release);
-                let _ = revoke_tx.send(true);
-                tx.cancel();
-                rx.cancel();
-                fail_pending(
+            _send_done = &mut send_handle => {
+                let now = tokio::time::Instant::now();
+                teardown(
                     &mut cmd_rx,
-                    Some((
-                        cmd.reply_tx,
-                        LazyFsError::Io("lazy fs RPC timed out".into()),
-                    )),
+                    &mut in_flight,
+                    &mut rx,
+                    &stop_tx,
+                    Some(now),
+                    OutboundStop::None,
                 );
                 return;
             }
-            Ok(Ok(Some(PifsMessage::FileCancel(_)))) | Ok(Ok(None)) | Ok(Err(_)) => {
-                revoked.store(true, Ordering::Release);
-                let _ = revoke_tx.send(true);
-                tx.cancel();
-                rx.cancel();
-                fail_pending(&mut cmd_rx, Some((cmd.reply_tx, LazyFsError::Revoked)));
-                return;
-            }
-            Ok(Ok(Some(msg))) => {
-                if matches!(
-                    msg,
-                    PifsMessage::FsError(FsError {
-                        code: FsErrorCode::Revoked,
-                        ..
-                    })
-                ) {
-                    revoked.store(true, Ordering::Release);
-                    let _ = revoke_tx.send(true);
-                    fail_pending(&mut cmd_rx, Some((cmd.reply_tx, LazyFsError::Revoked)));
+            () = async {
+                match earliest_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                prune_abandoned_in_flight(&mut in_flight, &mut abandoned);
+                let now = tokio::time::Instant::now();
+                // Only revoke if at least one live (non-abandoned) request actually expired.
+                if in_flight.values().any(|p| p.deadline <= now) {
+                    teardown(
+                        &mut cmd_rx,
+                        &mut in_flight,
+                        &mut rx,
+                        &stop_tx,
+                        Some(now),
+                        OutboundStop::Cancel("rpc timeout".into()),
+                    );
                     return;
                 }
-                let _ = cmd.reply_tx.send(Ok(msg));
+                continue;
+            }
+            // Drain incoming responses independently of outbound send progress and detect peer
+            // `FileCancel` / stream close immediately even while a send is stalled.
+            incoming = rx.recv() => {
+                match incoming {
+                    Ok(Some(PifsMessage::FileCancel(_))) | Ok(None) | Err(_) => {
+                        let now = tokio::time::Instant::now();
+                        teardown(
+                            &mut cmd_rx,
+                            &mut in_flight,
+                            &mut rx,
+                            &stop_tx,
+                            Some(now),
+                            OutboundStop::Cancel("peer closed".into()),
+                        );
+                        return;
+                    }
+                    Ok(Some(msg)) => {
+                        if matches!(
+                            msg,
+                            PifsMessage::FsError(FsError {
+                                code: FsErrorCode::Revoked,
+                                ..
+                            })
+                        ) {
+                            let now = tokio::time::Instant::now();
+                            teardown(
+                                &mut cmd_rx,
+                                &mut in_flight,
+                                &mut rx,
+                                &stop_tx,
+                                Some(now),
+                                OutboundStop::Cancel("revoked".into()),
+                            );
+                            return;
+                        }
+                        let req_id_opt = rpc_req_id_for_response(&msg);
+                        match req_id_opt.and_then(|req_id| in_flight.remove(&req_id).map(|p| (req_id, p))) {
+                            Some((req_id, pending)) => {
+                                if pending.reply_tx.is_closed() {
+                                    abandoned.insert(req_id);
+                                } else {
+                                    pending.reply_tx.send(Ok(msg));
+                                }
+                            }
+                            None => {
+                                if let Some(req_id) = req_id_opt
+                                    && abandoned.remove(req_id)
+                                {
+                                    continue;
+                                }
+                                let now = tokio::time::Instant::now();
+                                teardown(
+                                    &mut cmd_rx,
+                                    &mut in_flight,
+                                    &mut rx,
+                                    &stop_tx,
+                                    Some(now),
+                                    OutboundStop::Cancel("unexpected response".into()),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            maybe_cmd = cmd_rx.recv(), if can_accept_cmd => maybe_cmd,
+        };
+
+        let Some(cmd) = next_event else {
+            fail_all_pending(&mut cmd_rx, &mut in_flight, None);
+            let _ = stop_tx.send(OutboundStop::Finish);
+            return;
+        };
+
+        if cmd.reply_tx.is_closed() {
+            continue;
+        }
+
+        let Some(req_id) = rpc_req_id_for_request(&cmd.msg) else {
+            cmd.reply_tx
+                .send(Err(LazyFsError::Io("unexpected non-range RPC".into())));
+            continue;
+        };
+        if in_flight.contains_key(&req_id) {
+            cmd.reply_tx
+                .send(Err(LazyFsError::Io("duplicate read_range req_id".into())));
+            continue;
+        }
+
+        // H2: single absolute deadline shared across queue admission, send, and recv.
+        let async_deadline = tokio::time::Instant::from_std(cmd.deadline);
+        let now = tokio::time::Instant::now();
+        if now >= async_deadline {
+            cmd.reply_tx
+                .send(Err(LazyFsError::Io("lazy fs RPC timed out".into())));
+            teardown(
+                &mut cmd_rx,
+                &mut in_flight,
+                &mut rx,
+                &stop_tx,
+                Some(now),
+                OutboundStop::Cancel("rpc timeout".into()),
+            );
+            return;
+        }
+
+        // Hand off the frame to the non-blocking outbound sender task so incoming replies,
+        // revocation, and earlier deadlines remain independently pollable even if `tx.send` stalls.
+        match out_tx.try_send(cmd.msg) {
+            Ok(()) => {
+                in_flight.insert(
+                    req_id,
+                    PendingRpc {
+                        deadline: async_deadline,
+                        reply_tx: cmd.reply_tx,
+                    },
+                );
+            }
+            Err(_) => {
+                cmd.reply_tx.send(Err(LazyFsError::Revoked));
+                teardown(
+                    &mut cmd_rx,
+                    &mut in_flight,
+                    &mut rx,
+                    &stop_tx,
+                    Some(now),
+                    OutboundStop::Cancel("outbound sender closed".into()),
+                );
+                return;
             }
         }
     }
@@ -4994,82 +6744,24 @@ async fn run_lazy_driver(
 
 impl LazyRemoteFs for PifsRemoteLazyFs {
     fn stat(&self, handle: u64) -> Result<LazyFsEntry, LazyFsError> {
-        let deadline = Instant::now() + self.rpc_timeout;
         if self.is_revoked() {
             return Err(LazyFsError::Revoked);
         }
-        if handle == LAZY_FS_ROOT_HANDLE {
-            return Ok(LazyFsEntry {
-                handle: LAZY_FS_ROOT_HANDLE,
-                parent_handle: LAZY_FS_ROOT_HANDLE,
-                name: String::new(),
-                size_bytes: 0,
-                is_dir: true,
-                mtime_unix_s: 0,
-            });
-        }
-        match self.send_rpc(PifsMessage::FsStatReq(FsStatReq { handle }), deadline)? {
-            PifsMessage::FsStatResp(resp) => {
-                let parent = self
-                    .parent_by_handle
-                    .get(&handle)
-                    .copied()
-                    .unwrap_or(LAZY_FS_ROOT_HANDLE);
-                Ok(LazyFsEntry::from_pifs(&resp.entry, parent))
-            }
-            PifsMessage::FsError(err) => Err(LazyFsError::from(err.code)),
-            other => Err(LazyFsError::Io(format!("unexpected stat resp: {other:?}"))),
-        }
+        self.metadata.stat(handle)
     }
 
     fn lookup(&self, parent_handle: u64, name: &str) -> Result<LazyFsEntry, LazyFsError> {
-        let entries = self.readdir(parent_handle)?;
-        entries
-            .into_iter()
-            .find(|e| e.name == name)
-            .ok_or(LazyFsError::NotFound)
-    }
-
-    fn readdir(&self, dir_handle: u64) -> Result<Vec<LazyFsEntry>, LazyFsError> {
-        let deadline = Instant::now() + self.rpc_timeout;
         if self.is_revoked() {
             return Err(LazyFsError::Revoked);
         }
-        let mut out = Vec::new();
-        let mut cursor = 0u64;
-        loop {
-            match self.send_rpc(
-                PifsMessage::FsReadDirReq(FsReadDirReq {
-                    dir_handle,
-                    cursor,
-                    max_entries: PIFS_MAX_READDIR_ENTRIES,
-                }),
-                deadline,
-            )? {
-                PifsMessage::FsReadDirResp(resp) => {
-                    let page_len = resp.entries.len();
-                    for entry in &resp.entries {
-                        out.push(LazyFsEntry::from_pifs(entry, dir_handle));
-                    }
-                    if out.len() > PIFS_MAX_ENTRIES_PER_OFFER {
-                        return Err(LazyFsError::Io(
-                            "remote readdir exceeded entry limit".into(),
-                        ));
-                    }
-                    if resp.eof || page_len == 0 {
-                        break;
-                    }
-                    cursor = cursor.saturating_add(page_len as u64);
-                }
-                PifsMessage::FsError(err) => return Err(LazyFsError::from(err.code)),
-                other => {
-                    return Err(LazyFsError::Io(format!(
-                        "unexpected readdir resp: {other:?}"
-                    )));
-                }
-            }
+        self.metadata.lookup(parent_handle, name)
+    }
+
+    fn readdir(&self, dir_handle: u64) -> Result<Vec<LazyFsEntry>, LazyFsError> {
+        if self.is_revoked() {
+            return Err(LazyFsError::Revoked);
         }
-        Ok(out)
+        self.metadata.readdir(dir_handle)
     }
 
     fn read_range(&self, handle: u64, offset: u64, len: u32) -> Result<Vec<u8>, LazyFsError> {
@@ -5077,21 +6769,29 @@ impl LazyRemoteFs for PifsRemoteLazyFs {
         if self.is_revoked() {
             return Err(LazyFsError::Revoked);
         }
-        if len == 0 {
+        let meta = self.metadata.stat(handle)?;
+        if meta.is_dir {
+            return Err(LazyFsError::IsADirectory);
+        }
+        if offset > meta.size_bytes {
+            return Err(LazyFsError::OutOfBounds);
+        }
+        if offset == meta.size_bytes || len == 0 {
             return Ok(Vec::new());
         }
-        let mut out = Vec::with_capacity((len as usize).min(PIFS_MAX_CHUNK_BYTES));
-        let mut cur_offset = offset;
-        let mut remaining = len;
 
-        while remaining > 0 {
-            let slice_len = remaining.min(PIFS_MAX_CHUNK_BYTES as u32);
+        let target_len = (len as u64).min(meta.size_bytes - offset);
+        let max_chunk = PIFS_MAX_CHUNK_BYTES as u64;
+
+        // Fast single-slice path for reads up to `PIFS_MAX_CHUNK_BYTES`.
+        if target_len <= max_chunk {
+            let slice_len = target_len as u32;
             let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-            match self.send_rpc(
+            return match self.send_rpc(
                 PifsMessage::FsReadRangeReq(FsReadRangeReq {
                     req_id,
                     handle,
-                    offset: cur_offset,
+                    offset,
                     len: slice_len,
                 }),
                 deadline,
@@ -5100,7 +6800,7 @@ impl LazyRemoteFs for PifsRemoteLazyFs {
                     if resp.req_id != req_id {
                         return Err(LazyFsError::Io("mismatched read_range req_id".into()));
                     }
-                    if resp.offset != cur_offset {
+                    if resp.offset != offset {
                         return Err(LazyFsError::Io("mismatched read_range offset".into()));
                     }
                     if resp.data.len() > slice_len as usize {
@@ -5108,19 +6808,67 @@ impl LazyRemoteFs for PifsRemoteLazyFs {
                             "remote read_range returned more bytes than requested".into(),
                         ));
                     }
-                    let got = resp.data.len();
-                    out.extend_from_slice(&resp.data);
-                    cur_offset = cur_offset.saturating_add(got as u64);
-                    remaining = remaining.saturating_sub(got as u32);
-                    if resp.eof || got == 0 || got < slice_len as usize {
-                        break;
-                    }
+                    Ok(resp.data)
                 }
-                PifsMessage::FsError(err) => return Err(LazyFsError::from(err.code)),
-                other => {
-                    return Err(LazyFsError::Io(format!(
-                        "unexpected read_range resp: {other:?}"
-                    )));
+                PifsMessage::FsError(err) => Err(LazyFsError::from(err.code)),
+                other => Err(LazyFsError::Io(format!(
+                    "unexpected read_range resp: {other:?}"
+                ))),
+            };
+        }
+
+        // Pipeline multi-slice reads in batches of up to `LAZY_MAX_INFLIGHT_RPCS` requests.
+        let mut out = Vec::with_capacity(usize::try_from(target_len).unwrap_or(0));
+        let mut cur_offset = offset;
+        let mut remaining = target_len;
+        let mut done = false;
+
+        while remaining > 0 && !done {
+            let mut batch = Vec::new();
+            while remaining > 0 && batch.len() < LAZY_MAX_INFLIGHT_RPCS {
+                let slice_len = remaining.min(max_chunk) as u32;
+                let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+                let reply_rx = self.submit_rpc(
+                    PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                        req_id,
+                        handle,
+                        offset: cur_offset,
+                        len: slice_len,
+                    }),
+                    deadline,
+                )?;
+                batch.push((req_id, cur_offset, slice_len, reply_rx));
+                cur_offset = cur_offset.saturating_add(u64::from(slice_len));
+                remaining = remaining.saturating_sub(u64::from(slice_len));
+            }
+
+            for (req_id, expected_offset, slice_len, reply_rx) in batch {
+                match self.await_rpc_reply(reply_rx, deadline)? {
+                    PifsMessage::FsReadRangeResp(resp) => {
+                        if resp.req_id != req_id {
+                            return Err(LazyFsError::Io("mismatched read_range req_id".into()));
+                        }
+                        if resp.offset != expected_offset {
+                            return Err(LazyFsError::Io("mismatched read_range offset".into()));
+                        }
+                        if resp.data.len() > slice_len as usize {
+                            return Err(LazyFsError::Io(
+                                "remote read_range returned more bytes than requested".into(),
+                            ));
+                        }
+                        let got = resp.data.len();
+                        out.extend_from_slice(&resp.data);
+                        if resp.eof || got == 0 || got < slice_len as usize {
+                            done = true;
+                            break;
+                        }
+                    }
+                    PifsMessage::FsError(err) => return Err(LazyFsError::from(err.code)),
+                    other => {
+                        return Err(LazyFsError::Io(format!(
+                            "unexpected read_range resp: {other:?}"
+                        )));
+                    }
                 }
             }
         }
@@ -5140,6 +6888,52 @@ pub(crate) async fn execute_outgoing_file_drop(
     relay_clamp: Arc<RelayClampGovernor>,
     sem: Arc<Semaphore>,
     pacing: PifsPacingConfig,
+    allowed_capabilities: Option<PifsCapabilities>,
+    active_lazy_mounts: Arc<Mutex<Vec<ActiveLazyMountEntry>>>,
+    inflight_transfers: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
+    paths: Vec<PathBuf>,
+    origin: DropOrigin,
+    target: Option<DropTargetHint>,
+    max_quota_bytes: u64,
+    lazy_supported: bool,
+    cancel_tx: watch::Sender<bool>,
+    progress_tx: watch::Sender<PifsTransferProgress>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> ViewerFileDropOutcome {
+    execute_outgoing_file_drop_with_policy(
+        session,
+        transfer_id,
+        direction,
+        allow_input,
+        relay_clamp,
+        sem,
+        pacing,
+        PifsPacingPolicy::Explicit(pacing),
+        allowed_capabilities,
+        active_lazy_mounts,
+        inflight_transfers,
+        paths,
+        origin,
+        target,
+        max_quota_bytes,
+        lazy_supported,
+        cancel_tx,
+        progress_tx,
+        shutdown_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_outgoing_file_drop_with_policy(
+    session: PeerSession,
+    transfer_id: u64,
+    direction: PifsDirection,
+    allow_input: bool,
+    relay_clamp: Arc<RelayClampGovernor>,
+    sem: Arc<Semaphore>,
+    pacing: PifsPacingConfig,
+    pacing_policy: PifsPacingPolicy,
     allowed_capabilities: Option<PifsCapabilities>,
     active_lazy_mounts: Arc<Mutex<Vec<ActiveLazyMountEntry>>>,
     inflight_transfers: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
@@ -5281,12 +7075,13 @@ pub(crate) async fn execute_outgoing_file_drop(
         offer_timeout: PIFS_DEFAULT_OFFER_TIMEOUT,
         mount_ack_timeout: PIFS_DEFAULT_MOUNT_ACK_TIMEOUT,
     };
-    let offer_res = send_file_offer_with_mount_ack_paced(
+    let offer_res = send_file_offer_with_mount_ack_paced_policy(
         &session,
         &catalog,
         transfer_id,
         policy,
         config,
+        pacing_policy,
         direction,
         allowed_capabilities,
         Some(cancel_rx),
@@ -5385,6 +7180,7 @@ pub struct PinnedHostPifsSender {
     relay_clamp: Arc<RelayClampGovernor>,
     sem: Arc<Semaphore>,
     pacing: PifsPacingConfig,
+    pacing_policy: PifsPacingPolicy,
     allowed_capabilities: Arc<Mutex<Option<PifsCapabilities>>>,
     active_lazy_mounts: Arc<Mutex<Vec<ActiveLazyMountEntry>>>,
     inflight_transfers: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
@@ -5436,6 +7232,7 @@ impl PinnedHostPifsSender {
             relay_clamp,
             sem: Arc::new(Semaphore::new(PIFS_MAX_CONCURRENT_TRANSFERS)),
             pacing: PifsPacingConfig::default(),
+            pacing_policy: PifsPacingPolicy::Auto,
             allowed_capabilities: Arc::new(Mutex::new(None)),
             active_lazy_mounts: Arc::new(Mutex::new(Vec::new())),
             inflight_transfers: Arc::new(Mutex::new(HashMap::new())),
@@ -5444,9 +7241,13 @@ impl PinnedHostPifsSender {
     }
 
     /// Override chunk pacing parameters for outgoing host-to-viewer transfers.
+    ///
+    /// Preserves explicitness even when `pacing` has the same field values as
+    /// [`PifsPacingConfig::default`], disabling automatic `DirectLan` cap lifting.
     #[must_use]
     pub const fn with_pacing(mut self, pacing: PifsPacingConfig) -> Self {
         self.pacing = pacing;
+        self.pacing_policy = PifsPacingPolicy::Explicit(pacing);
         self
     }
 
@@ -5543,11 +7344,12 @@ impl PinnedHostPifsSender {
         let relay_clamp = Arc::clone(&self.relay_clamp);
         let sem = Arc::clone(&self.sem);
         let pacing = self.pacing;
+        let pacing_policy = self.pacing_policy;
         let active_lazy_mounts = Arc::clone(&self.active_lazy_mounts);
         let inflight_transfers = Arc::clone(&self.inflight_transfers);
         let shutdown_rx = self.shutdown_rx.clone();
         tokio::spawn(async move {
-            let outcome = execute_outgoing_file_drop(
+            let outcome = execute_outgoing_file_drop_with_policy(
                 session,
                 transfer_id,
                 PifsDirection::HostToViewer,
@@ -5555,6 +7357,7 @@ impl PinnedHostPifsSender {
                 relay_clamp,
                 sem,
                 pacing,
+                pacing_policy,
                 allowed_capabilities,
                 active_lazy_mounts,
                 inflight_transfers,
@@ -5620,7 +7423,7 @@ impl PinnedHostPifsSender {
                 .0
             }
         };
-        execute_outgoing_file_drop(
+        execute_outgoing_file_drop_with_policy(
             self.session.clone(),
             transfer_id,
             PifsDirection::HostToViewer,
@@ -5628,6 +7431,7 @@ impl PinnedHostPifsSender {
             Arc::clone(&self.relay_clamp),
             Arc::clone(&self.sem),
             self.pacing,
+            self.pacing_policy,
             allowed_capabilities,
             Arc::clone(&self.active_lazy_mounts),
             Arc::clone(&self.inflight_transfers),
@@ -6607,7 +8411,7 @@ mod tests {
 
         let fs1 = Arc::clone(&lazy_fs);
         let t0 = Instant::now();
-        let err1 = tokio::task::spawn_blocking(move || fs1.stat(2))
+        let err1 = tokio::task::spawn_blocking(move || fs1.read_range(2, 0, 16))
             .await
             .unwrap()
             .unwrap_err();
@@ -6622,14 +8426,15 @@ mod tests {
         );
         assert!(lazy_fs.is_revoked(), "timeout must revoke lazy fs");
 
-        // Subsequent call must fail immediately without waiting for another timeout.
+        // Subsequent calls (including 0-RTT metadata) must fail immediately with Revoked.
         let fs2 = Arc::clone(&lazy_fs);
         let t1 = Instant::now();
-        let err2 = tokio::task::spawn_blocking(move || fs2.read_range(2, 0, 16))
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(err2, LazyFsError::Revoked);
+        let (stat_err, read_err) =
+            tokio::task::spawn_blocking(move || (fs2.stat(2), fs2.read_range(2, 0, 16)))
+                .await
+                .unwrap();
+        assert_eq!(stat_err, Err(LazyFsError::Revoked));
+        assert_eq!(read_err, Err(LazyFsError::Revoked));
         assert!(t1.elapsed() < Duration::from_millis(100));
 
         peer_task.abort();
@@ -9471,5 +11276,1367 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn round2_lazy_metadata_index_serves_zero_rtt_without_network_round_trips() {
+        let stage_dir = unique_temp_dir("round2-meta-stage");
+        let (cli, srv) = loopback_pair().await;
+        let policy = PifsPolicy {
+            allow_input: true,
+            is_capped_relay: false,
+            max_quota_bytes: 1024 * 1024,
+        };
+        let peer_task = tokio::spawn(async move {
+            let mut ch = cli.open_pifs_channel().await.unwrap();
+            ch.send(&PifsMessage::FileOffer(FileOffer {
+                transfer_id: 9201,
+                origin: DropOrigin::CanvasDrop,
+                target: None,
+                entries: vec![
+                    FileEntryMeta {
+                        handle: 2,
+                        name: "docs".to_owned(),
+                        rel_path: "docs".to_owned(),
+                        size_bytes: 0,
+                        is_dir: true,
+                        mtime_unix_s: 100,
+                        mime_hint: None,
+                    },
+                    FileEntryMeta {
+                        handle: 3,
+                        name: "zeta.txt".to_owned(),
+                        rel_path: "docs/zeta.txt".to_owned(),
+                        size_bytes: 512,
+                        is_dir: false,
+                        mtime_unix_s: 101,
+                        mime_hint: None,
+                    },
+                    FileEntryMeta {
+                        handle: 4,
+                        name: "alpha.txt".to_owned(),
+                        rel_path: "docs/alpha.txt".to_owned(),
+                        size_bytes: 256,
+                        is_dir: false,
+                        mtime_unix_s: 102,
+                        mime_hint: None,
+                    },
+                ],
+                lazy_supported: true,
+            }))
+            .await
+            .unwrap();
+            let _accept = ch.recv().await.unwrap().unwrap();
+            // Intentionally never answer any RPC so any network round-trip would time out.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let chan = srv.accept_pifs_channel().await.unwrap();
+        let lazy_fs = match handle_incoming_pifs_channel_with_timeout(
+            chan,
+            policy,
+            &stage_dir,
+            TransferMode::LazyMount,
+            Duration::from_secs(2),
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap()
+        {
+            IncomingPifsOutcome::Lazy { fs, .. } => fs,
+            IncomingPifsOutcome::Eager(_) => panic!("expected Lazy outcome"),
+        };
+
+        let fs_check = Arc::clone(&lazy_fs);
+        let t0 = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            let root = fs_check.stat(LAZY_FS_ROOT_HANDLE).unwrap();
+            assert!(root.is_dir);
+            let top = fs_check.readdir(LAZY_FS_ROOT_HANDLE).unwrap();
+            assert_eq!(top.len(), 1);
+            assert_eq!(top[0].handle, 2);
+            assert_eq!(top[0].name, "docs");
+
+            let children = fs_check.readdir(2).unwrap();
+            let names: Vec<&str> = children.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, vec!["alpha.txt", "zeta.txt"]);
+
+            assert_eq!(fs_check.lookup(2, "alpha.txt").unwrap().handle, 4);
+            assert_eq!(
+                fs_check.lookup(2, "missing.txt"),
+                Err(LazyFsError::NotFound)
+            );
+            assert_eq!(fs_check.lookup(2, ".."), Err(LazyFsError::NotFound));
+            assert_eq!(fs_check.lookup(2, "."), Err(LazyFsError::NotFound));
+            assert_eq!(
+                fs_check.lookup(2, "docs/alpha.txt"),
+                Err(LazyFsError::NotFound)
+            );
+            assert_eq!(fs_check.lookup(2, ""), Err(LazyFsError::NotFound));
+            assert_eq!(fs_check.stat(999), Err(LazyFsError::NotFound));
+            assert_eq!(fs_check.readdir(999), Err(LazyFsError::NotFound));
+            assert_eq!(fs_check.readdir(3), Err(LazyFsError::NotADirectory));
+            assert_eq!(fs_check.lookup(3, "x"), Err(LazyFsError::NotADirectory));
+            assert_eq!(
+                fs_check.read_range(2, 0, 16),
+                Err(LazyFsError::IsADirectory)
+            );
+            assert_eq!(
+                fs_check.read_range(3, 513, 16),
+                Err(LazyFsError::OutOfBounds)
+            );
+            assert_eq!(fs_check.read_range(3, 512, 16).unwrap(), Vec::<u8>::new());
+            assert_eq!(fs_check.read_range(3, 0, 0).unwrap(), Vec::<u8>::new());
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "0-RTT metadata took {:?}",
+            t0.elapsed()
+        );
+        assert!(!lazy_fs.is_revoked());
+        lazy_fs.revoke();
+        peer_task.abort();
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round2_lazy_driver_pipelines_concurrent_read_range_out_of_order() {
+        const CONCURRENT_READS: usize = 6;
+        const SLICE_LEN: u32 = 4096;
+        let total_size = (CONCURRENT_READS as u64) * u64::from(SLICE_LEN);
+        let stage_dir = unique_temp_dir("round2-pipeline-stage");
+        let (cli, srv) = loopback_pair().await;
+        let policy = PifsPolicy {
+            allow_input: true,
+            is_capped_relay: false,
+            max_quota_bytes: 16 * 1024 * 1024,
+        };
+
+        let peer_task = tokio::spawn(async move {
+            let mut ch = cli.open_pifs_channel().await.unwrap();
+            ch.send(&PifsMessage::FileOffer(FileOffer {
+                transfer_id: 9202,
+                origin: DropOrigin::CanvasDrop,
+                target: None,
+                entries: vec![FileEntryMeta {
+                    handle: 2,
+                    name: "pipelined.bin".to_owned(),
+                    rel_path: "pipelined.bin".to_owned(),
+                    size_bytes: total_size,
+                    is_dir: false,
+                    mtime_unix_s: 0,
+                    mime_hint: None,
+                }],
+                lazy_supported: true,
+            }))
+            .await
+            .unwrap();
+            let _accept = ch.recv().await.unwrap().unwrap();
+
+            // Must receive ALL 6 requests BEFORE replying to any one of them, proving
+            // `run_lazy_driver` pipelines concurrent `FsReadRangeReq`s without serialising.
+            let mut reqs = Vec::with_capacity(CONCURRENT_READS);
+            for _ in 0..CONCURRENT_READS {
+                match ch.recv().await.unwrap().unwrap() {
+                    PifsMessage::FsReadRangeReq(req) => reqs.push(req),
+                    other => panic!("expected FsReadRangeReq, got {other:?}"),
+                }
+            }
+            // Reply strictly in reverse order to verify `req_id` demultiplexing.
+            for req in reqs.into_iter().rev() {
+                let marker = ((req.offset / u64::from(SLICE_LEN)) as u8).wrapping_add(0x41);
+                ch.send(&PifsMessage::FsReadRangeResp(FsReadRangeResp {
+                    req_id: req.req_id,
+                    offset: req.offset,
+                    data: vec![marker; req.len as usize],
+                    eof: req.offset + u64::from(req.len) >= total_size,
+                }))
+                .await
+                .unwrap();
+            }
+
+            // Now keep connection alive until receiver revokes cleanly.
+            let _ = ch.recv().await;
+        });
+
+        let chan = srv.accept_pifs_channel().await.unwrap();
+        let lazy_fs = match handle_incoming_pifs_channel_with_timeout(
+            chan,
+            policy,
+            &stage_dir,
+            TransferMode::LazyMount,
+            Duration::from_secs(2),
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap()
+        {
+            IncomingPifsOutcome::Lazy { fs, .. } => fs,
+            IncomingPifsOutcome::Eager(_) => panic!("expected Lazy outcome"),
+        };
+
+        let mut joins = Vec::with_capacity(CONCURRENT_READS);
+        for i in 0..CONCURRENT_READS {
+            let fs_worker = Arc::clone(&lazy_fs);
+            joins.push(tokio::task::spawn_blocking(move || {
+                let offset = (i as u64) * u64::from(SLICE_LEN);
+                let data = fs_worker.read_range(2, offset, SLICE_LEN).unwrap();
+                let expected = vec![(i as u8).wrapping_add(0x41); SLICE_LEN as usize];
+                assert_eq!(
+                    data, expected,
+                    "slice {i} mismatch after out-of-order reply"
+                );
+            }));
+        }
+        for j in joins {
+            tokio::time::timeout(Duration::from_secs(2), j)
+                .await
+                .expect("pipelined read_range deadlocked")
+                .unwrap();
+        }
+
+        lazy_fs.revoke();
+        let _ = tokio::time::timeout(Duration::from_secs(2), peer_task).await;
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round2_lazy_fd_cache_concurrent_positional_reads_eviction_and_clear() {
+        let dir = unique_temp_dir("round2-fd-cache");
+        let files: Vec<(u64, PathBuf, FileSnapshot, Vec<u8>)> = (0..4usize)
+            .map(|idx| {
+                let path = dir.join(format!("f{idx}.bin"));
+                let content: Vec<u8> = (0..(16 * 1024))
+                    .map(|off| ((off * 13 + idx * 37) % 256) as u8)
+                    .collect();
+                fs::write(&path, &content).unwrap();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let snap = FileSnapshot::from_metadata(&meta, meta.len());
+                (FIRST_ENTRY_HANDLE + idx as u64, path, snap, content)
+            })
+            .collect();
+
+        // LRU capacity 2: inserting 3 distinct handles must evict the least recently used one.
+        let cache = Arc::new(Mutex::new(LazyFdCache::new(2)));
+        let (h0, ref p0, s0, ref d0) = files[0];
+        let mut buf = vec![0u8; 4096];
+        let r0 = serve_range_read_blocking(h0, p0, s0, Some(&cache), 1, 0, 1024, &mut buf);
+        assert!(matches!(r0, PifsMessage::FsReadRangeResp(ref r) if r.data == d0[..1024]));
+        assert_eq!(cache.lock().unwrap().len(), 1);
+
+        let (h1, ref p1, s1, ref d1) = files[1];
+        let r1 = serve_range_read_blocking(h1, p1, s1, Some(&cache), 2, 0, 1024, &mut buf);
+        assert!(matches!(r1, PifsMessage::FsReadRangeResp(ref r) if r.data == d1[..1024]));
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        // Touch h0 so h1 becomes least recently used.
+        let _ = serve_range_read_blocking(h0, p0, s0, Some(&cache), 3, 1024, 512, &mut buf);
+        let (h2, ref p2, s2, _) = files[2];
+        let _ = serve_range_read_blocking(h2, p2, s2, Some(&cache), 4, 0, 256, &mut buf);
+        assert_eq!(cache.lock().unwrap().len(), 2);
+        assert!(cache.lock().unwrap().get(h0, s0).is_some());
+        assert!(cache.lock().unwrap().get(h1, s1).is_none());
+
+        // 8 concurrent positional reads against the same cached FD must return exact slices.
+        let mut workers = Vec::new();
+        for i in 0..8usize {
+            let cache_c = Arc::clone(&cache);
+            let p0_c = p0.clone();
+            let d0_c = d0.clone();
+            workers.push(tokio::task::spawn_blocking(move || {
+                let mut local_buf = vec![0u8; 2048];
+                let off = (i * 2048) as u64;
+                match serve_range_read_blocking(
+                    h0,
+                    &p0_c,
+                    s0,
+                    Some(&cache_c),
+                    100 + i as u64,
+                    off,
+                    2048,
+                    &mut local_buf,
+                ) {
+                    PifsMessage::FsReadRangeResp(resp) => {
+                        assert_eq!(resp.offset, off);
+                        assert_eq!(resp.data, d0_c[off as usize..off as usize + 2048]);
+                    }
+                    other => panic!("unexpected resp: {other:?}"),
+                }
+            }));
+        }
+        for w in workers {
+            w.await.unwrap();
+        }
+
+        // Mutating file size/mtime on disk must fail `lstat`/`fstat` and evict the cached FD.
+        fs::write(p0, b"mutated").unwrap();
+        let stale = serve_range_read_blocking(h0, p0, s0, Some(&cache), 200, 0, 16, &mut buf);
+        assert!(matches!(
+            stale,
+            PifsMessage::FsError(FsError {
+                code: FsErrorCode::IoError,
+                ..
+            })
+        ));
+        assert!(cache.lock().unwrap().get(h0, s0).is_none());
+
+        // Deleting a cached file must fail `lstat` and evict the cached FD.
+        let (h3, ref p3, s3, _) = files[3];
+        let _ = serve_range_read_blocking(h3, p3, s3, Some(&cache), 201, 0, 16, &mut buf);
+        assert!(cache.lock().unwrap().get(h3, s3).is_some());
+        fs::remove_file(p3).unwrap();
+        let deleted = serve_range_read_blocking(h3, p3, s3, Some(&cache), 202, 0, 16, &mut buf);
+        assert!(matches!(
+            deleted,
+            PifsMessage::FsError(FsError {
+                code: FsErrorCode::IoError,
+                ..
+            })
+        ));
+        assert!(cache.lock().unwrap().get(h3, s3).is_none());
+
+        // Atomic rename replacement (new inode, same size) must fail `lstat` inode check and evict.
+        let rep_path = dir.join("rep.bin");
+        let rep_tmp = dir.join("rep.tmp");
+        fs::write(&rep_path, b"original").unwrap();
+        let rep_meta = fs::symlink_metadata(&rep_path).unwrap();
+        let rep_snap = FileSnapshot::from_metadata(&rep_meta, rep_meta.len());
+        let h_rep = FIRST_ENTRY_HANDLE + 100;
+        let ok_rep = serve_range_read_blocking(
+            h_rep,
+            &rep_path,
+            rep_snap,
+            Some(&cache),
+            203,
+            0,
+            8,
+            &mut buf,
+        );
+        assert!(matches!(ok_rep, PifsMessage::FsReadRangeResp(ref r) if r.data == b"original"));
+        fs::write(&rep_tmp, b"replaced").unwrap();
+        fs::rename(&rep_tmp, &rep_path).unwrap();
+        let replaced = serve_range_read_blocking(
+            h_rep,
+            &rep_path,
+            rep_snap,
+            Some(&cache),
+            204,
+            0,
+            8,
+            &mut buf,
+        );
+        assert!(matches!(
+            replaced,
+            PifsMessage::FsError(FsError {
+                code: FsErrorCode::IoError,
+                ..
+            })
+        ));
+        assert!(cache.lock().unwrap().get(h_rep, rep_snap).is_none());
+
+        // Cooperative cancel flag stops reads immediately.
+        let cancel_flag = AtomicBool::new(true);
+        let cancelled = serve_range_read_blocking_with_cancel(
+            h2,
+            p2,
+            s2,
+            Some(&cache),
+            Some(&cancel_flag),
+            205,
+            0,
+            16,
+            &mut buf,
+        );
+        assert!(matches!(
+            cancelled,
+            PifsMessage::FsError(FsError {
+                code: FsErrorCode::Revoked,
+                ..
+            })
+        ));
+
+        // `close_and_clear()` drops all descriptors and rejects late insertions from workers.
+        cache.lock().unwrap().close_and_clear();
+        assert_eq!(cache.lock().unwrap().len(), 0);
+        let late_file = Arc::new(File::open(p2).unwrap());
+        cache.lock().unwrap().insert(h2, s2, late_file);
+        assert_eq!(cache.lock().unwrap().len(), 0);
+        assert!(cache.lock().unwrap().get(h2, s2).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn round2_lazy_fd_cache_non_unix_sequential_fallback() {
+        let dir = unique_temp_dir("round2-fd-cache-non-unix");
+        let path = dir.join("f0.bin");
+        let content = b"sequential-fallback-data".to_vec();
+        fs::write(&path, &content).unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let snap = FileSnapshot::from_metadata(&meta, meta.len());
+        let cache = Mutex::new(LazyFdCache::new(4));
+        let mut buf = vec![0u8; 1024];
+        match serve_range_read_blocking(
+            FIRST_ENTRY_HANDLE,
+            &path,
+            snap,
+            Some(&cache),
+            1,
+            0,
+            10,
+            &mut buf,
+        ) {
+            PifsMessage::FsReadRangeResp(resp) => assert_eq!(resp.data, content[..10]),
+            other => panic!("unexpected resp: {other:?}"),
+        }
+        assert_eq!(cache.lock().unwrap().len(), 0);
+        fs::write(&path, b"mutated").unwrap();
+        let stale = serve_range_read_blocking(
+            FIRST_ENTRY_HANDLE,
+            &path,
+            snap,
+            Some(&cache),
+            2,
+            0,
+            10,
+            &mut buf,
+        );
+        assert!(matches!(
+            stale,
+            PifsMessage::FsError(FsError {
+                code: FsErrorCode::IoError,
+                ..
+            })
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round2_resolve_eager_pacing_respects_direct_lan_and_explicit_overrides() {
+        let (cli, _srv) = loopback_pair().await;
+        let resolved_auto = resolve_eager_pacing(PifsPacingPolicy::Auto, &cli);
+        assert_eq!(resolved_auto.max_bytes_per_sec, 0);
+        assert_eq!(
+            resolved_auto.max_chunk_bytes,
+            PIFS_DEFAULT_PACED_CHUNK_BYTES
+        );
+        assert_eq!(resolved_auto.yield_every_chunks, 1);
+
+        // Explicit default-valued override MUST stay capped instead of lifting on DirectLan.
+        let explicit_default = PifsPacingConfig::default();
+        assert_eq!(
+            resolve_eager_pacing(PifsPacingPolicy::Explicit(explicit_default), &cli),
+            explicit_default
+        );
+
+        let custom = PifsPacingConfig {
+            max_chunk_bytes: 32 * 1024,
+            max_bytes_per_sec: 10 * 1024 * 1024,
+            burst_bytes: 32 * 1024,
+            yield_every_chunks: 2,
+        };
+        assert_eq!(
+            resolve_eager_pacing(PifsPacingPolicy::Explicit(custom), &cli),
+            custom
+        );
+
+        let (_tx, rx) = watch::channel(false);
+        let clamp = Arc::new(RelayClampGovernor::new(
+            plugged_in_protocol::RelayFallbackPolicy::CappedRecovery,
+        ));
+        let auto_sender =
+            PinnedHostPifsSender::new(cli.clone(), true, Arc::clone(&clamp), rx.clone());
+        assert_eq!(auto_sender.pacing_policy, PifsPacingPolicy::Auto);
+        let explicit_sender = PinnedHostPifsSender::new(cli, true, clamp, rx)
+            .with_pacing(PifsPacingConfig::default());
+        assert_eq!(
+            explicit_sender.pacing_policy,
+            PifsPacingPolicy::Explicit(PifsPacingConfig::default())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn astra_stalled_send_staggered_deadlines_and_classification() {
+        let (cli, srv) = loopback_pair().await;
+        let stall_gate = Arc::new(tokio::sync::Notify::new());
+        let _peer_task = tokio::spawn(async move {
+            let ch = srv.accept_pifs_channel().await.unwrap();
+            let (_tx, mut rx) = ch.split();
+            // Receive first request, then ignore everything without replying.
+            let _ = rx.recv().await;
+            let _ = tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let chan = cli.open_pifs_channel().await.unwrap();
+        let (tx, rx) = chan.split();
+        let offer = FileOffer {
+            transfer_id: 9001,
+            origin: DropOrigin::CanvasDrop,
+            target: None,
+            entries: vec![FileEntryMeta {
+                handle: 2,
+                name: "big.bin".into(),
+                rel_path: "big.bin".into(),
+                size_bytes: 4 * 1024 * 1024,
+                is_dir: false,
+                mtime_unix_s: 0,
+                mime_hint: None,
+            }],
+            lazy_supported: true,
+        };
+        let validated = validate_incoming_offer(&offer).unwrap();
+        let metadata = LazyOfferMetadataIndex::from_validated(&validated);
+        let lazy_fs = PifsRemoteLazyFs::new_inner(
+            tx,
+            rx,
+            9001,
+            DropOrigin::CanvasDrop,
+            None,
+            metadata,
+            Duration::from_secs(5),
+            None,
+            Some(Arc::clone(&stall_gate)),
+        );
+
+        let now = Instant::now();
+        let r1 = lazy_fs
+            .submit_rpc(
+                PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                    req_id: 1,
+                    handle: 2,
+                    offset: 0,
+                    len: 64,
+                }),
+                now + Duration::from_millis(60),
+            )
+            .unwrap();
+        // Give req 1 a moment to enter the sender task so req 2 hits the stall gate.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let r2 = lazy_fs
+            .submit_rpc(
+                PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                    req_id: 2,
+                    handle: 2,
+                    offset: 64,
+                    len: 64,
+                }),
+                now + Duration::from_secs(5),
+            )
+            .unwrap();
+        let r3_live = lazy_fs
+            .submit_rpc(
+                PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                    req_id: 3,
+                    handle: 2,
+                    offset: 128,
+                    len: 64,
+                }),
+                now + Duration::from_secs(5),
+            )
+            .unwrap();
+
+        let started = Instant::now();
+        let res1 = tokio::task::spawn_blocking(move || r1.recv_timeout(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "stalled send delayed earlier deadline: {elapsed:?}"
+        );
+        assert!(matches!(res1, Ok(Err(LazyFsError::Io(_)))));
+        assert!(matches!(
+            r2.recv_timeout(Duration::from_millis(50)),
+            Ok(Err(LazyFsError::Revoked))
+        ));
+        assert!(matches!(
+            r3_live.recv_timeout(Duration::from_millis(50)),
+            Ok(Err(LazyFsError::Revoked))
+        ));
+        assert!(lazy_fs.is_revoked());
+
+        // Verify centralised deadline classification handles BOTH in-flight and queued requests.
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let async_now = tokio::time::Instant::now();
+        let std_now = Instant::now();
+        let (inflight_exp_tx, inflight_exp_rx) = rpc_reply_channel();
+        let (inflight_live_tx, inflight_live_rx) = rpc_reply_channel();
+        let mut in_flight = HashMap::new();
+        in_flight.insert(
+            10,
+            PendingRpc {
+                deadline: async_now - Duration::from_millis(5),
+                reply_tx: inflight_exp_tx,
+            },
+        );
+        in_flight.insert(
+            11,
+            PendingRpc {
+                deadline: async_now + Duration::from_secs(5),
+                reply_tx: inflight_live_tx,
+            },
+        );
+        let (queued_exp_tx, queued_exp_rx) = rpc_reply_channel();
+        let (queued_live_tx, queued_live_rx) = rpc_reply_channel();
+        cmd_tx
+            .try_send(LazyDriverCmd {
+                msg: PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                    req_id: 12,
+                    handle: 2,
+                    offset: 0,
+                    len: 1,
+                }),
+                deadline: std_now - Duration::from_millis(5),
+                reply_tx: queued_exp_tx,
+            })
+            .unwrap();
+        cmd_tx
+            .try_send(LazyDriverCmd {
+                msg: PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                    req_id: 13,
+                    handle: 2,
+                    offset: 1,
+                    len: 1,
+                }),
+                deadline: std_now + Duration::from_secs(5),
+                reply_tx: queued_live_tx,
+            })
+            .unwrap();
+        fail_all_pending(&mut cmd_rx, &mut in_flight, Some(async_now));
+        assert!(matches!(
+            inflight_exp_rx.try_recv(),
+            Some(Err(LazyFsError::Io(_)))
+        ));
+        assert!(matches!(
+            inflight_live_rx.try_recv(),
+            Some(Err(LazyFsError::Revoked))
+        ));
+        assert!(matches!(
+            queued_exp_rx.try_recv(),
+            Some(Err(LazyFsError::Io(_)))
+        ));
+        assert!(matches!(
+            queued_live_rx.try_recv(),
+            Some(Err(LazyFsError::Revoked))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn astra_stalled_send_interrupts_on_peer_cancel() {
+        let (cli, srv) = loopback_pair().await;
+        let stall_gate = Arc::new(tokio::sync::Notify::new());
+        let peer_task = tokio::spawn(async move {
+            let ch = srv.accept_pifs_channel().await.unwrap();
+            let (mut tx, mut rx) = ch.split();
+            let _ = rx.recv().await;
+            tx.send(&PifsMessage::FileCancel(FileCancel {
+                transfer_id: 9002,
+                reason: "peer cancelled".into(),
+            }))
+            .await
+            .unwrap();
+        });
+
+        let chan = cli.open_pifs_channel().await.unwrap();
+        let (tx, rx) = chan.split();
+        let offer = FileOffer {
+            transfer_id: 9002,
+            origin: DropOrigin::CanvasDrop,
+            target: None,
+            entries: vec![FileEntryMeta {
+                handle: 2,
+                name: "big.bin".into(),
+                rel_path: "big.bin".into(),
+                size_bytes: 4 * 1024 * 1024,
+                is_dir: false,
+                mtime_unix_s: 0,
+                mime_hint: None,
+            }],
+            lazy_supported: true,
+        };
+        let validated = validate_incoming_offer(&offer).unwrap();
+        let metadata = LazyOfferMetadataIndex::from_validated(&validated);
+        let lazy_fs = PifsRemoteLazyFs::new_inner(
+            tx,
+            rx,
+            9002,
+            DropOrigin::CanvasDrop,
+            None,
+            metadata,
+            Duration::from_secs(5),
+            None,
+            Some(stall_gate),
+        );
+        let now = Instant::now();
+        let r1 = lazy_fs
+            .submit_rpc(
+                PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                    req_id: 1,
+                    handle: 2,
+                    offset: 0,
+                    len: 64,
+                }),
+                now + Duration::from_secs(5),
+            )
+            .unwrap();
+        let r2 = lazy_fs
+            .submit_rpc(
+                PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                    req_id: 2,
+                    handle: 2,
+                    offset: 64,
+                    len: 64,
+                }),
+                now + Duration::from_secs(5),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(500), lazy_fs.wait_revoked())
+            .await
+            .expect("peer FileCancel did not interrupt stalled send");
+        assert!(matches!(
+            r1.recv_timeout(Duration::from_millis(50)),
+            Ok(Err(LazyFsError::Revoked))
+        ));
+        assert!(matches!(
+            r2.recv_timeout(Duration::from_millis(50)),
+            Ok(Err(LazyFsError::Revoked))
+        ));
+        let _ = peer_task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn astra_abandoned_batch_slices_do_not_revoke_mount() {
+        let mut tracker = AbandonedReqTracker::new(4);
+        for i in 1..=6u64 {
+            tracker.insert(i);
+        }
+        assert_eq!(tracker.len(), 4);
+        assert!(!tracker.remove(1));
+        assert!(!tracker.remove(2));
+        assert!(tracker.remove(6));
+
+        let (cli, srv) = loopback_pair().await;
+        let peer_task = tokio::spawn(async move {
+            let ch = srv.accept_pifs_channel().await.unwrap();
+            let (mut tx, mut rx) = ch.split();
+            // Receive the 2-slice batch from read_range.
+            let first = match rx.recv().await.unwrap().unwrap() {
+                PifsMessage::FsReadRangeReq(r) => r,
+                other => panic!("expected FsReadRangeReq, got {other:?}"),
+            };
+            let second = match rx.recv().await.unwrap().unwrap() {
+                PifsMessage::FsReadRangeReq(r) => r,
+                other => panic!("expected FsReadRangeReq, got {other:?}"),
+            };
+            // Return short EOF for slice 1 so slice 2 is abandoned by read_range.
+            tx.send(&PifsMessage::FsReadRangeResp(FsReadRangeResp {
+                req_id: first.req_id,
+                offset: first.offset,
+                data: vec![0xAB; 16],
+                eof: true,
+            }))
+            .await
+            .unwrap();
+            // Wait past the client's rpc_timeout BEFORE replying late to slice 2.
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            tx.send(&PifsMessage::FsReadRangeResp(FsReadRangeResp {
+                req_id: second.req_id,
+                offset: second.offset,
+                data: vec![0xCD; 16],
+                eof: true,
+            }))
+            .await
+            .unwrap();
+            // Serve a follow-up request proving the mount stayed alive!
+            if let Ok(Some(PifsMessage::FsReadRangeReq(third))) = rx.recv().await {
+                tx.send(&PifsMessage::FsReadRangeResp(FsReadRangeResp {
+                    req_id: third.req_id,
+                    offset: third.offset,
+                    data: vec![0xEF; 4],
+                    eof: true,
+                }))
+                .await
+                .unwrap();
+            }
+            // Keep send half alive until the client revokes cleanly.
+            let _ = rx.recv().await;
+        });
+
+        let chan = cli.open_pifs_channel().await.unwrap();
+        let (tx, rx) = chan.split();
+        let offer = FileOffer {
+            transfer_id: 9003,
+            origin: DropOrigin::CanvasDrop,
+            target: None,
+            entries: vec![FileEntryMeta {
+                handle: 2,
+                name: "multi.bin".into(),
+                rel_path: "multi.bin".into(),
+                size_bytes: (PIFS_MAX_CHUNK_BYTES as u64) * 2,
+                is_dir: false,
+                mtime_unix_s: 0,
+                mime_hint: None,
+            }],
+            lazy_supported: true,
+        };
+        let validated = validate_incoming_offer(&offer).unwrap();
+        let metadata = LazyOfferMetadataIndex::from_validated(&validated);
+        let lazy_fs = PifsRemoteLazyFs::new(
+            tx,
+            rx,
+            9003,
+            DropOrigin::CanvasDrop,
+            None,
+            metadata,
+            Duration::from_millis(120),
+            None,
+        );
+
+        let fs_c = Arc::clone(&lazy_fs);
+        let got = tokio::task::spawn_blocking(move || {
+            fs_c.read_range(2, 0, (PIFS_MAX_CHUNK_BYTES * 2) as u32)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(got, vec![0xAB; 16]);
+
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        assert!(
+            !lazy_fs.is_revoked(),
+            "abandoned slice deadline must not revoke mount"
+        );
+        let fs_c2 = Arc::clone(&lazy_fs);
+        let got2 = tokio::task::spawn_blocking(move || fs_c2.read_range(2, 0, 4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got2, vec![0xEF; 4]);
+        lazy_fs.revoke();
+        let _ = peer_task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn astra_eager_writer_early_error_aborts_reception_immediately() {
+        let dir = unique_temp_dir("astra-writer-early-err");
+        let not_a_dir = dir.join("blocker-file");
+        fs::write(&not_a_dir, b"not a directory").unwrap();
+
+        let (cli, srv) = loopback_pair().await;
+        let offer = FileOffer {
+            transfer_id: 9004,
+            origin: DropOrigin::CanvasDrop,
+            target: None,
+            entries: vec![FileEntryMeta {
+                handle: 2,
+                name: "x.bin".into(),
+                rel_path: "x.bin".into(),
+                size_bytes: 1024,
+                is_dir: false,
+                mtime_unix_s: 0,
+                mime_hint: None,
+            }],
+            lazy_supported: false,
+        };
+        let validated = validate_incoming_offer(&offer).unwrap();
+        let peer_task = tokio::spawn(async move {
+            let ch = srv.accept_pifs_channel().await.unwrap();
+            let (_tx, mut rx) = ch.split();
+            // Never send any chunks; just wait for cancellation/reset.
+            let _ = rx.recv().await;
+        });
+
+        let chan = cli.open_pifs_channel().await.unwrap();
+        let (mut tx, mut rx) = chan.split();
+        let policy = PifsPolicy {
+            allow_input: true,
+            is_capped_relay: false,
+            max_quota_bytes: 1024 * 1024,
+        };
+        let mut revoke_rx = None;
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            receive_eager_into_staging(
+                &mut tx,
+                &mut rx,
+                &offer,
+                &validated,
+                policy,
+                &not_a_dir,
+                &mut revoke_rx,
+            ),
+        )
+        .await
+        .expect("early writer error stalled eager reception");
+        assert!(
+            matches!(res, Err(PifsError::SpecialFileRejected(_))),
+            "expected original writer SpecialFileRejected error, got {res:?}"
+        );
+        let _ = peer_task.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn astra_dropping_eager_future_cleans_up_staging_dir() {
+        let stage_root = unique_temp_dir("astra-drop-cleanup");
+        let (cli, srv) = loopback_pair().await;
+        let offer = FileOffer {
+            transfer_id: 9005,
+            origin: DropOrigin::CanvasDrop,
+            target: None,
+            entries: vec![FileEntryMeta {
+                handle: 2,
+                name: "hello.txt".into(),
+                rel_path: "hello.txt".into(),
+                size_bytes: 5,
+                is_dir: false,
+                mtime_unix_s: 0,
+                mime_hint: None,
+            }],
+            lazy_supported: false,
+        };
+        let validated = validate_incoming_offer(&offer).unwrap();
+        let peer_task = tokio::spawn(async move {
+            let ch = srv.accept_pifs_channel().await.unwrap();
+            let (mut tx, _rx) = ch.split();
+            tx.send(&PifsMessage::FileChunk(FileChunk {
+                transfer_id: 9005,
+                handle: 2,
+                offset: 0,
+                data: b"hello".to_vec(),
+                eof: true,
+            }))
+            .await
+            .unwrap();
+            tx.send(&PifsMessage::FileComplete(FileComplete {
+                transfer_id: 9005,
+                handle: 2,
+                total_bytes: 5,
+                blake3_hex: None,
+            }))
+            .await
+            .unwrap();
+            // Intentionally keep send stream open without FIN so receiver parks in drain_clean_eof.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let chan = cli.open_pifs_channel().await.unwrap();
+        let (mut tx, mut rx) = chan.split();
+        let policy = PifsPolicy {
+            allow_input: true,
+            is_capped_relay: false,
+            max_quota_bytes: 1024 * 1024,
+        };
+        let mut revoke_rx = None;
+        let mut fut = Box::pin(receive_eager_into_staging(
+            &mut tx,
+            &mut rx,
+            &offer,
+            &validated,
+            policy,
+            &stage_root,
+            &mut revoke_rx,
+        ));
+        // Poll until Finalize completes and receiver parks on drain_clean_eof.
+        let timed = tokio::time::timeout(Duration::from_millis(250), &mut fut).await;
+        assert!(timed.is_err(), "future should still be waiting for FIN");
+        // Drop the boxed future itself so `StagingDirGuard::drop` runs immediately!
+        drop(fut);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let remaining: Vec<_> = fs::read_dir(&stage_root)
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        assert!(
+            remaining.is_empty(),
+            "dropping eager future orphaned staging dirs: {remaining:?}"
+        );
+        peer_task.abort();
+        let _ = fs::remove_dir_all(&stage_root);
+    }
+
+    #[test]
+    fn astra_implicit_parent_directories_preserve_hierarchy() {
+        let offer = FileOffer {
+            transfer_id: 9006,
+            origin: DropOrigin::CanvasDrop,
+            target: None,
+            entries: vec![
+                FileEntryMeta {
+                    handle: 2,
+                    name: "report.txt".into(),
+                    rel_path: "a/report.txt".into(),
+                    size_bytes: 10,
+                    is_dir: false,
+                    mtime_unix_s: 0,
+                    mime_hint: None,
+                },
+                FileEntryMeta {
+                    handle: 3,
+                    name: "report.txt".into(),
+                    rel_path: "b/report.txt".into(),
+                    size_bytes: 20,
+                    is_dir: false,
+                    mtime_unix_s: 0,
+                    mime_hint: None,
+                },
+                FileEntryMeta {
+                    handle: 4,
+                    name: "file.txt".into(),
+                    rel_path: "deep/nested/file.txt".into(),
+                    size_bytes: 30,
+                    is_dir: false,
+                    mtime_unix_s: 0,
+                    mime_hint: None,
+                },
+            ],
+            lazy_supported: true,
+        };
+        let validated = validate_incoming_offer(&offer).expect("implicit parents must not collide");
+        let idx = LazyOfferMetadataIndex::from_validated(&validated);
+        let root_names: Vec<String> = idx
+            .readdir(LAZY_FS_ROOT_HANDLE)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(root_names, vec!["a", "b", "deep"]);
+
+        let dir_a = idx.lookup(LAZY_FS_ROOT_HANDLE, "a").unwrap();
+        assert!(dir_a.is_dir);
+        let rep_a = idx.lookup(dir_a.handle, "report.txt").unwrap();
+        assert_eq!(rep_a.handle, 2);
+        assert_eq!(rep_a.size_bytes, 10);
+
+        let dir_b = idx.lookup(LAZY_FS_ROOT_HANDLE, "b").unwrap();
+        assert!(dir_b.is_dir);
+        let rep_b = idx.lookup(dir_b.handle, "report.txt").unwrap();
+        assert_eq!(rep_b.handle, 3);
+        assert_eq!(rep_b.size_bytes, 20);
+
+        let deep = idx.lookup(LAZY_FS_ROOT_HANDLE, "deep").unwrap();
+        let nested = idx.lookup(deep.handle, "nested").unwrap();
+        let leaf = idx.lookup(nested.handle, "file.txt").unwrap();
+        assert_eq!(leaf.handle, 4);
+
+        // Regular file used as ancestor of a nested entry must be rejected.
+        let bad_offer = FileOffer {
+            transfer_id: 9007,
+            origin: DropOrigin::CanvasDrop,
+            target: None,
+            entries: vec![
+                FileEntryMeta {
+                    handle: 2,
+                    name: "x".into(),
+                    rel_path: "x".into(),
+                    size_bytes: 1,
+                    is_dir: false,
+                    mtime_unix_s: 0,
+                    mime_hint: None,
+                },
+                FileEntryMeta {
+                    handle: 3,
+                    name: "child.txt".into(),
+                    rel_path: "x/sub/child.txt".into(),
+                    size_bytes: 2,
+                    is_dir: false,
+                    mtime_unix_s: 0,
+                    mime_hint: None,
+                },
+            ],
+            lazy_supported: true,
+        };
+        assert!(matches!(
+            validate_incoming_offer(&bad_offer),
+            Err(PifsError::Rejected(FileRejectReason::UnsafePath))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn astra_lazy_server_reads_cancel_with_32_blocked_workers() {
+        let dir = unique_temp_dir("astra-32-blocked-cancel");
+        let file_path = dir.join("payload.bin");
+        fs::write(&file_path, vec![0x5Au8; 64]).unwrap();
+        let catalog = PifsOfferCatalog::from_paths(&[file_path], 1024 * 1024).unwrap();
+        let transfer_id = catalog.offer.transfer_id;
+        let file_handle = catalog.offer.entries[0].handle;
+
+        let (cli, srv) = loopback_pair().await;
+        let fd_cache = Arc::new(Mutex::new(LazyFdCache::new(LAZY_FD_CACHE_CAPACITY)));
+        let cancel_reads = Arc::new(AtomicBool::new(false));
+        let hook = Arc::new(LazyServerTestHook {
+            started: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            all_started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new((Mutex::new(false), Condvar::new())),
+        });
+        struct ReleaseGuard(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.0;
+                *lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                cvar.notify_all();
+            }
+        }
+        let _release_guard = ReleaseGuard(Arc::clone(&hook.release));
+
+        let server_cache = Arc::clone(&fd_cache);
+        let server_cancel = Arc::clone(&cancel_reads);
+        let server_hook = Arc::clone(&hook);
+        let server_catalog = catalog.clone();
+        let server_task = tokio::spawn(async move {
+            let ch = srv.accept_pifs_channel().await.unwrap();
+            let (tx, rx) = ch.split();
+            let mount_state_tx = None;
+            serve_lazy_catalog_loop_inner(
+                tx,
+                rx,
+                &server_catalog,
+                None,
+                None,
+                &mount_state_tx,
+                server_cache,
+                server_cancel,
+                Some(server_hook),
+            )
+            .await
+        });
+
+        let chan = cli.open_pifs_channel().await.unwrap();
+        let (mut tx, _rx) = chan.split();
+        // Saturate all 32 blocking read workers plus queue a 33rd request in pending_reqs.
+        for req_id in 1..=(LAZY_MAX_CONCURRENT_SERVER_READS as u64 + 1) {
+            tx.send(&PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                req_id,
+                handle: file_handle,
+                offset: 0,
+                len: 16,
+            }))
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), hook.all_started.notified())
+            .await
+            .expect("32 read workers did not start in time");
+
+        tx.send(&PifsMessage::FileCancel(FileCancel {
+            transfer_id,
+            reason: "peer cancel under load".into(),
+        }))
+        .await
+        .unwrap();
+
+        let closure = tokio::time::timeout(Duration::from_millis(500), server_task)
+            .await
+            .expect("FileCancel was not read while 32 read workers were blocked")
+            .unwrap();
+        assert!(
+            matches!(closure, LazyOfferClosure::Cancelled(ref r) if r == "peer cancel under load"),
+            "unexpected closure: {closure:?}"
+        );
+        assert!(cancel_reads.load(Ordering::Acquire));
+        assert!(fd_cache.lock().unwrap().closed);
+        drop(_release_guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn astra_reply_tx_drop_wakes_immediately_and_fail_closes_cmd_rx() {
+        let (reply_tx, reply_rx) = rpc_reply_channel();
+        let started = Instant::now();
+        let waiter =
+            tokio::task::spawn_blocking(move || reply_rx.recv_timeout(Duration::from_secs(5)));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(reply_tx);
+        let res = waiter.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "dropping RpcReplyTx did not wake waiter immediately: {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(res, Ok(Err(LazyFsError::Revoked))));
+
+        // fail_all_pending MUST close cmd_rx before draining so concurrent sends fail immediately.
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<LazyDriverCmd>(4);
+        let (q_tx, q_rx) = rpc_reply_channel();
+        cmd_tx
+            .try_send(LazyDriverCmd {
+                msg: PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                    req_id: 1,
+                    handle: 2,
+                    offset: 0,
+                    len: 1,
+                }),
+                deadline: Instant::now() + Duration::from_secs(5),
+                reply_tx: q_tx,
+            })
+            .unwrap();
+        let mut in_flight = HashMap::new();
+        fail_all_pending(&mut cmd_rx, &mut in_flight, None);
+        assert!(cmd_rx.is_closed());
+        assert!(matches!(q_rx.try_recv(), Some(Err(LazyFsError::Revoked))));
+        let (after_tx, _after_rx) = rpc_reply_channel();
+        assert!(matches!(
+            cmd_tx.try_send(LazyDriverCmd {
+                msg: PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                    req_id: 2,
+                    handle: 2,
+                    offset: 0,
+                    len: 1,
+                }),
+                deadline: Instant::now() + Duration::from_secs(5),
+                reply_tx: after_tx,
+            }),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn astra_mount_failed_notice_delivered_when_revoked_immediately() {
+        // Test 1: direct sender task with pre-queued mount failure + immediate stop signal.
+        let (cli, srv) = loopback_pair().await;
+        let peer_task = tokio::spawn(async move {
+            let ch = srv.accept_pifs_channel().await.unwrap();
+            let (_tx, mut rx) = ch.split();
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timed out waiting for FileMountFailed")
+                .unwrap()
+        });
+        let chan = cli.open_pifs_channel().await.unwrap();
+        let (tx, _rx) = chan.split();
+        let (_out_tx, out_rx) = mpsc::channel::<PifsMessage>(4);
+        let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = watch::channel(OutboundStop::None);
+        notice_tx
+            .send(HostMountNotice::Failed {
+                reason: "fuse unavailable".into(),
+                fallback_eager: true,
+            })
+            .unwrap();
+        let sender_task = tokio::spawn(run_lazy_driver_sender(
+            tx, 9010, out_rx, notice_rx, stop_rx, None,
+        ));
+        let _ = stop_tx.send(OutboundStop::Cancel("revoked".into()));
+        let got = peer_task.await.unwrap();
+        assert!(matches!(
+            got,
+            Some(PifsMessage::FileMountFailed {
+                transfer_id: 9010,
+                fallback_eager: true,
+                ref reason,
+            }) if reason == "fuse unavailable"
+        ));
+        sender_task.await.unwrap().unwrap();
+
+        // Test 2: full PifsRemoteLazyFs calling notify_mount_failed immediately before revoke.
+        let (cli2, srv2) = loopback_pair().await;
+        let peer_task2 = tokio::spawn(async move {
+            let ch = srv2.accept_pifs_channel().await.unwrap();
+            let (_tx, mut rx) = ch.split();
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timed out waiting for FileMountFailed from remote fs")
+                .unwrap()
+        });
+        let chan2 = cli2.open_pifs_channel().await.unwrap();
+        let (tx2, rx2) = chan2.split();
+        let offer = FileOffer {
+            transfer_id: 9011,
+            origin: DropOrigin::CanvasDrop,
+            target: None,
+            entries: vec![FileEntryMeta {
+                handle: 2,
+                name: "a.bin".into(),
+                rel_path: "a.bin".into(),
+                size_bytes: 16,
+                is_dir: false,
+                mtime_unix_s: 0,
+                mime_hint: None,
+            }],
+            lazy_supported: true,
+        };
+        let validated = validate_incoming_offer(&offer).unwrap();
+        let metadata = LazyOfferMetadataIndex::from_validated(&validated);
+        let lazy_fs = PifsRemoteLazyFs::new(
+            tx2,
+            rx2,
+            9011,
+            DropOrigin::CanvasDrop,
+            None,
+            metadata,
+            Duration::from_secs(5),
+            None,
+        );
+        lazy_fs.notify_mount_failed("mount failed".into(), true);
+        lazy_fs.revoke();
+        let got2 = peer_task2.await.unwrap();
+        assert!(matches!(
+            got2,
+            Some(PifsMessage::FileMountFailed {
+                transfer_id: 9011,
+                fallback_eager: true,
+                ref reason,
+            }) if reason == "mount failed"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn astra_dropping_lazy_server_future_closes_and_clears_fd_cache() {
+        let dir = unique_temp_dir("astra-drop-lazy-server");
+        let file_path = dir.join("cached.bin");
+        fs::write(&file_path, b"hello world").unwrap();
+        let catalog =
+            PifsOfferCatalog::from_paths(std::slice::from_ref(&file_path), 1024 * 1024).unwrap();
+        let meta = fs::symlink_metadata(&file_path).unwrap();
+        let snap = FileSnapshot::from_metadata(&meta, meta.len());
+        let file = Arc::new(File::open(&file_path).unwrap());
+
+        let fd_cache = Arc::new(Mutex::new(LazyFdCache::new(4)));
+        fd_cache.lock().unwrap().insert(2, snap, file);
+        assert_eq!(fd_cache.lock().unwrap().len(), 1);
+        let cancel_reads = Arc::new(AtomicBool::new(false));
+
+        let (cli, srv) = loopback_pair().await;
+        let peer_task = tokio::spawn(async move {
+            let _ch = srv.accept_pifs_channel().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let chan = cli.open_pifs_channel().await.unwrap();
+        let (tx, rx) = chan.split();
+        let mount_state_tx = None;
+
+        let mut fut = Box::pin(serve_lazy_catalog_loop_inner(
+            tx,
+            rx,
+            &catalog,
+            None,
+            None,
+            &mount_state_tx,
+            Arc::clone(&fd_cache),
+            Arc::clone(&cancel_reads),
+            None,
+        ));
+        let timed = tokio::time::timeout(Duration::from_millis(100), &mut fut).await;
+        assert!(timed.is_err(), "server future should remain pending");
+
+        drop(fut);
+        assert!(
+            cancel_reads.load(Ordering::Acquire),
+            "dropping server future must set cancel_reads"
+        );
+        let cache = fd_cache.lock().unwrap();
+        assert!(cache.closed, "dropping server future must close fd_cache");
+        assert_eq!(cache.len(), 0, "dropping server future must clear fd_cache");
+        drop(cache);
+
+        peer_task.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
