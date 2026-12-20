@@ -378,6 +378,12 @@ impl InputInjector for MacInputInjector {
                 self.modifier_state.clear();
                 self.buttons_down = 0;
             }
+            InputKind::GesturePinch | InputKind::GestureSwipe => {
+                return Err(PlatformError::Unavailable(format!(
+                    "{:?} injection is not supported on macOS",
+                    event.kind
+                )));
+            }
             _ => {}
         }
         Ok(())

@@ -7,6 +7,7 @@ pub mod display_mode;
 pub mod drag_drop;
 pub mod driver;
 pub mod fuse_mount;
+pub mod headless_wayland;
 pub mod power;
 pub mod remote_desktop;
 pub mod screencast;
@@ -22,6 +23,10 @@ pub use drag_drop::{
 };
 pub use driver::LinuxSyntheticDriver;
 pub use fuse_mount::{LinuxFuseMount, LinuxFuseMountConfig};
+pub use headless_wayland::{
+    CompositorLaunchPlan, HeadlessDisplaySpec, HeadlessWaylandCompositor, HeadlessWaylandProbe,
+    HeadlessWaylandSession, build_launch_plan, probe_headless_wayland_backends, sway_mode_command,
+};
 pub use power::LinuxPowerBackend;
 pub use remote_desktop::{
     LinuxRemoteDesktopInjector, has_persisted_remote_desktop_token, query_mutter_displays,

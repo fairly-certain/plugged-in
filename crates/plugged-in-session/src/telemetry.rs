@@ -425,6 +425,8 @@ pub enum InputKindCode {
     ScrollContinuous = 5,
     Touch = 6,
     ReleaseAll = 7,
+    GesturePinch = 8,
+    GestureSwipe = 9,
     Other = 0,
 }
 
@@ -440,6 +442,8 @@ impl InputKindCode {
             Self::ScrollContinuous => "ScrollContinuous",
             Self::Touch => "Touch",
             Self::ReleaseAll => "ReleaseAll",
+            Self::GesturePinch => "GesturePinch",
+            Self::GestureSwipe => "GestureSwipe",
             Self::Other => "Other",
         }
     }
@@ -455,6 +459,8 @@ impl InputKindCode {
             5 => Self::ScrollContinuous,
             6 => Self::Touch,
             7 => Self::ReleaseAll,
+            8 => Self::GesturePinch,
+            9 => Self::GestureSwipe,
             _ => Self::Other,
         }
     }
@@ -2173,5 +2179,23 @@ mod tests {
             }
             other => panic!("unexpected event kind: {other:?}"),
         }
+    }
+
+    #[test]
+    fn gesture_input_kind_codes_preserve_existing_discriminants() {
+        assert_eq!(InputKindCode::Other as u16, 0);
+        assert_eq!(InputKindCode::MouseAbs as u16, 1);
+        assert_eq!(InputKindCode::KeyDown as u16, 2);
+        assert_eq!(InputKindCode::KeyUp as u16, 3);
+        assert_eq!(InputKindCode::MouseButton as u16, 4);
+        assert_eq!(InputKindCode::ScrollContinuous as u16, 5);
+        assert_eq!(InputKindCode::Touch as u16, 6);
+        assert_eq!(InputKindCode::ReleaseAll as u16, 7);
+        assert_eq!(InputKindCode::GesturePinch as u16, 8);
+        assert_eq!(InputKindCode::GestureSwipe as u16, 9);
+        assert_eq!(InputKindCode::from_u16(8), InputKindCode::GesturePinch);
+        assert_eq!(InputKindCode::from_u16(9), InputKindCode::GestureSwipe);
+        assert_eq!(InputKindCode::GesturePinch.as_str(), "GesturePinch");
+        assert_eq!(InputKindCode::GestureSwipe.as_str(), "GestureSwipe");
     }
 }

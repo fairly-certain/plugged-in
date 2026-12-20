@@ -212,6 +212,29 @@ pub(crate) fn input_kind_code(kind: InputKind) -> telemetry::InputKindCode {
         InputKind::MouseButton => telemetry::InputKindCode::MouseButton,
         InputKind::ScrollContinuous => telemetry::InputKindCode::ScrollContinuous,
         InputKind::ReleaseAll => telemetry::InputKindCode::ReleaseAll,
+        InputKind::GesturePinch => telemetry::InputKindCode::GesturePinch,
+        InputKind::GestureSwipe => telemetry::InputKindCode::GestureSwipe,
         _ => telemetry::InputKindCode::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_gesture_input_kinds_to_telemetry_codes() {
+        assert_eq!(
+            input_kind_code(InputKind::GesturePinch),
+            telemetry::InputKindCode::GesturePinch
+        );
+        assert_eq!(
+            input_kind_code(InputKind::GestureSwipe),
+            telemetry::InputKindCode::GestureSwipe
+        );
+        assert_eq!(
+            input_kind_code(InputKind::ReleaseAll),
+            telemetry::InputKindCode::ReleaseAll
+        );
     }
 }

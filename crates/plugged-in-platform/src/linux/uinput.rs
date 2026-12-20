@@ -11,7 +11,9 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 
-use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator, ScrollPhase, hid};
+use plugged_in_protocol::{
+    InputEvent, InputKind, KeyTransition, MouseAccumulator, ReceiverKeyState, ScrollPhase, hid,
+};
 
 use crate::keymap::{ModifierPolicy, hid_to_evdev};
 use crate::linux::uhid::LinuxUhidScrollSink;
@@ -204,12 +206,12 @@ impl UinputScrollState {
         }
     }
 
-    fn clear_modifiers(&mut self) {
-        if self.held_mods_mask != 0 && (self.mods_at_lift.is_some() || self.in_momentum) {
-            self.momentum_suppressed = true;
-            self.reset_remainders();
-        }
+    fn reset(&mut self) {
         self.held_mods_mask = 0;
+        self.mods_at_lift = None;
+        self.in_momentum = false;
+        self.momentum_suppressed = false;
+        self.reset_remainders();
     }
 
     fn accum_continuous_axis(&mut self, delta_q8: i64, is_x: bool) -> (i32, i32) {
@@ -546,7 +548,7 @@ impl InputInjector for LinuxUinputInjector {
             }
             InputKind::ReleaseAll => {
                 self.uhid_scroll.release_all();
-                self.scroll_state.clear_modifiers();
+                self.scroll_state.reset();
             }
             InputKind::ScrollContinuous => {
                 if !self
@@ -562,6 +564,38 @@ impl InputInjector for LinuxUinputInjector {
             InputKind::ScrollDiscrete => {
                 let out = self.scroll_state.apply_discrete(event.val_a, event.val_b);
                 self.emit_scroll_output(out)?;
+            }
+            InputKind::GesturePinch => {
+                let (phase, _) = plugged_in_protocol::ScrollPhase::unpack(event.code);
+                if !self.uhid_scroll.is_enabled() {
+                    return Err(PlatformError::Unavailable(
+                        "GesturePinch requires PLUGGED_IN_LINUX_UHID_TOUCHPAD=1".into(),
+                    ));
+                }
+                if !self.uhid_scroll.try_handle_pinch(phase, event.val_a)
+                    && phase != ScrollPhase::MayBegin
+                {
+                    return Err(PlatformError::Unavailable(
+                        "GesturePinch rejected: virtual /dev/uhid touchpad unavailable".into(),
+                    ));
+                }
+            }
+            InputKind::GestureSwipe => {
+                let (phase, fingers) = plugged_in_protocol::unpack_gesture_code(event.code);
+                if !self.uhid_scroll.is_enabled() {
+                    return Err(PlatformError::Unavailable(
+                        "GestureSwipe requires PLUGGED_IN_LINUX_UHID_TOUCHPAD=1".into(),
+                    ));
+                }
+                if !self
+                    .uhid_scroll
+                    .try_handle_swipe(phase, fingers, event.val_a, event.val_b)
+                    && phase != ScrollPhase::MayBegin
+                {
+                    return Err(PlatformError::Unavailable(
+                        "GestureSwipe rejected: virtual /dev/uhid touchpad unavailable".into(),
+                    ));
+                }
             }
             _ => {}
         }
@@ -585,6 +619,31 @@ impl InputInjector for LinuxUinputInjector {
 
     fn reset_mouse_accumulator(&mut self) {
         self.mouse_acc.reset();
+    }
+
+    fn poll_inactivity(&mut self) {
+        let _ = self.uhid_scroll.release_if_stale(std::time::Instant::now());
+    }
+
+    fn release_all(&mut self, key_state: &mut ReceiverKeyState) -> Result<(), PlatformError> {
+        let res = key_state.try_release_all(|tr| {
+            let ev = match tr {
+                KeyTransition::KeyUp(hid) => {
+                    InputEvent::new(0, 0, InputKind::KeyUp, u16::from(hid), 0, 0)
+                }
+                KeyTransition::ButtonUp(btn) => {
+                    InputEvent::new(0, 0, InputKind::MouseButton, u16::from(btn), 0, 0)
+                }
+                KeyTransition::KeyDown(_) | KeyTransition::ButtonDown(_) => return Ok(()),
+            };
+            self.inject(&ev)
+        });
+        self.uhid_scroll.release_all();
+        self.scroll_state.reset();
+        if let Some(e) = res.first_error {
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -744,5 +803,150 @@ mod tests {
             256,
         );
         assert_eq!(fresh.hi_y, 8);
+    }
+
+    fn make_pipe_writer() -> (File, File) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe(2)` returned two freshly opened owned file descriptors.
+        unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
+    #[test]
+    fn uinput_release_all_clears_uhid_and_modifiers_even_without_held_keys_and_preserves_dirty() {
+        let (_rel_r, rel_w) = make_pipe_writer();
+        let (_abs_r, abs_w) = make_pipe_writer();
+        let mut injector = LinuxUinputInjector {
+            rel_file: rel_w,
+            abs_file: abs_w,
+            policy: ModifierPolicy::default(),
+            mouse_acc: MouseAccumulator::new(),
+            scroll_state: UinputScrollState::default(),
+            uhid_scroll: LinuxUhidScrollSink::disabled(),
+        };
+        let mut key_state = ReceiverKeyState::new();
+
+        // Zero held keys/buttons: release_all still clears held scroll modifiers and UHID state.
+        injector.scroll_state.on_key(hid::KEY_LEFT_CTRL, true);
+        assert_ne!(injector.scroll_state.held_mods_mask, 0);
+        assert!(injector.release_all(&mut key_state).is_ok());
+        assert_eq!(injector.scroll_state.held_mods_mask, 0);
+        assert!(!injector.uhid_scroll.has_active_contacts());
+
+        // When a key release fails on write (closed pipe -> EPIPE), release_all preserves dirty
+        // tracking and returns first_error while STILL clearing scroll modifiers and UHID contacts.
+        let (dead_r, dead_w) = make_pipe_writer();
+        drop(dead_r);
+        injector.rel_file = dead_w;
+        injector.scroll_state.on_key(hid::KEY_LEFT_CTRL, true);
+        key_state.on_key_down(hid::KEY_A, 100);
+        let err = injector
+            .release_all(&mut key_state)
+            .expect_err("failed KeyUp write must propagate error");
+        assert!(matches!(err, PlatformError::Io(_)));
+        assert!(key_state.pressed_keys().contains(hid::KEY_A));
+        assert!(key_state.dirty_release_keys().contains(hid::KEY_A));
+        assert_eq!(injector.scroll_state.held_mods_mask, 0);
+        assert!(!injector.uhid_scroll.has_active_contacts());
+    }
+
+    #[test]
+    fn uinput_scroll_state_reset_clears_remainders_and_momentum_without_held_mods() {
+        let mut st = UinputScrollState::default();
+        // Accumulate sub-pixel remainders and detent state with no modifiers held.
+        let _ = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+            16,
+            16,
+        );
+        let _ = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+            16,
+            16,
+        );
+        let _ = st.apply_continuous(
+            ScrollPhase::pack(ScrollPhase::None, ScrollPhase::Began),
+            16,
+            16,
+        );
+        st.mods_at_lift = Some(UinputScrollState::MOD_LEFT_CTRL);
+        st.momentum_suppressed = true;
+        assert_eq!(st.held_mods_mask, 0);
+        assert!(st.in_momentum);
+        assert!(st.momentum_suppressed);
+        assert!(st.mods_at_lift.is_some());
+        assert_ne!(st.scroll_hi_rem_x, 0);
+        assert_ne!(st.scroll_hi_rem_y, 0);
+        assert_ne!(st.scroll_detent_acc_x, 0);
+        assert_ne!(st.scroll_detent_acc_y, 0);
+
+        st.reset();
+        assert_eq!(st.held_mods_mask, 0);
+        assert_eq!(st.mods_at_lift, None);
+        assert!(!st.in_momentum);
+        assert!(!st.momentum_suppressed);
+        assert_eq!(st.scroll_hi_rem_x, 0);
+        assert_eq!(st.scroll_hi_rem_y, 0);
+        assert_eq!(st.scroll_detent_acc_x, 0);
+        assert_eq!(st.scroll_detent_acc_y, 0);
+    }
+
+    #[test]
+    fn uinput_gesture_returns_unavailable_when_uhid_disabled() {
+        let (_rel_r, rel_w) = make_pipe_writer();
+        let (_abs_r, abs_w) = make_pipe_writer();
+        let mut injector = LinuxUinputInjector {
+            rel_file: rel_w,
+            abs_file: abs_w,
+            policy: ModifierPolicy::default(),
+            mouse_acc: MouseAccumulator::new(),
+            scroll_state: UinputScrollState::default(),
+            uhid_scroll: LinuxUhidScrollSink::disabled(),
+        };
+
+        let pinch = InputEvent::gesture_pinch(1, 1, ScrollPhase::Began, 1024, 0);
+        let swipe = InputEvent::gesture_swipe(2, 2, ScrollPhase::Began, 3, 10, 0);
+        assert!(matches!(
+            injector.inject(&pinch),
+            Err(PlatformError::Unavailable(_))
+        ));
+        assert!(matches!(
+            injector.inject(&swipe),
+            Err(PlatformError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn uinput_poll_inactivity_releases_stale_contacts_after_timeout() {
+        use crate::linux::uhid::{GESTURE_INACTIVITY_TIMEOUT, LinuxUhidTouchpad};
+        if !LinuxUhidTouchpad::is_available() {
+            return;
+        }
+        let (_rel_r, rel_w) = make_pipe_writer();
+        let (_abs_r, abs_w) = make_pipe_writer();
+        let mut injector = LinuxUinputInjector {
+            rel_file: rel_w,
+            abs_file: abs_w,
+            policy: ModifierPolicy::default(),
+            mouse_acc: MouseAccumulator::new(),
+            scroll_state: UinputScrollState::default(),
+            uhid_scroll: LinuxUhidScrollSink::with_enabled(true),
+        };
+
+        injector
+            .inject(&InputEvent::gesture_pinch(1, 1, ScrollPhase::Began, 0, 0))
+            .expect("pinch begin should succeed on live /dev/uhid");
+        assert!(injector.uhid_scroll.has_active_contacts());
+
+        // Immediately polling must keep active contacts alive.
+        injector.poll_inactivity();
+        assert!(injector.uhid_scroll.has_active_contacts());
+
+        // After the inactivity timeout elapses, polling releases stale contacts.
+        std::thread::sleep(GESTURE_INACTIVITY_TIMEOUT + std::time::Duration::from_millis(20));
+        injector.poll_inactivity();
+        assert!(!injector.uhid_scroll.has_active_contacts());
     }
 }

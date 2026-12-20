@@ -791,6 +791,31 @@ impl InputInjector for LinuxRemoteDesktopInjector {
             let _ = tx.try_send(EisCmd::ResetAcc);
         }
     }
+
+    fn release_all(
+        &mut self,
+        key_state: &mut plugged_in_protocol::ReceiverKeyState,
+    ) -> Result<(), PlatformError> {
+        use plugged_in_protocol::KeyTransition;
+        let res = key_state.try_release_all(|tr| {
+            let ev = match tr {
+                KeyTransition::KeyUp(hid) => {
+                    InputEvent::new(0, 0, InputKind::KeyUp, u16::from(hid), 0, 0)
+                }
+                KeyTransition::ButtonUp(btn) => {
+                    InputEvent::new(0, 0, InputKind::MouseButton, u16::from(btn), 0, 0)
+                }
+                KeyTransition::KeyDown(_) | KeyTransition::ButtonDown(_) => return Ok(()),
+            };
+            self.inject(&ev)
+        });
+        let release_ev = InputEvent::new(0, 0, InputKind::ReleaseAll, 0, 0, 0);
+        let uhid_res = self.inject(&release_ev);
+        if let Some(e) = res.first_error {
+            return Err(e);
+        }
+        uhid_res
+    }
 }
 
 enum EisLoopAction {
@@ -804,12 +829,16 @@ trait EisLoopHandler<E> {
     fn on_cmd(&mut self, cmd: EisCmd, needs_flush: &mut bool) -> EisLoopAction;
     fn flush_batch(&mut self) -> Result<(), PlatformError>;
     fn on_shutdown(&mut self);
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+    fn on_idle_tick(&mut self) {}
 }
 
-/// Fair event-driven `tokio::select!` loop awaiting both EIS protocol events and injector
-/// commands directly with zero timer sleeps. After waking on a command, drains up to
-/// `EIS_MAX_BATCH_DRAIN` immediately queued commands and flushes once so bursts stay coalesced
-/// while neither source can starve the other (or shutdown teardown).
+/// Fair event-driven `tokio::select!` loop awaiting EIS protocol events, injector commands,
+/// and (only when active UHID contacts exist) the gesture inactivity timeout. After waking on
+/// a command, drains up to `EIS_MAX_BATCH_DRAIN` immediately queued commands and flushes once
+/// so bursts stay coalesced while neither source can starve the other (or shutdown teardown).
 async fn run_eis_select_loop<S, E, H>(
     ei_stream: &mut S,
     cmd_rx: &mut EisCmdReceiver,
@@ -820,6 +849,13 @@ where
     H: EisLoopHandler<E>,
 {
     loop {
+        let idle_timeout = handler.idle_timeout();
+        let idle_sleep = async {
+            match idle_timeout {
+                Some(dur) => tokio::time::sleep(dur).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             maybe_ev = ei_stream.next() => {
                 match maybe_ev {
@@ -842,6 +878,9 @@ where
                         return Ok(());
                     }
                 }
+            }
+            () = idle_sleep => {
+                handler.on_idle_tick();
             }
             maybe_cmd = cmd_rx.recv() => {
                 let Some(first_cmd) = maybe_cmd else {
@@ -1144,6 +1183,7 @@ impl EisLoopHandler<EiEvent> for LiveEisHandler {
                         }
                         InputKind::ReleaseAll => {
                             self.uhid_scroll.release_all();
+                            self.scroll_planner.reset();
                             let flush_res = self.flush_conn("release_all");
                             if flush_res.is_ok() {
                                 *needs_flush = false;
@@ -1203,6 +1243,18 @@ impl EisLoopHandler<EiEvent> for LiveEisHandler {
                             }
                             Ok(())
                         }
+                        InputKind::GesturePinch => {
+                            let (phase, _) = ScrollPhase::unpack(ev.code);
+                            self.uhid_scroll.try_handle_pinch(phase, ev.val_a);
+                            Ok(())
+                        }
+                        InputKind::GestureSwipe => {
+                            let (phase, fingers) =
+                                plugged_in_protocol::unpack_gesture_code(ev.code);
+                            self.uhid_scroll
+                                .try_handle_swipe(phase, fingers, ev.val_a, ev.val_b);
+                            Ok(())
+                        }
                         _ => Ok(()),
                     }
                 };
@@ -1223,6 +1275,15 @@ impl EisLoopHandler<EiEvent> for LiveEisHandler {
 
     fn on_shutdown(&mut self) {
         self.uhid_scroll.release_all();
+    }
+
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        self.uhid_scroll
+            .next_stale_deadline_remaining(std::time::Instant::now())
+    }
+
+    fn on_idle_tick(&mut self) {
+        let _ = self.uhid_scroll.release_if_stale(std::time::Instant::now());
     }
 }
 
@@ -2166,5 +2227,149 @@ mod tests {
             try_cancel_discrete(&state2),
             DiscreteCancelOutcome::AlreadyCancelled
         );
+    }
+
+    #[test]
+    fn gesture_events_are_non_discrete_and_route_safely_when_uhid_disabled() {
+        assert!(!is_discrete_eis_event(InputKind::GesturePinch));
+        assert!(!is_discrete_eis_event(InputKind::GestureSwipe));
+
+        let mut sink = super::super::uhid::LinuxUhidScrollSink::disabled();
+        let pinch = InputEvent::gesture_pinch(1, 100, ScrollPhase::Began, 32_768, 0);
+        let (phase, _) = ScrollPhase::unpack(pinch.code);
+        assert!(!sink.try_handle_pinch(phase, pinch.val_a));
+
+        let swipe = InputEvent::gesture_swipe(2, 200, ScrollPhase::Changed, 3, 25, -10);
+        let (phase, fingers) = plugged_in_protocol::unpack_gesture_code(swipe.code);
+        assert!(!sink.try_handle_swipe(phase, fingers, swipe.val_a, swipe.val_b));
+        sink.release_all();
+    }
+
+    #[test]
+    fn eis_release_all_forwards_release_all_even_without_held_keys_and_preserves_dirty() {
+        let (cmd_tx, mut cmd_rx) = eis_cmd_channel(16);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<InputKind>::new()));
+        let seen_worker = Arc::clone(&seen);
+        let fail_key_up = Arc::new(AtomicBool::new(false));
+        let fail_key_up_worker = Arc::clone(&fail_key_up);
+        let fail_release_all = Arc::new(AtomicBool::new(false));
+        let fail_release_all_worker = Arc::clone(&fail_release_all);
+
+        let worker = thread::spawn(move || {
+            while let Some(cmd) = cmd_rx.blocking_recv() {
+                match cmd {
+                    EisCmd::Shutdown => break,
+                    EisCmd::Event { event, ack, .. } => {
+                        seen_worker.lock().unwrap().push(event.kind);
+                        let res = match event.kind {
+                            InputKind::KeyUp if fail_key_up_worker.load(Ordering::Acquire) => {
+                                Err(PlatformError::Unavailable("simulated KeyUp failure".into()))
+                            }
+                            InputKind::ReleaseAll
+                                if fail_release_all_worker.load(Ordering::Acquire) =>
+                            {
+                                Err(PlatformError::Unavailable(
+                                    "simulated ReleaseAll failure".into(),
+                                ))
+                            }
+                            _ => Ok(()),
+                        };
+                        if let Some(reply) = ack {
+                            let _ = reply.send(res);
+                        }
+                    }
+                    EisCmd::WarpNorm(_, _) | EisCmd::ResetAcc => {}
+                }
+            }
+        });
+
+        let mut injector = LinuxRemoteDesktopInjector {
+            tx: Some(cmd_tx),
+            topology: DisplayTopology {
+                generation: 1,
+                displays: Vec::new(),
+            },
+            handle: Some(worker),
+        };
+        let mut key_state = ReceiverKeyState::new();
+
+        // 1. Zero held keys/buttons: ReleaseAll is still sent to the worker to lift UHID contacts.
+        assert!(injector.release_all(&mut key_state).is_ok());
+        assert_eq!(*seen.lock().unwrap(), vec![InputKind::ReleaseAll]);
+
+        // 2. Failing KeyUp keeps key dirty & returns first_error, while ReleaseAll still fires.
+        seen.lock().unwrap().clear();
+        fail_key_up.store(true, Ordering::Release);
+        key_state.on_key_down(KEY_A, 100);
+        let err = injector
+            .release_all(&mut key_state)
+            .expect_err("KeyUp error must be returned");
+        assert!(err.to_string().contains("simulated KeyUp failure"));
+        assert!(key_state.pressed_keys().contains(KEY_A));
+        assert!(key_state.dirty_release_keys().contains(KEY_A));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![InputKind::KeyUp, InputKind::ReleaseAll]
+        );
+
+        // 3. With no held keys, ReleaseAll error propagates cleanly.
+        fail_key_up.store(false, Ordering::Release);
+        fail_release_all.store(true, Ordering::Release);
+        let mut empty = ReceiverKeyState::new();
+        let err = injector
+            .release_all(&mut empty)
+            .expect_err("ReleaseAll error must propagate when no key error occurred");
+        assert!(err.to_string().contains("simulated ReleaseAll failure"));
+    }
+
+    #[tokio::test]
+    async fn eis_select_loop_fires_idle_tick_when_gesture_timeout_expires() {
+        struct IdleTickHandler {
+            deadline: Option<std::time::Instant>,
+            ticks: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl EisLoopHandler<()> for IdleTickHandler {
+            fn on_ei_event(&mut self, (): ()) -> EisLoopAction {
+                EisLoopAction::Continue
+            }
+            fn on_cmd(&mut self, _cmd: EisCmd, _needs_flush: &mut bool) -> EisLoopAction {
+                EisLoopAction::Exit
+            }
+            fn flush_batch(&mut self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn on_shutdown(&mut self) {}
+            fn idle_timeout(&self) -> Option<std::time::Duration> {
+                let d = self.deadline?;
+                Some(d.saturating_duration_since(std::time::Instant::now()))
+            }
+            fn on_idle_tick(&mut self) {
+                self.ticks.fetch_add(1, Ordering::Relaxed);
+                self.deadline = None;
+            }
+        }
+
+        let (cmd_tx, mut cmd_rx) = eis_cmd_channel(4);
+        let mut ei_stream = futures_util::stream::pending::<Result<(), PlatformError>>();
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handler = IdleTickHandler {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
+            ticks: Arc::clone(&ticks),
+        };
+        let task = tokio::spawn(async move {
+            run_eis_select_loop(&mut ei_stream, &mut cmd_rx, &mut handler).await
+        });
+
+        // No events or commands sent: idle tick must still fire promptly.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(ticks.load(Ordering::Relaxed), 1);
+
+        drop(cmd_tx);
+        let res = tokio::time::timeout(std::time::Duration::from_millis(50), task)
+            .await
+            .expect("select loop exited cleanly")
+            .unwrap();
+        assert!(res.is_ok());
     }
 }

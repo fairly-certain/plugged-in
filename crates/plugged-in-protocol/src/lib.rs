@@ -47,8 +47,8 @@ pub use identity::{
     TrustAuthority, is_valid_sha256_hex,
 };
 pub use input::{
-    INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MouseAccumulator, ScrollPhase, SeqWindow,
-    TransitionOrder,
+    INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MAX_GESTURE_SWIPE_FINGERS, MouseAccumulator,
+    ScrollPhase, SeqWindow, TransitionOrder, pack_gesture_code, unpack_gesture_code,
 };
 pub use key_state::{
     KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KEY_STATE_SNAPSHOT_WIRE_LEN, KeyStateSnapshot, KeyTransition,

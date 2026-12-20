@@ -58,6 +58,11 @@ pub use linux::drag_drop::{
     decode_uri_list, encode_uri_list, publish_file_uris_to_clipboard, read_file_uris_from_clipboard,
 };
 #[cfg(target_os = "linux")]
+pub use linux::headless_wayland::{
+    CompositorLaunchPlan, HeadlessDisplaySpec, HeadlessWaylandCompositor, HeadlessWaylandProbe,
+    HeadlessWaylandSession, build_launch_plan, probe_headless_wayland_backends, sway_mode_command,
+};
+#[cfg(target_os = "linux")]
 pub use linux::uhid_touchpad::{
     LinuxUhidTouchpad, TouchpadContact, encode_ptp_input_report, is_uhid_available,
 };

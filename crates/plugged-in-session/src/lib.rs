@@ -523,6 +523,7 @@ impl PinnedHostInputProcessor {
             return 0;
         };
         let injector = guard.injector.as_mut();
+        injector.poll_inactivity();
         let mut released = 0u32;
         if guard.key_state.has_dirty_releases() {
             let retry = guard
@@ -624,14 +625,7 @@ impl PinnedHostInputProcessor {
             self.saw_piks = true;
             self.last_accepted_snapshot = Some(snapshot);
             if !snapshot.has_held_inputs() {
-                let _ = self.order.accept(&InputEvent::new(
-                    snapshot.seq,
-                    rx_us,
-                    InputKind::ReleaseAll,
-                    0,
-                    0,
-                    0,
-                ));
+                self.order.fence_empty_key_snapshot(snapshot.seq);
             } else {
                 // Non-empty snapshot: fence every absent key and button at `snapshot.seq` so a
                 // delayed press (`seq <= snapshot.seq`) for an absent control cannot sneak in.
@@ -1533,6 +1527,174 @@ mod tests {
                 (InputKind::MouseButton, 12),
                 (InputKind::KeyDown, 16),
             ]
+        );
+    }
+
+    #[test]
+    fn pinned_host_input_processor_tick_polls_inactivity_without_held_keys() {
+        struct PollCountingInjector {
+            polls: Arc<std::sync::atomic::AtomicU32>,
+        }
+
+        impl plugged_in_platform::InputInjector for PollCountingInjector {
+            fn inject(
+                &mut self,
+                _event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn warp_normalized(
+                &mut self,
+                _norm_x: f64,
+                _norm_y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn poll_inactivity(&mut self) {
+                self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let polls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut proc = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(PollCountingInjector {
+                polls: Arc::clone(&polls),
+            })),
+            Arc::new(PinnedHostStats::new()),
+        );
+        let key_state = proc.key_state().expect("key state present");
+        assert!(!key_state.has_held_inputs());
+        assert!(!key_state.has_dirty_releases());
+
+        assert_eq!(proc.tick(100_000), 0);
+        assert_eq!(proc.tick(200_000), 0);
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pinned_host_input_processor_empty_piks_snapshots_do_not_break_gestures_or_newer_keys() {
+        use plugged_in_protocol::{
+            InputEvent, InputKind, KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KeyStateSnapshot, PressedKeys,
+            ScrollPhase,
+        };
+
+        struct AcceptAllInjector {
+            events: Arc<Mutex<Vec<InputEvent>>>,
+        }
+
+        impl plugged_in_platform::InputInjector for AcceptAllInjector {
+            fn inject(
+                &mut self,
+                event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                self.events.lock().unwrap().push(*event);
+                Ok(())
+            }
+
+            fn warp_normalized(
+                &mut self,
+                _norm_x: f64,
+                _norm_y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+        }
+
+        fn encode_piin(ev: &InputEvent) -> [u8; crate::pinned::PINNED_INPUT_WIRE_LEN] {
+            let mut buf = [0u8; crate::pinned::PINNED_INPUT_WIRE_LEN];
+            buf[0..4].copy_from_slice(&crate::pinned::MAGIC_PIIN);
+            let mut payload = [0u8; plugged_in_protocol::INPUT_EVENT_WIRE_LEN];
+            ev.encode(&mut payload);
+            buf[4..].copy_from_slice(&payload);
+            buf
+        }
+
+        let (_viewer_sim, host_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 11);
+
+        // Regression 1: Empty snapshot 10 -> pinch Began(11) -> repeated empty snapshot 10
+        // -> pinch Changed(12) must remain accepted and injected.
+        let events1 = Arc::new(Mutex::new(Vec::new()));
+        let mut proc1 = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(AcceptAllInjector {
+                events: Arc::clone(&events1),
+            })),
+            Arc::new(PinnedHostStats::new()),
+        );
+        let mut empty_snap_10 = [0u8; KEY_STATE_SNAPSHOT_DATAGRAM_LEN];
+        KeyStateSnapshot {
+            seq: 10,
+            held_buttons: 0,
+            held_keys: PressedKeys::default(),
+        }
+        .encode_datagram(&mut empty_snap_10);
+        assert_eq!(
+            proc1.handle_control_datagram(&host_sim, &empty_snap_10, 100),
+            PinnedControlDatagramOutcome::KeyStateSnapshot {
+                accepted: true,
+                released: 0,
+            }
+        );
+        let pinch_began = InputEvent::gesture_pinch(11, 110, ScrollPhase::Began, 0, 0);
+        assert_eq!(
+            proc1.handle_control_datagram(&host_sim, &encode_piin(&pinch_began), 110),
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected: true,
+            }
+        );
+        assert_eq!(
+            proc1.handle_control_datagram(&host_sim, &empty_snap_10, 120),
+            PinnedControlDatagramOutcome::KeyStateSnapshot {
+                accepted: true,
+                released: 0,
+            }
+        );
+        let pinch_changed = InputEvent::gesture_pinch(12, 130, ScrollPhase::Changed, 512, 0);
+        assert_eq!(
+            proc1.handle_control_datagram(&host_sim, &encode_piin(&pinch_changed), 130),
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected: true,
+            }
+        );
+
+        // Regression 2: Mouse motion 12 -> delayed empty snapshot 10 -> valid KeyDown(11)
+        // must be accepted and injected.
+        let events2 = Arc::new(Mutex::new(Vec::new()));
+        let mut proc2 = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(AcceptAllInjector {
+                events: Arc::clone(&events2),
+            })),
+            Arc::new(PinnedHostStats::new()),
+        );
+        let mouse_12 = InputEvent::new(12, 200, InputKind::MouseAccum, 0, 8, -4);
+        assert_eq!(
+            proc2.handle_control_datagram(&host_sim, &encode_piin(&mouse_12), 200),
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected: true,
+            }
+        );
+        assert_eq!(
+            proc2.handle_control_datagram(&host_sim, &empty_snap_10, 210),
+            PinnedControlDatagramOutcome::KeyStateSnapshot {
+                accepted: true,
+                released: 0,
+            }
+        );
+        let key_down_11 = InputEvent::new(11, 220, InputKind::KeyDown, 4, 1, 0);
+        assert_eq!(
+            proc2.handle_control_datagram(&host_sim, &encode_piin(&key_down_11), 220),
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected: true,
+            }
         );
     }
 }

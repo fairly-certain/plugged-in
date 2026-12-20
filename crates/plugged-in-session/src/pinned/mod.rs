@@ -32,7 +32,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use plugged_in_media::now_monotonic_us;
-use plugged_in_protocol::{INPUT_EVENT_WIRE_LEN, InputEvent, InputKind};
+use plugged_in_protocol::{
+    INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, ScrollPhase, unpack_gesture_code,
+};
 use plugged_in_transport::TransportSession;
 
 /// Headstart of the first dial wave over the Tailscale fallback wave.
@@ -134,13 +136,33 @@ pub(crate) fn encode_pinned_input(ev: &InputEvent) -> Bytes {
     Bytes::copy_from_slice(&wire)
 }
 
-pub(crate) fn send_pinned_input_datagram<S: TransportSession>(session: &S, ev: &InputEvent) {
-    let pkt = encode_pinned_input(ev);
-    let copies = match ev.kind {
+pub(crate) fn pinned_input_copies(ev: &InputEvent) -> usize {
+    match ev.kind {
         InputKind::KeyDown | InputKind::KeyUp | InputKind::MouseButton => 2,
+        InputKind::GesturePinch => {
+            let (phase, _) = ScrollPhase::unpack(ev.code);
+            if matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+                2
+            } else {
+                1
+            }
+        }
+        InputKind::GestureSwipe => {
+            let (phase, _) = unpack_gesture_code(ev.code);
+            if matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+                2
+            } else {
+                1
+            }
+        }
         InputKind::ReleaseAll => 3,
         _ => 1,
-    };
+    }
+}
+
+pub(crate) fn send_pinned_input_datagram<S: TransportSession>(session: &S, ev: &InputEvent) {
+    let pkt = encode_pinned_input(ev);
+    let copies = pinned_input_copies(ev);
     for _ in 0..copies {
         let _ = session.send_raw_datagram(pkt.clone());
     }
@@ -3770,6 +3792,55 @@ mod tests {
                 assert_eq!(mock.sample_count(), 0, "{sid}");
                 session.finish().await;
             }
+        }
+    }
+
+    #[test]
+    fn pinned_input_copies_reinforces_terminal_gestures() {
+        assert_eq!(
+            pinned_input_copies(&InputEvent::new(1, 0, InputKind::KeyDown, 4, 1, 0)),
+            2
+        );
+        assert_eq!(
+            pinned_input_copies(&InputEvent::new(2, 0, InputKind::KeyUp, 4, 0, 0)),
+            2
+        );
+        assert_eq!(
+            pinned_input_copies(&InputEvent::new(3, 0, InputKind::MouseButton, 0, 1, 0)),
+            2
+        );
+        assert_eq!(
+            pinned_input_copies(&InputEvent::new(0, 0, InputKind::ReleaseAll, 0, 0, 0)),
+            3
+        );
+        assert_eq!(
+            pinned_input_copies(&InputEvent::new(4, 0, InputKind::MouseAccum, 0, 1, 1)),
+            1
+        );
+        for phase in [
+            ScrollPhase::None,
+            ScrollPhase::MayBegin,
+            ScrollPhase::Began,
+            ScrollPhase::Changed,
+        ] {
+            assert_eq!(
+                pinned_input_copies(&InputEvent::gesture_pinch(5, 0, phase, 100, 0)),
+                1
+            );
+            assert_eq!(
+                pinned_input_copies(&InputEvent::gesture_swipe(6, 0, phase, 3, 10, 0)),
+                1
+            );
+        }
+        for phase in [ScrollPhase::Ended, ScrollPhase::Cancelled] {
+            assert_eq!(
+                pinned_input_copies(&InputEvent::gesture_pinch(7, 0, phase, 0, 0)),
+                2
+            );
+            assert_eq!(
+                pinned_input_copies(&InputEvent::gesture_swipe(8, 0, phase, 3, 0, 0)),
+                2
+            );
         }
     }
 }

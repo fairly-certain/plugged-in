@@ -48,6 +48,9 @@ pub trait InputInjector: Send {
     /// so cumulative deltas from an earlier session never cause a phantom jump.
     fn reset_mouse_accumulator(&mut self) {}
 
+    /// Poll and release any stale virtual touchpad contacts if input has gone idle.
+    fn poll_inactivity(&mut self) {}
+
     /// Zero-Stuck-Keys safety invariant: release every currently held (or dirty-release) key and
     /// mouse button in `key_state` with zero heap allocations.
     ///
