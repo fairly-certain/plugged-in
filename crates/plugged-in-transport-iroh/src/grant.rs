@@ -21,13 +21,8 @@ use sha2::{Digest, Sha256};
 use crate::config::{IrohEndpointId, alpn_for_role};
 use crate::crypto::{ct_eq_32, ct_eq_bytes};
 
-const GRANT_WIRE_VERSION: u8 = 2;
-/// Four-byte extension tag appended *after* the exact legacy v2 `GrantRequestV2` / `GrantAckV2`
-/// postcard payload when advertising a `DirectMediaOffer`. Because `postcard::from_bytes` in
-/// postcard 1.x decodes the fixed v2 struct prefix and ignores trailing bytes, legacy v2 servers
-/// and clients remain 100% wire-compatible with zero version-mismatch failures and zero extra RTT.
-const DIRECT_MEDIA_EXT_MAGIC: &[u8; 4] = b"DM01";
-const GRANT_EKM_LABEL: &[u8] = b"plugged-in-iroh-session-grant-v2";
+const GRANT_WIRE_VERSION: u8 = 3;
+const GRANT_EKM_LABEL: &[u8] = b"plugged-in-iroh-session-grant-v3";
 const MAX_GRANT_FRAME_BYTES: usize = 4096;
 
 /// Role tag embedded in a [`SessionGrant`].
@@ -66,160 +61,88 @@ pub(crate) struct DirectMediaOffer {
     pub direct_addrs: Vec<SocketAddr>,
 }
 
-/// Exact legacy v2 wire request (postcard encodes structs positionally with no field names,
-/// so the v2 prefix must remain byte-for-byte unchanged).
+/// Post-handshake v3 wire request sent by the initiator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct GrantRequestV2 {
+struct GrantRequest {
     version: u8,
     role: GrantRole,
     session_binding_token: String,
     expires_at_unix_secs: u64,
     nonce: [u8; 16],
     client_proof: [u8; 32],
+    pub(crate) direct_media: Option<DirectMediaOffer>,
 }
 
-/// Exact legacy v2 wire acknowledgement.
+/// Post-handshake v3 wire acknowledgement sent by the acceptor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct GrantAckV2 {
+struct GrantAck {
     version: u8,
     accepted: bool,
     server_proof: [u8; 32],
     reason: Option<String>,
+    pub(crate) direct_media: Option<DirectMediaOffer>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DecodedGrantRequest {
-    version: u8,
-    role: GrantRole,
-    session_binding_token: String,
-    expires_at_unix_secs: u64,
-    nonce: [u8; 16],
-    client_proof: [u8; 32],
-    direct_media: Option<DirectMediaOffer>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DecodedGrantAck {
-    version: u8,
-    accepted: bool,
-    server_proof: [u8; 32],
-    reason: Option<String>,
-    direct_media: Option<DirectMediaOffer>,
-}
-
-fn append_direct_media_ext(
-    wire: &mut Vec<u8>,
-    offer: Option<&DirectMediaOffer>,
-) -> Result<(), TransportError> {
-    if let Some(offer) = offer {
-        wire.extend_from_slice(DIRECT_MEDIA_EXT_MAGIC);
-        wire.extend_from_slice(&postcard::to_allocvec(offer)?);
-    }
-    Ok(())
-}
-
-fn decode_direct_media_ext(rest: &[u8]) -> Result<Option<DirectMediaOffer>, TransportError> {
-    if rest.is_empty() {
-        return Ok(None);
-    }
-    let Some(tail) = rest.strip_prefix(DIRECT_MEDIA_EXT_MAGIC) else {
-        return Err(TransportError::Identity(
-            "unexpected trailing bytes in post-handshake session grant".into(),
-        ));
-    };
-    let (offer, rem): (DirectMediaOffer, &[u8]) = postcard::take_from_bytes(tail)?;
-    if !rem.is_empty() {
-        return Err(TransportError::Identity(
-            "unexpected trailing bytes after direct-media grant extension".into(),
-        ));
-    }
-    Ok(Some(offer))
-}
-
-fn encode_grant_request(req: &DecodedGrantRequest) -> Result<Vec<u8>, TransportError> {
+fn encode_grant_request(req: &GrantRequest) -> Result<Vec<u8>, TransportError> {
     if req.version != GRANT_WIRE_VERSION {
         return Err(TransportError::Identity(format!(
             "unsupported session grant request version {}",
             req.version
         )));
     }
-    let v2 = GrantRequestV2 {
-        version: GRANT_WIRE_VERSION,
-        role: req.role,
-        session_binding_token: req.session_binding_token.clone(),
-        expires_at_unix_secs: req.expires_at_unix_secs,
-        nonce: req.nonce,
-        client_proof: req.client_proof,
-    };
-    let mut wire = postcard::to_allocvec(&v2)?;
-    append_direct_media_ext(&mut wire, req.direct_media.as_ref())?;
-    Ok(wire)
+    Ok(postcard::to_allocvec(req)?)
 }
 
-fn decode_grant_request(raw: &[u8]) -> Result<DecodedGrantRequest, TransportError> {
+fn decode_grant_request(raw: &[u8]) -> Result<GrantRequest, TransportError> {
     if raw.is_empty() {
         return Err(TransportError::Identity(
             "empty post-handshake session grant request".into(),
         ));
     }
-    let (v2, rest): (GrantRequestV2, &[u8]) = postcard::take_from_bytes(raw)?;
-    if v2.version != GRANT_WIRE_VERSION {
+    let (req, rest): (GrantRequest, &[u8]) = postcard::take_from_bytes(raw)?;
+    if req.version != GRANT_WIRE_VERSION {
         return Err(TransportError::Identity(format!(
             "unsupported session grant version {}",
-            v2.version
+            req.version
         )));
     }
-    let direct_media = decode_direct_media_ext(rest)?;
-    Ok(DecodedGrantRequest {
-        version: v2.version,
-        role: v2.role,
-        session_binding_token: v2.session_binding_token,
-        expires_at_unix_secs: v2.expires_at_unix_secs,
-        nonce: v2.nonce,
-        client_proof: v2.client_proof,
-        direct_media,
-    })
+    if !rest.is_empty() {
+        return Err(TransportError::Identity(
+            "unexpected trailing bytes in post-handshake session grant request".into(),
+        ));
+    }
+    Ok(req)
 }
 
-fn encode_grant_ack(ack: &DecodedGrantAck) -> Result<Vec<u8>, TransportError> {
+fn encode_grant_ack(ack: &GrantAck) -> Result<Vec<u8>, TransportError> {
     if ack.version != GRANT_WIRE_VERSION {
         return Err(TransportError::Identity(format!(
             "unsupported session grant ack version {}",
             ack.version
         )));
     }
-    let v2 = GrantAckV2 {
-        version: GRANT_WIRE_VERSION,
-        accepted: ack.accepted,
-        server_proof: ack.server_proof,
-        reason: ack.reason.clone(),
-    };
-    let mut wire = postcard::to_allocvec(&v2)?;
-    append_direct_media_ext(&mut wire, ack.direct_media.as_ref())?;
-    Ok(wire)
+    Ok(postcard::to_allocvec(ack)?)
 }
 
-fn decode_grant_ack(raw: &[u8]) -> Result<DecodedGrantAck, TransportError> {
+fn decode_grant_ack(raw: &[u8]) -> Result<GrantAck, TransportError> {
     if raw.is_empty() {
         return Err(TransportError::Identity(
             "empty post-handshake session grant ack".into(),
         ));
     }
-    let (v2, rest): (GrantAckV2, &[u8]) = postcard::take_from_bytes(raw)?;
-    if v2.version != GRANT_WIRE_VERSION {
+    let (ack, rest): (GrantAck, &[u8]) = postcard::take_from_bytes(raw)?;
+    if ack.version != GRANT_WIRE_VERSION {
         return Err(TransportError::Identity(format!(
             "unsupported session grant ack version {}",
-            v2.version
+            ack.version
         )));
     }
-    let direct_media = decode_direct_media_ext(rest)?;
-    Ok(DecodedGrantAck {
-        version: v2.version,
-        accepted: v2.accepted,
-        server_proof: v2.server_proof,
-        reason: v2.reason,
-        direct_media,
-    })
+    if !rest.is_empty() {
+        return Err(TransportError::Identity(
+            "unexpected trailing bytes in post-handshake session grant ack".into(),
+        ));
+    }
+    Ok(ack)
 }
 
 fn export_grant_ekm(
@@ -299,7 +222,7 @@ pub(crate) async fn exchange_grant_client(
         .map_err(|e| TransportError::Connection(ConnectionFailure::new(e.to_string(), false)))?;
     let _ = send.set_priority(20);
 
-    let req = DecodedGrantRequest {
+    let req = GrantRequest {
         version: GRANT_WIRE_VERSION,
         role: grant_role,
         session_binding_token: session_binding_token.to_owned(),
@@ -419,7 +342,7 @@ pub(crate) async fn verify_grant_server(
         .await
         .map_err(|e| TransportError::Read(StreamReadFailure::new(e.to_string())))?;
 
-    let reject = |reason: &str| DecodedGrantAck {
+    let reject = |reason: &str| GrantAck {
         version: GRANT_WIRE_VERSION,
         accepted: false,
         server_proof: [0u8; 32],
@@ -503,7 +426,7 @@ pub(crate) async fn verify_grant_server(
     } else {
         None
     };
-    let ack = DecodedGrantAck {
+    let ack = GrantAck {
         version: GRANT_WIRE_VERSION,
         accepted: true,
         server_proof,
@@ -540,79 +463,77 @@ mod tests {
     }
 
     #[test]
-    fn grant_v2_and_direct_media_extension_wire_compat() {
-        // 1. Exact legacy v2 bytes decode cleanly with `direct_media == None`.
-        let v2_req = GrantRequestV2 {
+    fn grant_v3_wire_round_trip_and_strict_rejection() {
+        let base_req = GrantRequest {
             version: GRANT_WIRE_VERSION,
             role: GrantRole::Media,
             session_binding_token: "0123456789abcdef0123456789abcdef".into(),
             expires_at_unix_secs: 999,
             nonce: [7u8; 16],
             client_proof: [0xAB; 32],
+            direct_media: None,
         };
-        let exact_v2_req_bytes = postcard::to_allocvec(&v2_req).unwrap();
-        let decoded_v2_req = decode_grant_request(&exact_v2_req_bytes).unwrap();
-        assert_eq!(decoded_v2_req.version, GRANT_WIRE_VERSION);
-        assert_eq!(decoded_v2_req.direct_media, None);
-        assert_eq!(
-            encode_grant_request(&decoded_v2_req).unwrap(),
-            exact_v2_req_bytes,
-            "v2 request encoding without offer must remain byte-for-byte identical"
-        );
+        let req_bytes = encode_grant_request(&base_req).unwrap();
+        assert_eq!(decode_grant_request(&req_bytes).unwrap(), base_req);
 
-        let v2_ack = GrantAckV2 {
+        let offer = sample_offer();
+        let offer_req = GrantRequest {
+            direct_media: Some(offer.clone()),
+            ..base_req.clone()
+        };
+        let offer_req_bytes = encode_grant_request(&offer_req).unwrap();
+        assert_eq!(decode_grant_request(&offer_req_bytes).unwrap(), offer_req);
+
+        let base_ack = GrantAck {
             version: GRANT_WIRE_VERSION,
             accepted: true,
             server_proof: [0xCD; 32],
             reason: None,
+            direct_media: None,
         };
-        let exact_v2_ack_bytes = postcard::to_allocvec(&v2_ack).unwrap();
-        let decoded_v2_ack = decode_grant_ack(&exact_v2_ack_bytes).unwrap();
-        assert_eq!(decoded_v2_ack.version, GRANT_WIRE_VERSION);
-        assert_eq!(decoded_v2_ack.direct_media, None);
-        assert_eq!(
-            encode_grant_ack(&decoded_v2_ack).unwrap(),
-            exact_v2_ack_bytes,
-            "v2 ack encoding without offer must remain byte-for-byte identical"
-        );
+        let ack_bytes = encode_grant_ack(&base_ack).unwrap();
+        assert_eq!(decode_grant_ack(&ack_bytes).unwrap(), base_ack);
 
-        // 2. Request/ack with `DirectMediaOffer` uses v2 prefix + `DM01` trailing extension:
-        //    both new decoder AND legacy `postcard::from_bytes::<GrantRequestV2>` succeed.
-        let offer = sample_offer();
-        let ext_req = DecodedGrantRequest {
-            direct_media: Some(offer.clone()),
-            ..decoded_v2_req
-        };
-        let ext_req_bytes = encode_grant_request(&ext_req).unwrap();
-        assert!(ext_req_bytes.starts_with(&exact_v2_req_bytes));
-        assert_eq!(decode_grant_request(&ext_req_bytes).unwrap(), ext_req);
-        // Legacy v2 server decoding verbatim:
-        let legacy_parsed_req: GrantRequestV2 = postcard::from_bytes(&ext_req_bytes).unwrap();
-        assert_eq!(legacy_parsed_req, v2_req);
-
-        let ext_ack = DecodedGrantAck {
+        let offer_ack = GrantAck {
             direct_media: Some(offer),
-            ..decoded_v2_ack
+            ..base_ack.clone()
         };
-        let ext_ack_bytes = encode_grant_ack(&ext_ack).unwrap();
-        assert!(ext_ack_bytes.starts_with(&exact_v2_ack_bytes));
-        assert_eq!(decode_grant_ack(&ext_ack_bytes).unwrap(), ext_ack);
-        let legacy_parsed_ack: GrantAckV2 = postcard::from_bytes(&ext_ack_bytes).unwrap();
-        assert_eq!(legacy_parsed_ack, v2_ack);
+        let offer_ack_bytes = encode_grant_ack(&offer_ack).unwrap();
+        assert_eq!(decode_grant_ack(&offer_ack_bytes).unwrap(), offer_ack);
 
-        // 3. Unknown versions, empty payloads, and corrupt trailing bytes fail closed.
+        // Wrong versions, empty payloads, and trailing bytes fail closed.
         assert!(decode_grant_request(&[]).is_err());
         assert!(decode_grant_ack(&[]).is_err());
         assert!(decode_grant_request(&[1, 0, 0]).is_err());
+        assert!(decode_grant_request(&[2, 0, 0]).is_err());
         assert!(decode_grant_request(&[99, 0, 0]).is_err());
+        assert!(decode_grant_ack(&[2, 0, 0]).is_err());
         assert!(decode_grant_ack(&[99, 0, 0]).is_err());
-        let mut garbage_tail = exact_v2_req_bytes.clone();
-        garbage_tail.extend_from_slice(b"NOPE");
-        assert!(decode_grant_request(&garbage_tail).is_err());
+        assert!(
+            encode_grant_request(&GrantRequest {
+                version: 2,
+                ..base_req
+            })
+            .is_err()
+        );
+        assert!(
+            encode_grant_ack(&GrantAck {
+                version: 2,
+                ..base_ack
+            })
+            .is_err()
+        );
+
+        let mut garbage_req = req_bytes;
+        garbage_req.extend_from_slice(b"NOPE");
+        assert!(decode_grant_request(&garbage_req).is_err());
+        let mut garbage_ack = ack_bytes;
+        garbage_ack.extend_from_slice(b"NOPE");
+        assert!(decode_grant_ack(&garbage_ack).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn mixed_version_live_handshake_between_legacy_v2_and_direct_media_peer() {
+    async fn live_grant_handshake_with_direct_media_offer() {
         use iroh::endpoint::{Builder, presets};
         use std::net::{IpAddr, Ipv4Addr};
         use std::time::Duration;
@@ -620,46 +541,43 @@ mod tests {
         let token = "0123456789abcdef0123456789abcdef";
         let now = 1_750_000_000u64;
 
-        async fn bind_loopback_pair() -> (
-            iroh::Endpoint,
-            iroh::Endpoint,
-            iroh::endpoint::Connection,
-            iroh::endpoint::Connection,
-        ) {
-            let server_ep = Builder::new(presets::Minimal)
-                .alpns(vec![alpn_for_role(SessionRole::Media).to_vec()])
-                .bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-                .unwrap()
-                .bind()
-                .await
-                .unwrap();
-            let client_ep = Builder::new(presets::Minimal)
-                .bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-                .unwrap()
-                .bind()
-                .await
-                .unwrap();
-            let server_addr = server_ep.addr();
-            let (c_conn, s_conn) = tokio::time::timeout(Duration::from_secs(5), async {
-                let s_fut = async { server_ep.accept().await.unwrap().await.unwrap() };
-                let c_fut = async {
-                    client_ep
-                        .connect(server_addr, alpn_for_role(SessionRole::Media))
-                        .await
-                        .unwrap()
-                };
-                tokio::join!(c_fut, s_fut)
-            })
+        let server_ep = Builder::new(presets::Minimal)
+            .alpns(vec![alpn_for_role(SessionRole::Media).to_vec()])
+            .bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .unwrap()
+            .bind()
             .await
             .unwrap();
-            (client_ep, server_ep, c_conn, s_conn)
-        }
+        let client_ep = Builder::new(presets::Minimal)
+            .bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let server_addr = server_ep.addr();
+        let (c_conn, s_conn) = tokio::time::timeout(Duration::from_secs(5), async {
+            let s_fut = async { server_ep.accept().await.unwrap().await.unwrap() };
+            let c_fut = async {
+                client_ep
+                    .connect(server_addr, alpn_for_role(SessionRole::Media))
+                    .await
+                    .unwrap()
+            };
+            tokio::join!(c_fut, s_fut)
+        })
+        .await
+        .unwrap();
 
-        // Case A: New client (sending `DirectMediaOffer` trailing extension) <-> legacy v2 server.
-        let (c_ep, s_ep, c_conn, s_conn) = bind_loopback_pair().await;
-        let c_id = IrohEndpointId::from_iroh(c_ep.id());
-        let s_id = IrohEndpointId::from_iroh(s_ep.id());
-        let (c_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        let c_id = IrohEndpointId::from_iroh(client_ep.id());
+        let s_id = IrohEndpointId::from_iroh(server_ep.id());
+        let client_offer = sample_offer();
+        let server_offer = DirectMediaOffer {
+            endpoint_id: IrohEndpointId::from_bytes([0x84; 32]),
+            direct_addrs: vec!["192.0.2.20:42345".parse().unwrap()],
+        };
+        let mut seen_client_offer = None;
+
+        let (c_res, s_res) = tokio::time::timeout(Duration::from_secs(5), async {
             let client_task = exchange_grant_client(
                 &c_conn,
                 c_id,
@@ -667,114 +585,31 @@ mod tests {
                 token,
                 now,
                 now + 300,
-                Some(sample_offer()),
+                Some(client_offer.clone()),
             );
-            let legacy_server_task = async {
-                let (mut send, mut recv) = s_conn.accept_bi().await.unwrap();
-                let raw = recv.read_to_end(MAX_GRANT_FRAME_BYTES).await.unwrap();
-                let req: GrantRequestV2 = postcard::from_bytes(&raw).unwrap();
-                assert_eq!(req.version, GRANT_WIRE_VERSION);
-                assert_eq!(req.session_binding_token, token);
-                let ekm = export_grant_ekm(&s_conn, SessionRole::Media).unwrap();
-                let expected = compute_grant_proof(
-                    &ekm,
-                    b"client-to-server",
-                    GrantRole::Media,
-                    token,
-                    c_id,
-                    s_id,
-                    &req.nonce,
-                );
-                assert_eq!(req.client_proof, expected);
-                let server_proof = compute_grant_proof(
-                    &ekm,
-                    b"server-to-client",
-                    GrantRole::Media,
-                    token,
-                    c_id,
-                    s_id,
-                    &req.nonce,
-                );
-                let ack = GrantAckV2 {
-                    version: GRANT_WIRE_VERSION,
-                    accepted: true,
-                    server_proof,
-                    reason: None,
-                };
-                send.write_all(&postcard::to_allocvec(&ack).unwrap())
-                    .await
-                    .unwrap();
-                send.finish().unwrap();
-            };
-            tokio::join!(client_task, legacy_server_task)
-        })
-        .await
-        .unwrap();
-        let (grant, peer_offer) =
-            c_res.expect("new client must interoperate with legacy v2 server");
-        assert_eq!(grant.peer_endpoint_id, s_id);
-        assert_eq!(peer_offer, None);
-        c_ep.close().await;
-        s_ep.close().await;
-
-        // Case B: Legacy v2 client (no extension) <-> new server (has `DirectMediaOffer`).
-        let (c_ep2, s_ep2, c_conn2, s_conn2) = bind_loopback_pair().await;
-        let c_id2 = IrohEndpointId::from_iroh(c_ep2.id());
-        let s_id2 = IrohEndpointId::from_iroh(s_ep2.id());
-        let (c_ack, s_res2) = tokio::time::timeout(Duration::from_secs(5), async {
-            let legacy_client_task = async {
-                let (mut send, mut recv) = c_conn2.open_bi().await.unwrap();
-                let nonce = [0x55u8; 16];
-                let ekm = export_grant_ekm(&c_conn2, SessionRole::Media).unwrap();
-                let client_proof = compute_grant_proof(
-                    &ekm,
-                    b"client-to-server",
-                    GrantRole::Media,
-                    token,
-                    c_id2,
-                    s_id2,
-                    &nonce,
-                );
-                let req = GrantRequestV2 {
-                    version: GRANT_WIRE_VERSION,
-                    role: GrantRole::Media,
-                    session_binding_token: token.into(),
-                    expires_at_unix_secs: now + 300,
-                    nonce,
-                    client_proof,
-                };
-                send.write_all(&postcard::to_allocvec(&req).unwrap())
-                    .await
-                    .unwrap();
-                send.finish().unwrap();
-                let raw = recv.read_to_end(MAX_GRANT_FRAME_BYTES).await.unwrap();
-                let (ack, rem): (GrantAckV2, &[u8]) = postcard::take_from_bytes(&raw).unwrap();
-                assert!(
-                    rem.is_empty(),
-                    "new server must send exact v2 ack to legacy v2 client"
-                );
-                ack
-            };
-            let new_server_task = verify_grant_server(
-                &s_conn2,
-                s_id2,
+            let server_task = verify_grant_server(
+                &s_conn,
+                s_id,
                 SessionRole::Media,
                 token,
-                Some(c_id2),
+                Some(c_id),
                 now,
-                Some(sample_offer()),
-                |_| panic!("legacy v2 client has no direct media offer"),
+                Some(server_offer.clone()),
+                |offer| seen_client_offer = Some(offer.clone()),
             );
-            tokio::join!(legacy_client_task, new_server_task)
+            tokio::join!(client_task, server_task)
         })
         .await
         .unwrap();
-        assert!(c_ack.accepted);
-        let (s_grant, s_peer_offer) =
-            s_res2.expect("new server must interoperate with legacy v2 client");
-        assert_eq!(s_grant.peer_endpoint_id, c_id2);
-        assert_eq!(s_peer_offer, None);
-        c_ep2.close().await;
-        s_ep2.close().await;
+
+        let (c_grant, c_peer_offer) = c_res.expect("client v3 grant handshake must succeed");
+        let (s_grant, s_peer_offer) = s_res.expect("server v3 grant handshake must succeed");
+        assert_eq!(c_grant.peer_endpoint_id, s_id);
+        assert_eq!(s_grant.peer_endpoint_id, c_id);
+        assert_eq!(c_peer_offer, Some(server_offer));
+        assert_eq!(s_peer_offer, Some(client_offer.clone()));
+        assert_eq!(seen_client_offer, Some(client_offer));
+        client_ep.close().await;
+        server_ep.close().await;
     }
 }
