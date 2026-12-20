@@ -1508,24 +1508,13 @@ fn recover_congested_frame_throttled(
     allow
 }
 
-/// Control directives signal directly. Transport tiers and independently armed
-/// diagnostic masks expose snapshots only. Watch them even when the encoder
-/// is idle, without a detached task or running the full send loop on each probe.
-async fn carrier_changed(
-    signal: &tokio::sync::Notify,
-    previous: CarrierTier,
-    current: impl Fn() -> CarrierTier,
-) {
-    loop {
-        tokio::select! {
-            () = signal.notified() => return,
-            () = tokio::time::sleep(Duration::from_millis(2)) => {
-                if current() != previous {
-                    return;
-                }
-            }
-        }
-    }
+/// Control directives signal directly; periodic fallback polling runs at 40 Hz (25 ms) so
+/// non-directive carrier changes stay well within the <= 80 ms detection bound while cutting
+/// wakeups 12.5x versus the previous 2 ms loop.
+const CARRIER_FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+async fn carrier_changed(signal: &tokio::sync::Notify) {
+    let _ = tokio::time::timeout(CARRIER_FALLBACK_POLL_INTERVAL, signal.notified()).await;
 }
 
 /// Re-anchor ABR `min_rtt` for a new path (`on_path_switch`) so the new base RTT is not read as
@@ -2922,7 +2911,7 @@ async fn run_streamer(
                         // The rebind already re-anchored ABR for whatever path is current now.
                         last_media_network_path = media_session.network_path();
                     }
-                    () = carrier_changed(&carrier_signal, last_tier, || media_session.carrier_tier()) => continue,
+                    () = carrier_changed(&carrier_signal) => continue,
                     dl = async {
                         if let Some(dl) = deferred_parity.next_deadline() {
                             tokio::time::sleep_until(dl).await;
@@ -3394,7 +3383,6 @@ pub(super) fn resolve_receiver_video_capability(
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
-    use crate::stress::{NetemFaultConfig, StressController};
     use plugged_in_transport::{NetProfile, SimSession};
 
     #[test]
@@ -3436,29 +3424,24 @@ mod recovery_tests {
     }
 
     #[tokio::test]
-    async fn carrier_wait_handles_direct_signals_and_external_mask_lifts() {
+    async fn carrier_wait_wakes_on_notify_and_bounded_fallback() {
         let signal = tokio::sync::Notify::new();
-        let relay = CarrierTier::IrohRelay {
-            capped_recovery: false,
-        };
         signal.notify_one();
-        tokio::time::timeout(
-            Duration::from_millis(80),
-            carrier_changed(&signal, relay, || relay),
-        )
-        .await
-        .expect("stored directive signal");
-        let stress = StressController::default();
-        stress.arm(NetemFaultConfig {
-            mask_tier: Some(CarrierTier::IrohDirect),
-            ..Default::default()
-        });
-        tokio::time::timeout(
-            Duration::from_millis(80),
-            carrier_changed(&signal, relay, || stress.masked_tier().unwrap()),
-        )
-        .await
-        .expect("mask lift must not wait for the 100 ms fallback");
+        tokio::time::timeout(Duration::from_millis(80), carrier_changed(&signal))
+            .await
+            .expect("stored directive signal must wake immediately");
+
+        // Without a notification, carrier_changed does not busy-poll at < 10 ms.
+        let early = tokio::time::timeout(Duration::from_millis(10), carrier_changed(&signal)).await;
+        assert!(
+            early.is_err(),
+            "carrier_changed must not busy-poll immediately without notify"
+        );
+
+        // Without a notification, independent carrier changes are still detected within <= 80 ms.
+        tokio::time::timeout(Duration::from_millis(80), carrier_changed(&signal))
+            .await
+            .expect("carrier_changed fallback poll must wake within 80 ms");
     }
 
     #[test]

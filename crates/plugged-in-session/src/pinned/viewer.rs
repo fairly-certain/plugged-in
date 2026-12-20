@@ -2038,7 +2038,8 @@ fn spawn_viewer(
             let _latency_guard = LatencyCriticalGuard::acquire();
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             plugged_in_media::apple::elevate_media_thread_qos();
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()
             else {

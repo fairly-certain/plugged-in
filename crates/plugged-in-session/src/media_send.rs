@@ -962,19 +962,116 @@ pub async fn flush_deferred_parity<S: TransportSession>(
     stats
 }
 
+struct PacerState {
+    next_id: u64,
+    waiters: std::collections::BTreeMap<(Instant, u64), tokio::sync::oneshot::Sender<()>>,
+}
+
+struct DedicatedPacer {
+    state: std::sync::Mutex<PacerState>,
+    cv: std::sync::Condvar,
+}
+
+impl DedicatedPacer {
+    fn global() -> &'static std::sync::Arc<Self> {
+        static PACER: std::sync::OnceLock<std::sync::Arc<DedicatedPacer>> =
+            std::sync::OnceLock::new();
+        PACER.get_or_init(|| {
+            let pacer = std::sync::Arc::new(DedicatedPacer {
+                state: std::sync::Mutex::new(PacerState {
+                    next_id: 0,
+                    waiters: std::collections::BTreeMap::new(),
+                }),
+                cv: std::sync::Condvar::new(),
+            });
+            let worker = std::sync::Arc::clone(&pacer);
+            std::thread::Builder::new()
+                .name("plugged-in-wan-pacer".into())
+                .spawn(move || {
+                    let mut due: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
+                    let mut guard = worker
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        let now = Instant::now();
+                        while let Some((&(deadline, _), _)) = guard.waiters.first_key_value() {
+                            if deadline <= now {
+                                if let Some((_, tx)) = guard.waiters.pop_first() {
+                                    due.push(tx);
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        if !due.is_empty() {
+                            drop(guard);
+                            for tx in due.drain(..) {
+                                let _ = tx.send(());
+                            }
+                            guard = worker
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            continue;
+                        }
+                        match guard.waiters.first_key_value() {
+                            Some((&(deadline, _), _)) => {
+                                let wait = deadline.saturating_duration_since(Instant::now());
+                                if !wait.is_zero() {
+                                    let (g, _) = worker
+                                        .cv
+                                        .wait_timeout(guard, wait)
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    guard = g;
+                                }
+                            }
+                            None => {
+                                guard = worker
+                                    .cv
+                                    .wait(guard)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                        }
+                    }
+                })
+                .expect("spawn plugged-in-wan-pacer thread");
+            pacer
+        })
+    }
+
+    async fn sleep(dur: Duration) {
+        let pacer = Self::global();
+        let deadline = Instant::now() + dur;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut guard = pacer
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = guard.next_id;
+            guard.next_id = id.wrapping_add(1);
+            let notify = guard
+                .waiters
+                .first_key_value()
+                .is_none_or(|(&(earliest, _), _)| deadline < earliest);
+            guard.waiters.insert((deadline, id), tx);
+            if notify {
+                pacer.cv.notify_one();
+            }
+        }
+        let _ = rx.await;
+    }
+}
+
 async fn pace_sleep(dur: Duration, deadline_budget: Duration) {
-    if dur.is_zero() || deadline_budget.is_zero() {
+    let wait = dur.min(deadline_budget);
+    if wait.is_zero() {
         return;
     }
-    // Kernel `clock_nanosleep` / Mach sleep off Tokio's 1 ms timer wheel (~550 us actual
-    // wake on Linux/macOS vs ~1.95 ms for Tokio sleep) without blocking async workers or
-    // spinning CPU. Bound the join with `deadline_budget` so a saturated blocking pool can
-    // never stall video or audio draining past `frame_deadline`.
-    let _ = tokio::time::timeout(
-        deadline_budget,
-        tokio::task::spawn_blocking(move || std::thread::sleep(dur)),
-    )
-    .await;
+    // Single reusable dedicated pacing worker using OS `Condvar::wait_timeout` off Tokio's
+    // 1 ms timer wheel with zero per-burst blocking-pool task allocations.
+    DedicatedPacer::sleep(wait).await;
 }
 
 async fn wait_for_slice_space<S: TransportSession>(
@@ -1803,8 +1900,8 @@ mod tests {
             pace_sleep(Duration::from_micros(500), Duration::from_millis(15)).await;
             let elapsed = started.elapsed();
             assert!(
-                elapsed >= Duration::from_millis(10) && elapsed < Duration::from_millis(120),
-                "pace_sleep must bound join to deadline_budget even when blocking pool is saturated, elapsed={elapsed:?}"
+                elapsed >= Duration::from_micros(400) && elapsed < Duration::from_millis(120),
+                "pace_sleep must honour target duration and stay bounded when blocking pool is saturated, elapsed={elapsed:?}"
             );
 
             let _ = release_tx.send(());
