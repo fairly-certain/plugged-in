@@ -60,6 +60,8 @@ fi
 python3 - <<'PY'
 import pathlib, re, sys
 
+RAW_STR_RE = re.compile(r'(?:b|c)?r(#*)"')
+
 def strip_comments_and_strings(src: str) -> str:
     """Replace Rust comments and string/char literals with spaces (preserving newlines) so
     brace counting and identifier matching never misfire on comments or literals."""
@@ -93,7 +95,7 @@ def strip_comments_and_strings(src: str) -> str:
             i += 2
             continue
         # Raw strings: r"...", r#"..."#, br"...", cr#"..."#
-        raw_m = re.match(r'(?:b|c)?r(#*)"', src[i:])
+        raw_m = RAW_STR_RE.match(src, i) if ch in ("r", "b", "c") else None
         if raw_m and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
             hashes = raw_m.group(1)
             end_delim = '"' + hashes
@@ -228,8 +230,10 @@ expected_body = (
 if fn_body != expected_body:
     sys.exit(f"FAIL: new_viewer_reassembler() body drifted: {fn_body!r} != {expected_body!r}")
 
+session_prod_by_path: dict[pathlib.Path, str] = {}
 for rs in sorted(pathlib.Path("crates/plugged-in-session/src").rglob("*.rs")):
     prod = prod_code(rs.read_text(encoding="utf-8"))
+    session_prod_by_path[rs] = prod
     if rs.name == "viewer.rs" and rs.parent.name == "src":
         prod = prod[: fn_match.start()] + prod[fn_match.end() :]
     if re.search(r"\bwith_reorder_grace_us\s*\(", prod):
@@ -271,6 +275,281 @@ if "After=graphical-session.target" in sock_unit:
     sys.exit("FAIL: plugged-in-agent.socket must not set After=graphical-session.target (creates ordering cycle via sockets.target -> basic.target -> graphical-session.target)")
 if "ConditionEnvironment=" in svc_unit:
     sys.exit("FAIL: socket-activated plugged-in-agent.service must not set ConditionEnvironment= (causes trigger-limit-hit)")
+
+# --- Performance regression static guards ---
+
+def strip_comments_keep_strings(src: str) -> str:
+    """Replace Rust comments with spaces (preserving newlines and string/char literals) so
+    string-literal CLI flags like `"wl-paste"` and `"--watch"` remain searchable while
+    comments cannot produce false negatives."""
+    out = []
+    i, n = 0, len(src)
+    block_depth = 0
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+        raw_m = RAW_STR_RE.match(src, i) if ch in ("r", "b", "c") else None
+        if raw_m and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            end_delim = '"' + raw_m.group(1)
+            end = src.find(end_delim, i + len(raw_m.group(0)))
+            if end == -1:
+                out.append(src[i:])
+                break
+            end += len(end_delim)
+            out.append(src[i:end])
+            i = end
+            continue
+        if ch == "'":
+            if i + 2 < n and src[i + 1] == "\\" and i + 3 < n and src[i + 3] == "'":
+                out.append(src[i : i + 4])
+                i += 4
+                continue
+            if i + 2 < n and src[i + 1] != "'" and src[i + 1] != "\\" and src[i + 2] == "'":
+                out.append(src[i : i + 3])
+                i += 3
+                continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(src[start:i])
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+def prod_code_keep_strings(src: str) -> str:
+    """Strip comments and `#[cfg(test)]` items while keeping production string literals."""
+    no_comments = strip_comments_keep_strings(src)
+    # Build brace-safe mask from comment-and-string-stripped copy (same length except rare `\\\n`).
+    masked = strip_comments_and_strings(src)
+    cfg_re = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+    cut_ranges = []
+    i, n = 0, len(masked)
+    while i < n:
+        m = cfg_re.search(masked, i)
+        if not m:
+            break
+        start = m.start()
+        j = m.end()
+        while j < n:
+            while j < n and masked[j].isspace():
+                j += 1
+            if j + 1 < n and masked[j] == "#" and masked[j + 1] == "[":
+                depth = 0
+                while j < n:
+                    if masked[j] == "[":
+                        depth += 1
+                    elif masked[j] == "]":
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                    j += 1
+            else:
+                break
+        paren_depth = 0
+        bracket_depth = 0
+        brace_depth = 0
+        seen_brace = False
+        while j < n:
+            c = masked[j]
+            if c == "(":
+                paren_depth += 1
+            elif c == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif c == "[":
+                bracket_depth += 1
+            elif c == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+            elif c == "{":
+                brace_depth += 1
+                seen_brace = True
+            elif c == "}":
+                brace_depth = max(0, brace_depth - 1)
+                if seen_brace and brace_depth == 0:
+                    j += 1
+                    break
+            elif c == ";" and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                j += 1
+                break
+            j += 1
+        cut_ranges.append((start, j))
+        i = j
+    if not cut_ranges:
+        return no_comments
+    if len(masked) != len(no_comments):
+        # Fallback only if source had escaped line continuations inside strings.
+        return strip_cfg_test_items(no_comments)
+    parts = []
+    cursor = 0
+    for start, end in cut_ranges:
+        parts.append(no_comments[cursor:start])
+        cursor = end
+    parts.append(no_comments[cursor:])
+    return "".join(parts)
+
+def parse_uint_expr(expr: str) -> int | None:
+    """Parse a positive integer constant expression with optional `_`, `*`, and `<<`."""
+    cleaned = expr.replace("_", "").strip()
+    if not re.fullmatch(r"[0-9\s*<()]+", cleaned):
+        return None
+    if "<<" in cleaned:
+        parts = cleaned.split("<<")
+        if len(parts) != 2:
+            return None
+        lhs = parse_uint_expr(parts[0])
+        rhs = parse_uint_expr(parts[1])
+        if lhs is None or rhs is None:
+            return None
+        return lhs << rhs
+    cleaned = cleaned.strip()
+    if cleaned.startswith("(") and cleaned.endswith(")"):
+        return parse_uint_expr(cleaned[1:-1])
+    total = 1
+    for factor in cleaned.split("*"):
+        tok = factor.strip()
+        if not tok.isdigit():
+            return None
+        total *= int(tok)
+    return total
+
+def check_no_sleep_in_spawn_blocking_prod(prod: str, label: str) -> None:
+    for m in re.finditer(r"\bspawn_blocking\s*\(", prod):
+        open_idx = m.end() - 1
+        depth = 0
+        j = open_idx
+        while j < len(prod):
+            c = prod[j]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    body = prod[open_idx + 1 : j]
+                    if re.search(r"\bthread::sleep\s*\(", body):
+                        sys.exit(
+                            f"FAIL: {label} calls thread::sleep inside spawn_blocking; "
+                            "use DedicatedPacer instead of occupying Tokio blocking threads"
+                        )
+                    break
+            j += 1
+
+def check_no_sleep_in_spawn_blocking(src: str, label: str) -> None:
+    check_no_sleep_in_spawn_blocking_prod(prod_code(src), label)
+
+def check_clipboard_wl_paste_watch(src: str) -> None:
+    prod = prod_code_keep_strings(src)
+    if not re.search(r'"wl-paste"', prod) or not re.search(r'"--watch"', prod):
+        sys.exit(
+            "FAIL: crates/plugged-in-platform/src/linux/clipboard.rs must retain "
+            "wl-paste --watch support (do not revert to unconditional fork polling)"
+        )
+
+def check_media_sndbuf_floor(src: str) -> None:
+    prod = prod_code(src)
+    m = re.search(r"\bBufferProfile::Media\s*=>\s*\(\s*&\s*\[\s*([^,\]]+)", prod)
+    if not m:
+        sys.exit("FAIL: BufferProfile::Media send buffer ladder not found in net_qos.rs")
+    top_tier = parse_uint_expr(m.group(1))
+    if top_tier is None or top_tier < 512 * 1024:
+        sys.exit(
+            f"FAIL: BufferProfile::Media top-tier SO_SNDBUF ({m.group(1).strip()!r}) "
+            "must be >= 512 * 1024 (524_288)"
+        )
+
+def check_host_no_busy_poll_sleep_prod(prod: str) -> None:
+    for m in re.finditer(
+        r"\btokio::time::sleep\s*\(\s*(?:(?:std::)?time::)?Duration::from_millis\s*\(\s*([0-9_]+)\s*\)",
+        prod,
+    ):
+        ms = int(m.group(1).replace("_", ""))
+        if ms <= 2:
+            sys.exit(
+                f"FAIL: crates/plugged-in-session/src/pinned/host.rs uses "
+                f"tokio::time::sleep(Duration::from_millis({ms})); keep carrier_changed "
+                "event-driven with bounded >= 20 ms fallback"
+            )
+    poll_m = re.search(
+        r"\bconst\s+CARRIER_FALLBACK_POLL_INTERVAL\s*:\s*(?:(?:std::)?time::)?Duration\s*=\s*"
+        r"(?:(?:std::)?time::)?Duration::from_millis\s*\(\s*([0-9_]+)\s*\)",
+        prod,
+    )
+    if not poll_m:
+        sys.exit("FAIL: CARRIER_FALLBACK_POLL_INTERVAL constant not found in pinned/host.rs")
+    poll_ms = int(poll_m.group(1).replace("_", ""))
+    if poll_ms < 20:
+        sys.exit(
+            f"FAIL: CARRIER_FALLBACK_POLL_INTERVAL={poll_ms}ms in pinned/host.rs must be >= 20 ms"
+        )
+
+def check_host_no_busy_poll_sleep(src: str) -> None:
+    check_host_no_busy_poll_sleep_prod(prod_code(src))
+
+def check_pifs_lazy_caches_prod(prod: str) -> None:
+    for sym in ("LazyOfferMetadataIndex", "LazyFdCache"):
+        if not re.search(rf"\b{sym}\b", prod):
+            sys.exit(
+                f"FAIL: crates/plugged-in-session/src/pifs_service.rs must keep {sym} "
+                "(do not drop 0-RTT metadata or sender FD caching)"
+            )
+
+def check_pifs_lazy_caches(src: str) -> None:
+    check_pifs_lazy_caches_prod(prod_code(src))
+
+# Guard 1: no thread::sleep inside spawn_blocking in crates/plugged-in-session/src/
+for rs, prod in session_prod_by_path.items():
+    check_no_sleep_in_spawn_blocking_prod(prod, str(rs))
+
+# Guard 2: wl-paste --watch support required in linux/clipboard.rs
+check_clipboard_wl_paste_watch(
+    pathlib.Path("crates/plugged-in-platform/src/linux/clipboard.rs").read_text(encoding="utf-8")
+)
+
+# Guard 3: BufferProfile::Media top-tier SO_SNDBUF >= 512 * 1024 in net_qos.rs
+check_media_sndbuf_floor(
+    pathlib.Path("crates/plugged-in-platform/src/net_qos.rs").read_text(encoding="utf-8")
+)
+
+# Guard 4: no tokio::time::sleep(from_millis(<=2)) busy-poll loops in pinned/host.rs
+check_host_no_busy_poll_sleep_prod(
+    session_prod_by_path[pathlib.Path("crates/plugged-in-session/src/pinned/host.rs")]
+)
+
+# Guard 5: LazyOfferMetadataIndex and LazyFdCache retained in pifs_service.rs
+check_pifs_lazy_caches_prod(
+    session_prod_by_path[pathlib.Path("crates/plugged-in-session/src/pifs_service.rs")]
+)
 PY
 echo "    OK: forbid(unsafe_code), external-types guard, lean core split, zero UI/GPU deps in core+session, aws-lc-rs/TLS1.3-only, clean ReleaseAll seq, hill-climb invariants"
 
