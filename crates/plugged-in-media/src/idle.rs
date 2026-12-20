@@ -54,9 +54,16 @@ impl IdleDetector {
     }
 }
 
-/// Fast 64-bit FNV-1a over 8-byte chunks of Y and UV planes (~150us at 1080p in release mode).
+/// Fast 64-bit FNV-1a with 4 independent accumulators to break the serial multiply chain.
 fn hash_nv12(planes: Nv12PlanesRef<'_>) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut acc = [
+        OFFSET,
+        OFFSET ^ 0x9e37_79b9_7f4a_7c15,
+        OFFSET ^ 0xbf58_476d_1ce4_e5b9,
+        OFFSET ^ 0x94d0_49bb_1331_11eb,
+    ];
     let bpc = planes.pixel_format.bytes_per_component();
     let row_bytes = planes.width as usize * bpc;
     let h_px = planes.height as usize;
@@ -65,30 +72,43 @@ fn hash_nv12(planes: Nv12PlanesRef<'_>) -> u64 {
     for row in 0..h_px {
         let start = row * planes.y_stride;
         let slice = &planes.y_plane[start..start + row_bytes];
-        h = hash_bytes(h, slice);
+        hash_bytes_4x(&mut acc, slice);
     }
     for row in 0..uv_rows {
         let start = row * planes.uv_stride;
         let slice = &planes.uv_plane[start..start + row_bytes];
-        h = hash_bytes(h, slice);
+        hash_bytes_4x(&mut acc, slice);
+    }
+
+    let mut h = acc[0];
+    for &lane in &acc[1..] {
+        h ^= lane;
+        h = h.wrapping_mul(PRIME);
     }
     h
 }
 
 #[inline]
-fn hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+fn hash_bytes_4x(acc: &mut [u64; 4], bytes: &[u8]) {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for c in chunks {
-        let word = u64::from_le_bytes(*c);
-        h ^= word;
-        h = h.wrapping_mul(PRIME);
+    let (blocks, rem32) = bytes.as_chunks::<32>();
+    for block in blocks {
+        let (w0, rest) = block.split_at(8);
+        let (w1, rest) = rest.split_at(8);
+        let (w2, w3) = rest.split_at(8);
+        acc[0] = (acc[0] ^ u64::from_le_bytes(w0.try_into().unwrap())).wrapping_mul(PRIME);
+        acc[1] = (acc[1] ^ u64::from_le_bytes(w1.try_into().unwrap())).wrapping_mul(PRIME);
+        acc[2] = (acc[2] ^ u64::from_le_bytes(w2.try_into().unwrap())).wrapping_mul(PRIME);
+        acc[3] = (acc[3] ^ u64::from_le_bytes(w3.try_into().unwrap())).wrapping_mul(PRIME);
+    }
+    let (chunks, rem) = rem32.as_chunks::<8>();
+    for (i, c) in chunks.iter().enumerate() {
+        let lane = &mut acc[i & 3];
+        *lane = (*lane ^ u64::from_le_bytes(*c)).wrapping_mul(PRIME);
     }
     for &b in rem {
-        h ^= b as u64;
-        h = h.wrapping_mul(PRIME);
+        acc[0] = (acc[0] ^ b as u64).wrapping_mul(PRIME);
     }
-    h
 }
 
 /// Policy tuning for bounded "top-off" static-frame refinement.
@@ -721,7 +741,10 @@ mod tests {
         // On Near-3G (< 2 Mbps), a 20 KiB refinement frame exceeds the 16 KiB ceiling and arms backoff.
         let mut refiner = StaticRefiner::new(policy);
         refiner.on_content(0);
-        assert_eq!(refiner.poll(policy.settle_us, true), RefineAction::EmitRefine);
+        assert_eq!(
+            refiner.poll(policy.settle_us, true),
+            RefineAction::EmitRefine
+        );
         refiner.on_refine_encoded_for_kbps(20 * 1024, policy.settle_us, 1_200);
         assert_eq!(refiner.stats().suppressed_overshoot, 1);
         assert!(refiner.is_idle());

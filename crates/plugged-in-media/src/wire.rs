@@ -638,6 +638,21 @@ pub fn slice_encoded_frame_cb<F>(
     slice_encoded_frame_cb_with_ext(frame, max_datagram_size, cfg, frame.has_ext_meta(), emit);
 }
 
+/// XOR `src` into `dst` in 8-byte `u64` chunks (endian-independent) plus any trailing bytes.
+#[inline]
+fn xor_slice_into(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let (dst_chunks, dst_rem) = dst[..n].as_chunks_mut::<8>();
+    let (src_chunks, src_rem) = src[..n].as_chunks::<8>();
+    for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        let val = u64::from_ne_bytes(*d) ^ u64::from_ne_bytes(*s);
+        *d = val.to_ne_bytes();
+    }
+    for (d, &s) in dst_rem.iter_mut().zip(src_rem.iter()) {
+        *d ^= s;
+    }
+}
+
 /// Stream MTU-clamped QUIC datagrams with explicit control over whether the 32-byte
 /// `FLAG_HAS_EXT_META` header is prepended (pass `false` when talking to legacy peers that
 /// have not negotiated extended metadata).
@@ -676,6 +691,32 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
     }
 
     let mut hdr_bytes = [0u8; VIDEO_SLICE_HDR_LEN];
+    // Slice data packets from bounded chunk arenas so a single retained packet under
+    // backpressure pins at most max(32 KiB, single slice_budget) instead of an entire
+    // multi-MiB frame while still cutting heap allocations by up to 16x.
+    const ARENA_CHUNK_PACKETS: usize = 16;
+    const ARENA_CHUNK_MAX_BYTES: usize = 32 * 1024;
+    let slice_budget = (VIDEO_SLICE_HDR_LEN + max_payload).max(1);
+    let chunk_packets = (ARENA_CHUNK_MAX_BYTES / slice_budget).clamp(1, ARENA_CHUNK_PACKETS);
+    let arena_cap = chunk_packets * slice_budget;
+    let total_data_bytes = data_slices * VIDEO_SLICE_HDR_LEN + wire.len();
+    let mut data_arena = BytesMut::with_capacity(arena_cap.min(total_data_bytes));
+    let mut arena_used_packets = 0usize;
+    let alloc_data_slice = |arena: &mut BytesMut,
+                            used: &mut usize,
+                            hdr_bytes: &[u8; VIDEO_SLICE_HDR_LEN],
+                            chunk: &[u8]|
+     -> Bytes {
+        let pkt_len = VIDEO_SLICE_HDR_LEN + chunk.len();
+        if *used >= chunk_packets || arena.capacity() - arena.len() < pkt_len {
+            *arena = BytesMut::with_capacity(arena_cap.max(pkt_len));
+            *used = 0;
+        }
+        arena.extend_from_slice(hdr_bytes);
+        arena.extend_from_slice(chunk);
+        *used += 1;
+        arena.split().freeze()
+    };
 
     // Legacy contiguous emission (also used whenever FEC is disabled): byte-identical to
     // original slicing output and zero extra state.
@@ -711,18 +752,18 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
             };
             hdr.encode(&mut hdr_bytes);
 
-            let mut buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + chunk.len());
-            buf.extend_from_slice(&hdr_bytes);
-            buf.extend_from_slice(chunk);
-            emit(buf.freeze());
+            emit(alloc_data_slice(
+                &mut data_arena,
+                &mut arena_used_packets,
+                &hdr_bytes,
+                chunk,
+            ));
 
             // Accumulate XOR parity inline and emit immediately at each group boundary so parity
             // arrives interleaved right behind its own group instead of trailing the entire frame.
             if fec_slices > 0 {
                 group_max_len = group_max_len.max(chunk.len());
-                for (dst, &src) in parity.iter_mut().zip(chunk.iter()) {
-                    *dst ^= src;
-                }
+                xor_slice_into(&mut parity, chunk);
                 let is_group_end = (idx + 1) % group == 0 || idx + 1 == data_slices;
                 if is_group_end {
                     let g = idx / group;
@@ -779,10 +820,12 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
                 height: frame.height as u16,
             };
             hdr.encode(&mut hdr_bytes);
-            let mut buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + chunk.len());
-            buf.extend_from_slice(&hdr_bytes);
-            buf.extend_from_slice(chunk);
-            emit(buf.freeze());
+            emit(alloc_data_slice(
+                &mut data_arena,
+                &mut arena_used_packets,
+                &hdr_bytes,
+                chunk,
+            ));
         }
 
         let mut parity = vec![0u8; max_payload];
@@ -795,9 +838,7 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
                 let end = (start + max_payload).min(wire.len());
                 let chunk = &wire[start..end];
                 group_max_len = group_max_len.max(chunk.len());
-                for (dst, &src) in parity.iter_mut().zip(chunk.iter()) {
-                    *dst ^= src;
-                }
+                xor_slice_into(&mut parity, chunk);
             }
             let p_hdr = VideoSliceHeader {
                 frame_id: frame.frame_id,
@@ -833,7 +874,7 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
 
     let mut parity = vec![0u8; max_payload];
 
-    let emit_data = |idx: usize, hdr_bytes: &mut [u8; VIDEO_SLICE_HDR_LEN], emit: &mut F| {
+    let mut emit_data = |idx: usize, hdr_bytes: &mut [u8; VIDEO_SLICE_HDR_LEN], emit: &mut F| {
         let start = idx * max_payload;
         let end = (start + max_payload).min(wire.len());
         let chunk = &wire[start..end];
@@ -849,10 +890,12 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
             height: frame.height as u16,
         };
         hdr.encode(hdr_bytes);
-        let mut buf = BytesMut::with_capacity(VIDEO_SLICE_HDR_LEN + chunk.len());
-        buf.extend_from_slice(hdr_bytes);
-        buf.extend_from_slice(chunk);
-        emit(buf.freeze());
+        emit(alloc_data_slice(
+            &mut data_arena,
+            &mut arena_used_packets,
+            hdr_bytes,
+            chunk,
+        ));
     };
 
     let emit_parity =
@@ -865,9 +908,7 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
                 let end = (start + max_payload).min(wire.len());
                 let chunk = &wire[start..end];
                 group_max_len = group_max_len.max(chunk.len());
-                for (dst, &src) in parity.iter_mut().zip(chunk.iter()) {
-                    *dst ^= src;
-                }
+                xor_slice_into(parity, chunk);
             }
             let p_hdr = VideoSliceHeader {
                 frame_id: frame.frame_id,
@@ -1091,9 +1132,7 @@ impl InFlightFrame {
                             continue;
                         }
                         if let Some(other) = self.data[idx].as_ref() {
-                            for (d, &s) in rec.iter_mut().zip(other.iter()) {
-                                *d ^= s;
-                            }
+                            xor_slice_into(&mut rec, other);
                         }
                     }
                 } else {
@@ -1104,9 +1143,7 @@ impl InFlightFrame {
                             continue;
                         }
                         if let Some(other) = slot.as_ref() {
-                            for (d, &s) in rec.iter_mut().zip(other.iter()) {
-                                *d ^= s;
-                            }
+                            xor_slice_into(&mut rec, other);
                         }
                     }
                 }
@@ -1247,7 +1284,9 @@ impl FrameReassembler {
     fn has_single_frame_gap(&self, ready_id: u32) -> bool {
         self.last_completed_frame.is_some_and(|prev| {
             prev.checked_add(2) == Some(ready_id)
-                && self.evicted_through.is_none_or(|ev| ev < prev.saturating_add(1))
+                && self
+                    .evicted_through
+                    .is_none_or(|ev| ev < prev.saturating_add(1))
         })
     }
 
@@ -2896,13 +2935,21 @@ mod tests {
             let hdr0 = VideoSliceHeader::decode(&slices[0]).unwrap();
             assert_eq!(usize::from(hdr0.data_slices), n, "n={n}");
             assert_eq!(hdr0.fec_slices, 4, "n={n} must produce K=4 parity slices");
-            assert_ne!(hdr0.flags & FLAG_FEC_STRIDED, 0, "n={n} must set FLAG_FEC_STRIDED");
+            assert_ne!(
+                hdr0.flags & FLAG_FEC_STRIDED,
+                0,
+                "n={n} must set FLAG_FEC_STRIDED"
+            );
             assert_eq!(slices.len(), n + 4, "n={n}");
 
             // Verify zero data reordering: first `n` emitted packets are sequential `0..n`.
             for (i, slice) in slices.iter().enumerate().take(n) {
                 let h = VideoSliceHeader::decode(slice).unwrap();
-                assert_eq!(usize::from(h.slice_idx), i, "n={n}: data must be sequential");
+                assert_eq!(
+                    usize::from(h.slice_idx),
+                    i,
+                    "n={n}: data must be sequential"
+                );
             }
             // Verify rotated parity order `(n % 4)..4` then `0..(n % 4)`.
             let rot = n % 4;
@@ -2973,9 +3020,8 @@ mod tests {
                         assert!(out.replace(decoded).is_none());
                     }
                 }
-                let recovered = out.unwrap_or_else(|| {
-                    panic!("small n={n}, burst_start={burst_start} failed")
-                });
+                let recovered =
+                    out.unwrap_or_else(|| panic!("small n={n}, burst_start={burst_start} failed"));
                 assert_eq!(recovered.hvcc_payload, frame.hvcc_payload);
             }
         }
@@ -3039,11 +3085,19 @@ mod tests {
         );
         // Frame 2 slices 0, 1, 2 arrive at t = 10_000 us (missing slice 3).
         for slice in &s2[..3] {
-            assert!(rx.push_datagram_bytes_at(slice.clone(), 10_000).unwrap().is_none());
+            assert!(
+                rx.push_datagram_bytes_at(slice.clone(), 10_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
         // All 4 slices of Frame 3 arrive at t = 11_000 us -> deferred inside 4 ms grace!
         for slice in &s3 {
-            assert!(rx.push_datagram_bytes_at(slice.clone(), 11_000).unwrap().is_none());
+            assert!(
+                rx.push_datagram_bytes_at(slice.clone(), 11_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
         assert!(!rx.needs_keyframe());
         assert_eq!(rx.stats().frames_dropped_incomplete, 0);
@@ -3079,10 +3133,18 @@ mod tests {
             1
         );
         for slice in &s2[..3] {
-            assert!(rx2.push_datagram_bytes_at(slice.clone(), 10_000).unwrap().is_none());
+            assert!(
+                rx2.push_datagram_bytes_at(slice.clone(), 10_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
         for slice in &s3 {
-            assert!(rx2.push_datagram_bytes_at(slice.clone(), 11_000).unwrap().is_none());
+            assert!(
+                rx2.push_datagram_bytes_at(slice.clone(), 11_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
         // At t = 13_999 us (< 10_000 + 4_000), still within grace.
         assert!(rx2.poll_ready_at(13_999).unwrap().is_none());
@@ -3110,10 +3172,22 @@ mod tests {
 
         // Case 3: Missing > 2 slices (e.g. 3 missing out of 4) evicts immediately without grace.
         let mut rx3 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx3.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-        assert!(rx3.push_datagram_bytes_at(s2[0].clone(), 10_000).unwrap().is_none());
+        assert!(
+            rx3.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rx3.push_datagram_bytes_at(s2[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
         for slice in &s3 {
-            assert!(rx3.push_datagram_bytes_at(slice.clone(), 11_000).unwrap().is_none());
+            assert!(
+                rx3.push_datagram_bytes_at(slice.clone(), 11_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
         assert!(rx3.needs_keyframe());
         assert_eq!(rx3.stats().frames_dropped_incomplete, 1);
@@ -3172,8 +3246,16 @@ mod tests {
 
         // Case 2: Frame 2 truly lost all slices -> grace expires cleanly at 4 ms -> WholeFrameLost.
         let mut rx2 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx2.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-        assert!(rx2.push_datagram_bytes_at(s3[0].clone(), 10_000).unwrap().is_none());
+        assert!(
+            rx2.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rx2.push_datagram_bytes_at(s3[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
         assert!(rx2.poll_ready_at(13_999).unwrap().is_none());
         assert!(!rx2.needs_keyframe());
         assert!(rx2.poll_ready_at(14_000).unwrap().is_none());
@@ -3194,19 +3276,43 @@ mod tests {
 
         // Case 3: Multi-frame gap (frame 4 after frame 1, missing 2 & 3) does NOT wait for grace.
         let mut rx3 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx3.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-        assert!(rx3.push_datagram_bytes_at(s4[0].clone(), 10_000).unwrap().is_none());
+        assert!(
+            rx3.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rx3.push_datagram_bytes_at(s4[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
         assert!(rx3.needs_keyframe());
         assert_eq!(rx3.stats().frames_lost_whole, 2);
 
         // Case 4: In-flight overflow during single-frame gap deferral finalizes `ready_id` cleanly
         // rather than mis-evicting complete `ready_id` as `IncompleteEvicted`.
         let mut rx4 = FrameReassembler::new(2).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx4.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-        assert!(rx4.push_datagram_bytes_at(s3[0].clone(), 10_000).unwrap().is_none());
-        assert!(rx4.push_datagram_bytes_at(s4[0].clone(), 10_500).unwrap().is_none());
+        assert!(
+            rx4.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rx4.push_datagram_bytes_at(s3[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx4.push_datagram_bytes_at(s4[0].clone(), 10_500)
+                .unwrap()
+                .is_none()
+        );
         let s5 = slice_encoded_frame(&sample_frame(5, 500, false), 1_200, cfg);
-        assert!(rx4.push_datagram_bytes_at(s5[0].clone(), 11_000).unwrap().is_none());
+        assert!(
+            rx4.push_datagram_bytes_at(s5[0].clone(), 11_000)
+                .unwrap()
+                .is_none()
+        );
         assert!(rx4.needs_keyframe());
         assert_eq!(rx4.stats().frames_dropped_incomplete, 0);
         assert_eq!(rx4.stats().frames_lost_whole, 1);
@@ -3224,7 +3330,11 @@ mod tests {
                 .frame_id,
             1
         );
-        assert!(rx5.push_datagram_bytes_at(s3[0].clone(), 10_000).unwrap().is_none());
+        assert!(
+            rx5.push_datagram_bytes_at(s3[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
         let idr = rx5
             .push_datagram_bytes_at(s4_idr[0].clone(), 11_000)
             .unwrap()
@@ -3268,10 +3378,20 @@ mod tests {
         // later (t = 18_330 us > 10_000 + 4_000!). Because frame 2 is awaiting deferred parity,
         // frame 3 must still wait up to 4 ms (until 22_330 us) for frame 2's deferred parity.
         let mut rx = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-        assert!(rx.push_datagram_bytes_at(s2[0].clone(), 10_000).unwrap().is_none());
         assert!(
-            rx.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none(),
+            rx.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rx.push_datagram_bytes_at(s2[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx.push_datagram_bytes_at(s3[0].clone(), 18_330)
+                .unwrap()
+                .is_none(),
             "frame 3 must defer for partial deferred-parity frame 2 across 8.33 ms frame interval"
         );
         assert_eq!(
@@ -3296,9 +3416,21 @@ mod tests {
 
         // Case 2: Ancient partial deferred-parity frame (>= 20 ms old) does NOT stall frame 3.
         let mut rx2 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx2.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-        assert!(rx2.push_datagram_bytes_at(s2[0].clone(), 10_000).unwrap().is_none());
-        assert!(rx2.push_datagram_bytes_at(s3[0].clone(), 30_000).unwrap().is_none());
+        assert!(
+            rx2.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rx2.push_datagram_bytes_at(s2[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx2.push_datagram_bytes_at(s3[0].clone(), 30_000)
+                .unwrap()
+                .is_none()
+        );
         assert!(rx2.needs_keyframe());
         assert_eq!(rx2.stats().frames_dropped_incomplete, 1);
 
@@ -3307,12 +3439,28 @@ mod tests {
         let s2_3 = slice_encoded_frame(&sample_frame(2, 2_800, false), 1_200, cfg);
         assert_eq!(s2_3.len(), 6, "3 data + 3 parity slices");
         let mut rx3 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx3.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-        assert!(rx3.push_datagram_bytes_at(s2_3[0].clone(), 10_000).unwrap().is_none());
-        assert!(rx3.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none());
+        assert!(
+            rx3.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rx3.push_datagram_bytes_at(s2_3[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx3.push_datagram_bytes_at(s3[0].clone(), 18_330)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(rx3.next_grace_deadline_us(), Some(22_330));
         // Parity for slice 1 arrives at 19_000 (still missing slice 2), then parity for slice 2 at 19_100.
-        assert!(rx3.push_datagram_bytes_at(s2_3[4].clone(), 19_000).unwrap().is_none());
+        assert!(
+            rx3.push_datagram_bytes_at(s2_3[4].clone(), 19_000)
+                .unwrap()
+                .is_none()
+        );
         let f2_3 = rx3
             .push_datagram_bytes_at(s2_3[5].clone(), 19_100)
             .unwrap()
@@ -3329,7 +3477,8 @@ mod tests {
         //     eviction when `missing > fec_slices` on Near-3G 1-parity frames).
         // (b) Missing 1 of 3 data slices must NOT receive the extended 20 ms deferred-parity age
         //     window when `now_us >= last_slice_rx_us + 4 ms`.
-        for (fec_group_size, min_parity_groups, expected_fec) in [(3usize, 1u8, 1usize), (2, 2, 2)] {
+        for (fec_group_size, min_parity_groups, expected_fec) in [(3usize, 1u8, 1usize), (2, 2, 2)]
+        {
             let inline_cfg = SliceConfig {
                 fec_group_size,
                 min_parity_groups,
@@ -3343,27 +3492,62 @@ mod tests {
             // (a) 1 of 3 data slices arrives at 10 ms (missing 2), frame 3 completes at 11 ms ->
             //     must defer until 14 ms (last_slice_rx_us + 4 ms), NOT evict immediately.
             let mut rx_a = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-            assert!(rx_a.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-            assert!(rx_a.push_datagram_bytes_at(s2_inline[0].clone(), 10_000).unwrap().is_none());
-            assert!(rx_a.push_datagram_bytes_at(s3[0].clone(), 11_000).unwrap().is_none());
+            assert!(
+                rx_a.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                rx_a.push_datagram_bytes_at(s2_inline[0].clone(), 10_000)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                rx_a.push_datagram_bytes_at(s3[0].clone(), 11_000)
+                    .unwrap()
+                    .is_none()
+            );
             assert!(
                 !rx_a.needs_keyframe(),
                 "3-slice inline-parity frame (fec={expected_fec}) missing 2 data slices must stay in normal 4 ms grace"
             );
             assert_eq!(rx_a.next_grace_deadline_us(), Some(14_000));
             // Remaining 2 data slices arrive inside 4 ms -> rescues frame 2 + drains frame 3.
-            assert!(rx_a.push_datagram_bytes_at(s2_inline[1].clone(), 12_000).unwrap().is_none());
-            let f2_a = rx_a.push_datagram_bytes_at(s2_inline[2].clone(), 12_500).unwrap().expect("frame 2 completes");
+            assert!(
+                rx_a.push_datagram_bytes_at(s2_inline[1].clone(), 12_000)
+                    .unwrap()
+                    .is_none()
+            );
+            let f2_a = rx_a
+                .push_datagram_bytes_at(s2_inline[2].clone(), 12_500)
+                .unwrap()
+                .expect("frame 2 completes");
             assert_eq!(f2_a.frame_id, 2);
             assert_eq!(rx_a.poll_ready_at(12_500).unwrap().unwrap().frame_id, 3);
 
             // (b) 2 of 3 data slices arrive at 10 ms (missing 1), frame 3 completes at 18.33 ms ->
             //     must evict immediately (normal 4 ms age expired), NOT get extended deferred grace.
             let mut rx_b = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-            assert!(rx_b.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-            assert!(rx_b.push_datagram_bytes_at(s2_inline[0].clone(), 10_000).unwrap().is_none());
-            assert!(rx_b.push_datagram_bytes_at(s2_inline[1].clone(), 10_000).unwrap().is_none());
-            assert!(rx_b.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none());
+            assert!(
+                rx_b.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                rx_b.push_datagram_bytes_at(s2_inline[0].clone(), 10_000)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                rx_b.push_datagram_bytes_at(s2_inline[1].clone(), 10_000)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                rx_b.push_datagram_bytes_at(s3[0].clone(), 18_330)
+                    .unwrap()
+                    .is_none()
+            );
             assert!(
                 rx_b.needs_keyframe(),
                 "3-slice inline-parity frame (fec={expected_fec}) must not receive extended deferred grace"
@@ -3379,14 +3563,31 @@ mod tests {
         // slice 1 arrives inside frame 3's 4 ms grace. A subsequent duplicate stage-2 parity slice
         // for the already-completed frame 2 must be ignored without inflating duplicate counters.
         let mut rx5 = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx5.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-        assert!(rx5.push_datagram_bytes_at(s2[0].clone(), 10_000).unwrap().is_none());
-        assert!(rx5.push_datagram_bytes_at(s2[2].clone(), 14_000).unwrap().is_none());
         assert!(
-            rx5.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none(),
+            rx5.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rx5.push_datagram_bytes_at(s2[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx5.push_datagram_bytes_at(s2[2].clone(), 14_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx5.push_datagram_bytes_at(s3[0].clone(), 18_330)
+                .unwrap()
+                .is_none(),
             "frame 3 must defer for 2-slice frame still missing 1 of 2 deferred parity slices"
         );
-        assert_eq!(rx5.next_grace_deadline_us(), Some(18_330 + DEFAULT_REORDER_GRACE_US));
+        assert_eq!(
+            rx5.next_grace_deadline_us(),
+            Some(18_330 + DEFAULT_REORDER_GRACE_US)
+        );
         let f2_5 = rx5
             .push_datagram_bytes_at(s2[3].clone(), 19_000)
             .unwrap()
@@ -3396,7 +3597,11 @@ mod tests {
         assert_eq!(rx5.poll_ready_at(19_000).unwrap().unwrap().frame_id, 3);
         let dup_before = rx5.stats().duplicate_slices;
         let rx_before = rx5.stats().slices_received;
-        assert!(rx5.push_datagram_bytes_at(s2[2].clone(), 19_500).unwrap().is_none());
+        assert!(
+            rx5.push_datagram_bytes_at(s2[2].clone(), 19_500)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(rx5.stats().duplicate_slices, dup_before);
         assert_eq!(rx5.stats().slices_received, rx_before);
         assert!(!rx5.needs_keyframe());
@@ -3422,13 +3627,36 @@ mod tests {
         //     completes at 18.33 ms -> stays in extended grace and recovers when deferred parity
         //     slices 1..4 arrive at 19 ms.
         let mut rx6a = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx6a.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-        assert!(rx6a.push_datagram_bytes_at(s2_4[0].clone(), 10_000).unwrap().is_none());
-        assert!(rx6a.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none());
+        assert!(
+            rx6a.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rx6a.push_datagram_bytes_at(s2_4[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx6a.push_datagram_bytes_at(s3[0].clone(), 18_330)
+                .unwrap()
+                .is_none()
+        );
         assert!(!rx6a.needs_keyframe());
-        assert_eq!(rx6a.next_grace_deadline_us(), Some(18_330 + DEFAULT_REORDER_GRACE_US));
-        assert!(rx6a.push_datagram_bytes_at(s2_4[5].clone(), 19_000).unwrap().is_none());
-        assert!(rx6a.push_datagram_bytes_at(s2_4[6].clone(), 19_000).unwrap().is_none());
+        assert_eq!(
+            rx6a.next_grace_deadline_us(),
+            Some(18_330 + DEFAULT_REORDER_GRACE_US)
+        );
+        assert!(
+            rx6a.push_datagram_bytes_at(s2_4[5].clone(), 19_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx6a.push_datagram_bytes_at(s2_4[6].clone(), 19_000)
+                .unwrap()
+                .is_none()
+        );
         let f2_6a = rx6a
             .push_datagram_bytes_at(s2_4[7].clone(), 19_000)
             .unwrap()
@@ -3441,36 +3669,80 @@ mod tests {
         // (b) All 4 data slices wiped out at t = 10 ms; all 4 deferred parity slices arrive at
         //     t = 14 ms -> reconstructs the complete 4-slice frame with zero IDR stall.
         let mut rx6b = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx6b.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-        assert!(rx6b.push_datagram_bytes_at(s2_4[4].clone(), 14_000).unwrap().is_none());
-        assert!(rx6b.push_datagram_bytes_at(s2_4[5].clone(), 14_000).unwrap().is_none());
-        assert!(rx6b.push_datagram_bytes_at(s2_4[6].clone(), 14_000).unwrap().is_none());
+        assert!(
+            rx6b.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rx6b.push_datagram_bytes_at(s2_4[4].clone(), 14_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx6b.push_datagram_bytes_at(s2_4[5].clone(), 14_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx6b.push_datagram_bytes_at(s2_4[6].clone(), 14_000)
+                .unwrap()
+                .is_none()
+        );
         let f2_6b = rx6b
             .push_datagram_bytes_at(s2_4[7].clone(), 14_000)
             .unwrap()
             .expect("all 4 deferred parity slices must reconstruct a wiped 4-slice data burst");
         assert_eq!(f2_6b.frame_id, 2);
         assert!(f2_6b.fec_recovered);
-        assert_eq!(rx6b.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().unwrap().frame_id, 3);
+        assert_eq!(
+            rx6b.push_datagram_bytes_at(s3[0].clone(), 18_330)
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            3
+        );
         assert!(!rx6b.needs_keyframe());
 
         // (c) 4-slice inline parity on Near-3G (4+1) and 4G (4+2) must NOT get extended deferred
         //     grace after 4 ms.
-        for (fec_group_size, min_parity_groups, expected_fec) in [(4usize, 1u8, 1usize), (2, 2, 2)] {
+        for (fec_group_size, min_parity_groups, expected_fec) in [(4usize, 1u8, 1usize), (2, 2, 2)]
+        {
             let inline4_cfg = SliceConfig {
                 fec_group_size,
                 min_parity_groups,
                 interleave: false,
                 strided_fec: true,
             };
-            let s2_4_inline = slice_encoded_frame(&sample_frame(2, 4_000, false), 1_200, inline4_cfg);
+            let s2_4_inline =
+                slice_encoded_frame(&sample_frame(2, 4_000, false), 1_200, inline4_cfg);
             assert_eq!(s2_4_inline.len(), 4 + expected_fec);
             let mut rx6c = FrameReassembler::new(6).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-            assert!(rx6c.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
-            assert!(rx6c.push_datagram_bytes_at(s2_4_inline[0].clone(), 10_000).unwrap().is_none());
-            assert!(rx6c.push_datagram_bytes_at(s2_4_inline[1].clone(), 10_000).unwrap().is_none());
-            assert!(rx6c.push_datagram_bytes_at(s2_4_inline[2].clone(), 10_000).unwrap().is_none());
-            assert!(rx6c.push_datagram_bytes_at(s3[0].clone(), 18_330).unwrap().is_none());
+            assert!(
+                rx6c.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                rx6c.push_datagram_bytes_at(s2_4_inline[0].clone(), 10_000)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                rx6c.push_datagram_bytes_at(s2_4_inline[1].clone(), 10_000)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                rx6c.push_datagram_bytes_at(s2_4_inline[2].clone(), 10_000)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                rx6c.push_datagram_bytes_at(s3[0].clone(), 18_330)
+                    .unwrap()
+                    .is_none()
+            );
             assert!(
                 rx6c.needs_keyframe(),
                 "4-slice inline-parity frame (fec={expected_fec}) must not receive extended deferred grace"
@@ -3507,16 +3779,28 @@ mod tests {
         // must NOT evict an in-flight recovery keyframe (frame 3) missing 3 data slices whose
         // trailing parity slices arrive 15 ms later (within the 20 ms keyframe grace).
         let mut rx1 = FrameReassembler::new(10).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert_eq!(rx1.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().unwrap().frame_id, 1);
+        assert_eq!(
+            rx1.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            1
+        );
         rx1.mark_decode_error();
         assert!(rx1.needs_keyframe());
         // Deliver 5 of 8 data slices of recovery keyframe 3 (missing 3 data + 4 parity).
         for slice in &s3_kf[..5] {
-            assert!(rx1.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+            assert!(
+                rx1.push_datagram_bytes_at(slice.clone(), 18_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
         // Dependent P-frame 4 arrives completely at t = 20 ms.
         assert!(
-            rx1.push_datagram_bytes_at(s4_p[0].clone(), 20_000).unwrap().is_none(),
+            rx1.push_datagram_bytes_at(s4_p[0].clone(), 20_000)
+                .unwrap()
+                .is_none(),
             "dependent P-frame must defer for an in-flight recovery keyframe instead of evicting it"
         );
         let expected_kf_dl = 18_000 + DEFAULT_REORDER_GRACE_US * 5;
@@ -3552,12 +3836,24 @@ mod tests {
 
         // Case 2: A genuinely dead recovery keyframe still evicts once its 20 ms grace expires.
         let mut rx2 = FrameReassembler::new(10).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx2.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(
+            rx2.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
         rx2.mark_decode_error();
         for slice in &s3_kf[..5] {
-            assert!(rx2.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+            assert!(
+                rx2.push_datagram_bytes_at(slice.clone(), 18_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
-        assert!(rx2.push_datagram_bytes_at(s4_p[0].clone(), 20_000).unwrap().is_none());
+        assert!(
+            rx2.push_datagram_bytes_at(s4_p[0].clone(), 20_000)
+                .unwrap()
+                .is_none()
+        );
         assert!(rx2.poll_ready_at(expected_kf_dl - 1).unwrap().is_none());
         assert!(rx2.poll_ready_at(expected_kf_dl).unwrap().is_none());
         assert!(rx2.needs_keyframe());
@@ -3584,14 +3880,28 @@ mod tests {
         // Case 3: A dead pre-keyframe P-frame (frame 2) sitting before an in-flight recovery
         // keyframe (frame 3) must not cause frame 4 to evict frame 3 early.
         let mut rx3 = FrameReassembler::new(10).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx3.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(
+            rx3.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
         // Frame 2 receives only 1 of 8 data slices (unrecoverable).
-        assert!(rx3.push_datagram_bytes_at(s2_dead[0].clone(), 10_000).unwrap().is_none());
+        assert!(
+            rx3.push_datagram_bytes_at(s2_dead[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
         for slice in &s3_kf[..5] {
-            assert!(rx3.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+            assert!(
+                rx3.push_datagram_bytes_at(slice.clone(), 18_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
         assert!(
-            rx3.push_datagram_bytes_at(s4_p[0].clone(), 20_000).unwrap().is_none(),
+            rx3.push_datagram_bytes_at(s4_p[0].clone(), 20_000)
+                .unwrap()
+                .is_none(),
             "dead pre-keyframe P-frame 2 must not block grace for recovery keyframe 3"
         );
         assert_eq!(rx3.next_grace_deadline_us(), Some(expected_kf_dl));
@@ -3618,15 +3928,28 @@ mod tests {
 
         // (a) Missing 4 data slices (<= fec_slices = 6) -> 4 ms grace -> rescued by parity.
         let mut rx4a = FrameReassembler::new(10).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx4a.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(
+            rx4a.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
         for slice in &s2_large[..(data_n - 4)] {
-            assert!(rx4a.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+            assert!(
+                rx4a.push_datagram_bytes_at(slice.clone(), 18_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
         assert!(
-            rx4a.push_datagram_bytes_at(s3_next[0].clone(), 20_000).unwrap().is_none(),
+            rx4a.push_datagram_bytes_at(s3_next[0].clone(), 20_000)
+                .unwrap()
+                .is_none(),
             "P-frame missing 4 <= 6 parity slices must wait in 4 ms reorder grace"
         );
-        assert_eq!(rx4a.next_grace_deadline_us(), Some(18_000 + DEFAULT_REORDER_GRACE_US));
+        assert_eq!(
+            rx4a.next_grace_deadline_us(),
+            Some(18_000 + DEFAULT_REORDER_GRACE_US)
+        );
         let mut got_p2 = None;
         for slice in &s2_large[data_n..] {
             if let Some(f) = rx4a.push_datagram_bytes_at(slice.clone(), 21_500).unwrap() {
@@ -3642,11 +3965,23 @@ mod tests {
 
         // (b) Missing 7 data slices (> fec_slices = 6) -> evicts immediately with zero grace.
         let mut rx4b = FrameReassembler::new(10).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert!(rx4b.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().is_some());
+        assert!(
+            rx4b.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_some()
+        );
         for slice in &s2_large[..(data_n - 7)] {
-            assert!(rx4b.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+            assert!(
+                rx4b.push_datagram_bytes_at(slice.clone(), 18_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
-        assert!(rx4b.push_datagram_bytes_at(s3_next[0].clone(), 20_000).unwrap().is_none());
+        assert!(
+            rx4b.push_datagram_bytes_at(s3_next[0].clone(), 20_000)
+                .unwrap()
+                .is_none()
+        );
         assert!(rx4b.needs_keyframe());
         assert_eq!(rx4b.stats().frames_dropped_incomplete, 1);
 
@@ -3656,14 +3991,36 @@ mod tests {
         let s4_p = slice_encoded_frame(&sample_frame(4, 500, false), 1_200, strided_cfg);
         let s5_p = slice_encoded_frame(&sample_frame(5, 500, false), 1_200, strided_cfg);
         let mut rx5 = FrameReassembler::new(3).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
-        assert_eq!(rx5.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap().unwrap().frame_id, 1);
-        assert!(rx5.push_datagram_bytes_at(s2_dead[0].clone(), 10_000).unwrap().is_none());
+        assert_eq!(
+            rx5.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            1
+        );
+        assert!(
+            rx5.push_datagram_bytes_at(s2_dead[0].clone(), 10_000)
+                .unwrap()
+                .is_none()
+        );
         for slice in &s3_kf[..5] {
-            assert!(rx5.push_datagram_bytes_at(slice.clone(), 15_000).unwrap().is_none());
+            assert!(
+                rx5.push_datagram_bytes_at(slice.clone(), 15_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
-        assert!(rx5.push_datagram_bytes_at(s4_p[0].clone(), 16_000).unwrap().is_none());
+        assert!(
+            rx5.push_datagram_bytes_at(s4_p[0].clone(), 16_000)
+                .unwrap()
+                .is_none()
+        );
         // Pushing frame 5 pushes `in_flight` to 4 > max_in_flight(3) -> evicts frame 2 once.
-        assert!(rx5.push_datagram_bytes_at(s5_p[0].clone(), 17_000).unwrap().is_none());
+        assert!(
+            rx5.push_datagram_bytes_at(s5_p[0].clone(), 17_000)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(rx5.stats().frames_dropped_incomplete, 1);
         assert_eq!(
             rx5.drain_drops(),
@@ -3675,7 +4032,11 @@ mod tests {
         // Repeated late slices of evicted frame 2 must be ignored without recreating frame 2 or
         // incrementing `frames_dropped_incomplete` again.
         for slice in &s2_dead[1..4] {
-            assert!(rx5.push_datagram_bytes_at(slice.clone(), 18_000).unwrap().is_none());
+            assert!(
+                rx5.push_datagram_bytes_at(slice.clone(), 18_000)
+                    .unwrap()
+                    .is_none()
+            );
         }
         assert_eq!(rx5.stats().frames_dropped_incomplete, 1);
         assert!(rx5.drain_drops().is_empty());

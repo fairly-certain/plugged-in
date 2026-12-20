@@ -63,7 +63,7 @@ fn bbr3_config(path: PathKind) -> Bbr3Config {
     let mut config = Bbr3Config::default();
     config.initial_window(match path {
         PathKind::DirectLan => 128 * 1024,
-        PathKind::Tailscale => 64 * 1024,
+        PathKind::Tailscale => 240 * 1024,
     });
     config
 }
@@ -71,8 +71,8 @@ fn bbr3_config(path: PathKind) -> Bbr3Config {
 /// Build the role-specific `iroh` [`QuicTransportConfig`] preserving Invariant #1:
 /// - `Bbr3Config` congestion control (never bare Cubic)
 /// - `SessionRole::Input` (`VO`): `1 MiB` datagram send buffer, 2 ms immediate ACK, 1s/4s liveness
-/// - `SessionRole::Media` (`VI`): `48 KiB` datagram send buffer, relaxed reorder (`24` / `1.75`),
-///   batched ACK (`8` / `10 ms`), 5s/15s liveness
+/// - `SessionRole::Media` (`VI`): `128 KiB` LAN / `256 KiB` Tailscale datagram send buffer,
+///   relaxed reorder (`24` / `1.75`), batched ACK (`8` / `10 ms`), 5s/15s liveness
 /// - `PathKind::DirectLan`: DPLPMTUD up to `1452` bytes; `PathKind::Tailscale`: `1200` capped
 pub(crate) fn build_iroh_transport_config(
     path: PathKind,
@@ -111,7 +111,7 @@ pub(crate) fn build_iroh_transport_config(
             ack.reordering_threshold(VarInt::from_u32(0));
             let media_send_buf = match path {
                 PathKind::DirectLan => 128 * 1024,
-                PathKind::Tailscale => 48 * 1024,
+                PathKind::Tailscale => 256 * 1024,
             };
             builder
                 .datagram_send_buffer_size(media_send_buf)
@@ -172,7 +172,7 @@ mod tests {
 
         for (path, expected) in [
             (PathKind::DirectLan, 128 * 1024),
-            (PathKind::Tailscale, 64 * 1024),
+            (PathKind::Tailscale, 240 * 1024),
         ] {
             let _transport = build_iroh_transport_config(path, SessionRole::Media);
             let controller = Arc::new(bbr3_config(path)).build(std::time::Instant::now(), 1200);

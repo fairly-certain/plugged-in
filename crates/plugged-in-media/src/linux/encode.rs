@@ -281,8 +281,8 @@ impl RawQueue {
                 // If this is an early image, allow a fresh 59.94/119.88 Hz
                 // tick to supersede it. On-time images pass immediately.
                 if now < cap {
-                    deadline =
-                        deadline.max(cap.saturating_add(pre_encode_pacing_slack_ns(interval) / 1_000));
+                    deadline = deadline
+                        .max(cap.saturating_add(pre_encode_pacing_slack_ns(interval) / 1_000));
                 }
             }
             // Under active pacing/pressure, a fresher buffer already queued supersedes this
@@ -808,7 +808,7 @@ impl LinuxVaapiHevcEncoder {
                     "appsrc name=src is-live=true format=time do-timestamp=false \
                      caps=video/x-raw,format=NV12,width={},height={},framerate={}/1,colorimetry={} \
                      ! vapostproc qos=false \
-                     ! video/x-raw,format=NV12,colorimetry=bt709 \
+                     ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709 \
                      ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate={} cpb-size={} key-int-max={} ref-frames=1 aud=true \
                      ! h265parse config-interval=-1 \
                      ! video/x-h265,stream-format=byte-stream,alignment=au \
@@ -1703,8 +1703,14 @@ mod tests {
         assert_eq!(q.lock().replaced, 0);
         let m1 = state.take_for_pts(101).expect("meta for buffer 101");
         let m2 = state.take_for_pts(102).expect("meta for buffer 102");
-        assert_eq!((m1.capture_seq, m1.source_pts_us, m1.last_injected_input_seq), (1, 1_000_000, 10));
-        assert_eq!((m2.capture_seq, m2.source_pts_us, m2.last_injected_input_seq), (2, 1_008_333, 11));
+        assert_eq!(
+            (m1.capture_seq, m1.source_pts_us, m1.last_injected_input_seq),
+            (1, 1_000_000, 10)
+        );
+        assert_eq!(
+            (m2.capture_seq, m2.source_pts_us, m2.last_injected_input_seq),
+            (2, 1_008_333, 11)
+        );
 
         // When GStreamer's leaky queue actually drops 103 before 104 is popped, account for it once.
         q.offer(image(103));
@@ -1745,7 +1751,11 @@ mod tests {
             .take_for_pts(26_666_667)
             .expect("final update metadata preserved");
         assert_eq!(
-            (meta.capture_seq, meta.source_pts_us, meta.last_injected_input_seq),
+            (
+                meta.capture_seq,
+                meta.source_pts_us,
+                meta.last_injected_input_seq
+            ),
             (1, 1_016_667, 42)
         );
 
@@ -2524,11 +2534,11 @@ mod tests {
     fn pipewire_negotiation_caps_preserves_dmabuf_and_parses_in_gstreamer() {
         // Virtual monitors derive CRTC refresh from `max-framerate`: never emit `max-framerate=0/1`.
         assert_eq!(pipewire_negotiation_caps(60, true), None);
-        let virtual_120 = pipewire_negotiation_caps(120, true).expect("120 fps virtual PipeWire caps");
+        let virtual_120 =
+            pipewire_negotiation_caps(120, true).expect("120 fps virtual PipeWire caps");
         assert!(
-            virtual_120.starts_with(
-                "video/x-raw(memory:DMABuf),framerate=0/1,max-framerate=120/1;"
-            ),
+            virtual_120
+                .starts_with("video/x-raw(memory:DMABuf),framerate=0/1,max-framerate=120/1;"),
             "virtual 120 fps caps must prefer explicit DMABuf max-framerate=120/1: {virtual_120}"
         );
         assert!(
@@ -2539,7 +2549,8 @@ mod tests {
 
         // Physical monitors prefer variable-rate `max-framerate=0/1` on DMABuf (Mutter >= 50.5
         // MR !5278) with a DMABuf fallback for older Mutter 50.1 where maxFramerate starts at 1/1.
-        let monitor_60 = pipewire_negotiation_caps(60, false).expect("60 fps monitor PipeWire caps");
+        let monitor_60 =
+            pipewire_negotiation_caps(60, false).expect("60 fps monitor PipeWire caps");
         assert!(monitor_60.starts_with(
             "video/x-raw(memory:DMABuf),framerate=0/1,max-framerate=0/1;video/x-raw(memory:DMABuf);"
         ));
