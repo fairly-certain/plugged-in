@@ -3889,34 +3889,42 @@ async fn run_pinned_viewer(
                                 () = cancel_tx.closed() => {}
                             }
                         });
-                        let offer_res = crate::pifs_service::send_file_offer(
+                        let offer_res = crate::pifs_service::send_file_offer_with_mount_ack(
                             &quinn_ctrl,
                             &catalog,
                             policy,
                             crate::pifs_service::PIFS_DEFAULT_OFFER_TIMEOUT,
+                            crate::pifs_service::PIFS_DEFAULT_MOUNT_ACK_TIMEOUT,
                             Some(cancel_rx),
                         )
                         .await;
                         // Release the 4-slot transfer concurrency permit immediately once
-                        // negotiation finishes (eager completion, failure, OR transition to
-                        // `LazyMountActive`).
+                        // negotiation + bounded mount ack (or eager fallback) finishes.
                         drop(permit);
                         let outcome = match offer_res {
-                            Ok(crate::pifs_service::ClientPifsResult::EagerCompleted {
-                                transfer_id,
-                                total_entries,
-                                total_bytes,
-                            }) => crate::pifs_service::ViewerFileDropOutcome::EagerCompleted {
+                            Ok((
+                                crate::pifs_service::ClientPifsResult::EagerCompleted {
+                                    transfer_id,
+                                    total_entries,
+                                    total_bytes,
+                                },
+                                _,
+                                _,
+                            )) => crate::pifs_service::ViewerFileDropOutcome::EagerCompleted {
                                 transfer_id,
                                 total_entries,
                                 total_bytes,
                             },
-                            Ok(crate::pifs_service::ClientPifsResult::LazyMountActive {
-                                transfer_id,
-                                total_entries,
-                                total_bytes,
-                                handle,
-                            }) => {
+                            Ok((
+                                crate::pifs_service::ClientPifsResult::LazyMountActive {
+                                    transfer_id,
+                                    total_entries,
+                                    total_bytes,
+                                    handle,
+                                },
+                                mount_confirmed,
+                                mount_label,
+                            )) => {
                                 let closed_rx = handle.subscribe_closed();
                                 let mut watch_rx = closed_rx.clone();
                                 {
@@ -3956,6 +3964,8 @@ async fn run_pinned_viewer(
                                     transfer_id,
                                     total_entries,
                                     total_bytes,
+                                    mount_confirmed,
+                                    mount_label,
                                     handle,
                                 }
                             }

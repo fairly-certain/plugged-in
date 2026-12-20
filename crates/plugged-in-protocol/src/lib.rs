@@ -35,11 +35,12 @@ pub use file_transfer::{
     FileOffer, FileReject, FileRejectReason, FsError, FsErrorCode, FsReadDirReq, FsReadDirResp,
     FsReadRangeReq, FsReadRangeResp, FsStatReq, FsStatResp, PIFS_BLAKE3_HEX_LEN, PIFS_HEADER_LEN,
     PIFS_LENGTH_PREFIX_LEN, PIFS_MAX_CHUNK_BYTES, PIFS_MAX_ENTRIES_PER_OFFER, PIFS_MAX_FRAME_BYTES,
-    PIFS_MAX_MIME_BYTES, PIFS_MAX_NAME_BYTES, PIFS_MAX_PATH_BYTES, PIFS_MAX_READDIR_ENTRIES,
-    PIFS_MAX_REASON_BYTES, PIFS_STREAM_MAGIC, PIFS_VERSION, PifsCodecError, PifsMessage,
-    TransferMode, decode_pifs_frame, decode_pifs_payload, decode_pifs_stream_header,
-    encode_pifs_frame, encode_pifs_stream_header, evaluate_file_transfer_policy,
-    is_valid_blake3_hex, validate_safe_basename, validate_safe_rel_path,
+    PIFS_MAX_MIME_BYTES, PIFS_MAX_MOUNT_FAIL_REASON_BYTES, PIFS_MAX_MOUNT_LABEL_BYTES,
+    PIFS_MAX_NAME_BYTES, PIFS_MAX_PATH_BYTES, PIFS_MAX_READDIR_ENTRIES, PIFS_MAX_REASON_BYTES,
+    PIFS_STREAM_MAGIC, PIFS_VERSION, PifsCodecError, PifsMessage, TransferMode, decode_pifs_frame,
+    decode_pifs_payload, decode_pifs_stream_header, encode_pifs_frame, encode_pifs_stream_header,
+    evaluate_file_transfer_policy, is_valid_blake3_hex, is_valid_mount_label,
+    validate_safe_basename, validate_safe_rel_path,
 };
 pub use identity::{
     ML_DSA_65_ALGORITHM, PEER_TRUST_RECORD_SCHEMA_VERSION, PeerTrustRecord, PeerTrustStore,

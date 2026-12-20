@@ -29,8 +29,10 @@ use plugged_in_protocol::{
     DropOrigin, DropTargetHint, FileAccept, FileCancel, FileChunk, FileComplete, FileEntryMeta,
     FileOffer, FileReject, FileRejectReason, FsError, FsErrorCode, FsReadDirReq, FsReadDirResp,
     FsReadRangeReq, FsReadRangeResp, FsStatReq, FsStatResp, PIFS_MAX_CHUNK_BYTES,
-    PIFS_MAX_ENTRIES_PER_OFFER, PIFS_MAX_NAME_BYTES, PIFS_MAX_READDIR_ENTRIES, PifsMessage,
-    TransferMode, evaluate_file_transfer_policy, validate_safe_basename, validate_safe_rel_path,
+    PIFS_MAX_ENTRIES_PER_OFFER, PIFS_MAX_MOUNT_FAIL_REASON_BYTES, PIFS_MAX_MOUNT_LABEL_BYTES,
+    PIFS_MAX_NAME_BYTES, PIFS_MAX_READDIR_ENTRIES, PifsMessage, TransferMode,
+    evaluate_file_transfer_policy, is_valid_mount_label, validate_safe_basename,
+    validate_safe_rel_path,
 };
 use plugged_in_transport::{PeerSession, PifsChannel, PifsReceiver, PifsSender, TransportError};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -56,6 +58,14 @@ pub const PIFS_DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default timeout for waiting for `FileAccept` / `FileReject` after sending `FileOffer`.
 pub const PIFS_DEFAULT_OFFER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default bounded wait for the host's post-mount `FileMountReady` / `FileMountFailed` ack
+/// after `FileAccept(LazyMount)`. N-1 hosts that never send the ack gracefully fall back to
+/// `mount_confirmed: false` once this deadline elapses.
+pub const PIFS_DEFAULT_MOUNT_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default display label sent in `PifsMessage::FileMountReady` after a kernel lazy mount succeeds.
+const DEFAULT_MOUNT_LABEL: &str = "Plugged-In Share";
 
 /// Maximum number of collision disambiguation attempts (`stem (2).ext`, ...) during eager
 /// non-clobbering finalisation.
@@ -302,6 +312,20 @@ impl PifsOfferCatalog {
             max_quota_bytes,
             true,
         )
+    }
+
+    /// Clone this catalog for an automatic Rung 1 eager fallback retry with a fresh
+    /// `transfer_id` and `lazy_supported = false` (without re-scanning disk).
+    #[must_use]
+    pub fn for_eager_fallback(&self) -> Self {
+        let mut cloned = self.clone();
+        let mut id = next_transfer_id();
+        if id == self.offer.transfer_id {
+            id = (self.offer.transfer_id ^ (1u64 << 47)).max(1);
+        }
+        cloned.offer.transfer_id = id;
+        cloned.offer.lazy_supported = false;
+        cloned
     }
 
     /// Scan `paths` into a validated [`FileOffer`] with explicit offer metadata.
@@ -578,18 +602,34 @@ pub fn top_level_staged_paths(staged: &StagedFileDrop) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Live host-side kernel mount acknowledgement state for a Rung 2 lazy offer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LazyMountState {
+    /// Host sent `FileAccept(LazyMount)` but has not yet confirmed the kernel mount.
+    PendingMount,
+    /// Host confirmed the kernel FUSE3/NFSv3 mount succeeded.
+    Mounted { mount_label: String },
+    /// Host reported mount failure (or closed/cancelled before confirming mount).
+    MountFailed {
+        reason: String,
+        fallback_eager: bool,
+    },
+}
+
 /// Live handle to an active Rung 2 lazy offer being served on a background task.
 pub struct LazyOfferHandle {
     transfer_id: u64,
     revoke_tx: watch::Sender<bool>,
     closed_rx: oneshot::Receiver<LazyOfferClosure>,
     closed_watch: watch::Receiver<bool>,
+    mount_state_rx: watch::Receiver<LazyMountState>,
 }
 
 impl fmt::Debug for LazyOfferHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LazyOfferHandle")
             .field("transfer_id", &self.transfer_id)
+            .field("mount_state", &*self.mount_state_rx.borrow())
             .finish_non_exhaustive()
     }
 }
@@ -598,6 +638,30 @@ impl LazyOfferHandle {
     #[must_use]
     pub const fn transfer_id(&self) -> u64 {
         self.transfer_id
+    }
+
+    /// Return the current host-reported kernel mount acknowledgement state.
+    #[must_use]
+    pub fn mount_state(&self) -> LazyMountState {
+        self.mount_state_rx.borrow().clone()
+    }
+
+    /// Wait until the host sends `FileMountReady` or `FileMountFailed`, or until the
+    /// background lazy server exits before confirming mount (never hangs).
+    pub async fn wait_mount_ready(&self) -> LazyMountState {
+        let mut rx = self.mount_state_rx.clone();
+        loop {
+            let state = rx.borrow_and_update().clone();
+            if !matches!(state, LazyMountState::PendingMount) {
+                return state;
+            }
+            if rx.changed().await.is_err() {
+                return LazyMountState::MountFailed {
+                    reason: "lazy server task terminated before mount confirmation".into(),
+                    fallback_eager: false,
+                };
+            }
+        }
     }
 
     /// Return `true` once the background lazy server task has exited.
@@ -685,6 +749,11 @@ pub enum ViewerFileDropOutcome {
         transfer_id: u64,
         total_entries: usize,
         total_bytes: u64,
+        /// `true` once the host sent `FileMountReady` confirming kernel mount success.
+        /// `false` if an N-1 host did not emit the acknowledgement within the bounded wait.
+        mount_confirmed: bool,
+        /// Host-provided display label from `FileMountReady` when `mount_confirmed == true`.
+        mount_label: Option<String>,
         handle: LazyOfferHandle,
     },
     /// Rejected by viewer or host policy (`ViewOnly`, `HardNoRelay`, `QuotaExceeded`, etc.).
@@ -1162,6 +1231,7 @@ impl HostPifsManager {
                     "[plugged-in-session] PIFS lazy mount {transfer_id} failed creating mount root {}: {err}",
                     self.config.mount_root.display()
                 );
+                remote_fs.notify_mount_failed(format!("failed creating mount root: {err}"), true);
                 remote_fs.revoke();
                 return;
             }
@@ -1172,6 +1242,7 @@ impl HostPifsManager {
                 "[plugged-in-session] PIFS lazy mount {transfer_id} failed creating mount dir {}: {err}",
                 mount_dir.display()
             );
+            remote_fs.notify_mount_failed(format!("failed creating mount dir: {err}"), true);
             remote_fs.revoke();
             return;
         }
@@ -1184,6 +1255,7 @@ impl HostPifsManager {
                     "[plugged-in-session] PIFS lazy mount {transfer_id} failed at {}: {err}",
                     mount_dir.display()
                 );
+                remote_fs.notify_mount_failed(err, true);
                 remote_fs.revoke();
                 let _ = fs::remove_dir(&mount_dir);
                 return;
@@ -1245,6 +1317,9 @@ impl HostPifsManager {
                 }
             }
         } else {
+            // Post-mount acknowledgement: emit FileMountReady ONLY after the kernel mount
+            // succeeded and was registered with this active session.
+            remote_fs.notify_mount_ready(DEFAULT_MOUNT_LABEL.to_owned());
             if let Some(handle) = rt_handle {
                 let watch_fs = Arc::clone(&remote_fs);
                 let watch_mgr = weak_mgr;
@@ -1605,13 +1680,38 @@ fn verify_regular_no_symlink(path: &Path) -> Result<fs::Metadata, PifsError> {
     Ok(meta)
 }
 
-fn sanitize_cancel_reason(reason: &str) -> String {
-    let cleaned: String = reason.chars().filter(|c| !c.is_control()).collect();
-    if cleaned.len() <= 256 {
-        cleaned
-    } else {
-        cleaned.chars().take(256).collect()
+fn sanitize_utf8_reason(reason: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in reason.chars().filter(|c| !c.is_control()) {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
     }
+    out
+}
+
+fn sanitize_mount_label(label: &str) -> String {
+    let mut out = String::new();
+    for ch in label
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+    {
+        if out.len() + ch.len_utf8() > PIFS_MAX_MOUNT_LABEL_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    if is_valid_mount_label(&out) {
+        out
+    } else {
+        DEFAULT_MOUNT_LABEL.to_owned()
+    }
+}
+
+fn sanitize_cancel_reason(reason: &str) -> String {
+    sanitize_utf8_reason(reason, 256)
 }
 
 async fn send_reject_and_finish(tx: &mut PifsSender, transfer_id: u64, reason: FileRejectReason) {
@@ -1724,6 +1824,87 @@ pub async fn send_file_offer_eager(
 }
 
 /// Run the sender half of a `PIFS` offer over an already-opened [`PifsChannel`].
+/// Initiate a `PIFS` offer, and when the host accepts `LazyMount`, wait up to
+/// `mount_ack_timeout` for `FileMountReady` / `FileMountFailed`.
+///
+/// - `Mounted { mount_label }` -> returns `Ok((LazyMountActive, true, Some(mount_label)))`.
+/// - Timeout (N-1 host that never sends `FileMountReady`) -> returns
+///   `Ok((LazyMountActive, false, None))`.
+/// - `MountFailed { fallback_eager: true, .. }` -> automatically retries on a fresh `PIFS`
+///   stream with `lazy_supported = false` (Rung 1 `EagerStream`).
+pub(crate) async fn send_file_offer_with_mount_ack(
+    session: &PeerSession,
+    catalog: &PifsOfferCatalog,
+    policy: PifsPolicy,
+    offer_timeout: Duration,
+    mount_ack_timeout: Duration,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<(ClientPifsResult, bool, Option<String>), PifsError> {
+    let res = send_file_offer(session, catalog, policy, offer_timeout, cancel_rx.clone()).await?;
+    let ClientPifsResult::LazyMountActive {
+        transfer_id,
+        total_entries,
+        total_bytes,
+        handle,
+    } = res
+    else {
+        return Ok((res, false, None));
+    };
+
+    let wait_res = tokio::select! {
+        biased;
+        () = wait_revoked(&mut cancel_rx) => {
+            handle.revoke();
+            return Err(PifsError::Revoked);
+        }
+        state = tokio::time::timeout(mount_ack_timeout, handle.wait_mount_ready()) => state,
+    };
+
+    match wait_res {
+        Ok(LazyMountState::Mounted { mount_label }) => Ok((
+            ClientPifsResult::LazyMountActive {
+                transfer_id,
+                total_entries,
+                total_bytes,
+                handle,
+            },
+            true,
+            Some(mount_label),
+        )),
+        Err(_) | Ok(LazyMountState::PendingMount) => Ok((
+            ClientPifsResult::LazyMountActive {
+                transfer_id,
+                total_entries,
+                total_bytes,
+                handle,
+            },
+            false,
+            None,
+        )),
+        Ok(LazyMountState::MountFailed {
+            reason,
+            fallback_eager: false,
+        }) => {
+            handle.revoke();
+            Err(PifsError::Cancelled(reason))
+        }
+        Ok(LazyMountState::MountFailed {
+            reason,
+            fallback_eager: true,
+        }) => {
+            eprintln!(
+                "[plugged-in-session] PIFS lazy mount {transfer_id} failed on host ({reason}); falling back to eager transfer"
+            );
+            handle.revoke();
+            let _ = tokio::time::timeout(Duration::from_millis(200), handle.wait_closed()).await;
+            let eager_catalog = catalog.for_eager_fallback();
+            let eager_res =
+                send_file_offer(session, &eager_catalog, policy, offer_timeout, cancel_rx).await?;
+            Ok((eager_res, false, None))
+        }
+    }
+}
+
 pub async fn send_file_offer_on_channel(
     channel: PifsChannel,
     catalog: &PifsOfferCatalog,
@@ -1828,13 +2009,20 @@ async fn send_file_offer_on_channel_until(
             let (revoke_tx, revoke_rx) = watch::channel(false);
             let (closed_tx, closed_rx) = oneshot::channel();
             let (closed_watch_tx, closed_watch) = watch::channel(false);
+            let (mount_state_tx, mount_state_rx) = watch::channel(LazyMountState::PendingMount);
             let bg_catalog = catalog.clone();
             let bg_cancel = cancel_rx;
             let bg_revoke_rx = revoke_rx;
             tokio::spawn(async move {
-                let closure =
-                    serve_lazy_catalog_managed(tx, rx, &bg_catalog, Some(bg_revoke_rx), bg_cancel)
-                        .await;
+                let closure = serve_lazy_catalog_managed(
+                    tx,
+                    rx,
+                    &bg_catalog,
+                    Some(bg_revoke_rx),
+                    bg_cancel,
+                    Some(mount_state_tx),
+                )
+                .await;
                 let _ = closed_watch_tx.send(true);
                 let _ = closed_tx.send(closure);
             });
@@ -1847,6 +2035,7 @@ async fn send_file_offer_on_channel_until(
                     revoke_tx,
                     closed_rx,
                     closed_watch,
+                    mount_state_rx,
                 },
             })
         }
@@ -2075,19 +2264,63 @@ pub async fn serve_lazy_catalog(
     revoke_rx: watch::Receiver<bool>,
 ) -> Result<(), PifsError> {
     let (tx, rx) = channel.split();
-    match serve_lazy_catalog_managed(tx, rx, catalog, Some(revoke_rx), None).await {
+    match serve_lazy_catalog_managed(tx, rx, catalog, Some(revoke_rx), None, None).await {
         LazyOfferClosure::HostClosed | LazyOfferClosure::Revoked => Ok(()),
         LazyOfferClosure::Cancelled(reason) => Err(PifsError::Cancelled(reason)),
         LazyOfferClosure::Failed(msg) => Err(PifsError::Protocol(msg)),
     }
 }
 
+fn mark_mount_state_if_pending(tx: &Option<watch::Sender<LazyMountState>>, next: LazyMountState) {
+    if let Some(tx) = tx {
+        let mut next = Some(next);
+        tx.send_if_modified(|cur| {
+            if matches!(cur, LazyMountState::PendingMount)
+                && let Some(val) = next.take()
+            {
+                *cur = val;
+                return true;
+            }
+            false
+        });
+    }
+}
+
 async fn serve_lazy_catalog_managed(
+    tx: PifsSender,
+    rx: PifsReceiver,
+    catalog: &PifsOfferCatalog,
+    revoke_rx: Option<watch::Receiver<bool>>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    mount_state_tx: Option<watch::Sender<LazyMountState>>,
+) -> LazyOfferClosure {
+    let closure =
+        serve_lazy_catalog_loop(tx, rx, catalog, revoke_rx, cancel_rx, &mount_state_tx).await;
+    let fail_reason = match &closure {
+        LazyOfferClosure::HostClosed => {
+            "host closed PIFS stream before mount confirmation".to_owned()
+        }
+        LazyOfferClosure::Revoked => "lazy offer revoked before mount confirmation".to_owned(),
+        LazyOfferClosure::Cancelled(reason) => reason.clone(),
+        LazyOfferClosure::Failed(msg) => msg.clone(),
+    };
+    mark_mount_state_if_pending(
+        &mount_state_tx,
+        LazyMountState::MountFailed {
+            reason: fail_reason,
+            fallback_eager: false,
+        },
+    );
+    closure
+}
+
+async fn serve_lazy_catalog_loop(
     mut tx: PifsSender,
     mut rx: PifsReceiver,
     catalog: &PifsOfferCatalog,
     mut revoke_rx: Option<watch::Receiver<bool>>,
     mut cancel_rx: Option<watch::Receiver<bool>>,
+    mount_state_tx: &Option<watch::Sender<LazyMountState>>,
 ) -> LazyOfferClosure {
     let transfer_id = catalog.offer.transfer_id;
     let mut revoked = is_revoked_now(&revoke_rx) || is_revoked_now(&cancel_rx);
@@ -2272,6 +2505,54 @@ async fn serve_lazy_catalog_managed(
                 if let Err(e) = tx.send(&resp).await {
                     return LazyOfferClosure::Failed(e.to_string());
                 }
+            }
+            PifsMessage::FileMountReady {
+                transfer_id: msg_tid,
+                mount_label,
+            } => {
+                if msg_tid != transfer_id {
+                    let _ = tx
+                        .send(&PifsMessage::FileCancel(FileCancel {
+                            transfer_id,
+                            reason: "mismatched transfer_id in FileMountReady".into(),
+                        }))
+                        .await;
+                    tx.cancel();
+                    return LazyOfferClosure::Failed(format!(
+                        "mismatched transfer_id in FileMountReady: expected {transfer_id}, got {msg_tid}"
+                    ));
+                }
+                mark_mount_state_if_pending(
+                    mount_state_tx,
+                    LazyMountState::Mounted { mount_label },
+                );
+            }
+            PifsMessage::FileMountFailed {
+                transfer_id: msg_tid,
+                reason,
+                fallback_eager,
+            } => {
+                if msg_tid != transfer_id {
+                    let _ = tx
+                        .send(&PifsMessage::FileCancel(FileCancel {
+                            transfer_id,
+                            reason: "mismatched transfer_id in FileMountFailed".into(),
+                        }))
+                        .await;
+                    tx.cancel();
+                    return LazyOfferClosure::Failed(format!(
+                        "mismatched transfer_id in FileMountFailed: expected {transfer_id}, got {msg_tid}"
+                    ));
+                }
+                mark_mount_state_if_pending(
+                    mount_state_tx,
+                    LazyMountState::MountFailed {
+                        reason: reason.clone(),
+                        fallback_eager,
+                    },
+                );
+                let _ = tx.finish();
+                return LazyOfferClosure::Cancelled(reason);
             }
             PifsMessage::FileCancel(c) => {
                 let _ = tx.finish();
@@ -2586,19 +2867,20 @@ where
         return Err(PifsError::Rejected(reason));
     }
 
-    if mode_pref == TransferMode::LazyMount && !offer.lazy_supported {
-        send_reject_and_finish(&mut tx, transfer_id, FileRejectReason::Unsupported).await;
-        return Err(PifsError::Rejected(FileRejectReason::Unsupported));
-    }
+    let selected_mode = if mode_pref == TransferMode::LazyMount && !offer.lazy_supported {
+        TransferMode::EagerStream
+    } else {
+        mode_pref
+    };
 
     tx.send(&PifsMessage::FileAccept(FileAccept {
         transfer_id,
-        mode: mode_pref,
+        mode: selected_mode,
         max_bytes_per_sec: 0,
     }))
     .await?;
 
-    let outcome = match mode_pref {
+    let outcome = match selected_mode {
         TransferMode::EagerStream => {
             let staged = receive_eager_into_staging(
                 &mut tx,
@@ -3007,6 +3289,16 @@ async fn receive_eager_into_staging(
     })
 }
 
+enum HostMountNotice {
+    Ready {
+        mount_label: String,
+    },
+    Failed {
+        reason: String,
+        fallback_eager: bool,
+    },
+}
+
 struct LazyDriverCmd {
     msg: PifsMessage,
     deadline: Instant,
@@ -3026,6 +3318,7 @@ pub struct PifsRemoteLazyFs {
     target: Option<DropTargetHint>,
     parent_by_handle: HashMap<u64, u64>,
     cmd_tx: mpsc::Sender<LazyDriverCmd>,
+    mount_notice_tx: mpsc::UnboundedSender<HostMountNotice>,
     revoked: Arc<AtomicBool>,
     revoke_tx: watch::Sender<bool>,
     next_req_id: AtomicU64,
@@ -3062,6 +3355,7 @@ impl PifsRemoteLazyFs {
         external_revoke: Option<watch::Receiver<bool>>,
     ) -> Arc<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel(LAZY_RPC_QUEUE_CAP);
+        let (mount_notice_tx, mount_notice_rx) = mpsc::unbounded_channel();
         let (revoke_tx, revoke_rx) = watch::channel(false);
         let revoked = Arc::new(AtomicBool::new(false));
         if external_revoke.as_ref().is_some_and(|r| *r.borrow()) {
@@ -3076,6 +3370,7 @@ impl PifsRemoteLazyFs {
             rx,
             transfer_id,
             cmd_rx,
+            mount_notice_rx,
             revoke_rx,
             external_revoke,
             driver_revoked,
@@ -3088,6 +3383,7 @@ impl PifsRemoteLazyFs {
             target,
             parent_by_handle,
             cmd_tx,
+            mount_notice_tx,
             revoked,
             revoke_tx,
             next_req_id: AtomicU64::new(1),
@@ -3113,6 +3409,27 @@ impl PifsRemoteLazyFs {
     #[must_use]
     pub fn is_revoked(&self) -> bool {
         self.revoked.load(Ordering::Acquire)
+    }
+
+    /// Notify the viewer that the host's kernel lazy mount succeeded.
+    ///
+    /// Non-blocking so it is safe to invoke from `mount_lazy_blocking` worker threads.
+    pub fn notify_mount_ready(&self, mount_label: String) {
+        let mount_label = sanitize_mount_label(&mount_label);
+        let _ = self
+            .mount_notice_tx
+            .send(HostMountNotice::Ready { mount_label });
+    }
+
+    /// Notify the viewer that the host's kernel lazy mount failed at runtime.
+    ///
+    /// Non-blocking so it is safe to invoke from `mount_lazy_blocking` worker threads.
+    pub fn notify_mount_failed(&self, reason: String, fallback_eager: bool) {
+        let reason = sanitize_utf8_reason(&reason, PIFS_MAX_MOUNT_FAIL_REASON_BYTES);
+        let _ = self.mount_notice_tx.send(HostMountNotice::Failed {
+            reason,
+            fallback_eager,
+        });
     }
 
     /// Immediately revoke this lazy mount, cancel the underlying `PIFS` stream, and fail
@@ -3201,17 +3518,65 @@ impl PifsRemoteLazyFs {
     }
 }
 
+const MOUNT_NOTICE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+
+async fn send_host_mount_notice(
+    tx: &mut PifsSender,
+    transfer_id: u64,
+    notice: HostMountNotice,
+    sent_mount_failed: &mut bool,
+) -> Result<(), TransportError> {
+    let msg = match notice {
+        HostMountNotice::Ready { mount_label } => PifsMessage::FileMountReady {
+            transfer_id,
+            mount_label,
+        },
+        HostMountNotice::Failed {
+            reason,
+            fallback_eager,
+        } => {
+            *sent_mount_failed = true;
+            PifsMessage::FileMountFailed {
+                transfer_id,
+                reason,
+                fallback_eager,
+            }
+        }
+    };
+    tokio::time::timeout(MOUNT_NOTICE_FLUSH_TIMEOUT, tx.send(&msg))
+        .await
+        .map_err(|_| TransportError::BulkCancelled)?
+}
+
+async fn flush_mount_notices(
+    tx: &mut PifsSender,
+    transfer_id: u64,
+    mount_notice_rx: &mut mpsc::UnboundedReceiver<HostMountNotice>,
+    sent_mount_failed: &mut bool,
+) {
+    while let Ok(notice) = mount_notice_rx.try_recv() {
+        if send_host_mount_notice(tx, transfer_id, notice, sent_mount_failed)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_lazy_driver(
     mut tx: PifsSender,
     mut rx: PifsReceiver,
     transfer_id: u64,
     mut cmd_rx: mpsc::Receiver<LazyDriverCmd>,
+    mut mount_notice_rx: mpsc::UnboundedReceiver<HostMountNotice>,
     mut revoke_rx: watch::Receiver<bool>,
     mut external_revoke: Option<watch::Receiver<bool>>,
     revoked: Arc<AtomicBool>,
     revoke_tx: watch::Sender<bool>,
 ) {
+    let mut sent_mount_failed = false;
     let fail_pending = |cmd_rx: &mut mpsc::Receiver<LazyDriverCmd>,
                         current: Option<(
         std_mpsc::SyncSender<Result<PifsMessage, LazyFsError>>,
@@ -3229,7 +3594,18 @@ async fn run_lazy_driver(
         if *revoke_rx.borrow() || is_revoked_now(&external_revoke) {
             revoked.store(true, Ordering::Release);
             let _ = revoke_tx.send(true);
-            send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
+            flush_mount_notices(
+                &mut tx,
+                transfer_id,
+                &mut mount_notice_rx,
+                &mut sent_mount_failed,
+            )
+            .await;
+            if sent_mount_failed {
+                let _ = tx.finish();
+            } else {
+                send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
+            }
             rx.cancel();
             fail_pending(&mut cmd_rx, None);
             return;
@@ -3237,10 +3613,41 @@ async fn run_lazy_driver(
 
         let cmd = tokio::select! {
             biased;
+            notice = mount_notice_rx.recv() => {
+                if let Some(notice) = notice
+                    && send_host_mount_notice(
+                        &mut tx,
+                        transfer_id,
+                        notice,
+                        &mut sent_mount_failed,
+                    )
+                    .await
+                    .is_err()
+                {
+                    revoked.store(true, Ordering::Release);
+                    let _ = revoke_tx.send(true);
+                    tx.cancel();
+                    rx.cancel();
+                    fail_pending(&mut cmd_rx, None);
+                    return;
+                }
+                continue;
+            }
             () = wait_revoked(&mut external_revoke) => {
                 revoked.store(true, Ordering::Release);
                 let _ = revoke_tx.send(true);
-                send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
+                flush_mount_notices(
+                    &mut tx,
+                    transfer_id,
+                    &mut mount_notice_rx,
+                    &mut sent_mount_failed,
+                )
+                .await;
+                if sent_mount_failed {
+                    let _ = tx.finish();
+                } else {
+                    send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
+                }
                 rx.cancel();
                 fail_pending(&mut cmd_rx, None);
                 return;
@@ -3248,7 +3655,18 @@ async fn run_lazy_driver(
             changed = revoke_rx.changed() => {
                 if changed.is_err() || *revoke_rx.borrow() {
                     revoked.store(true, Ordering::Release);
-                    send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
+                    flush_mount_notices(
+                        &mut tx,
+                        transfer_id,
+                        &mut mount_notice_rx,
+                        &mut sent_mount_failed,
+                    )
+                    .await;
+                    if sent_mount_failed {
+                        let _ = tx.finish();
+                    } else {
+                        send_cancel_and_reset(&mut tx, transfer_id, "revoked").await;
+                    }
                     rx.cancel();
                     fail_pending(&mut cmd_rx, None);
                     return;
@@ -3258,6 +3676,13 @@ async fn run_lazy_driver(
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
                 Some(c) => c,
                 None => {
+                    flush_mount_notices(
+                        &mut tx,
+                        transfer_id,
+                        &mut mount_notice_rx,
+                        &mut sent_mount_failed,
+                    )
+                    .await;
                     let _ = tx.finish();
                     return;
                 }
@@ -5379,5 +5804,506 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1));
 
         let _ = fs::remove_dir_all(&src_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn t1_2_live_fuse3_mount_emits_file_mount_ready_and_confirms_mounted() {
+        if !plugged_in_platform::linux::fuse_mount::LinuxFuseMount::is_available() {
+            eprintln!("skipping T1.2 live FUSE3 test: /dev/fuse or fusermount3 unavailable");
+            return;
+        }
+        let src_dir = unique_temp_dir("t1-2-fuse-src");
+        let stage_dir = unique_temp_dir("t1-2-fuse-stage");
+        let mount_root = unique_temp_dir("t1-2-fuse-mnt");
+        let file_path = src_dir.join("hello.bin");
+        fs::write(&file_path, b"post-mount-ack-fuse3").unwrap();
+
+        let catalog = PifsOfferCatalog::from_paths(&[file_path], 1024 * 1024).unwrap();
+        let policy = PifsPolicy {
+            allow_input: true,
+            is_capped_relay: false,
+            max_quota_bytes: 1024 * 1024,
+        };
+        let stats = Arc::new(PinnedHostStats::new());
+        let clamp = Arc::new(RelayClampGovernor::new(
+            plugged_in_protocol::RelayFallbackPolicy::CappedRecovery,
+        ));
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let mgr = Arc::new(HostPifsManager::new(
+            HostPifsManagerConfig {
+                staging_root: stage_dir.clone(),
+                mount_root: mount_root.clone(),
+                max_quota_bytes: 1024 * 1024,
+                mode_pref: TransferMode::LazyMount,
+                publish_to_clipboard: false,
+                rpc_timeout: PIFS_DEFAULT_RPC_TIMEOUT,
+            },
+            Arc::clone(&stats),
+        ));
+        let host_cfg = mgr.host_pifs_config(true, false);
+
+        let (cli, srv) = loopback_pair().await;
+        let acceptor = tokio::spawn(run_host_pifs_acceptor(
+            srv,
+            true,
+            clamp,
+            host_cfg,
+            Arc::clone(&stats),
+            stop_rx,
+        ));
+
+        let (res, mount_confirmed, mount_label) = send_file_offer_with_mount_ack(
+            &cli,
+            &catalog,
+            policy,
+            PIFS_DEFAULT_OFFER_TIMEOUT,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect("send_file_offer_with_mount_ack");
+
+        assert!(mount_confirmed, "expected host FileMountReady confirmation");
+        assert_eq!(mount_label.as_deref(), Some(DEFAULT_MOUNT_LABEL));
+        let lazy_handle = match res {
+            ClientPifsResult::LazyMountActive { handle, .. } => handle,
+            ClientPifsResult::EagerCompleted { .. } => panic!("expected LazyMountActive"),
+        };
+        assert_eq!(
+            lazy_handle.mount_state(),
+            LazyMountState::Mounted {
+                mount_label: DEFAULT_MOUNT_LABEL.to_owned(),
+            }
+        );
+        // Post-mount invariant: active_lazy_mounts is already 1 and mount point is readable
+        // without polling.
+        assert_eq!(stats.active_lazy_mounts(), 1);
+        let mount_points = mgr.active_mount_points();
+        assert_eq!(mount_points.len(), 1);
+        let mount_point = mount_points[0].clone();
+        let mp_check = mount_point.clone();
+        tokio::task::spawn_blocking(move || {
+            let meta = fs::metadata(mp_check.join("hello.bin")).unwrap();
+            assert_eq!(meta.len(), b"post-mount-ack-fuse3".len() as u64);
+        })
+        .await
+        .unwrap();
+
+        mgr.teardown();
+        assert_eq!(stats.active_lazy_mounts(), 0);
+        let _ = stop_tx.send(true);
+        let _ = acceptor.await;
+        lazy_handle.revoke();
+        let _ = lazy_handle.wait_closed().await;
+
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        assert!(
+            !mountinfo.contains(&mount_point.to_string_lossy().into_owned()),
+            "FUSE3 mount must be unmounted after HostPifsManager::teardown()"
+        );
+
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&stage_dir);
+        let _ = fs::remove_dir_all(&mount_root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn t1_2_live_nfs_mount_emits_file_mount_ready_and_confirms_mounted() {
+        let src_dir = unique_temp_dir("t1-2-nfs-src");
+        let stage_dir = unique_temp_dir("t1-2-nfs-stage");
+        let mount_root = unique_temp_dir("t1-2-nfs-mnt");
+        let file_path = src_dir.join("hello.bin");
+        fs::write(&file_path, b"post-mount-ack-nfs").unwrap();
+
+        let catalog = PifsOfferCatalog::from_paths(&[file_path], 1024 * 1024).unwrap();
+        let policy = PifsPolicy {
+            allow_input: true,
+            is_capped_relay: false,
+            max_quota_bytes: 1024 * 1024,
+        };
+        let stats = Arc::new(PinnedHostStats::new());
+        let clamp = Arc::new(RelayClampGovernor::new(
+            plugged_in_protocol::RelayFallbackPolicy::CappedRecovery,
+        ));
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let mgr = Arc::new(HostPifsManager::new(
+            HostPifsManagerConfig {
+                staging_root: stage_dir.clone(),
+                mount_root: mount_root.clone(),
+                max_quota_bytes: 1024 * 1024,
+                mode_pref: TransferMode::LazyMount,
+                publish_to_clipboard: false,
+                rpc_timeout: PIFS_DEFAULT_RPC_TIMEOUT,
+            },
+            Arc::clone(&stats),
+        ));
+        let host_cfg = mgr.host_pifs_config(true, false);
+
+        let (cli, srv) = loopback_pair().await;
+        let acceptor = tokio::spawn(run_host_pifs_acceptor(
+            srv,
+            true,
+            clamp,
+            host_cfg,
+            Arc::clone(&stats),
+            stop_rx,
+        ));
+
+        let (res, mount_confirmed, mount_label) = send_file_offer_with_mount_ack(
+            &cli,
+            &catalog,
+            policy,
+            PIFS_DEFAULT_OFFER_TIMEOUT,
+            Duration::from_secs(10),
+            None,
+        )
+        .await
+        .expect("send_file_offer_with_mount_ack");
+
+        assert!(mount_confirmed, "expected host FileMountReady confirmation");
+        assert_eq!(mount_label.as_deref(), Some(DEFAULT_MOUNT_LABEL));
+        let lazy_handle = match res {
+            ClientPifsResult::LazyMountActive { handle, .. } => handle,
+            ClientPifsResult::EagerCompleted { .. } => panic!("expected LazyMountActive"),
+        };
+        assert_eq!(
+            lazy_handle.mount_state(),
+            LazyMountState::Mounted {
+                mount_label: DEFAULT_MOUNT_LABEL.to_owned(),
+            }
+        );
+        assert_eq!(stats.active_lazy_mounts(), 1);
+        let mount_points = mgr.active_mount_points();
+        assert_eq!(mount_points.len(), 1);
+        let mp_check = mount_points[0].clone();
+        tokio::task::spawn_blocking(move || {
+            let meta = fs::metadata(mp_check.join("hello.bin")).unwrap();
+            assert_eq!(meta.len(), b"post-mount-ack-nfs".len() as u64);
+        })
+        .await
+        .unwrap();
+
+        let mgr_td = Arc::clone(&mgr);
+        tokio::task::spawn_blocking(move || mgr_td.teardown())
+            .await
+            .unwrap();
+        assert_eq!(stats.active_lazy_mounts(), 0);
+        let _ = stop_tx.send(true);
+        let _ = acceptor.await;
+        lazy_handle.revoke();
+        let _ = lazy_handle.wait_closed().await;
+
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&stage_dir);
+        let _ = fs::remove_dir_all(&mount_root);
+    }
+
+    #[tokio::test]
+    async fn t1_2_runtime_mount_failure_triggers_automatic_eager_fallback() {
+        let src_dir = unique_temp_dir("t1-2-fallback-src");
+        let stage_dir = unique_temp_dir("t1-2-fallback-stage");
+        let payload: Vec<u8> = (0..(128 * 1024 + 37))
+            .map(|i| ((i * 31 + 7) % 253) as u8)
+            .collect();
+        let file_path = src_dir.join("fallback.bin");
+        fs::write(&file_path, &payload).unwrap();
+
+        let catalog = PifsOfferCatalog::from_paths(&[file_path], 16 * 1024 * 1024).unwrap();
+        let lazy_tid = catalog.offer.transfer_id;
+        let policy = PifsPolicy {
+            allow_input: true,
+            is_capped_relay: false,
+            max_quota_bytes: 16 * 1024 * 1024,
+        };
+        let stats = Arc::new(PinnedHostStats::new());
+        let clamp = Arc::new(RelayClampGovernor::new(
+            plugged_in_protocol::RelayFallbackPolicy::CappedRecovery,
+        ));
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let staged_slot: Arc<Mutex<Option<StagedFileDrop>>> = Arc::new(Mutex::new(None));
+        let staged_cb = Arc::clone(&staged_slot);
+        let host_cfg = HostPifsConfig {
+            staging_root: stage_dir.clone(),
+            max_quota_bytes: 16 * 1024 * 1024,
+            mode_pref: TransferMode::LazyMount,
+            allow_input: true,
+            relay_in_use: false,
+            rpc_timeout: PIFS_DEFAULT_RPC_TIMEOUT,
+            on_drop: Some(Arc::new(move |outcome| match outcome {
+                IncomingPifsOutcome::Lazy { fs, .. } => {
+                    fs.notify_mount_failed(
+                        "simulated runtime kernel mount failure".to_owned(),
+                        true,
+                    );
+                    fs.revoke();
+                }
+                IncomingPifsOutcome::Eager(drop) => {
+                    *staged_cb.lock().unwrap() = Some(drop);
+                }
+            })),
+        };
+
+        let (cli, srv) = loopback_pair().await;
+        let acceptor = tokio::spawn(run_host_pifs_acceptor(
+            srv,
+            true,
+            clamp,
+            host_cfg,
+            Arc::clone(&stats),
+            stop_rx,
+        ));
+
+        let (res, mount_confirmed, mount_label) = send_file_offer_with_mount_ack(
+            &cli,
+            &catalog,
+            policy,
+            PIFS_DEFAULT_OFFER_TIMEOUT,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect("automatic eager fallback should succeed");
+
+        assert!(!mount_confirmed);
+        assert!(mount_label.is_none());
+        match res {
+            ClientPifsResult::EagerCompleted {
+                transfer_id,
+                total_entries,
+                total_bytes,
+            } => {
+                assert_ne!(
+                    transfer_id, lazy_tid,
+                    "fallback must use a fresh transfer_id"
+                );
+                assert_eq!(total_entries, 1);
+                assert_eq!(total_bytes, payload.len() as u64);
+            }
+            ClientPifsResult::LazyMountActive { .. } => {
+                panic!("expected automatic fallback to EagerCompleted")
+            }
+        }
+
+        let staged = staged_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("host must receive staged eager drop");
+        assert_eq!(staged.files.len(), 1);
+        let received = fs::read(&staged.files[0].staged_path).unwrap();
+        assert_eq!(received, payload);
+
+        let _ = stop_tx.send(true);
+        let _ = acceptor.await;
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct RttSummary {
+        count: usize,
+        p50_us: u64,
+        p95_us: u64,
+        p99_us: u64,
+        max_us: u64,
+    }
+
+    impl RttSummary {
+        fn from_samples(mut samples_us: Vec<u64>) -> Self {
+            samples_us.sort_unstable();
+            let count = samples_us.len();
+            assert!(count > 0, "need at least one RTT sample");
+            let pct = |num: usize, den: usize| {
+                let idx = (count.saturating_mul(num)).div_ceil(den).saturating_sub(1);
+                samples_us[idx.min(count - 1)]
+            };
+            Self {
+                count,
+                p50_us: pct(50, 100),
+                p95_us: pct(95, 100),
+                p99_us: pct(99, 100),
+                max_us: samples_us[count - 1],
+            }
+        }
+    }
+
+    async fn run_vo_clkp_probes(
+        cli: &PeerSession,
+        probe_count: usize,
+        interval: Duration,
+    ) -> RttSummary {
+        let mut samples_us = Vec::with_capacity(probe_count);
+        let mut next_tick = tokio::time::Instant::now();
+        for seq in 0..probe_count {
+            let sent = Instant::now();
+            let seq_bytes = (seq as u64).to_le_bytes();
+            let mut probe = [0u8; 12];
+            probe[0..4].copy_from_slice(&crate::MAGIC_CLKP);
+            probe[4..12].copy_from_slice(&seq_bytes);
+            cli.send_raw_datagram(bytes::Bytes::copy_from_slice(&probe))
+                .expect("send CLKP probe");
+            loop {
+                let reply = tokio::time::timeout(Duration::from_secs(2), cli.recv_raw_datagram())
+                    .await
+                    .expect("CLKP echo timed out")
+                    .expect("recv CLKR reply");
+                if reply.len() >= 12
+                    && reply[0..4] == crate::MAGIC_CLKR
+                    && reply[4..12] == seq_bytes
+                {
+                    samples_us.push(sent.elapsed().as_micros() as u64);
+                    break;
+                }
+            }
+            next_tick += interval;
+            let now = tokio::time::Instant::now();
+            if next_tick > now {
+                tokio::time::sleep_until(next_tick).await;
+            }
+        }
+        RttSummary::from_samples(samples_us)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn t1_4_concurrent_pifs_bulk_drop_preserves_vo_control_latency_ratchet() {
+        const BULK_BYTES: usize = 16 * 1024 * 1024;
+        const PROBE_COUNT: usize = 200;
+        const PROBE_INTERVAL: Duration = Duration::from_millis(1);
+        const UNDER_LOAD_P95_BUDGET_US: u64 = if cfg!(debug_assertions) {
+            100_000
+        } else {
+            15_000
+        };
+
+        let src_dir = unique_temp_dir("t1-4-src");
+        let stage_dir = unique_temp_dir("t1-4-stage");
+        let file_path = src_dir.join("bulk-16m.bin");
+        let payload: Vec<u8> = (0..BULK_BYTES).map(|i| i.wrapping_mul(29) as u8).collect();
+        fs::write(&file_path, &payload).unwrap();
+
+        let catalog = PifsOfferCatalog::from_paths_with_options(
+            &[file_path],
+            next_transfer_id(),
+            DropOrigin::CanvasDrop,
+            None,
+            (BULK_BYTES as u64) * 2,
+            false,
+        )
+        .unwrap();
+        let policy = PifsPolicy {
+            allow_input: true,
+            is_capped_relay: false,
+            max_quota_bytes: (BULK_BYTES as u64) * 2,
+        };
+
+        let (cli, srv) = loopback_pair().await;
+        let (stop_echo_tx, mut stop_echo_rx) = watch::channel(false);
+        let srv_echo = srv.clone();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_echo_rx.changed() => {
+                        if changed.is_err() || *stop_echo_rx.borrow() {
+                            break;
+                        }
+                    }
+                    res = srv_echo.recv_raw_datagram() => {
+                        match res {
+                            Ok(dgram) if dgram.len() >= 12 && dgram[0..4] == crate::MAGIC_CLKP => {
+                                let mut reply = [0u8; 20];
+                                reply[0..4].copy_from_slice(&crate::MAGIC_CLKR);
+                                reply[4..12].copy_from_slice(&dgram[4..12]);
+                                let _ = srv_echo.send_raw_datagram(bytes::Bytes::copy_from_slice(&reply));
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        let baseline = run_vo_clkp_probes(&cli, PROBE_COUNT, PROBE_INTERVAL).await;
+
+        let stats = Arc::new(PinnedHostStats::new());
+        let clamp = Arc::new(RelayClampGovernor::new(
+            plugged_in_protocol::RelayFallbackPolicy::CappedRecovery,
+        ));
+        let (stop_pifs_tx, stop_pifs_rx) = watch::channel(false);
+        let received_bytes = Arc::new(AtomicU64::new(0));
+        let received_cb = Arc::clone(&received_bytes);
+        let host_cfg = HostPifsConfig {
+            staging_root: stage_dir.clone(),
+            max_quota_bytes: (BULK_BYTES as u64) * 2,
+            mode_pref: TransferMode::EagerStream,
+            allow_input: true,
+            relay_in_use: false,
+            rpc_timeout: PIFS_DEFAULT_RPC_TIMEOUT,
+            on_drop: Some(Arc::new(move |outcome| {
+                if let IncomingPifsOutcome::Eager(drop) = outcome {
+                    let sum: u64 = drop.files.iter().map(|f| f.size_bytes).sum();
+                    received_cb.store(sum, Ordering::Release);
+                }
+            })),
+        };
+        let acceptor = tokio::spawn(run_host_pifs_acceptor(
+            srv,
+            true,
+            clamp,
+            host_cfg,
+            stats,
+            stop_pifs_rx,
+        ));
+
+        let (pifs_res, under_load) = tokio::join!(
+            send_file_offer(&cli, &catalog, policy, PIFS_DEFAULT_OFFER_TIMEOUT, None),
+            run_vo_clkp_probes(&cli, PROBE_COUNT, PROBE_INTERVAL),
+        );
+
+        let pifs_bytes = match pifs_res.expect("16 MiB eager PIFS drop failed") {
+            ClientPifsResult::EagerCompleted { total_bytes, .. } => total_bytes,
+            ClientPifsResult::LazyMountActive { .. } => panic!("expected EagerCompleted"),
+        };
+
+        let _ = stop_echo_tx.send(true);
+        let _ = stop_pifs_tx.send(true);
+        let _ = echo_task.await;
+        let _ = acceptor.await;
+
+        println!(
+            "[t1.4] baseline_us count={} p50={} p95={} p99={} max={}",
+            baseline.count, baseline.p50_us, baseline.p95_us, baseline.p99_us, baseline.max_us
+        );
+        println!(
+            "[t1.4] under_load_us count={} p50={} p95={} p99={} max={} pifs_bytes={}",
+            under_load.count,
+            under_load.p50_us,
+            under_load.p95_us,
+            under_load.p99_us,
+            under_load.max_us,
+            pifs_bytes
+        );
+
+        assert_eq!(pifs_bytes, BULK_BYTES as u64);
+        assert_eq!(received_bytes.load(Ordering::Acquire), BULK_BYTES as u64);
+        assert_eq!(under_load.count, PROBE_COUNT);
+        assert!(
+            under_load.p95_us < UNDER_LOAD_P95_BUDGET_US,
+            "VO CLKP p95 under 16 MiB PIFS load exceeded {} us ratchet: {} us (baseline {} us, p99 {} us, max {} us)",
+            UNDER_LOAD_P95_BUDGET_US,
+            under_load.p95_us,
+            baseline.p95_us,
+            under_load.p99_us,
+            under_load.max_us
+        );
+
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&stage_dir);
     }
 }

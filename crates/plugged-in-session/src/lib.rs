@@ -60,11 +60,12 @@ pub use directory::{
 pub use leg_pair::{LegPair, LegSession, LegTransport};
 pub use pifs_service::{
     ActiveLazyMountGuard, ClientPifsResult, HostPifsConfig, HostPifsManager, HostPifsManagerConfig,
-    IncomingPifsOutcome, LazyOfferClosure, LazyOfferHandle, PIFS_DEFAULT_MAX_QUOTA_BYTES,
-    PIFS_DEFAULT_OFFER_TIMEOUT, PIFS_DEFAULT_RPC_TIMEOUT, PIFS_MAX_ACTIVE_LAZY_MOUNTS,
-    PIFS_MAX_CONCURRENT_TRANSFERS, PIFS_MAX_RECURSION_DEPTH, PifsError, PifsOfferCatalog,
-    PifsPolicy, PifsRemoteLazyFs, StagedFile, StagedFileDrop, ViewerFileDropOutcome,
-    ViewerFileDropRequest, handle_incoming_pifs_channel, handle_incoming_pifs_channel_with_timeout,
+    IncomingPifsOutcome, LazyMountState, LazyOfferClosure, LazyOfferHandle,
+    PIFS_DEFAULT_MAX_QUOTA_BYTES, PIFS_DEFAULT_MOUNT_ACK_TIMEOUT, PIFS_DEFAULT_OFFER_TIMEOUT,
+    PIFS_DEFAULT_RPC_TIMEOUT, PIFS_MAX_ACTIVE_LAZY_MOUNTS, PIFS_MAX_CONCURRENT_TRANSFERS,
+    PIFS_MAX_RECURSION_DEPTH, PifsError, PifsOfferCatalog, PifsPolicy, PifsRemoteLazyFs,
+    StagedFile, StagedFileDrop, ViewerFileDropOutcome, ViewerFileDropRequest,
+    handle_incoming_pifs_channel, handle_incoming_pifs_channel_with_timeout,
     receive_file_offer_eager, run_host_pifs_acceptor, send_file_offer, send_file_offer_eager,
     send_file_offer_on_channel, serve_lazy_catalog, top_level_staged_paths,
 };

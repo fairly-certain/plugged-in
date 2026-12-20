@@ -46,6 +46,12 @@ pub const PIFS_MAX_MIME_BYTES: usize = 128;
 /// Maximum UTF-8 byte length of a [`FileCancel::reason`] string.
 pub const PIFS_MAX_REASON_BYTES: usize = 256;
 
+/// Maximum UTF-8 byte length of a [`PifsMessage::FileMountReady::mount_label`] string.
+pub const PIFS_MAX_MOUNT_LABEL_BYTES: usize = 256;
+
+/// Maximum UTF-8 byte length of a [`PifsMessage::FileMountFailed::reason`] string.
+pub const PIFS_MAX_MOUNT_FAIL_REASON_BYTES: usize = 512;
+
 /// Expected ASCII hex length of a BLAKE3 256-bit digest string.
 pub const PIFS_BLAKE3_HEX_LEN: usize = 64;
 
@@ -309,6 +315,20 @@ pub enum PifsMessage {
     FsReadRangeReq(FsReadRangeReq),
     FsReadRangeResp(FsReadRangeResp),
     FsError(FsError),
+    /// Additive post-mount acknowledgement sent by the host AFTER kernel FUSE3/NFSv3 mount
+    /// succeeds. Appended at the end to preserve all existing `postcard` discriminants.
+    FileMountReady {
+        transfer_id: u64,
+        mount_label: String,
+    },
+    /// Additive runtime mount-failure notification sent by the host if kernel mount fails
+    /// AFTER `FileAccept(LazyMount)` was sent. Appended at the end to preserve all existing
+    /// `postcard` discriminants.
+    FileMountFailed {
+        transfer_id: u64,
+        reason: String,
+        fallback_eager: bool,
+    },
 }
 
 impl PifsMessage {
@@ -396,6 +416,18 @@ impl PifsMessage {
                     return Err(PifsCodecError::InvalidOffset);
                 }
             }
+            Self::FileMountReady { mount_label, .. } => {
+                if !is_valid_mount_label(mount_label) {
+                    return Err(PifsCodecError::UnsafeEntry(FileRejectReason::UnsafePath));
+                }
+            }
+            Self::FileMountFailed { reason, .. } => {
+                if reason.len() > PIFS_MAX_MOUNT_FAIL_REASON_BYTES
+                    || reason.chars().any(char::is_control)
+                {
+                    return Err(PifsCodecError::UnsafeEntry(FileRejectReason::UnsafePath));
+                }
+            }
         }
         Ok(())
     }
@@ -471,6 +503,20 @@ impl From<postcard::Error> for PifsCodecError {
 fn has_windows_drive_prefix(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Returns `true` iff `label` is a non-empty, bounded, traversal-free display label with no
+/// path separators, Windows drive prefixes, or control characters.
+#[must_use]
+pub fn is_valid_mount_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= PIFS_MAX_MOUNT_LABEL_BYTES
+        && label != "."
+        && label != ".."
+        && !has_windows_drive_prefix(label)
+        && !label
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control())
 }
 
 /// Validate that `name` is a single safe filename component (no separators, traversal,
@@ -871,12 +917,223 @@ mod tests {
                 req_id: 100,
                 code: FsErrorCode::Revoked,
             }),
+            PifsMessage::FileMountReady {
+                transfer_id: 7,
+                mount_label: "Plugged-In Share".to_owned(),
+            },
+            PifsMessage::FileMountFailed {
+                transfer_id: 7,
+                reason: "fusermount3 failed: permission denied".to_owned(),
+                fallback_eager: true,
+            },
+            PifsMessage::FileMountFailed {
+                transfer_id: 9,
+                reason: String::new(),
+                fallback_eager: false,
+            },
         ];
 
         for msg in messages {
             let encoded = encode_pifs_frame(&msg).expect("encode");
             let decoded = decode_pifs_frame(&encoded).expect("decode");
             assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn t1_2_mount_ack_discriminants_preserve_existing_order_and_validate() {
+        let entry = sample_entry(1, "a.txt", "a.txt", 12);
+        let ordered = [
+            (
+                0u8,
+                PifsMessage::FileOffer(FileOffer {
+                    transfer_id: 1,
+                    origin: DropOrigin::CanvasDrop,
+                    target: None,
+                    entries: vec![entry.clone()],
+                    lazy_supported: true,
+                }),
+            ),
+            (
+                1,
+                PifsMessage::FileAccept(FileAccept {
+                    transfer_id: 1,
+                    mode: TransferMode::LazyMount,
+                    max_bytes_per_sec: 1024,
+                }),
+            ),
+            (
+                2,
+                PifsMessage::FileReject(FileReject {
+                    transfer_id: 1,
+                    reason: FileRejectReason::Unsupported,
+                }),
+            ),
+            (
+                3,
+                PifsMessage::FileChunk(FileChunk {
+                    transfer_id: 1,
+                    handle: 1,
+                    offset: 0,
+                    data: vec![1, 2],
+                    eof: true,
+                }),
+            ),
+            (
+                4,
+                PifsMessage::FileComplete(FileComplete {
+                    transfer_id: 1,
+                    handle: 1,
+                    total_bytes: 2,
+                    blake3_hex: None,
+                }),
+            ),
+            (
+                5,
+                PifsMessage::FileCancel(FileCancel {
+                    transfer_id: 1,
+                    reason: "bye".to_owned(),
+                }),
+            ),
+            (6, PifsMessage::FsStatReq(FsStatReq { handle: 1 })),
+            (
+                7,
+                PifsMessage::FsStatResp(FsStatResp {
+                    entry: entry.clone(),
+                }),
+            ),
+            (
+                8,
+                PifsMessage::FsReadDirReq(FsReadDirReq {
+                    dir_handle: 1,
+                    cursor: 0,
+                    max_entries: 16,
+                }),
+            ),
+            (
+                9,
+                PifsMessage::FsReadDirResp(FsReadDirResp {
+                    entries: vec![entry],
+                    eof: true,
+                }),
+            ),
+            (
+                10,
+                PifsMessage::FsReadRangeReq(FsReadRangeReq {
+                    req_id: 1,
+                    handle: 1,
+                    offset: 0,
+                    len: 12,
+                }),
+            ),
+            (
+                11,
+                PifsMessage::FsReadRangeResp(FsReadRangeResp {
+                    req_id: 1,
+                    offset: 0,
+                    data: vec![0; 12],
+                    eof: true,
+                }),
+            ),
+            (
+                12,
+                PifsMessage::FsError(FsError {
+                    req_id: 1,
+                    code: FsErrorCode::NotFound,
+                }),
+            ),
+            (
+                13,
+                PifsMessage::FileMountReady {
+                    transfer_id: 1,
+                    mount_label: "Plugged-In Share".to_owned(),
+                },
+            ),
+            (
+                14,
+                PifsMessage::FileMountFailed {
+                    transfer_id: 1,
+                    reason: "mount failed".to_owned(),
+                    fallback_eager: true,
+                },
+            ),
+        ];
+
+        for (expected_tag, msg) in ordered {
+            let raw = postcard::to_allocvec(&msg).expect("postcard encode");
+            assert_eq!(raw[0], expected_tag, "discriminant mismatch for {msg:?}");
+        }
+
+        let too_long_label = "a".repeat(PIFS_MAX_MOUNT_LABEL_BYTES + 1);
+        for bad_label in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            r"a\b",
+            "C:share",
+            "bad\0label",
+            "bad\nlabel",
+            too_long_label.as_str(),
+        ] {
+            let msg = PifsMessage::FileMountReady {
+                transfer_id: 1,
+                mount_label: bad_label.to_owned(),
+            };
+            assert!(
+                matches!(
+                    encode_pifs_frame(&msg),
+                    Err(PifsCodecError::UnsafeEntry(FileRejectReason::UnsafePath))
+                ),
+                "should reject mount_label {bad_label:?}"
+            );
+        }
+
+        let raw_bad_label = PifsMessage::FileMountReady {
+            transfer_id: 1,
+            mount_label: "../secret".to_owned(),
+        };
+        let payload = postcard::to_allocvec(&raw_bad_label).unwrap();
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+        assert!(matches!(
+            decode_pifs_frame(&frame),
+            Err(PifsCodecError::UnsafeEntry(FileRejectReason::UnsafePath))
+        ));
+
+        let too_long_reason = "r".repeat(PIFS_MAX_MOUNT_FAIL_REASON_BYTES + 1);
+        for bad_reason in ["bad\0reason", "line1\nline2", too_long_reason.as_str()] {
+            let msg = PifsMessage::FileMountFailed {
+                transfer_id: 1,
+                reason: bad_reason.to_owned(),
+                fallback_eager: true,
+            };
+            assert!(
+                matches!(
+                    encode_pifs_frame(&msg),
+                    Err(PifsCodecError::UnsafeEntry(FileRejectReason::UnsafePath))
+                ),
+                "should reject mount fail reason {bad_reason:?}"
+            );
+        }
+
+        let max_label = "m".repeat(PIFS_MAX_MOUNT_LABEL_BYTES);
+        let max_reason = "e".repeat(PIFS_MAX_MOUNT_FAIL_REASON_BYTES);
+        for ok_msg in [
+            PifsMessage::FileMountReady {
+                transfer_id: 42,
+                mount_label: max_label,
+            },
+            PifsMessage::FileMountFailed {
+                transfer_id: 42,
+                reason: max_reason,
+                fallback_eager: false,
+            },
+        ] {
+            let encoded = encode_pifs_frame(&ok_msg).expect("encode max valid");
+            assert_eq!(decode_pifs_frame(&encoded).expect("decode"), ok_msg);
         }
     }
 
