@@ -5,6 +5,7 @@
 //! `_FUSE_COMMFD` (`AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS`). Requires zero external FUSE C
 //! headers or new Cargo dependencies.
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::DirBuilder;
 use std::io;
@@ -96,6 +97,8 @@ const FUSERMOUNT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_LAZY_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_ATTR_CACHE_SECS: u64 = 1;
 const FUSE_DEV_PATH: &str = "/dev/fuse";
+const FUSE_WORKER_THREADS: usize = 16;
+const FUSE_QUEUE_CAPACITY: usize = 32;
 
 /// Configuration for an unprivileged Linux FUSE3 lazy virtual mount.
 #[derive(Debug, Clone)]
@@ -974,6 +977,88 @@ fn format_stderr_suffix(stderr: &str) -> String {
     }
 }
 
+struct FuseJob {
+    hdr: FuseInHeader,
+    body: Vec<u8>,
+}
+
+struct FuseQueueState {
+    jobs: VecDeque<FuseJob>,
+    closing: bool,
+}
+
+struct FuseWorkQueue {
+    state: Mutex<FuseQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl FuseWorkQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(FuseQueueState {
+                jobs: VecDeque::with_capacity(FUSE_QUEUE_CAPACITY),
+                closing: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: FuseJob, shutdown: &AtomicBool) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.jobs.len() >= FUSE_QUEUE_CAPACITY && !guard.closing {
+            if shutdown.load(Ordering::Acquire) {
+                return false;
+            }
+            let (g, _) = self
+                .not_full
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = g;
+        }
+        if guard.closing || shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        guard.jobs.push_back(job);
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<FuseJob> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(job) = guard.jobs.pop_front() {
+                self.not_full.notify_one();
+                return Some(job);
+            }
+            if guard.closing {
+                return None;
+            }
+            guard = self
+                .not_empty
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closing = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
 fn run_fuse_loop(
     fuse_fd: OwnedFd,
     backend: Arc<dyn LazyRemoteFs>,
@@ -981,91 +1066,223 @@ fn run_fuse_loop(
     shutdown: Arc<AtomicBool>,
     wake_fd: Arc<OwnedFd>,
 ) {
+    let raw_fuse_fd = fuse_fd.as_raw_fd();
     let read_buf_len = (cfg.max_readahead as usize)
         .max(FUSE_MIN_READ_BUFFER)
         .saturating_add(4096);
     let mut read_buf = vec![0u8; read_buf_len];
-    let mut reply_buf = Vec::with_capacity(FUSE_OUT_HEADER_LEN + 256);
+    let mut sync_reply_buf = Vec::with_capacity(FUSE_OUT_HEADER_LEN + 256);
 
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        let mut pollfds = [
-            libc::pollfd {
-                fd: fuse_fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: `pollfds` is a valid 2-element array of open FDs owned/kept alive for this loop.
-        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
+    let queue = Arc::new(FuseWorkQueue::new());
+    let write_lock = Arc::new(Mutex::new(()));
+
+    std::thread::scope(|scope| {
+        struct QueueCloseGuard<'a>(&'a FuseWorkQueue);
+        impl Drop for QueueCloseGuard<'_> {
+            fn drop(&mut self) {
+                self.0.close();
             }
-            break;
         }
-        if (pollfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
-            != 0
-            || shutdown.load(Ordering::Acquire)
-        {
-            break;
+        // Ensure `queue.close()` runs on normal exit, early return, and panic unwind before
+        // `scope` joins any already-spawned worker threads.
+        let _close_guard = QueueCloseGuard(&queue);
+
+        let mut workers = Vec::with_capacity(FUSE_WORKER_THREADS);
+        for i in 0..FUSE_WORKER_THREADS {
+            let q = Arc::clone(&queue);
+            let be = Arc::clone(&backend);
+            let wl = Arc::clone(&write_lock);
+            let sd = Arc::clone(&shutdown);
+            let wf = Arc::clone(&wake_fd);
+            let Ok(handle) = std::thread::Builder::new()
+                .name(format!("plugged-in-fuse-{i}"))
+                .spawn_scoped(scope, move || {
+                    let mut reply_buf = Vec::with_capacity(FUSE_OUT_HEADER_LEN + 256);
+                    while let Some(job) = q.pop() {
+                        match dispatch_request(
+                            &job.hdr,
+                            &job.body,
+                            be.as_ref(),
+                            cfg,
+                            &mut reply_buf,
+                        ) {
+                            DispatchOutcome::NoReply => {}
+                            DispatchOutcome::Reply => {
+                                let res = {
+                                    let _guard = wl
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    write_fuse_reply(raw_fuse_fd, &reply_buf)
+                                };
+                                if let Err(err) = res
+                                    && matches!(
+                                        err.raw_os_error(),
+                                        Some(libc::ENODEV | libc::EBADF)
+                                    )
+                                {
+                                    sd.store(true, Ordering::Release);
+                                    signal_shutdown_eventfd(wf.as_raw_fd());
+                                    break;
+                                }
+                            }
+                            DispatchOutcome::Destroy => {
+                                let _guard =
+                                    wl.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let _ = write_fuse_reply(raw_fuse_fd, &reply_buf);
+                                sd.store(true, Ordering::Release);
+                                signal_shutdown_eventfd(wf.as_raw_fd());
+                                break;
+                            }
+                        }
+                    }
+                })
+            else {
+                break;
+            };
+            workers.push(handle);
         }
-        if (pollfds[0].revents & libc::POLLIN) == 0 {
-            if (pollfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+
+        loop {
+            if shutdown.load(Ordering::Acquire) {
                 break;
             }
-            continue;
-        }
-
-        let nread = match read_fuse_request(fuse_fd.as_raw_fd(), &mut read_buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(err) => match err.raw_os_error() {
-                Some(libc::EINTR | libc::ENOENT | libc::EAGAIN) => continue,
-                Some(libc::ENODEV | libc::EBADF) => break,
-                _ => {
-                    if shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
+            let mut pollfds = [
+                libc::pollfd {
+                    fd: raw_fuse_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `pollfds` is a valid 2-element array of open FDs owned/kept alive for this loop.
+            let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (pollfds[1].revents
+                & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
+                != 0
+                || shutdown.load(Ordering::Acquire)
+            {
+                break;
+            }
+            if (pollfds[0].revents & libc::POLLIN) == 0 {
+                if (pollfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
                     break;
                 }
-            },
-        };
-
-        let Some(hdr) = parse_in_header(&read_buf[..nread]) else {
-            continue;
-        };
-        let total_len = hdr.len as usize;
-        if total_len < FUSE_IN_HEADER_LEN || total_len > nread {
-            continue;
-        }
-        let body = &read_buf[FUSE_IN_HEADER_LEN..total_len];
-
-        let should_exit = match dispatch_request(&hdr, body, backend.as_ref(), cfg, &mut reply_buf)
-        {
-            DispatchOutcome::NoReply => false,
-            DispatchOutcome::Reply => match write_fuse_reply(fuse_fd.as_raw_fd(), &reply_buf) {
-                Ok(()) => false,
-                Err(err) => matches!(err.raw_os_error(), Some(libc::ENODEV | libc::EBADF)),
-            },
-            DispatchOutcome::Destroy => {
-                let _ = write_fuse_reply(fuse_fd.as_raw_fd(), &reply_buf);
-                true
+                continue;
             }
-        };
 
-        if should_exit {
-            break;
+            let nread = match read_fuse_request(raw_fuse_fd, &mut read_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => match err.raw_os_error() {
+                    Some(libc::EINTR | libc::ENOENT | libc::EAGAIN) => continue,
+                    Some(libc::ENODEV | libc::EBADF) => break,
+                    _ => break,
+                },
+            };
+
+            let Some(hdr) = parse_in_header(&read_buf[..nread]) else {
+                continue;
+            };
+            let total_len = hdr.len as usize;
+            if total_len < FUSE_IN_HEADER_LEN || total_len > nread {
+                continue;
+            }
+            let body = &read_buf[FUSE_IN_HEADER_LEN..total_len];
+
+            // Keep INIT, DESTROY, and no-reply opcodes synchronous on the reader loop.
+            match hdr.opcode {
+                FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT => continue,
+                FUSE_INIT => {
+                    let _ =
+                        dispatch_request(&hdr, body, backend.as_ref(), cfg, &mut sync_reply_buf);
+                    let res = {
+                        let _guard = write_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        write_fuse_reply(raw_fuse_fd, &sync_reply_buf)
+                    };
+                    if let Err(err) = res
+                        && matches!(err.raw_os_error(), Some(libc::ENODEV | libc::EBADF))
+                    {
+                        break;
+                    }
+                }
+                FUSE_DESTROY => {
+                    queue.close();
+                    for w in workers.drain(..) {
+                        let _ = w.join();
+                    }
+                    let _ =
+                        dispatch_request(&hdr, body, backend.as_ref(), cfg, &mut sync_reply_buf);
+                    let _ = write_fuse_reply(raw_fuse_fd, &sync_reply_buf);
+                    break;
+                }
+                _ => {
+                    if workers.is_empty() {
+                        // Fallback to inline serial dispatch when no worker threads could spawn.
+                        match dispatch_request(
+                            &hdr,
+                            body,
+                            backend.as_ref(),
+                            cfg,
+                            &mut sync_reply_buf,
+                        ) {
+                            DispatchOutcome::NoReply => {}
+                            DispatchOutcome::Reply => {
+                                let res = {
+                                    let _guard = write_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    write_fuse_reply(raw_fuse_fd, &sync_reply_buf)
+                                };
+                                if let Err(err) = res
+                                    && matches!(
+                                        err.raw_os_error(),
+                                        Some(libc::ENODEV | libc::EBADF)
+                                    )
+                                {
+                                    break;
+                                }
+                            }
+                            DispatchOutcome::Destroy => {
+                                let _guard = write_lock
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let _ = write_fuse_reply(raw_fuse_fd, &sync_reply_buf);
+                                shutdown.store(true, Ordering::Release);
+                                signal_shutdown_eventfd(wake_fd.as_raw_fd());
+                                break;
+                            }
+                        }
+                    } else {
+                        let job = FuseJob {
+                            hdr,
+                            body: body.to_vec(),
+                        };
+                        if !queue.push(job, &shutdown) {
+                            break;
+                        }
+                    }
+                }
+            }
         }
-    }
+
+        queue.close();
+        for w in workers {
+            let _ = w.join();
+        }
+    });
 }
 
 fn read_fuse_request(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
@@ -1925,5 +2142,104 @@ mod tests {
         );
         assert!(!is_mount_point_active(&rel_mount_dir));
         assert!(!is_mount_point_active(&canon_mount_dir));
+    }
+
+    #[test]
+    fn fuse_loop_dispatches_concurrent_reads_in_parallel() {
+        struct BarrierFs {
+            barrier: std::sync::Barrier,
+        }
+
+        impl LazyRemoteFs for BarrierFs {
+            fn stat(&self, handle: u64) -> Result<LazyFsEntry, LazyFsError> {
+                Ok(LazyFsEntry {
+                    handle,
+                    parent_handle: LAZY_FS_ROOT_HANDLE,
+                    name: "f".to_string(),
+                    size_bytes: 4096,
+                    is_dir: handle == LAZY_FS_ROOT_HANDLE,
+                    mtime_unix_s: 0,
+                })
+            }
+
+            fn lookup(&self, _parent: u64, _name: &str) -> Result<LazyFsEntry, LazyFsError> {
+                Err(LazyFsError::NotFound)
+            }
+
+            fn readdir(&self, _dir: u64) -> Result<Vec<LazyFsEntry>, LazyFsError> {
+                Ok(Vec::new())
+            }
+
+            fn read_range(
+                &self,
+                _handle: u64,
+                offset: u64,
+                len: u32,
+            ) -> Result<Vec<u8>, LazyFsError> {
+                // Only succeeds if all 4 FUSE_READ requests execute concurrently!
+                self.barrier.wait();
+                Ok(vec![(offset & 0xFF) as u8; len as usize])
+            }
+        }
+
+        let (server_fd, client_fd) = create_comm_socketpair().expect("socketpair");
+        let _ = set_nonblocking(server_fd.as_raw_fd());
+        let wake_fd = Arc::new(create_shutdown_eventfd().expect("eventfd"));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let backend: Arc<dyn LazyRemoteFs> = Arc::new(BarrierFs {
+            barrier: std::sync::Barrier::new(4),
+        });
+        let cfg = WorkerConfig {
+            uid: 1000,
+            gid: 1000,
+            max_readahead: DEFAULT_MAX_READAHEAD,
+            direct_io: false,
+        };
+
+        let loop_shutdown = Arc::clone(&shutdown);
+        let loop_wake = Arc::clone(&wake_fd);
+        let loop_thread = std::thread::spawn(move || {
+            run_fuse_loop(server_fd, backend, cfg, loop_shutdown, loop_wake);
+        });
+
+        let client_raw = client_fd.as_raw_fd();
+        set_recv_timeout(client_raw, Duration::from_secs(3)).expect("recv timeout");
+
+        for i in 0u64..4 {
+            let total = (FUSE_IN_HEADER_LEN + FUSE_READ_IN_LEN) as u32;
+            let mut req = vec![0u8; total as usize];
+            write_u32_le(&mut req[0..4], total);
+            write_u32_le(&mut req[4..8], FUSE_READ);
+            write_u64_le(&mut req[8..16], 100 + i); // unique
+            write_u64_le(&mut req[16..24], 2); // nodeid
+            // FUSE_READ body: fh(0..8), offset(8..16), size(16..20)
+            let body = &mut req[FUSE_IN_HEADER_LEN..];
+            write_u64_le(&mut body[0..8], 2);
+            write_u64_le(&mut body[8..16], i);
+            write_u32_le(&mut body[16..20], 16);
+            write_fuse_reply(client_raw, &req).expect("send FUSE_READ");
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut resp = vec![0u8; 256];
+        for _ in 0..4 {
+            let n = read_fuse_request(client_raw, &mut resp).expect("recv FUSE_READ reply");
+            assert_eq!(n, FUSE_OUT_HEADER_LEN + 16);
+            let err = i32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
+            assert_eq!(err, 0);
+            let unique = read_u64_le(&resp[8..16]);
+            let expected_fill = (unique - 100) as u8;
+            assert!(
+                resp[FUSE_OUT_HEADER_LEN..n]
+                    .iter()
+                    .all(|&b| b == expected_fill)
+            );
+            seen.insert(unique);
+        }
+        assert_eq!(seen.len(), 4);
+
+        shutdown.store(true, Ordering::Release);
+        signal_shutdown_eventfd(wake_fd.as_raw_fd());
+        loop_thread.join().expect("fuse loop exits cleanly");
     }
 }

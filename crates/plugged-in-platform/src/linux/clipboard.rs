@@ -13,7 +13,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const WATCHER_DROP_TIMEOUT: Duration = Duration::from_millis(200);
+const FALLBACK_OBSERVE_INTERVAL: Duration = Duration::from_secs(2);
 
 use crate::traits::{
     CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_TEXT_UTF8, CLIPBOARD_MIME_URI_LIST, ClipboardGeneration,
@@ -34,6 +41,127 @@ enum Selected {
     Text(&'static str),
 }
 
+/// Persistent Wayland selection watcher (`wl-paste --watch echo`) that sets a dirty flag
+/// whenever the clipboard changes and is cleanly killed and reaped on [`Drop`].
+struct SelectionWatcher {
+    child: Child,
+    reaped: bool,
+    reader: Option<JoinHandle<()>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl SelectionWatcher {
+    fn spawn(mut cmd: Command, dirty: Arc<AtomicBool>, alive: Arc<AtomicBool>) -> Option<Self> {
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut stdout = child.stdout.take()?;
+        alive.store(true, Ordering::Release);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let reader_alive = Arc::clone(&alive);
+        let reader_dirty = Arc::clone(&dirty);
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::Builder::new()
+            .name("plugged-in-clip-watch".into())
+            .spawn(move || {
+                struct ReaderExitGuard {
+                    alive: Arc<AtomicBool>,
+                    dirty: Arc<AtomicBool>,
+                    done: Arc<(Mutex<bool>, Condvar)>,
+                }
+                impl Drop for ReaderExitGuard {
+                    fn drop(&mut self) {
+                        // Fall back to polling if the watcher exits unexpectedly.
+                        self.alive.store(false, Ordering::Release);
+                        self.dirty.store(true, Ordering::Release);
+                        let (lock, cv) = &*self.done;
+                        if let Ok(mut finished) = lock.lock() {
+                            *finished = true;
+                            cv.notify_all();
+                        }
+                    }
+                }
+                let _exit = ReaderExitGuard {
+                    alive: reader_alive,
+                    dirty: reader_dirty,
+                    done: reader_done,
+                };
+                let mut buf = [0u8; 64];
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => _exit.dirty.store(true, Ordering::Release),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok();
+        let Some(reader) = reader else {
+            let _ = child.kill();
+            let _ = child.wait();
+            alive.store(false, Ordering::Release);
+            return None;
+        };
+        Some(Self {
+            child,
+            reaped: false,
+            reader: Some(reader),
+            done,
+        })
+    }
+
+    fn reap_if_exited(&mut self) -> bool {
+        if self.reaped {
+            return true;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                self.reaped = true;
+                true
+            }
+            Ok(None) => false,
+        }
+    }
+}
+
+impl Drop for SelectionWatcher {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+        if let Some(reader) = self.reader.take() {
+            let (lock, cv) = &*self.done;
+            let deadline = Instant::now() + WATCHER_DROP_TIMEOUT;
+            let is_done = if let Ok(mut finished) = lock.lock() {
+                loop {
+                    if *finished {
+                        break true;
+                    }
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break false;
+                    };
+                    match cv.wait_timeout(finished, remaining) {
+                        Ok((guard, _)) => finished = guard,
+                        Err(_) => break false,
+                    }
+                }
+            } else {
+                false
+            };
+            if is_done {
+                let _ = reader.join();
+            }
+            // Otherwise detach cleanly so a descendant holding stdout open cannot hang Drop.
+        }
+    }
+}
+
 pub struct LinuxClipboard {
     wayland_display: Option<String>,
     xdg_runtime_dir: Option<String>,
@@ -48,6 +176,13 @@ pub struct LinuxClipboard {
     last_self_written_payload: Option<u64>,
     change_id: u64,
     staged: Vec<PathBuf>,
+    /// Set by `wl-paste --watch` whenever Wayland clipboard selection changes.
+    dirty: Arc<AtomicBool>,
+    /// `true` while the persistent `wl-paste --watch` process is running.
+    watcher_alive: Arc<AtomicBool>,
+    watcher_attempted: bool,
+    watcher: Option<SelectionWatcher>,
+    last_observe_at: Option<Instant>,
 }
 
 impl Default for LinuxClipboard {
@@ -99,6 +234,11 @@ impl LinuxClipboard {
             last_self_written_payload: None,
             change_id: 0,
             staged: Vec::new(),
+            dirty: Arc::new(AtomicBool::new(true)),
+            watcher_alive: Arc::new(AtomicBool::new(false)),
+            watcher_attempted: false,
+            watcher: None,
+            last_observe_at: None,
         }
     }
 
@@ -125,7 +265,7 @@ impl LinuxClipboard {
     }
 
     /// MIME targets currently offered by the CLIPBOARD selection.
-    fn list_types(&self) -> Vec<String> {
+    fn list_types_checked(&self) -> Result<Vec<String>, PlatformError> {
         let cmd = if self.wayland_display.is_some() {
             let mut c = self.wayland_cmd("wl-paste");
             c.arg("--list-types");
@@ -135,15 +275,18 @@ impl LinuxClipboard {
             c.args(["-o", "-selection", "clipboard", "-t", "TARGETS"]);
             c
         };
-        run_capped(cmd)
-            .map(|out| {
-                String::from_utf8_lossy(&out)
-                    .lines()
-                    .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default()
+        run_capped(cmd).map(|out| {
+            String::from_utf8_lossy(&out)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+    }
+
+    /// MIME targets currently offered by the CLIPBOARD selection.
+    fn list_types(&self) -> Vec<String> {
+        self.list_types_checked().unwrap_or_default()
     }
 
     /// Read the selection converted to `target`, buffering at most `cap + 1` bytes.
@@ -160,36 +303,139 @@ impl LinuxClipboard {
         run_capped(cmd)
     }
 
-    fn select(&self, types: &[String]) -> Option<Selected> {
+    fn select(&self, types: &[String]) -> (Option<Selected>, bool) {
         let has = |t: &str| types.iter().any(|x| x.eq_ignore_ascii_case(t));
         if has(CLIPBOARD_MIME_PNG) {
-            return Some(Selected::Png);
+            return (Some(Selected::Png), false);
         }
-        if has(CLIPBOARD_MIME_URI_LIST)
-            && let Ok(list) = self.read_target(CLIPBOARD_MIME_URI_LIST)
-            && let Some(path) = first_local_file(&String::from_utf8_lossy(&list))
-        {
-            return Some(Selected::File(path));
+        if has(CLIPBOARD_MIME_URI_LIST) {
+            match self.read_target(CLIPBOARD_MIME_URI_LIST) {
+                Ok(list) => {
+                    if let Some(path) = first_local_file(&String::from_utf8_lossy(&list)) {
+                        return (Some(Selected::File(path)), false);
+                    }
+                }
+                Err(_) => return (None, true),
+            }
         }
-        TEXT_TARGETS
+        let sel = TEXT_TARGETS
             .into_iter()
             .find(|t| has(t))
             .map(Selected::Text)
-            .or_else(|| types.is_empty().then_some(Selected::Text("text/plain")))
+            .or_else(|| types.is_empty().then_some(Selected::Text("text/plain")));
+        (sel, false)
     }
 
-    /// Re-observe the selection, bump the generation if its content changed, and return the
-    /// current generation plus the selected representation and its payload bytes.
+    fn ensure_watcher(&mut self) {
+        if self.watcher_attempted || self.wayland_display.is_none() {
+            return;
+        }
+        self.watcher_attempted = true;
+        let mut cmd = self.wayland_cmd("wl-paste");
+        cmd.args(["--watch", "echo"]);
+        self.watcher = SelectionWatcher::spawn(
+            cmd,
+            Arc::clone(&self.dirty),
+            Arc::clone(&self.watcher_alive),
+        );
+    }
+
+    fn reap_exited_watcher(&mut self) {
+        let should_drop = if !self.watcher_alive.load(Ordering::Acquire) {
+            self.watcher.is_some()
+        } else if let Some(w) = self.watcher.as_mut() {
+            w.reap_if_exited()
+        } else {
+            false
+        };
+        if should_drop {
+            self.watcher_alive.store(false, Ordering::Release);
+            self.dirty.store(true, Ordering::Release);
+            self.watcher.take();
+        }
+    }
+
+    /// Re-observe the selection when dirty (or when no Wayland watcher is alive), bump the
+    /// generation if its content changed, and return the current generation plus the selected
+    /// representation and its payload bytes.
     fn observe(&mut self) -> (ClipboardGeneration, Option<(Selected, Vec<u8>)>) {
-        let types = self.list_types();
-        let selected = self.select(&types);
+        self.reap_exited_watcher();
+        self.ensure_watcher();
+        if self.should_skip_observe() {
+            return (ClipboardGeneration(self.generation), None);
+        }
+        let (generation, payload, recoverable_err) = self.observe_live_inner();
+        self.apply_observe_outcome(recoverable_err);
+        (generation, payload)
+    }
+
+    /// Re-arm `dirty` on recoverable failures so the next poll retries; otherwise record the
+    /// successful observation timestamp for the coarse fallback reconciliation interval.
+    fn apply_observe_outcome(&mut self, recoverable_err: bool) {
+        if recoverable_err {
+            self.dirty.store(true, Ordering::Release);
+        } else {
+            self.last_observe_at = Some(Instant::now());
+        }
+    }
+
+    /// Returns `true` when a live selection watcher reports zero changes since the last read
+    /// and the coarse fallback reconciliation interval has not elapsed.
+    fn should_skip_observe(&self) -> bool {
+        self.watcher_alive.load(Ordering::Acquire)
+            && self
+                .last_observe_at
+                .is_some_and(|t| t.elapsed() < FALLBACK_OBSERVE_INTERVAL)
+            && !self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// Unconditionally read and hash the current selection (used for initial reads, after a
+    /// watcher notification, self-writes, and generation revalidation during reads).
+    fn observe_live(&mut self) -> (ClipboardGeneration, Option<(Selected, Vec<u8>)>) {
+        let (generation, payload, recoverable_err) = self.observe_live_inner();
+        self.apply_observe_outcome(recoverable_err);
+        (generation, payload)
+    }
+
+    fn observe_live_inner(&mut self) -> (ClipboardGeneration, Option<(Selected, Vec<u8>)>, bool) {
+        let types = match self.list_types_checked() {
+            Ok(types) => types,
+            Err(_) => return (ClipboardGeneration(self.generation), None, true),
+        };
+        let (selected, uri_list_err) = self.select(&types);
+        if uri_list_err {
+            return (ClipboardGeneration(self.generation), None, true);
+        }
+        let mut recoverable_err = false;
         let payload = selected.and_then(|sel| {
             let bytes = match &sel {
-                Selected::Png => self.read_target(CLIPBOARD_MIME_PNG).ok()?,
-                Selected::Text(t) => self.read_target(t).ok()?,
+                Selected::Png => match self.read_target(CLIPBOARD_MIME_PNG) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        recoverable_err = true;
+                        return None;
+                    }
+                },
+                Selected::Text(t) => match self.read_target(t) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        // Only treat a read failure as recoverable when the selection explicitly
+                        // advertised targets (empty `types` means empty clipboard).
+                        if !types.is_empty() {
+                            recoverable_err = true;
+                        }
+                        return None;
+                    }
+                },
                 // Files: fingerprint by path + size + mtime (never buffer the file to poll).
                 Selected::File(p) => {
-                    let meta = std::fs::metadata(p).ok()?;
+                    let meta = match std::fs::metadata(p) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            recoverable_err = true;
+                            return None;
+                        }
+                    };
                     let mtime = meta
                         .modified()
                         .ok()
@@ -200,6 +446,9 @@ impl LinuxClipboard {
             };
             Some((sel, bytes))
         });
+        if recoverable_err {
+            return (ClipboardGeneration(self.generation), None, true);
+        }
         let mut h = DefaultHasher::new();
         types.hash(&mut h);
         if let Some((sel, bytes)) = &payload {
@@ -211,7 +460,7 @@ impl LinuxClipboard {
             self.last_fingerprint = Some(fp);
             self.generation = self.generation.wrapping_add(1).max(1);
         }
-        (ClipboardGeneration(self.generation), payload)
+        (ClipboardGeneration(self.generation), payload, false)
     }
 
     fn read_payload(&self, mime_type: &str) -> Result<Vec<u8>, ClipboardReadError> {
@@ -268,7 +517,7 @@ impl LinuxClipboard {
 
     fn record_self_write(&mut self, payload_fingerprint: u64, staged: Option<PathBuf>) {
         self.last_self_written_payload = Some(payload_fingerprint);
-        let (generation, _) = self.observe();
+        let (generation, _) = self.observe_live();
         self.last_self_written_generation = Some(generation);
         self.last_seen_generation = Some(generation);
         for old in self.staged.drain(..) {
@@ -277,6 +526,16 @@ impl LinuxClipboard {
             }
         }
         self.staged.extend(staged);
+    }
+    fn current_generation_checked(&mut self) -> Result<ClipboardGeneration, ClipboardReadError> {
+        let (generation, _, recoverable_err) = self.observe_live_inner();
+        self.apply_observe_outcome(recoverable_err);
+        if recoverable_err {
+            return Err(ClipboardReadError::Platform(PlatformError::Unavailable(
+                "clipboard generation revalidation failed".into(),
+            )));
+        }
+        Ok(generation)
     }
 }
 
@@ -368,7 +627,7 @@ impl ClipboardProvider for LinuxClipboard {
     }
 
     fn current_generation(&mut self) -> ClipboardGeneration {
-        self.observe().0
+        self.observe_live().0
     }
 
     fn read_bytes_for_generation(
@@ -376,7 +635,7 @@ impl ClipboardProvider for LinuxClipboard {
         mime_type: &str,
         expected: ClipboardGeneration,
     ) -> Result<Vec<u8>, ClipboardReadError> {
-        let gen_before = self.current_generation();
+        let gen_before = self.current_generation_checked()?;
         if gen_before != expected {
             return Err(ClipboardReadError::StaleGeneration {
                 expected,
@@ -385,7 +644,7 @@ impl ClipboardProvider for LinuxClipboard {
         }
         let bytes = self.read_payload(mime_type)?;
         check_payload_size(bytes.len())?;
-        let gen_after = self.current_generation();
+        let gen_after = self.current_generation_checked()?;
         if gen_after != expected {
             return Err(ClipboardReadError::StaleGeneration {
                 expected,
@@ -404,6 +663,7 @@ impl ClipboardProvider for LinuxClipboard {
 
 impl Drop for LinuxClipboard {
     fn drop(&mut self) {
+        self.watcher.take();
         self.cleanup_staged_files();
     }
 }
@@ -512,5 +772,113 @@ mod tests {
         assert!(cb.write_bytes(CLIPBOARD_MIME_PNG, &big).is_err());
         assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_linux_dirty_flag_gates_idle_observe() {
+        let dir =
+            std::env::temp_dir().join(format!("plugged-in-linux-clip-gate-{}", std::process::id()));
+        let mut cb = LinuxClipboard::with_runtime(None, dir);
+        // No watcher alive -> never skips polling.
+        assert!(!cb.should_skip_observe());
+        // Watcher alive, no prior successful observe -> runs once for fallback reconciliation.
+        cb.watcher_alive.store(true, Ordering::Release);
+        assert!(!cb.should_skip_observe());
+        cb.apply_observe_outcome(false);
+        // Watcher alive, dirty initially true -> runs once and clears dirty.
+        assert!(!cb.should_skip_observe());
+        // Idle with watcher alive -> skips all forks and hashing.
+        assert!(cb.should_skip_observe());
+        assert!(cb.should_skip_observe());
+        // Selection change sets dirty -> runs once again, then returns to idle.
+        cb.dirty.store(true, Ordering::Release);
+        assert!(!cb.should_skip_observe());
+        assert!(cb.should_skip_observe());
+        // Coarse fallback interval forces reconciliation even when dirty stayed false.
+        cb.last_observe_at = Some(Instant::now() - FALLBACK_OBSERVE_INTERVAL);
+        assert!(!cb.should_skip_observe());
+    }
+
+    #[test]
+    fn clipboard_linux_recoverable_error_rearms_dirty() {
+        let dir = std::env::temp_dir().join(format!(
+            "plugged-in-linux-clip-retry-{}",
+            std::process::id()
+        ));
+        let mut cb = LinuxClipboard::with_runtime(None, dir);
+        cb.watcher_alive.store(true, Ordering::Release);
+        cb.apply_observe_outcome(false);
+        // Consume the dirty flag as `observe()` does before calling `observe_live_inner()`.
+        assert!(!cb.should_skip_observe());
+        assert!(cb.should_skip_observe());
+        // Simulate a transient read failure during live observation -> dirty must be re-armed.
+        cb.dirty.store(true, Ordering::Release);
+        assert!(!cb.should_skip_observe());
+        cb.apply_observe_outcome(true);
+        assert!(
+            !cb.should_skip_observe(),
+            "recoverable observe error must re-arm dirty so the next poll retries"
+        );
+    }
+
+    #[test]
+    fn clipboard_linux_reaps_exited_watcher_and_bounds_descendant_drop() {
+        let dirty = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
+        let mut cmd = Command::new("sh");
+        // Child exits immediately while a descendant keeps stdout open for 5 s.
+        cmd.args(["-c", "(sleep 5 &) ; echo changed; exit 0"]);
+        let watcher = SelectionWatcher::spawn(cmd, Arc::clone(&dirty), Arc::clone(&alive))
+            .expect("spawn watcher with lingering descendant");
+        let dir =
+            std::env::temp_dir().join(format!("plugged-in-linux-clip-reap-{}", std::process::id()));
+        let mut cb = LinuxClipboard::with_runtime(None, dir);
+        cb.dirty = Arc::clone(&dirty);
+        cb.watcher_alive = Arc::clone(&alive);
+        cb.watcher_attempted = true;
+        cb.watcher = Some(watcher);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while cb.watcher.as_mut().is_some_and(|w| !w.reap_if_exited()) {
+            assert!(Instant::now() < deadline, "watcher child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = Instant::now();
+        cb.reap_exited_watcher();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "reap/drop blocked on lingering descendant stdout: {:?}",
+            started.elapsed()
+        );
+        assert!(cb.watcher.is_none());
+        assert!(!cb.watcher_alive.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn clipboard_linux_watcher_kills_child_and_joins_on_drop() {
+        let dirty = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo changed; exec sleep 30"]);
+        let watcher = SelectionWatcher::spawn(cmd, Arc::clone(&dirty), Arc::clone(&alive))
+            .expect("spawn dummy watcher");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !dirty.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not signal dirty flag"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(alive.load(Ordering::Acquire));
+
+        let started = std::time::Instant::now();
+        drop(watcher);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "watcher teardown stalled: {:?}",
+            started.elapsed()
+        );
+        assert!(!alive.load(Ordering::Acquire));
     }
 }

@@ -12,7 +12,9 @@
 //! shape is cached and refreshed only when the WindowServer cursor seed changes (or every
 //! [`SHAPE_REFRESH_INTERVAL`] when the seed is unavailable).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,13 +29,40 @@ use plugged_in_protocol::{
 use crate::cursor::HostCursorSampler;
 use crate::macos::ffi::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayModeGetPixelWidth,
-    CGDisplayModeGetWidth, CGDisplayModeRef, CGDisplayModeRelease, CGDisplayRotation,
-    CGGetOnlineDisplayList, CGMainDisplayID, current_cursor_seed, is_cursor_visible,
+    CGDisplayModeGetWidth, CGDisplayModeRef, CGDisplayModeRelease,
+    CGDisplayRegisterReconfigurationCallback, CGDisplayRotation, CGGetOnlineDisplayList,
+    CGMainDisplayID, current_cursor_seed, is_cursor_visible,
 };
 use crate::macos::inject::current_cursor_pos;
 
 /// Shape refresh cadence when `CGSCurrentCursorSeed` is unavailable.
 pub const SHAPE_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Low-frequency fallback refresh cadence for cached display geometry in case a worker
+/// thread has no active CoreGraphics run loop to pump reconfiguration callbacks.
+pub const GEOMETRY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Monotonic generation bumped by CoreGraphics display reconfiguration callbacks.
+static DISPLAY_RECONFIG_GEN: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" fn on_display_reconfigured(
+    _display: CGDirectDisplayID,
+    _flags: u32,
+    _user_info: *mut c_void,
+) {
+    DISPLAY_RECONFIG_GEN.fetch_add(1, Ordering::Release);
+}
+
+fn ensure_display_reconfig_callback() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        // SAFETY: `on_display_reconfigured` is a valid process-lifetime C callback that only
+        // performs a lock-free atomic increment and never touches `user_info`.
+        let _ = unsafe {
+            CGDisplayRegisterReconfigurationCallback(on_display_reconfigured, std::ptr::null_mut())
+        };
+    });
+}
 
 /// Minimum delay between rebuilds of an incomplete standard-cursor table.
 const STANDARD_TABLE_RETRY: Duration = Duration::from_secs(5);
@@ -406,10 +435,39 @@ struct CachedCursorShape {
     info: CursorShapeInfo,
 }
 
+#[derive(Debug, Default)]
+struct DisplayGeometryCache {
+    generation: u64,
+    main_display: Option<(u32, Instant)>,
+    entries: HashMap<u32, (CapturedDisplayGeometry, Instant)>,
+}
+
+impl DisplayGeometryCache {
+    fn sync_generation(&mut self, current_gen: u64) {
+        if self.generation != current_gen {
+            self.generation = current_gen;
+            self.main_display = None;
+            self.entries.clear();
+        }
+    }
+
+    fn cached_main_display(&self, now: Instant) -> Option<u32> {
+        self.main_display
+            .and_then(|(id, at)| (now.duration_since(at) < GEOMETRY_REFRESH_INTERVAL).then_some(id))
+    }
+
+    fn cached_geometry(&self, display_id: u32, now: Instant) -> Option<CapturedDisplayGeometry> {
+        self.entries.get(&display_id).and_then(|(geom, at)| {
+            (now.duration_since(*at) < GEOMETRY_REFRESH_INTERVAL).then_some(*geom)
+        })
+    }
+}
+
 /// Live macOS [`HostCursorSampler`] (`CoreGraphics` position/visibility + `NSCursor` shape).
 #[derive(Debug)]
 pub struct MacCursorSampler {
     cache: Mutex<CachedCursorShape>,
+    geometry_cache: Mutex<DisplayGeometryCache>,
 }
 
 impl Default for MacCursorSampler {
@@ -421,13 +479,72 @@ impl Default for MacCursorSampler {
 impl MacCursorSampler {
     #[must_use]
     pub fn new() -> Self {
+        ensure_display_reconfig_callback();
         Self {
             cache: Mutex::new(CachedCursorShape {
                 seed: None,
                 refreshed_at: None,
                 info: FALLBACK_SHAPE,
             }),
+            geometry_cache: Mutex::new(DisplayGeometryCache {
+                generation: DISPLAY_RECONFIG_GEN.load(Ordering::Acquire),
+                main_display: None,
+                entries: HashMap::new(),
+            }),
         }
+    }
+
+    /// Cached display geometry keyed by `display_id`, invalidated on CoreGraphics
+    /// display reconfiguration callbacks or after [`GEOMETRY_REFRESH_INTERVAL`].
+    fn cached_display_geometry(
+        &self,
+        target_display_id: Option<u32>,
+    ) -> Option<CapturedDisplayGeometry> {
+        let now = Instant::now();
+        let current_gen = DISPLAY_RECONFIG_GEN.load(Ordering::Acquire);
+        let (resolved_id, cached_geom) = {
+            let mut cache = self
+                .geometry_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.sync_generation(current_gen);
+            let id = target_display_id.or_else(|| cache.cached_main_display(now));
+            let geom = id.and_then(|d| cache.cached_geometry(d, now));
+            (id, geom)
+        };
+        if let Some(geom) = cached_geom {
+            return Some(geom);
+        }
+        // Retry once if a display reconfiguration raced with the CoreGraphics query so stale
+        // geometry is never cached under the new generation.
+        let mut last_geom = None;
+        for attempt in 0..2 {
+            let gen_before = DISPLAY_RECONFIG_GEN.load(Ordering::Acquire);
+            // SAFETY: Read-only CoreGraphics query with no arguments.
+            let display_id = if attempt == 0 {
+                resolved_id.unwrap_or_else(|| unsafe { CGMainDisplayID() })
+            } else {
+                target_display_id.unwrap_or_else(|| unsafe { CGMainDisplayID() })
+            };
+            let geom = display_geometry_for_id(Some(display_id))?;
+            last_geom = Some(geom);
+            if DISPLAY_RECONFIG_GEN.load(Ordering::Acquire) != gen_before {
+                continue;
+            }
+            let mut cache = self
+                .geometry_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if DISPLAY_RECONFIG_GEN.load(Ordering::Acquire) == gen_before {
+                cache.sync_generation(gen_before);
+                if target_display_id.is_none() {
+                    cache.main_display = Some((display_id, now));
+                }
+                cache.entries.insert(display_id, (geom, now));
+            }
+            return Some(geom);
+        }
+        last_geom
     }
 
     /// Cached shape, refreshed only when the cursor seed changes (or the fallback interval
@@ -454,7 +571,7 @@ impl MacCursorSampler {
 
 impl HostCursorSampler for MacCursorSampler {
     fn sample(&self, target_display_id: Option<u32>) -> Option<HostCursorSample> {
-        let geom = display_geometry_for_id(target_display_id)?;
+        let geom = self.cached_display_geometry(target_display_id)?;
         let (x, y) = current_cursor_pos()?;
         let visible = is_cursor_visible();
         let info = self.current_shape();

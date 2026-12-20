@@ -11,6 +11,7 @@
 //!   macOS Spotlight / ImageCapture stop crawling virtual remote files.
 //! - Returns `NFS3ERR_ROFS` for every mutating NFSv3 procedure.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,12 +130,255 @@ pub const SPOTLIGHT_BLOCKER_HANDLE: u64 = u64::MAX - 1;
 pub const MAX_RPC_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Maximum simultaneous TCP connections served by [`LoopbackNfsServer`].
 pub const MAX_CONCURRENT_CONNS: usize = 16;
+/// Maximum in-flight NFSv3 RPCs dispatched concurrently across the server worker pool.
+const MAX_INFLIGHT_RPCS: usize = 16;
+/// Upper bound on cached immutable `handle -> LazyFsEntry` entries per loopback mount.
+const ATTR_CACHE_MAX_ENTRIES: usize = 4096;
+/// Upper bound on how long a cached entry may be reused by `READ` without revalidating.
+const ATTR_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct CachedEntry {
+    entry: LazyFsEntry,
+    cached_at: Instant,
+}
+
+struct RpcJob {
+    msg: Vec<u8>,
+    writer: Arc<Mutex<TcpStream>>,
+    stop: Arc<AtomicBool>,
+}
+
+struct RpcQueueState {
+    jobs: VecDeque<RpcJob>,
+    closing: bool,
+}
+
+struct RpcWorkerPool {
+    state: Mutex<RpcQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    active_workers: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl RpcWorkerPool {
+    fn start(ctx: &ServerContext) -> std::io::Result<Arc<Self>> {
+        let pool = Arc::new(Self {
+            state: Mutex::new(RpcQueueState {
+                jobs: VecDeque::with_capacity(MAX_INFLIGHT_RPCS),
+                closing: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            workers: Mutex::new(Vec::with_capacity(MAX_INFLIGHT_RPCS)),
+            active_workers: Arc::new((Mutex::new(0usize), Condvar::new())),
+        });
+        struct WorkerExitGuard {
+            active: Arc<(Mutex<usize>, Condvar)>,
+        }
+        impl Drop for WorkerExitGuard {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.active;
+                if let Ok(mut count) = lock.lock() {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        cv.notify_all();
+                    }
+                }
+            }
+        }
+        let mut spawn_err: Option<std::io::Error> = None;
+        {
+            let mut workers = pool
+                .workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for _ in 0..MAX_INFLIGHT_RPCS {
+                let p = Arc::clone(&pool);
+                let worker_ctx = ctx.clone();
+                let active = Arc::clone(&pool.active_workers);
+                if let Ok(mut count) = pool.active_workers.0.lock() {
+                    *count += 1;
+                }
+                match thread::Builder::new()
+                    .name("plugged-in-nfs-rpc".into())
+                    .spawn(move || {
+                        let _exit_guard = WorkerExitGuard { active };
+                        while let Some(job) = p.pop() {
+                            if job.stop.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            let Some(reply) = dispatch_rpc_message(&job.msg, &worker_ctx) else {
+                                let guard = job
+                                    .writer
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let _ = guard.shutdown(Shutdown::Both);
+                                continue;
+                            };
+                            if job.stop.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            let mut guard = job
+                                .writer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if write_rpc_record(&mut guard, &reply).is_err() {
+                                let _ = guard.shutdown(Shutdown::Both);
+                            }
+                        }
+                    }) {
+                    Ok(handle) => workers.push(handle),
+                    Err(err) => {
+                        let (lock, cv) = &*pool.active_workers;
+                        if let Ok(mut count) = lock.lock() {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                cv.notify_all();
+                            }
+                        }
+                        spawn_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(err) = spawn_err {
+            pool.shutdown_with_deadline(Instant::now() + SHUTDOWN_JOIN_TIMEOUT);
+            return Err(err);
+        }
+        Ok(pool)
+    }
+
+    fn push(&self, job: RpcJob) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.jobs.len() >= MAX_INFLIGHT_RPCS && !guard.closing {
+            if job.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            let (g, _) = self
+                .not_full
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = g;
+        }
+        if guard.closing || job.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        guard.jobs.push_back(job);
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<RpcJob> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(job) = guard.jobs.pop_front() {
+                self.not_full.notify_one();
+                return Some(job);
+            }
+            if guard.closing {
+                return None;
+            }
+            guard = self
+                .not_empty
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn shutdown_with_deadline(&self, deadline: Instant) {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.closing {
+                return;
+            }
+            guard.closing = true;
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+        }
+        let all_done = {
+            let (lock, cv) = &*self.active_workers;
+            if let Ok(mut count) = lock.lock() {
+                loop {
+                    if *count == 0 {
+                        break true;
+                    }
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break false;
+                    };
+                    match cv.wait_timeout(count, remaining) {
+                        Ok((guard, _)) => count = guard,
+                        Err(_) => break false,
+                    }
+                }
+            } else {
+                false
+            }
+        };
+        let workers: Vec<JoinHandle<()>> = self
+            .workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for w in workers {
+            if all_done || w.is_finished() {
+                let _ = w.join();
+            }
+            // Otherwise detach cleanly so a stalled backend read cannot hang shutdown/Drop.
+        }
+    }
+}
 
 #[derive(Clone)]
 struct ServerContext {
     backend: Arc<dyn LazyRemoteFs>,
+    attr_cache: Arc<Mutex<HashMap<u64, CachedEntry>>>,
     uid: u32,
     gid: u32,
+}
+
+impl ServerContext {
+    fn cache_entry(&self, entry: &LazyFsEntry) {
+        if let Ok(mut cache) = self.attr_cache.lock()
+            && (cache.contains_key(&entry.handle) || cache.len() < ATTR_CACHE_MAX_ENTRIES)
+        {
+            cache.insert(
+                entry.handle,
+                CachedEntry {
+                    entry: entry.clone(),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+    }
+
+    fn evict_entry(&self, handle: u64) {
+        if let Ok(mut cache) = self.attr_cache.lock() {
+            cache.remove(&handle);
+        }
+    }
+
+    fn cached_entry(&self, handle: u64) -> Option<LazyFsEntry> {
+        let mut cache = self.attr_cache.lock().ok()?;
+        let cached = cache.get(&handle)?;
+        if cached.cached_at.elapsed() < ATTR_CACHE_TTL {
+            Some(cached.entry.clone())
+        } else {
+            cache.remove(&handle);
+            None
+        }
+    }
 }
 
 /// Running loopback-only read-only Mount v3 + NFSv3 TCP server.
@@ -146,6 +390,7 @@ pub struct LoopbackNfsServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     active_streams: Arc<Mutex<Vec<(u64, TcpStream)>>>,
+    rpc_pool: Arc<RpcWorkerPool>,
     accept_done: Arc<(Mutex<bool>, Condvar)>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -170,26 +415,40 @@ impl LoopbackNfsServer {
         let stop = Arc::new(AtomicBool::new(false));
         let active_streams = Arc::new(Mutex::new(Vec::new()));
         let accept_done = Arc::new((Mutex::new(false), Condvar::new()));
-        let ctx = ServerContext { backend, uid, gid };
+        let ctx = ServerContext {
+            backend,
+            attr_cache: Arc::new(Mutex::new(HashMap::new())),
+            uid,
+            gid,
+        };
+        let rpc_pool = RpcWorkerPool::start(&ctx)?;
+        let pool_accept = Arc::clone(&rpc_pool);
         let stop_accept = Arc::clone(&stop);
         let streams_accept = Arc::clone(&active_streams);
         let done_accept = Arc::clone(&accept_done);
 
-        let accept_thread = thread::Builder::new()
+        let accept_thread = match thread::Builder::new()
             .name("plugged-in-nfs-accept".into())
             .spawn(move || {
-                accept_loop(listener, ctx, stop_accept, streams_accept);
+                accept_loop(listener, pool_accept, stop_accept, streams_accept);
                 let (lock, cv) = &*done_accept;
                 if let Ok(mut finished) = lock.lock() {
                     *finished = true;
                     cv.notify_all();
                 }
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                rpc_pool.shutdown_with_deadline(Instant::now() + SHUTDOWN_JOIN_TIMEOUT);
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             addr,
             stop,
             active_streams,
+            rpc_pool,
             accept_done,
             accept_thread: Some(accept_thread),
         })
@@ -210,13 +469,16 @@ impl LoopbackNfsServer {
     /// Stop accepting new connections, shut down active sockets, and wait up to a bounded
     /// deadline for worker threads to exit.
     pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if self.stop.swap(true, Ordering::AcqRel) {
+            return;
+        }
         shutdown_all_streams(&self.active_streams);
         // Wake `listener.accept()` immediately without polling.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+        // Single shared deadline across the accept thread and the entire RPC worker pool.
+        let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
         if let Some(handle) = self.accept_thread.take() {
             let (lock, cv) = &*self.accept_done;
-            let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
             let is_done = if let Ok(mut finished) = lock.lock() {
                 loop {
                     if *finished {
@@ -237,6 +499,7 @@ impl LoopbackNfsServer {
                 let _ = handle.join();
             }
         }
+        self.rpc_pool.shutdown_with_deadline(deadline);
     }
 }
 
@@ -280,7 +543,7 @@ impl Drop for ConnGuard {
 
 fn accept_loop(
     listener: TcpListener,
-    ctx: ServerContext,
+    rpc_pool: Arc<RpcWorkerPool>,
     stop: Arc<AtomicBool>,
     active_streams: Arc<Mutex<Vec<(u64, TcpStream)>>>,
 ) {
@@ -323,13 +586,13 @@ fn accept_loop(
             active_streams: Arc::clone(&active_streams),
             active_count: Arc::clone(&active_count),
         };
-        let worker_ctx = ctx.clone();
+        let conn_pool = Arc::clone(&rpc_pool);
         let worker_stop = Arc::clone(&stop);
         match thread::Builder::new()
             .name("plugged-in-nfs-conn".into())
             .spawn(move || {
                 let _guard = guard;
-                serve_connection(stream, &worker_ctx, &worker_stop);
+                serve_connection(stream, &conn_pool, &worker_stop);
             }) {
             Ok(handle) => workers.push(handle),
             Err(_) => {
@@ -368,19 +631,22 @@ fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
     }
 }
 
-fn serve_connection(mut stream: TcpStream, ctx: &ServerContext, stop: &AtomicBool) {
+fn serve_connection(mut stream: TcpStream, pool: &RpcWorkerPool, stop: &Arc<AtomicBool>) {
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let writer = Arc::new(Mutex::new(writer_stream));
     while !stop.load(Ordering::Acquire) {
         let msg = match read_rpc_record(&mut stream, stop) {
             Ok(Some(buf)) => buf,
             Ok(None) | Err(_) => return,
         };
-        let Some(reply) = dispatch_rpc_message(&msg, ctx) else {
-            return;
+        let job = RpcJob {
+            msg,
+            writer: Arc::clone(&writer),
+            stop: Arc::clone(stop),
         };
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        if write_rpc_record(&mut stream, &reply).is_err() {
+        if !pool.push(job) {
             return;
         }
     }
@@ -715,11 +981,30 @@ fn spotlight_blocker_entry() -> LazyFsEntry {
     }
 }
 
+fn stat_entry_fresh(ctx: &ServerContext, handle: u64) -> Result<LazyFsEntry, LazyFsError> {
+    if handle == SPOTLIGHT_BLOCKER_HANDLE {
+        return Ok(spotlight_blocker_entry());
+    }
+    match ctx.backend.stat(handle) {
+        Ok(entry) => {
+            ctx.cache_entry(&entry);
+            Ok(entry)
+        }
+        Err(err) => {
+            ctx.evict_entry(handle);
+            Err(err)
+        }
+    }
+}
+
 fn stat_entry(ctx: &ServerContext, handle: u64) -> Result<LazyFsEntry, LazyFsError> {
     if handle == SPOTLIGHT_BLOCKER_HANDLE {
         return Ok(spotlight_blocker_entry());
     }
-    ctx.backend.stat(handle)
+    if let Some(cached) = ctx.cached_entry(handle) {
+        return Ok(cached);
+    }
+    stat_entry_fresh(ctx, handle)
 }
 
 fn map_fs_error_to_nfs3(err: &LazyFsError) -> u32 {
@@ -775,6 +1060,7 @@ fn list_dir_entries_with_dots(
         if dir.handle == LAZY_FS_ROOT_HANDLE && child.name == SPOTLIGHT_BLOCKER_NAME {
             continue;
         }
+        ctx.cache_entry(&child);
         entries.push(child);
     }
     Ok(entries)
@@ -835,7 +1121,8 @@ fn handle_getattr(xid: u32, r: &mut XdrReader<'_>, ctx: &ServerContext) -> Vec<u
         }
     };
     let mut w = rpc_accepted_reply(xid, ACCEPT_SUCCESS);
-    match stat_entry(ctx, handle) {
+    // Always query the backend in GETATTR so revoked handles and size changes are never masked.
+    match stat_entry_fresh(ctx, handle) {
         Ok(entry) => {
             w.write_u32(NFS3_OK);
             w.write_fattr3(&entry, ctx.uid, ctx.gid);
@@ -896,6 +1183,7 @@ fn handle_lookup(xid: u32, r: &mut XdrReader<'_>, ctx: &ServerContext) -> Vec<u8
     };
     match resolved {
         Ok(entry) => {
+            ctx.cache_entry(&entry);
             w.write_u32(NFS3_OK);
             w.write_fh(entry.handle);
             w.write_post_op_attr(Some(&entry), ctx.uid, ctx.gid);
@@ -923,7 +1211,8 @@ fn handle_access(xid: u32, r: &mut XdrReader<'_>, ctx: &ServerContext) -> Vec<u8
         return rpc_accepted_reply(xid, ACCEPT_GARBAGE_ARGS).finish();
     };
     let mut w = rpc_accepted_reply(xid, ACCEPT_SUCCESS);
-    match stat_entry(ctx, handle) {
+    // Always query the backend in GETATTR so revoked handles and size changes are never masked.
+    match stat_entry_fresh(ctx, handle) {
         Ok(entry) => {
             // Read-only: mask out MODIFY | EXTEND | DELETE (RFC 1813 §3.3.4: directories use
             // ACCESS3_READ | ACCESS3_LOOKUP, not ACCESS3_EXECUTE).
@@ -958,20 +1247,34 @@ fn handle_read(xid: u32, r: &mut XdrReader<'_>, ctx: &ServerContext) -> Vec<u8> 
         return rpc_accepted_reply(xid, ACCEPT_GARBAGE_ARGS).finish();
     };
     let mut w = rpc_accepted_reply(xid, ACCEPT_SUCCESS);
-    let entry = match stat_entry(ctx, handle) {
-        Ok(e) => e,
-        Err(err) => {
-            w.write_u32(map_fs_error_to_nfs3(&err));
-            w.write_bool(false);
-            return w.finish();
-        }
+    let clamped = count.min(NFS_LOOPBACK_RTMAX);
+    let (mut entry, used_cache) = match ctx.cached_entry(handle) {
+        Some(cached) => (cached, true),
+        None => match stat_entry_fresh(ctx, handle) {
+            Ok(e) => (e, false),
+            Err(err) => {
+                w.write_u32(map_fs_error_to_nfs3(&err));
+                w.write_bool(false);
+                return w.finish();
+            }
+        },
     };
+    if used_cache && offset.saturating_add(u64::from(clamped)) >= entry.size_bytes {
+        // Revalidate near/past the cached EOF so a grown file never hits premature EOF.
+        entry = match stat_entry_fresh(ctx, handle) {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                w.write_u32(map_fs_error_to_nfs3(&err));
+                w.write_bool(false);
+                return w.finish();
+            }
+        };
+    }
     if entry.is_dir {
         w.write_u32(NFS3ERR_ISDIR);
         w.write_post_op_attr(Some(&entry), ctx.uid, ctx.gid);
         return w.finish();
     }
-    let clamped = count.min(NFS_LOOPBACK_RTMAX);
     if handle == SPOTLIGHT_BLOCKER_HANDLE || clamped == 0 || offset >= entry.size_bytes {
         let eof = offset >= entry.size_bytes || handle == SPOTLIGHT_BLOCKER_HANDLE;
         w.write_u32(NFS3_OK);
@@ -984,6 +1287,17 @@ fn handle_read(xid: u32, r: &mut XdrReader<'_>, ctx: &ServerContext) -> Vec<u8> 
     match ctx.backend.read_range(handle, offset, clamped) {
         Ok(mut data) => {
             data.truncate(clamped as usize);
+            if offset.saturating_add(data.len() as u64) > entry.size_bytes {
+                ctx.evict_entry(handle);
+                entry = match stat_entry_fresh(ctx, handle) {
+                    Ok(fresh) => fresh,
+                    Err(err) => {
+                        w.write_u32(map_fs_error_to_nfs3(&err));
+                        w.write_bool(false);
+                        return w.finish();
+                    }
+                };
+            }
             let eof =
                 data.is_empty() || offset.saturating_add(data.len() as u64) >= entry.size_bytes;
             w.write_u32(NFS3_OK);
@@ -993,6 +1307,7 @@ fn handle_read(xid: u32, r: &mut XdrReader<'_>, ctx: &ServerContext) -> Vec<u8> 
             w.write_opaque(&data);
         }
         Err(err) => {
+            ctx.evict_entry(handle);
             w.write_u32(map_fs_error_to_nfs3(&err));
             w.write_post_op_attr(Some(&entry), ctx.uid, ctx.gid);
         }
@@ -1919,5 +2234,510 @@ mod tests {
 
         drop(idle);
         drop(partial);
+    }
+
+    #[test]
+    fn nfs_loopback_read_skips_stat_rtt_after_lookup() {
+        struct StatCountingFs {
+            stat_calls: Arc<AtomicUsize>,
+            read_calls: Arc<AtomicUsize>,
+        }
+
+        impl LazyRemoteFs for StatCountingFs {
+            fn stat(&self, handle: u64) -> Result<LazyFsEntry, LazyFsError> {
+                self.stat_calls.fetch_add(1, Ordering::AcqRel);
+                match handle {
+                    LAZY_FS_ROOT_HANDLE => Ok(CountingLazyFs::root()),
+                    DEMO_HANDLE => Ok(CountingLazyFs::demo_file()),
+                    _ => Err(LazyFsError::NotFound),
+                }
+            }
+
+            fn lookup(&self, parent_handle: u64, name: &str) -> Result<LazyFsEntry, LazyFsError> {
+                if parent_handle == LAZY_FS_ROOT_HANDLE && name == "demo.bin" {
+                    Ok(CountingLazyFs::demo_file())
+                } else {
+                    Err(LazyFsError::NotFound)
+                }
+            }
+
+            fn readdir(&self, _dir_handle: u64) -> Result<Vec<LazyFsEntry>, LazyFsError> {
+                Ok(vec![CountingLazyFs::demo_file()])
+            }
+
+            fn read_range(
+                &self,
+                handle: u64,
+                offset: u64,
+                len: u32,
+            ) -> Result<Vec<u8>, LazyFsError> {
+                if handle != DEMO_HANDLE {
+                    return Err(LazyFsError::NotFound);
+                }
+                self.read_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(vec![(offset & 0xFF) as u8; len as usize])
+            }
+        }
+
+        let stat_calls = Arc::new(AtomicUsize::new(0));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let server = LoopbackNfsServer::start(Arc::new(StatCountingFs {
+            stat_calls: Arc::clone(&stat_calls),
+            read_calls: Arc::clone(&read_calls),
+        }))
+        .expect("start server");
+        let mut client = RpcClient::connect(server.addr());
+
+        let mut lk_args = XdrWriter::new();
+        lk_args.write_fh(LAZY_FS_ROOT_HANDLE);
+        lk_args.write_string("demo.bin");
+        let _ = client.call(NFS_PROG, NFS_VERS, NFSPROC3_LOOKUP, &lk_args.finish());
+
+        let stats_after_lookup = stat_calls.load(Ordering::Acquire);
+        for i in 0u64..4 {
+            let mut r_args = XdrWriter::new();
+            r_args.write_fh(DEMO_HANDLE);
+            r_args.write_u64(i * 64);
+            r_args.write_u32(64);
+            let resp = client.call(NFS_PROG, NFS_VERS, NFSPROC3_READ, &r_args.finish());
+            assert_eq!(XdrReader::new(&resp).read_u32(), Some(NFS3_OK));
+        }
+
+        assert_eq!(read_calls.load(Ordering::Acquire), 4);
+        assert_eq!(
+            stat_calls.load(Ordering::Acquire),
+            stats_after_lookup,
+            "READ must reuse cached immutable entry attrs without extra stat RTTs"
+        );
+    }
+
+    #[test]
+    fn nfs_loopback_getattr_detects_revoked_and_evicts_cache() {
+        struct RevocableFs {
+            revoked: Arc<AtomicBool>,
+        }
+
+        impl LazyRemoteFs for RevocableFs {
+            fn stat(&self, handle: u64) -> Result<LazyFsEntry, LazyFsError> {
+                match handle {
+                    LAZY_FS_ROOT_HANDLE => Ok(CountingLazyFs::root()),
+                    DEMO_HANDLE if self.revoked.load(Ordering::Acquire) => {
+                        Err(LazyFsError::Revoked)
+                    }
+                    DEMO_HANDLE => Ok(CountingLazyFs::demo_file()),
+                    _ => Err(LazyFsError::NotFound),
+                }
+            }
+
+            fn lookup(&self, parent_handle: u64, name: &str) -> Result<LazyFsEntry, LazyFsError> {
+                if parent_handle == LAZY_FS_ROOT_HANDLE && name == "demo.bin" {
+                    self.stat(DEMO_HANDLE)
+                } else {
+                    Err(LazyFsError::NotFound)
+                }
+            }
+
+            fn readdir(&self, _dir_handle: u64) -> Result<Vec<LazyFsEntry>, LazyFsError> {
+                Ok(vec![CountingLazyFs::demo_file()])
+            }
+
+            fn read_range(
+                &self,
+                handle: u64,
+                _offset: u64,
+                len: u32,
+            ) -> Result<Vec<u8>, LazyFsError> {
+                if handle == DEMO_HANDLE && !self.revoked.load(Ordering::Acquire) {
+                    Ok(vec![0xAB; len as usize])
+                } else {
+                    Err(LazyFsError::Revoked)
+                }
+            }
+        }
+
+        let revoked = Arc::new(AtomicBool::new(false));
+        let server = LoopbackNfsServer::start(Arc::new(RevocableFs {
+            revoked: Arc::clone(&revoked),
+        }))
+        .expect("start server");
+        let mut client = RpcClient::connect(server.addr());
+
+        // Populate attr_cache via LOOKUP.
+        let mut lk_args = XdrWriter::new();
+        lk_args.write_fh(LAZY_FS_ROOT_HANDLE);
+        lk_args.write_string("demo.bin");
+        let lk_resp = client.call(NFS_PROG, NFS_VERS, NFSPROC3_LOOKUP, &lk_args.finish());
+        assert_eq!(XdrReader::new(&lk_resp).read_u32(), Some(NFS3_OK));
+
+        // Revoke handle on backend; GETATTR must bypass cache and return NFS3ERR_STALE.
+        revoked.store(true, Ordering::Release);
+        let mut ga_args = XdrWriter::new();
+        ga_args.write_fh(DEMO_HANDLE);
+        let ga_resp = client.call(NFS_PROG, NFS_VERS, NFSPROC3_GETATTR, &ga_args.finish());
+        assert_eq!(XdrReader::new(&ga_resp).read_u32(), Some(NFS3ERR_STALE));
+
+        // Cache entry was evicted, so a subsequent READ also observes NFS3ERR_STALE.
+        let mut r_args = XdrWriter::new();
+        r_args.write_fh(DEMO_HANDLE);
+        r_args.write_u64(0);
+        r_args.write_u32(16);
+        let r_resp = client.call(NFS_PROG, NFS_VERS, NFSPROC3_READ, &r_args.finish());
+        assert_eq!(XdrReader::new(&r_resp).read_u32(), Some(NFS3ERR_STALE));
+    }
+
+    #[test]
+    fn nfs_loopback_read_detects_grown_file_without_premature_eof() {
+        struct GrowingFs {
+            data: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl LazyRemoteFs for GrowingFs {
+            fn stat(&self, handle: u64) -> Result<LazyFsEntry, LazyFsError> {
+                match handle {
+                    LAZY_FS_ROOT_HANDLE => Ok(CountingLazyFs::root()),
+                    DEMO_HANDLE => {
+                        let sz = self.data.lock().unwrap().len() as u64;
+                        Ok(LazyFsEntry {
+                            handle: DEMO_HANDLE,
+                            parent_handle: LAZY_FS_ROOT_HANDLE,
+                            name: "demo.bin".to_string(),
+                            size_bytes: sz,
+                            is_dir: false,
+                            mtime_unix_s: 1,
+                        })
+                    }
+                    _ => Err(LazyFsError::NotFound),
+                }
+            }
+
+            fn lookup(&self, parent_handle: u64, name: &str) -> Result<LazyFsEntry, LazyFsError> {
+                if parent_handle == LAZY_FS_ROOT_HANDLE && name == "demo.bin" {
+                    self.stat(DEMO_HANDLE)
+                } else {
+                    Err(LazyFsError::NotFound)
+                }
+            }
+
+            fn readdir(&self, _dir_handle: u64) -> Result<Vec<LazyFsEntry>, LazyFsError> {
+                Ok(vec![self.stat(DEMO_HANDLE)?])
+            }
+
+            fn read_range(
+                &self,
+                handle: u64,
+                offset: u64,
+                len: u32,
+            ) -> Result<Vec<u8>, LazyFsError> {
+                if handle != DEMO_HANDLE {
+                    return Err(LazyFsError::NotFound);
+                }
+                let data = self.data.lock().unwrap();
+                let start = (offset as usize).min(data.len());
+                let end = start.saturating_add(len as usize).min(data.len());
+                Ok(data[start..end].to_vec())
+            }
+        }
+
+        let data = Arc::new(Mutex::new(vec![b'a'; 10]));
+        let server = LoopbackNfsServer::start(Arc::new(GrowingFs {
+            data: Arc::clone(&data),
+        }))
+        .expect("start server");
+        let mut client = RpcClient::connect(server.addr());
+
+        // Cache initial size (10 bytes).
+        let mut lk_args = XdrWriter::new();
+        lk_args.write_fh(LAZY_FS_ROOT_HANDLE);
+        lk_args.write_string("demo.bin");
+        let _ = client.call(NFS_PROG, NFS_VERS, NFSPROC3_LOOKUP, &lk_args.finish());
+
+        // Grow file to 20 bytes and read past old EOF.
+        data.lock().unwrap().extend_from_slice(&[b'b'; 10]);
+        let mut r_args = XdrWriter::new();
+        r_args.write_fh(DEMO_HANDLE);
+        r_args.write_u64(0);
+        r_args.write_u32(20);
+        let resp = client.call(NFS_PROG, NFS_VERS, NFSPROC3_READ, &r_args.finish());
+        let mut rr = XdrReader::new(&resp);
+        assert_eq!(rr.read_u32(), Some(NFS3_OK));
+        let attr = read_post_op_attr(&mut rr).unwrap();
+        assert_eq!(attr.2, 20);
+        assert_eq!(rr.read_u32(), Some(20));
+        assert_eq!(rr.read_u32(), Some(1)); // eof at 20
+        let payload = rr.read_opaque().unwrap();
+        assert_eq!(payload.len(), 20);
+        assert!(payload[..10].iter().all(|&b| b == b'a'));
+        assert!(payload[10..].iter().all(|&b| b == b'b'));
+    }
+
+    #[test]
+    fn nfs_loopback_shutdown_detaches_stalled_worker_at_deadline() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let ctx = ServerContext {
+            backend: Arc::new({
+                struct StallFs {
+                    gate: Arc<(Mutex<bool>, Condvar)>,
+                    entered: Arc<(Mutex<bool>, Condvar)>,
+                }
+                impl LazyRemoteFs for StallFs {
+                    fn stat(&self, handle: u64) -> Result<LazyFsEntry, LazyFsError> {
+                        if handle == DEMO_HANDLE {
+                            Ok(CountingLazyFs::demo_file())
+                        } else {
+                            Err(LazyFsError::NotFound)
+                        }
+                    }
+                    fn lookup(&self, _p: u64, _n: &str) -> Result<LazyFsEntry, LazyFsError> {
+                        Err(LazyFsError::NotFound)
+                    }
+                    fn readdir(&self, _d: u64) -> Result<Vec<LazyFsEntry>, LazyFsError> {
+                        Ok(Vec::new())
+                    }
+                    fn read_range(
+                        &self,
+                        _h: u64,
+                        _o: u64,
+                        _l: u32,
+                    ) -> Result<Vec<u8>, LazyFsError> {
+                        {
+                            let (lock, cv) = &*self.entered;
+                            *lock.lock().unwrap() = true;
+                            cv.notify_all();
+                        }
+                        let (lock, cv) = &*self.gate;
+                        let mut release = lock.lock().unwrap();
+                        while !*release {
+                            release = cv.wait(release).unwrap();
+                        }
+                        Ok(Vec::new())
+                    }
+                }
+                StallFs {
+                    gate: Arc::clone(&gate),
+                    entered: Arc::clone(&entered),
+                }
+            }),
+            attr_cache: Arc::new(Mutex::new(HashMap::new())),
+            uid: 0,
+            gid: 0,
+        };
+        let pool = RpcWorkerPool::start(&ctx).expect("start pool");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        let mut w = XdrWriter::new();
+        w.write_u32(1);
+        w.write_u32(RPC_CALL);
+        w.write_u32(RPC_VERS);
+        w.write_u32(NFS_PROG);
+        w.write_u32(NFS_VERS);
+        w.write_u32(NFSPROC3_READ);
+        w.write_u32(AUTH_NULL);
+        w.write_u32(0);
+        w.write_u32(AUTH_NULL);
+        w.write_u32(0);
+        w.write_fh(DEMO_HANDLE);
+        w.write_u64(0);
+        w.write_u32(16);
+        assert!(pool.push(RpcJob {
+            msg: w.finish(),
+            writer: Arc::new(Mutex::new(server_stream)),
+            stop: Arc::new(AtomicBool::new(false)),
+        }));
+        {
+            let (lock, cv) = &*entered;
+            let mut started = lock.lock().unwrap();
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !*started {
+                let rem = dl
+                    .checked_duration_since(Instant::now())
+                    .expect("worker entered");
+                started = cv.wait_timeout(started, rem).unwrap().0;
+            }
+        }
+        let started_shutdown = Instant::now();
+        pool.shutdown_with_deadline(Instant::now() + Duration::from_millis(120));
+        let elapsed = started_shutdown.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "shutdown_with_deadline hung on stalled worker: {elapsed:?}"
+        );
+        // Release the stalled worker cleanly after verifying bounded shutdown.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        drop(client);
+    }
+
+    #[test]
+    fn nfs_loopback_pipelines_concurrent_xids_on_single_connection() {
+        struct DeadlineBarrier {
+            target: usize,
+            state: Mutex<(usize, bool)>,
+            cv: Condvar,
+            deadline: Instant,
+        }
+
+        impl DeadlineBarrier {
+            fn new(target: usize, timeout: Duration) -> Self {
+                Self {
+                    target,
+                    state: Mutex::new((0, false)),
+                    cv: Condvar::new(),
+                    deadline: Instant::now() + timeout,
+                }
+            }
+
+            fn wait(&self) -> bool {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.0 += 1;
+                if guard.0 >= self.target {
+                    guard.1 = true;
+                    self.cv.notify_all();
+                    return true;
+                }
+                while !guard.1 {
+                    let Some(remaining) = self.deadline.checked_duration_since(Instant::now())
+                    else {
+                        return false;
+                    };
+                    let (g, _) = self
+                        .cv
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = g;
+                }
+                true
+            }
+
+            fn release(&self) {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.1 = true;
+                self.cv.notify_all();
+            }
+        }
+
+        struct ReleaseOnDrop(Arc<DeadlineBarrier>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        struct BarrierReadFs {
+            barrier: Arc<DeadlineBarrier>,
+        }
+
+        impl LazyRemoteFs for BarrierReadFs {
+            fn stat(&self, handle: u64) -> Result<LazyFsEntry, LazyFsError> {
+                match handle {
+                    LAZY_FS_ROOT_HANDLE => Ok(CountingLazyFs::root()),
+                    DEMO_HANDLE => Ok(CountingLazyFs::demo_file()),
+                    _ => Err(LazyFsError::NotFound),
+                }
+            }
+
+            fn lookup(&self, parent_handle: u64, name: &str) -> Result<LazyFsEntry, LazyFsError> {
+                if parent_handle == LAZY_FS_ROOT_HANDLE && name == "demo.bin" {
+                    Ok(CountingLazyFs::demo_file())
+                } else {
+                    Err(LazyFsError::NotFound)
+                }
+            }
+
+            fn readdir(&self, _dir_handle: u64) -> Result<Vec<LazyFsEntry>, LazyFsError> {
+                Ok(vec![CountingLazyFs::demo_file()])
+            }
+
+            fn read_range(
+                &self,
+                _handle: u64,
+                offset: u64,
+                len: u32,
+            ) -> Result<Vec<u8>, LazyFsError> {
+                // Only unblocks when all 4 pipelined xids execute concurrently (bounded <= 3 s).
+                if !self.barrier.wait() {
+                    return Err(LazyFsError::Io("concurrent barrier timed out".into()));
+                }
+                Ok(vec![(offset & 0xFF) as u8; len as usize])
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let barrier = Arc::new(DeadlineBarrier::new(4, Duration::from_secs(2)));
+        let _release = ReleaseOnDrop(Arc::clone(&barrier));
+        let server =
+            LoopbackNfsServer::start(Arc::new(BarrierReadFs { barrier })).expect("start server");
+        let mut stream = TcpStream::connect(server.addr()).expect("connect");
+        stream.set_nodelay(true).unwrap();
+
+        // Warm attr cache with a single lookup first (optional, also tests 1-RTT pipelining).
+        for i in 0u32..4 {
+            let xid = 101 + i;
+            let mut w = XdrWriter::new();
+            w.write_u32(xid);
+            w.write_u32(RPC_CALL);
+            w.write_u32(RPC_VERS);
+            w.write_u32(NFS_PROG);
+            w.write_u32(NFS_VERS);
+            w.write_u32(NFSPROC3_READ);
+            w.write_u32(AUTH_NULL);
+            w.write_u32(0);
+            w.write_u32(AUTH_NULL);
+            w.write_u32(0);
+            w.write_fh(DEMO_HANDLE);
+            w.write_u64(u64::from(i));
+            w.write_u32(16);
+            write_rpc_record(&mut stream, &w.finish()).expect("send pipelined READ");
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("pipelined reads timed out");
+            stream.set_read_timeout(Some(remaining)).unwrap();
+            let mut resp = Vec::new();
+            loop {
+                let mut hdr = [0u8; 4];
+                stream
+                    .read_exact(&mut hdr)
+                    .expect("read pipelined record header before deadline");
+                let raw = u32::from_be_bytes(hdr);
+                let last = (raw & 0x8000_0000) != 0;
+                let frag_len = (raw & 0x7fff_ffff) as usize;
+                let start = resp.len();
+                resp.resize(start + frag_len, 0);
+                stream
+                    .read_exact(&mut resp[start..])
+                    .expect("read pipelined record body before deadline");
+                if last {
+                    break;
+                }
+            }
+            let mut r = XdrReader::new(&resp);
+            let xid = r.read_u32().unwrap();
+            assert_eq!(r.read_u32(), Some(RPC_REPLY));
+            assert_eq!(r.read_u32(), Some(MSG_ACCEPTED));
+            let _ = r.read_u32().unwrap();
+            let _ = r.read_opaque().unwrap();
+            assert_eq!(r.read_u32(), Some(ACCEPT_SUCCESS));
+            assert_eq!(r.read_u32(), Some(NFS3_OK));
+            let _ = read_post_op_attr(&mut r);
+            assert_eq!(r.read_u32(), Some(16));
+            let _ = r.read_u32(); // eof
+            let data = r.read_opaque().unwrap();
+            let expected_byte = (xid - 101) as u8;
+            assert!(data.iter().all(|&b| b == expected_byte));
+            seen.insert(xid);
+        }
+        assert_eq!(seen.len(), 4);
     }
 }

@@ -19,9 +19,10 @@ pub enum TrafficClass {
 pub enum BufferProfile {
     /// Interactive input/control: 256 KB send/recv (thousands of 128B bundles, zero bloat).
     Input,
-    /// Real-time 120Hz media: tiny 64 KB kernel send buffer (prevents hidden OS bufferbloat)
-    /// paired with a large receive buffer (up to 4 MB, dynamically probed against OS ceiling)
-    /// so receiver scheduling hiccups never drop incoming video slices.
+    /// Real-time 120Hz media: up to 512 KB kernel send buffer (matching Quinn's IDR burst budget
+    /// on macOS/Linux without `ENOBUFS`) stepped down cleanly on smaller OS ceilings, paired with
+    /// a large receive buffer (up to 4 MB, dynamically probed against OS ceiling) so receiver
+    /// scheduling hiccups never drop incoming video slices.
     Media,
 }
 
@@ -42,7 +43,7 @@ pub fn tune_udp_buffers(socket: &UdpSocket, profile: BufferProfile) -> GrantedBu
     let (send_ladder, recv_ladder): (&[usize], &[usize]) = match profile {
         BufferProfile::Input => (&[256 * 1024, 128 * 1024], &[256 * 1024, 128 * 1024]),
         BufferProfile::Media => (
-            &[64 * 1024, 48 * 1024],
+            &[512 * 1024, 256 * 1024, 128 * 1024, 64 * 1024],
             &[
                 4 * 1024 * 1024,
                 2 * 1024 * 1024,
@@ -178,4 +179,25 @@ pub fn apply_udp_qos(socket: &UdpSocket, class: TrafficClass) -> std::io::Result
 )))]
 pub fn apply_udp_qos(_socket: &UdpSocket, _class: TrafficClass) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_profile_grants_at_least_64k_send_buffer() {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+        let granted = tune_udp_buffers(&sock, BufferProfile::Media);
+        assert!(
+            granted.send_bytes >= 64 * 1024,
+            "expected Media SO_SNDBUF >= 64 KiB, got {}",
+            granted.send_bytes
+        );
+        assert!(
+            granted.recv_bytes >= 64 * 1024,
+            "expected Media SO_RCVBUF >= 64 KiB, got {}",
+            granted.recv_bytes
+        );
+    }
 }
