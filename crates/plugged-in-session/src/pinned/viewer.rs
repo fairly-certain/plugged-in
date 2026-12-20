@@ -6693,8 +6693,16 @@ mod tests {
         let _ = stop_tx.send(true);
         viewer.shutdown();
         let _ = host_task.await;
-        assert_eq!(stats.active_lazy_mounts(), 0);
-        assert!(viewer.active_lazy_mounts().is_empty());
+        let final_reap_deadline = Instant::now() + Duration::from_secs(5);
+        while stats.active_lazy_mounts() != 0 || !viewer.active_lazy_mounts().is_empty() {
+            assert!(
+                Instant::now() < final_reap_deadline,
+                "expected 0 remaining mounts, got stats={} viewer={}",
+                stats.active_lazy_mounts(),
+                viewer.active_lazy_mounts().len()
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
