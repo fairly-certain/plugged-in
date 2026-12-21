@@ -62,14 +62,19 @@ pub fn desktop_playback(track: Track) -> Result<AudioPlayback, String> {
 }
 
 /// Open platform host virtual microphone sink for `track`.
-/// On Linux this uses the zero-root PipeWire `"Plugged-In Microphone"`. Non-Linux
-/// platforms return `Err` (fail-closed) until Phase 2B adds macOS HAL support.
+/// On Linux this uses the zero-root PipeWire `"Plugged-In Microphone"`. On macOS this uses
+/// the signed `PluggedInAudio.driver` CoreAudio `AudioServerPlugIn` virtual microphone.
+/// Other platforms return `Err` (fail-closed).
 pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
     #[cfg(target_os = "linux")]
     {
         crate::linux_mic::desktop_mic_sink(track)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_mic::desktop_mic_sink(track)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = track;
         Err("desktop virtual microphone is not supported on this platform".into())

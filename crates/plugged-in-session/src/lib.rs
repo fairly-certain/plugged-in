@@ -32,6 +32,8 @@ pub mod mac_audio;
 #[cfg(target_os = "macos")]
 pub mod mac_audio_capture;
 #[cfg(target_os = "macos")]
+pub mod mac_mic;
+#[cfg(target_os = "macos")]
 pub mod mac_mic_capture;
 pub mod pifs_service;
 pub mod recovery;

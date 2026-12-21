@@ -5,6 +5,7 @@ pub mod mic_capture_ring;
 pub mod mobile;
 pub mod pcm;
 pub mod reserve;
+pub mod virtual_mic_ring;
 
 pub use reserve::{Reserve, adjust};
 

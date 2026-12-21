@@ -9,16 +9,18 @@ use plugged_in_media::audio::{
 };
 use plugged_in_media::linux::opus::MonoOpusDecoder;
 use plugged_in_media::linux::virtual_mic::{VirtualMic, VirtualMicRing};
+use plugged_in_media::now_monotonic_us;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const INGRESS_CAPACITY: usize = 32;
+const MAX_AGE_US: u64 = MAX_AGE.as_micros() as u64;
 
 enum MicCommand {
-    Packet(Instant, u64, Vec<u8>),
+    Packet(u64, u64, Vec<u8>),
     SetCodec(Codec),
     Mute(bool),
     Warm,
@@ -179,7 +181,7 @@ impl MicWorkerQueue {
         {
             q.remove(pos);
         }
-        q.push_back(MicCommand::Packet(Instant::now(), pkt_epoch, packet));
+        q.push_back(MicCommand::Packet(now_monotonic_us(), pkt_epoch, packet));
         self.ready.notify_one();
     }
 
@@ -331,6 +333,7 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
             let mut mic: Option<VirtualMic> = None;
             let mut playout = MicPlayout::new(active_track, 3).expect("15 ms fits MicPlayout");
             let mut playout_epoch: Option<u64> = None;
+            let mut last_decoded_rx_us: Option<u64> = None;
             let mut pcm = [0i16; MIC_SAMPLES];
 
             loop {
@@ -358,6 +361,7 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
                             playout =
                                 MicPlayout::new(active_track, 3).expect("15 ms fits MicPlayout");
                             playout_epoch = None;
+                            last_decoded_rx_us = None;
                             match codec {
                                 Codec::PcmS16Le => {
                                     decoder = None;
@@ -382,6 +386,7 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
                     Some(MicCommand::Mute(true)) => {
                         playout.flush_preserving_fence();
                         playout_epoch = None;
+                        last_decoded_rx_us = None;
                         if let Some(dec) = &mut decoder {
                             dec.reset();
                         }
@@ -400,8 +405,8 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
                             break;
                         }
                     }
-                    Some(MicCommand::Packet(rx_at, pkt_epoch, bytes)) => {
-                        if rx_at.elapsed() >= MAX_AGE
+                    Some(MicCommand::Packet(rx_us, pkt_epoch, bytes)) => {
+                        if now_monotonic_us().saturating_sub(rx_us) >= MAX_AGE_US
                             || worker_q.active_ingress_epoch() != Some(pkt_epoch)
                         {
                             continue;
@@ -412,6 +417,7 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
                                 dec.reset();
                             }
                             playout_epoch = Some(pkt_epoch);
+                            last_decoded_rx_us = None;
                         }
                         if !open_mic_if_needed(&mut mic, &worker_q) {
                             if worker_q.failed.load(Ordering::Acquire) {
@@ -427,8 +433,28 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
                         if !check_mic_health(&mut mic, &worker_q) {
                             break;
                         }
-                        if playout.push(&bytes) {
+                        let now_us = now_monotonic_us();
+                        if now_us.saturating_sub(rx_us) >= MAX_AGE_US {
+                            playout.flush_preserving_fence();
+                            continue;
+                        }
+                        if playout
+                            .oldest_rx_us()
+                            .is_some_and(|oldest| now_us.saturating_sub(oldest) >= MAX_AGE_US)
+                        {
+                            playout.flush_preserving_fence();
+                        }
+                        if playout.push_at(&bytes, rx_us) {
                             while let Some(m) = mic.as_ref() {
+                                let now_us = now_monotonic_us();
+                                if now_us.saturating_sub(rx_us) >= MAX_AGE_US
+                                    || playout.oldest_rx_us().is_some_and(|oldest| {
+                                        now_us.saturating_sub(oldest) >= MAX_AGE_US
+                                    })
+                                {
+                                    playout.flush_preserving_fence();
+                                    break;
+                                }
                                 let Some(expected_gen) =
                                     worker_q.capture_publish_gen_for_epoch(pkt_epoch)
                                 else {
@@ -436,29 +462,67 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
                                     playout_epoch = None;
                                     break;
                                 };
-                                match playout.pull_for_device(MIC_SAMPLES) {
+                                let (tick, item_rx_us) = playout.pull_for_device_with_rx(MIC_SAMPLES);
+                                match tick {
                                     Tick::Wait => break,
                                     Tick::Gap(_) => {
-                                        if let Some(dec) = &mut decoder {
-                                            if dec.conceal(&mut pcm).is_ok() {
-                                                let _ = m.push_pcm_if_gen(&pcm, expected_gen);
-                                            } else {
-                                                let _ = m.push_pcm_if_gen(
-                                                    &[0i16; MIC_SAMPLES],
-                                                    expected_gen,
-                                                );
+                                        let now_us = now_monotonic_us();
+                                        let valid_history = last_decoded_rx_us.filter(|&prev| {
+                                            now_us.saturating_sub(prev) < MAX_AGE_US
+                                        });
+                                        if let Some(history_rx_us) = valid_history {
+                                            if let Some(dec) = &mut decoder {
+                                                if dec.conceal(&mut pcm).is_ok() {
+                                                    if now_monotonic_us()
+                                                        .saturating_sub(history_rx_us)
+                                                        < MAX_AGE_US
+                                                    {
+                                                        let _ = m.push_pcm_at_origin_if_gen(
+                                                            &pcm,
+                                                            history_rx_us,
+                                                            expected_gen,
+                                                        );
+                                                    }
+                                                } else if now_monotonic_us()
+                                                    .saturating_sub(history_rx_us)
+                                                    < MAX_AGE_US
+                                                {
+                                                    let _ = m.push_pcm_at_origin_if_gen(
+                                                        &[0i16; MIC_SAMPLES],
+                                                        history_rx_us,
+                                                        expected_gen,
+                                                    );
+                                                }
                                             }
-                                        } else {
-                                            let _ = m.push_pcm_if_gen(
-                                                &[0i16; MIC_SAMPLES],
-                                                expected_gen,
-                                            );
+                                        } else if last_decoded_rx_us.take().is_some()
+                                            && let Some(dec) = &mut decoder
+                                        {
+                                            dec.reset();
                                         }
                                     }
                                     Tick::Data(_, payload) => {
+                                        let origin_us = item_rx_us.unwrap_or(rx_us);
+                                        let now_us = now_monotonic_us();
+                                        if last_decoded_rx_us.is_some_and(|prev| {
+                                            now_us.saturating_sub(prev) >= MAX_AGE_US
+                                        }) {
+                                            if let Some(dec) = &mut decoder {
+                                                dec.reset();
+                                            }
+                                            last_decoded_rx_us = None;
+                                        }
                                         if let Some(dec) = &mut decoder {
                                             if dec.decode(&payload, &mut pcm).is_ok() {
-                                                let _ = m.push_pcm_if_gen(&pcm, expected_gen);
+                                                last_decoded_rx_us = Some(origin_us);
+                                                if now_monotonic_us().saturating_sub(origin_us)
+                                                    < MAX_AGE_US
+                                                {
+                                                    let _ = m.push_pcm_at_origin_if_gen(
+                                                        &pcm,
+                                                        origin_us,
+                                                        expected_gen,
+                                                    );
+                                                }
                                             } else {
                                                 pcm.fill(0);
                                             }
@@ -468,7 +532,16 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
                                             {
                                                 *dst = i16::from_le_bytes(*src);
                                             }
-                                            let _ = m.push_pcm_if_gen(&pcm, expected_gen);
+                                            last_decoded_rx_us = Some(origin_us);
+                                            if now_monotonic_us().saturating_sub(origin_us)
+                                                < MAX_AGE_US
+                                            {
+                                                let _ = m.push_pcm_at_origin_if_gen(
+                                                    &pcm,
+                                                    origin_us,
+                                                    expected_gen,
+                                                );
+                                            }
                                         }
                                     }
                                 }

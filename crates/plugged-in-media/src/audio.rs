@@ -434,7 +434,7 @@ pub struct MicPlayout {
     delay: u64,
     started: bool,
     next: u64,
-    queue: VecDeque<(u64, Vec<u8>)>,
+    queue: VecDeque<(u64, u64, Vec<u8>)>,
     closed: bool,
     counts: Counts,
 }
@@ -463,8 +463,12 @@ impl MicPlayout {
         !self.queue.is_empty()
     }
 
+    pub fn oldest_rx_us(&self) -> Option<u64> {
+        self.queue.iter().map(|(_, rx_us, _)| *rx_us).min()
+    }
+
     pub fn flush_preserving_fence(&mut self) {
-        if let Some((last, _)) = self.queue.back() {
+        if let Some((last, _, _)) = self.queue.back() {
             self.next = self.next.max(last.saturating_add(1));
         }
         self.queue.clear();
@@ -478,6 +482,10 @@ impl MicPlayout {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> bool {
+        self.push_at(bytes, 0)
+    }
+
+    pub fn push_at(&mut self, bytes: &[u8], rx_us: u64) -> bool {
         if self.closed {
             return false;
         }
@@ -485,16 +493,16 @@ impl MicPlayout {
             self.counts.invalid += 1;
             return false;
         };
-        let mut inserted = self.push_primary(index, data);
+        let mut inserted = self.push_primary(index, rx_us, data);
         for (ridx, rdata) in redundant {
-            if self.push_redundant(ridx, rdata) {
+            if self.push_redundant_at(ridx, rx_us, rdata) {
                 inserted = true;
             }
         }
         inserted
     }
 
-    fn push_primary(&mut self, index: u64, data: &[u8]) -> bool {
+    fn push_primary(&mut self, index: u64, rx_us: u64, data: &[u8]) -> bool {
         if index < self.next {
             self.counts.late += 1;
             return false;
@@ -507,28 +515,32 @@ impl MicPlayout {
             let resume = index - self.delay / PERIOD_US;
             self.skip_to(resume);
         }
-        let pos = self.queue.partition_point(|(seq, _)| *seq < index);
-        if self.queue.get(pos).is_some_and(|(seq, _)| *seq == index) {
+        let pos = self.queue.partition_point(|(seq, _, _)| *seq < index);
+        if self.queue.get(pos).is_some_and(|(seq, _, _)| *seq == index) {
             self.counts.duplicate += 1;
             return false;
         }
-        self.queue.insert(pos, (index, data.to_vec()));
+        self.queue.insert(pos, (index, rx_us, data.to_vec()));
         self.counts.peak = self.counts.peak.max(self.queue.len());
         true
     }
 
     pub fn push_redundant(&mut self, index: u64, data: &[u8]) -> bool {
+        self.push_redundant_at(index, 0, data)
+    }
+
+    fn push_redundant_at(&mut self, index: u64, rx_us: u64, data: &[u8]) -> bool {
         if self.closed || !self.started || !self.track.valid(index, data.len()) {
             return false;
         }
         if index < self.next || index.saturating_sub(self.next) >= LIMIT as u64 {
             return false;
         }
-        let pos = self.queue.partition_point(|(seq, _)| *seq < index);
-        if self.queue.get(pos).is_some_and(|(seq, _)| *seq == index) {
+        let pos = self.queue.partition_point(|(seq, _, _)| *seq < index);
+        if self.queue.get(pos).is_some_and(|(seq, _, _)| *seq == index) {
             return false;
         }
-        self.queue.insert(pos, (index, data.to_vec()));
+        self.queue.insert(pos, (index, rx_us, data.to_vec()));
         self.counts.peak = self.counts.peak.max(self.queue.len());
         true
     }
@@ -536,14 +548,18 @@ impl MicPlayout {
     fn skip_to(&mut self, resume: u64) {
         self.counts.skipped = self.counts.skipped.saturating_add(resume - self.next);
         self.next = resume;
-        while self.queue.front().is_some_and(|(i, _)| *i < resume) {
+        while self.queue.front().is_some_and(|(i, _, _)| *i < resume) {
             self.queue.pop_front();
         }
     }
 
     pub fn pull_for_device(&mut self, buffered_samples: usize) -> Tick {
-        let Some(&(first, _)) = self.queue.front() else {
-            return Tick::Wait;
+        self.pull_for_device_with_rx(buffered_samples).0
+    }
+
+    pub fn pull_for_device_with_rx(&mut self, buffered_samples: usize) -> (Tick, Option<u64>) {
+        let Some(&(first, _, _)) = self.queue.front() else {
+            return (Tick::Wait, None);
         };
         let target = (self.delay / PERIOD_US) as usize + 1;
         let in_device = buffered_samples / MIC_SAMPLES;
@@ -554,7 +570,7 @@ impl MicPlayout {
             && buffered_samples >= 2 * MIC_SAMPLES
             && self.queue.len() < target
         {
-            return Tick::Wait;
+            return (Tick::Wait, None);
         }
         let first = self.queue[0].0;
         if first.saturating_sub(self.next) > self.delay / PERIOD_US {
@@ -562,16 +578,16 @@ impl MicPlayout {
         }
         let id = self.next;
         self.next = self.next.saturating_add(1);
-        if let Some((_, data)) = self.queue.pop_front_if(|(i, _)| *i == id) {
+        if let Some((_, rx_us, data)) = self.queue.pop_front_if(|(i, _, _)| *i == id) {
             self.counts.delivered += 1;
-            Tick::Data(id, data)
+            (Tick::Data(id, data), Some(rx_us))
         } else {
             self.counts.missing += 1;
             if self.queue.is_empty() {
                 self.started = false;
                 self.counts.rebuffered += 1;
             }
-            Tick::Gap(id)
+            (Tick::Gap(id), None)
         }
     }
 }

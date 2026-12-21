@@ -128,6 +128,14 @@ unsafe extern "C" {
         encoding: u32,
     ) -> CFStringRef;
 
+    pub fn CFStringCreateWithBytes(
+        alloc: CFAllocatorRef,
+        bytes: *const u8,
+        num_bytes: CFIndex,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> CFStringRef;
+
     pub fn CFDictionaryCreateMutable(
         allocator: CFAllocatorRef,
         capacity: CFIndex,

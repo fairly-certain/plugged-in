@@ -6,8 +6,8 @@
 //! matching track.
 use plugged_in_session::{
     HostSourceMode, PinnedHostConfig, PrestartedMonitorCapture,
-    audio::{AudioSource, desktop_track},
-    mac_audio_capture, run_desktop_host,
+    audio::{AudioSource, desktop_mic_sink, desktop_mic_track_for_binding, desktop_track},
+    mac_audio_capture, run_desktop_host, run_desktop_host_with_mic,
 };
 use plugged_in_transport::TransportSession;
 use std::time::Duration;
@@ -19,6 +19,31 @@ fn parse_opt_in(value: Option<&str>) -> bool {
 
 fn opted_in() -> bool {
     parse_opt_in(std::env::var("PLUGGED_IN_MAC_HOST_SOUND").ok().as_deref())
+}
+
+fn parse_virtual_mic_opt_in(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn virtual_mic_enabled() -> bool {
+    parse_virtual_mic_opt_in(std::env::var("PLUGGED_IN_HOST_VIRTUAL_MIC").ok().as_deref())
+}
+
+fn open_opt_in_virtual_mic(binding: &str) -> Option<plugged_in_session::audio::MicSink> {
+    if !virtual_mic_enabled() {
+        return None;
+    }
+    let track = desktop_mic_track_for_binding(binding);
+    match desktop_mic_sink(track) {
+        Ok(mut sink) => {
+            sink.set_mic_enabled(true);
+            Some(sink)
+        }
+        Err(err) => {
+            eprintln!("[plugged-in-seat] virtual microphone unavailable: {err}");
+            None
+        }
+    }
 }
 
 fn direct_display_eligible(
@@ -59,14 +84,18 @@ pub(super) async fn run(
         cfg.control_session.as_quinn().is_some(),
         cfg.media_session.network_path().is_relayed(),
     );
-    if !eligible || !opted_in() {
+    if !eligible {
         return run_desktop_host(cfg, prestarted, None).await;
+    }
+    let mic = open_opt_in_virtual_mic(binding);
+    if !opted_in() {
+        return run_desktop_host_with_mic(cfg, prestarted, None, mic).await;
     }
 
     let mut shutdown = cfg.shutdown.clone();
     let media = cfg.media_session.clone();
     let (source, grant) = AudioSource::pending(desktop_track(binding));
-    let video = run_desktop_host(cfg, prestarted, Some(grant));
+    let video = run_desktop_host_with_mic(cfg, prestarted, Some(grant), mic);
     tokio::pin!(video);
     let sound = hold(source, binding);
 
@@ -86,6 +115,22 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_mic_requires_explicit_opt_in() {
+        for value in [
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some("yes"),
+            Some("YES"),
+        ] {
+            assert!(parse_virtual_mic_opt_in(value));
+        }
+        for value in [None, Some(""), Some("0"), Some("false"), Some("no")] {
+            assert!(!parse_virtual_mic_opt_in(value));
+        }
+    }
 
     #[test]
     fn host_sound_requires_explicit_opt_in_and_direct_display_quinn_legs() {
