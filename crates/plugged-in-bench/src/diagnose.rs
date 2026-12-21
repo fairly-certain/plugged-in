@@ -100,11 +100,41 @@ pub struct DiagnoseResult {
     pub p99_ms: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ScenarioProfile {
+    Static,
+    ElevatorCollapse,
+    WifiIspScan,
+}
+
+/// Clean 5 ms Direct LAN Wi-Fi baseline (zero loss, 100 Mbps).
+const WIFI_ISP_SCAN_CLEAN: LinkCondition = LinkCondition {
+    one_way_ms: 2.5,
+    jitter_ms: 0.5,
+    loss_prob: 0.0,
+    burst_stay: 0.0,
+    bandwidth_mbps: 100.0,
+    contention_pause_prob: 0.0,
+    contention_pause_ms: 0.0,
+};
+
+/// Models an ISP router 5 GHz off-channel scan burst (observed on `PLAY_Swiatlowod_88CE_5G`):
+/// periodic 160 ms radio pauses every 500 ms with ~12% Gilbert-Elliott burst loss during the scan.
+const WIFI_ISP_SCAN_BURST: LinkCondition = LinkCondition {
+    one_way_ms: 2.5,
+    jitter_ms: 1.0,
+    loss_prob: 0.12,
+    burst_stay: 0.40,
+    bandwidth_mbps: 100.0,
+    contention_pause_prob: -500.0,
+    contention_pause_ms: 160.0,
+};
+
 #[allow(clippy::too_many_arguments)]
 async fn run_diagnosed_case(
     label: &str,
     initial: LinkCondition,
-    dynamic_collapse: bool,
+    profile: ScenarioProfile,
     interference_mbps: f64,
     opt_v4: bool,
     duration_secs: u64,
@@ -307,14 +337,27 @@ async fn run_diagnosed_case(
         if let Some(wait) = tick_target.checked_sub(origin.elapsed()) {
             tokio::time::sleep(wait).await;
         }
-        if dynamic_collapse {
-            let secs = origin.elapsed().as_secs_f64();
-            if phase == 0 && secs >= 1.5 {
-                proxy.set_condition(LinkCondition::POOR_ELEVATOR).await;
-                phase = 1;
-            } else if phase == 1 && secs >= 3.5 {
-                proxy.set_condition(LinkCondition::MOBILE_5G).await;
-                phase = 2;
+        match profile {
+            ScenarioProfile::Static => {}
+            ScenarioProfile::ElevatorCollapse => {
+                let secs = origin.elapsed().as_secs_f64();
+                if phase == 0 && secs >= 1.5 {
+                    proxy.set_condition(LinkCondition::POOR_ELEVATOR).await;
+                    phase = 1;
+                } else if phase == 1 && secs >= 3.5 {
+                    proxy.set_condition(LinkCondition::MOBILE_5G).await;
+                    phase = 2;
+                }
+            }
+            ScenarioProfile::WifiIspScan => {
+                let secs = origin.elapsed().as_secs_f64();
+                if phase == 0 && secs >= 2.0 {
+                    proxy.set_condition(WIFI_ISP_SCAN_BURST).await;
+                    phase = 1;
+                } else if phase == 1 && secs >= 4.0 {
+                    proxy.set_condition(WIFI_ISP_SCAN_CLEAN).await;
+                    phase = 2;
+                }
             }
         }
 
@@ -472,7 +515,7 @@ pub async fn run_diagnose_suite() -> (
     let _ = run_diagnosed_case(
         "lte_4g        | BASE (32B + ABRv1)",
         LinkCondition::LTE_4G,
-        false,
+        ScenarioProfile::Static,
         0.0,
         false,
         5,
@@ -481,7 +524,7 @@ pub async fn run_diagnose_suite() -> (
     let lte_opt = run_diagnosed_case(
         "lte_4g        | OPTv4(4xStr+ABRv4)",
         LinkCondition::LTE_4G,
-        false,
+        ScenarioProfile::Static,
         0.0,
         true,
         5,
@@ -494,7 +537,7 @@ pub async fn run_diagnose_suite() -> (
     let _ = run_diagnosed_case(
         "wifi+15M_bg   | BASE (32B + ABRv1)",
         LinkCondition::CAFE_WIFI,
-        false,
+        ScenarioProfile::Static,
         15.0,
         false,
         WIFI_SECS,
@@ -503,7 +546,7 @@ pub async fn run_diagnose_suite() -> (
     let wifi_opt = run_diagnosed_case(
         "wifi+15M_bg   | OPTv4(4xStr+ABRv4)",
         LinkCondition::CAFE_WIFI,
-        false,
+        ScenarioProfile::Static,
         15.0,
         true,
         WIFI_SECS,
@@ -513,7 +556,7 @@ pub async fn run_diagnose_suite() -> (
     let _ = run_diagnosed_case(
         "shared_ch_awdl| BASE (32B + ABRv1)",
         LinkCondition::SHARED_CHANNEL_AWDL,
-        false,
+        ScenarioProfile::Static,
         8.0,
         false,
         5,
@@ -522,7 +565,7 @@ pub async fn run_diagnose_suite() -> (
     let chan_opt = run_diagnosed_case(
         "shared_ch_awdl| OPTv4(4xStr+ABRv4)",
         LinkCondition::SHARED_CHANNEL_AWDL,
-        false,
+        ScenarioProfile::Static,
         8.0,
         true,
         5,
@@ -532,7 +575,7 @@ pub async fn run_diagnose_suite() -> (
     let _ = run_diagnosed_case(
         "elevator      | BASE (32B + ABRv1)",
         LinkCondition::MOBILE_5G,
-        true,
+        ScenarioProfile::ElevatorCollapse,
         0.0,
         false,
         5,
@@ -541,12 +584,57 @@ pub async fn run_diagnose_suite() -> (
     let elev_opt = run_diagnosed_case(
         "elevator      | OPTv4(4xStr+ABRv4)",
         LinkCondition::MOBILE_5G,
-        true,
+        ScenarioProfile::ElevatorCollapse,
         0.0,
         true,
         5,
     )
     .await;
+
+    // Direct 5 ms LAN Wi-Fi punctuated by a 2 s ISP router off-channel 5 GHz scan
+    // (periodic 160 ms pauses every 500 ms + ~12% burst loss), then 6 s clean recovery.
+    const ISP_SCAN_SECS: u64 = 10;
+    let _ = run_diagnosed_case(
+        "wifi_isp_scan | BASE (32B + ABRv1)",
+        WIFI_ISP_SCAN_CLEAN,
+        ScenarioProfile::WifiIspScan,
+        0.0,
+        false,
+        ISP_SCAN_SECS,
+    )
+    .await;
+    let isp_opt = run_diagnosed_case(
+        "wifi_isp_scan | OPTv4(4xStr+ABRv4)",
+        WIFI_ISP_SCAN_CLEAN,
+        ScenarioProfile::WifiIspScan,
+        0.0,
+        true,
+        ISP_SCAN_SECS,
+    )
+    .await;
+
+    // Enforce the wifi_isp_scan tightened regression gate inside `diagnose.rs` so
+    // `run_diagnose_suite`'s return tuple stays compatible with `main.rs`.
+    println!("\n=== OPTv4 TIGHTENED GATE CHECK (wifi_isp_scan) ===");
+    println!(
+        "  wifi_isp_scan:  vid={:.1}M (>= 18.0M), loss={:.2}% (<= 0.10%), bw_drops={}, P99={:.1}ms (<= 250.0ms)",
+        isp_opt.vid_mbps, isp_opt.unrecovered_loss_pct, isp_opt.bw_drops, isp_opt.p99_ms
+    );
+    assert!(
+        isp_opt.vid_mbps >= 18.0,
+        "wifi_isp_scan OPTv4 video bitrate regression: {:.2}M < 18.0M",
+        isp_opt.vid_mbps
+    );
+    assert!(
+        isp_opt.unrecovered_loss_pct <= 0.10,
+        "wifi_isp_scan OPTv4 unrecovered input loss regression: {:.2}% > 0.10%",
+        isp_opt.unrecovered_loss_pct
+    );
+    assert!(
+        isp_opt.p99_ms <= 250.0,
+        "wifi_isp_scan OPTv4 RTT P99 regression: {:.1}ms > 250.0ms",
+        isp_opt.p99_ms
+    );
 
     (lte_opt, wifi_opt, chan_opt, elev_opt)
 }

@@ -1,4 +1,4 @@
-//! Deterministic 4-tier network speed matrix integration suite (`Phase 6`).
+//! Deterministic 5-tier network speed matrix integration suite (`Phase 6`).
 //!
 //! Exercises the real production sender/receiver media control plane (`LiveVideoAbr`,
 //! `AdaptiveFps`, `StaticRefiner`, `hillclimb_support::send_scheduled`,
@@ -14,6 +14,9 @@
 //! 4. Near-3G Mobile (`230 ms` RTT, `40 ms` jitter, `2%` loss, `1.2 Mbps` per-datagram tail-drop
 //!    bottleneck, budget-aware wire sizing, direct-only `<= 16 KiB` static refinement, and
 //!    `<= 5.0 s` recovery to Fast WAN).
+//! 5. Direct LAN Wi-Fi ISP off-channel scan (`5 ms` clean LAN baseline, periodic `120–200 ms`
+//!    off-channel scan delay spikes with `~10–15%` burst loss, zero deadlock/collapse trap, and
+//!    prompt `<= 5.0 s` recovery to `>= 15 Mbps` with `0%` post-recovery loss).
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -147,13 +150,15 @@ impl TransportSession for RecordingTransportSession {
         mime_type: &'a str,
         data: &'a [u8],
         yielder: &'a mut PerPathBulkYielder,
-    ) -> impl std::future::Future<Output = Result<BulkTransferStats, TransportError>> + Send + 'a {
+    ) -> impl std::future::Future<Output = Result<BulkTransferStats, TransportError>> + Send + 'a
+    {
         self.inner
             .send_clipboard_bulk_paced(offer_id, mime_type, data, yielder)
     }
     fn recv_clipboard_bulk(
         &self,
-    ) -> impl std::future::Future<Output = Result<(u64, String, Vec<u8>), TransportError>> + Send {
+    ) -> impl std::future::Future<Output = Result<(u64, String, Vec<u8>), TransportError>> + Send
+    {
         self.inner.recv_clipboard_bulk()
     }
     fn close(&self) {
@@ -207,8 +212,9 @@ async fn send_frame_and_capture(
         .into_iter()
         .enumerate()
         .map(|(idx, (_, bytes))| {
-            let offset_us = pacing_burst
-                .map_or(0, |burst| ((idx / burst) as u64).saturating_mul(TX_PACING_QUANTUM_US));
+            let offset_us = pacing_burst.map_or(0, |burst| {
+                ((idx / burst) as u64).saturating_mul(TX_PACING_QUANTUM_US)
+            });
             (offset_us, bytes)
         })
         .collect();
@@ -788,10 +794,7 @@ async fn tier2_fast_wan_55ms_holds_high_bitrate_and_recovers_4pkt_bursts() {
                 8,
                 "4-slice fast-WAN frame 180 must emit 4 data (0 ms) + 4 deferred parity (+4 ms)"
             );
-            assert_eq!(
-                paced_slices.iter().filter(|(off, _)| *off == 0).count(),
-                4
-            );
+            assert_eq!(paced_slices.iter().filter(|(off, _)| *off == 0).count(), 4);
             assert_eq!(
                 paced_slices
                     .iter()
@@ -1332,15 +1335,8 @@ async fn tier4_near_3g_mobile_wire_budget_refinement_and_5s_recovery() {
             prod_cfg.min_parity_groups, 1,
             "production compute_slice_config at 750 kbps must cap min_parity_groups to 1"
         );
-        let (rep, budget_slices) = send_frame_and_capture(
-            &rec,
-            &f,
-            TAILSCALE_SAFE_MAX_DGRAM,
-            4,
-            true,
-            Some(750),
-        )
-        .await;
+        let (rep, budget_slices) =
+            send_frame_and_capture(&rec, &f, TAILSCALE_SAFE_MAX_DGRAM, 4, true, Some(750)).await;
         assert_eq!(
             budget_slices.len(),
             est_data + 1,
@@ -1563,4 +1559,475 @@ async fn tier4_near_3g_mobile_wire_budget_refinement_and_5s_recovery() {
         fps_recovered_at_us.is_some_and(|dt| dt <= 5_000_000),
         "AdaptiveFps recovery time must be <= 5.0 s (got {fps_recovered_at_us:?})"
     );
+}
+
+#[tokio::test]
+async fn tier5_lan_wifi_isp_off_channel_scan() {
+    let mut abr = LiveVideoAbr::new(1, 6_000, 750, 35_000);
+    let mut fps = AdaptiveFps::new(120);
+    let mut reasm = FrameReassembler::new(8).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+    let rec = RecordingTransportSession::new(LAN_MAX_DGRAM, 5);
+    let mut pipe = ChronologicalPipeline::new();
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Clean Direct LAN Wi-Fi (5 ms RTT, 0% loss, 0 ms jitter, 300 Mbps)
+    //          Ramps to >= 20 Mbps with zero false ABR cuts and zero FEC.
+    // -------------------------------------------------------------------------
+    let start_us: u64 = 1_000_000;
+    let phase1_end_us: u64 = start_us + 3_000_000;
+    let base_rtt_us: u64 = 5_000;
+    // 300 Mbps 5 GHz LAN Wi-Fi bearer (100 ms FIFO buffer = 3.75 MB).
+    let mut bottleneck = BottleneckQueue::new(300_000_000, 3_750_000, start_us);
+
+    let mut send_us = start_us;
+    let mut frame_id: u32 = 0;
+    let mut current_fec_group: usize = abr.poll_action(start_us, false).fec_group_size;
+    let mut pending_keyframe = false;
+    let mut drain_until_us: u64 = 0;
+
+    while send_us < phase1_end_us {
+        pipe.advance_to(send_us, &mut reasm, |ack| {
+            let cliff = abr.on_video_ack(
+                ack.ack_arrive_us,
+                1,
+                ack.ack_seq,
+                ack.last_decoded_frame,
+                ack.frames_fec_recovered,
+                ack.frames_dropped,
+                ack.needs_keyframe,
+                ack.echo_probe_us,
+                0,
+            );
+            assert!(
+                cliff.is_none(),
+                "clean 5 ms LAN Wi-Fi must never trigger a cliff cut (ack_seq={})",
+                ack.ack_seq
+            );
+            let act = abr.poll_action(ack.ack_arrive_us, false);
+            assert_eq!(
+                act.fec_group_size, 0,
+                "clean 5 ms LAN Wi-Fi must keep fec_group_size == 0"
+            );
+            assert!(act.drain_pause_ms.is_none());
+            assert!(!act.force_keyframe);
+            current_fec_group = act.fec_group_size;
+            fps.update(&abr, ack.ack_arrive_us, false, false);
+        });
+
+        let pre_act = abr.poll_action(send_us, false);
+        assert_eq!(pre_act.fec_group_size, 0);
+        current_fec_group = pre_act.fec_group_size;
+
+        frame_id += 1;
+        let current_fps = fps.ceiling();
+        let frame_interval_us = 1_000_000 / u64::from(current_fps);
+        let target_kbps = abr.current_kbps();
+        let payload_len =
+            ((u64::from(target_kbps) * 1_000 / 8) / u64::from(current_fps)).max(2_000) as usize;
+        let frame = make_frame(frame_id, payload_len, frame_id == 1, send_us);
+        pipe.register_frame(&frame);
+
+        let (_rep, paced_slices) = send_frame_and_capture(
+            &rec,
+            &frame,
+            LAN_MAX_DGRAM,
+            current_fec_group,
+            true,
+            Some(target_kbps),
+        )
+        .await;
+        for (offset_us, slice) in paced_slices {
+            let paced_send_us = send_us.saturating_add(offset_us);
+            let queue_delay_us = bottleneck
+                .try_enqueue(paced_send_us, slice.len() as u64)
+                .expect("clean 300 Mbps LAN Wi-Fi must not tail-drop");
+            let rx_arrive_us = paced_send_us + base_rtt_us / 2 + queue_delay_us;
+            pipe.push_datagram(rx_arrive_us, base_rtt_us / 2, send_us, slice);
+        }
+
+        send_us += frame_interval_us;
+    }
+
+    let mut last_phase1_ts_us = phase1_end_us;
+    while let Some(t) = pipe.next_event_time_us(&reasm) {
+        last_phase1_ts_us = last_phase1_ts_us.max(t);
+        pipe.advance_to(t, &mut reasm, |ack| {
+            let cliff = abr.on_video_ack(
+                ack.ack_arrive_us,
+                1,
+                ack.ack_seq,
+                ack.last_decoded_frame,
+                ack.frames_fec_recovered,
+                ack.frames_dropped,
+                ack.needs_keyframe,
+                ack.echo_probe_us,
+                0,
+            );
+            assert!(cliff.is_none());
+            let act = abr.poll_action(ack.ack_arrive_us, false);
+            assert_eq!(act.fec_group_size, 0);
+            assert!(act.drain_pause_ms.is_none());
+            assert!(!act.force_keyframe);
+            current_fec_group = act.fec_group_size;
+            fps.update(&abr, ack.ack_arrive_us, false, false);
+        });
+    }
+
+    let p1_stats = reasm.stats();
+    assert!(
+        abr.current_kbps() >= 20_000,
+        "Phase 1 clean 5 ms LAN Wi-Fi must reach >= 20 Mbps (got {} kbps)",
+        abr.current_kbps()
+    );
+    assert_eq!(p1_stats.frames_completed, u64::from(frame_id));
+    assert_eq!(p1_stats.frames_dropped_incomplete, 0);
+    assert_eq!(p1_stats.frames_lost_whole, 0);
+    assert_eq!(p1_stats.frames_suppressed_awaiting_keyframe, 0);
+
+    // -------------------------------------------------------------------------
+    // Phase 2: ISP Off-Channel 5 GHz Scan Burst Window (3.0 s)
+    //          Periodic 120–200 ms delay spikes + ~10–15% burst slice loss
+    //          (modelled on `PLAY_Swiatlowod_88CE_5G`). Verifies ABR reacts
+    //          without deadlocking or staying trapped at 0.75 Mbps / 20 fps.
+    // -------------------------------------------------------------------------
+    let p2_start_us = last_phase1_ts_us + 10_000;
+    let p2_end_us = p2_start_us + 3_000_000;
+    let mut p2_send_us = p2_start_us;
+    let mut p2_total_slices: u64 = 0;
+    let mut p2_dropped_slices: u64 = 0;
+    let mut p2_burst_slices: u64 = 0;
+    let mut p2_burst_dropped: u64 = 0;
+    let mut p2_min_kbps = abr.current_kbps();
+    let mut p2_min_fps = fps.ceiling();
+    let mut p2_completed_before = reasm.stats().frames_completed;
+    let mut p2_idr_count: u32 = 0;
+
+    // 4 scan delay spike amplitudes (ms) inside the 120–200 ms off-channel range.
+    const SCAN_SPIKE_RTT_US: [u64; 4] = [120_000, 160_000, 200_000, 150_000];
+    // Deterministic burst drop cadence inside each scan window: drops ~12.5% of slices
+    // (1 in 8 contiguous runs of 2 slices every 16 slices).
+    let mut burst_slice_counter: u64 = 0;
+
+    while p2_send_us < p2_end_us {
+        pipe.advance_to(p2_send_us, &mut reasm, |ack| {
+            let _ = abr.on_video_ack(
+                ack.ack_arrive_us,
+                1,
+                ack.ack_seq,
+                ack.last_decoded_frame,
+                ack.frames_fec_recovered,
+                ack.frames_dropped,
+                ack.needs_keyframe,
+                ack.echo_probe_us,
+                0,
+            );
+            let act = abr.poll_action(ack.ack_arrive_us, false);
+            fps.update(&abr, ack.ack_arrive_us, false, false);
+            current_fec_group = act.fec_group_size;
+            if act.force_keyframe {
+                pending_keyframe = true;
+            }
+            if let Some(pause_ms) = act.drain_pause_ms {
+                drain_until_us = drain_until_us.max(ack.ack_arrive_us + pause_ms * 1_000);
+            }
+            p2_min_kbps = p2_min_kbps.min(abr.current_kbps());
+            p2_min_fps = p2_min_fps.min(fps.ceiling());
+        });
+
+        let pre_act = abr.poll_action(p2_send_us, false);
+        current_fec_group = pre_act.fec_group_size;
+        if pre_act.force_keyframe {
+            pending_keyframe = true;
+        }
+        if let Some(pause_ms) = pre_act.drain_pause_ms {
+            drain_until_us = drain_until_us.max(p2_send_us + pause_ms * 1_000);
+        }
+
+        let current_fps = fps.ceiling();
+        let frame_interval_us = 1_000_000 / u64::from(current_fps);
+        if p2_send_us < drain_until_us {
+            p2_send_us += frame_interval_us;
+            continue;
+        }
+
+        frame_id += 1;
+        let is_keyframe = pending_keyframe;
+        pending_keyframe = false;
+        let target_kbps = abr.current_kbps();
+        let payload_len =
+            ((u64::from(target_kbps) * 1_000 / 8) / u64::from(current_fps)).max(2_000) as usize;
+        let frame = make_frame(frame_id, payload_len, is_keyframe, p2_send_us);
+        pipe.register_frame(&frame);
+
+        let (_rep, paced_slices) = send_frame_and_capture(
+            &rec,
+            &frame,
+            LAN_MAX_DGRAM,
+            current_fec_group,
+            true,
+            Some(target_kbps),
+        )
+        .await;
+        if is_keyframe {
+            abr.note_keyframe_sent(p2_send_us, frame_id);
+            p2_idr_count += 1;
+        }
+
+        // Periodic 500 ms scan cycle: 80 ms off-channel burst window, 420 ms clean 5 ms LAN.
+        let rel_us = p2_send_us - p2_start_us;
+        let cycle_idx = (rel_us / 500_000) as usize;
+        let cycle_phase_us = rel_us % 500_000;
+        let in_scan_burst = cycle_phase_us < 80_000;
+        let rtt_us = if in_scan_burst {
+            SCAN_SPIKE_RTT_US[cycle_idx % SCAN_SPIKE_RTT_US.len()]
+        } else {
+            base_rtt_us
+        };
+
+        for (offset_us, slice) in paced_slices {
+            p2_total_slices += 1;
+            let paced_send_us = p2_send_us.saturating_add(offset_us);
+            if in_scan_burst {
+                p2_burst_slices += 1;
+                let slot = burst_slice_counter % 16;
+                burst_slice_counter += 1;
+                if slot == 3 || slot == 4 {
+                    p2_dropped_slices += 1;
+                    p2_burst_dropped += 1;
+                    continue;
+                }
+            }
+            let queue_delay_us = bottleneck
+                .try_enqueue(paced_send_us, slice.len() as u64)
+                .expect("300 Mbps LAN Wi-Fi must not overflow during off-channel scan");
+            let rx_arrive_us = paced_send_us + rtt_us / 2 + queue_delay_us;
+            let rev_delay_us = rtt_us - rtt_us / 2;
+            pipe.push_datagram(rx_arrive_us, rev_delay_us, p2_send_us, slice);
+        }
+
+        p2_send_us += frame_interval_us;
+    }
+
+    let mut last_phase2_ts_us = p2_end_us;
+    while let Some(t) = pipe.next_event_time_us(&reasm) {
+        last_phase2_ts_us = last_phase2_ts_us.max(t);
+        pipe.advance_to(t, &mut reasm, |ack| {
+            let _ = abr.on_video_ack(
+                ack.ack_arrive_us,
+                1,
+                ack.ack_seq,
+                ack.last_decoded_frame,
+                ack.frames_fec_recovered,
+                ack.frames_dropped,
+                ack.needs_keyframe,
+                ack.echo_probe_us,
+                0,
+            );
+            let act = abr.poll_action(ack.ack_arrive_us, false);
+            fps.update(&abr, ack.ack_arrive_us, false, false);
+            current_fec_group = act.fec_group_size;
+            if act.force_keyframe {
+                pending_keyframe = true;
+            }
+        });
+    }
+
+    let p2_burst_loss_pct = (p2_burst_dropped as f64 / p2_burst_slices.max(1) as f64) * 100.0;
+    let p2_completed_frames = reasm.stats().frames_completed - p2_completed_before;
+    assert!(
+        p2_total_slices > 0 && p2_burst_dropped > 0,
+        "Phase 2 must inject real burst drops during scan windows"
+    );
+    assert!(
+        (10.0..=15.0).contains(&p2_burst_loss_pct),
+        "Phase 2 burst-window loss must be within 10–15% (got {p2_burst_loss_pct:.2}% = {p2_burst_dropped}/{p2_burst_slices})"
+    );
+    assert!(
+        p2_completed_frames >= 30,
+        "Phase 2 must keep delivering frames with zero deadlock (completed={p2_completed_frames}, idrs={p2_idr_count}, total_drops={p2_dropped_slices})"
+    );
+    // Clear Phase 2's recorded drop events before entering Phase 3 so the final
+    // `reasm.drain_drops().is_empty()` strictly verifies zero post-recovery drops.
+    let _ = reasm.drain_drops();
+    assert!(
+        p2_min_kbps > 750 && p2_min_fps >= 30,
+        "Phase 2 ISP scan must not collapse into a 0.75 Mbps / 20 fps trap (min_kbps={p2_min_kbps}, min_fps={p2_min_fps})"
+    );
+    p2_completed_before = reasm.stats().frames_completed;
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Post-Scan Recovery (up to 5.0 s, clean 5 ms LAN, 0% loss)
+    //          Must recover >= 15 Mbps within <= 5.0 s with 0% post-recovery loss.
+    // -------------------------------------------------------------------------
+    let p3_start_us = last_phase2_ts_us + 20_000;
+    let p3_deadline_us = p3_start_us + 5_000_000;
+    let p3_drops_before = reasm.stats().frames_dropped_incomplete + reasm.stats().frames_lost_whole;
+    let p3_suppressed_before = reasm.stats().frames_suppressed_awaiting_keyframe;
+    let mut p3_send_us = p3_start_us;
+    let mut p3_frames_sent: u64 = 0;
+    let mut bitrate_recovered_at_us: Option<u64> = None;
+    let mut fps_recovered_at_us: Option<u64> = None;
+
+    while p3_send_us < p3_deadline_us {
+        pipe.advance_to(p3_send_us, &mut reasm, |ack| {
+            let _ = abr.on_video_ack(
+                ack.ack_arrive_us,
+                1,
+                ack.ack_seq,
+                ack.last_decoded_frame,
+                ack.frames_fec_recovered,
+                ack.frames_dropped,
+                ack.needs_keyframe,
+                ack.echo_probe_us,
+                0,
+            );
+            let act = abr.poll_action(ack.ack_arrive_us, false);
+            fps.update(&abr, ack.ack_arrive_us, false, false);
+            current_fec_group = act.fec_group_size;
+            if act.force_keyframe {
+                pending_keyframe = true;
+            }
+            if let Some(pause_ms) = act.drain_pause_ms {
+                drain_until_us = drain_until_us.max(ack.ack_arrive_us + pause_ms * 1_000);
+            }
+            if bitrate_recovered_at_us.is_none() && abr.current_kbps() >= 15_000 {
+                bitrate_recovered_at_us = Some(ack.ack_arrive_us - p3_start_us);
+            }
+            if fps_recovered_at_us.is_none() && fps.ceiling() >= 60 {
+                fps_recovered_at_us = Some(ack.ack_arrive_us - p3_start_us);
+            }
+        });
+
+        let pre_act = abr.poll_action(p3_send_us, false);
+        current_fec_group = pre_act.fec_group_size;
+        if pre_act.force_keyframe {
+            pending_keyframe = true;
+        }
+        if let Some(pause_ms) = pre_act.drain_pause_ms {
+            drain_until_us = drain_until_us.max(p3_send_us + pause_ms * 1_000);
+        }
+
+        let current_fps = fps.ceiling();
+        let frame_interval_us = 1_000_000 / u64::from(current_fps);
+        if p3_send_us < drain_until_us {
+            p3_send_us += frame_interval_us;
+            continue;
+        }
+
+        frame_id += 1;
+        p3_frames_sent += 1;
+        let is_keyframe = pending_keyframe;
+        pending_keyframe = false;
+        let target_kbps = abr.current_kbps();
+        let payload_len =
+            ((u64::from(target_kbps) * 1_000 / 8) / u64::from(current_fps)).max(2_000) as usize;
+        let frame = make_frame(frame_id, payload_len, is_keyframe, p3_send_us);
+        pipe.register_frame(&frame);
+
+        let (_rep, paced_slices) = send_frame_and_capture(
+            &rec,
+            &frame,
+            LAN_MAX_DGRAM,
+            current_fec_group,
+            true,
+            Some(target_kbps),
+        )
+        .await;
+        if is_keyframe {
+            abr.note_keyframe_sent(p3_send_us, frame_id);
+        }
+
+        for (offset_us, slice) in paced_slices {
+            let paced_send_us = p3_send_us.saturating_add(offset_us);
+            let queue_delay_us = bottleneck
+                .try_enqueue(paced_send_us, slice.len() as u64)
+                .expect("clean 300 Mbps recovery LAN must not tail-drop");
+            let rx_arrive_us = paced_send_us + base_rtt_us / 2 + queue_delay_us;
+            pipe.push_datagram(rx_arrive_us, base_rtt_us / 2, p3_send_us, slice);
+        }
+
+        p3_send_us += frame_interval_us;
+    }
+
+    while let Some(t) = pipe.next_event_time_us(&reasm) {
+        pipe.advance_to(t, &mut reasm, |ack| {
+            let _ = abr.on_video_ack(
+                ack.ack_arrive_us,
+                1,
+                ack.ack_seq,
+                ack.last_decoded_frame,
+                ack.frames_fec_recovered,
+                ack.frames_dropped,
+                ack.needs_keyframe,
+                ack.echo_probe_us,
+                0,
+            );
+            let _ = abr.poll_action(ack.ack_arrive_us, false);
+            fps.update(&abr, ack.ack_arrive_us, false, false);
+            if bitrate_recovered_at_us.is_none()
+                && ack.ack_arrive_us <= p3_deadline_us
+                && abr.current_kbps() >= 15_000
+            {
+                bitrate_recovered_at_us = Some(ack.ack_arrive_us - p3_start_us);
+            }
+            if fps_recovered_at_us.is_none()
+                && ack.ack_arrive_us <= p3_deadline_us
+                && fps.ceiling() >= 60
+            {
+                fps_recovered_at_us = Some(ack.ack_arrive_us - p3_start_us);
+            }
+        });
+    }
+
+    let p3_stats = reasm.stats();
+    let p3_completed = p3_stats.frames_completed - p2_completed_before;
+    let p3_drops = (p3_stats.frames_dropped_incomplete + p3_stats.frames_lost_whole)
+        .saturating_sub(p3_drops_before);
+    let p3_suppressed = p3_stats
+        .frames_suppressed_awaiting_keyframe
+        .saturating_sub(p3_suppressed_before);
+
+    eprintln!(
+        "tier5_lan_wifi_isp_off_channel_scan: p2_burst_loss={p2_burst_loss_pct:.2}% p2_min_kbps={p2_min_kbps} p2_min_fps={p2_min_fps} p2_completed={p2_completed_frames} p2_idrs={p2_idr_count} | p3_sent={p3_frames_sent} p3_completed={p3_completed} p3_drops={p3_drops} p3_suppressed={p3_suppressed} end_kbps={} end_fps={} ema_rtt={:.2}ms min_rtt={:.2}ms ema_q={:.2}ms stressed={} fec_grp={current_fec_group} bitrate_recov_us={bitrate_recovered_at_us:?} fps_recov_us={fps_recovered_at_us:?}",
+        abr.current_kbps(),
+        fps.ceiling(),
+        abr.ema_rtt_ms(),
+        abr.min_rtt_ms(),
+        abr.ema_queue_ms(),
+        abr.is_stressed(p3_deadline_us),
+    );
+
+    assert!(
+        abr.current_kbps() >= 15_000,
+        "post-scan recovery must reach >= 15 Mbps (got {} kbps)",
+        abr.current_kbps()
+    );
+    assert!(
+        bitrate_recovered_at_us.is_some_and(|dt| dt <= 5_000_000),
+        "post-scan bitrate recovery must complete in <= 5.0 s (got {bitrate_recovered_at_us:?})"
+    );
+    assert!(
+        fps.ceiling() >= 60,
+        "post-scan recovery must restore >= 60 fps (got {} fps)",
+        fps.ceiling()
+    );
+    assert!(
+        fps_recovered_at_us.is_some_and(|dt| dt <= 5_000_000),
+        "post-scan fps recovery must complete in <= 5.0 s (got {fps_recovered_at_us:?})"
+    );
+    assert_eq!(
+        p3_drops, 0,
+        "post-recovery clean 5 ms LAN must have 0% frame loss (drops={p3_drops})"
+    );
+    assert_eq!(
+        p3_suppressed, 0,
+        "post-recovery clean 5 ms LAN must not suppress frames awaiting keyframe"
+    );
+    assert_eq!(
+        p3_completed, p3_frames_sent,
+        "100% of post-recovery frames must complete"
+    );
+    assert!(!reasm.needs_keyframe());
+    assert!(!abr.is_keyframe_pending());
+    assert!(reasm.drain_drops().is_empty());
 }
