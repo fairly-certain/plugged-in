@@ -103,6 +103,10 @@ impl VirtualAbrV4 {
         self.ema_jitter_ms
     }
 
+    pub fn ema_rtt_ms(&self) -> f64 {
+        self.ema_rtt_ms
+    }
+
     pub fn ema_loss_rate(&self) -> f64 {
         self.ema_loss_rate
     }
@@ -611,6 +615,22 @@ impl LiveVideoAbr {
     /// Smoothed queueing-delay estimate in milliseconds (read-only, for bulk yield pressure).
     pub fn ema_queue_ms(&self) -> f64 {
         self.inner.ema_queue_ms()
+    }
+
+    pub fn ema_rtt_ms(&self) -> f64 {
+        self.inner.ema_rtt_ms()
+    }
+
+    pub fn ema_jitter_ms(&self) -> f64 {
+        self.inner.ema_jitter_ms()
+    }
+
+    pub fn ema_loss_rate(&self) -> f64 {
+        self.inner.ema_loss_rate()
+    }
+
+    pub fn select_fec_pct(&self, now_us: u64) -> u8 {
+        self.inner.select_fec_pct(now_us)
     }
 
     /// Jitter-adjusted excess queueing-delay estimate in milliseconds.

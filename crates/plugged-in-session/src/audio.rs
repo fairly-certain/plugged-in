@@ -75,7 +75,7 @@ impl SoundIndicator {
 }
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -141,6 +141,9 @@ struct Shared {
     state: Mutex<State>,
     ready: Notify,
     pending: AtomicBool,
+    silence_blocks: AtomicU64,
+    read_gaps: AtomicU64,
+    drift_realigns: AtomicU64,
 }
 
 impl Shared {
@@ -197,6 +200,9 @@ impl AudioSource {
             state: Mutex::default(),
             ready: Notify::new(),
             pending: AtomicBool::new(false),
+            silence_blocks: AtomicU64::new(0),
+            read_gaps: AtomicU64::new(0),
+            drift_realigns: AtomicU64::new(0),
         });
         (Self(shared.clone()), AudioGrant(shared))
     }
@@ -274,6 +280,21 @@ impl AudioSource {
         self.0.state.lock().unwrap().stats
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_silence_block(&self) {
+        self.0.silence_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_read_gap(&self) {
+        self.0.read_gaps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_drift_realign(&self) {
+        self.0.drift_realigns.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// No subsequent enqueue or network submission can cross this fence.
     pub fn revoke(&self) {
         self.0.revoke();
@@ -295,6 +316,24 @@ impl AudioGrant {
     pub(crate) fn reader(&self) -> impl Fn(&[u8]) + Send + 'static + use<> {
         let shared = self.0.clone();
         move |d| shared.renew(d, Instant::now())
+    }
+
+    pub(crate) fn snapshot(&self) -> crate::host_media_log::HostAudioSnapshot {
+        let s = self.0.state.lock().unwrap();
+        let now = Instant::now();
+        crate::host_media_log::HostAudioSnapshot {
+            sent: s.stats.sent,
+            bytes: s.stats.bytes,
+            expired: s.stats.expired,
+            overflow: s.stats.overflow,
+            rejected: s.stats.rejected,
+            silence_blocks: self.0.silence_blocks.load(Ordering::Relaxed),
+            read_gaps: self.0.read_gaps.load(Ordering::Relaxed),
+            drift_realigns: self.0.drift_realigns.load(Ordering::Relaxed),
+            lease_active: s.until.is_some_and(|end| now < end),
+            revoked: s.revoked,
+            failed: s.failed,
+        }
     }
 
     pub(crate) async fn ready(grant: Option<&Self>) {

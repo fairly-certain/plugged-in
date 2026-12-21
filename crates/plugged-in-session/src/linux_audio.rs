@@ -238,6 +238,8 @@ fn record(
                     return Err(format!("output monitor exited: {status}"));
                 }
             }
+            let prev_gaps = assembler.read_gaps;
+            let prev_realigns = assembler.drift_realigns;
             for index in assembler.poll_silence(now) {
                 if !source.requested() {
                     break;
@@ -248,7 +250,14 @@ fn record(
                     .ok_or("invalid Opus block")?;
                 if source.submit(framed, Instant::now()) {
                     started.store(true, Ordering::Release);
+                    source.record_silence_block();
                 }
+            }
+            for _ in prev_gaps..assembler.read_gaps {
+                source.record_read_gap();
+            }
+            for _ in prev_realigns..assembler.drift_realigns {
+                source.record_drift_realign();
             }
             continue;
         };
@@ -256,6 +265,8 @@ fn record(
             return Err("output monitor closed".into());
         }
         let now = Instant::now();
+        let prev_gaps = assembler.read_gaps;
+        let prev_realigns = assembler.drift_realigns;
         for (index, first, block) in assembler.push(&read_buf[..n], now) {
             for (sample, bytes) in pcm.iter_mut().zip(block.as_chunks::<2>().0) {
                 *sample = i16::from_ne_bytes(*bytes);
@@ -267,6 +278,12 @@ fn record(
             if source.submit(framed, first) {
                 started.store(true, Ordering::Release);
             }
+        }
+        for _ in prev_gaps..assembler.read_gaps {
+            source.record_read_gap();
+        }
+        for _ in prev_realigns..assembler.drift_realigns {
+            source.record_drift_realign();
         }
     }
     Ok(())
@@ -292,6 +309,8 @@ struct BlockAssembler {
     stream_origin: Option<Instant>,
     last_real_audio: Instant,
     next_silence: Option<Instant>,
+    read_gaps: u64,
+    drift_realigns: u64,
 }
 
 impl BlockAssembler {
@@ -304,6 +323,8 @@ impl BlockAssembler {
             stream_origin: None,
             last_real_audio: now,
             next_silence: None,
+            read_gaps: 0,
+            drift_realigns: 0,
         }
     }
 
@@ -311,13 +332,21 @@ impl BlockAssembler {
         if now.saturating_duration_since(self.last_real_audio) < SILENCE_START {
             return Vec::new();
         }
+        let entering_silence = self.next_silence.is_none();
         self.filled = 0;
         let blocks = silence_blocks_due(now, &mut self.next_silence, SILENCE_PERIOD);
         if blocks == 0 {
             return Vec::new();
         }
+        if entering_silence {
+            self.read_gaps = self.read_gaps.saturating_add(1);
+        }
         let origin = *self.stream_origin.get_or_insert(now);
+        let prev_index = self.index;
         self.index = advance_index_to_elapsed(self.index, origin, now, blocks);
+        if self.index > prev_index {
+            self.drift_realigns = self.drift_realigns.saturating_add(1);
+        }
         let mut out = Vec::with_capacity(blocks);
         for _ in 0..blocks {
             out.push(self.index);
@@ -329,8 +358,13 @@ impl BlockAssembler {
     fn push(&mut self, mut bytes: &[u8], now: Instant) -> Vec<(u64, Instant, [u8; SAMPLES * 2])> {
         // Only discard partial pre-gap bytes after a genuine >= 50 ms pause
         // (strictly above 1024-frame 21.33 ms and 2048-frame 42.67 ms PipeWire callbacks).
-        if self.filled > 0 && now.saturating_duration_since(self.last_real_audio) >= SILENCE_START {
-            self.filled = 0;
+        if now.saturating_duration_since(self.last_real_audio) >= SILENCE_START {
+            if self.next_silence.is_none() {
+                self.read_gaps = self.read_gaps.saturating_add(1);
+            }
+            if self.filled > 0 {
+                self.filled = 0;
+            }
         }
         self.last_real_audio = now;
         self.next_silence = None;
@@ -349,6 +383,7 @@ impl BlockAssembler {
                 let elapsed = elapsed_blocks(origin, self.first);
                 if elapsed.saturating_sub(self.index) >= DRIFT_REALIGN_BLOCKS {
                     self.index = elapsed;
+                    self.drift_realigns = self.drift_realigns.saturating_add(1);
                 }
                 let index = self.index;
                 self.index += 1;

@@ -2819,6 +2819,8 @@ async fn run_streamer(
 
             let mut last_media_network_path: NetworkPath = media_session.network_path();
             let mut recovery_suppressor = HostRecoverySuppressor::default();
+            let mut host_media_log = crate::host_media_log::HostMediaLogger::default_for_session();
+            host_media_log.log_lifecycle("session_start", "active", audio.is_some());
             // 10 Hz path/tier observation so relay clamping engages and lifts even on a static screen
             // (no frames flowing) and time-driven stress presets advance.
             let mut path_tick = tokio::time::interval(Duration::from_millis(100));
@@ -2944,6 +2946,34 @@ async fn run_streamer(
                         // 100 ms so they never fill (256 KiB) on long sessions.
                         if let Some(ref tele) = telemetry {
                             tele.drain_producers();
+                        }
+                        if let Ok(gate) = abr.lock() {
+                            let now_us = now_monotonic_us();
+                            let v = gate.abr();
+                            let video_snap = crate::host_media_log::HostVideoSnapshot {
+                                abr_mbps: f64::from(v.current_kbps()) / 1000.0,
+                                min_rtt_ms: v.min_rtt_ms(),
+                                ema_rtt_ms: v.ema_rtt_ms(),
+                                ema_jitter_ms: v.ema_jitter_ms(),
+                                ema_queue_ms: v.ema_queue_ms(),
+                                ema_loss_rate: v.ema_loss_rate(),
+                                fec_pct: v.select_fec_pct(now_us),
+                                is_stressed: v.is_stressed(now_us),
+                                is_jittery: v.is_jittery(now_us),
+                                keyframe_pending: v.is_keyframe_pending(),
+                                video_paused: relay_clamp.video_paused(),
+                                path_relayed: last_media_network_path.is_relayed(),
+                                frames_sent: stats.frames_sent.load(Ordering::Relaxed),
+                                oversized_drops: stats
+                                    .oversized_datagram_drops
+                                    .load(Ordering::Relaxed),
+                                rebinds: stats.rebinds.load(Ordering::Relaxed),
+                                path_switches: stats.path_switches.load(Ordering::Relaxed),
+                                control_rx: stats.control_packets_rx.load(Ordering::Relaxed),
+                            };
+                            drop(gate);
+                            let audio_snap = audio.as_ref().map(AudioGrant::snapshot);
+                            host_media_log.maybe_log(Instant::now(), video_snap, audio_snap);
                         }
                     }
                     maybe_frame = frame_rx.recv() => {
@@ -3172,6 +3202,23 @@ async fn run_streamer(
                 }
             }
 
+            host_media_log.log_lifecycle(
+                "session_end",
+                if shutdown_requested {
+                    "user_stop"
+                } else if sleep_ack.is_some() {
+                    "system_sleep"
+                } else if revoked {
+                    "revoked"
+                } else if superseded {
+                    "superseded"
+                } else if disconnected {
+                    "disconnected"
+                } else {
+                    "ended"
+                },
+                audio.is_some(),
+            );
             cursor_worker = Some((cursor_task, cursor_spawned_at));
             bulk_worker = bulk_task;
         }
