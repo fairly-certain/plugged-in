@@ -352,6 +352,17 @@ impl Playout {
     /// configured priming delay. A paused source then resumes from actual data
     /// without advancing its sequence fence to an invented future index.
     pub fn pull_for_device_at(&mut self, buffered_frames: usize, now_us: u64) -> Tick {
+        self.pull_for_device_at_with_target(buffered_frames, now_us, 0)
+    }
+
+    /// Variant of [`Self::pull_for_device_at`] that aligns the backlog ceiling
+    /// and retention floor with the sink's active protected reserve target.
+    pub fn pull_for_device_at_with_target(
+        &mut self,
+        buffered_frames: usize,
+        now_us: u64,
+        target_blocks: usize,
+    ) -> Tick {
         if let Some(r) = &self.recovery
             && let Some(start) = r.first_us
             && let Some(&(last, _)) = self.queue.back()
@@ -370,17 +381,28 @@ impl Playout {
             let pos = self.queue.partition_point(|(seq, _)| *seq < oldest);
             self.skip_to(self.queue[pos].0);
         }
-        self.pull_for_device(buffered_frames)
+        self.pull_for_device_with_target(buffered_frames, target_blocks)
     }
 
     /// Alternative to tick for hardware-clocked sinks. The device holds
     /// the jitter reserve. A late worker wake must not discard audio the
     /// device still needs, or invent loss when no successor has arrived.
     pub fn pull_for_device(&mut self, buffered_frames: usize) -> Tick {
+        self.pull_for_device_with_target(buffered_frames, 0)
+    }
+
+    /// Variant of [`Self::pull_for_device`] that widens the `2 * target`
+    /// backlog cap and `retain` floor when the sink raises its protected
+    /// reserve target above `delay_blocks + 1`.
+    pub fn pull_for_device_with_target(
+        &mut self,
+        buffered_frames: usize,
+        target_blocks: usize,
+    ) -> Tick {
         let Some(&(first, _)) = self.queue.front() else {
             return Tick::Wait;
         };
-        let target = (self.delay / PERIOD_US) as usize + 1;
+        let target = ((self.delay / PERIOD_US) as usize + 1).max(target_blocks.min(LIMIT));
         // Count both queues. Allow bursts up to twice the reserve, then
         // shed old encoded packets before decoding. Never replay a stall.
         let in_device = buffered_frames / FRAMES;
@@ -542,6 +564,54 @@ mod tests {
         assert_eq!(q.pull_for_device(3 * FRAMES), Tick::Data(6, vec![6]));
         assert!(!q.has_pending());
         assert_eq!(q.counts().skipped, 5);
+    }
+
+    #[test]
+    fn protected_reserve_target_avoids_skipping_until_twice_active_target() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        // With Reserve protecting 6 blocks (30 ms) already in the device and
+        // 3 packets queued (total = 9), the old hardcoded 2 * 4 = 8 cap would
+        // skip packets and destroy the protected reserve.
+        for id in 0..3 {
+            assert!(q.push(0, &packet(id)));
+        }
+        assert_eq!(
+            q.pull_for_device_with_target(6 * FRAMES, 6),
+            Tick::Data(0, vec![0])
+        );
+        assert_eq!(q.counts().skipped, 0);
+        assert_eq!(
+            q.pull_for_device_with_target(6 * FRAMES, 6),
+            Tick::Data(1, vec![1])
+        );
+        assert_eq!(
+            q.pull_for_device_with_target(6 * FRAMES, 6),
+            Tick::Data(2, vec![2])
+        );
+        assert_eq!(q.counts().skipped, 0);
+
+        // Backlog above 2 * 6 = 12 still sheds stale queued packets cleanly
+        // (6 in device + 7 queued = 13 > 12 -> retain 1 newest packet).
+        for id in 3..10 {
+            assert!(q.push(5_000, &packet(id)));
+        }
+        assert_eq!(
+            q.pull_for_device_at_with_target(6 * FRAMES, 5_000, 6),
+            Tick::Data(9, vec![9])
+        );
+        assert!(!q.has_pending());
+        assert_eq!(q.counts().skipped, 6);
+
+        // Steady-state target (3 <= default 4) keeps the original 2 * 4 = 8 cap.
+        let mut steady = Playout::new(TRACK, 3).unwrap();
+        for id in 0..3 {
+            assert!(steady.push(0, &packet(id)));
+        }
+        assert_eq!(
+            steady.pull_for_device_with_target(6 * FRAMES, 3),
+            Tick::Data(2, vec![2])
+        );
+        assert_eq!(steady.counts().skipped, 2);
     }
 
     #[test]

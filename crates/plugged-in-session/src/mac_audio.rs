@@ -8,15 +8,18 @@ use plugged_in_media::audio::{
 #[cfg(target_os = "macos")]
 use plugged_in_media::mac_audio::Output;
 use plugged_in_media::now_monotonic_us;
+use std::collections::VecDeque;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BATCH: usize = 16;
+/// Bounded drop-oldest ingress buffer (64 * 5 ms = 320 ms) so Wi-Fi scan
+/// bursts evict stale queued audio instead of discarding the live edge.
+const INGRESS_CAPACITY: usize = 64;
 const STALE_CHANNEL_AGE_US: u64 = 35_000;
 /// Bound stale queued or unprimed playout independently of packet arrival or
 /// `AudioPlayback`'s lease. Keeps host-loss audio strictly well under 1.2 s.
@@ -39,6 +42,9 @@ trait PlaybackOutput {
     fn concealment_wait(&self) -> Option<Duration>;
     fn conceal_if_due(&mut self) -> Result<(), String>;
     fn writable_reserve(&mut self) -> Result<Option<usize>, String>;
+    fn target_blocks(&self) -> usize {
+        0
+    }
     fn play(&mut self, tick: Tick) -> Result<(), String>;
 }
 
@@ -62,6 +68,10 @@ impl PlaybackOutput for Output {
 
     fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
         Output::writable_reserve(self)
+    }
+
+    fn target_blocks(&self) -> usize {
+        Output::target_blocks(self)
     }
 
     fn play(&mut self, tick: Tick) -> Result<(), String> {
@@ -217,7 +227,21 @@ where
     O: PlaybackOutput + 'static,
     F: FnOnce(Arc<AtomicBool>, Arc<DeviceClockMetrics>) -> Result<O, String> + Send + 'static,
 {
-    let (tx, rx) = mpsc::sync_channel(BATCH);
+    playback_with_output_and_timeout(track, stale_timeout, Duration::from_secs(3), open)
+}
+
+fn playback_with_output_and_timeout<O, F>(
+    track: Track,
+    stale_timeout: Duration,
+    startup_timeout: Duration,
+    open: F,
+) -> Result<AudioPlayback, String>
+where
+    O: PlaybackOutput + 'static,
+    F: FnOnce(Arc<AtomicBool>, Arc<DeviceClockMetrics>) -> Result<O, String> + Send + 'static,
+{
+    let ingress = Arc::new(IngressQueue::new(INGRESS_CAPACITY));
+    let worker_ingress = Arc::clone(&ingress);
     let (ready, wait) = mpsc::channel();
     let paused = Arc::new(AtomicBool::new(false));
     let gate = paused.clone();
@@ -236,10 +260,11 @@ where
                     return;
                 }
             };
-            if ready.send(Ok(())).is_ok()
+            if !exiting.load(Ordering::Acquire)
+                && ready.send(Ok(())).is_ok()
                 && let Err(error) = run(
                     track,
-                    rx,
+                    &worker_ingress,
                     &gate,
                     &exiting,
                     &worker_telemetry,
@@ -249,36 +274,169 @@ where
             {
                 eprintln!("screen audio stopped: {error}");
             }
+            worker_ingress.close();
         })
         .map_err(|e| e.to_string())?;
-    wait.recv_timeout(Duration::from_secs(3))
-        .map_err(|e| e.to_string())??;
-    Ok(AudioPlayback::new(
-        track,
-        Arc::new(Sink {
+    match wait.recv_timeout(startup_timeout) {
+        Ok(Ok(())) => Ok(AudioPlayback::new(
             track,
-            tx,
-            paused,
-            shutdown,
-            telemetry,
-            worker: Mutex::new(Some(worker)),
-        }),
-    ))
+            Arc::new(Sink {
+                track,
+                ingress,
+                paused,
+                shutdown,
+                telemetry,
+                worker: Mutex::new(Some(worker)),
+            }),
+        )),
+        Ok(Err(error)) => {
+            shutdown.store(true, Ordering::Release);
+            ingress.stop();
+            Err(error)
+        }
+        Err(error) => {
+            shutdown.store(true, Ordering::Release);
+            ingress.stop();
+            Err(error.to_string())
+        }
+    }
 }
 
-enum Message {
-    Packet(u64, Vec<u8>),
-    Flush(mpsc::Sender<()>),
-    Stop,
+enum PushOutcome {
+    Queued,
+    EvictedOldest,
+    Closed,
+}
+
+enum IngressBatch {
+    Stopped,
+    Flush(Vec<mpsc::Sender<()>>),
+    Packets(Vec<(u64, Vec<u8>)>),
+    Timeout,
+}
+
+struct IngressState {
+    packets: VecDeque<(u64, Vec<u8>)>,
+    flush_waiters: Vec<mpsc::Sender<()>>,
+    stopped: bool,
+    closed: bool,
+}
+
+struct IngressQueue {
+    state: Mutex<IngressState>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+impl IngressQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(IngressState {
+                packets: VecDeque::with_capacity(capacity),
+                flush_waiters: Vec::new(),
+                stopped: false,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn push_packet(&self, rx_us: u64, packet: Vec<u8>) -> PushOutcome {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped || state.closed {
+            return PushOutcome::Closed;
+        }
+        let outcome = if state.packets.len() >= self.capacity {
+            state.packets.pop_front();
+            PushOutcome::EvictedOldest
+        } else {
+            PushOutcome::Queued
+        };
+        state.packets.push_back((rx_us, packet));
+        self.ready.notify_one();
+        outcome
+    }
+
+    fn request_flush(&self, ack: mpsc::Sender<()>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped || state.closed {
+            return false;
+        }
+        state.packets.clear();
+        state.flush_waiters.push(ack);
+        self.ready.notify_one();
+        true
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.stopped = true;
+        state.packets.clear();
+        state.flush_waiters.clear();
+        self.ready.notify_all();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.packets.clear();
+        state.flush_waiters.clear();
+        self.ready.notify_all();
+    }
+
+    fn has_work(state: &IngressState) -> bool {
+        state.stopped
+            || state.closed
+            || !state.flush_waiters.is_empty()
+            || !state.packets.is_empty()
+    }
+
+    fn drain_timeout(&self, timeout: Duration, max_packets: usize) -> IngressBatch {
+        let mut state = self.state.lock().unwrap();
+        if !Self::has_work(&state) && !timeout.is_zero() {
+            let (guard, _) = self
+                .ready
+                .wait_timeout_while(state, timeout, |s| !Self::has_work(s))
+                .unwrap();
+            state = guard;
+        }
+        if state.stopped {
+            return IngressBatch::Stopped;
+        }
+        if !state.flush_waiters.is_empty() {
+            state.packets.clear();
+            return IngressBatch::Flush(std::mem::take(&mut state.flush_waiters));
+        }
+        if !state.packets.is_empty() {
+            let count = state.packets.len().min(max_packets);
+            let packets = state.packets.drain(..count).collect();
+            return IngressBatch::Packets(packets);
+        }
+        if state.closed {
+            return IngressBatch::Stopped;
+        }
+        IngressBatch::Timeout
+    }
+
+    fn drain_ready(&self, max_packets: usize) -> IngressBatch {
+        self.drain_timeout(Duration::ZERO, max_packets)
+    }
 }
 
 struct Sink {
     track: Track,
-    tx: mpsc::SyncSender<Message>,
+    ingress: Arc<IngressQueue>,
     paused: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     telemetry: Arc<ReceiverTelemetry>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.ingress.stop();
+    }
 }
 
 impl AudioSink for Sink {
@@ -309,15 +467,13 @@ impl AudioSink for Sink {
             self.telemetry.record_channel_dropped_muted();
             return;
         }
-        match self
-            .tx
-            .try_send(Message::Packet(now_monotonic_us(), bytes.to_vec()))
-        {
-            Ok(()) => self.telemetry.record_packet_received(),
-            Err(mpsc::TrySendError::Full(_)) => self.telemetry.record_channel_dropped_full(),
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                self.telemetry.record_channel_dropped_muted();
+        match self.ingress.push_packet(now_monotonic_us(), bytes.to_vec()) {
+            PushOutcome::Queued => self.telemetry.record_packet_received(),
+            PushOutcome::EvictedOldest => {
+                self.telemetry.record_packet_received();
+                self.telemetry.record_channel_dropped_full();
             }
+            PushOutcome::Closed => self.telemetry.record_channel_dropped_muted(),
         }
     }
 
@@ -329,13 +485,13 @@ impl AudioSink for Sink {
         if muted {
             self.paused.store(true, Ordering::Release);
             let (ack, done) = mpsc::channel();
-            if self.tx.try_send(Message::Flush(ack)).is_err()
+            if !self.ingress.request_flush(ack)
                 || done.recv_timeout(Duration::from_millis(100)).is_err()
             {
                 // Refuse to resume after a failed flush. A stalled output
                 // device must not wedge the video and input tasks.
                 self.shutdown.store(true, Ordering::Release);
-                let _ = self.tx.try_send(Message::Stop);
+                self.ingress.stop();
             }
         } else if !self.shutdown.load(Ordering::Acquire) {
             self.paused.store(false, Ordering::Release);
@@ -346,7 +502,7 @@ impl AudioSink for Sink {
         if let Some(worker) = self.worker.lock().unwrap().take() {
             self.paused.store(true, Ordering::Release);
             self.shutdown.store(true, Ordering::Release);
-            let _ = self.tx.try_send(Message::Stop);
+            self.ingress.stop();
             if worker.is_finished() {
                 let _ = worker.join();
             }
@@ -356,7 +512,7 @@ impl AudioSink for Sink {
 
 fn run<O: PlaybackOutput>(
     track: Track,
-    rx: mpsc::Receiver<Message>,
+    ingress: &IngressQueue,
     paused: &AtomicBool,
     shutdown: &AtomicBool,
     telemetry: &ReceiverTelemetry,
@@ -402,19 +558,29 @@ fn run<O: PlaybackOutput>(
             if shutdown.load(Ordering::Acquire) {
                 return Ok(());
             }
-            // Drain one bounded channel batch before deciding a packet was
-            // lost. AudioUnit consumes the reserve on its own hardware clock.
-            let first = match rx.recv_timeout(wait) {
-                Ok(msg) => Some(msg),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-            };
-            let timed_out = first.is_none();
-            for message in first.into_iter().chain(rx.try_iter()).take(BATCH) {
-                match message {
-                    Message::Packet(rx_us, packet)
-                        if !paused.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) =>
-                    {
+            // Drain all ready ingress packets up to INGRESS_CAPACITY before
+            // deciding a packet was lost so bursts reveal the live edge cleanly.
+            let timed_out = match ingress.drain_timeout(wait, INGRESS_CAPACITY) {
+                IngressBatch::Stopped => return Ok(()),
+                IngressBatch::Timeout => true,
+                IngressBatch::Flush(waiters) => {
+                    queue.flush_preserving_fence_at(telemetry.highest_seen_next());
+                    telemetry.sync_playout(&mut prev_counts, queue.counts());
+                    output.clear()?;
+                    last_fresh_packet = None;
+                    silenced_since = None;
+                    prev_arrival_us = None;
+                    for ack in waiters {
+                        let _ = ack.send(());
+                    }
+                    false
+                }
+                IngressBatch::Packets(packets) => {
+                    for (rx_us, packet) in packets {
+                        if paused.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                            telemetry.record_channel_dropped_muted();
+                            continue;
+                        }
                         if let Some((index, _)) = track.parse(&packet) {
                             telemetry.record_seen_index(index);
                         }
@@ -439,21 +605,9 @@ fn run<O: PlaybackOutput>(
                             telemetry.record_arrival(rx_us, &mut prev_arrival_us);
                         }
                     }
-                    Message::Flush(ack) => {
-                        queue.flush_preserving_fence_at(telemetry.highest_seen_next());
-                        telemetry.sync_playout(&mut prev_counts, queue.counts());
-                        output.clear()?;
-                        last_fresh_packet = None;
-                        silenced_since = None;
-                        prev_arrival_us = None;
-                        let _ = ack.send(());
-                    }
-                    Message::Stop => return Ok(()),
-                    Message::Packet(..) => {
-                        telemetry.record_channel_dropped_muted();
-                    }
+                    false
                 }
-            }
+            };
             if !paused.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
                 if last_fresh_packet.is_some_and(|at| at.elapsed() >= stale_timeout) {
                     flush_stale(
@@ -478,7 +632,11 @@ fn run<O: PlaybackOutput>(
                 let Some(buffered) = output.writable_reserve()? else {
                     break;
                 };
-                let tick = queue.pull_for_device_at(buffered, now_monotonic_us());
+                let tick = queue.pull_for_device_at_with_target(
+                    buffered,
+                    now_monotonic_us(),
+                    output.target_blocks(),
+                );
                 if matches!(tick, Tick::Wait) {
                     break;
                 }
@@ -489,22 +647,35 @@ fn run<O: PlaybackOutput>(
                     // Discard the stale PCM pushed before a blocking device open
                     // (e.g. Bluetooth A2DP startup) and flush only pre-block queued
                     // packets without stopping the newly started AudioUnit; preserve
-                    // fresh packets that arrived in `rx` while blocked.
+                    // fresh packets that arrived in `ingress` while blocked.
                     queue.flush_preserving_fence_at(pre_block_fence);
                     telemetry.sync_playout(&mut prev_counts, queue.counts());
                     output.silence_buffer()?;
                     last_fresh_packet = Some(Instant::now());
                     silenced_since = None;
                     let drain_now_us = now_monotonic_us();
-                    for _ in 0..BATCH {
-                        let Ok(msg) = rx.try_recv() else {
-                            break;
-                        };
-                        match msg {
-                            Message::Packet(rx_us, packet)
-                                if !paused.load(Ordering::Acquire)
-                                    && !shutdown.load(Ordering::Acquire) =>
-                            {
+                    match ingress.drain_ready(INGRESS_CAPACITY) {
+                        IngressBatch::Stopped => return Ok(()),
+                        IngressBatch::Timeout => {}
+                        IngressBatch::Flush(waiters) => {
+                            queue.flush_preserving_fence_at(telemetry.highest_seen_next());
+                            telemetry.sync_playout(&mut prev_counts, queue.counts());
+                            output.clear()?;
+                            last_fresh_packet = None;
+                            silenced_since = None;
+                            prev_arrival_us = None;
+                            for ack in waiters {
+                                let _ = ack.send(());
+                            }
+                        }
+                        IngressBatch::Packets(packets) => {
+                            for (rx_us, packet) in packets {
+                                if paused.load(Ordering::Acquire)
+                                    || shutdown.load(Ordering::Acquire)
+                                {
+                                    telemetry.record_channel_dropped_muted();
+                                    continue;
+                                }
                                 if let Some((index, _)) = track.parse(&packet) {
                                     telemetry.record_seen_index(index);
                                 }
@@ -516,20 +687,6 @@ fn run<O: PlaybackOutput>(
                                     last_fresh_packet = Some(Instant::now());
                                     telemetry.record_arrival(rx_us, &mut prev_arrival_us);
                                 }
-                            }
-                            Message::Flush(ack) => {
-                                queue.flush_preserving_fence_at(telemetry.highest_seen_next());
-                                telemetry.sync_playout(&mut prev_counts, queue.counts());
-                                output.clear()?;
-                                last_fresh_packet = None;
-                                silenced_since = None;
-                                prev_arrival_us = None;
-                                let _ = ack.send(());
-                                break;
-                            }
-                            Message::Stop => return Ok(()),
-                            Message::Packet(..) => {
-                                telemetry.record_channel_dropped_muted();
                             }
                         }
                     }
@@ -571,7 +728,7 @@ mod tests {
         generation: NonZeroU64::MIN,
         codec: Codec::Opus,
     };
-    const RING_CAPACITY: usize = 2048;
+    const RING_CAPACITY: usize = 4096;
 
     fn packet(id: u64) -> Vec<u8> {
         TRACK.packet(id, &[id as u8]).unwrap()
@@ -898,42 +1055,51 @@ mod tests {
         assert_eq!(after_starve.channel_dropped_full, 0);
         assert_eq!(after_starve.channel_dropped_stale, 0);
 
-        // Direct channel discard accounting: stale message age vs muted drop.
-        let (tx, rx) = mpsc::sync_channel(1);
+        // Direct channel discard accounting: drop-oldest overflow vs muted drop.
+        let ingress = Arc::new(IngressQueue::new(1));
         let paused = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(DeviceClockMetrics::new());
         let telemetry = Arc::new(ReceiverTelemetry::new(Arc::clone(&metrics)));
         let sink = Sink {
             track: TRACK,
-            tx,
+            ingress: Arc::clone(&ingress),
             paused: Arc::clone(&paused),
             shutdown: Arc::clone(&shutdown),
             telemetry: Arc::clone(&telemetry),
             worker: Mutex::new(None),
         };
         sink.packet(&packet(0));
-        // Second packet overflows the 1-slot channel -> channel_dropped_full.
+        // Second packet evicts the oldest packet (0) and keeps the newest (1).
         sink.packet(&packet(1));
         paused.store(true, Ordering::Release);
         // Packet while paused -> channel_dropped_muted.
         sink.packet(&packet(2));
         let snap = sink.telemetry().unwrap();
-        assert_eq!(snap.packets_received, 1);
+        assert_eq!(snap.packets_received, 2);
         assert_eq!(snap.channel_dropped_full, 1);
         assert_eq!(snap.channel_dropped_muted, 1);
         assert_eq!(snap.device.underruns, 0);
-        drop(rx);
+        match ingress.drain_ready(4) {
+            IngressBatch::Packets(packets) => {
+                assert_eq!(packets.len(), 1);
+                assert_eq!(TRACK.parse(&packets[0].1).unwrap().0, 1);
+            }
+            _ => panic!("expected newest packet to remain in drop-oldest queue"),
+        }
+        drop(ingress);
 
         // Worker stale-channel discard accounting (> STALE_CHANNEL_AGE_US).
-        let (tx, rx) = mpsc::sync_channel(4);
+        let ingress = Arc::new(IngressQueue::new(4));
         let paused = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(DeviceClockMetrics::new());
         let telemetry = Arc::new(ReceiverTelemetry::new(Arc::clone(&metrics)));
         let stale_ts = now_monotonic_us().saturating_sub(STALE_CHANNEL_AGE_US + 5_000);
-        tx.send(Message::Packet(stale_ts, packet(0))).unwrap();
-        tx.send(Message::Stop).unwrap();
+        assert!(matches!(
+            ingress.push_packet(stale_ts, packet(0)),
+            PushOutcome::Queued
+        ));
         let fake_state = Arc::new(FakeDeviceState {
             buffered_frames: AtomicUsize::new(0),
             primed: AtomicBool::new(false),
@@ -945,19 +1111,30 @@ mod tests {
             silenced: Arc::clone(&paused),
             metrics: Arc::clone(&metrics),
         });
-        run(
-            TRACK,
-            rx,
-            &paused,
-            &shutdown,
-            &telemetry,
-            FakeOutput {
-                state: fake_state,
-                conceal_budget: 0,
-            },
-            Duration::from_millis(250),
-        )
-        .unwrap();
+        let worker_ingress = Arc::clone(&ingress);
+        let worker_paused = Arc::clone(&paused);
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker_telemetry = Arc::clone(&telemetry);
+        let worker = thread::spawn(move || {
+            run(
+                TRACK,
+                &worker_ingress,
+                &worker_paused,
+                &worker_shutdown,
+                &worker_telemetry,
+                FakeOutput {
+                    state: fake_state,
+                    conceal_budget: 0,
+                },
+                Duration::from_millis(250),
+            )
+            .unwrap();
+        });
+        assert!(wait_until(Duration::from_millis(200), || {
+            telemetry.snapshot().channel_dropped_stale >= 1
+        }));
+        ingress.stop();
+        worker.join().unwrap();
         let snap = telemetry.snapshot();
         assert_eq!(snap.channel_dropped_stale, 1);
         assert_eq!(snap.playout.delivered, 0);
@@ -1015,7 +1192,7 @@ mod tests {
         // 35 ms channel-age limit, flush at stale_timeout, then deliver delayed packets 3..=6
         // before the 500 ms lease expires. Packets 3..=6 must all be rejected as late and
         // never reprime the cleared ring.
-        let (tx, rx) = mpsc::sync_channel(BATCH);
+        let ingress = Arc::new(IngressQueue::new(INGRESS_CAPACITY));
         let paused = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(DeviceClockMetrics::new());
@@ -1032,13 +1209,14 @@ mod tests {
             metrics: Arc::clone(&metrics),
         });
         let device = Arc::clone(&fake_state);
+        let worker_ingress = Arc::clone(&ingress);
         let worker_paused = Arc::clone(&paused);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_telemetry = Arc::clone(&telemetry);
         let worker = thread::spawn(move || {
             run(
                 TRACK,
-                rx,
+                &worker_ingress,
                 &worker_paused,
                 &worker_shutdown,
                 &worker_telemetry,
@@ -1057,11 +1235,20 @@ mod tests {
             thread::sleep(Duration::from_millis(45));
         }
         let now = now_monotonic_us();
-        tx.send(Message::Packet(now, packet(1))).unwrap();
-        tx.send(Message::Packet(now, packet(2))).unwrap();
+        assert!(matches!(
+            ingress.push_packet(now, packet(1)),
+            PushOutcome::Queued
+        ));
+        assert!(matches!(
+            ingress.push_packet(now, packet(2)),
+            PushOutcome::Queued
+        ));
         // Packet 7 exceeds the 35 ms channel-age limit and is discarded before Playout::push.
         let stale_ts = now.saturating_sub(STALE_CHANNEL_AGE_US + 5_000);
-        tx.send(Message::Packet(stale_ts, packet(7))).unwrap();
+        assert!(matches!(
+            ingress.push_packet(stale_ts, packet(7)),
+            PushOutcome::Queued
+        ));
         assert!(wait_until(Duration::from_millis(200), || {
             telemetry.snapshot().channel_dropped_stale >= 1
         }));
@@ -1077,7 +1264,10 @@ mod tests {
         // to 8 even though it was discarded for channel age, all four must be rejected as late.
         let after = now_monotonic_us();
         for seq in 3..=6u64 {
-            tx.send(Message::Packet(after, packet(seq))).unwrap();
+            assert!(matches!(
+                ingress.push_packet(after, packet(seq)),
+                PushOutcome::Queued
+            ));
         }
         assert!(wait_until(Duration::from_millis(200), || {
             telemetry.snapshot().playout.late >= 4
@@ -1089,7 +1279,7 @@ mod tests {
         );
 
         shutdown.store(true, Ordering::Release);
-        let _ = tx.send(Message::Stop);
+        ingress.stop();
         worker.join().unwrap();
     }
 
@@ -1138,5 +1328,114 @@ mod tests {
                 && device.clear_calls.load(Ordering::Acquire) >= 1
         }));
         playback.stop();
+    }
+
+    #[test]
+    fn ingress_overflow_drops_oldest_keeps_live_edge_and_honours_mute_stop() {
+        let ingress = Arc::new(IngressQueue::new(INGRESS_CAPACITY));
+        let paused = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(DeviceClockMetrics::new());
+        let telemetry = Arc::new(ReceiverTelemetry::new(Arc::clone(&metrics)));
+        let sink = Sink {
+            track: TRACK,
+            ingress: Arc::clone(&ingress),
+            paused: Arc::clone(&paused),
+            shutdown: Arc::clone(&shutdown),
+            telemetry: Arc::clone(&telemetry),
+            worker: Mutex::new(None),
+        };
+
+        // Flood past INGRESS_CAPACITY (simulating a Wi-Fi scan burst of 100 packets).
+        let total = INGRESS_CAPACITY + 36;
+        for seq in 0..total as u64 {
+            sink.packet(&packet(seq));
+        }
+        let snap = sink.telemetry().unwrap();
+        assert_eq!(snap.packets_received, total as u64);
+        assert_eq!(snap.channel_dropped_full, 36);
+        assert_eq!(telemetry.highest_seen_next(), total as u64);
+
+        // Oldest 36 packets were evicted; the newest INGRESS_CAPACITY live-edge
+        // packets (36..100) remain in order.
+        match ingress.drain_ready(INGRESS_CAPACITY) {
+            IngressBatch::Packets(packets) => {
+                assert_eq!(packets.len(), INGRESS_CAPACITY);
+                let seqs: Vec<u64> = packets
+                    .iter()
+                    .map(|(_, bytes)| TRACK.parse(bytes).unwrap().0)
+                    .collect();
+                let expected: Vec<u64> = (36..total as u64).collect();
+                assert_eq!(seqs, expected);
+            }
+            _ => panic!("expected live-edge packets"),
+        }
+
+        // mute() clears queued packets immediately even after a full burst and
+        // wakes a real worker cleanly, and stop() exits with zero post-stop audio.
+        let (mut playback, device) = spawn_fake(Duration::from_millis(250));
+        let now = Instant::now();
+        for seq in 0..4u64 {
+            playback.receive(&packet(seq), now + Duration::from_millis(seq * 5));
+        }
+        assert!(wait_until(Duration::from_millis(200), || {
+            device.buffered_frames.load(Ordering::Acquire) >= 3 * FRAMES
+        }));
+        playback.mute(true);
+        assert_eq!(device.buffered_frames.load(Ordering::Acquire), 0);
+        let played_at_mute = device.played_ticks.load(Ordering::Acquire);
+        playback.receive(&packet(20), now + Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(device.played_ticks.load(Ordering::Acquire), played_at_mute);
+        playback.stop();
+        playback.mute(false);
+        playback.receive(&packet(30), now + Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(device.played_ticks.load(Ordering::Acquire), played_at_mute);
+        assert_eq!(device.buffered_frames.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn startup_timeout_sets_shutdown_and_prevents_entering_run() {
+        let (done_tx, done_rx) = mpsc::channel();
+        let state_slot = Arc::new(Mutex::new(None));
+        let slot_for_worker = Arc::clone(&state_slot);
+        let err = playback_with_output_and_timeout(
+            TRACK,
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+            move |silenced, metrics| {
+                // Delay beyond startup_timeout so the caller times out first.
+                thread::sleep(Duration::from_millis(60));
+                let state = Arc::new(FakeDeviceState {
+                    buffered_frames: AtomicUsize::new(0),
+                    primed: AtomicBool::new(false),
+                    running: AtomicBool::new(false),
+                    silence_calls: AtomicUsize::new(0),
+                    clear_calls: AtomicUsize::new(0),
+                    played_ticks: AtomicUsize::new(0),
+                    first_play_delay: Mutex::new(None),
+                    silenced,
+                    metrics,
+                });
+                *slot_for_worker.lock().unwrap() = Some(Arc::clone(&state));
+                let _ = done_tx.send(());
+                Ok(FakeOutput {
+                    state,
+                    conceal_budget: 0,
+                })
+            },
+        )
+        .err()
+        .expect("startup should time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker should finish open");
+        thread::sleep(Duration::from_millis(30));
+        let state = state_slot.lock().unwrap().clone().expect("state recorded");
+        assert!(!state.running.load(Ordering::Acquire));
+        assert_eq!(state.played_ticks.load(Ordering::Acquire), 0);
+        assert_eq!(state.silence_calls.load(Ordering::Acquire), 0);
     }
 }

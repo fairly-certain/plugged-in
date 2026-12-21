@@ -203,7 +203,9 @@ unsafe extern "C" {
 // A single decoder publishes complete stereo blocks. A single device
 // callback consumes any number of frames. No allocation, locks or codec
 // work on the audio thread. Power-of-two indexing survives counter wrap.
-const CAPACITY: usize = 2048;
+// 4096 frames = 85.33 ms at 48 kHz so 1024-frame Bluetooth A2DP callbacks
+// retain comfortable headroom above the 20 ms reprime floor.
+const CAPACITY: usize = 4096;
 struct Ring {
     frames: [AtomicU32; CAPACITY],
     head: AtomicUsize,
@@ -281,6 +283,13 @@ impl Ring {
             physical
         };
         (physical, logical)
+    }
+
+    fn running_frames(&self) -> Option<usize> {
+        if !self.primed.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.occupancy().1)
     }
 
     fn push(&self, pcm: &[i16]) -> bool {
@@ -633,6 +642,19 @@ impl OutputProgress {
     }
 }
 
+#[cfg(target_os = "macos")]
+const RESERVE_LOW: usize = FRAMES + FRAMES / 2;
+#[cfg(any(target_os = "macos", test))]
+const RESERVE_PROTECTION_HOLD: usize = 600;
+#[cfg(any(target_os = "macos", test))]
+const RESERVE_PROTECTION_RAMP: usize = 400;
+
+#[cfg(any(target_os = "macos", test))]
+fn reserve_target_frames(protection: usize) -> usize {
+    let extra = protection.min(RESERVE_PROTECTION_RAMP) * (3 * FRAMES) / RESERVE_PROTECTION_RAMP;
+    3 * FRAMES + extra
+}
+
 /// Decoder and lazy output, confined to one worker thread.
 #[cfg(target_os = "macos")]
 pub struct Output {
@@ -641,6 +663,7 @@ pub struct Output {
     previous: Option<u64>,
     progress: OutputProgress,
     reserve: reserve::Reserve,
+    reserve_protection: usize,
     silenced: Arc<AtomicBool>,
     metrics: Arc<DeviceClockMetrics>,
 }
@@ -672,6 +695,7 @@ impl Output {
             previous: None,
             progress: OutputProgress::default(),
             reserve: reserve::Reserve::default(),
+            reserve_protection: 0,
             silenced,
             metrics,
         })
@@ -683,6 +707,19 @@ impl Output {
         self.metrics.snapshot()
     }
 
+    /// Active jitter-reserve target in stereo frames (3 blocks steady-state,
+    /// rising to 6 blocks after trouble while `Reserve` holds protection).
+    #[must_use]
+    pub fn target_frames(&self) -> usize {
+        reserve_target_frames(self.reserve_protection)
+    }
+
+    /// Active jitter-reserve target rounded up to whole 5 ms blocks.
+    #[must_use]
+    pub fn target_blocks(&self) -> usize {
+        self.target_frames().div_ceil(FRAMES)
+    }
+
     /// Discard queued PCM and reset decoder/reserve state without stopping
     /// the CoreAudio unit or suspending Bluetooth A2DP.
     pub fn silence_buffer(&mut self) -> Result<(), String> {
@@ -691,6 +728,7 @@ impl Output {
             dec.reset();
         }
         self.reserve.reset();
+        self.reserve_protection = 0;
         if let Some(device) = &self.device {
             device.ring.flush_silence();
         }
@@ -705,6 +743,7 @@ impl Output {
         }
         self.progress = OutputProgress::default();
         self.reserve.reset();
+        self.reserve_protection = 0;
         if let Some(mut device) = self.device.take() {
             device.clear()?;
         }
@@ -712,15 +751,7 @@ impl Output {
     }
 
     fn running_frames(&self) -> Option<usize> {
-        let ring = &self.device.as_ref()?.ring;
-        if !ring.primed.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(
-            ring.head
-                .load(Ordering::Relaxed)
-                .wrapping_sub(ring.tail.load(Ordering::Acquire)),
-        )
+        self.device.as_ref()?.ring.running_frames()
     }
 
     /// Recheck a draining Opus stream before hardware runs out of PCM.
@@ -736,6 +767,7 @@ impl Output {
                 .running_frames()
                 .is_some_and(|n| self.reserve.bridge(n))
         {
+            self.reserve_protection = RESERVE_PROTECTION_HOLD;
             self.metrics.record_concealed_block();
             self.decode(None, FRAMES)?;
         }
@@ -756,6 +788,7 @@ impl Output {
                     let _ = device.clear();
                 }
                 self.reserve.reset();
+                self.reserve_protection = 0;
             }
             return Ok(None);
         }
@@ -776,14 +809,19 @@ impl Output {
                 dec.reset();
             }
             self.reserve.reset();
+            self.reserve_protection = 0;
         }
         self.previous = Some(id);
         if data.is_none() && self.reserve.covered_gap() {
             return Ok(());
         }
         let frames = if data.is_some() {
-            self.reserve
-                .packet(self.running_frames().unwrap_or(3 * FRAMES))
+            let ready = self.running_frames().unwrap_or(3 * FRAMES);
+            if ready <= RESERVE_LOW {
+                self.reserve_protection = RESERVE_PROTECTION_HOLD;
+            }
+            self.reserve_protection = self.reserve_protection.saturating_sub(1);
+            self.reserve.packet(ready)
         } else {
             FRAMES
         };
@@ -832,6 +870,7 @@ impl Output {
                 let _ = device.clear();
             }
             self.reserve.reset();
+            self.reserve_protection = 0;
         }
         Ok(())
     }
@@ -840,3 +879,91 @@ impl Output {
 #[cfg(test)]
 #[cfg_attr(not(target_os = "macos"), path = "mac_audio/tests.rs")]
 mod tests;
+
+#[cfg(test)]
+mod ring_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn ring_supports_4096_frames_and_1024_frame_bluetooth_callbacks() {
+        assert_eq!(CAPACITY, 4096);
+        let silenced = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(DeviceClockMetrics::new());
+        let ring = Ring::with_controls(silenced, Arc::clone(&metrics));
+
+        // 1024-frame callback waits while fewer than 1024 frames are buffered.
+        for _ in 0..4 {
+            assert!(ring.push(&[321; SAMPLES]));
+        }
+        let mut out = [9i16; 1024 * 2];
+        ring.pull_at(&mut out, 1_000);
+        assert_eq!(out, [0; 1024 * 2]);
+        assert_eq!(metrics.snapshot().priming_pulls, 1);
+        assert_eq!(metrics.snapshot().underruns, 0);
+
+        // With 6 blocks (1440 frames = 30 ms protected reserve), one 1024-frame
+        // callback pulls cleanly and leaves 416 frames (8.67 ms) buffered.
+        for _ in 0..2 {
+            assert!(ring.push(&[321; SAMPLES]));
+        }
+        ring.pull_at(&mut out, 6_000);
+        assert_eq!(out, [321; 1024 * 2]);
+        assert_eq!(ring.occupancy(), (1440 - 1024, 1440 - 1024));
+        assert_eq!(metrics.snapshot().underruns, 0);
+
+        // Sustain 1024-frame pulls across multiple 4096-frame wraparounds
+        // without underflowing (5 blocks = 1200 frames > 1024 per pull,
+        // or 4 blocks when headroom allows).
+        for round in 0..8i16 {
+            let sample = round + 10;
+            let blocks = if ring.occupancy().1 + 4 * FRAMES >= 1024 {
+                4
+            } else {
+                5
+            };
+            for _ in 0..blocks {
+                assert!(ring.push(&[sample; SAMPLES]));
+            }
+            ring.pull_at(&mut out, 10_000 + round as u64 * 20_000);
+            if round == 0 {
+                assert_eq!(out[..416 * 2], [321; 416 * 2]);
+            }
+        }
+        assert_eq!(metrics.snapshot().underruns, 0);
+    }
+
+    #[test]
+    fn running_frames_reports_logical_frames_after_flush_silence() {
+        let ring = Ring::new();
+        for _ in 0..4 {
+            assert!(ring.push(&[444; SAMPLES]));
+        }
+        let mut out = [0i16; 256];
+        ring.pull_at(&mut out, 1_000);
+        assert_eq!(ring.running_frames(), Some(4 * FRAMES - 128));
+
+        // After flush_silence completes, running_frames reports None.
+        ring.flush_silence();
+        assert_eq!(ring.running_frames(), None);
+
+        // Even if a concurrent reader observes primed == true while flush_seq
+        // is pending, running_frames returns logical frames (excluding stale PCM).
+        ring.primed.store(true, Ordering::Release);
+        assert_eq!(ring.running_frames(), Some(0));
+        assert!(ring.push(&[555; SAMPLES]));
+        assert_eq!(ring.running_frames(), Some(FRAMES));
+    }
+
+    #[test]
+    fn reserve_target_frames_matches_steady_state_and_protected_blocks() {
+        assert_eq!(reserve_target_frames(0), 3 * FRAMES);
+        assert_eq!(reserve_target_frames(0).div_ceil(FRAMES), 3);
+        assert_eq!(reserve_target_frames(200).div_ceil(FRAMES), 5);
+        assert_eq!(reserve_target_frames(400), 6 * FRAMES);
+        assert_eq!(reserve_target_frames(RESERVE_PROTECTION_HOLD), 6 * FRAMES);
+        assert_eq!(
+            reserve_target_frames(RESERVE_PROTECTION_HOLD).div_ceil(FRAMES),
+            6
+        );
+    }
+}
