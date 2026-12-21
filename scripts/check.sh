@@ -563,12 +563,12 @@ fi
 echo "==> [3/7] Clippy (all targets, all features, -D warnings)"
 "${CARGO_CMD_ARGS[@]}" clippy --workspace --all-targets --all-features -- -D warnings
 
-echo "==> [4/7] Unit & integration tests (all features + 4-tier multi-speed matrix)"
+echo "==> [4/7] Unit & integration tests (all features + 6-test multi-speed matrix)"
 bash scripts/test-workspace.sh --all-features
 phase6_log="$(mktemp "${TMPDIR:-/tmp}/plugged-in-phase6-check.XXXXXX.log")"
 trap 'rm -f "$phase6_log"' EXIT
 "${CARGO_CMD_ARGS[@]}" test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2 | tee "$phase6_log"
-grep -F "test result: ok. 4 passed; 0 failed;" "$phase6_log"
+grep -F "test result: ok. 6 passed; 0 failed;" "$phase6_log"
 rm -f "$phase6_log"
 
 if [[ "${1:-}" == "--fast" ]]; then
