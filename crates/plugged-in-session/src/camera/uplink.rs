@@ -28,7 +28,8 @@ use tokio::sync::Notify;
 pub(crate) const RENEW: Duration = Duration::from_millis(100);
 pub(crate) const LEASE: Duration = Duration::from_millis(1000);
 pub(crate) const MAX_AGE: Duration = Duration::from_micros(CAMERA_MAX_AGE_US);
-const CAPACITY: usize = 32;
+const MAX_QUEUED_FRAMES: usize = 4;
+const MAX_QUEUED_DATAGRAMS: usize = 256;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
 const WARM_TIMEOUT: Duration = Duration::from_secs(10);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(90);
@@ -376,16 +377,21 @@ pub struct CameraStats {
     pub rejected: u64,
 }
 
-struct QueuedCameraDatagram {
+struct QueuedCameraFrame {
     captured: Instant,
-    bytes: Bytes,
+    atomic_frame: bool,
+    datagrams: VecDeque<Bytes>,
 }
+
+const LEGACY_DATAGRAM_CAPACITY: usize = 32;
 
 #[derive(Default)]
 struct SourceState {
     until: Option<Instant>,
     active_since: Option<Instant>,
-    queue: VecDeque<QueuedCameraDatagram>,
+    queue: VecDeque<QueuedCameraFrame>,
+    queued_datagrams: usize,
+    queued_atomic_frames: usize,
     revoked: bool,
     send_stop: bool,
     local_gen: u64,
@@ -406,10 +412,25 @@ struct SourceState {
 }
 
 impl SourceState {
+    fn clear_queue(&mut self) {
+        self.queue.clear();
+        self.queued_datagrams = 0;
+        self.queued_atomic_frames = 0;
+    }
+
+    fn pop_oldest_frame(&mut self) -> Option<QueuedCameraFrame> {
+        let frame = self.queue.pop_front()?;
+        self.queued_datagrams = self.queued_datagrams.saturating_sub(frame.datagrams.len());
+        if frame.atomic_frame {
+            self.queued_atomic_frames = self.queued_atomic_frames.saturating_sub(1);
+        }
+        Some(frame)
+    }
+
     fn pause_at(&mut self, seq: u64) {
         self.until = None;
         self.active_since = None;
-        self.queue.clear();
+        self.clear_queue();
         self.pending_hint = false;
         self.send_local_mute_hint = false;
         self.send_flip_ack = None;
@@ -421,7 +442,7 @@ impl SourceState {
     fn revoke(&mut self) {
         self.revoked = true;
         self.active_since = None;
-        self.queue.clear();
+        self.clear_queue();
         self.pending_hint = false;
         self.send_local_mute_hint = false;
         self.send_pause_ack_seq = None;
@@ -509,7 +530,7 @@ impl SourceShared {
             s.paused_seq = None;
             s.send_pause_ack_seq = None;
             s.facing = facing;
-            s.queue.clear();
+            s.clear_queue();
             if s.awaiting_consent {
                 s.pending_hint = true;
                 self.wake_control();
@@ -556,7 +577,7 @@ impl SourceShared {
             s.until = Some(now + LEASE);
             if starting_epoch {
                 s.active_since = Some(now);
-                s.queue.clear();
+                s.clear_queue();
             }
             if let Some(pending_mute_gen) = s.unacked_mute_gen {
                 if acked_mute_gen >= pending_mute_gen {
@@ -564,7 +585,7 @@ impl SourceShared {
                     s.send_local_mute_hint = false;
                     // Advance active_since on ack so pre-mute / pre-ack callbacks cannot submit.
                     s.active_since = Some(now);
-                    s.queue.clear();
+                    s.clear_queue();
                 } else {
                     s.send_local_mute_hint = true;
                     self.wake_control();
@@ -577,6 +598,15 @@ impl SourceShared {
             true
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveCameraSession {
+    pub local_gen: u64,
+    pub control_seq: u64,
+    pub wire_epoch: u64,
+    pub facing: CameraFacing,
+    pub active_since: Option<Instant>,
 }
 
 /// Viewer-side producer for one explicitly authorised uplink camera track.
@@ -702,7 +732,7 @@ impl CameraSource {
     pub fn bump_local_gen_and_clear(&self) -> u64 {
         let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.local_gen = s.local_gen.wrapping_add(1);
-        s.queue.clear();
+        s.clear_queue();
         s.local_gen
     }
 
@@ -717,7 +747,7 @@ impl CameraSource {
     pub fn set_locally_muted_at(&self, muted: bool, now: Instant) -> u64 {
         let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.local_gen = s.local_gen.wrapping_add(1);
-        s.queue.clear();
+        s.clear_queue();
         s.active_since = Some(now);
         s.locally_muted = muted;
         if muted {
@@ -758,6 +788,23 @@ impl CameraSource {
         .then(|| epoch_generation(self.0.track.generation, s.control_seq).get())
     }
 
+    /// Return the full active camera session state atomically under the source mutex.
+    #[must_use]
+    pub fn active_session_state(&self) -> Option<ActiveCameraSession> {
+        let s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (!s.revoked
+            && !s.locally_muted
+            && s.unacked_mute_gen.is_none()
+            && s.until.is_some_and(|end| Instant::now() < end))
+        .then(|| ActiveCameraSession {
+            local_gen: s.local_gen,
+            control_seq: s.control_seq,
+            wire_epoch: epoch_generation(self.0.track.generation, s.control_seq).get(),
+            facing: s.facing,
+            active_since: s.active_since,
+        })
+    }
+
     pub fn capture_failed(&self) {
         let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !s.revoked {
@@ -793,12 +840,12 @@ impl CameraSource {
                 .rejected += 1;
             return false;
         };
-        self.submit_media(bytes, captured, None)
+        self.submit_frame_inner(vec![bytes], captured, None, false)
     }
 
     /// Submit a `CVSL` slice datagram stamped with the active epoch generation.
     pub fn submit_slice(&self, slice: Vec<u8>, captured: Instant) -> bool {
-        self.submit_media(slice, captured, None)
+        self.submit_frame_inner(vec![slice], captured, None, false)
     }
 
     /// Submit a `CVSL` slice or `CVCF` config datagram only if `(local_gen, control_seq)`
@@ -810,18 +857,44 @@ impl CameraSource {
         expected_local_gen: u64,
         expected_control_seq: u64,
     ) -> bool {
-        self.submit_media(
-            bytes,
+        self.submit_frame_inner(
+            vec![bytes],
             captured,
             Some((expected_local_gen, expected_control_seq)),
+            false,
         )
     }
 
-    fn submit_media(
+    /// Atomically admit a complete camera frame (optional `CVCF` + all `CVSL` slices).
+    /// Evicts oldest whole frames when queue limits are reached — never splits a frame or
+    /// evicts part of the newly admitted frame.
+    pub fn submit_frame_atomic(&self, datagrams: Vec<Vec<u8>>, captured: Instant) -> bool {
+        self.submit_frame_inner(datagrams, captured, None, true)
+    }
+
+    /// Atomically admit a complete camera frame only if `(local_gen, control_seq)` still
+    /// matches under the source mutex.
+    pub fn submit_frame_atomic_for_epoch(
         &self,
-        mut bytes: Vec<u8>,
+        datagrams: Vec<Vec<u8>>,
+        captured: Instant,
+        expected_local_gen: u64,
+        expected_control_seq: u64,
+    ) -> bool {
+        self.submit_frame_inner(
+            datagrams,
+            captured,
+            Some((expected_local_gen, expected_control_seq)),
+            true,
+        )
+    }
+
+    fn submit_frame_inner(
+        &self,
+        datagrams: Vec<Vec<u8>>,
         captured: Instant,
         expected_epoch: Option<(u64, u64)>,
+        atomic_frame: bool,
     ) -> bool {
         let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
@@ -833,7 +906,7 @@ impl CameraSource {
             s.stats.rejected += 1;
             return false;
         }
-        if !is_camera_media_datagram(&bytes) || bytes.len() < 12 {
+        if datagrams.is_empty() || datagrams.len() > MAX_QUEUED_DATAGRAMS {
             s.stats.rejected += 1;
             return false;
         }
@@ -847,23 +920,53 @@ impl CameraSource {
             s.stats.rejected += 1;
             return false;
         }
-        if camera_media_facing(&bytes) != Some(s.facing) {
-            s.stats.rejected += 1;
-            return false;
-        }
         if now.duration_since(captured) >= MAX_AGE {
             s.stats.expired += 1;
             return false;
         }
         let wire_gen = epoch_generation(self.0.track.generation, s.control_seq).get();
-        let _ = stamp_camera_media_epoch(&mut bytes, wire_gen);
-        if s.queue.len() == CAPACITY {
-            s.queue.pop_front();
-            s.stats.overflow += 1;
+        let mut stamped = VecDeque::with_capacity(datagrams.len());
+        for mut bytes in datagrams {
+            if !is_camera_media_datagram(&bytes) || bytes.len() < 12 {
+                s.stats.rejected += 1;
+                return false;
+            }
+            if camera_media_facing(&bytes) != Some(s.facing) {
+                s.stats.rejected += 1;
+                return false;
+            }
+            let _ = stamp_camera_media_epoch(&mut bytes, wire_gen);
+            stamped.push_back(bytes.into());
         }
-        s.queue.push_back(QueuedCameraDatagram {
+        let count = stamped.len();
+        if atomic_frame {
+            while s.queued_atomic_frames >= MAX_QUEUED_FRAMES
+                || s.queued_datagrams.saturating_add(count) > MAX_QUEUED_DATAGRAMS
+            {
+                if s.pop_oldest_frame().is_none() {
+                    break;
+                }
+                s.stats.overflow += 1;
+            }
+            s.queued_atomic_frames = s.queued_atomic_frames.saturating_add(1);
+        } else {
+            let max_dgrams = if s.queued_atomic_frames > 0 {
+                MAX_QUEUED_DATAGRAMS
+            } else {
+                LEGACY_DATAGRAM_CAPACITY
+            };
+            while s.queued_datagrams.saturating_add(count) > max_dgrams {
+                if s.pop_oldest_frame().is_none() {
+                    break;
+                }
+                s.stats.overflow += 1;
+            }
+        }
+        s.queued_datagrams = s.queued_datagrams.saturating_add(count);
+        s.queue.push_back(QueuedCameraFrame {
             captured,
-            bytes: bytes.into(),
+            atomic_frame,
+            datagrams: stamped,
         });
         self.0.wake_media();
         true
@@ -940,7 +1043,7 @@ fn drain_shared(
         s.send_flip_ack = None;
         s.send_local_mute_hint = false;
         s.pending_hint = false;
-        s.queue.clear();
+        s.clear_queue();
         return;
     }
     if s.until.is_some_and(|end| now >= end) {
@@ -987,15 +1090,11 @@ fn drain_shared(
     }
 
     if s.locally_muted || s.unacked_mute_gen.is_some() {
-        s.queue.clear();
+        s.clear_queue();
         return;
     }
 
-    while let Some(QueuedCameraDatagram {
-        captured: at,
-        bytes,
-    }) = s.queue.pop_front()
-    {
+    while let Some(at) = s.queue.front().map(|front| front.captured) {
         let now = Instant::now();
         let still_direct = !vo_session.is_closed()
             && !vi_session.is_closed()
@@ -1025,8 +1124,20 @@ fn drain_shared(
             break;
         }
         if now.saturating_duration_since(at) >= MAX_AGE {
-            s.stats.expired += 1;
+            let expired = s.pop_oldest_frame().map_or(0, |f| f.datagrams.len() as u64);
+            s.stats.expired += expired;
             continue;
+        }
+        let Some((bytes, empty_after)) = s.queue.front_mut().and_then(|front| {
+            let b = front.datagrams.pop_front()?;
+            Some((b, front.datagrams.is_empty()))
+        }) else {
+            let _ = s.pop_oldest_frame();
+            continue;
+        };
+        s.queued_datagrams = s.queued_datagrams.saturating_sub(1);
+        if empty_after {
+            let _ = s.pop_oldest_frame();
         }
         let len = bytes.len();
         if vi_session.max_datagram_size().is_some_and(|mtu| len <= mtu)
@@ -2419,5 +2530,226 @@ mod tests {
             sync.evaluate_video(1_050_000, 2_050_000, 2_060_000),
             LipSyncDecision::DisplayNow
         );
+    }
+
+    #[tokio::test]
+    async fn atomic_frame_admission_preserves_cvcf_and_all_slices_of_large_40kib_idr() {
+        use plugged_in_media::camera::{CameraRotation, slice_camera_frame};
+
+        let track = desktop_camera_track(&[77u8; 32]);
+        let (source, grant) = CameraSource::grant(track);
+        let reader = grant.reader_paired(Arc::new(|| true));
+        assert!(reader(&camera_grant_message(
+            track,
+            1,
+            CameraFacing::Front,
+            0
+        )));
+        let epoch = epoch_generation(track.generation, 1).get();
+        let now = Instant::now();
+
+        let cfg = CameraConfigFrame {
+            epoch_gen: epoch,
+            codec: CameraCodec::H264,
+            facing: CameraFacing::Front,
+            rotation: CameraRotation::Deg0,
+            width: 640,
+            height: 360,
+            fps: 30,
+            sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE],
+        };
+        let idr_payload = vec![0x5Au8; 42 * 1024];
+        let slices = slice_camera_frame(
+            epoch,
+            7,
+            123_456,
+            true,
+            CameraFacing::Front,
+            CameraRotation::Deg0,
+            &idr_payload,
+            1162,
+        )
+        .unwrap();
+        assert!(
+            slices.len() > 37,
+            "expected > 37 slices for 42 KiB IDR, got {}",
+            slices.len()
+        );
+        let mut frame = Vec::with_capacity(1 + slices.len());
+        frame.push(cfg.encode().unwrap());
+        frame.extend(slices.iter().cloned());
+        let expected_total = frame.len();
+
+        // Admit without concurrent draining; CVCF + ALL slices must stay intact.
+        assert!(source.submit_frame_atomic(frame, now));
+
+        let (vo_tx, _vo_rx) = SimSession::pair(NetProfile::LAN_CLEAN, 701);
+        let (vi_tx, vi_rx) = SimSession::pair(NetProfile::LAN_CLEAN, 702);
+        let drainer = grant.drainer();
+        drainer.drain_paired(&vo_tx, &vi_tx);
+
+        let mut received = Vec::with_capacity(expected_total);
+        while let Ok(Ok(d)) =
+            tokio::time::timeout(Duration::from_millis(50), vi_rx.recv_raw_datagram()).await
+        {
+            received.push(d);
+        }
+        assert_eq!(received.len(), expected_total);
+        assert!(is_camera_config_datagram(&received[0]));
+        let mut reasm = plugged_in_media::camera::CameraFrameReassembler::default();
+        reasm.set_epoch(epoch);
+        let mut completed = None;
+        for s in &received[1..] {
+            completed = reasm.push_slice(s).unwrap();
+        }
+        let done = completed.expect("complete 42 KiB IDR reassembled");
+        assert_eq!(done.data, idr_payload);
+        assert_eq!(source.stats().overflow, 0);
+    }
+
+    #[test]
+    fn atomic_frame_admission_evicts_oldest_whole_frame_not_partial_slices() {
+        use plugged_in_media::camera::{CameraRotation, slice_camera_frame};
+
+        let track = desktop_camera_track(&[78u8; 32]);
+        let (source, grant) = CameraSource::grant(track);
+        let reader = grant.reader_paired(Arc::new(|| true));
+        assert!(reader(&camera_grant_message(
+            track,
+            1,
+            CameraFacing::Front,
+            0
+        )));
+        let epoch = epoch_generation(track.generation, 1).get();
+        let now = Instant::now();
+
+        for fid in 0..5u32 {
+            let slices = slice_camera_frame(
+                epoch,
+                fid,
+                u64::from(fid) * 1000,
+                fid == 4,
+                CameraFacing::Front,
+                CameraRotation::Deg0,
+                &vec![fid as u8; 2500],
+                1162,
+            )
+            .unwrap();
+            assert!(source.submit_frame_atomic(slices, now));
+        }
+
+        let (vo_tx, _vo_rx) = SimSession::pair(NetProfile::LAN_CLEAN, 703);
+        let (vi_tx, _vi_rx) = SimSession::pair(NetProfile::LAN_CLEAN, 704);
+        grant.drainer().drain_paired(&vo_tx, &vi_tx);
+        // 5 frames queued with MAX_QUEUED_FRAMES = 4 -> 1 whole frame evicted, all 4 remaining sent.
+        assert_eq!(source.stats().overflow, 1);
+        assert_eq!(source.stats().sent, 4 * 3);
+    }
+
+    #[test]
+    fn legacy_submit_config_and_slices_retains_32_datagram_capacity() {
+        use plugged_in_media::camera::{CameraCodec, CameraRotation, slice_camera_frame};
+
+        let track = desktop_camera_track(&[79u8; 32]);
+        let (source, grant) = CameraSource::grant(track);
+        let reader = grant.reader_paired(Arc::new(|| true));
+        assert!(reader(&camera_grant_message(
+            track,
+            1,
+            CameraFacing::Front,
+            0
+        )));
+        let epoch = epoch_generation(track.generation, 1).get();
+        let now = Instant::now();
+        let cfg = CameraConfigFrame {
+            epoch_gen: epoch,
+            codec: CameraCodec::H264,
+            facing: CameraFacing::Front,
+            rotation: CameraRotation::Deg0,
+            width: 640,
+            height: 360,
+            fps: 30,
+            sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce],
+        };
+        assert!(source.submit_config(&cfg, now));
+        let slices = slice_camera_frame(
+            epoch,
+            1,
+            1000,
+            true,
+            CameraFacing::Front,
+            CameraRotation::Deg0,
+            &vec![0xAB; 12_000],
+            1162,
+        )
+        .unwrap();
+        assert!(slices.len() > 8);
+        for s in &slices {
+            assert!(source.submit_slice(s.clone(), now));
+        }
+        assert_eq!(source.stats().overflow, 0);
+        let (vo_tx, _vo_rx) = SimSession::pair(NetProfile::LAN_CLEAN, 705);
+        let (vi_tx, _vi_rx) = SimSession::pair(NetProfile::LAN_CLEAN, 706);
+        grant.drainer().drain_paired(&vo_tx, &vi_tx);
+        assert_eq!(source.stats().sent, (1 + slices.len()) as u64);
+    }
+
+    #[test]
+    fn drain_and_refill_resets_atomic_frame_accounting_and_legacy_cap() {
+        use plugged_in_media::camera::{CameraRotation, slice_camera_frame};
+
+        let track = desktop_camera_track(&[80u8; 32]);
+        let (source, grant) = CameraSource::grant(track);
+        let reader = grant.reader_paired(Arc::new(|| true));
+        assert!(reader(&camera_grant_message(
+            track,
+            1,
+            CameraFacing::Front,
+            0
+        )));
+        let epoch = epoch_generation(track.generation, 1).get();
+        let now = Instant::now();
+        let (vo_tx, _vo_rx) = SimSession::pair(NetProfile::LAN_CLEAN, 707);
+        let (vi_tx, _vi_rx) = SimSession::pair(NetProfile::LAN_CLEAN, 708);
+
+        // Drain 4 atomic frames (each 2 slices), then refill 4 more atomic frames without eviction.
+        for batch in 0..2u32 {
+            for i in 0..4u32 {
+                let fid = batch * 4 + i + 1;
+                let slices = slice_camera_frame(
+                    epoch,
+                    fid,
+                    u64::from(fid) * 1000,
+                    true,
+                    CameraFacing::Front,
+                    CameraRotation::Deg0,
+                    &vec![fid as u8; 1800],
+                    1162,
+                )
+                .unwrap();
+                assert_eq!(slices.len(), 2);
+                assert!(source.submit_frame_atomic(slices, now));
+            }
+            assert_eq!(source.stats().overflow, 0);
+            grant.drainer().drain_paired(&vo_tx, &vi_tx);
+        }
+        assert_eq!(source.stats().sent, 16);
+
+        // With all atomic frames drained, legacy submissions revert to the 32-datagram cap.
+        for i in 0..33u32 {
+            let single = slice_camera_frame(
+                epoch,
+                100 + i,
+                u64::from(100 + i) * 1000,
+                false,
+                CameraFacing::Front,
+                CameraRotation::Deg0,
+                b"legacy",
+                1162,
+            )
+            .unwrap();
+            assert!(source.submit_slice(single[0].clone(), now));
+        }
+        assert_eq!(source.stats().overflow, 1);
     }
 }

@@ -21,7 +21,14 @@ pub const GST_STATE_CHANGE_FAILURE: c_int = 0;
 
 pub const GST_FLOW_OK: c_int = 0;
 pub const GST_CLOCK_TIME_NONE: u64 = u64::MAX;
+pub const GST_MESSAGE_EOS: c_uint = 1 << 0;
 pub const GST_MESSAGE_ERROR: c_uint = 1 << 1;
+
+/// Result of a single filtered GStreamer bus poll for `GST_MESSAGE_ERROR | GST_MESSAGE_EOS`.
+pub enum GstBusEvent {
+    Error(String),
+    Eos,
+}
 
 /// GLib `GError` struct prefix (`domain`, `code`, NUL-terminated `message`).
 #[repr(C)]
@@ -124,9 +131,12 @@ pub struct GstApi {
     pub gst_element_set_state: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
     pub gst_element_get_bus: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub gst_bus_pop_filtered: unsafe extern "C" fn(*mut c_void, c_uint) -> *mut c_void,
+    pub gst_message_get_structure: unsafe extern "C" fn(*mut c_void) -> *const c_void,
+    pub gst_structure_get_name: unsafe extern "C" fn(*const c_void) -> *const c_char,
     pub gst_message_parse_error:
         unsafe extern "C" fn(*mut c_void, *mut *mut GError, *mut *mut c_char),
     pub gst_element_send_event: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    pub gst_pad_send_event: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
     pub gst_element_get_static_pad: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     pub gst_pad_add_probe: unsafe extern "C" fn(
         *mut c_void,
@@ -258,6 +268,16 @@ impl GstApi {
                 b"gst_bus_pop_filtered\0",
                 unsafe extern "C" fn(*mut c_void, c_uint) -> *mut c_void
             ),
+            gst_message_get_structure: load_sym!(
+                lib_gst,
+                b"gst_message_get_structure\0",
+                unsafe extern "C" fn(*mut c_void) -> *const c_void
+            ),
+            gst_structure_get_name: load_sym!(
+                lib_gst,
+                b"gst_structure_get_name\0",
+                unsafe extern "C" fn(*const c_void) -> *const c_char
+            ),
             gst_message_parse_error: load_sym!(
                 lib_gst,
                 b"gst_message_parse_error\0",
@@ -266,6 +286,11 @@ impl GstApi {
             gst_element_send_event: load_sym!(
                 lib_gst,
                 b"gst_element_send_event\0",
+                unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int
+            ),
+            gst_pad_send_event: load_sym!(
+                lib_gst,
+                b"gst_pad_send_event\0",
                 unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int
             ),
             gst_element_get_static_pad: load_sym!(
@@ -512,6 +537,64 @@ impl GstApi {
         Ok(elem)
     }
 
+    /// Pop the next queued `GST_MESSAGE_ERROR` or `GST_MESSAGE_EOS` from an owned `GstBus`
+    /// in a single filtered call so polling for errors never discards a queued EOS message.
+    ///
+    /// # Safety
+    /// `bus` must be a live `GstBus` pointer.
+    pub unsafe fn pop_bus_error_or_eos_from_bus(&self, bus: *mut c_void) -> Option<GstBusEvent> {
+        if bus.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `bus` is a live `GstBus`; `msg`, `gerr`, and `debug` are
+        // released with their matching GStreamer/GLib free functions.
+        unsafe {
+            let msg = (self.gst_bus_pop_filtered)(bus, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
+            if msg.is_null() {
+                return None;
+            }
+            let st = (self.gst_message_get_structure)(msg);
+            let is_error = if !st.is_null() {
+                let name = (self.gst_structure_get_name)(st);
+                !name.is_null() && CStr::from_ptr(name).to_bytes() == b"GstMessageError"
+            } else {
+                false
+            };
+            if is_error {
+                let mut gerr: *mut GError = ptr::null_mut();
+                let mut debug: *mut c_char = ptr::null_mut();
+                (self.gst_message_parse_error)(msg, &mut gerr, &mut debug);
+                let err_text = if !gerr.is_null() && !(*gerr).message.is_null() {
+                    CStr::from_ptr((*gerr).message)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    "unknown GStreamer pipeline error".into()
+                };
+                let debug_text = if !debug.is_null() {
+                    Some(CStr::from_ptr(debug).to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+                if !gerr.is_null() {
+                    (self.g_error_free)(gerr.cast());
+                }
+                if !debug.is_null() {
+                    (self.g_free)(debug.cast());
+                }
+                (self.gst_mini_object_unref)(msg);
+                let formatted = match debug_text {
+                    Some(dbg) if !dbg.is_empty() => format!("{err_text} ({dbg})"),
+                    _ => err_text,
+                };
+                Some(GstBusEvent::Error(formatted))
+            } else {
+                (self.gst_mini_object_unref)(msg);
+                Some(GstBusEvent::Eos)
+            }
+        }
+    }
+
     /// Pop the next queued `GST_MESSAGE_ERROR` from `pipeline`'s `GstBus`, if any.
     ///
     /// # Safety
@@ -520,44 +603,18 @@ impl GstApi {
         if pipeline.is_null() {
             return None;
         }
-        // SAFETY: Caller guarantees `pipeline` is a live `GstElement`; `bus`, `msg`, `gerr`, and
-        // `debug` are freed/unreffed with their matching GStreamer/GLib release functions.
+        // SAFETY: Caller guarantees `pipeline` is a live `GstElement`.
         unsafe {
             let bus = (self.gst_element_get_bus)(pipeline);
             if bus.is_null() {
                 return None;
             }
-            let msg = (self.gst_bus_pop_filtered)(bus, GST_MESSAGE_ERROR);
+            let err = match self.pop_bus_error_or_eos_from_bus(bus) {
+                Some(GstBusEvent::Error(e)) => Some(e),
+                Some(GstBusEvent::Eos) | None => None,
+            };
             (self.gst_object_unref)(bus);
-            if msg.is_null() {
-                return None;
-            }
-            let mut gerr: *mut GError = ptr::null_mut();
-            let mut debug: *mut c_char = ptr::null_mut();
-            (self.gst_message_parse_error)(msg, &mut gerr, &mut debug);
-            let err_text = if !gerr.is_null() && !(*gerr).message.is_null() {
-                CStr::from_ptr((*gerr).message)
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                "unknown GStreamer pipeline error".into()
-            };
-            let debug_text = if !debug.is_null() {
-                Some(CStr::from_ptr(debug).to_string_lossy().into_owned())
-            } else {
-                None
-            };
-            if !gerr.is_null() {
-                (self.g_error_free)(gerr.cast());
-            }
-            if !debug.is_null() {
-                (self.g_free)(debug.cast());
-            }
-            (self.gst_mini_object_unref)(msg);
-            match debug_text {
-                Some(dbg) if !dbg.is_empty() => Some(format!("{err_text} ({dbg})")),
-                _ => Some(err_text),
-            }
+            err
         }
     }
 

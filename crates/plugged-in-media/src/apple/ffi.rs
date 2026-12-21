@@ -14,10 +14,14 @@ pub type CMItemCount = isize;
 pub type CFIndex = isize;
 pub type VTDecodeFrameFlags = u32;
 pub type VTDecodeInfoFlags = u32;
+pub type VTEncodeInfoFlags = u32;
 pub type CMBlockBufferFlags = u32;
 
 /// Official Apple `VideoToolbox/VTErrors.h` `VTDecodeInfoFlags` bitmask.
 pub const kVTDecodeInfo_FrameDropped: VTDecodeInfoFlags = 1 << 1;
+/// Official Apple `VideoToolbox/VTErrors.h` `VTEncodeInfoFlags` bitmasks.
+pub const kVTEncodeInfo_Asynchronous: VTEncodeInfoFlags = 1 << 0;
+pub const kVTEncodeInfo_FrameDropped: VTEncodeInfoFlags = 1 << 1;
 
 pub type CFTypeRef = *const c_void;
 pub type CFAllocatorRef = *const c_void;
@@ -29,6 +33,7 @@ pub type CFMutableDictionaryRef = *mut c_void;
 pub type CFArrayRef = *const c_void;
 
 pub type CVPixelBufferRef = *mut c_void;
+pub type CVPixelBufferPoolRef = *mut c_void;
 pub type CVImageBufferRef = *mut c_void;
 pub type IOSurfaceRef = *mut c_void;
 
@@ -38,6 +43,7 @@ pub type CMBlockBufferRef = *mut c_void;
 pub type CMSampleBufferRef = *mut c_void;
 
 pub type VTDecompressionSessionRef = *mut c_void;
+pub type VTCompressionSessionRef = *mut c_void;
 
 pub const kCFNumberSInt32Type: CFIndex = 3;
 pub const kCFNumberSInt64Type: CFIndex = 4;
@@ -110,6 +116,14 @@ pub struct VTDecompressionOutputCallbackRecord {
     pub decompression_output_callback: Option<VTDecompressionOutputCallback>,
     pub decompression_output_ref_con: *mut c_void,
 }
+
+pub type VTCompressionOutputCallback = unsafe extern "C" fn(
+    output_callback_ref_con: *mut c_void,
+    source_frame_ref_con: *mut c_void,
+    status: OSStatus,
+    info_flags: VTEncodeInfoFlags,
+    sample_buffer: CMSampleBufferRef,
+);
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -215,6 +229,19 @@ unsafe extern "C" {
     ) -> *mut c_void;
     pub fn CVPixelBufferGetIOSurface(pixel_buffer: CVPixelBufferRef) -> IOSurfaceRef;
 
+    pub fn CVPixelBufferPoolCreate(
+        allocator: CFAllocatorRef,
+        pool_attributes: CFDictionaryRef,
+        pixel_buffer_attributes: CFDictionaryRef,
+        pool_out: *mut CVPixelBufferPoolRef,
+    ) -> CVReturn;
+
+    pub fn CVPixelBufferPoolCreatePixelBuffer(
+        allocator: CFAllocatorRef,
+        pixel_buffer_pool: CVPixelBufferPoolRef,
+        pixel_buffer_out: *mut CVPixelBufferRef,
+    ) -> CVReturn;
+
     pub fn CVBufferSetAttachment(
         buffer: CVImageBufferRef,
         key: CFStringRef,
@@ -237,6 +264,15 @@ unsafe extern "C" {
         sbuf: CMSampleBufferRef,
         create_if_necessary: u8,
     ) -> CFArrayRef;
+
+    pub fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        video_desc: CMFormatDescriptionRef,
+        parameter_set_index: usize,
+        parameter_set_pointer_out: *mut *const u8,
+        parameter_set_size_out: *mut usize,
+        parameter_set_count_out: *mut usize,
+        nal_unit_header_length_out: *mut i32,
+    ) -> OSStatus;
 
     pub fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
         video_desc: CMFormatDescriptionRef,
@@ -360,4 +396,55 @@ unsafe extern "C" {
     ) -> OSStatus;
 
     pub fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
+
+    pub static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFStringRef;
+    #[cfg(target_os = "macos")]
+    pub static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: CFStringRef;
+    pub static kVTCompressionPropertyKey_RealTime: CFStringRef;
+    pub static kVTCompressionPropertyKey_MaximizePowerEfficiency: CFStringRef;
+    pub static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+    pub static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: CFStringRef;
+    pub static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
+    pub static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
+    pub static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
+    pub static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
+    pub static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
+    pub static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
+    pub static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
+    pub static kVTProfileLevel_H264_Main_AutoLevel: CFStringRef;
+    pub static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
+    pub static kVTProfileLevel_HEVC_Main42210_AutoLevel: CFStringRef;
+    pub static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
+
+    pub fn VTCompressionSessionCreate(
+        allocator: CFAllocatorRef,
+        width: i32,
+        height: i32,
+        codec_type: CMVideoCodecType,
+        encoder_specification: CFDictionaryRef,
+        source_image_buffer_attributes: CFDictionaryRef,
+        compressed_data_allocator: CFAllocatorRef,
+        output_callback: Option<VTCompressionOutputCallback>,
+        output_callback_ref_con: *mut c_void,
+        compression_session_out: *mut VTCompressionSessionRef,
+    ) -> OSStatus;
+
+    pub fn VTCompressionSessionPrepareToEncodeFrames(session: VTCompressionSessionRef) -> OSStatus;
+
+    pub fn VTCompressionSessionEncodeFrame(
+        session: VTCompressionSessionRef,
+        image_buffer: CVImageBufferRef,
+        presentation_time_stamp: CMTime,
+        duration: CMTime,
+        frame_properties: CFDictionaryRef,
+        source_frame_ref_con: *mut c_void,
+        info_flags_out: *mut VTEncodeInfoFlags,
+    ) -> OSStatus;
+
+    pub fn VTCompressionSessionCompleteFrames(
+        session: VTCompressionSessionRef,
+        complete_until_presentation_time_stamp: CMTime,
+    ) -> OSStatus;
+
+    pub fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
 }

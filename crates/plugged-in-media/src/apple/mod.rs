@@ -4,10 +4,12 @@
 
 #[cfg(target_os = "ios")]
 pub mod audio_output;
+pub mod avc_encode;
 pub mod codec;
 pub mod ffi;
 pub mod mic_capture;
 
+pub use avc_encode::AppleAvcEncoder;
 pub use codec::{
     AppleAvcDecoder, AppleHevcDecoder, ApplePixelBuffer, MacAvcDecoder, MacHevcDecoder,
     MacPixelBuffer,

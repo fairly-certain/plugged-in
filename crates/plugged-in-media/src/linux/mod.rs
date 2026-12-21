@@ -8,6 +8,7 @@
 
 pub mod audio_output;
 pub mod avc;
+pub mod avc_encode;
 pub mod encode;
 pub mod gst_ffi;
 pub mod mic_capture;
@@ -17,6 +18,7 @@ pub mod virtual_cam;
 pub mod virtual_mic;
 
 pub use avc::{LinuxVaapiAvcDecoder, prewarm_vaapi_avc_decoder_plugins};
+pub use avc_encode::{LinuxAvcBackend, LinuxAvcEncoder};
 pub use encode::{LinuxEncoderSource, LinuxVaapiHevcEncoder, prewarm_vaapi_encoder_plugins};
 
 /// Pre-warm GStreamer `dlopen` + VA-API HEVC decoder plugin (`vah265dec`) once per Linux process.

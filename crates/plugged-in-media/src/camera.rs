@@ -5,6 +5,364 @@
 
 use std::collections::BTreeMap;
 
+use crate::types::MediaError;
+
+/// Canonical 4-byte Annex-B H.264 start code (`00 00 00 01`).
+const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
+/// Minimum even video dimension accepted by uplink camera encoders.
+pub const CAMERA_MIN_DIMENSION: u32 = 16;
+/// Maximum even video dimension accepted by uplink camera encoders.
+pub const CAMERA_MAX_DIMENSION: u32 = 4096;
+
+/// Validated uplink camera encoder configuration shared across Apple, Android, and Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraEncodeConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u8,
+    pub bitrate_kbps: u32,
+}
+
+impl CameraEncodeConfig {
+    /// Validate dimensions, frame rate, and bitrate invariants.
+    pub fn validate(&self) -> Result<(), MediaError> {
+        if self.width < CAMERA_MIN_DIMENSION
+            || self.height < CAMERA_MIN_DIMENSION
+            || self.width > CAMERA_MAX_DIMENSION
+            || self.height > CAMERA_MAX_DIMENSION
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+        {
+            return Err(MediaError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        if self.fps == 0 {
+            return Err(MediaError::InvalidBitstream(
+                "camera encoder fps must be >= 1".into(),
+            ));
+        }
+        if self.bitrate_kbps == 0 {
+            return Err(MediaError::InvalidBitstream(
+                "camera encoder bitrate_kbps must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Uniform encoded H.264 camera frame emitted by all platform uplink encoders.
+///
+/// `data` is an Annex-B access unit suitable for [`slice_camera_frame`] (`CVSL`), and
+/// `sps_pps` holds Annex-B SPS + PPS parameter sets suitable for [`CameraConfigFrame`] (`CVCF`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraEncodedFrame {
+    pub data: Vec<u8>,
+    pub sps_pps: Vec<u8>,
+    pub is_keyframe: bool,
+    pub capture_ts_us: u64,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Validate NV12 bi-planar geometry with checked arithmetic before any platform copy or FFI call.
+pub fn validate_nv12_plane_geometry(
+    y: &[u8],
+    uv: &[u8],
+    width: u32,
+    height: u32,
+    y_stride: usize,
+    uv_stride: usize,
+) -> Result<(), MediaError> {
+    if width < 2
+        || height < 2
+        || width > CAMERA_MAX_DIMENSION
+        || height > CAMERA_MAX_DIMENSION
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+    {
+        return Err(MediaError::InvalidDimensions { width, height });
+    }
+    let w = width as usize;
+    let h = height as usize;
+    if y_stride < w || uv_stride < w {
+        return Err(MediaError::InvalidBitstream(format!(
+            "NV12 stride too small (width={w}, y_stride={y_stride}, uv_stride={uv_stride})"
+        )));
+    }
+    let y_needed = y_stride
+        .checked_mul(h)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(MediaError::InvalidDimensions { width, height })?;
+    let uv_needed = uv_stride
+        .checked_mul(h / 2)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(MediaError::InvalidDimensions { width, height })?;
+    if y.len() < y_needed || uv.len() < uv_needed {
+        return Err(MediaError::InvalidBitstream(format!(
+            "NV12 plane buffer truncated (y={} < {y_needed}, uv={} < {uv_needed})",
+            y.len(),
+            uv.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Locate the next 3-byte (`00 00 01`) or 4-byte (`00 00 00 01`) Annex-B start code at or after `pos`.
+fn find_annex_b_start_code(data: &[u8], mut pos: usize) -> Option<(usize, usize)> {
+    while pos + 3 <= data.len() {
+        if data[pos] == 0 && data[pos + 1] == 0 {
+            if pos + 3 < data.len() && data[pos + 2] == 0 && data[pos + 3] == 1 {
+                return Some((pos, 4));
+            }
+            if data[pos + 2] == 1 {
+                return Some((pos, 3));
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Iterate non-empty Annex-B NAL units (handles both 3-byte and 4-byte start codes, trimming
+/// trailing zero padding bytes before the next start code or end of buffer).
+fn iter_annex_b_nalus(annex_b: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        while let Some((sc_pos, sc_len)) = find_annex_b_start_code(annex_b, pos) {
+            let nalu_start = sc_pos + sc_len;
+            let nalu_end = find_annex_b_start_code(annex_b, nalu_start)
+                .map_or(annex_b.len(), |(next_pos, _)| next_pos);
+            pos = nalu_end;
+            let mut trimmed_end = nalu_end;
+            while trimmed_end > nalu_start && annex_b[trimmed_end - 1] == 0 {
+                trimmed_end -= 1;
+            }
+            if nalu_start < trimmed_end {
+                return Some(&annex_b[nalu_start..trimmed_end]);
+            }
+        }
+        None
+    })
+}
+
+/// Check whether an Annex-B NAL unit has at least header + 1 payload byte and a valid
+/// `forbidden_zero_bit == 0` (`nalu[0] & 0x80 == 0`).
+#[inline]
+const fn is_valid_avc_nalu(nalu: &[u8]) -> bool {
+    nalu.len() >= 2 && (nalu[0] & 0x80) == 0
+}
+
+/// Extract canonical 4-byte-start-code Annex-B SPS + PPS (`00 00 00 01 <SPS> 00 00 00 01 <PPS>`)
+/// from an Annex-B H.264 buffer. Handles both 3-byte and 4-byte start codes.
+/// Returns `None` if either SPS (`nal_type == 7`) or PPS (`nal_type == 8`) is missing, truncated
+/// (header-only), or carries a non-zero `forbidden_zero_bit`.
+#[must_use]
+pub fn extract_annex_b_sps_pps(annex_b: &[u8]) -> Option<Vec<u8>> {
+    let mut sps: Option<&[u8]> = None;
+    let mut pps: Option<&[u8]> = None;
+    for nalu in iter_annex_b_nalus(annex_b) {
+        if !is_valid_avc_nalu(nalu) {
+            continue;
+        }
+        match nalu[0] & 0x1F {
+            7 => sps = Some(nalu),
+            8 => pps = Some(nalu),
+            _ => {}
+        }
+    }
+    let (sps, pps) = (sps?, pps?);
+    let mut out = Vec::with_capacity(8 + sps.len() + pps.len());
+    out.extend_from_slice(&ANNEX_B_START_CODE);
+    out.extend_from_slice(sps);
+    out.extend_from_slice(&ANNEX_B_START_CODE);
+    out.extend_from_slice(pps);
+    Some(out)
+}
+
+/// Convert 4-byte big-endian length-prefixed AVCC NALUs into an Annex-B byte stream with
+/// 4-byte start codes, optionally prepending Annex-B `sps_pps`.
+/// Rejects empty, zero-length, or truncated/malformed AVCC input.
+pub fn avcc_to_annex_b(avcc: &[u8], sps_pps: Option<&[u8]>) -> Result<Vec<u8>, MediaError> {
+    if avcc.is_empty() {
+        return Err(MediaError::InvalidBitstream(
+            "empty AVCC H.264 buffer".into(),
+        ));
+    }
+    let prefix_len = sps_pps.map_or(0, <[u8]>::len);
+    let cap = prefix_len
+        .checked_add(avcc.len())
+        .and_then(|n| n.checked_add(16))
+        .ok_or_else(|| MediaError::InvalidBitstream("AVCC buffer size overflow".into()))?;
+    let mut out = Vec::with_capacity(cap);
+    if let Some(ps) = sps_pps
+        && !ps.is_empty()
+    {
+        out.extend_from_slice(ps);
+    }
+    let mut off = 0usize;
+    let mut nalu_count = 0usize;
+    while off < avcc.len() {
+        let rem = avcc.len() - off;
+        if rem < 4 {
+            return Err(MediaError::InvalidBitstream(format!(
+                "truncated AVCC NALU length prefix (rem={rem})"
+            )));
+        }
+        let nalu_len =
+            u32::from_be_bytes([avcc[off], avcc[off + 1], avcc[off + 2], avcc[off + 3]]) as usize;
+        off += 4;
+        let payload_rem = avcc.len() - off;
+        if nalu_len == 0 || nalu_len > payload_rem {
+            return Err(MediaError::InvalidBitstream(format!(
+                "invalid AVCC NALU length (len={nalu_len}, rem={payload_rem})"
+            )));
+        }
+        let end = off
+            .checked_add(nalu_len)
+            .ok_or_else(|| MediaError::InvalidBitstream("AVCC offset overflow".into()))?;
+        out.extend_from_slice(&ANNEX_B_START_CODE);
+        out.extend_from_slice(&avcc[off..end]);
+        off = end;
+        nalu_count += 1;
+    }
+    if nalu_count == 0 {
+        return Err(MediaError::InvalidBitstream(
+            "AVCC buffer contained no NAL units".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Returns `true` when an Annex-B H.264 buffer contains at least one valid IDR slice
+/// (`nal_unit_type == 5`, `len >= 2`, `forbidden_zero_bit == 0`). Handles both 3-byte and
+/// 4-byte start codes.
+#[must_use]
+pub fn contains_avc_idr(annex_b: &[u8]) -> bool {
+    iter_annex_b_nalus(annex_b).any(|nalu| is_valid_avc_nalu(nalu) && (nalu[0] & 0x1F) == 5)
+}
+
+/// Validate a raw Android `AMediaCodecBufferInfo.presentation_time_us` value (`>= 0`).
+pub fn validate_android_pts_us(pts_us: i64) -> Result<u64, MediaError> {
+    if pts_us < 0 {
+        return Err(MediaError::InvalidBitstream(format!(
+            "negative Android MediaCodec PTS: {pts_us}"
+        )));
+    }
+    Ok(pts_us as u64)
+}
+
+/// Android `MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar` (NV12).
+pub const ANDROID_COLOR_FORMAT_YUV420_SEMI_PLANAR: i32 = 21;
+/// Android `MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible`.
+pub const ANDROID_COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 0x7f42_0888;
+
+/// Validate raw Android `AMediaCodecBufferInfo.size` for API 30-35 `AMediaCodec_getOutputBuffer`.
+///
+/// Through Android API 35 the NDK does not guarantee `out_size` or `info.offset` bounds relative
+/// to the returned buffer pointer, so callers MUST read `len` bytes directly from `out_ptr`
+/// without advancing by `info.offset` or comparing against `out_size`.
+pub fn validate_android_avc_output_size(size: i32) -> Result<usize, MediaError> {
+    if size <= 0 {
+        return Err(MediaError::InvalidBitstream(format!(
+            "invalid Android MediaCodec output size: {size}"
+        )));
+    }
+    let len = size as usize;
+    if len > CAMERA_MAX_FRAME_BYTES {
+        return Err(MediaError::InvalidBitstream(format!(
+            "Android MediaCodec output size exceeds limit ({len} > {CAMERA_MAX_FRAME_BYTES})"
+        )));
+    }
+    Ok(len)
+}
+
+/// Compute and validate the padded NV12 byte footprint for a codec input buffer using checked
+/// arithmetic (`dst_stride * dst_slice_height + dst_stride * (height / 2)`).
+pub fn android_nv12_padded_footprint(
+    width: u32,
+    height: u32,
+    dst_stride: usize,
+    dst_slice_height: usize,
+) -> Result<(usize, usize), MediaError> {
+    if width < 2
+        || height < 2
+        || width > CAMERA_MAX_DIMENSION
+        || height > CAMERA_MAX_DIMENSION
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+    {
+        return Err(MediaError::InvalidDimensions { width, height });
+    }
+    let w = width as usize;
+    let h = height as usize;
+    if dst_stride < w || dst_slice_height < h {
+        return Err(MediaError::InvalidBitstream(format!(
+            "padded NV12 format smaller than frame (width={w}, height={h}, dst_stride={dst_stride}, dst_slice_height={dst_slice_height})"
+        )));
+    }
+    let uv_offset = dst_stride
+        .checked_mul(dst_slice_height)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(MediaError::InvalidDimensions { width, height })?;
+    let uv_bytes = dst_stride
+        .checked_mul(h / 2)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(MediaError::InvalidDimensions { width, height })?;
+    let total = uv_offset
+        .checked_add(uv_bytes)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(MediaError::InvalidDimensions { width, height })?;
+    Ok((uv_offset, total))
+}
+
+/// Copy NV12 `y` and `uv` planes into a padded codec input buffer (`dst_stride >= width`,
+/// `dst_slice_height >= height`), initialising padding bytes to BT.709 black (`Y = 16`, `UV = 128`).
+/// Returns the total padded byte footprint written.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_nv12_into_padded_input(
+    y: &[u8],
+    uv: &[u8],
+    width: u32,
+    height: u32,
+    y_stride: usize,
+    uv_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_slice_height: usize,
+) -> Result<usize, MediaError> {
+    validate_nv12_plane_geometry(y, uv, width, height, y_stride, uv_stride)?;
+    let (uv_offset, total) =
+        android_nv12_padded_footprint(width, height, dst_stride, dst_slice_height)?;
+    if dst.len() < total {
+        return Err(MediaError::InvalidBitstream(format!(
+            "padded NV12 input buffer too small (cap={} < needed={total})",
+            dst.len()
+        )));
+    }
+
+    // Initialise padding bytes (right margin, bottom slice-height margin, UV right margin)
+    // to BT.709 black so uninitialised memory never leaks into encoded frames.
+    dst[..uv_offset].fill(16);
+    dst[uv_offset..total].fill(128);
+
+    let w = width as usize;
+    let h = height as usize;
+    let uv_h = h / 2;
+    for row in 0..h {
+        let src_start = row * y_stride;
+        let dst_start = row * dst_stride;
+        dst[dst_start..dst_start + w].copy_from_slice(&y[src_start..src_start + w]);
+    }
+    for row in 0..uv_h {
+        let src_start = row * uv_stride;
+        let dst_start = uv_offset + row * dst_stride;
+        dst[dst_start..dst_start + w].copy_from_slice(&uv[src_start..src_start + w]);
+    }
+    Ok(total)
+}
+
 /// 4-byte magic header for camera configuration datagrams (`CVCF`).
 pub const CAMERA_CONFIG_MAGIC: [u8; 4] = *b"CVCF";
 /// 4-byte magic header for camera video slice datagrams (`CVSL`).
@@ -1057,5 +1415,275 @@ mod tests {
             reasm.push_slice_at(&delayed_f3[0], 300_000),
             Err(CameraWireError::StaleFrame)
         );
+    }
+
+    #[test]
+    fn extract_annex_b_sps_pps_handles_3_and_4_byte_start_codes_and_rejects_incomplete() {
+        let sps = [0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x01];
+        let pps = [0x68, 0xCE, 0x3C, 0x80];
+        let idr = [0x65, 0x88, 0x84, 0x00];
+
+        // Mixed 3-byte and 4-byte start codes.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0, 0, 1]);
+        buf.extend_from_slice(&sps);
+        buf.extend_from_slice(&[0, 0, 0, 1]);
+        buf.extend_from_slice(&pps);
+        buf.extend_from_slice(&[0, 0, 1]);
+        buf.extend_from_slice(&idr);
+
+        let extracted = extract_annex_b_sps_pps(&buf).expect("extract SPS+PPS");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0, 0, 0, 1]);
+        expected.extend_from_slice(&sps);
+        expected.extend_from_slice(&[0, 0, 0, 1]);
+        expected.extend_from_slice(&pps);
+        assert_eq!(extracted, expected);
+
+        // Missing PPS or missing SPS or garbage -> None.
+        let mut sps_only = vec![0, 0, 0, 1];
+        sps_only.extend_from_slice(&sps);
+        assert_eq!(extract_annex_b_sps_pps(&sps_only), None);
+
+        let mut pps_only = vec![0, 0, 1];
+        pps_only.extend_from_slice(&pps);
+        assert_eq!(extract_annex_b_sps_pps(&pps_only), None);
+
+        assert_eq!(extract_annex_b_sps_pps(&[]), None);
+        assert_eq!(extract_annex_b_sps_pps(&[1, 2, 3, 4, 5]), None);
+        assert_eq!(extract_annex_b_sps_pps(&[0, 0, 0, 1, 0, 0, 0, 1]), None);
+
+        // Header-only (truncated) SPS/PPS and non-zero forbidden_zero_bit rejected.
+        assert_eq!(
+            extract_annex_b_sps_pps(&[0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68]),
+            None
+        );
+        assert_eq!(
+            extract_annex_b_sps_pps(&[0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0xCE]),
+            None
+        );
+        assert_eq!(
+            extract_annex_b_sps_pps(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68]),
+            None
+        );
+        assert_eq!(
+            extract_annex_b_sps_pps(&[0, 0, 0, 1, 0xE7, 0x42, 0, 0, 0, 1, 0x68, 0xCE]),
+            None
+        );
+        assert_eq!(
+            extract_annex_b_sps_pps(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0xE8, 0xCE]),
+            None
+        );
+    }
+
+    #[test]
+    fn avcc_to_annex_b_converts_valid_and_rejects_malformed() {
+        let sps_pps = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE];
+        let mut avcc = Vec::new();
+        avcc.extend_from_slice(&5u32.to_be_bytes());
+        avcc.extend_from_slice(&[0x65, 1, 2, 3, 4]);
+        avcc.extend_from_slice(&3u32.to_be_bytes());
+        avcc.extend_from_slice(&[0x41, 9, 8]);
+
+        let annex_b = avcc_to_annex_b(&avcc, Some(&sps_pps)).expect("valid AVCC");
+        let mut expected = sps_pps.to_vec();
+        expected.extend_from_slice(&[0, 0, 0, 1, 0x65, 1, 2, 3, 4]);
+        expected.extend_from_slice(&[0, 0, 0, 1, 0x41, 9, 8]);
+        assert_eq!(annex_b, expected);
+        assert!(contains_avc_idr(&annex_b));
+        assert_eq!(extract_annex_b_sps_pps(&annex_b), Some(sps_pps.to_vec()));
+
+        // Without SPS/PPS prefix.
+        let p_only = avcc_to_annex_b(&[0, 0, 0, 2, 0x41, 0xAA], None).unwrap();
+        assert_eq!(p_only, vec![0, 0, 0, 1, 0x41, 0xAA]);
+        assert!(!contains_avc_idr(&p_only));
+
+        // Empty, truncated length, zero-length NALU, and overflowing NALU length rejected.
+        assert!(avcc_to_annex_b(&[], None).is_err());
+        assert!(avcc_to_annex_b(&[0, 0, 1], None).is_err());
+        assert!(avcc_to_annex_b(&[0, 0, 0, 0], None).is_err());
+        assert!(avcc_to_annex_b(&[0, 0, 0, 10, 0x65, 1, 2], None).is_err());
+        assert!(avcc_to_annex_b(&[0xFF, 0xFF, 0xFF, 0xFF, 0x65], None).is_err());
+    }
+
+    #[test]
+    fn contains_avc_idr_distinguishes_idr_from_non_idr_and_handles_trailing_zeros() {
+        assert!(contains_avc_idr(&[0, 0, 1, 0x65, 0x88, 0, 0]));
+        assert!(contains_avc_idr(&[0, 0, 0, 1, 0x25, 0x88]));
+        assert!(!contains_avc_idr(&[
+            0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xCE
+        ]));
+        assert!(!contains_avc_idr(&[0, 0, 0, 1, 0x41, 0x9A]));
+        assert!(!contains_avc_idr(&[0, 0, 0, 1, 0x09, 0xF0]));
+        assert!(!contains_avc_idr(&[]));
+        // Header-only (truncated) IDR and non-zero forbidden_zero_bit rejected.
+        assert!(!contains_avc_idr(&[0, 0, 0, 1, 0x65]));
+        assert!(!contains_avc_idr(&[0, 0, 1, 0x65]));
+        assert!(!contains_avc_idr(&[0, 0, 0, 1, 0xE5, 0x88]));
+        assert!(!contains_avc_idr(&[0, 0, 0, 1, 0xA5, 0x88]));
+    }
+
+    #[test]
+    fn validate_nv12_plane_geometry_and_config_reject_invalid_inputs() {
+        let cfg = CameraEncodeConfig {
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_kbps: 1500,
+        };
+        assert!(cfg.validate().is_ok());
+        assert!(CameraEncodeConfig { width: 641, ..cfg }.validate().is_err());
+        assert!(CameraEncodeConfig { height: 0, ..cfg }.validate().is_err());
+        assert!(CameraEncodeConfig { fps: 0, ..cfg }.validate().is_err());
+        assert!(
+            CameraEncodeConfig {
+                bitrate_kbps: 0,
+                ..cfg
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(CameraEncodeConfig { width: 8, ..cfg }.validate().is_err());
+        assert!(
+            CameraEncodeConfig { width: 8192, ..cfg }
+                .validate()
+                .is_err()
+        );
+
+        let y = vec![16u8; 640 * 360];
+        let uv = vec![128u8; 640 * 180];
+        assert!(validate_nv12_plane_geometry(&y, &uv, 640, 360, 640, 640).is_ok());
+        // Odd dimension.
+        assert!(validate_nv12_plane_geometry(&y, &uv, 639, 360, 640, 640).is_err());
+        // Stride smaller than width.
+        assert!(validate_nv12_plane_geometry(&y, &uv, 640, 360, 638, 640).is_err());
+        assert!(validate_nv12_plane_geometry(&y, &uv, 640, 360, 640, 638).is_err());
+        // Truncated planes.
+        assert!(validate_nv12_plane_geometry(&y[..y.len() - 1], &uv, 640, 360, 640, 640).is_err());
+        assert!(validate_nv12_plane_geometry(&y, &uv[..uv.len() - 1], 640, 360, 640, 640).is_err());
+        // Stride overflow.
+        assert!(validate_nv12_plane_geometry(&y, &uv, 640, 360, usize::MAX, 640).is_err());
+    }
+
+    #[test]
+    fn android_pts_and_output_size_api30_35_validation() {
+        assert_eq!(validate_android_pts_us(0).unwrap(), 0);
+        assert_eq!(validate_android_pts_us(123_456).unwrap(), 123_456);
+        assert!(validate_android_pts_us(-1).is_err());
+        assert!(validate_android_pts_us(i64::MIN).is_err());
+
+        // API 30-35 semantics: only `info.size` matters (`> 0 && <= CAMERA_MAX_FRAME_BYTES`).
+        assert_eq!(validate_android_avc_output_size(1).unwrap(), 1);
+        assert_eq!(
+            validate_android_avc_output_size(CAMERA_MAX_FRAME_BYTES as i32).unwrap(),
+            CAMERA_MAX_FRAME_BYTES
+        );
+        assert!(validate_android_avc_output_size(0).is_err());
+        assert!(validate_android_avc_output_size(-1).is_err());
+        assert!(validate_android_avc_output_size(i32::MIN).is_err());
+        assert!(validate_android_avc_output_size(CAMERA_MAX_FRAME_BYTES as i32 + 1).is_err());
+    }
+
+    #[test]
+    fn copy_nv12_into_padded_input_handles_stride_and_slice_height_and_rejects_short_buf() {
+        let width = 4u32;
+        let height = 4u32;
+        let y_stride = 6usize;
+        let uv_stride = 6usize;
+        let mut y = vec![0xAAu8; y_stride * height as usize];
+        for r in 0..height as usize {
+            for c in 0..width as usize {
+                y[r * y_stride + c] = (r * 10 + c + 20) as u8;
+            }
+        }
+        let mut uv = vec![0xBBu8; uv_stride * (height as usize / 2)];
+        for r in 0..(height as usize / 2) {
+            for c in 0..width as usize {
+                uv[r * uv_stride + c] = (r * 10 + c + 100) as u8;
+            }
+        }
+
+        let dst_stride = 8usize;
+        let dst_slice_height = 6usize;
+        let expected_uv_off = dst_stride * dst_slice_height;
+        let expected_total = expected_uv_off + dst_stride * (height as usize / 2);
+        let mut dst = vec![0xFFu8; expected_total + 4];
+        let written = copy_nv12_into_padded_input(
+            &y,
+            &uv,
+            width,
+            height,
+            y_stride,
+            uv_stride,
+            &mut dst,
+            dst_stride,
+            dst_slice_height,
+        )
+        .expect("copy padded NV12");
+        assert_eq!(written, expected_total);
+
+        // Verify Y rows and right-margin padding (BT.709 black Y = 16).
+        for r in 0..height as usize {
+            assert_eq!(
+                &dst[r * dst_stride..r * dst_stride + width as usize],
+                &y[r * y_stride..r * y_stride + width as usize]
+            );
+            assert!(
+                dst[r * dst_stride + width as usize..(r + 1) * dst_stride]
+                    .iter()
+                    .all(|&b| b == 16)
+            );
+        }
+        // Verify bottom slice-height padding rows (Y = 16).
+        assert!(
+            dst[height as usize * dst_stride..expected_uv_off]
+                .iter()
+                .all(|&b| b == 16)
+        );
+        // Verify UV rows and right-margin padding (UV = 128).
+        for r in 0..(height as usize / 2) {
+            let off = expected_uv_off + r * dst_stride;
+            assert_eq!(
+                &dst[off..off + width as usize],
+                &uv[r * uv_stride..r * uv_stride + width as usize]
+            );
+            assert!(
+                dst[off + width as usize..off + dst_stride]
+                    .iter()
+                    .all(|&b| b == 128)
+            );
+        }
+        // Bytes past `written` untouched.
+        assert!(dst[expected_total..].iter().all(|&b| b == 0xFF));
+
+        // Insufficient capacity, smaller stride, smaller slice_height, and overflow rejected.
+        let mut short_dst = vec![0u8; expected_total - 1];
+        assert!(
+            copy_nv12_into_padded_input(
+                &y,
+                &uv,
+                width,
+                height,
+                y_stride,
+                uv_stride,
+                &mut short_dst,
+                dst_stride,
+                dst_slice_height,
+            )
+            .is_err()
+        );
+        assert!(
+            copy_nv12_into_padded_input(
+                &y, &uv, width, height, y_stride, uv_stride, &mut dst, 2, 6
+            )
+            .is_err()
+        );
+        assert!(
+            copy_nv12_into_padded_input(
+                &y, &uv, width, height, y_stride, uv_stride, &mut dst, 8, 2
+            )
+            .is_err()
+        );
+        assert!(android_nv12_padded_footprint(width, height, usize::MAX, 6).is_err());
     }
 }

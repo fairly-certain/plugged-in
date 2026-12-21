@@ -50,13 +50,18 @@ pub use bounded_native::{
     abandoned_native_worker_count, abandoned_native_worker_total, abandoned_native_workers,
 };
 pub use camera::{
+    ANDROID_COLOR_FORMAT_YUV420_FLEXIBLE, ANDROID_COLOR_FORMAT_YUV420_SEMI_PLANAR,
     CAMERA_CONFIG_HEADER_LEN, CAMERA_CONFIG_MAGIC, CAMERA_CONFIG_MAX_BYTES,
-    CAMERA_DEFAULT_MAX_ACTIVE_FRAMES, CAMERA_MAX_AGE_US, CAMERA_MAX_FRAME_BYTES,
-    CAMERA_SLICE_FLAG_FACING_REAR, CAMERA_SLICE_FLAG_KEYFRAME, CAMERA_SLICE_HEADER_LEN,
-    CAMERA_SLICE_MAGIC, CameraCodec, CameraConfigFrame, CameraFacing, CameraFrameReassembler,
-    CameraRotation, CameraSliceHeader, CameraWireError, ReassembledCameraFrame,
-    is_camera_config_datagram, is_camera_media_datagram, is_camera_slice_datagram,
-    read_camera_media_epoch, slice_camera_frame, stamp_camera_media_epoch,
+    CAMERA_DEFAULT_MAX_ACTIVE_FRAMES, CAMERA_MAX_AGE_US, CAMERA_MAX_DIMENSION,
+    CAMERA_MAX_FRAME_BYTES, CAMERA_MIN_DIMENSION, CAMERA_SLICE_FLAG_FACING_REAR,
+    CAMERA_SLICE_FLAG_KEYFRAME, CAMERA_SLICE_HEADER_LEN, CAMERA_SLICE_MAGIC, CameraCodec,
+    CameraConfigFrame, CameraEncodeConfig, CameraEncodedFrame, CameraFacing,
+    CameraFrameReassembler, CameraRotation, CameraSliceHeader, CameraWireError,
+    ReassembledCameraFrame, android_nv12_padded_footprint, avcc_to_annex_b, contains_avc_idr,
+    copy_nv12_into_padded_input, extract_annex_b_sps_pps, is_camera_config_datagram,
+    is_camera_media_datagram, is_camera_slice_datagram, read_camera_media_epoch,
+    slice_camera_frame, stamp_camera_media_epoch, validate_android_avc_output_size,
+    validate_android_pts_us, validate_nv12_plane_geometry,
 };
 pub use codec_limits::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,

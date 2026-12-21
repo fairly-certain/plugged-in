@@ -151,8 +151,11 @@ unsafe extern "C" {
         data: *const c_void,
         size: usize,
     );
-    fn AMediaFormat_getInt32(format: *mut AMediaFormat, name: *const c_char, out: *mut i32)
-    -> bool;
+    pub(super) fn AMediaFormat_getInt32(
+        format: *mut AMediaFormat,
+        name: *const c_char,
+        out: *mut i32,
+    ) -> bool;
 }
 
 #[link(name = "aaudio")]

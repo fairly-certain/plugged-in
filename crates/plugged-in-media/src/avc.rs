@@ -562,7 +562,7 @@ impl AvcDecoder {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
         {
-            let _ = mode;
+            let _ = (matrix, mode);
             Err(MediaError::Unavailable(
                 "in-process hardware H.264 decoder is only implemented on Linux VA-API and Apple VideoToolbox".into(),
             ))
