@@ -556,6 +556,7 @@ mod tests {
             generation: NonZeroU64::MIN,
         };
         let mut viewer = AudioPlayback::new(track, Arc::new(NoopSink));
+        viewer.mark_request_issued_for_test();
         let period = Duration::from_micros(PERIOD_US);
         let origin = Instant::now();
         let mut index = 0u64;
@@ -646,6 +647,7 @@ mod tests {
         // with mid-block 10 ms silence gaps across 200 cycles (10 seconds) stays
         // Receiving on AudioPlayback without exhausting the 1 s lease.
         let mut viewer = AudioPlayback::new(track, Arc::new(NoopSink));
+        viewer.mark_request_issued_for_test();
         let mut gappy = BlockAssembler::new(origin);
         let partial = [0x11u8; 512]; // 128 stereo frames (does not divide 960 bytes evenly)
         for cycle in 0..200u64 {

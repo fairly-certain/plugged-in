@@ -85,6 +85,7 @@ const LEASE: Duration = Duration::from_millis(1000);
 const MAX_AGE: Duration = Duration::from_millis(35);
 const CAPACITY: usize = 8;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
+const WARM_TIMEOUT: Duration = Duration::from_secs(10);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(90);
 
 // These hints contain only the existing track discriminator. They neither
@@ -509,6 +510,12 @@ pub trait AudioSink: Send + Sync + 'static {
     fn failed(&self) -> bool {
         false
     }
+    /// True once local output hardware is warmed and ready for streaming.
+    fn ready_for_stream(&self) -> bool {
+        true
+    }
+    /// Ask the local sink to begin warming output hardware if currently idle.
+    fn ensure_warm(&self) {}
     /// Single-clock receiver and device-clock playback telemetry, if supported.
     fn telemetry(&self) -> Option<plugged_in_media::audio::AudioPlaybackTelemetry> {
         None
@@ -539,11 +546,13 @@ pub struct AudioPlayback {
     // not buy another full lease just by arriving before the timeout.
     last: Option<Instant>,
     highest_index: u64,
+    warming_since: Option<Instant>,
     waiting_since: Option<Instant>,
     last_hint: Option<Instant>,
     stopped: bool,
     muted: bool,
     opted_in: bool,
+    request_issued: bool,
     pub(crate) status: SoundIndicator,
 }
 
@@ -554,13 +563,20 @@ impl AudioPlayback {
             sink,
             last: None,
             highest_index: 0,
+            warming_since: None,
             waiting_since: None,
             last_hint: None,
             stopped: false,
             muted: false,
             opted_in: true,
+            request_issued: false,
             status: SoundIndicator::new(SoundState::Waiting),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_request_issued_for_test(&mut self) {
+        self.request_issued = true;
     }
 
     /// Leave the device and network idle until the viewer explicitly opts in.
@@ -606,6 +622,8 @@ impl AudioPlayback {
     pub(crate) fn finish(&mut self, reason: SoundState) {
         if !self.stopped {
             self.stopped = true;
+            self.request_issued = false;
+            self.warming_since = None;
             self.status.set(reason);
             self.sink.stop();
         }
@@ -614,6 +632,8 @@ impl AudioPlayback {
     fn cancel(&mut self, state: SoundState) {
         self.opted_in = false;
         self.muted = true;
+        self.request_issued = false;
+        self.warming_since = None;
         self.waiting_since = None;
         self.last_hint = None;
         self.status.set(state);
@@ -638,6 +658,9 @@ impl AudioPlayback {
             }
             self.muted = muted;
             self.opted_in = true;
+            if muted {
+                self.warming_since = None;
+            }
             self.status.set(if muted {
                 SoundState::Muted
             } else if self.last.is_some() {
@@ -679,6 +702,19 @@ impl AudioPlayback {
         {
             self.finish(SoundState::Interrupted);
         } else if self.opted_in {
+            if !self.muted {
+                if !self.sink.ready_for_stream() {
+                    self.sink.ensure_warm();
+                    let since = *self.warming_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= WARM_TIMEOUT {
+                        self.finish(SoundState::OutputFailed);
+                        return;
+                    }
+                    self.status.set(SoundState::Waiting);
+                    return;
+                }
+                self.warming_since = None;
+            }
             if self.last.is_none() {
                 let since = *self.waiting_since.get_or_insert(now);
                 if now.saturating_duration_since(since) >= APPROVAL_TIMEOUT
@@ -689,7 +725,12 @@ impl AudioPlayback {
                     return;
                 }
             }
-            let _ = session.send_raw_datagram(Bytes::copy_from_slice(&message(self.track, false)));
+            if session
+                .send_raw_datagram(Bytes::copy_from_slice(&message(self.track, false)))
+                .is_ok()
+            {
+                self.request_issued = true;
+            }
         }
     }
 
@@ -724,6 +765,9 @@ impl AudioPlayback {
         }
         if !Track::is_audio(bytes) {
             return false;
+        }
+        if !self.request_issued {
+            return true;
         }
         if self
             .last
@@ -817,6 +861,7 @@ mod tests {
         a.mute(false);
         assert!(a.opted_in);
         assert_eq!(a.status.get(), SoundState::Waiting);
+        a.mark_request_issued_for_test();
         a.receive(&packet(2), now);
         assert_eq!(a.status.get(), SoundState::Receiving);
         a.mute(true);
@@ -837,6 +882,7 @@ mod tests {
         let start = Instant::now();
         let sink = Arc::new(Sink::default());
         let mut a = AudioPlayback::new(TRACK, sink.clone());
+        a.mark_request_issued_for_test();
         // Samples of the reverse Boat crash trace, on the viewer clock.
         // Host killed at 3000848 us. Final packet arrived at 4326163 us.
         for (index, us) in [
@@ -878,6 +924,7 @@ mod tests {
         let now = Instant::now();
         let sink = Arc::new(Sink::default());
         let mut a = AudioPlayback::new(TRACK, sink);
+        a.mark_request_issued_for_test();
         a.receive(&packet(0), now);
         a.receive(&packet(200), now);
         a.receive(&packet(199), now + LEASE / 2);
@@ -891,6 +938,7 @@ mod tests {
     fn healthy_audio_with_loss_and_clock_skew_keeps_playing() {
         let now = Instant::now();
         let mut a = AudioPlayback::new(TRACK, Arc::new(Sink::default()));
+        a.mark_request_issued_for_test();
         for index in (0..240000).step_by(7) {
             a.receive(&packet(index), now + Duration::from_micros(index * 5004));
         }
@@ -901,6 +949,7 @@ mod tests {
     fn cancellation_racing_first_packet_ends_playback() {
         let sink = Arc::new(Sink::default());
         let mut a = AudioPlayback::new(TRACK, sink.clone());
+        a.mark_request_issued_for_test();
         a.receive(&packet(1), Instant::now());
         a.cancel_request();
         a.receive(&packet(2), Instant::now());
@@ -947,6 +996,7 @@ mod tests {
     fn mute_stop_and_stale_generation_fence_sink_callbacks() {
         let sink = Arc::new(Sink::default());
         let mut viewer = AudioPlayback::new(TRACK, sink.clone());
+        viewer.mark_request_issued_for_test();
         let now = Instant::now();
         assert!(!viewer.receive(b"PIVD", now));
         assert!(viewer.receive(b"PIA1", now));
@@ -1045,6 +1095,7 @@ mod tests {
         let now = Instant::now();
         let sink = Arc::new(Sink::default());
         let mut viewer = AudioPlayback::new(TRACK, sink.clone());
+        viewer.mark_request_issued_for_test();
         viewer.receive(&packet(1), now);
         viewer.tick(&tx, now + LEASE);
         viewer.receive(&packet(2), now + LEASE);
@@ -1115,6 +1166,7 @@ mod tests {
         a.tick(&tx, now + APPROVAL_TIMEOUT);
         assert_eq!(a.status.get(), SoundState::TimedOut);
         a.mute(false);
+        a.tick(&tx, now);
         a.receive(&packet(2), now);
         a.receive(&hint(TRACK, *b"PAW1"), now);
         assert_eq!(a.status.get(), SoundState::Receiving);
@@ -1152,6 +1204,7 @@ mod tests {
         let now = Instant::now();
         let sink = Arc::new(Sink::default());
         let mut viewer = AudioPlayback::new(TRACK, sink.clone());
+        viewer.mark_request_issued_for_test();
 
         // Steady stream, then host vanishes silently without sending PAX1 Stop.
         for i in 0..10u64 {
@@ -1204,6 +1257,7 @@ mod tests {
         let now = Instant::now();
         let active_sink = Arc::new(Sink::default());
         let mut active = AudioPlayback::new(TRACK, active_sink.clone());
+        active.mark_request_issued_for_test();
         active.receive(&packet(1), now);
         assert_eq!(active.status.get(), SoundState::Receiving);
         active.on_transport_loss();
@@ -1224,6 +1278,222 @@ mod tests {
         assert!(!pending.opted_in);
         pending.receive(&packet(1), now + Duration::from_millis(5));
         assert_eq!(*pending_sink.0.lock().unwrap(), ["mute"]);
+    }
+
+    #[tokio::test]
+    async fn tick_defers_paq1_until_sink_ready_and_fails_closed_on_warm_failure() {
+        struct WarmingSink {
+            ready: AtomicBool,
+            failed: AtomicBool,
+            events: Mutex<Vec<&'static str>>,
+        }
+        impl AudioSink for WarmingSink {
+            fn failed(&self) -> bool {
+                self.failed.load(Ordering::Acquire)
+            }
+            fn ready_for_stream(&self) -> bool {
+                self.ready.load(Ordering::Acquire)
+            }
+            fn packet(&self, _: &[u8]) {
+                self.events.lock().unwrap().push("packet");
+            }
+            fn mute(&self, muted: bool) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(if muted { "mute" } else { "resume" });
+            }
+            fn stop(&self) {
+                self.events.lock().unwrap().push("stop");
+            }
+        }
+
+        // Case 1: Defers PAQ1 until ready_for_stream flips true, and starts
+        // waiting_since from readiness rather than warm-up start.
+        let (tx, rx) = SimSession::pair(NetProfile::LAN_CLEAN, 301);
+        let now = Instant::now();
+        let sink = Arc::new(WarmingSink {
+            ready: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+        });
+        let mut a = AudioPlayback::new(TRACK, sink.clone());
+        a.tick(&tx, now);
+        assert_eq!(a.status.get(), SoundState::Waiting);
+        assert_eq!(a.waiting_since, None);
+        assert_eq!(a.warming_since, Some(now));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), rx.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+
+        // Passing RESPONSE_TIMEOUT while still warming must not trip TimedOut.
+        let ready_at = now + RESPONSE_TIMEOUT + Duration::from_millis(100);
+        a.tick(&tx, ready_at);
+        assert_eq!(a.status.get(), SoundState::Waiting);
+        assert_eq!(a.waiting_since, None);
+
+        sink.ready.store(true, Ordering::Release);
+        a.tick(&tx, ready_at);
+        assert_eq!(a.warming_since, None);
+        assert_eq!(a.waiting_since, Some(ready_at));
+        let paq = tokio::time::timeout(Duration::from_secs(1), rx.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paq.as_ref(), message(TRACK, false));
+
+        // RESPONSE_TIMEOUT runs from ready_at, not now.
+        a.tick(&tx, ready_at + RESPONSE_TIMEOUT);
+        assert_eq!(a.status.get(), SoundState::TimedOut);
+
+        // Case 2: Sink failure during warm-up fails closed immediately.
+        let (tx2, rx2) = SimSession::pair(NetProfile::LAN_CLEAN, 302);
+        let sink2 = Arc::new(WarmingSink {
+            ready: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+        });
+        let mut b = AudioPlayback::new(TRACK, sink2.clone());
+        b.tick(&tx2, now);
+        sink2.failed.store(true, Ordering::Release);
+        b.tick(&tx2, now + Duration::from_millis(50));
+        assert_eq!(b.status.get(), SoundState::OutputFailed);
+        assert_eq!(*sink2.events.lock().unwrap(), ["stop"]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), rx2.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+
+        // Case 3: Stalled warm-up past WARM_TIMEOUT fails closed.
+        let (tx3, rx3) = SimSession::pair(NetProfile::LAN_CLEAN, 303);
+        let sink3 = Arc::new(WarmingSink {
+            ready: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+        });
+        let mut c = AudioPlayback::new(TRACK, sink3.clone());
+        c.tick(&tx3, now);
+        c.tick(&tx3, now + WARM_TIMEOUT);
+        assert_eq!(c.status.get(), SoundState::OutputFailed);
+        assert_eq!(*sink3.events.lock().unwrap(), ["stop"]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), rx3.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unsolicited_audio_rejected_before_paq1_and_stalled_reopen_times_out() {
+        struct ReopenWarmSink {
+            ready: AtomicBool,
+            ensure_warm_calls: AtomicU64,
+            events: Mutex<Vec<&'static str>>,
+        }
+        impl AudioSink for ReopenWarmSink {
+            fn ready_for_stream(&self) -> bool {
+                self.ready.load(Ordering::Acquire)
+            }
+            fn ensure_warm(&self) {
+                self.ensure_warm_calls.fetch_add(1, Ordering::AcqRel);
+            }
+            fn packet(&self, _: &[u8]) {
+                self.events.lock().unwrap().push("packet");
+            }
+            fn mute(&self, muted: bool) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(if muted { "mute" } else { "resume" });
+            }
+            fn stop(&self) {
+                self.events.lock().unwrap().push("stop");
+            }
+        }
+
+        let (tx, rx) = SimSession::pair(NetProfile::LAN_CLEAN, 304);
+        let now = Instant::now();
+        let sink = Arc::new(ReopenWarmSink {
+            ready: AtomicBool::new(false),
+            ensure_warm_calls: AtomicU64::new(0),
+            events: Mutex::new(Vec::new()),
+        });
+        let mut a = AudioPlayback::new(TRACK, sink.clone());
+
+        // First tick starts warming and defers PAQ1.
+        a.tick(&tx, now);
+        assert_eq!(sink.ensure_warm_calls.load(Ordering::Acquire), 1);
+        assert_eq!(a.warming_since, Some(now));
+        assert!(!a.request_issued);
+        assert_eq!(a.last, None);
+
+        // Unsolicited audio arriving while warming must not clear warming_since,
+        // set last, change status, or reach the sink.
+        assert!(a.receive(&packet(0), now + Duration::from_millis(10)));
+        assert_eq!(a.warming_since, Some(now));
+        assert_eq!(a.last, None);
+        assert_eq!(a.status.get(), SoundState::Waiting);
+        assert!(sink.events.lock().unwrap().is_empty());
+
+        // Even after readiness flips true, audio arriving before PAQ1 is sent is rejected.
+        sink.ready.store(true, Ordering::Release);
+        assert!(a.receive(&packet(1), now + Duration::from_millis(20)));
+        assert_eq!(a.last, None);
+        assert!(!a.request_issued);
+        assert!(sink.events.lock().unwrap().is_empty());
+
+        // Tick sends PAQ1 and opens request_issued; subsequent audio is accepted.
+        let issued_at = now + Duration::from_millis(30);
+        a.tick(&tx, issued_at);
+        let paq = tokio::time::timeout(Duration::from_secs(1), rx.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paq.as_ref(), message(TRACK, false));
+        assert!(a.request_issued);
+        assert_eq!(a.warming_since, None);
+        assert!(a.receive(&packet(2), issued_at + Duration::from_millis(10)));
+        assert_eq!(a.status.get(), SoundState::Receiving);
+        assert_eq!(a.last, Some(issued_at + Duration::from_millis(10)));
+        assert_eq!(*sink.events.lock().unwrap(), ["packet"]);
+
+        // Post-idle device close: ready flips false while last is still Some.
+        // Tick must request warm, defer PAQ1, keep warming_since intact even when
+        // packets arrive, and fail closed with OutputFailed after WARM_TIMEOUT.
+        sink.ready.store(false, Ordering::Release);
+        let reopen_start = issued_at + Duration::from_millis(500);
+        let before_warm_calls = sink.ensure_warm_calls.load(Ordering::Acquire);
+        a.tick(&tx, reopen_start);
+        assert!(sink.ensure_warm_calls.load(Ordering::Acquire) > before_warm_calls);
+        assert_eq!(a.warming_since, Some(reopen_start));
+        assert_eq!(a.status.get(), SoundState::Waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), rx.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+
+        let step = Duration::from_millis(500);
+        for k in 1..20u32 {
+            let t = reopen_start + step * k;
+            assert!(a.receive(&packet(10 + u64::from(k) * 200), t));
+            a.tick(&tx, t);
+            assert_eq!(a.warming_since, Some(reopen_start));
+            assert_eq!(a.status.get(), SoundState::Waiting);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), rx.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+
+        a.tick(&tx, reopen_start + WARM_TIMEOUT);
+        assert_eq!(a.status.get(), SoundState::OutputFailed);
+        assert!(!a.request_issued);
+        assert_eq!(*sink.events.lock().unwrap().last().unwrap(), "stop");
     }
 
     #[tokio::test]

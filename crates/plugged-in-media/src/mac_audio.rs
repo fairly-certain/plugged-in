@@ -555,15 +555,22 @@ impl Device {
         Ok(())
     }
 
+    fn start(&mut self) -> Result<(), String> {
+        if !self.running {
+            // SAFETY: The unit is initialised and its callback state is live.
+            // With an empty unprimed ring, Ring::pull_at emits silence and
+            // counts priming_pulls rather than underruns.
+            status(unsafe { AudioOutputUnitStart(self.unit) })?;
+            self.running = true;
+        }
+        Ok(())
+    }
+
     fn submit(&mut self, pcm: &[i16]) -> Result<bool, String> {
         if !self.ring.push(pcm) {
             return Ok(false);
         }
-        if !self.running {
-            // SAFETY: The unit is initialised and its callback state is live.
-            status(unsafe { AudioOutputUnitStart(self.unit) })?;
-            self.running = true;
-        }
+        self.start()?;
         Ok(true)
     }
 }
@@ -699,6 +706,26 @@ impl Output {
             silenced,
             metrics,
         })
+    }
+
+    /// Whether the underlying CoreAudio device handle is currently open.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.device.is_some()
+    }
+
+    /// Open and start the CoreAudio output unit with an empty unprimed ring
+    /// so Bluetooth A2DP hardware negotiation completes before streaming starts.
+    /// No-op when the device is already open.
+    pub fn warm(&mut self) -> Result<(), String> {
+        if self.device.is_some() {
+            return Ok(());
+        }
+        let mut device = Device::open(Arc::clone(&self.silenced), Arc::clone(&self.metrics))?;
+        device.start()?;
+        self.progress.mark_started(crate::now_monotonic_us());
+        self.device = Some(device);
+        Ok(())
     }
 
     /// Snapshot lock-free device-clock telemetry collected so far.

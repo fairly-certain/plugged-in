@@ -37,6 +37,12 @@ const BLOCKING_PLAY_REFRESH_THRESHOLD: Duration = Duration::from_millis(50);
 const ARRIVAL_GAP_THRESHOLD_US: u64 = 25_000;
 
 trait PlaybackOutput {
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn warm(&mut self) -> bool {
+        true
+    }
     fn silence_buffer(&mut self) -> Result<(), String>;
     fn clear(&mut self) -> Result<(), String>;
     fn concealment_wait(&self) -> Option<Duration>;
@@ -50,6 +56,14 @@ trait PlaybackOutput {
 
 #[cfg(target_os = "macos")]
 impl PlaybackOutput for Output {
+    fn is_open(&self) -> bool {
+        Output::is_open(self)
+    }
+
+    fn warm(&mut self) -> bool {
+        Output::warm(self).is_ok()
+    }
+
     fn silence_buffer(&mut self) -> Result<(), String> {
         Output::silence_buffer(self)
     }
@@ -308,9 +322,16 @@ enum PushOutcome {
     Closed,
 }
 
+enum MuteRequest {
+    DeferredDuringOpen,
+    FlushAck(mpsc::Receiver<()>),
+    Closed,
+}
+
 enum IngressBatch {
     Stopped,
     Flush(Vec<mpsc::Sender<()>>),
+    Warm(u64),
     Packets(Vec<(u64, Vec<u8>)>),
     Timeout,
 }
@@ -318,6 +339,11 @@ enum IngressBatch {
 struct IngressState {
     packets: VecDeque<(u64, Vec<u8>)>,
     flush_waiters: Vec<mpsc::Sender<()>>,
+    warm_requested: bool,
+    warm_gen: u64,
+    desired_muted: bool,
+    muted_during_open: bool,
+    opening: bool,
     stopped: bool,
     closed: bool,
 }
@@ -325,6 +351,7 @@ struct IngressState {
 struct IngressQueue {
     state: Mutex<IngressState>,
     ready: Condvar,
+    warm_ready: AtomicBool,
     capacity: usize,
 }
 
@@ -334,10 +361,16 @@ impl IngressQueue {
             state: Mutex::new(IngressState {
                 packets: VecDeque::with_capacity(capacity),
                 flush_waiters: Vec::new(),
+                warm_requested: false,
+                warm_gen: 0,
+                desired_muted: false,
+                muted_during_open: false,
+                opening: false,
                 stopped: false,
                 closed: false,
             }),
             ready: Condvar::new(),
+            warm_ready: AtomicBool::new(false),
             capacity: capacity.max(1),
         }
     }
@@ -358,30 +391,160 @@ impl IngressQueue {
         outcome
     }
 
-    fn request_flush(&self, ack: mpsc::Sender<()>) -> bool {
+    fn request_warm(&self, paused: &AtomicBool) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.stopped || state.closed {
             return false;
         }
-        state.packets.clear();
-        state.flush_waiters.push(ack);
+        state.desired_muted = false;
+        state.warm_gen = state.warm_gen.wrapping_add(1);
+        state.warm_requested = true;
+        state.muted_during_open = false;
+        if !state.opening {
+            paused.store(false, Ordering::Release);
+        }
         self.ready.notify_one();
         true
     }
 
+    fn finish_clear_after_open(&self, paused: &AtomicBool, shutdown: &AtomicBool) {
+        let mut state = self.state.lock().unwrap();
+        state.opening = false;
+        if !state.desired_muted
+            && !state.stopped
+            && !state.closed
+            && !shutdown.load(Ordering::Acquire)
+        {
+            paused.store(false, Ordering::Release);
+        }
+    }
+
+    fn request_warm_if_idle(&self, paused: &AtomicBool, shutdown: &AtomicBool) -> bool {
+        if self.warm_ready.load(Ordering::Acquire)
+            || paused.load(Ordering::Acquire)
+            || shutdown.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.stopped
+            || state.closed
+            || state.opening
+            || state.warm_requested
+            || self.warm_ready.load(Ordering::Acquire)
+            || paused.load(Ordering::Acquire)
+            || shutdown.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        state.warm_gen = state.warm_gen.wrapping_add(1);
+        state.warm_requested = true;
+        state.muted_during_open = false;
+        self.ready.notify_one();
+        true
+    }
+
+    fn request_mute_or_flush(&self) -> MuteRequest {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped || state.closed {
+            return MuteRequest::Closed;
+        }
+        state.desired_muted = true;
+        state.warm_gen = state.warm_gen.wrapping_add(1);
+        state.packets.clear();
+        if state.opening || state.warm_requested {
+            state.warm_requested = false;
+            state.muted_during_open = true;
+            self.ready.notify_one();
+            return MuteRequest::DeferredDuringOpen;
+        }
+        let (ack, done) = mpsc::channel();
+        state.flush_waiters.push(ack);
+        self.ready.notify_one();
+        MuteRequest::FlushAck(done)
+    }
+
+    fn begin_opening_play(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.opening = true;
+        state.warm_gen
+    }
+
+    fn finish_opening_play(&self, open_gen: u64, will_clear: bool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let cancelled =
+            state.stopped || state.closed || state.muted_during_open || state.warm_gen != open_gen;
+        if state.warm_gen == open_gen {
+            state.muted_during_open = false;
+        }
+        if cancelled || will_clear {
+            // Keep `opening = true` until `output.clear()` completes so an unmute
+            // racing before `clear()` cannot drop the CoreAudio silence gate early.
+            self.warm_ready.store(false, Ordering::Release);
+        } else {
+            state.opening = false;
+        }
+        cancelled
+    }
+
+    fn finish_warm(
+        &self,
+        warm_gen: u64,
+        warm_ok: bool,
+        paused: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !warm_ok {
+            state.opening = false;
+            if warm_gen == state.warm_gen {
+                state.muted_during_open = false;
+            }
+            self.warm_ready.store(false, Ordering::Release);
+            shutdown.store(true, Ordering::Release);
+            return false;
+        }
+        let cancelled = state.muted_during_open
+            || state.stopped
+            || state.closed
+            || !state.flush_waiters.is_empty()
+            || warm_gen != state.warm_gen
+            || paused.load(Ordering::Acquire)
+            || shutdown.load(Ordering::Acquire);
+        if cancelled {
+            // Keep `opening = true` through `output.clear()` in `run()`.
+            if warm_gen == state.warm_gen {
+                state.muted_during_open = false;
+            }
+            self.warm_ready.store(false, Ordering::Release);
+            false
+        } else {
+            state.opening = false;
+            self.warm_ready.store(true, Ordering::Release);
+            true
+        }
+    }
+
     fn stop(&self) {
         let mut state = self.state.lock().unwrap();
+        state.warm_gen = state.warm_gen.wrapping_add(1);
         state.stopped = true;
+        state.warm_requested = false;
+        state.muted_during_open = true;
         state.packets.clear();
         state.flush_waiters.clear();
+        self.warm_ready.store(false, Ordering::Release);
         self.ready.notify_all();
     }
 
     fn close(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
+        state.warm_requested = false;
+        state.muted_during_open = true;
         state.packets.clear();
         state.flush_waiters.clear();
+        self.warm_ready.store(false, Ordering::Release);
         self.ready.notify_all();
     }
 
@@ -389,6 +552,7 @@ impl IngressQueue {
         state.stopped
             || state.closed
             || !state.flush_waiters.is_empty()
+            || state.warm_requested
             || !state.packets.is_empty()
     }
 
@@ -406,7 +570,14 @@ impl IngressQueue {
         }
         if !state.flush_waiters.is_empty() {
             state.packets.clear();
+            state.warm_requested = false;
             return IngressBatch::Flush(std::mem::take(&mut state.flush_waiters));
+        }
+        if state.warm_requested {
+            state.warm_requested = false;
+            state.muted_during_open = false;
+            state.opening = true;
+            return IngressBatch::Warm(state.warm_gen);
         }
         if !state.packets.is_empty() {
             let count = state.packets.len().min(max_packets);
@@ -450,6 +621,15 @@ impl AudioSink for Sink {
                 .is_some_and(thread::JoinHandle::is_finished)
     }
 
+    fn ready_for_stream(&self) -> bool {
+        self.ingress.warm_ready.load(Ordering::Acquire)
+    }
+
+    fn ensure_warm(&self) {
+        self.ingress
+            .request_warm_if_idle(&self.paused, &self.shutdown);
+    }
+
     fn telemetry(&self) -> Option<AudioPlaybackTelemetry> {
         Some(self.telemetry.snapshot())
     }
@@ -468,7 +648,9 @@ impl AudioSink for Sink {
             return;
         }
         match self.ingress.push_packet(now_monotonic_us(), bytes.to_vec()) {
-            PushOutcome::Queued => self.telemetry.record_packet_received(),
+            PushOutcome::Queued => {
+                self.telemetry.record_packet_received();
+            }
             PushOutcome::EvictedOldest => {
                 self.telemetry.record_packet_received();
                 self.telemetry.record_channel_dropped_full();
@@ -484,23 +666,31 @@ impl AudioSink for Sink {
         }
         if muted {
             self.paused.store(true, Ordering::Release);
-            let (ack, done) = mpsc::channel();
-            if !self.ingress.request_flush(ack)
-                || done.recv_timeout(Duration::from_millis(100)).is_err()
-            {
-                // Refuse to resume after a failed flush. A stalled output
-                // device must not wedge the video and input tasks.
-                self.shutdown.store(true, Ordering::Release);
-                self.ingress.stop();
+            self.ingress.warm_ready.store(false, Ordering::Release);
+            match self.ingress.request_mute_or_flush() {
+                MuteRequest::DeferredDuringOpen => {}
+                MuteRequest::FlushAck(done) => {
+                    if done.recv_timeout(Duration::from_millis(100)).is_err() {
+                        // Refuse to resume after a failed flush. A stalled output
+                        // device must not wedge the video and input tasks.
+                        self.shutdown.store(true, Ordering::Release);
+                        self.ingress.stop();
+                    }
+                }
+                MuteRequest::Closed => {
+                    self.shutdown.store(true, Ordering::Release);
+                    self.ingress.stop();
+                }
             }
         } else if !self.shutdown.load(Ordering::Acquire) {
-            self.paused.store(false, Ordering::Release);
+            self.ingress.request_warm(&self.paused);
         }
     }
 
     fn stop(&self) {
         if let Some(worker) = self.worker.lock().unwrap().take() {
             self.paused.store(true, Ordering::Release);
+            self.ingress.warm_ready.store(false, Ordering::Release);
             self.shutdown.store(true, Ordering::Release);
             self.ingress.stop();
             if worker.is_finished() {
@@ -567,11 +757,34 @@ fn run<O: PlaybackOutput>(
                     queue.flush_preserving_fence_at(telemetry.highest_seen_next());
                     telemetry.sync_playout(&mut prev_counts, queue.counts());
                     output.clear()?;
+                    ingress.warm_ready.store(false, Ordering::Release);
                     last_fresh_packet = None;
                     silenced_since = None;
                     prev_arrival_us = None;
                     for ack in waiters {
                         let _ = ack.send(());
+                    }
+                    false
+                }
+                IngressBatch::Warm(warm_gen) => {
+                    let warm_ok = output.warm();
+                    let keep = ingress.finish_warm(warm_gen, warm_ok, paused, shutdown);
+                    if !warm_ok {
+                        let _ = output.clear();
+                        return Err("audio output warm-up failed".into());
+                    }
+                    if !keep {
+                        queue.flush_preserving_fence_at(telemetry.highest_seen_next());
+                        telemetry.sync_playout(&mut prev_counts, queue.counts());
+                        output.clear()?;
+                        ingress.finish_clear_after_open(paused, shutdown);
+                        last_fresh_packet = None;
+                        silenced_since = None;
+                        prev_arrival_us = None;
+                    } else {
+                        last_fresh_packet = None;
+                        silenced_since = None;
+                        prev_arrival_us = None;
                     }
                     false
                 }
@@ -621,6 +834,7 @@ fn run<O: PlaybackOutput>(
                 }
                 if silenced_since.is_some_and(|at| at.elapsed() >= idle_stop_timeout) {
                     output.clear()?;
+                    ingress.warm_ready.store(false, Ordering::Release);
                     silenced_since = None;
                 }
             }
@@ -630,6 +844,9 @@ fn run<O: PlaybackOutput>(
                     break;
                 }
                 let Some(buffered) = output.writable_reserve()? else {
+                    if !output.is_open() {
+                        ingress.warm_ready.store(false, Ordering::Release);
+                    }
                     break;
                 };
                 let tick = queue.pull_for_device_at_with_target(
@@ -641,8 +858,36 @@ fn run<O: PlaybackOutput>(
                     break;
                 }
                 let pre_block_fence = telemetry.highest_seen_next();
+                let was_open = output.is_open();
+                let open_gen = if !was_open {
+                    Some(ingress.begin_opening_play())
+                } else {
+                    None
+                };
                 let play_start = Instant::now();
-                output.play(tick)?;
+                let play_res = output.play(tick);
+                let post_play_paused = !was_open
+                    && (paused.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire));
+                let muted_during_play = if let Some(open_gen) = open_gen {
+                    ingress.finish_opening_play(open_gen, play_res.is_ok() && post_play_paused)
+                } else {
+                    false
+                };
+                if !output.is_open() {
+                    ingress.warm_ready.store(false, Ordering::Release);
+                }
+                play_res?;
+                if muted_during_play || post_play_paused {
+                    queue.flush_preserving_fence_at(telemetry.highest_seen_next());
+                    telemetry.sync_playout(&mut prev_counts, queue.counts());
+                    output.clear()?;
+                    ingress.warm_ready.store(false, Ordering::Release);
+                    ingress.finish_clear_after_open(paused, shutdown);
+                    last_fresh_packet = None;
+                    silenced_since = None;
+                    prev_arrival_us = None;
+                    break;
+                }
                 if play_start.elapsed() >= BLOCKING_PLAY_REFRESH_THRESHOLD {
                     // Discard the stale PCM pushed before a blocking device open
                     // (e.g. Bluetooth A2DP startup) and flush only pre-block queued
@@ -657,10 +902,28 @@ fn run<O: PlaybackOutput>(
                     match ingress.drain_ready(INGRESS_CAPACITY) {
                         IngressBatch::Stopped => return Ok(()),
                         IngressBatch::Timeout => {}
+                        IngressBatch::Warm(warm_gen) => {
+                            let warm_ok = output.warm();
+                            let keep = ingress.finish_warm(warm_gen, warm_ok, paused, shutdown);
+                            if !warm_ok {
+                                let _ = output.clear();
+                                return Err("audio output warm-up failed".into());
+                            }
+                            if !keep {
+                                queue.flush_preserving_fence_at(telemetry.highest_seen_next());
+                                telemetry.sync_playout(&mut prev_counts, queue.counts());
+                                output.clear()?;
+                                ingress.finish_clear_after_open(paused, shutdown);
+                                last_fresh_packet = None;
+                                silenced_since = None;
+                                prev_arrival_us = None;
+                            }
+                        }
                         IngressBatch::Flush(waiters) => {
                             queue.flush_preserving_fence_at(telemetry.highest_seen_next());
                             telemetry.sync_playout(&mut prev_counts, queue.counts());
                             output.clear()?;
+                            ingress.warm_ready.store(false, Ordering::Release);
                             last_fresh_packet = None;
                             silenced_since = None;
                             prev_arrival_us = None;
@@ -700,6 +963,9 @@ fn run<O: PlaybackOutput>(
                 } else {
                     if timed_out {
                         output.conceal_if_due()?;
+                        if !output.is_open() {
+                            ingress.warm_ready.store(false, Ordering::Release);
+                        }
                     }
                     wait = output.concealment_wait().unwrap_or(idle);
                 }
@@ -741,6 +1007,8 @@ mod tests {
         silence_calls: AtomicUsize,
         clear_calls: AtomicUsize,
         played_ticks: AtomicUsize,
+        warm_calls: AtomicUsize,
+        warm_delay: Mutex<Option<Duration>>,
         first_play_delay: Mutex<Option<Duration>>,
         silenced: Arc<AtomicBool>,
         metrics: Arc<DeviceClockMetrics>,
@@ -778,6 +1046,22 @@ mod tests {
     }
 
     impl PlaybackOutput for FakeOutput {
+        fn is_open(&self) -> bool {
+            self.state.running.load(Ordering::Acquire)
+        }
+
+        fn warm(&mut self) -> bool {
+            if self.state.running.load(Ordering::Acquire) {
+                return true;
+            }
+            if let Some(delay) = self.state.warm_delay.lock().unwrap().take() {
+                thread::sleep(delay);
+            }
+            self.state.warm_calls.fetch_add(1, Ordering::AcqRel);
+            self.state.running.store(true, Ordering::Release);
+            true
+        }
+
         fn silence_buffer(&mut self) -> Result<(), String> {
             self.state.primed.store(false, Ordering::Release);
             self.state.buffered_frames.store(0, Ordering::Release);
@@ -846,6 +1130,14 @@ mod tests {
         stale_timeout: Duration,
         first_play_delay: Option<Duration>,
     ) -> (AudioPlayback, Arc<FakeDeviceState>) {
+        spawn_fake_with_delays(stale_timeout, None, first_play_delay)
+    }
+
+    fn spawn_fake_with_delays(
+        stale_timeout: Duration,
+        warm_delay: Option<Duration>,
+        first_play_delay: Option<Duration>,
+    ) -> (AudioPlayback, Arc<FakeDeviceState>) {
         let holder: Arc<Mutex<Option<Arc<FakeDeviceState>>>> = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&holder);
         let playback = playback_with_output(TRACK, stale_timeout, move |silenced, metrics| {
@@ -856,6 +1148,8 @@ mod tests {
                 silence_calls: AtomicUsize::new(0),
                 clear_calls: AtomicUsize::new(0),
                 played_ticks: AtomicUsize::new(0),
+                warm_calls: AtomicUsize::new(0),
+                warm_delay: Mutex::new(warm_delay),
                 first_play_delay: Mutex::new(first_play_delay),
                 silenced,
                 metrics,
@@ -890,6 +1184,7 @@ mod tests {
         );
         let stale_timeout = Duration::from_millis(60);
         let (mut playback, device) = spawn_fake(stale_timeout);
+        playback.mark_request_issued_for_test();
         let now = Instant::now();
 
         // Push 2 packets (10 ms = 480 frames, below the 20 ms priming threshold).
@@ -931,6 +1226,7 @@ mod tests {
     fn unprimed_ring_with_reordering_hole_flushes_at_stale_bound() {
         let stale_timeout = Duration::from_millis(60);
         let (mut playback, device) = spawn_fake(stale_timeout);
+        playback.mark_request_issued_for_test();
         let now = Instant::now();
 
         // 3 packets leave 720 frames (>= 2 * FRAMES, unprimed), followed by a
@@ -956,6 +1252,7 @@ mod tests {
     #[test]
     fn stale_flush_retains_the_outage_in_telemetry_and_accepts_live_audio() {
         let (mut playback, device) = spawn_fake(Duration::from_millis(60));
+        playback.mark_request_issued_for_test();
         let now = Instant::now();
         playback.receive(&packet(0), now);
         assert!(wait_until(Duration::from_millis(400), || {
@@ -976,6 +1273,7 @@ mod tests {
     #[test]
     fn intentional_mute_and_shutdown_exclude_underruns_and_arrival_gaps() {
         let (mut playback, device) = spawn_fake(Duration::from_millis(250));
+        playback.mark_request_issued_for_test();
         let now = Instant::now();
 
         for i in 0..5u64 {
@@ -1018,6 +1316,7 @@ mod tests {
     #[test]
     fn single_clock_telemetry_separates_arrival_gaps_channel_discards_and_starvation() {
         let (mut playback, device) = spawn_fake(Duration::from_millis(250));
+        playback.mark_request_issued_for_test();
         let now = Instant::now();
 
         for i in 0..4u64 {
@@ -1107,6 +1406,8 @@ mod tests {
             silence_calls: AtomicUsize::new(0),
             clear_calls: AtomicUsize::new(0),
             played_ticks: AtomicUsize::new(0),
+            warm_calls: AtomicUsize::new(0),
+            warm_delay: Mutex::new(None),
             first_play_delay: Mutex::new(None),
             silenced: Arc::clone(&paused),
             metrics: Arc::clone(&metrics),
@@ -1149,6 +1450,7 @@ mod tests {
         // delayed/reordered packets arriving between the stale flush and lease expiry
         // cannot reprime the cleared ring because the sequence high-water mark persists.
         let (mut playback, device) = spawn_fake(Duration::from_millis(60));
+        playback.mark_request_issued_for_test();
         let now = Instant::now();
 
         // Deliver packets 1, 2, 3, 5 (leaving seq 4 missing) so the high-water mark is 6.
@@ -1204,6 +1506,8 @@ mod tests {
             silence_calls: AtomicUsize::new(0),
             clear_calls: AtomicUsize::new(0),
             played_ticks: AtomicUsize::new(0),
+            warm_calls: AtomicUsize::new(0),
+            warm_delay: Mutex::new(None),
             first_play_delay: Mutex::new(None),
             silenced: Arc::clone(&paused),
             metrics: Arc::clone(&metrics),
@@ -1288,6 +1592,7 @@ mod tests {
         let stale_timeout = Duration::from_millis(60);
         let (mut playback, device) =
             spawn_fake_with_delay(stale_timeout, Some(Duration::from_millis(80)));
+        playback.mark_request_issued_for_test();
         let now = Instant::now();
 
         // First play() blocks for 80 ms (simulating Bluetooth A2DP startup).
@@ -1374,6 +1679,7 @@ mod tests {
         // mute() clears queued packets immediately even after a full burst and
         // wakes a real worker cleanly, and stop() exits with zero post-stop audio.
         let (mut playback, device) = spawn_fake(Duration::from_millis(250));
+        playback.mark_request_issued_for_test();
         let now = Instant::now();
         for seq in 0..4u64 {
             playback.receive(&packet(seq), now + Duration::from_millis(seq * 5));
@@ -1414,6 +1720,8 @@ mod tests {
                     silence_calls: AtomicUsize::new(0),
                     clear_calls: AtomicUsize::new(0),
                     played_ticks: AtomicUsize::new(0),
+                    warm_calls: AtomicUsize::new(0),
+                    warm_delay: Mutex::new(None),
                     first_play_delay: Mutex::new(None),
                     silenced,
                     metrics,
@@ -1437,5 +1745,345 @@ mod tests {
         assert!(!state.running.load(Ordering::Acquire));
         assert_eq!(state.played_ticks.load(Ordering::Acquire), 0);
         assert_eq!(state.silence_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn slow_warm_keeps_ready_false_until_open_then_delivers_with_zero_drops() {
+        let (mut playback, device) = spawn_fake_with_delays(
+            Duration::from_millis(250),
+            Some(Duration::from_millis(200)),
+            None,
+        );
+        playback = playback.wait_for_user();
+        assert!(!playback.sink.ready_for_stream());
+        assert_eq!(device.warm_calls.load(Ordering::Acquire), 0);
+
+        // Local unmute initiates warm-up; ready stays false until warm completes.
+        playback.mute(false);
+        assert!(!playback.sink.ready_for_stream());
+        thread::sleep(Duration::from_millis(60));
+        assert!(!playback.sink.ready_for_stream());
+        assert!(!device.running.load(Ordering::Acquire));
+
+        assert!(wait_until(Duration::from_millis(400), || {
+            playback.sink.ready_for_stream()
+        }));
+        assert!(device.running.load(Ordering::Acquire));
+        assert_eq!(device.warm_calls.load(Ordering::Acquire), 1);
+
+        // Once warmed, streaming packets paced at 5 ms arrive directly into
+        // the open running unit with zero full, stale, or skipped drops.
+        playback.mark_request_issued_for_test();
+        let now = Instant::now();
+        for seq in 0..10u64 {
+            playback.receive(&packet(seq), now + Duration::from_millis(seq * 5));
+            thread::sleep(Duration::from_millis(5));
+            let _ = device.pull_device(FRAMES, now_monotonic_us());
+        }
+        assert!(wait_until(Duration::from_millis(200), || {
+            playback
+                .telemetry()
+                .is_some_and(|t| t.playout.delivered == 10)
+        }));
+        let snap = playback.telemetry().unwrap();
+        assert_eq!(snap.channel_dropped_full, 0);
+        assert_eq!(snap.channel_dropped_stale, 0);
+        assert_eq!(snap.playout.skipped, 0);
+        assert_eq!(device.played_ticks.load(Ordering::Acquire), 10);
+        playback.stop();
+    }
+
+    #[test]
+    fn mute_during_slow_warm_does_not_kill_worker_and_subsequent_unmute_plays() {
+        let (mut playback, device) = spawn_fake_with_delays(
+            Duration::from_millis(250),
+            Some(Duration::from_millis(220)),
+            None,
+        );
+        playback = playback.wait_for_user();
+
+        // Start a slow warm-up (220 ms > 100 ms flush timeout).
+        playback.mute(false);
+        assert!(wait_until(Duration::from_millis(100), || {
+            !device.running.load(Ordering::Acquire) && !playback.sink.ready_for_stream()
+        }));
+        thread::sleep(Duration::from_millis(40));
+
+        // Cancelling mid-warm must return promptly without killing the worker.
+        let mute_start = Instant::now();
+        playback.mute(true);
+        assert!(mute_start.elapsed() < Duration::from_millis(80));
+        assert!(!playback.sink.failed());
+        assert!(!playback.sink.ready_for_stream());
+
+        // Wait for the in-flight warm to finish; worker must clear it and stay alive.
+        assert!(wait_until(Duration::from_millis(400), || {
+            device.warm_calls.load(Ordering::Acquire) == 1
+                && device.clear_calls.load(Ordering::Acquire) >= 1
+        }));
+        assert!(!playback.sink.failed());
+        assert!(!device.running.load(Ordering::Acquire));
+        assert!(!playback.sink.ready_for_stream());
+
+        // A subsequent local unmute must still open and play cleanly.
+        playback.mute(false);
+        assert!(wait_until(Duration::from_millis(200), || {
+            playback.sink.ready_for_stream()
+        }));
+        assert!(device.running.load(Ordering::Acquire));
+        playback.mark_request_issued_for_test();
+        let now = Instant::now();
+        for seq in 0..4u64 {
+            playback.receive(&packet(seq), now + Duration::from_millis(seq * 5));
+        }
+        assert!(wait_until(Duration::from_millis(200), || {
+            playback
+                .telemetry()
+                .is_some_and(|t| t.playout.delivered == 4)
+        }));
+        let snap = playback.telemetry().unwrap();
+        assert_eq!(snap.channel_dropped_full, 0);
+        assert_eq!(snap.channel_dropped_stale, 0);
+        playback.stop();
+    }
+
+    #[test]
+    fn failed_warm_never_publishes_ready_and_sets_shutdown() {
+        let ingress = IngressQueue::new(4);
+        let paused = AtomicBool::new(false);
+        let shutdown = AtomicBool::new(false);
+
+        assert!(ingress.request_warm(&paused));
+        let warm_gen = match ingress.drain_ready(4) {
+            IngressBatch::Warm(g) => g,
+            _ => panic!("expected Warm batch"),
+        };
+        assert!(!ingress.finish_warm(warm_gen, false, &paused, &shutdown));
+        assert!(!ingress.warm_ready.load(Ordering::Acquire));
+        assert!(shutdown.load(Ordering::Acquire));
+
+        let ingress_ok = IngressQueue::new(4);
+        let paused_ok = AtomicBool::new(false);
+        let shutdown_ok = AtomicBool::new(false);
+        assert!(ingress_ok.request_warm(&paused_ok));
+        let warm_gen_ok = match ingress_ok.drain_ready(4) {
+            IngressBatch::Warm(g) => g,
+            _ => panic!("expected Warm batch"),
+        };
+        assert!(ingress_ok.finish_warm(warm_gen_ok, true, &paused_ok, &shutdown_ok));
+        assert!(ingress_ok.warm_ready.load(Ordering::Acquire));
+        assert!(!shutdown_ok.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn rapid_mute_unmute_during_blocking_open_flushes_stale_pcm_and_keeps_gate_closed() {
+        struct BlockingPlayOutput {
+            running: bool,
+            buffered_frames: usize,
+            events: Arc<Mutex<Vec<&'static str>>>,
+            play_entered: Option<mpsc::Sender<()>>,
+            play_release: Option<mpsc::Receiver<()>>,
+            clear_entered: Option<mpsc::Sender<()>>,
+            clear_release: Option<mpsc::Receiver<()>>,
+            warm_entered: Option<mpsc::Sender<()>>,
+            warm_release: Option<mpsc::Receiver<()>>,
+        }
+        impl PlaybackOutput for BlockingPlayOutput {
+            fn is_open(&self) -> bool {
+                self.running
+            }
+            fn warm(&mut self) -> bool {
+                if let Some(tx) = self.warm_entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.warm_release.take() {
+                    let _ = rx.recv();
+                }
+                self.events.lock().unwrap().push("warm");
+                self.running = true;
+                true
+            }
+            fn silence_buffer(&mut self) -> Result<(), String> {
+                self.buffered_frames = 0;
+                self.events.lock().unwrap().push("silence");
+                Ok(())
+            }
+            fn clear(&mut self) -> Result<(), String> {
+                if let Some(tx) = self.clear_entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.clear_release.take() {
+                    let _ = rx.recv();
+                }
+                self.running = false;
+                self.buffered_frames = 0;
+                self.events.lock().unwrap().push("clear");
+                Ok(())
+            }
+            fn concealment_wait(&self) -> Option<Duration> {
+                None
+            }
+            fn conceal_if_due(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
+                if self.buffered_frames >= RING_CAPACITY - FRAMES {
+                    Ok(None)
+                } else {
+                    Ok(Some(self.buffered_frames))
+                }
+            }
+            fn play(&mut self, tick: Tick) -> Result<(), String> {
+                if matches!(tick, Tick::Wait) {
+                    return Ok(());
+                }
+                self.events.lock().unwrap().push("play");
+                if let Some(tx) = self.play_entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.play_release.take() {
+                    let _ = rx.recv();
+                }
+                self.running = true;
+                self.buffered_frames += FRAMES;
+                Ok(())
+            }
+        }
+
+        let (play_entered_tx, play_entered_rx) = mpsc::channel();
+        let (play_release_tx, play_release_rx) = mpsc::channel();
+        let (clear_entered_tx, clear_entered_rx) = mpsc::channel();
+        let (clear_release_tx, clear_release_rx) = mpsc::channel();
+        let (warm_entered_tx, warm_entered_rx) = mpsc::channel();
+        let (warm_release_tx, warm_release_rx) = mpsc::channel();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let worker_events = Arc::clone(&events);
+        let captured_silenced: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        let capture_slot = Arc::clone(&captured_silenced);
+
+        let mut playback = playback_with_output(
+            TRACK,
+            Duration::from_millis(250),
+            move |silenced, _metrics| {
+                *capture_slot.lock().unwrap() = Some(silenced);
+                Ok(BlockingPlayOutput {
+                    running: false,
+                    buffered_frames: 0,
+                    events: worker_events,
+                    play_entered: Some(play_entered_tx),
+                    play_release: Some(play_release_rx),
+                    clear_entered: Some(clear_entered_tx),
+                    clear_release: Some(clear_release_rx),
+                    warm_entered: Some(warm_entered_tx),
+                    warm_release: Some(warm_release_rx),
+                })
+            },
+        )
+        .expect("blocking fake playback opens");
+
+        let silenced = captured_silenced
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("silenced flag captured");
+        playback.mark_request_issued_for_test();
+        let now = Instant::now();
+        // Send a pre-mute packet that enters opening play().
+        playback.receive(&packet(0), now);
+        play_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker must enter opening play()");
+
+        // Mute while play() is blocked, then release play() so it enters clear().
+        playback.mute(true);
+        assert!(!playback.sink.ready_for_stream());
+        assert!(silenced.load(Ordering::Acquire));
+        play_release_tx.send(()).unwrap();
+        clear_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker must enter clear() after cancelled opening play()");
+
+        // Unmute while blocked inside clear() (after finish_opening_play has run).
+        // Both warm_ready (false) AND CoreAudio silence gate (true) must remain
+        // closed until clear() finishes!
+        playback.mute(false);
+        assert!(!playback.sink.ready_for_stream());
+        assert!(
+            silenced.load(Ordering::Acquire),
+            "unmute during clear() after cancelled opening play() must keep CoreAudio silence gate closed until clear() completes"
+        );
+
+        // Release clear(). Stale pre-mute PCM is now cleared, silence gate opens,
+        // and fresh warm starts.
+        clear_release_tx.send(()).unwrap();
+        warm_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker must finish clear() and start fresh warm");
+        assert!(!playback.sink.ready_for_stream());
+        assert!(!silenced.load(Ordering::Acquire));
+        assert_eq!(*events.lock().unwrap(), ["play", "clear"]);
+
+        warm_release_tx.send(()).unwrap();
+        assert!(wait_until(Duration::from_millis(500), || {
+            playback.sink.ready_for_stream()
+        }));
+        assert_eq!(*events.lock().unwrap(), ["play", "clear", "warm"]);
+
+        // Fresh post-unmute packet plays cleanly.
+        playback.receive(&packet(10), now + Duration::from_millis(50));
+        assert!(wait_until(Duration::from_millis(500), || {
+            events.lock().unwrap().len() == 4
+        }));
+        assert_eq!(*events.lock().unwrap(), ["play", "clear", "warm", "play"]);
+        playback.stop();
+    }
+
+    #[test]
+    fn default_opted_in_playback_warms_on_first_tick_and_sends_paq1() {
+        use plugged_in_transport::TransportSession;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (tx, rx) = plugged_in_transport::SimSession::pair(
+                plugged_in_transport::NetProfile::LAN_CLEAN,
+                404,
+            );
+            let (mut playback, device) = spawn_fake_with_delays(
+                Duration::from_millis(250),
+                Some(Duration::from_millis(120)),
+                None,
+            );
+            let now = Instant::now();
+            assert!(!playback.sink.ready_for_stream());
+            assert_eq!(device.warm_calls.load(Ordering::Acquire), 0);
+
+            // First tick initiates warming and defers PAQ1.
+            playback.tick(&tx, now);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), rx.recv_raw_datagram())
+                    .await
+                    .is_err()
+            );
+
+            // Repeated ticks while warming must NOT bump warm_gen and cancel the warm.
+            for step in 1..=3u64 {
+                playback.tick(&tx, now + Duration::from_millis(step * 20));
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(wait_until(Duration::from_millis(400), || {
+                playback.sink.ready_for_stream()
+            }));
+            assert_eq!(device.warm_calls.load(Ordering::Acquire), 1);
+            assert!(device.running.load(Ordering::Acquire));
+
+            // Once ready, tick sends PAQ1 cleanly.
+            playback.tick(&tx, now + Duration::from_millis(150));
+            let paq = tokio::time::timeout(Duration::from_secs(1), rx.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(paq.len(), 13);
+            assert_eq!(&paq[..4], b"PAQ1");
+            playback.stop();
+        });
     }
 }
