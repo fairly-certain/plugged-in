@@ -531,8 +531,9 @@ const VAAPI_RELAY_CEILING_KBPS: u32 = 1_500;
 ///
 /// GStreamer `vah265enc` triggers a full VA-API encoder reconfig + IDR keyframe (~200–442 KB on
 /// 1080p high-contrast desktop text) on every `g_object_set("bitrate", ...)`. Under VBR:
-/// - Steep congestion cuts (`>= 20%`) or cuts hitting the `750 kbps` floor / `1_500 kbps` relay
-///   cap always apply immediately; smaller `< 20%` trims coalesce within `250 ms`.
+/// - Steep congestion cuts (`>= 20%`), cuts hitting the `750 kbps` hard floor, or cuts hitting
+///   the `1_500 kbps` relay cap while `relayed` is true always apply immediately; smaller `< 20%`
+///   trims (including `750..=1_500 kbps` trims on direct LAN links) coalesce within `250 ms`.
 /// - Severe-congestion recovery (`cur_kbps < 4_000`) escapes immediately when ABR doubles
 ///   (`>= 2x`) or reaches `initial_kbps`; smaller steps wait `1.0 s` and require `>= +50%`.
 /// - Mid-range recovery (`4_000 <= cur_kbps < initial_kbps`) waits `1.0 s` and requires
@@ -548,14 +549,15 @@ fn should_reconfigure_vaapi_vbr_bitrate_with_cooldown(
     initial_kbps: u32,
     actual_1s_kbps: u32,
     since_last_reconfig_us: u64,
+    relayed: bool,
 ) -> bool {
     if target_kbps == cur_kbps {
         return false;
     }
     if target_kbps < cur_kbps {
         let small_cut = target_kbps.saturating_mul(5) > cur_kbps.saturating_mul(4);
-        let hits_hard_bound =
-            target_kbps <= VAAPI_HARD_FLOOR_KBPS || target_kbps <= VAAPI_RELAY_CEILING_KBPS;
+        let hits_hard_bound = target_kbps <= VAAPI_HARD_FLOOR_KBPS
+            || (relayed && target_kbps <= VAAPI_RELAY_CEILING_KBPS);
         if small_cut && !hits_hard_bound && since_last_reconfig_us < VAAPI_SMALL_CUT_COOLDOWN_US {
             return false;
         }
@@ -591,6 +593,7 @@ fn should_reconfigure_vaapi_vbr_bitrate(
         initial_kbps,
         actual_1s_kbps,
         u64::MAX,
+        false,
     )
 }
 
@@ -1517,6 +1520,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 initial_bitrate_kbps,
                 actual,
                 since_last_reconfig_us,
+                wan_hooks.clamp.is_relayed(),
             ) && encoder.set_bitrate_kbps(target).is_ok();
             if reconfigured {
                 *last_vaapi_reconfig_us = now_us;
@@ -2376,16 +2380,23 @@ mod tests {
     fn vaapi_vbr_downward_small_cuts_coalesce_within_250ms_unless_steep_or_hard_bound() {
         use super::should_reconfigure_vaapi_vbr_bitrate_with_cooldown as reconfig;
         // Small (< 20%) downward trim within 250 ms coalesces to avoid back-to-back IDR storms.
-        assert!(!reconfig(20_000, 17_000, 20_000, 12_000, 100_000));
-        assert!(!reconfig(20_000, 16_001, 20_000, 12_000, 249_999));
+        assert!(!reconfig(20_000, 17_000, 20_000, 12_000, 100_000, false));
+        assert!(!reconfig(20_000, 16_001, 20_000, 12_000, 249_999, false));
         // Once 250 ms elapses, the small downward cut applies cleanly.
-        assert!(reconfig(20_000, 17_000, 20_000, 12_000, 250_000));
+        assert!(reconfig(20_000, 17_000, 20_000, 12_000, 250_000, false));
         // Steep (>= 20%) cuts always apply immediately, even inside 250 ms.
-        assert!(reconfig(20_000, 16_000, 20_000, 12_000, 50_000));
-        assert!(reconfig(20_000, 12_000, 20_000, 12_000, 10_000));
-        // Hitting hard floor (750 kbps) or relay ceiling (1_500 kbps) always applies immediately.
-        assert!(reconfig(900, 750, 20_000, 500, 20_000));
-        assert!(reconfig(1_800, 1_500, 20_000, 1_000, 20_000));
+        assert!(reconfig(20_000, 16_000, 20_000, 12_000, 50_000, false));
+        assert!(reconfig(20_000, 12_000, 20_000, 12_000, 10_000, false));
+        // Hard floor (750 kbps) always applies immediately regardless of relay state.
+        assert!(reconfig(900, 750, 20_000, 500, 20_000, false));
+        assert!(reconfig(900, 750, 20_000, 500, 20_000, true));
+        // Relay ceiling (1_500 kbps) only bypasses cooldown when relayed == true; direct LAN
+        // trims between 750 and 1_500 kbps coalesce within 250 ms to avoid reconfig IDR storms.
+        assert!(!reconfig(1_800, 1_500, 20_000, 1_000, 20_000, false));
+        assert!(!reconfig(1_400, 1_200, 20_000, 1_000, 20_000, false));
+        assert!(reconfig(1_400, 1_200, 20_000, 1_000, 250_000, false));
+        assert!(reconfig(1_800, 1_500, 20_000, 1_000, 20_000, true));
+        assert!(reconfig(1_400, 1_200, 20_000, 1_000, 20_000, true));
     }
 
     #[test]
@@ -2417,6 +2428,7 @@ mod tests {
                 initial_kbps,
                 actual_1s_kbps,
                 now_us.saturating_sub(last_reconfig_us),
+                false,
             ) {
                 cur_kbps = target_kbps;
                 last_reconfig_us = now_us;
@@ -2435,7 +2447,8 @@ mod tests {
             35_000,
             initial_kbps,
             actual_1s_kbps,
-            999_999
+            999_999,
+            false,
         ));
         // Once 1.0 s elapses, jumps straight from `9_822` to `35_000` in one reconfig.
         assert!(reconfig(
@@ -2443,23 +2456,87 @@ mod tests {
             35_000,
             initial_kbps,
             actual_1s_kbps,
-            1_000_000
+            1_000_000,
+            false,
         ));
 
         // Above `initial_kbps`, small <25% / <5 Mbps steps coalesce inside 2.0 s, then converge
         // cleanly at 2.0 s so the encoder never strands below the configured ABR ceiling.
-        assert!(!reconfig(20_000, 22_500, initial_kbps, 15_000, 1_500_000));
-        assert!(!reconfig(20_000, 24_999, initial_kbps, 15_000, 1_999_999));
-        assert!(reconfig(20_000, 22_500, initial_kbps, 15_000, 2_000_000));
+        assert!(!reconfig(
+            20_000,
+            22_500,
+            initial_kbps,
+            15_000,
+            1_500_000,
+            false
+        ));
+        assert!(!reconfig(
+            20_000,
+            24_999,
+            initial_kbps,
+            15_000,
+            1_999_999,
+            false
+        ));
+        assert!(reconfig(
+            20_000,
+            22_500,
+            initial_kbps,
+            15_000,
+            2_000_000,
+            false
+        ));
         // Terminal ceiling convergence (`30_900 -> 35_000`, +13.3% / +4_100 kbps) coalesces at
         // 1.0–1.999 s and converges at 2.0 s when utilised (still skipped if idle).
-        assert!(!reconfig(30_900, 35_000, initial_kbps, 30_000, 1_999_999));
-        assert!(!reconfig(30_900, 35_000, initial_kbps, 10_000, 2_000_000));
-        assert!(reconfig(30_900, 35_000, initial_kbps, 30_000, 2_000_000));
+        assert!(!reconfig(
+            30_900,
+            35_000,
+            initial_kbps,
+            30_000,
+            1_999_999,
+            false
+        ));
+        assert!(!reconfig(
+            30_900,
+            35_000,
+            initial_kbps,
+            10_000,
+            2_000_000,
+            false
+        ));
+        assert!(reconfig(
+            30_900,
+            35_000,
+            initial_kbps,
+            30_000,
+            2_000_000,
+            false
+        ));
         // Meaningful >= +25% or >= +5 Mbps steps apply once 1.0 s elapses and actual >= 50%.
-        assert!(!reconfig(20_000, 25_000, initial_kbps, 15_000, 999_999));
-        assert!(reconfig(20_000, 25_000, initial_kbps, 15_000, 1_000_000));
-        assert!(reconfig(30_000, 35_000, initial_kbps, 15_000, 1_000_000));
+        assert!(!reconfig(
+            20_000,
+            25_000,
+            initial_kbps,
+            15_000,
+            999_999,
+            false
+        ));
+        assert!(reconfig(
+            20_000,
+            25_000,
+            initial_kbps,
+            15_000,
+            1_000_000,
+            false
+        ));
+        assert!(reconfig(
+            30_000,
+            35_000,
+            initial_kbps,
+            15_000,
+            1_000_000,
+            false
+        ));
     }
 
     #[test]
@@ -2484,6 +2561,7 @@ mod tests {
                     initial_kbps,
                     actual_1s_kbps,
                     now_us.saturating_sub(last_reconfig_us),
+                    false,
                 ),
                 "expected fast escape {cur_kbps} -> {target_kbps} kbps"
             );
@@ -2498,14 +2576,16 @@ mod tests {
             2_400,
             initial_kbps,
             actual_1s_kbps,
-            150_000
+            150_000,
+            false,
         ));
         assert!(reconfig(
             1_500,
             2_400,
             initial_kbps,
             actual_1s_kbps,
-            1_000_000
+            1_000_000,
+            false,
         ));
 
         // Once >= 4 Mbps (`cur_kbps = 6_000`), further upward recovery coalesces for 1.0 s.
@@ -2514,21 +2594,24 @@ mod tests {
             20_000,
             initial_kbps,
             actual_1s_kbps,
-            150_000
+            150_000,
+            false,
         ));
         assert!(!reconfig(
             cur_kbps,
             20_000,
             initial_kbps,
             actual_1s_kbps,
-            999_999
+            999_999,
+            false,
         ));
         assert!(reconfig(
             cur_kbps,
             20_000,
             initial_kbps,
             actual_1s_kbps,
-            1_000_000
+            1_000_000,
+            false,
         ));
     }
 

@@ -37,11 +37,14 @@ pub struct VirtualAbrV4 {
     loss_frames_seen: u32,
     hold_until_us: u64,
     clean_ticks: u32,
+    elevated_queue_ticks: u32,
     prev_ce: u64,
     elevated_since_us: Option<u64>,
     last_queue_cut_us: Option<u64>,
     stress_until_us: u64,
     jitter_until_us: u64,
+    low_fps_floor_until_us: u64,
+    pacing_fps: Option<u32>,
 }
 
 impl VirtualAbrV4 {
@@ -64,11 +67,14 @@ impl VirtualAbrV4 {
             loss_frames_seen: 0,
             hold_until_us: 0,
             clean_ticks: 0,
+            elevated_queue_ticks: 0,
             prev_ce: 0,
             elevated_since_us: None,
             last_queue_cut_us: None,
             stress_until_us: 0,
             jitter_until_us: 0,
+            low_fps_floor_until_us: 0,
+            pacing_fps: None,
         }
     }
 
@@ -164,9 +170,17 @@ impl VirtualAbrV4 {
         self.loss_frames_seen = 0;
         self.elevated_since_us = None;
         self.clean_ticks = 0;
+        self.elevated_queue_ticks = 0;
         self.last_queue_cut_us = None;
         self.hold_until_us = self.hold_until_us.min(now_us);
         self.jitter_until_us = self.jitter_until_us.min(now_us);
+        if self.current_mbps < 1.8 || now_us < self.low_fps_floor_until_us {
+            // A path switch restarts AdaptiveFps's 500 ms promotion hold after the 250 ms
+            // rebind grace, so preserve the 165 ms floor until promotion can complete.
+            self.low_fps_floor_until_us = self
+                .low_fps_floor_until_us
+                .max(now_us.saturating_add(AdaptiveFps::HOLD_US + 350_000));
+        }
     }
 
     /// Record a genuine unrecovered frame drop (`delta_drop > 0`): exit startup, reset
@@ -197,6 +211,40 @@ impl VirtualAbrV4 {
             .is_some_and(|cut| now_us.saturating_sub(cut) < Self::queue_cut_delay_us(min_rtt))
     }
 
+    /// Record current active pacing FPS when known so the 20 fps silence floor matches live
+    /// pacing even if promotion hold is extended above 1.8 Mbps.
+    pub fn set_pacing_fps(&mut self, fps: u32) {
+        self.pacing_fps = Some(fps);
+    }
+
+    fn note_low_fps_window(&mut self, now_us: u64) {
+        if self.current_mbps < 1.8 {
+            // Retain the 165 ms floor across both the stress window and `AdaptiveFps::HOLD_US`
+            // (500 ms) so promotion from 20 fps to 30 fps can complete above 1.8 Mbps without
+            // 130-150 ms inter-frame polls cutting back to 750 kbps.
+            self.low_fps_floor_until_us = self.low_fps_floor_until_us.max(
+                self.stress_until_us
+                    .max(now_us)
+                    .saturating_add(AdaptiveFps::HOLD_US + 100_000),
+            );
+        }
+    }
+
+    /// Silence floor (ms): raise from 120 ms to 165 ms while paced at `<= 20 fps`, below
+    /// `1.8 Mbps`, or during the post-low-rate `AdaptiveFps` promotion hold so 3 frame periods
+    /// at 20 fps (> `is_paced_capture_idle`'s 125 ms) never false-cut.
+    #[inline]
+    fn silence_floor_ms(&self, now_us: u64) -> f64 {
+        let low_fps = self.pacing_fps.is_some_and(|f| f <= 20)
+            || self.current_mbps < 1.8
+            || now_us < self.low_fps_floor_until_us;
+        if low_fps {
+            LOW_FPS_SILENCE_FLOOR_MS
+        } else {
+            DTIM_SILENCE_FLOOR_MS
+        }
+    }
+
     /// 10 ms fast cliff detector shared by `diagnose.rs::VideoAbrV4`, `sim_gen`, and live video.
     pub fn check_fast_cliff(
         &mut self,
@@ -221,8 +269,9 @@ impl VirtualAbrV4 {
             })
             .map(|r| (r - min_rtt - self.ema_jitter_ms).max(0.0))
             .unwrap_or(0.0);
+        self.note_low_fps_window(now_us);
         let cliff_q = (0.8 * min_rtt).max(35.0);
-        let cliff_silence = (2.2 * min_rtt + 45.0).max(120.0);
+        let cliff_silence = (2.2 * min_rtt + 45.0).max(self.silence_floor_ms(now_us));
         // Do not compound a silence cliff cut while an `on_tick` silence hold is active.
         let silence_tripped = silence_ms > cliff_silence && now_us >= self.hold_until_us;
 
@@ -247,6 +296,7 @@ impl VirtualAbrV4 {
                 (min_rtt / (min_rtt + eff_q)).clamp(0.18, 0.48)
             };
             self.current_mbps = (self.current_mbps * ratio).max(self.min_mbps);
+            self.note_low_fps_window(now_us);
             let hold_ms = (2.0 * min_rtt).clamp(200.0, 450.0) as u64;
             self.hold_until_us = now_us.saturating_add(hold_ms * 1_000);
             let drain_ms = if severe {
@@ -269,6 +319,7 @@ impl VirtualAbrV4 {
     ) -> f64 {
         let delta_ce = congestion_events.saturating_sub(self.prev_ce);
         self.prev_ce = congestion_events;
+        self.note_low_fps_window(now_us);
 
         if !batch.is_empty() {
             let batch_min = batch.iter().copied().fold(f64::INFINITY, f64::min);
@@ -336,10 +387,27 @@ impl VirtualAbrV4 {
 
             let queue_cut_ms = (22.0 + 0.25 * self.ema_jitter_ms).min(40.0);
             let ce_queue_ms = (15.0 + 0.25 * self.ema_jitter_ms).min(28.0);
-            let recovery_ms = (8.0 + 0.2 * self.ema_jitter_ms).min(15.0);
+            // On LAN (`min_rtt < 12 ms`), widen recovery tolerance only for low-rate
+            // congestion-free recovery so normal 7->16.5 ms Wi-Fi jitter does not endlessly reset
+            // `clean_ticks = 0`, without accelerating high-rate streams with standing queues.
+            let recovery_ms =
+                if min_rtt < LAN_RTT_THRESHOLD_MS && self.current_mbps < 4.0 && delta_ce == 0 {
+                    (10.0 + 0.3 * self.ema_jitter_ms).clamp(10.0, 18.0)
+                } else {
+                    (8.0 + 0.2 * self.ema_jitter_ms).min(15.0)
+                };
 
-            // Do not cut on the tail of the EMA once the batch floor has recovered.
+            if q > recovery_ms {
+                self.elevated_queue_ticks = self.elevated_queue_ticks.saturating_add(1);
+            } else {
+                self.elevated_queue_ticks = 0;
+            }
+            let queue_confirmed = delta_ce > 0 || self.elevated_queue_ticks >= 2;
+
+            // Do not cut on the tail of the EMA once the batch floor has recovered, and defer
+            // zero-loss batch queue cuts until elevated queue persists across multiple ticks.
             if q > recovery_ms
+                && queue_confirmed
                 && (excess_q > queue_cut_ms || (delta_ce > 0 && excess_q > ce_queue_ms))
                 && !self.queue_cut_pending(now_us, min_rtt)
             {
@@ -385,11 +453,12 @@ impl VirtualAbrV4 {
                 self.clean_ticks = 0;
             }
         } else {
+            self.elevated_queue_ticks = 0;
             let min_rtt = self.min_rtt();
             let grace_ms = if min_rtt.is_finite() {
-                (2.2 * min_rtt + 45.0).max(120.0)
+                (2.2 * min_rtt + 45.0).max(self.silence_floor_ms(now_us))
             } else {
-                160.0
+                160.0f64.max(self.silence_floor_ms(now_us))
             };
             let in_hold = now_us < self.hold_until_us || self.queue_cut_pending(now_us, min_rtt);
             if !in_hold && silence_ms > grace_ms {
@@ -397,6 +466,7 @@ impl VirtualAbrV4 {
                 self.clean_ticks = 0;
                 self.stress_until_us = now_us.saturating_add(1_500_000);
                 self.current_mbps = (self.current_mbps * 0.50).max(self.min_mbps);
+                self.note_low_fps_window(now_us);
                 let hold_us = if min_rtt.is_finite() {
                     ((2.0 * min_rtt).clamp(200.0, 450.0) * 1_000.0) as u64
                 } else {
@@ -479,10 +549,21 @@ const IDLE_RESUME_GRACE_US: u64 = 250_000;
 /// Consecutive elevated RTT/silence samples required before `LiveVideoAbr` applies a severe
 /// zero-loss cliff cut (filters isolated single-sample beacon/jitter spikes).
 const CLIFF_CONFIRM_SAMPLES: u32 = 2;
+/// Minimum receive-time separation (12 ms) required between the first and second elevated
+/// zero-loss ACKs so back-to-back ACKs flushed from the same Wi-Fi micro-pause cannot
+/// self-confirm `CLIFF_CONFIRM_SAMPLES`.
+const MIN_CLIFF_CONFIRM_SPACING_US: u64 = 12_000;
+/// Maximum age (350 ms) of a pending RTT or silence confirmation sample before it expires
+/// and a subsequent elevated observation must start a fresh confirmation.
+const CLIFF_CONFIRM_EXPIRY_US: u64 = 350_000;
 /// Silence threshold (ms) for `LiveVideoAbr` zero-loss fast cliff detection: sits just above
 /// one 102.4 ms 802.11 DTIM beacon sleep interval (matching `VirtualAbrV4::on_tick`'s 120 ms
 /// silence grace) so periodic 100 ms Wi-Fi power-save holds don't false-trigger a blackout cut.
 const DTIM_SILENCE_FLOOR_MS: f64 = 120.0;
+/// Silence floor (ms) when `current_mbps < 1.8` (20 fps, 50 ms frame spacing, including
+/// `AdaptiveFps`'s 1_500 kbps promotion hysteresis and `resolve_active_fps`'s 1_800 kbps
+/// threshold): exceeds 3 frame periods and sits strictly above `is_paced_capture_idle`'s 125 ms.
+const LOW_FPS_SILENCE_FLOOR_MS: f64 = 165.0;
 /// RTT threshold (ms) below which a link is classified as LAN for Wi-Fi scan protection.
 const LAN_RTT_THRESHOLD_MS: f64 = 12.0;
 /// Window (250 ms) after a zero-loss cut during which a return to `min_rtt + 15 ms` triggers
@@ -513,14 +594,19 @@ pub struct LiveVideoAbr {
     inner: VirtualAbrV4,
     stream_gen: u32,
     last_ack_seq: Option<u32>,
-    last_echo_probe_us: u64,
+    max_echo_probe_us: u64,
     last_valid_rtt_us: Option<u64>,
     last_applied_kbps: u32,
     last_media_progress_us: u64,
     last_tick_us: u64,
     was_idle: bool,
     resume_grace_until_us: u64,
-    consecutive_elevated: u32,
+    rtt_confirm_count: u32,
+    /// `(echo_probe_us, rx_us)` of the previous elevated zero-loss ACK in the current spike.
+    rtt_elevated_anchor: Option<(u64, u64)>,
+    silence_confirm_count: u32,
+    /// Receive timestamp (`now_us`) of the previous silence poll exceeding `cliff_silence`.
+    silence_confirm_at_us: Option<u64>,
     prev_decoded_frame: Option<u32>,
     prev_fec_recovered: u32,
     prev_ack_ce: u64,
@@ -551,14 +637,17 @@ impl LiveVideoAbr {
             inner,
             stream_gen,
             last_ack_seq: None,
-            last_echo_probe_us: 0,
+            max_echo_probe_us: 0,
             last_valid_rtt_us: None,
             last_applied_kbps: clamped_init,
             last_media_progress_us: 0,
             last_tick_us: 0,
             was_idle: false,
             resume_grace_until_us: 0,
-            consecutive_elevated: 0,
+            rtt_confirm_count: 0,
+            rtt_elevated_anchor: None,
+            silence_confirm_count: 0,
+            silence_confirm_at_us: None,
             prev_decoded_frame: None,
             prev_fec_recovered: 0,
             prev_ack_ce: 0,
@@ -673,7 +762,10 @@ impl LiveVideoAbr {
         self.inner.on_path_switch(now_us, new_baseline_rtt_ms);
         self.last_valid_rtt_us = None;
         self.rtt_batch.clear();
-        self.consecutive_elevated = 0;
+        self.rtt_confirm_count = 0;
+        self.rtt_elevated_anchor = None;
+        self.silence_confirm_count = 0;
+        self.silence_confirm_at_us = None;
         self.pending_false_alarm = None;
         self.saw_loss_since_tick = false;
         self.lan_window_drops = 0;
@@ -812,12 +904,14 @@ impl LiveVideoAbr {
             }
         }
 
-        // Extract RTT ONLY when the receiver echoed a NEW sender probe timestamp and
-        // `receiver_hold_us < raw_us` (never clamp to 0.0 ms!).
-        let fresh_probe = echo_probe_us > 0 && echo_probe_us != self.last_echo_probe_us;
+        // Extract RTT ONLY when the receiver echoed a strictly newer sender probe timestamp
+        // (monotonic watermark) and `receiver_hold_us < raw_us` (never clamp to 0.0 ms!).
+        let fresh_probe = echo_probe_us > self.max_echo_probe_us;
         let latest_rtt_ms = if fresh_probe && now_us > echo_probe_us {
-            self.last_echo_probe_us = echo_probe_us;
+            self.max_echo_probe_us = echo_probe_us;
             self.last_media_progress_us = now_us;
+            self.silence_confirm_count = 0;
+            self.silence_confirm_at_us = None;
             let raw_us = now_us - echo_probe_us;
             let hold_us = u64::from(receiver_hold_us);
             if hold_us < raw_us {
@@ -882,23 +976,20 @@ impl LiveVideoAbr {
             self.inner.ema_queue_ms = 0.0;
             self.inner.clean_ticks = 0;
             self.pending_false_alarm = None;
-            self.consecutive_elevated = 0;
+            self.rtt_confirm_count = 0;
+            self.rtt_elevated_anchor = None;
+            self.silence_confirm_count = 0;
+            self.silence_confirm_at_us = None;
             self.lan_window_drops = 0;
             self.lan_window_start_us = 0;
         }
 
-        // Suppress wake-up RTT spike pollution during the idle-to-active resume grace window.
-        if !(in_resume_grace
-            && !genuine_loss
-            && min_rtt.is_finite()
-            && rtt_ms > min_rtt + FALSE_ALARM_RTT_MARGIN_MS)
-        {
-            self.rtt_batch.push(rtt_ms);
-        }
-
         if !min_rtt.is_finite() {
+            self.rtt_batch.push(rtt_ms);
             return None;
         }
+        let suppress_grace_spike =
+            in_resume_grace && !genuine_loss && rtt_ms > min_rtt + FALSE_ALARM_RTT_MARGIN_MS;
         let q_inst = (rtt_ms - min_rtt - self.inner.ema_jitter_ms).max(0.0);
         let cliff_q = (0.8 * min_rtt).max(35.0);
 
@@ -906,8 +997,33 @@ impl LiveVideoAbr {
             if in_resume_grace && !genuine_loss {
                 return None;
             }
-            self.consecutive_elevated = self.consecutive_elevated.saturating_add(1);
-            if genuine_loss || self.consecutive_elevated >= CLIFF_CONFIRM_SAMPLES {
+            if genuine_loss {
+                self.rtt_confirm_count = self.rtt_confirm_count.saturating_add(1);
+                self.rtt_elevated_anchor = Some((echo_probe_us, now_us));
+            } else {
+                match self.rtt_elevated_anchor {
+                    Some((prev_probe_us, prev_rx_us))
+                        if now_us.saturating_sub(prev_rx_us) <= CLIFF_CONFIRM_EXPIRY_US =>
+                    {
+                        let min_probe_sep_us = (min_rtt.clamp(1.0, 12.0) * 1_000.0) as u64;
+                        let distinct = echo_probe_us > prev_probe_us
+                            && echo_probe_us.saturating_sub(prev_probe_us) >= min_probe_sep_us
+                            && now_us.saturating_sub(prev_rx_us) >= MIN_CLIFF_CONFIRM_SPACING_US;
+                        if !distinct {
+                            return None;
+                        }
+                        self.rtt_confirm_count = self.rtt_confirm_count.saturating_add(1);
+                        self.rtt_elevated_anchor = Some((echo_probe_us, now_us));
+                    }
+                    _ => {
+                        // Fresh first elevated sample (or prior anchor expired > 350 ms ago).
+                        self.rtt_confirm_count = 1;
+                        self.rtt_elevated_anchor = Some((echo_probe_us, now_us));
+                    }
+                }
+            }
+            if genuine_loss || self.rtt_confirm_count >= CLIFF_CONFIRM_SAMPLES {
+                self.rtt_batch.push(rtt_ms);
                 let pre_cut_mbps = self.inner.current_mbps;
                 let drain = self.inner.check_fast_cliff(now_us, Some(rtt_ms), 0.0);
                 if drain.is_some()
@@ -933,7 +1049,12 @@ impl LiveVideoAbr {
             }
             None
         } else {
-            self.consecutive_elevated = 0;
+            // Suppress wake-up RTT spike pollution during the idle-to-active resume grace window.
+            if !suppress_grace_spike {
+                self.rtt_batch.push(rtt_ms);
+            }
+            self.rtt_confirm_count = 0;
+            self.rtt_elevated_anchor = None;
             None
         }
     }
@@ -954,14 +1075,20 @@ impl LiveVideoAbr {
     pub fn poll_action(&mut self, now_us: u64, is_desktop_idle: bool) -> LiveAbrAction {
         if is_desktop_idle {
             self.was_idle = true;
-            self.consecutive_elevated = 0;
+            self.rtt_confirm_count = 0;
+            self.rtt_elevated_anchor = None;
+            self.silence_confirm_count = 0;
+            self.silence_confirm_at_us = None;
         } else if self.was_idle {
             // Leaving intentional idle: reset active silence clock and open a 250 ms wake-up
             // grace window so Wi-Fi/RRC wake latency on the first frame does not trip a cliff cut.
             self.was_idle = false;
             self.last_media_progress_us = now_us;
             self.resume_grace_until_us = now_us.saturating_add(IDLE_RESUME_GRACE_US);
-            self.consecutive_elevated = 0;
+            self.rtt_confirm_count = 0;
+            self.rtt_elevated_anchor = None;
+            self.silence_confirm_count = 0;
+            self.silence_confirm_at_us = None;
         }
 
         let fa_window_us = self.false_alarm_window_us();
@@ -989,22 +1116,34 @@ impl LiveVideoAbr {
             if !is_desktop_idle && self.last_media_progress_us > 0 && self.last_ack_seq.is_some() {
                 let min_rtt = self.inner.min_rtt();
                 let cliff_silence = if min_rtt.is_finite() {
-                    let base = (2.2 * min_rtt + 45.0).max(DTIM_SILENCE_FLOOR_MS);
+                    let base = (2.2 * min_rtt + 45.0).max(self.inner.silence_floor_ms(now_us));
                     if self.keyframe_latched {
                         base + min_rtt
                     } else {
                         base
                     }
                 } else {
-                    f64::INFINITY
+                    160.0f64.max(self.inner.silence_floor_ms(now_us))
                 };
                 if silence_ms > cliff_silence {
                     if in_resume_grace && !self.saw_loss_since_tick {
                         None
                     } else {
-                        self.consecutive_elevated = self.consecutive_elevated.saturating_add(1);
+                        match self.silence_confirm_at_us {
+                            Some(prev_at_us)
+                                if now_us.saturating_sub(prev_at_us) <= CLIFF_CONFIRM_EXPIRY_US =>
+                            {
+                                self.silence_confirm_count =
+                                    self.silence_confirm_count.saturating_add(1);
+                            }
+                            _ => {
+                                // Fresh first silence poll (or prior poll expired > 350 ms ago).
+                                self.silence_confirm_count = 1;
+                            }
+                        }
+                        self.silence_confirm_at_us = Some(now_us);
                         if self.saw_loss_since_tick
-                            || self.consecutive_elevated >= CLIFF_CONFIRM_SAMPLES
+                            || self.silence_confirm_count >= CLIFF_CONFIRM_SAMPLES
                         {
                             let pre_cut_mbps = self.inner.current_mbps;
                             let drain = self.inner.check_fast_cliff(now_us, None, silence_ms);
@@ -1024,6 +1163,8 @@ impl LiveVideoAbr {
                         }
                     }
                 } else {
+                    self.silence_confirm_count = 0;
+                    self.silence_confirm_at_us = None;
                     None
                 }
             } else {
@@ -1041,7 +1182,12 @@ impl LiveVideoAbr {
             {
                 let pre_tick_mbps = self.inner.current_mbps;
                 let min_rtt = self.inner.min_rtt();
-                let eff_silence = if self.last_ack_seq.is_none() || (in_resume_grace && !had_loss) {
+                let silence_confirmed =
+                    had_loss || self.silence_confirm_count >= CLIFF_CONFIRM_SAMPLES;
+                let eff_silence = if self.last_ack_seq.is_none()
+                    || (in_resume_grace && !had_loss)
+                    || !silence_confirmed
+                {
                     0.0
                 } else if self.keyframe_latched && min_rtt.is_finite() {
                     (silence_ms - min_rtt).max(0.0)
@@ -1891,8 +2037,9 @@ mod tests {
             );
 
             // Real congestion on Tailscale (95 ms RTT): 1st elevated sample waits for
-            // confirmation, 2nd cuts and emits a drain pause.
-            let t1 = end_us + 16_667;
+            // confirmation, 2nd cuts and emits a drain pause. Advance past the previous probe
+            // timestamp (`end_us - 30_000`) so the monotonic probe watermark accepts it.
+            let t1 = end_us + 95_000;
             seq += 1;
             assert!(rtt_ack(&mut abr, t1, seq, 95_000).is_none());
             let t2 = t1 + 16_667;
@@ -2582,5 +2729,552 @@ mod tests {
             fec_abr.current_kbps()
         );
         assert!(fec_abr.inner.clean_ticks >= 6);
+    }
+
+    #[test]
+    fn same_burst_elevated_acks_do_not_false_cut_while_spaced_spikes_still_confirm() {
+        let mut abr = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        let mut now_us: u64 = 1_000_000;
+        let mut seq: u32 = 0;
+        for i in 1..=6u64 {
+            now_us += 16_667;
+            seq += 1;
+            let rtt_us = if i.is_multiple_of(2) { 7_500 } else { 7_000 };
+            abr.on_video_ack(now_us, 1, seq, seq, 0, 0, false, now_us - rtt_us, 0);
+            let _ = abr.poll_action(now_us, false);
+        }
+        assert!((abr.min_rtt_ms() - 7.0).abs() < 0.1);
+        let baseline = abr.current_kbps();
+
+        // Sync tick boundary cleanly so `t1..t4` stay inside one 50 ms tick and test cliff
+        // confirmation directly rather than `on_tick`.
+        now_us += 50_000;
+        seq += 1;
+        abr.on_video_ack(now_us, 1, seq, seq, 0, 0, false, now_us - 7_000, 0);
+        let _ = abr.poll_action(now_us, false);
+
+        // First elevated ACK (90 ms RTT, 0 loss) arms CLIFF_CONFIRM_SAMPLES (1/2).
+        // Advance `t1` past the previous probe timestamp so the monotonic watermark accepts it.
+        let t1 = now_us + 90_000;
+        seq += 1;
+        let p1 = t1 - 90_000;
+        assert!(
+            abr.on_video_ack(t1, 1, seq, seq, 0, 0, false, p1, 0)
+                .is_none()
+        );
+        assert_eq!(abr.rtt_confirm_count, 1);
+        assert_eq!(abr.current_kbps(), baseline);
+
+        // Second elevated ACK arriving 3 ms later with a closely spaced pre-pause probe (+2 ms)
+        // must NOT self-confirm the cliff cut.
+        let t2 = t1 + 3_000;
+        seq += 1;
+        let p2 = p1 + 2_000;
+        assert!(
+            abr.on_video_ack(t2, 1, seq, seq, 0, 0, false, p2, 0)
+                .is_none()
+        );
+        assert_eq!(abr.rtt_confirm_count, 1);
+        assert_eq!(abr.current_kbps(), baseline);
+
+        // Second burst ACK 8 ms after first with probe +16 ms (same flush window < 12 ms rx)
+        // must also NOT self-confirm.
+        let t3 = t1 + 8_000;
+        seq += 1;
+        let p3 = p1 + 16_000;
+        assert!(
+            abr.on_video_ack(t3, 1, seq, seq, 0, 0, false, p3, 0)
+                .is_none()
+        );
+        assert_eq!(abr.rtt_confirm_count, 1);
+        assert_eq!(abr.current_kbps(), baseline);
+
+        // Poll with silence below cliff between ACKs must NOT wipe out the pending elevated RTT
+        // anchor, so the genuinely spaced follow-up ACK below still confirms cleanly.
+        assert!(abr.poll_action(t3 + 1_000, false).drain_pause_ms.is_none());
+        assert_eq!(abr.rtt_confirm_count, 1);
+
+        // Genuinely spaced elevated ACK (>= 16 ms after t1 with probe >= 16 ms past p1) confirms
+        // and triggers the cliff cut.
+        let t4 = t1 + 16_667;
+        seq += 1;
+        let p4 = p1 + 16_667;
+        assert!(
+            abr.on_video_ack(t4, 1, seq, seq, 0, 0, false, p4, 0)
+                .is_some()
+        );
+        assert!(
+            abr.current_kbps() < baseline,
+            "spaced elevated cliff spike must still cut (got {} vs {baseline})",
+            abr.current_kbps()
+        );
+    }
+
+    #[test]
+    fn empty_batch_on_tick_does_not_bypass_cliff_confirm_with_unconfirmed_silence_cut() {
+        let mut abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut abr, now, i as u32, 7_000);
+            let _ = abr.poll_action(now, false);
+        }
+        let baseline = abr.current_kbps();
+
+        // First poll past 120 ms silence (135 ms) lands on a 50 ms tick boundary with an empty
+        // batch: must neither fire check_fast_cliff nor let VirtualAbrV4::on_tick cut 0.50x.
+        let t_first = 300_000 + 135_000;
+        let act1 = abr.poll_action(t_first, false);
+        assert!(act1.drain_pause_ms.is_none());
+        assert_eq!(
+            abr.current_kbps(),
+            baseline,
+            "unconfirmed single silence sample must not trigger 0.50x on_tick cut"
+        );
+
+        // If feedback/media resumes before a second silence sample, `consecutive_elevated` resets
+        // so a later isolated 135 ms blip does not accumulate to 2 and false-cut.
+        let t_ok = t_first + 20_000;
+        let act_ok = abr.poll_action(t_ok, false); // wait: still no ACK yet, so silence = 155 ms
+        assert!(act_ok.drain_pause_ms.is_some());
+        assert!(abr.current_kbps() < baseline);
+
+        // Verify isolated silence reset: fresh instance sees 135 ms silence, then progress resets
+        // silence below cliff, then another isolated 135 ms silence still does NOT cut.
+        let mut reset_abr = LiveVideoAbr::new(1, 20_000, 750, 35_000);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut reset_abr, now, i as u32, 7_000);
+            let _ = reset_abr.poll_action(now, false);
+        }
+        let r_base = reset_abr.current_kbps();
+        assert!(
+            reset_abr
+                .poll_action(435_000, false)
+                .drain_pause_ms
+                .is_none()
+        );
+        assert_eq!(reset_abr.silence_confirm_count, 1);
+        assert_eq!(reset_abr.current_kbps(), r_base);
+        // Progress arrives (non-elevated RTT) -> wait, simulate silence clearing via progress
+        // timestamp advance without ACK so we specifically exercise poll_action's else branch.
+        reset_abr.last_media_progress_us = 450_000;
+        assert!(
+            reset_abr
+                .poll_action(460_000, false)
+                .drain_pause_ms
+                .is_none()
+        );
+        assert_eq!(reset_abr.silence_confirm_count, 0);
+        assert!(
+            reset_abr
+                .poll_action(595_000, false)
+                .drain_pause_ms
+                .is_none()
+        );
+        assert_eq!(reset_abr.silence_confirm_count, 1);
+        assert_eq!(reset_abr.current_kbps(), r_base);
+    }
+
+    #[test]
+    fn low_bitrate_20fps_raises_silence_floor_above_150ms_but_still_cuts_blackout() {
+        // At 0.75-1.1 Mbps (20 fps, 50 ms spacing), 130-150 ms gaps must not cut even across
+        // repeated polls; > 165 ms / 500 ms blackouts must still cut.
+        for init_kbps in [750u32, 1_100u32] {
+            let mut abr = LiveVideoAbr::new(1, init_kbps, 500, 35_000);
+            for i in 1..=6u64 {
+                let now = i * 50_000;
+                rtt_ack(&mut abr, now, i as u32, 7_000);
+                let _ = abr.poll_action(now, false);
+            }
+            // Pin bitrate to the 20 fps rung after startup warmup ramps past 1.2 Mbps.
+            abr.inner.current_mbps = f64::from(init_kbps) / 1_000.0;
+            let base = abr.current_kbps();
+            // 130 ms and 150 ms silence polls must NOT trip a silence cut.
+            for t in [430_000u64, 450_000u64] {
+                let act = abr.poll_action(t, false);
+                assert!(
+                    act.drain_pause_ms.is_none(),
+                    "init={init_kbps}: silence {} ms must not trip cliff at 20 fps",
+                    (t - 300_000) / 1_000
+                );
+                assert_eq!(abr.current_kbps(), base);
+            }
+            // Genuine 500 ms blackout (with 2 confirming polls past 165 ms) still cuts.
+            let _ = abr.poll_action(480_000, false);
+            let act_cut = abr.poll_action(800_000, false);
+            assert!(
+                act_cut.drain_pause_ms.is_some(),
+                "init={init_kbps}: 500 ms blackout must still trip cliff cut"
+            );
+            // `LiveVideoAbr::new` enforces a 750 kbps floor, so 750 stays clamped while 1_100 cuts.
+            if init_kbps > 750 {
+                assert!(abr.current_kbps() < base);
+            } else {
+                assert_eq!(abr.current_kbps(), 750);
+            }
+        }
+
+        // Direct VirtualAbrV4::on_tick empty-batch check at 1.0 Mbps.
+        let mut inner = VirtualAbrV4::new(0.5, 35.0);
+        inner.current_mbps = 1.0;
+        inner.on_tick(50_000, &[7.0], 0.0, 0);
+        assert_eq!(inner.on_tick(200_000, &[], 150.0, 0), 1.0);
+        assert!(inner.on_tick(350_000, &[], 200.0, 0) < 1.0);
+    }
+
+    #[test]
+    fn lan_075mbps_with_15_to_16ms_rtt_jitter_still_increments_clean_ticks_and_recovers() {
+        let mut abr = VirtualAbrV4::new(0.75, 35.0);
+        abr.current_mbps = 0.75;
+        abr.in_startup = false;
+        // Anchor LAN baseline at 6 ms RTT.
+        abr.on_tick(50_000, &[6.0, 7.0], 0.0, 0);
+        assert!((abr.min_rtt() - 6.0).abs() < 0.01);
+
+        // Simulate 1.2 s of 15-16 ms LAN Wi-Fi jitter (no congestion, 0 loss).
+        // Low-rate LAN (`< 4.0 Mbps`) increments `clean_ticks` and climbs past 4.0 Mbps,
+        // where the stricter high-rate `recovery_ms` takes over.
+        let mut saw_clean_tick_below_4m = false;
+        for tick in 2..=25u64 {
+            let now_us = tick * 50_000;
+            let batch = if tick.is_multiple_of(2) {
+                [15.0, 16.0]
+            } else {
+                [15.5, 16.5]
+            };
+            let was_low_rate = abr.current_mbps < 4.0;
+            abr.on_tick(now_us, &batch, 0.0, 0);
+            if was_low_rate && abr.clean_ticks > 0 {
+                saw_clean_tick_below_4m = true;
+            }
+        }
+        assert!(
+            saw_clean_tick_below_4m,
+            "LAN 0.75 Mbps with 15-16 ms RTT jitter must increment clean_ticks below 4 Mbps"
+        );
+        assert!(
+            abr.current_mbps >= 4.0,
+            "LAN 0.75 Mbps with 15-16 ms RTT jitter must recover upward (got {} Mbps)",
+            abr.current_mbps
+        );
+    }
+
+    #[test]
+    fn blackout_after_path_switch_none_cuts_down_after_grace() {
+        let mut abr = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut abr, now, i as u32, 7_000);
+            let _ = abr.poll_action(now, false);
+        }
+        assert_eq!(abr.current_kbps(), 35_000);
+
+        let switch_us = 320_000;
+        abr.on_path_switch(switch_us, None);
+        assert!(abr.min_rtt_ms().is_infinite());
+
+        // 2 seconds without any feedback: grace holds for 250 ms, then the finite 160 ms
+        // fallback cuts bitrate down steeply.
+        let mut now_us = switch_us;
+        for _ in 0..40 {
+            now_us += 50_000;
+            let _ = abr.poll_action(now_us, false);
+        }
+        assert!(
+            abr.current_kbps() <= 1_000,
+            "2 s blackout after on_path_switch(None) must cut down (got {} kbps)",
+            abr.current_kbps()
+        );
+    }
+
+    #[test]
+    fn isolated_150ms_ack_does_not_batch_cut_while_sustained_or_loss_cuts() {
+        // LiveVideoAbr: single isolated 150 ms ACK against 7 ms baseline with 0 loss must NOT
+        // enter rtt_batch and trigger a 0.50x cut (35 -> 17.50 Mbps).
+        let mut live = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut live, now, i as u32, 7_000);
+            let _ = live.poll_action(now, false);
+        }
+        let baseline = live.current_kbps();
+        assert_eq!(baseline, 35_000);
+        // Probe timestamp `300_000` is strictly newer than the last baseline probe (`293_000`).
+        assert!(rtt_ack(&mut live, 450_000, 7, 150_000).is_none());
+        let _ = live.poll_action(450_000, false);
+        assert_eq!(
+            live.current_kbps(),
+            baseline,
+            "isolated 150 ms ACK with 0 loss must not batch-cut"
+        );
+        // Recovery back to 7 ms leaves bitrate untouched.
+        assert!(rtt_ack(&mut live, 500_000, 8, 7_000).is_none());
+        let _ = live.poll_action(500_000, false);
+        assert_eq!(live.current_kbps(), baseline);
+
+        // Direct VirtualAbrV4::on_tick: single isolated 150 ms batch with 0 CE does not cut,
+        // while a second consecutive elevated tick cuts promptly.
+        let mut inner = VirtualAbrV4::new(0.75, 35.0);
+        inner.current_mbps = 35.0;
+        inner.on_tick(50_000, &[7.0], 0.0, 0);
+        assert_eq!(inner.on_tick(100_000, &[150.0], 0.0, 0), 35.0);
+        assert!(inner.on_tick(150_000, &[150.0], 0.0, 0) < 35.0);
+
+        // Genuine loss still cuts promptly on the first elevated ACK.
+        let mut loss_live = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut loss_live, now, i as u32, 7_000);
+            let _ = loss_live.poll_action(now, false);
+        }
+        assert!(
+            loss_live
+                .on_video_ack(450_000, 1, 7, 6, 0, 1, true, 450_000 - 150_000, 0)
+                .is_some()
+        );
+        assert!(loss_live.current_kbps() < baseline);
+    }
+
+    #[test]
+    fn silence_poll_does_not_combine_with_delayed_ack_and_stale_anchor_expires() {
+        // Part A: 125 ms silence poll followed 1 ms later by a delayed ACK must NOT cut
+        // 35 -> 12.25 Mbps.
+        let mut abr = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut abr, now, i as u32, 7_000);
+            let _ = abr.poll_action(now, false);
+        }
+        assert_eq!(abr.current_kbps(), 35_000);
+        assert!(abr.poll_action(425_000, false).drain_pause_ms.is_none());
+        assert_eq!(abr.silence_confirm_count, 1);
+        assert_eq!(abr.rtt_confirm_count, 0);
+        assert!(rtt_ack(&mut abr, 426_000, 7, 130_000).is_none());
+        assert_eq!(abr.rtt_confirm_count, 1);
+        assert_eq!(
+            abr.current_kbps(),
+            35_000,
+            "silence poll + delayed ACK 1 ms later must not bypass 2-sample confirmation"
+        );
+        let _ = abr.poll_action(426_000, false);
+        assert_eq!(abr.current_kbps(), 35_000);
+        assert_eq!(abr.silence_confirm_count, 0);
+
+        // Part B: Elevated RTT anchor followed by 2 seconds of invalid holds expires and does
+        // NOT confirm a single isolated spike 2 seconds later.
+        let mut stale = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut stale, now, i as u32, 7_000);
+            let _ = stale.poll_action(now, false);
+        }
+        assert!(rtt_ack(&mut stale, 420_000, 7, 120_000).is_none());
+        assert_eq!(stale.rtt_confirm_count, 1);
+
+        let mut seq = 7u32;
+        for step in 1..=20u64 {
+            let now = 420_000 + step * 100_000;
+            seq += 1;
+            // hold_us (60_000) >= raw_us (4_000): invalid hold sample.
+            stale.on_video_ack(now, 1, seq, seq, 0, 0, false, now - 4_000, 60_000);
+            let _ = stale.poll_action(now, false);
+        }
+        assert_eq!(stale.current_kbps(), 35_000);
+        // Probe timestamp `2_425_000` is strictly newer than the last invalid hold (`2_416_000`).
+        let later = 420_000 + 2_125_000;
+        seq += 1;
+        assert!(rtt_ack(&mut stale, later, seq, 120_000).is_none());
+        assert_eq!(
+            stale.rtt_confirm_count, 1,
+            "stale RTT anchor must expire after 2 s and restart confirmation"
+        );
+        assert_eq!(stale.current_kbps(), 35_000);
+    }
+
+    #[test]
+    fn alternating_older_echo_probes_do_not_prevent_blackout_cut() {
+        let mut abr = LiveVideoAbr::new(1, 25_000, 750, 35_000);
+        for i in 1..=4u64 {
+            let now = i * 50_000;
+            abr.on_video_ack(now, 1, i as u32, i as u32, 0, 0, false, now - 5_000, 0);
+            let _ = abr.poll_action(now, false);
+        }
+        let baseline = abr.current_kbps();
+        // Media stops after t=200ms; receiver alternates between older probes 190_000 and 195_000.
+        for i in 5..=14u64 {
+            let now = i * 50_000;
+            let probe = if i.is_multiple_of(2) {
+                195_000
+            } else {
+                190_000
+            };
+            let hold = (now - 200_000) as u32;
+            abr.on_video_ack(now, 1, i as u32, 4, 0, 0, false, probe, hold);
+            let _ = abr.poll_action(now, false);
+        }
+        assert!(
+            abr.current_kbps() < baseline / 2,
+            "alternating older echo probes must not prevent blackout silence cut (got {}, baseline {})",
+            abr.current_kbps(),
+            baseline
+        );
+    }
+
+    #[test]
+    fn silence_floor_covers_1400kbps_20fps_hysteresis_range() {
+        let mut abr = LiveVideoAbr::new(1, 1_400, 750, 35_000);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut abr, now, i as u32, 7_000);
+            let _ = abr.poll_action(now, false);
+        }
+        // Pin at 1_400 kbps (still 20 fps under AdaptiveFps hysteresis and < 1_800 kbps).
+        abr.inner.current_mbps = 1.4;
+        assert_eq!(abr.current_kbps(), 1_400);
+
+        for t in [430_000u64, 450_000u64] {
+            let act = abr.poll_action(t, false);
+            assert!(
+                act.drain_pause_ms.is_none(),
+                "1_400 kbps (20 fps): silence {} ms must not cut",
+                (t - 300_000) / 1_000
+            );
+            assert_eq!(abr.current_kbps(), 1_400);
+        }
+
+        // Blackout past 165 ms with confirming polls still cuts.
+        let _ = abr.poll_action(480_000, false);
+        let act_cut = abr.poll_action(530_000, false);
+        assert!(act_cut.drain_pause_ms.is_some());
+        assert!(abr.current_kbps() < 1_400);
+    }
+
+    #[test]
+    fn lan_high_rate_with_steady_9ms_queue_and_ce_does_not_accelerate_to_35mbps() {
+        let mut abr = VirtualAbrV4::new(0.75, 35.0);
+        abr.current_mbps = 10.0;
+        abr.in_startup = false;
+        abr.on_tick(50_000, &[6.0], 0.0, 0);
+
+        // 1.05 s (21 ticks) of steady 9 ms queue (RTT = 15 ms vs 6 ms baseline) with continuing CE.
+        for tick in 2..=22u64 {
+            abr.on_tick(tick * 50_000, &[15.0], 0.0, tick - 1);
+        }
+        assert!(
+            abr.current_mbps < 20.0,
+            "10 Mbps LAN stream with steady 9 ms queue and continuing CE must not accelerate to 35 Mbps in 1 s (got {} Mbps)",
+            abr.current_mbps
+        );
+    }
+
+    #[test]
+    fn fresh_ack_clears_silence_confirmation_between_two_125ms_gaps() {
+        let mut abr = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut abr, now, i as u32, 7_000);
+            let _ = abr.poll_action(now, false);
+        }
+        assert_eq!(abr.current_kbps(), 35_000);
+
+        // First 125 ms silence poll sets silence_confirm_count = 1.
+        let t1 = 425_000;
+        let act1 = abr.poll_action(t1, false);
+        assert!(act1.drain_pause_ms.is_none());
+        assert_eq!(abr.current_kbps(), 35_000);
+
+        // Healthy fresh 7 ms ACK arrives -> must clear silence confirmation.
+        let t_ack = 430_000;
+        rtt_ack(&mut abr, t_ack, 7, 7_000);
+
+        // Second separate 125 ms silence gap must start fresh at count 1, NOT cut 35 -> 12.25.
+        let t2 = t_ack + 125_000;
+        let act2 = abr.poll_action(t2, false);
+        assert!(act2.drain_pause_ms.is_none());
+        assert_eq!(
+            abr.current_kbps(),
+            35_000,
+            "healthy ACK between two 125 ms gaps must clear silence confirmation"
+        );
+    }
+
+    #[test]
+    fn empty_ticks_reset_elevated_queue_ticks_before_isolated_spike() {
+        let mut abr = VirtualAbrV4::new(0.75, 35.0);
+        abr.current_mbps = 35.0;
+        abr.in_startup = false;
+        abr.on_tick(50_000, &[7.0], 0.0, 0);
+
+        // One tick with a mild 9 ms queue (RTT = 16 ms), followed by two empty ticks.
+        abr.on_tick(100_000, &[16.0], 0.0, 0);
+        abr.on_tick(150_000, &[], 50.0, 0);
+        abr.on_tick(200_000, &[], 100.0, 0);
+
+        // Single isolated 150 ms sample after empty ticks must NOT cut 35 -> 17.5 Mbps.
+        abr.on_tick(250_000, &[150.0], 0.0, 0);
+        assert_eq!(
+            abr.current_mbps, 35.0,
+            "empty ticks must reset elevated_queue_ticks before an isolated spike"
+        );
+    }
+
+    #[test]
+    fn silence_floor_persists_through_adaptive_fps_promotion_hold_above_1800kbps() {
+        let mut abr = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        let mut afps = AdaptiveFps::new(60);
+        for i in 1..=6u64 {
+            let now = i * 50_000;
+            rtt_ack(&mut abr, now, i as u32, 6_000);
+            let _ = abr.poll_action(now, false);
+            afps.update(&abr, now, false, false);
+        }
+
+        // Drop into 20 fps territory (< 1.2 Mbps) and run a tick so the low-fps hold window arms.
+        abr.inner.current_mbps = 1.0;
+        abr.inner.in_startup = false;
+        let t_low = 350_000;
+        rtt_ack(&mut abr, t_low, 7, 6_000);
+        let _ = abr.poll_action(t_low, false);
+        afps.update(&abr, t_low, false, false);
+        assert_eq!(afps.ceiling(), 20);
+
+        // Bitrate climbs past 1.8 Mbps while AdaptiveFps is still inside its 500 ms promotion hold.
+        abr.inner.current_mbps = 1.953;
+        let t_climb = 450_000;
+        rtt_ack(&mut abr, t_climb, 8, 6_000);
+        let _ = abr.poll_action(t_climb, false);
+        afps.update(&abr, t_climb, false, false);
+        assert_eq!(afps.ceiling(), 20);
+        let before_silence = abr.current_kbps();
+        assert!(before_silence >= 1_953);
+
+        // Two silence polls at 130 ms and 150 ms must NOT cut back to 750 kbps during promotion hold.
+        for delta in [130_000u64, 150_000u64] {
+            let act = abr.poll_action(t_climb + delta, false);
+            assert!(
+                act.drain_pause_ms.is_none(),
+                "silence {} ms during 20 fps promotion hold at {} kbps must not cut",
+                delta / 1_000,
+                before_silence
+            );
+            assert_eq!(abr.current_kbps(), before_silence);
+        }
+
+        // A path switch while AdaptiveFps is still at 20 fps restarts the 500 ms promotion hold:
+        // after the 250 ms rebind grace, 130 ms and 150 ms polls still must NOT cut.
+        let t_switch = t_climb + 200_000;
+        abr.on_path_switch(t_switch, Some(6.0));
+        rtt_ack(&mut abr, t_switch + 260_000, 9, 6_000);
+        let _ = abr.poll_action(t_switch + 260_000, false);
+        let before_rebind_silence = abr.current_kbps();
+        for delta in [130_000u64, 150_000u64] {
+            let act = abr.poll_action(t_switch + 260_000 + delta, false);
+            assert!(
+                act.drain_pause_ms.is_none(),
+                "post-rebind silence {} ms during 20 fps hold must not cut",
+                delta / 1_000
+            );
+            assert_eq!(abr.current_kbps(), before_rebind_silence);
+        }
     }
 }
