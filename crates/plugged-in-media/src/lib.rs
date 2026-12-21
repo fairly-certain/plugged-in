@@ -10,6 +10,7 @@ pub mod audio;
 pub mod audio_output;
 pub mod avc;
 pub mod bounded_native;
+pub mod camera;
 pub mod codec_limits;
 pub mod decoder;
 pub mod idle;
@@ -47,6 +48,15 @@ pub use avc::{
 pub use bounded_native::{
     AbandonedWorker, CALLBACK_WAIT_BUDGET, TEARDOWN_BUDGET, TeardownOutcome,
     abandoned_native_worker_count, abandoned_native_worker_total, abandoned_native_workers,
+};
+pub use camera::{
+    CAMERA_CONFIG_HEADER_LEN, CAMERA_CONFIG_MAGIC, CAMERA_CONFIG_MAX_BYTES,
+    CAMERA_DEFAULT_MAX_ACTIVE_FRAMES, CAMERA_MAX_AGE_US, CAMERA_MAX_FRAME_BYTES,
+    CAMERA_SLICE_FLAG_FACING_REAR, CAMERA_SLICE_FLAG_KEYFRAME, CAMERA_SLICE_HEADER_LEN,
+    CAMERA_SLICE_MAGIC, CameraCodec, CameraConfigFrame, CameraFacing, CameraFrameReassembler,
+    CameraRotation, CameraSliceHeader, CameraWireError, ReassembledCameraFrame,
+    is_camera_config_datagram, is_camera_media_datagram, is_camera_slice_datagram,
+    read_camera_media_epoch, slice_camera_frame, stamp_camera_media_epoch,
 };
 pub use codec_limits::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,

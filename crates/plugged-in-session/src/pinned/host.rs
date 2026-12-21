@@ -651,7 +651,21 @@ impl PinnedHostConfig {
         if self.source != HostSourceMode::Synthetic || !self.use_noop_injector {
             return Err("synthetic frames require a synthetic source and no OS injector".into());
         }
-        run_streamer(self, None, None, None, None, Some(frames)).await
+        run_streamer(self, None, None, None, None, None, Some(frames)).await
+    }
+
+    /// Headless test source with optional uplink [`crate::camera::CameraSink`], guaranteeing
+    /// zero GPU / VA-API encoder initialisation across startup and shutdown.
+    #[doc(hidden)]
+    pub async fn run_synthetic_frames_with_camera(
+        self,
+        frames: std::sync::mpsc::Receiver<EncodedFrame>,
+        camera: Option<crate::camera::CameraSink>,
+    ) -> Result<(), String> {
+        if self.source != HostSourceMode::Synthetic || !self.use_noop_injector {
+            return Err("synthetic frames require a synthetic source and no OS injector".into());
+        }
+        run_streamer(self, None, None, None, None, camera, Some(frames)).await
     }
 
     /// Linux benchmark hook. The caller supplies synthetic NV12 pixels for each frame and
@@ -678,7 +692,7 @@ impl PinnedHostConfig {
         {
             return Err("benchmark requires synthetic source and no OS injection".into());
         }
-        run_streamer(self, None, Some(Box::new(render)), audio, None, None).await
+        run_streamer(self, None, Some(Box::new(render)), audio, None, None, None).await
     }
 
     /// Rebind the session endpoints (debounced ~75 ms) on network changes from `network`.
@@ -2192,7 +2206,7 @@ pub async fn run_pinned_host_streamer_prestarted(
     cfg: PinnedHostConfig,
     prestarted_capture: Option<PrestartedMonitorCapture>,
 ) -> Result<(), String> {
-    run_streamer(cfg, prestarted_capture, None, None, None, None).await
+    run_streamer(cfg, prestarted_capture, None, None, None, None, None).await
 }
 
 /// Run one pinned host with a separate, single-use grant for an externally
@@ -2201,7 +2215,7 @@ pub async fn run_pinned_host_with_audio(
     cfg: PinnedHostConfig,
     grant: AudioGrant,
 ) -> Result<(), String> {
-    run_streamer(cfg, None, None, Some(grant), None, None).await
+    run_streamer(cfg, None, None, Some(grant), None, None, None).await
 }
 
 /// Run a seat session. The seat alone owns the optional local sound grant.
@@ -2210,7 +2224,7 @@ pub async fn run_desktop_host(
     prestarted: Option<PrestartedMonitorCapture>,
     grant: Option<AudioGrant>,
 ) -> Result<(), String> {
-    run_streamer(cfg, prestarted, None, grant, None, None).await
+    run_streamer(cfg, prestarted, None, grant, None, None, None).await
 }
 
 /// Run a seat session with optional downlink desktop audio and optional uplink
@@ -2221,7 +2235,19 @@ pub async fn run_desktop_host_with_mic(
     audio: Option<AudioGrant>,
     mic: Option<crate::audio::MicSink>,
 ) -> Result<(), String> {
-    run_streamer(cfg, prestarted, None, audio, mic, None).await
+    run_streamer(cfg, prestarted, None, audio, mic, None, None).await
+}
+
+/// Run a seat session with optional downlink desktop audio, optional uplink
+/// host virtual microphone sink, and optional uplink host virtual camera sink.
+pub async fn run_desktop_host_with_camera(
+    cfg: PinnedHostConfig,
+    prestarted: Option<PrestartedMonitorCapture>,
+    audio: Option<AudioGrant>,
+    mic: Option<crate::audio::MicSink>,
+    camera: Option<crate::camera::CameraSink>,
+) -> Result<(), String> {
+    run_streamer(cfg, prestarted, None, audio, mic, camera, None).await
 }
 
 /// Additive media-enabled host entry point accepting optional prestarted capture,
@@ -2232,7 +2258,20 @@ pub async fn run_pinned_host_with_media(
     audio: Option<AudioGrant>,
     mic: Option<crate::audio::MicSink>,
 ) -> Result<(), String> {
-    run_streamer(cfg, prestarted, None, audio, mic, None).await
+    run_streamer(cfg, prestarted, None, audio, mic, None, None).await
+}
+
+/// Additive media-enabled host entry point accepting optional prestarted capture,
+/// downlink [`AudioGrant`], uplink [`crate::audio::MicSink`], and uplink
+/// [`crate::camera::CameraSink`].
+pub async fn run_pinned_host_with_camera(
+    cfg: PinnedHostConfig,
+    prestarted: Option<PrestartedMonitorCapture>,
+    audio: Option<AudioGrant>,
+    mic: Option<crate::audio::MicSink>,
+    camera: Option<crate::camera::CameraSink>,
+) -> Result<(), String> {
+    run_streamer(cfg, prestarted, None, audio, mic, camera, None).await
 }
 
 pub(super) type SyntheticRenderer =
@@ -2245,6 +2284,7 @@ async fn run_streamer(
     renderer: Option<SyntheticRenderer>,
     mut audio: Option<AudioGrant>,
     mut mic: Option<crate::audio::MicSink>,
+    mut camera: Option<crate::camera::CameraSink>,
     synthetic_frames: Option<std::sync::mpsc::Receiver<EncodedFrame>>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -2427,6 +2467,11 @@ async fn run_streamer(
         {
             m.finish(crate::audio::MicState::Unavailable);
         }
+        if pair_generation > 1
+            && let Some(mut c) = camera.take()
+        {
+            c.finish(crate::camera::CameraState::Unavailable);
+        }
         audio = audio.filter(|_| {
             media_session.as_quinn().is_some()
                 && control_session.as_quinn().is_some()
@@ -2442,6 +2487,19 @@ async fn run_streamer(
                 mic = Some(m);
             } else {
                 m.finish(crate::audio::MicState::Unavailable);
+            }
+        }
+        if let Some(mut c) = camera.take() {
+            if media_session.as_quinn().is_some()
+                && control_session.as_quinn().is_some()
+                && crate::camera::camera_direct_eligible(
+                    &media_session.network_path(),
+                    &control_session.network_path(),
+                )
+            {
+                camera = Some(c);
+            } else {
+                c.finish(crate::camera::CameraState::Unavailable);
             }
         }
         let both_direct: Arc<dyn Fn() -> bool + Send + Sync> = {
@@ -2547,9 +2605,14 @@ async fn run_streamer(
         workers_guard.audio_tx = audio_tx_task
             .as_ref()
             .map(tokio::task::JoinHandle::abort_handle);
-        // `VI` media reader: the viewer never sends media-plane data after binding; absorb late
-        // `MAGIC_BIND` retransmits (re-ACK with `MAGIC_BOK`) and forward optional audio renewals.
+        // `VI` media reader: the viewer never sends desktop video media after binding; absorb late
+        // `MAGIC_BIND` retransmits (re-ACK with `MAGIC_BOK`), forward optional uplink camera
+        // `CVCF`/`CVSL` datagrams, and forward optional audio renewals.
         let media_rx_session = media_session.clone();
+        let media_rx_ctrl_session = control_session.clone();
+        let cam_media_ingress = camera
+            .as_ref()
+            .map(crate::camera::CameraSink::media_ingress);
         let mut media_rx_shutdown = internal_shutdown_rx.clone();
         let media_rx_task = tokio::spawn(async move {
             loop {
@@ -2562,9 +2625,20 @@ async fn run_streamer(
                     }
                     res = media_rx_session.recv_raw_datagram() => match res {
                         Ok(d) => {
-                            if !absorb_post_bind_datagram(&media_rx_session, &d, BindLegRole::Media)
-                                && let Some(request) = &renew
+                            if absorb_post_bind_datagram(&media_rx_session, &d, BindLegRole::Media) {
+                                continue;
+                            }
+                            if let Some(ingress) = &cam_media_ingress
+                                && ingress.receive_on_vi(
+                                    &d,
+                                    Instant::now(),
+                                    &media_rx_session,
+                                    &media_rx_ctrl_session,
+                                )
                             {
+                                continue;
+                            }
+                            if let Some(request) = &renew {
                                 let _ = request(&d);
                             }
                         }
@@ -2618,6 +2692,18 @@ async fn run_streamer(
             }
         }
         let mut ctrl_mic_guard = UnavailableMicOnDrop(mic.take());
+        let outer_cam_revoke = camera
+            .as_ref()
+            .map(crate::camera::CameraSink::revoke_handle);
+        struct UnavailableCameraOnDrop(Option<crate::camera::CameraSink>);
+        impl Drop for UnavailableCameraOnDrop {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    c.finish(crate::camera::CameraState::Unavailable);
+                }
+            }
+        }
+        let mut ctrl_cam_guard = UnavailableCameraOnDrop(camera.take());
 
         let reusable = Arc::clone(&returned_guard);
         let can_recover = recovery.is_some();
@@ -2690,6 +2776,7 @@ async fn run_streamer(
             let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
             deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut mic_renew_tick = crate::audio::MicSink::timer();
+            let mut cam_renew_tick = crate::camera::CameraSink::timer();
 
             loop {
                 let dgram = tokio::select! {
@@ -2718,6 +2805,15 @@ async fn run_streamer(
                             let keep = m.tick_paired(&ctrl_session, &feedback_media, Instant::now());
                             if !keep && !m.has_pending_notice() {
                                 ctrl_mic_guard.0 = None;
+                            }
+                        }
+                        continue;
+                    }
+                    _ = cam_renew_tick.tick(), if ctrl_cam_guard.0.is_some() => {
+                        if let Some(c) = &mut ctrl_cam_guard.0 {
+                            let keep = c.tick_paired(&ctrl_session, &feedback_media, Instant::now());
+                            if !keep && !c.has_pending_notice() {
+                                ctrl_cam_guard.0 = None;
                             }
                         }
                         continue;
@@ -2766,6 +2862,29 @@ async fn run_streamer(
                     if ctrl_has_audio || ctrl_mic_guard.0.is_some() {
                         let _ =
                             ctrl_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+                    }
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_UCAM {
+                    if let Some(c) = &mut ctrl_cam_guard.0
+                        && !c.handle_ucam_on_vo(&ctrl_session, &feedback_media)
+                        && !c.has_pending_notice()
+                    {
+                        ctrl_cam_guard.0 = None;
+                    }
+                    continue;
+                }
+                if crate::camera::uplink::is_host_camera_control_datagram(&dgram) {
+                    if let Some(c) = &mut ctrl_cam_guard.0 {
+                        if !crate::camera::camera_direct_eligible(
+                            &feedback_media.network_path(),
+                            &ctrl_session.network_path(),
+                        ) {
+                            c.finish(crate::camera::CameraState::Unavailable);
+                            ctrl_cam_guard.0 = None;
+                        } else {
+                            let _ = c.receive_control_on_vo(&dgram, Instant::now());
+                        }
                     }
                     continue;
                 }
@@ -2892,6 +3011,8 @@ async fn run_streamer(
                     | PinnedControlDatagramOutcome::Ignored => {}
                 }
             }
+            // Revoke camera synchronously BEFORE releasing held input or awaiting teardown.
+            drop(ctrl_cam_guard);
             // Preserve the seat/injector only after bounded release succeeds. A fresh
             // processor owns the next sequence window and snapshot ordering state.
             if can_recover && let Some(mut guard) = input_processor.input_guard.take() {
@@ -2938,6 +3059,9 @@ async fn run_streamer(
                 }
             } => true,
         };
+        if !active && let Some(revoke) = &outer_cam_revoke {
+            revoke.finish(crate::camera::CameraState::Unavailable);
+        }
 
         let mut deferred_parity = DeferredParityQueue::default();
         let mut pending_frame_tele: Option<PendingHostFrameTelemetry> = None;
@@ -3594,6 +3718,10 @@ async fn run_streamer(
             );
             cursor_worker = Some((cursor_task, cursor_spawned_at));
             bulk_worker = bulk_task;
+        }
+        // Step 0: revoke uplink camera synchronously BEFORE awaiting `ctrl_task` or input teardown.
+        if let Some(revoke) = &outer_cam_revoke {
+            revoke.finish(crate::camera::CameraState::Unavailable);
         }
         // Step 1: stop `PIIN` intake and release held input with zero delay (`ctrl_task` exits and
         // `InputInjectorGuard::drop` runs `release_all()`). F-13: this runs unconditionally

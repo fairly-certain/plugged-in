@@ -15,6 +15,7 @@ pub mod android_audio_playback;
 pub mod android_mic_capture;
 pub mod audio;
 pub mod binding;
+pub mod camera;
 pub mod host_media_log;
 #[cfg(target_os = "ios")]
 pub mod ios_audio_playback;
@@ -25,6 +26,8 @@ pub mod leg_pair;
 pub mod linux_audio;
 #[cfg(target_os = "linux")]
 pub mod linux_audio_playback;
+#[cfg(target_os = "linux")]
+pub mod linux_cam;
 #[cfg(target_os = "linux")]
 pub mod linux_mic;
 #[cfg(target_os = "macos")]
@@ -99,10 +102,11 @@ pub use pinned::{
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, PrestartedMonitorCapture,
     ViewerEndpointAdvertisement, VtDataRateLimitsMode, accept_pinned_leg, dial_pinned_leg,
     dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, fill_bulk_workload_chunk,
-    run_desktop_host, run_desktop_host_with_mic, run_pinned_host_streamer,
-    run_pinned_host_streamer_prestarted, run_pinned_host_with_audio, run_pinned_host_with_media,
-    spawn_pinned_viewer, spawn_pinned_viewer_audio_unavailable, spawn_pinned_viewer_with_audio,
-    spawn_pinned_viewer_with_media,
+    run_desktop_host, run_desktop_host_with_camera, run_desktop_host_with_mic,
+    run_pinned_host_streamer, run_pinned_host_streamer_prestarted, run_pinned_host_with_audio,
+    run_pinned_host_with_camera, run_pinned_host_with_media, spawn_pinned_viewer,
+    spawn_pinned_viewer_audio_unavailable, spawn_pinned_viewer_with_audio,
+    spawn_pinned_viewer_with_camera, spawn_pinned_viewer_with_media,
 };
 pub use plugged_in_media::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,
@@ -216,6 +220,10 @@ pub const MAGIC_ARED: [u8; 4] = *b"ARED";
 /// uplink microphone streaming (`UMQ1`/`UMX1`/`UMW1`/`UME1`/`UMM1` + `MIC1`/`MIC2`).
 /// Legacy peers ignore unknown 4-byte datagrams and stay uplink-silent.
 pub const MAGIC_UMIC: [u8; 4] = *b"UMIC";
+/// 4-byte capability datagram exchanged by modern viewers and hosts on `VO` to opt into
+/// uplink camera streaming (`UCQ1`/`UCP1`/`UCF1`/`UCM1`/`UCX1`/`UCW1`/`UCE1` + `CVCF`/`CVSL`).
+/// Legacy peers ignore unknown 4-byte datagrams and stay uplink-camera-silent.
+pub const MAGIC_UCAM: [u8; 4] = *b"UCAM";
 /// 4-byte capability datagram sent on `VO` by viewers that cannot produce 5 ms Opus
 /// (e.g. Android devices without 5 ms `AMediaCodec` `audio/opus` framing) to negotiate
 /// uncompressed 48 kHz mono `Codec::PcmS16Le` uplink streaming before audio flows.

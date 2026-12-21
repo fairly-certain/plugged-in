@@ -18,14 +18,16 @@ mod viewer;
 
 pub use host::{
     PinnedBulkWorkloadConfig, PinnedHostConfig, PinnedHostStats, PrestartedMonitorCapture,
-    VtDataRateLimitsMode, run_desktop_host, run_desktop_host_with_mic, run_pinned_host_streamer,
-    run_pinned_host_streamer_prestarted, run_pinned_host_with_audio, run_pinned_host_with_media,
+    VtDataRateLimitsMode, run_desktop_host, run_desktop_host_with_camera,
+    run_desktop_host_with_mic, run_pinned_host_streamer, run_pinned_host_streamer_prestarted,
+    run_pinned_host_with_audio, run_pinned_host_with_camera, run_pinned_host_with_media,
 };
 pub use legs::{accept_pinned_leg, dial_pinned_leg, dial_pinned_leg_with_scope_ids};
 pub use viewer::{
     PinnedViewerBulkStats, PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport,
     ViewerEndpointAdvertisement, spawn_pinned_viewer, spawn_pinned_viewer_audio_unavailable,
-    spawn_pinned_viewer_with_audio, spawn_pinned_viewer_with_media,
+    spawn_pinned_viewer_with_audio, spawn_pinned_viewer_with_camera,
+    spawn_pinned_viewer_with_media,
 };
 
 use std::time::Duration;

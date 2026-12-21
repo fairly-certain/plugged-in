@@ -13,6 +13,7 @@ pub mod gst_ffi;
 pub mod mic_capture;
 pub mod opus;
 mod range;
+pub mod virtual_cam;
 pub mod virtual_mic;
 
 pub use avc::{LinuxVaapiAvcDecoder, prewarm_vaapi_avc_decoder_plugins};
