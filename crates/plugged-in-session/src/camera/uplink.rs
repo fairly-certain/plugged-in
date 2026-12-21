@@ -1721,6 +1721,127 @@ impl Drop for CameraSink {
     }
 }
 
+/// Maximum brief video hold (40 ms) when camera frames arrive ahead of uplink mic audio.
+pub const LIP_SYNC_MAX_HOLD_US: u64 = 40_000;
+/// Maximum tolerable video lag behind uplink mic audio (80 ms) before dropping late video.
+pub const LIP_SYNC_MAX_LATE_US: u64 = 80_000;
+/// Deadband (5 ms) within which video displays immediately without unnecessary holding.
+pub const LIP_SYNC_DEADBAND_US: u64 = 5_000;
+
+/// Presentation decision returned by [`CameraLipSync::evaluate_video`].
+///
+/// Mic audio is never delayed by lip-sync; only video presentation may hold briefly or drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LipSyncDecision {
+    /// Present the video frame immediately.
+    DisplayNow,
+    /// Hold the video frame briefly (strictly `<= LIP_SYNC_MAX_HOLD_US`, and bounded so
+    /// `video_age_us + delay_us < CAMERA_MAX_AGE_US`).
+    HoldBriefly(u64),
+    /// Drop the frame because it lags mic past [`LIP_SYNC_MAX_LATE_US`] or exceeds the
+    /// `250 ms` privacy deadman.
+    DropLate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MicClockSample {
+    capture_ts_us: u64,
+    host_rx_us: u64,
+}
+
+/// Deterministic, lock-free A/V lip-sync skew tracker comparing uplink camera (`CVSL`) and
+/// uplink microphone (`MIC1`/`MIC2`) timestamps on the shared viewer monotonic clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CameraLipSync {
+    last_mic: Option<MicClockSample>,
+}
+
+impl CameraLipSync {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { last_mic: None }
+    }
+
+    /// Clear any cached mic reference (e.g. on epoch rotation, mute, or session reset).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.last_mic = None;
+    }
+
+    /// Record the latest uplink mic packet's viewer `capture_ts_us` and host arrival `host_rx_us`.
+    /// Ignores reordered older mic timestamps so the reference clock never regresses.
+    /// Never delays or drops mic audio.
+    #[inline]
+    pub fn observe_mic(&mut self, mic_capture_ts_us: u64, host_rx_us: u64) {
+        if let Some(prev) = self.last_mic
+            && mic_capture_ts_us < prev.capture_ts_us
+        {
+            return;
+        }
+        self.last_mic = Some(MicClockSample {
+            capture_ts_us: mic_capture_ts_us,
+            host_rx_us,
+        });
+    }
+
+    /// Compute the bounded presentation skew (`video_capture_ts_us - mic_capture_ts_us`
+    /// adjusted for host arrival elapsed time) and return a [`LipSyncDecision`].
+    ///
+    /// - Positive skew: video is ahead of mic -> `HoldBriefly(delay_us <= 40_000)` capped so
+    ///   total video age + delay stays strictly `< CAMERA_MAX_AGE_US` (`250 ms`).
+    /// - Negative skew past `-80 ms`: video lags mic -> `DropLate`.
+    /// - Video age `>= 250 ms` or future `video_origin_us`: `DropLate`.
+    /// - Absent/stale mic reference (`>= 250 ms` old): `DisplayNow` (bounded by `250 ms` deadman).
+    #[must_use]
+    pub fn evaluate_video(
+        &self,
+        video_capture_ts_us: u64,
+        video_origin_us: u64,
+        now_us: u64,
+    ) -> LipSyncDecision {
+        if video_origin_us > now_us {
+            return LipSyncDecision::DropLate;
+        }
+        let video_age_us = now_us.saturating_sub(video_origin_us);
+        if video_age_us >= CAMERA_MAX_AGE_US {
+            return LipSyncDecision::DropLate;
+        }
+
+        let Some(mic) = self.last_mic else {
+            return LipSyncDecision::DisplayNow;
+        };
+        if mic.host_rx_us > now_us || now_us.saturating_sub(mic.host_rx_us) >= CAMERA_MAX_AGE_US {
+            return LipSyncDecision::DisplayNow;
+        }
+
+        // Advance the viewer capture timestamp by how long ago the mic packet arrived on the host.
+        let mic_elapsed_us = i128::from(now_us.saturating_sub(mic.host_rx_us));
+        let expected_mic_capture_us = i128::from(mic.capture_ts_us) + mic_elapsed_us;
+        let skew_us = i128::from(video_capture_ts_us) - expected_mic_capture_us;
+
+        if skew_us < -i128::from(LIP_SYNC_MAX_LATE_US) {
+            return LipSyncDecision::DropLate;
+        }
+        if skew_us <= i128::from(LIP_SYNC_DEADBAND_US) {
+            return LipSyncDecision::DisplayNow;
+        }
+
+        // Video is ahead of mic: hold briefly, capped by 40 ms AND remaining < 250 ms budget.
+        let remaining_budget_us = CAMERA_MAX_AGE_US
+            .saturating_sub(video_age_us)
+            .saturating_sub(1);
+        let delay_us = (skew_us as u64)
+            .min(LIP_SYNC_MAX_HOLD_US)
+            .min(remaining_budget_us);
+        if delay_us == 0 {
+            LipSyncDecision::DisplayNow
+        } else {
+            LipSyncDecision::HoldBriefly(delay_us)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2198,5 +2319,105 @@ mod tests {
             sink.tick_paired(&vo_tx, &vi_tx, ts);
             assert_eq!(sink.state(), CameraState::AwaitingViewer);
         }
+    }
+
+    #[test]
+    fn camera_lip_sync_handles_in_sync_ahead_late_deadman_and_mic_absent() {
+        let mut sync = CameraLipSync::new();
+
+        // Mic absent: displays immediately while within 250 ms, drops at >= 250 ms.
+        assert_eq!(
+            sync.evaluate_video(1_000_000, 1_000_000, 1_050_000),
+            LipSyncDecision::DisplayNow
+        );
+        assert_eq!(
+            sync.evaluate_video(1_000_000, 1_000_000, 1_000_000 + CAMERA_MAX_AGE_US),
+            LipSyncDecision::DropLate
+        );
+
+        // Observe mic at capture_ts = 1_000_000, host_rx = 2_000_000.
+        sync.observe_mic(1_000_000, 2_000_000);
+
+        // In sync (exact match and within 5 ms deadband) -> DisplayNow.
+        assert_eq!(
+            sync.evaluate_video(1_010_000, 2_005_000, 2_010_000),
+            LipSyncDecision::DisplayNow
+        );
+        assert_eq!(
+            sync.evaluate_video(1_014_000, 2_005_000, 2_010_000),
+            LipSyncDecision::DisplayNow
+        );
+
+        // Video ahead by 25 ms -> HoldBriefly(25_000).
+        assert_eq!(
+            sync.evaluate_video(1_035_000, 2_005_000, 2_010_000),
+            LipSyncDecision::HoldBriefly(25_000)
+        );
+        // Video ahead by 70 ms -> capped at LIP_SYNC_MAX_HOLD_US (40_000).
+        assert_eq!(
+            sync.evaluate_video(1_080_000, 2_005_000, 2_010_000),
+            LipSyncDecision::HoldBriefly(LIP_SYNC_MAX_HOLD_US)
+        );
+
+        // Video ahead by 35 ms, but already 235 ms old -> delay capped so age + delay < 250 ms.
+        let origin = 2_000_000;
+        let now = origin + 235_000;
+        sync.observe_mic(1_000_000, now);
+        let age_us = now - origin;
+        assert_eq!(
+            sync.evaluate_video(1_035_000, origin, now),
+            LipSyncDecision::HoldBriefly(14_999)
+        );
+        assert!(age_us + 14_999 < CAMERA_MAX_AGE_US);
+
+        // Video lags mic by 80 ms (at boundary) -> DisplayNow; lags by 81 ms -> DropLate.
+        sync.observe_mic(1_100_000, 2_500_000);
+        assert_eq!(
+            sync.evaluate_video(1_020_000, 2_490_000, 2_500_000),
+            LipSyncDecision::DisplayNow
+        );
+        assert_eq!(
+            sync.evaluate_video(1_019_000, 2_490_000, 2_500_000),
+            LipSyncDecision::DropLate
+        );
+
+        // Stale mic reference (>= 250 ms old) treated as mic-absent -> DisplayNow if video fresh.
+        assert_eq!(
+            sync.evaluate_video(1_000_000, 2_740_000, 2_750_000),
+            LipSyncDecision::DisplayNow
+        );
+
+        // Future origin timestamp rejected.
+        assert_eq!(
+            sync.evaluate_video(1_100_000, 2_510_000, 2_500_000),
+            LipSyncDecision::DropLate
+        );
+
+        sync.reset();
+        assert_eq!(
+            sync.evaluate_video(1_000_000, 2_490_000, 2_500_000),
+            LipSyncDecision::DisplayNow
+        );
+    }
+
+    #[test]
+    fn camera_lip_sync_ignores_reordered_older_mic_timestamps() {
+        let mut sync = CameraLipSync::new();
+        sync.observe_mic(1_050_000, 2_050_000);
+        // Reordered older mic packet must not regress the reference clock.
+        sync.observe_mic(1_000_000, 2_060_000);
+        // Video at capture_ts = 1_050_000 evaluated at host now = 2_050_000 matches the newer mic.
+        assert_eq!(
+            sync.evaluate_video(1_050_000, 2_040_000, 2_050_000),
+            LipSyncDecision::DisplayNow
+        );
+        // If the older packet (capture_ts = 1_000_000, host_rx = 2_060_000) had overwritten the
+        // reference, video at 1_050_000 evaluated at now = 2_060_000 would look +50 ms ahead
+        // (HoldBriefly(40_000)). Keeping the newer reference (expected mic = 1_060_000 at 2_060_000)
+        // means video lags by -10 ms -> DisplayNow.
+        assert_eq!(
+            sync.evaluate_video(1_050_000, 2_050_000, 2_060_000),
+            LipSyncDecision::DisplayNow
+        );
     }
 }

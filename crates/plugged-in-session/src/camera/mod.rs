@@ -5,21 +5,28 @@ pub mod uplink;
 
 pub use uplink::{
     CAMERA_CONTROL_LEN, CAMERA_CONTROL_SEQ_LEN, CAMERA_GRANT_LEN, CameraControlHandle, CameraGrant,
-    CameraIndicator, CameraMediaIngress, CameraReceiver, CameraRevokeHandle, CameraSink,
-    CameraSource, CameraState, CameraStats, CameraTrack, TAG_UCE1, TAG_UCF1, TAG_UCM1, TAG_UCP1,
-    TAG_UCQ1, TAG_UCW1, TAG_UCX1, camera_direct_eligible, desktop_camera_track,
+    CameraIndicator, CameraLipSync, CameraMediaIngress, CameraReceiver, CameraRevokeHandle,
+    CameraSink, CameraSource, CameraState, CameraStats, CameraTrack, LIP_SYNC_DEADBAND_US,
+    LIP_SYNC_MAX_HOLD_US, LIP_SYNC_MAX_LATE_US, LipSyncDecision, TAG_UCE1, TAG_UCF1, TAG_UCM1,
+    TAG_UCP1, TAG_UCQ1, TAG_UCW1, TAG_UCX1, camera_direct_eligible, desktop_camera_track,
     desktop_camera_track_for_binding,
 };
 
 /// Open platform host virtual camera sink for `track`.
-/// On Linux this uses the zero-root native PipeWire `"Plugged-In Camera"`.
-/// Other platforms return `Err` (fail-closed) in Phase 3A.
+/// - Linux: zero-root native PipeWire `"Plugged-In Camera"`.
+/// - macOS: CoreMediaIO `"Plugged-In Camera"` `CMIOExtension` sink feeder.
+///
+/// Other platforms return `Err` (fail-closed).
 pub fn desktop_camera_sink(track: CameraTrack) -> Result<CameraSink, String> {
     #[cfg(target_os = "linux")]
     {
         crate::linux_cam::desktop_camera_sink(track)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_cam::desktop_camera_sink(track)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = track;
         Err("desktop virtual camera is not supported on this platform".into())

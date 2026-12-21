@@ -4,6 +4,7 @@ pub mod audio_capture;
 pub mod capture;
 pub mod codec;
 pub mod ffi;
+pub mod virtual_cam;
 pub mod virtual_mic;
 
 pub use audio_capture::MacAudioCapturer;
