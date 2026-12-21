@@ -27,7 +27,7 @@ impl SoundState {
             ),
             AwaitingHost => (
                 action("Cancel sound", true),
-                Some("On Linux, open Share sound and choose Allow once."),
+                Some("On the host, open Share sound and choose Allow once."),
             ),
             TimedOut => (
                 action("Retry sound", false),
@@ -43,17 +43,17 @@ impl SoundState {
             ),
             Unavailable => (
                 None,
-                Some("Sound requires a direct connection to a Linux physical display."),
+                Some("Sound requires a direct connection to a host physical display."),
             ),
             OutputFailed => (
                 None,
                 Some(
-                    "Playback failed. Check this Mac’s sound output and app installation, then reconnect.",
+                    "Playback failed. Check this device’s sound output and app installation, then reconnect.",
                 ),
             ),
             CaptureFailed => (
                 None,
-                Some("Sound capture failed. Check the Linux sound output, then reconnect."),
+                Some("Sound capture failed. Check the host sound output, then reconnect."),
             ),
             Interrupted => (None, Some("Sound interrupted. Reconnect to restore it.")),
         };

@@ -104,7 +104,7 @@ use tokio::sync::Notify;
 
 const RENEW: Duration = Duration::from_millis(100);
 const LEASE: Duration = Duration::from_millis(1000);
-const MAX_AGE: Duration = Duration::from_millis(35);
+pub(crate) const MAX_AGE: Duration = Duration::from_millis(35);
 const CAPACITY: usize = 8;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
 const WARM_TIMEOUT: Duration = Duration::from_secs(10);
@@ -316,7 +316,10 @@ impl AudioSource {
         s.revoked || s.until.is_some_and(|end| Instant::now() >= end)
     }
 
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     pub(crate) fn capture_failed(&self) {
         let mut s = self.0.state.lock().unwrap();
         if !s.revoked {
@@ -426,17 +429,17 @@ impl AudioSource {
         self.0.state.lock().unwrap().stats
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) fn record_silence_block(&self) {
         self.0.silence_blocks.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) fn record_read_gap(&self) {
         self.0.read_gaps.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) fn record_drift_realign(&self) {
         self.0.drift_realigns.fetch_add(1, Ordering::Relaxed);
     }

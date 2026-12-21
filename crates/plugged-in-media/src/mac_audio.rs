@@ -9,9 +9,13 @@ use std::sync::{Arc, atomic::AtomicBool};
 #[cfg(target_os = "macos")]
 type Decode = unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut i16, i32, i32) -> i32;
 #[cfg(target_os = "macos")]
+type Encode = unsafe extern "C" fn(*mut c_void, *const i16, i32, *mut u8, i32) -> i32;
+#[cfg(target_os = "macos")]
 type Destroy = unsafe extern "C" fn(*mut c_void);
 #[cfg(target_os = "macos")]
 type Create = unsafe extern "C" fn(i32, i32, *mut i32) -> *mut c_void;
+#[cfg(target_os = "macos")]
+type EncoderCreate = unsafe extern "C" fn(i32, i32, i32, *mut i32) -> *mut c_void;
 #[cfg(target_os = "macos")]
 type Reset = unsafe extern "C" fn(*mut c_void, i32, ...) -> i32;
 
@@ -21,6 +25,15 @@ struct Opus {
     decode: Decode,
     destroy: Destroy,
     ctl: Reset,
+    _library: Library,
+}
+
+/// Single-worker 48 kHz stereo Opus encoder for five-millisecond blocks.
+#[cfg(target_os = "macos")]
+pub struct OpusEncoder {
+    state: NonNull<c_void>,
+    encode: Encode,
+    destroy: Destroy,
     _library: Library,
 }
 
@@ -35,24 +48,33 @@ fn bundled_opus(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+fn open_opus_library() -> Result<Library, String> {
+    #[cfg(target_arch = "aarch64")]
+    const PATH: &str = "/opt/homebrew/opt/opus/lib/libopus.0.dylib";
+    #[cfg(not(target_arch = "aarch64"))]
+    const PATH: &str = "/usr/local/opt/opus/lib/libopus.0.dylib";
+    let bundled = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(bundled_opus);
+    // SAFETY: Prefer the signed bundle's ABI-v0 library. Development
+    // builds may use Homebrew. Callers keep the handle alive until after
+    // their Opus state is destroyed.
+    unsafe {
+        bundled
+            .and_then(|path| Library::new(path).ok())
+            .map_or_else(|| Library::new(PATH), Ok)
+            .map_err(|e| format!("Opus unavailable: {e}"))
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl Opus {
     fn open() -> Result<Self, String> {
-        #[cfg(target_arch = "aarch64")]
-        const PATH: &str = "/opt/homebrew/opt/opus/lib/libopus.0.dylib";
-        #[cfg(not(target_arch = "aarch64"))]
-        const PATH: &str = "/usr/local/opt/opus/lib/libopus.0.dylib";
-        let bundled = std::env::current_exe()
-            .ok()
-            .as_deref()
-            .and_then(bundled_opus);
-        // SAFETY: Prefer the signed bundle's ABI-v0 library. Development
-        // builds may use Homebrew. Signatures match opus.h, and the handle
-        // stays alive until after the decoder is destroyed.
+        let library = open_opus_library()?;
+        // SAFETY: Signatures match opus.h, and the handle stays alive until
+        // after the decoder is destroyed.
         unsafe {
-            let library = bundled
-                .and_then(|path| Library::new(path).ok())
-                .map_or_else(|| Library::new(PATH), Ok)
-                .map_err(|e| format!("Opus unavailable: {e}"))?;
             let create = *library
                 .get::<Create>(b"opus_decoder_create")
                 .map_err(|e| e.to_string())?;
@@ -117,6 +139,86 @@ impl Opus {
 impl Drop for Opus {
     fn drop(&mut self) {
         // SAFETY: The worker is the sole owner of this decoder.
+        unsafe { (self.destroy)(self.state.as_ptr()) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl OpusEncoder {
+    /// Open a 48 kHz stereo restricted-low-delay Opus encoder at 128 kbps.
+    pub fn stereo() -> Result<Self, String> {
+        const OPUS_APPLICATION_RESTRICTED_LOWDELAY: i32 = 2051;
+        const OPUS_SET_BITRATE_REQUEST: i32 = 4002;
+        let library = open_opus_library()?;
+        // SAFETY: Signatures match opus.h. The library stays alive until after
+        // the encoder state is destroyed in Drop.
+        let (create, ctl, encode, destroy) = unsafe {
+            let create = *library
+                .get::<EncoderCreate>(b"opus_encoder_create")
+                .map_err(|e| e.to_string())?;
+            let ctl = *library
+                .get::<Reset>(b"opus_encoder_ctl")
+                .map_err(|e| e.to_string())?;
+            let encode = *library
+                .get::<Encode>(b"opus_encode")
+                .map_err(|e| e.to_string())?;
+            let destroy = *library
+                .get::<Destroy>(b"opus_encoder_destroy")
+                .map_err(|e| e.to_string())?;
+            (create, ctl, encode, destroy)
+        };
+        let mut error = 0;
+        // SAFETY: Supported 48 kHz stereo low-delay configuration and valid error output.
+        let state = unsafe { create(48_000, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &mut error) };
+        let encoder = Self {
+            state: NonNull::new(state)
+                .ok_or_else(|| format!("Opus encoder creation failed: {error}"))?,
+            encode,
+            destroy,
+            _library: library,
+        };
+        // SAFETY: Live exclusive encoder and i32 bitrate required by OPUS_SET_BITRATE_REQUEST.
+        if unsafe {
+            ctl(
+                encoder.state.as_ptr(),
+                OPUS_SET_BITRATE_REQUEST,
+                128_000_i32,
+            )
+        } != 0
+        {
+            return Err("Opus bitrate unsupported".into());
+        }
+        Ok(encoder)
+    }
+
+    /// Encode one 5 ms interleaved stereo PCM block into `out`.
+    pub fn encode(
+        &mut self,
+        pcm: &[i16; SAMPLES],
+        out: &mut [u8; SAMPLES * 2],
+    ) -> Result<usize, String> {
+        // SAFETY: Exclusive live encoder, two samples per frame, output length matches
+        // the fixed packet buffer capacity, and neither pointer escapes this call.
+        let n = unsafe {
+            (self.encode)(
+                self.state.as_ptr(),
+                pcm.as_ptr(),
+                FRAMES as i32,
+                out.as_mut_ptr(),
+                out.len() as i32,
+            )
+        };
+        if n <= 0 || n as usize > out.len() {
+            return Err(format!("Opus encode error {n}"));
+        }
+        Ok(n as usize)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for OpusEncoder {
+    fn drop(&mut self) {
+        // SAFETY: The worker is the sole owner of this encoder.
         unsafe { (self.destroy)(self.state.as_ptr()) }
     }
 }

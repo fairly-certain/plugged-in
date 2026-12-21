@@ -1,8 +1,11 @@
 //! macOS hardware media backends (`VideoToolbox`, `CoreVideo`, `IOSurface`, `CGVirtualDisplay`, `ScreenCaptureKit`).
 
+pub mod audio_capture;
 pub mod capture;
 pub mod codec;
 pub mod ffi;
+
+pub use audio_capture::MacAudioCapturer;
 
 pub use crate::apple::{
     AppleAvcDecoder, AppleHevcDecoder, ApplePixelBuffer, MacAvcDecoder, MacHevcDecoder,

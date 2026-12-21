@@ -123,6 +123,22 @@ impl BlockAssembler {
         out
     }
 
+    /// Discard buffered partial PCM if its earliest sample is already at least `max_age`
+    /// old at processing time `now`. Prevents a delayed consumer from merging expired
+    /// partial audio into a freshly captured chunk whose capture timestamp precedes `now`.
+    pub fn drop_stale_partial(&mut self, now: Instant, max_age: Duration) -> bool {
+        if self.filled > 0
+            && self
+                .partial_started_at
+                .is_some_and(|started| now.saturating_duration_since(started) >= max_age)
+        {
+            self.filled = 0;
+            self.partial_started_at = None;
+            return true;
+        }
+        false
+    }
+
     pub fn push(
         &mut self,
         mut bytes: &[u8],
@@ -524,5 +540,33 @@ mod tests {
         let ready = assembler.push(&tail, later + Duration::from_millis(2));
         assert_eq!(ready.len(), 1);
         assert!(ready[0].2.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn delayed_consumer_drops_expired_partial_before_merging_fresh_chunk() {
+        let t0 = Instant::now();
+        let mut assembler = BlockAssembler::new(t0);
+        // 1024-frame callback at t0 = 4 complete 240-frame blocks + 64 partial frames (0x11).
+        let first = vec![0x11u8; 1024 * 4];
+        let ready1 = assembler.push(&first, t0);
+        assert_eq!(ready1.len(), 4);
+        assert_eq!(assembler.filled, 64 * 4);
+
+        // Next callback captured at t0 + 21 ms (within 25 ms of t0) but processed at t0 + 40 ms
+        // (so the 64 partial frames from t0 are now 40 ms >= 35 ms old).
+        let captured2 = t0 + Duration::from_millis(21);
+        let processed2 = t0 + Duration::from_millis(40);
+        assert!(assembler.drop_stale_partial(processed2, Duration::from_millis(35)));
+        assert_eq!(assembler.filled, 0);
+
+        let second = vec![0x22u8; 1024 * 4];
+        let ready2 = assembler.push(&second, captured2);
+        assert_eq!(ready2.len(), 4);
+        for (_, _, block) in ready2 {
+            assert!(
+                block.iter().all(|&b| b == 0x22),
+                "expired partial bytes from t0 must not leak into blocks from captured2"
+            );
+        }
     }
 }

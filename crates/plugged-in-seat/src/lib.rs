@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "macos")]
+mod mac_sound;
 #[cfg(target_os = "linux")]
 mod sound;
 
@@ -4205,6 +4207,8 @@ impl SeatService {
         let sound_peer = peer_daemon_id
             .clone()
             .filter(|_| sound::eligible(from_daemon, &offer.source_mode, source_mode));
+        #[cfg(target_os = "macos")]
+        let mac_sound_binding = offer.session_binding_token.clone();
         #[cfg(target_os = "linux")]
         let (sound_binding, sound_session, sound_auth) = (
             offer.session_binding_token.clone(),
@@ -4513,7 +4517,9 @@ impl SeatService {
                     sound_peer.as_deref(),
                 )
                 .await;
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "macos")]
+                let res = mac_sound::run(config, prestarted_capture, &mac_sound_binding).await;
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let res = plugged_in_session::run_pinned_host_streamer_prestarted(
                     config,
                     prestarted_capture,
