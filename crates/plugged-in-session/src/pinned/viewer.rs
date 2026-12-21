@@ -2628,6 +2628,42 @@ impl DecodeQueue {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn drain_reassembler_drops(
+    reassembler: &mut FrameReassembler,
+    decode_queue: &DecodeQueue,
+    host: &dyn ScreenShareHost,
+    telemetry: &TelemetryHub,
+    flight_prod: &mut telemetry::FlightRecorderProducer,
+) {
+    for drop_rec in reassembler.drain_drops() {
+        let (stage, detail) = match drop_rec.reason {
+            ReassemblerDropReason::IncompleteEvicted => (
+                "wire_reasm_incomplete",
+                "incomplete frame evicted by reassembler",
+            ),
+            ReassemblerDropReason::WholeFrameLost => (
+                "wire_whole_frame_lost",
+                "all slices of intervening frame lost on wire",
+            ),
+            ReassemblerDropReason::SuppressedAwaitingKeyframe => (
+                "viewer_keyframe_wait_suppressed",
+                "dependent P-frame suppressed while awaiting recovery IDR",
+            ),
+        };
+        host.on_drop_event(stage, 0, Some(drop_rec.frame_id), detail);
+        telemetry.record_drop(
+            Some(&mut *flight_prod),
+            telemetry::TraceRole::Viewer,
+            stage,
+            0,
+            Some(drop_rec.frame_id),
+            detail,
+        );
+        decode_queue.push_control(DecodeControlMsg::DropPendingMeta(drop_rec.frame_id));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn submit_ready_frames_to_decode_queue(
     ready_frames: Vec<EncodedFrame>,
     decode_queue: &DecodeQueue,
@@ -2639,6 +2675,7 @@ fn submit_ready_frames_to_decode_queue(
     last_probe_rx_us: &mut u64,
 ) {
     let mut batch_decode_failed = BatchDecodeGuard::default();
+    let mut unresolved_overflow = false;
     for encoded in ready_frames {
         if !batch_decode_failed.admit(encoded.is_keyframe) {
             let detail =
@@ -2673,6 +2710,7 @@ fn submit_ready_frames_to_decode_queue(
             encoded.source_pts_us,
             encoded.last_injected_input_seq,
         );
+        let is_keyframe = encoded.is_keyframe;
         let admission = decode_queue.push_frame(DecodeFrameJob { encoded, reasm_us });
         // D-009: a queue overflow is bounded recovery (chain discarded, IDR
         // requested), not a decoder failure. Use the existing recovery stage:
@@ -2680,13 +2718,16 @@ fn submit_ready_frames_to_decode_queue(
         // banner, and a new stage name would be mis-mapped by
         // `TelemetryHub::record_drop` and the bench `DropStage` schema.
         let (stage, detail) = if admission.overflow {
-            reassembler.mark_decode_error();
             batch_decode_failed.mark_failed();
+            unresolved_overflow = true;
             (
                 "viewer_keyframe_wait_suppressed",
                 "decode queue overflow, dependent chain discarded pending recovery IDR",
             )
         } else {
+            if is_keyframe {
+                unresolved_overflow = false;
+            }
             (
                 "viewer_keyframe_wait_suppressed",
                 "queued frame superseded by IDR",
@@ -2703,6 +2744,9 @@ fn submit_ready_frames_to_decode_queue(
                 detail,
             );
         }
+    }
+    if unresolved_overflow {
+        reassembler.mark_decode_error();
     }
 }
 
@@ -3649,8 +3693,10 @@ async fn run_pinned_viewer(
     let _ = control_tx.send(control.clone());
     // Still required for legacy hosts and clock sync. Send before callbacks.
     send_clkp_probe(&control);
-    // Announce strided FEC (`FLAG_FEC_STRIDED`) capability; legacy hosts ignore unknown 4-byte datagrams.
+    // Announce strided FEC (`FLAG_FEC_STRIDED`) and `VO` audio lane capabilities; legacy hosts
+    // ignore unknown 4-byte datagrams.
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
+    let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
 
     let describe = |carrier, path, label_addr: SocketAddr| match (carrier, path) {
         (plugged_in_protocol::CarrierTier::IrohRelay { .. }, _) => (
@@ -3764,11 +3810,20 @@ async fn run_pinned_viewer(
     let mut hud_ticks: u64 = 0;
     if (media.as_quinn().is_none()
         || control.as_quinn().is_none()
-        || media.network_path().is_relayed())
+        || media.network_path().is_relayed()
+        || control.network_path().is_relayed())
         && let Some(mut unavailable) = audio.take()
     {
         unavailable.finish(crate::audio::SoundState::Unavailable);
     }
+    let mut host_supports_audio_vo = false;
+    let mut auvo_audio_on_vo = false;
+    let mut auvo_retry_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    auvo_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut auvo_retries: u8 = 0;
     let mut renew = crate::audio::AudioPlayback::timer();
 
     let recovery = cfg.recovery.as_ref().filter(|c| c.enabled);
@@ -3958,11 +4013,15 @@ async fn run_pinned_viewer(
             );
             if (media.as_quinn().is_none()
                 || control.as_quinn().is_none()
-                || media.network_path().is_relayed())
+                || media.network_path().is_relayed()
+                || control.network_path().is_relayed())
                 && let Some(mut unavailable) = audio.take()
             {
                 unavailable.finish(crate::audio::SoundState::Unavailable);
             }
+            host_supports_audio_vo = false;
+            auvo_audio_on_vo = false;
+            auvo_retries = 0;
             if replacement_peers.is_none() {
                 cfg.transport.close();
             }
@@ -3997,6 +4056,7 @@ async fn run_pinned_viewer(
             last_hud = Instant::now();
             let _ = control.send_raw_datagram(Bytes::copy_from_slice(&crate::MAGIC_RDY0));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
+            let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
             send_clkp_probe(&control);
             status.phase = RecoveryPhase::AwaitingFirstFrame;
             status.pair_generation = pair_generation;
@@ -4228,6 +4288,17 @@ async fn run_pinned_viewer(
                 send_clkp_probe(&control);
                 let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
             }
+            _ = auvo_retry_tick.tick(), if audio.is_some()
+                && !host_supports_audio_vo
+                && !auvo_audio_on_vo
+                && auvo_retries < 10
+                && blackout.is_none()
+                && !control.network_path().is_relayed()
+                && !media.network_path().is_relayed() =>
+            {
+                auvo_retries = auvo_retries.saturating_add(1);
+                let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+            }
             _ = ack_tick.tick() => {
                 if decode_stats.decode_error_flag.swap(false, Ordering::AcqRel) {
                     reassembler.mark_decode_error();
@@ -4335,6 +4406,11 @@ async fn run_pinned_viewer(
                     control.carrier_tier(),
                     &control.network_path(),
                 );
+                if (media.network_path().is_relayed() || control.network_path().is_relayed())
+                    && let Some(mut unavailable) = audio.take()
+                {
+                    unavailable.finish(crate::audio::SoundState::Unavailable);
+                }
                 if let Some(config) = recovery
                     && blackout.is_none()
                     && !lost
@@ -4399,11 +4475,15 @@ async fn run_pinned_viewer(
                         media = pair.media;
                         if (media.as_quinn().is_none()
                             || control.as_quinn().is_none()
-                            || media.network_path().is_relayed())
+                            || media.network_path().is_relayed()
+                            || control.network_path().is_relayed())
                             && let Some(mut unavailable) = audio.take()
                         {
                             unavailable.finish(crate::audio::SoundState::Unavailable);
                         }
+                        host_supports_audio_vo = false;
+                        auvo_audio_on_vo = false;
+                        auvo_retries = 0;
                         replacement_peers = Some((pair.control_peer, pair.media_peer));
                         relay_clamp.observe_legs(
                             media.carrier_tier(),
@@ -4430,6 +4510,7 @@ async fn run_pinned_viewer(
                         direct_input.publish_legs(control.clone(), media.clone());
                         let _ = control.send_raw_datagram(Bytes::copy_from_slice(&crate::MAGIC_RDY0));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
+                        let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
                         send_clkp_probe(&control);
                         status.phase = RecoveryPhase::Recovered;
                         status.pair_generation = pair_generation;
@@ -4497,6 +4578,24 @@ async fn run_pinned_viewer(
                 let Ok(dgram) = res else { lost = true; continue };
                 if absorb_post_bind_datagram(&control, &dgram, BindLegRole::Control) {
                     continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_AUVO {
+                    host_supports_audio_vo = true;
+                    continue;
+                }
+                if let Some(a) = &mut audio {
+                    if control.network_path().is_relayed() || media.network_path().is_relayed() {
+                        let consumed = a.is_audio_datagram(&dgram);
+                        a.finish(crate::audio::SoundState::Unavailable);
+                        audio = None;
+                        if consumed {
+                            continue;
+                        }
+                    } else if a.receive(&dgram, Instant::now()) {
+                        auvo_audio_on_vo = true;
+                        host_supports_audio_vo = true;
+                        continue;
+                    }
                 }
                 if dgram.len() >= 20 && dgram[0..4] == MAGIC_CLKR {
                     startup_clkr_seen = true;
@@ -4568,7 +4667,13 @@ async fn run_pinned_viewer(
                 }
             }
             _ = renew.tick(), if audio.is_some() => {
-                if let Some(a) = &mut audio { a.tick(&media, Instant::now()); }
+                if let Some(a) = &mut audio {
+                    if host_supports_audio_vo {
+                        a.tick_paired(&control, &media, Instant::now());
+                    } else {
+                        a.tick_paired(&media, &control, Instant::now());
+                    }
+                }
             }
             () = async {
                 match grace_wait {
@@ -4581,54 +4686,88 @@ async fn run_pinned_viewer(
                 }
             }
             // One media reader routes negotiated sound before video reassembly.
+            // Batch-drain up to 31 additional immediately-ready datagrams (cancel-safe non-blocking
+            // poll on Quinn/Iroh/SimSession) to amortise select!/tokio wakeups during IDR bursts.
             res = async {
                 match early.media.pop_front() {
                     Some(d) => Ok(d),
                     None => media.recv_raw_datagram().await,
                 }
             } => {
-                let Ok(dgram) = res else { lost = true; continue };
-                if absorb_post_bind_datagram(&media, &dgram, BindLegRole::Media) {
-                    continue;
-                }
-                win_bytes += dgram.len() as u64;
-                if let Some(a) = &mut audio && a.receive(&dgram, Instant::now()) {
-                    continue;
-                }
-                if let Ok(Some(encoded)) = reassembler.push_datagram_bytes(dgram) {
-                    ready_frames.push(encoded);
-                    while let Ok(Some(next_ef)) = reassembler.poll_ready() {
-                        ready_frames.push(next_ef);
+                let Ok(first_dgram) = res else { lost = true; continue };
+                let mut next_dgram = Some(first_dgram);
+                for _ in 0..32usize {
+                    let dgram = match next_dgram.take() {
+                        Some(d) => d,
+                        None => {
+                            let polled = match early.media.pop_front() {
+                                Some(d) => Ok(d),
+                                None => match try_recv_raw_datagram_now(&media) {
+                                    Some(res) => res,
+                                    None => break,
+                                },
+                            };
+                            match polled {
+                                Ok(d) => d,
+                                Err(_) => {
+                                    lost = true;
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    if absorb_post_bind_datagram(&media, &dgram, BindLegRole::Media) {
+                        continue;
+                    }
+                    win_bytes += dgram.len() as u64;
+                    if let Some(a) = &mut audio {
+                        if control.network_path().is_relayed() || media.network_path().is_relayed()
+                        {
+                            let consumed = a.is_audio_datagram(&dgram);
+                            a.finish(crate::audio::SoundState::Unavailable);
+                            audio = None;
+                            if consumed {
+                                continue;
+                            }
+                        } else if a.receive(&dgram, Instant::now()) {
+                            continue;
+                        }
+                    }
+                    if let Ok(Some(encoded)) = reassembler.push_datagram_bytes(dgram) {
+                        // Submit completed frames immediately so decode-queue overflow sets
+                        // `needs_keyframe` before the next frame in the burst is reassembled.
+                        let mut frame_batch = vec![encoded];
+                        while let Ok(Some(next_ef)) = reassembler.poll_ready() {
+                            frame_batch.push(next_ef);
+                        }
+                        drain_reassembler_drops(
+                            &mut reassembler,
+                            decode_queue.as_ref(),
+                            host.as_ref(),
+                            telemetry.as_ref(),
+                            &mut flight_prod,
+                        );
+                        submit_ready_frames_to_decode_queue(
+                            frame_batch,
+                            decode_queue.as_ref(),
+                            &mut reassembler,
+                            host.as_ref(),
+                            telemetry.as_ref(),
+                            &mut flight_prod,
+                            &mut last_probe_ts_us,
+                            &mut last_probe_rx_us,
+                        );
                     }
                 }
             }
         }
-        for drop_rec in reassembler.drain_drops() {
-            let (stage, detail) = match drop_rec.reason {
-                ReassemblerDropReason::IncompleteEvicted => (
-                    "wire_reasm_incomplete",
-                    "incomplete frame evicted by reassembler",
-                ),
-                ReassemblerDropReason::WholeFrameLost => (
-                    "wire_whole_frame_lost",
-                    "all slices of intervening frame lost on wire",
-                ),
-                ReassemblerDropReason::SuppressedAwaitingKeyframe => (
-                    "viewer_keyframe_wait_suppressed",
-                    "dependent P-frame suppressed while awaiting recovery IDR",
-                ),
-            };
-            host.on_drop_event(stage, 0, Some(drop_rec.frame_id), detail);
-            telemetry.record_drop(
-                Some(&mut flight_prod),
-                telemetry::TraceRole::Viewer,
-                stage,
-                0,
-                Some(drop_rec.frame_id),
-                detail,
-            );
-            decode_queue.push_control(DecodeControlMsg::DropPendingMeta(drop_rec.frame_id));
-        }
+        drain_reassembler_drops(
+            &mut reassembler,
+            decode_queue.as_ref(),
+            host.as_ref(),
+            telemetry.as_ref(),
+            &mut flight_prod,
+        );
         submit_ready_frames_to_decode_queue(
             ready_frames,
             decode_queue.as_ref(),
@@ -4774,6 +4913,20 @@ async fn run_pinned_viewer(
     // Steps 3 + 4: release the display-sleep assertion, then acknowledge sleep strictly last.
     sleep_listener.finish(display_assertion, sleep_ack);
     host.on_peer_disconnected(local_addr);
+}
+
+/// Non-blocking single poll of `session.recv_raw_datagram()`.
+/// Safe because `quinn::ReadDatagram`, `noq::ReadDatagram`, `IrohSession::recv_raw_datagram`,
+/// and `SimSession::recv_raw_datagram` are all cancel-safe and check buffered datagrams first.
+fn try_recv_raw_datagram_now(
+    session: &impl TransportSession,
+) -> Option<Result<Bytes, TransportError>> {
+    let mut fut = std::pin::pin!(session.recv_raw_datagram());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(res) => Some(res),
+        std::task::Poll::Pending => None,
+    }
 }
 
 #[cfg(test)]
@@ -5099,19 +5252,43 @@ mod tests {
             &mut last_probe_rx_us,
         );
 
-        assert!(reassembler.needs_keyframe());
+        assert!(
+            !reassembler.needs_keyframe(),
+            "recovery IDR I(3) must leave reassembler ready without requesting another IDR"
+        );
+        {
+            let state = queue.state.lock().unwrap();
+            let queued_ids: Vec<u32> = state.frames.iter().map(|j| j.encoded.frame_id).collect();
+            assert_eq!(
+                queued_ids,
+                vec![3],
+                "P(2) must be suppressed after P(1) overflow while independent I(3) is queued"
+            );
+            assert!(state.frames[0].encoded.is_keyframe);
+            let removed = pending_removals(&state);
+            assert!(removed.contains(&1));
+            assert!(removed.contains(&2));
+            assert!(!removed.contains(&3));
+        }
+
+        // Subsequent dependent P(4) after the recovery IDR must survive and not be suppressed.
+        submit_ready_frames_to_decode_queue(
+            vec![decode_job(4, false).encoded],
+            &queue,
+            &mut reassembler,
+            &host,
+            &telemetry,
+            &mut flight_prod,
+            &mut last_probe_ts_us,
+            &mut last_probe_rx_us,
+        );
         let state = queue.state.lock().unwrap();
         let queued_ids: Vec<u32> = state.frames.iter().map(|j| j.encoded.frame_id).collect();
         assert_eq!(
             queued_ids,
-            vec![3],
-            "P(2) must be suppressed after P(1) overflow while independent I(3) is queued"
+            vec![3, 4],
+            "dependent P(4) after recovery IDR I(3) must survive"
         );
-        assert!(state.frames[0].encoded.is_keyframe);
-        let removed = pending_removals(&state);
-        assert!(removed.contains(&1));
-        assert!(removed.contains(&2));
-        assert!(!removed.contains(&3));
 
         let drops = host.drops.lock().unwrap();
         assert!(
@@ -5119,6 +5296,10 @@ mod tests {
                 .iter()
                 .any(|&(stage, fid)| stage == "viewer_keyframe_wait_suppressed" && fid == Some(2)),
             "suppressed P(2) must emit viewer_keyframe_wait_suppressed drop event"
+        );
+        assert!(
+            !drops.iter().any(|&(_, fid)| fid == Some(4)),
+            "P(4) after recovery IDR must not be suppressed"
         );
     }
 

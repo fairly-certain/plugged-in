@@ -354,6 +354,10 @@ impl GenerationFencedAbrGate {
         &self.abr
     }
 
+    pub fn has_manual_keyframe_pending(&self) -> bool {
+        self.manual_keyframe_pending
+    }
+
     pub fn set_quic_congestion_events(&mut self, ce: u64) {
         self.abr.set_quic_congestion_events(ce);
     }

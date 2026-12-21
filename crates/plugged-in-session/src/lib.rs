@@ -182,6 +182,11 @@ pub(crate) const MAGIC_EXTM: [u8; 4] = *b"EXTM";
 /// opt into `FLAG_FEC_STRIDED` (modulo-stride XOR FEC). Legacy viewers never send `SFEC` and
 /// continue receiving legacy contiguous/interleaved FEC without breakage.
 pub const MAGIC_SFEC: [u8; 4] = *b"SFEC";
+/// 4-byte capability datagram exchanged by modern viewers and hosts on `VO` (`control_session`)
+/// to opt into carrying audio renewals (`PAQ1`) and audio packets/hints (`PAX1`/`PAW1`/`PAE1`/Opus)
+/// over the `VO` (`InteractiveVoice` / `AC_VO`) lane instead of `VI`. Legacy peers never send
+/// `AUVO` and continue using `VI` seamlessly.
+pub const MAGIC_AUVO: [u8; 4] = *b"AUVO";
 /// Authorized stress directive datagram (`VO`, viewer -> host): `STRS` + JSON
 /// [`plugged_in_protocol::StressDirective`]. Applied only with the host-side
 /// `diagnostics_stress` / owner permission.

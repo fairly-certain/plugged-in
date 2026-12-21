@@ -298,13 +298,18 @@ const SILENCE_PERIOD: Duration = Duration::from_micros(PERIOD_US);
 /// 10.67 ms or 1024-frame 21.33 ms callbacks) without skipping indices; only
 /// realign `index` once sustained sub-20 ms gaps accumulate >= 30 ms of deficit.
 const DRIFT_REALIGN_BLOCKS: u64 = 6;
+/// Reject partial blocks held longer than 25 ms (above 1024-frame 21.33 ms PipeWire
+/// cadence, below `MAX_AGE = 35 ms` and `SILENCE_START = 50 ms`) so stale bytes
+/// cannot be stamped fresh on completion.
+const MAX_PARTIAL_AGE: Duration = Duration::from_millis(25);
 
 /// Stateful PCM block assembler and silence-cadence tracker shared between the
 /// live PipeWire reader loop and deterministic unit tests.
 struct BlockAssembler {
     buf: [u8; SAMPLES * 2],
     filled: usize,
-    first: Instant,
+    partial_started_at: Option<Instant>,
+    last_emitted_at: Option<Instant>,
     index: u64,
     stream_origin: Option<Instant>,
     last_real_audio: Instant,
@@ -318,7 +323,8 @@ impl BlockAssembler {
         Self {
             buf: [0; SAMPLES * 2],
             filled: 0,
-            first: now,
+            partial_started_at: None,
+            last_emitted_at: None,
             index: 0,
             stream_origin: None,
             last_real_audio: now,
@@ -334,6 +340,7 @@ impl BlockAssembler {
         }
         let entering_silence = self.next_silence.is_none();
         self.filled = 0;
+        self.partial_started_at = None;
         let blocks = silence_blocks_due(now, &mut self.next_silence, SILENCE_PERIOD);
         if blocks == 0 {
             return Vec::new();
@@ -347,6 +354,7 @@ impl BlockAssembler {
         if self.index > prev_index {
             self.drift_realigns = self.drift_realigns.saturating_add(1);
         }
+        self.last_emitted_at = Some(self.last_emitted_at.map_or(now, |last| last.max(now)));
         let mut out = Vec::with_capacity(blocks);
         for _ in 0..blocks {
             out.push(self.index);
@@ -364,7 +372,17 @@ impl BlockAssembler {
             }
             if self.filled > 0 {
                 self.filled = 0;
+                self.partial_started_at = None;
             }
+        } else if self.filled > 0
+            && self
+                .partial_started_at
+                .is_some_and(|started| now.saturating_duration_since(started) >= MAX_PARTIAL_AGE)
+        {
+            // Drop stale partial samples before completion so 35-49 ms old bytes
+            // are never stamped fresh at completion time.
+            self.filled = 0;
+            self.partial_started_at = None;
         }
         self.last_real_audio = now;
         self.next_silence = None;
@@ -372,15 +390,26 @@ impl BlockAssembler {
         let mut ready = Vec::new();
         while !bytes.is_empty() {
             if self.filled == 0 {
-                self.first = now;
+                self.partial_started_at = Some(now);
             }
             let take = bytes.len().min(self.buf.len() - self.filled);
             self.buf[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
             self.filled += take;
             bytes = &bytes[take..];
             if self.filled == self.buf.len() {
-                let origin = *self.stream_origin.get_or_insert(self.first);
-                let elapsed = elapsed_blocks(origin, self.first);
+                // Stamp relative to callback completion (`now` minus remaining buffered audio
+                // capped at one block period) and clamp monotonically against `last_emitted_at`
+                // so consecutive short socket reads can never regress timestamps.
+                let raw_captured = now
+                    .checked_sub(bytes_duration(bytes.len()).min(SILENCE_PERIOD))
+                    .unwrap_or(now);
+                let captured = match self.last_emitted_at {
+                    Some(last) => raw_captured.max(last),
+                    None => raw_captured,
+                };
+                self.last_emitted_at = Some(captured);
+                let origin = *self.stream_origin.get_or_insert(captured);
+                let elapsed = elapsed_blocks(origin, captured);
                 if elapsed.saturating_sub(self.index) >= DRIFT_REALIGN_BLOCKS {
                     self.index = elapsed;
                     self.drift_realigns = self.drift_realigns.saturating_add(1);
@@ -388,11 +417,17 @@ impl BlockAssembler {
                 let index = self.index;
                 self.index += 1;
                 self.filled = 0;
-                ready.push((index, self.first, self.buf));
+                self.partial_started_at = None;
+                ready.push((index, captured, self.buf));
             }
         }
         ready
     }
+}
+
+fn bytes_duration(bytes: usize) -> Duration {
+    let nanos = (bytes as u128 * u128::from(PERIOD_US) * 1_000) / (SAMPLES * 2) as u128;
+    Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
 }
 
 fn elapsed_blocks(origin: Instant, now: Instant) -> u64 {
@@ -680,6 +715,98 @@ mod tests {
         let ready = mid.push(&post, after_gap);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].1, after_gap);
+        assert!(ready[0].2.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn carryover_from_512_and_1024_frame_callbacks_stays_fresh_under_10ms() {
+        use crate::audio::AudioSource;
+        use std::num::NonZeroU64;
+
+        let track = Track {
+            codec: Codec::Opus,
+            generation: NonZeroU64::MIN,
+        };
+        let (source, grant) = AudioSource::grant(track);
+        let mut paq1 = [0u8; 13];
+        paq1[..4].copy_from_slice(b"PAQ1");
+        paq1[4] = 1;
+        paq1[5..].copy_from_slice(&track.generation.get().to_le_bytes());
+        grant.reader()(&paq1);
+
+        for (frames, period_us) in [(512usize, 10_667u64), (1024usize, 21_333u64)] {
+            let mut assembler = BlockAssembler::new(Instant::now());
+            let mut total_blocks = 0usize;
+            for cb in 0..20u64 {
+                let cb_now = Instant::now();
+                let chunk = vec![cb as u8; frames * 4];
+                let blocks = assembler.push(&chunk, cb_now);
+                for (idx, captured, _block) in blocks {
+                    let age = cb_now.saturating_duration_since(captured);
+                    assert!(
+                        age < Duration::from_millis(10),
+                        "{frames}-frame cb {cb} block {idx} had stale capture age {age:?} (period {period_us} us)"
+                    );
+                    let pkt = track.packet(idx, &[1]).unwrap();
+                    assert!(
+                        source.submit(pkt, captured),
+                        "{frames}-frame cb {cb} block {idx} rejected/expired"
+                    );
+                    total_blocks += 1;
+                }
+            }
+            assert!(total_blocks > 0);
+        }
+        assert_eq!(source.stats().expired, 0);
+        assert_eq!(source.stats().rejected, 0);
+    }
+
+    #[test]
+    fn consecutive_short_reads_keep_timestamps_monotonic() {
+        let t0 = Instant::now();
+        let mut assembler = BlockAssembler::new(t0);
+        let one_block = [0x11u8; SAMPLES * 2]; // 960 bytes
+        let two_blocks = [0x22u8; SAMPLES * 4]; // 1920 bytes
+
+        let first = assembler.push(&one_block, t0);
+        assert_eq!(first.len(), 1);
+        let mut prev_ts = first[0].1;
+
+        // 1 ms later, a 1920-byte read completes two blocks. Without clamping,
+        // subtracting one 5 ms period for the remaining 960 bytes regresses
+        // the first block's timestamp to t0 - 4 ms (< prev_ts).
+        let second = assembler.push(&two_blocks, t0 + Duration::from_millis(1));
+        assert_eq!(second.len(), 2);
+        for (idx, ts, _) in second {
+            assert!(
+                ts >= prev_ts,
+                "block {idx} timestamp regressed: {ts:?} < {prev_ts:?}"
+            );
+            prev_ts = ts;
+        }
+    }
+
+    #[test]
+    fn partial_block_held_35_to_49ms_is_dropped_instead_of_stamped_fresh() {
+        let t0 = Instant::now();
+        let mut assembler = BlockAssembler::new(t0);
+
+        // First half (480 bytes) arrives at t0; remaining 480 bytes arrive 40 ms later
+        // (past MAX_PARTIAL_AGE = 25 ms and MAX_AGE = 35 ms, but below SILENCE_START = 50 ms).
+        let stale_half = [0xAAu8; SAMPLES];
+        let fresh_half = [0x55u8; SAMPLES];
+        assert!(assembler.push(&stale_half, t0).is_empty());
+
+        let later = t0 + Duration::from_millis(40);
+        assert!(
+            assembler.push(&fresh_half, later).is_empty(),
+            "stale partial block held 40 ms must be dropped rather than completed and stamped fresh"
+        );
+        // Completing with another 480 bytes immediately yields a fresh block made solely
+        // from the two post-drop halves (0x55), never containing stale 0xAA bytes.
+        let tail = [0x55u8; SAMPLES];
+        let ready = assembler.push(&tail, later + Duration::from_millis(2));
+        assert_eq!(ready.len(), 1);
         assert!(ready[0].2.iter().all(|&b| b == 0x55));
     }
 }

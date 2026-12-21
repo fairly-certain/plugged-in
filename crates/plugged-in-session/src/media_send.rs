@@ -60,6 +60,11 @@ const TX_PACING_QUANTUM: Duration = Duration::from_micros(TX_PACING_QUANTUM_US);
 /// Maximum frame slice count that bypasses WAN TX burst pacing (`<= 8` slices incur zero delay;
 /// live 120 Hz WAN telemetry proved `0/1,068` drops on `1..=8` slices vs burst losses on `9..=12`).
 const TX_PACING_BYPASS_SLICES: usize = 8;
+/// Small Direct LAN frames (`<= 20` slices, ~28 KiB) stay completely inline with zero pacing delay.
+const LAN_TX_PACING_BYPASS_SLICES: usize = 20;
+/// Light burst pacing ceiling for large Direct LAN frames (e.g. 50-150+ slice IDRs), capped
+/// tightly so interactive 60-120 fps latency is untouched while avoiding 0 us UDP floods.
+const LAN_TX_PACING_MAX_FRAME: Duration = Duration::from_micros(2_500);
 /// Minimum adaptive base slices per WAN TX burst before FEC matching and delay-cap clamping.
 const TX_PACING_MIN_BURST_SLICES: usize = 8;
 /// Maximum base slices per WAN TX burst at high fiber WAN rates (`>= 80 Mbps`) before large-frame
@@ -269,10 +274,19 @@ impl DeferredParityQueue {
         session: &S,
         now: tokio::time::Instant,
     ) -> DeferredFlushReport {
+        self.flush_due_with_audio(session, now, None).await
+    }
+
+    pub(crate) async fn flush_due_with_audio<S: TransportSession>(
+        &mut self,
+        session: &S,
+        now: tokio::time::Instant,
+        audio: Option<&crate::audio::AudioGrant>,
+    ) -> DeferredFlushReport {
         let Some(stage) = self.take_due_stage(now) else {
             return DeferredFlushReport::default();
         };
-        let stats = flush_deferred_parity(session, stage.slices).await;
+        let stats = flush_deferred_parity_with_audio(session, stage.slices, audio).await;
         if !stage.is_repeat {
             self.note_stage1_completed(tokio::time::Instant::now());
         }
@@ -289,10 +303,20 @@ impl DeferredParityQueue {
         session: &S,
         now: tokio::time::Instant,
     ) -> DeferredFlushReport {
+        self.flush_before_next_frame_with_audio(session, now, None)
+            .await
+    }
+
+    pub(crate) async fn flush_before_next_frame_with_audio<S: TransportSession>(
+        &mut self,
+        session: &S,
+        now: tokio::time::Instant,
+        audio: Option<&crate::audio::AudioGrant>,
+    ) -> DeferredFlushReport {
         let Some(stage) = self.take_before_next_frame_stage(now) else {
             return DeferredFlushReport::default();
         };
-        let stats = flush_deferred_parity(session, stage.slices).await;
+        let stats = flush_deferred_parity_with_audio(session, stage.slices, audio).await;
         DeferredFlushReport {
             slices_sent: stats.slices_sent,
             bytes_sent: stats.bytes_sent,
@@ -576,16 +600,19 @@ pub fn compute_slice_config(
     }
 }
 
-/// Compute `(burst_slices, max_total_delay)` for burst-FEC-matched sub-millisecond WAN TX pacing.
+/// Compute `(burst_slices, max_total_delay)` for burst-FEC-matched sub-millisecond TX pacing.
 ///
-/// Returns `None` on LAN (`max_dgram > TAILSCALE_SAFE_MAX_DGRAM`) or small frames
-/// (`total_slices <= TX_PACING_BYPASS_SLICES`) so LAN and small frames incur zero pacing delay.
+/// On Direct LAN (`max_dgram > TAILSCALE_SAFE_MAX_DGRAM`), small frames (`<= 20` slices, ~28 KiB)
+/// stay completely inline (`None`), while large frames (e.g. 50-150+ slice IDRs) get light burst
+/// pacing capped at `LAN_TX_PACING_MAX_FRAME` (`2.5 ms`) to prevent 0 us UDP buffer bursts and
+/// Wi-Fi A-MPDU saturation without adding interactive latency to P-frames.
 ///
-/// For larger WAN frames, selects the nominal delay cap strictly by `total_slices` for both
-/// P-frames and keyframes (`9..=12 -> 1.0 ms`, `13..=35 -> 2.0 ms`, `36..=64 -> 2.5 ms`,
-/// `65..=192 -> 4.0 ms`, `> 192 -> 10.0 ms`). When FEC is active (`fec_slices > 0`), clamps the
-/// adaptive burst size to `<= fec_slices` so losing an entire `500 us` micro-burst stays 100%
-/// strided-FEC recoverable.
+/// On WAN/Tailscale (`max_dgram <= TAILSCALE_SAFE_MAX_DGRAM`), frames `<= TX_PACING_BYPASS_SLICES`
+/// (`8`) incur zero delay. Larger WAN frames select the nominal delay cap strictly by
+/// `total_slices` for both P-frames and keyframes (`9..=12 -> 1.0 ms`, `13..=35 -> 2.0 ms`,
+/// `36..=64 -> 2.5 ms`, `65..=192 -> 4.0 ms`, `> 192 -> 10.0 ms`). When FEC is active
+/// (`fec_slices > 0`), clamps the adaptive burst size to `<= fec_slices` so losing an entire
+/// `500 us` micro-burst stays 100% strided-FEC recoverable.
 /// If `fec_slices` is smaller than the minimum burst required to stay within `max_total`
 /// (`cap_floor = ceil(total_slices / (max_gaps + 1))`, e.g. low-FEC 4G frames with 2 parity
 /// slices), `cap_floor` takes precedence so the frame never exceeds its pacing delay cap while
@@ -597,7 +624,23 @@ pub fn compute_tx_pacing_plan(
     fec_slices: usize,
     target_bitrate_kbps: Option<u32>,
 ) -> Option<(usize, Duration)> {
-    if max_dgram > TAILSCALE_SAFE_MAX_DGRAM || total_slices <= TX_PACING_BYPASS_SLICES {
+    if max_dgram > TAILSCALE_SAFE_MAX_DGRAM {
+        if total_slices <= LAN_TX_PACING_BYPASS_SLICES {
+            return None;
+        }
+        let max_gaps = usize::try_from(
+            LAN_TX_PACING_MAX_FRAME.as_micros() / TX_PACING_QUANTUM.as_micros().max(1),
+        )
+        .unwrap_or(5)
+        .max(1);
+        let cap_floor = total_slices.div_ceil(max_gaps + 1);
+        let burst_slices = TX_PACING_MAX_BURST_SLICES.max(cap_floor);
+        if total_slices <= burst_slices {
+            return None;
+        }
+        return Some((burst_slices, LAN_TX_PACING_MAX_FRAME));
+    }
+    if total_slices <= TX_PACING_BYPASS_SLICES {
         return None;
     }
     let max_total = if total_slices > 192 {
@@ -842,9 +885,7 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
         }
         if !checked_pacing {
             checked_pacing = true;
-            if max_dgram <= TAILSCALE_SAFE_MAX_DGRAM
-                && let Some(hdr) = VideoSliceHeader::decode(&slice)
-            {
+            if let Some(hdr) = VideoSliceHeader::decode(&slice) {
                 let fec_slices = usize::from(hdr.fec_slices);
                 let total_slices = usize::from(hdr.data_slices) + fec_slices;
                 pacing_plan = compute_tx_pacing_plan(
@@ -940,6 +981,14 @@ pub async fn flush_deferred_parity<S: TransportSession>(
     session: &S,
     slices: Vec<Bytes>,
 ) -> FlushStats {
+    flush_deferred_parity_with_audio(session, slices, None).await
+}
+
+pub(crate) async fn flush_deferred_parity_with_audio<S: TransportSession>(
+    session: &S,
+    slices: Vec<Bytes>,
+    audio: Option<&crate::audio::AudioGrant>,
+) -> FlushStats {
     let mut stats = FlushStats::default();
     if slices.is_empty() || session.is_closed() {
         return stats;
@@ -947,7 +996,7 @@ pub async fn flush_deferred_parity<S: TransportSession>(
     let deadline = Instant::now() + DEFERRED_PARITY_FLUSH_BUDGET;
     for slice in slices {
         let len = slice.len().min(u32::MAX as usize) as u32;
-        if wait_for_slice_space(session, slice.len(), deadline, None)
+        if wait_for_slice_space(session, slice.len(), deadline, audio)
             .await
             .is_err()
         {
@@ -1480,10 +1529,20 @@ mod tests {
             "20 KB IDR at 750 kbps should be ~437 ms, got {idr_20kb_750:?}"
         );
 
-        // Sub-millisecond burst-FEC-matched WAN TX pacing: zero delay on LAN
-        // (> TAILSCALE_SAFE_MAX_DGRAM) or small frames (<= 8 slices).
-        assert!(compute_tx_pacing_plan(1452, 40, 8, Some(10_000)).is_none());
-        assert!(compute_tx_pacing_plan(1200, 40, 8, Some(10_000)).is_none());
+        // Small Direct LAN frames (<= 20 slices) stay inline with zero pacing delay, while
+        // large Direct LAN frames (>= 21 slices) get bounded burst pacing (<= 2.5 ms).
+        assert!(compute_tx_pacing_plan(1452, 12, 0, Some(35_000)).is_none());
+        assert!(compute_tx_pacing_plan(1452, 20, 0, Some(35_000)).is_none());
+        assert!(compute_tx_pacing_plan(1200, 20, 4, Some(10_000)).is_none());
+        let (lan_burst_48, lan_cap_48) = compute_tx_pacing_plan(1452, 48, 0, Some(35_000))
+            .expect("large LAN 48-slice frame gets light burst pacing");
+        assert_eq!(lan_burst_48, 12);
+        assert_eq!(lan_cap_48, Duration::from_micros(2_500));
+        let (lan_burst_150, lan_cap_150) = compute_tx_pacing_plan(1452, 150, 0, Some(35_000))
+            .expect("large LAN 150-slice IDR gets bounded burst pacing");
+        assert_eq!(lan_burst_150, 25);
+        assert_eq!(lan_cap_150, Duration::from_micros(2_500));
+        assert!(150usize.div_ceil(lan_burst_150) - 1 <= 5);
         assert!(compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 6, 2, Some(10_000)).is_none());
         assert!(compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 8, 2, Some(10_000)).is_none());
         assert!(compute_tx_pacing_plan(TAILSCALE_SAFE_MAX_DGRAM, 8, 4, Some(100_000)).is_none());

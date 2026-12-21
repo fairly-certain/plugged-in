@@ -152,13 +152,19 @@ impl PinnedHostStats {
     /// transport failure cannot tear down the newly installed pair.
     pub fn request_pair_replacement(&self, generation: u64) {
         self.replacement_generation
-            .fetch_max(generation, Ordering::Release);
-        self.replacement_ready.notify_one();
+            .fetch_max(generation, Ordering::SeqCst);
+        self.replacement_ready.notify_waiters();
     }
 
     async fn replacement_requested(&self, active: u64) {
-        while self.replacement_generation.load(Ordering::Acquire) <= active {
-            self.replacement_ready.notified().await;
+        loop {
+            let notified = self.replacement_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.replacement_generation.load(Ordering::SeqCst) > active {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -1195,6 +1201,7 @@ struct TrackedHostWorker {
 struct HostWorkersGuard {
     stats: Arc<PinnedHostStats>,
     media_rx: Option<tokio::task::AbortHandle>,
+    audio_tx: Option<tokio::task::AbortHandle>,
     ctrl: Option<TrackedHostWorker>,
     cursor: Option<TrackedHostWorker>,
     bulk: Option<TrackedHostWorker>,
@@ -1206,6 +1213,7 @@ impl HostWorkersGuard {
         Self {
             stats,
             media_rx: None,
+            audio_tx: None,
             ctrl: None,
             cursor: None,
             bulk: None,
@@ -1247,6 +1255,9 @@ impl HostWorkersGuard {
 impl Drop for HostWorkersGuard {
     fn drop(&mut self) {
         if let Some(abort) = self.media_rx.take() {
+            abort.abort();
+        }
+        if let Some(abort) = self.audio_tx.take() {
             abort.abort();
         }
         Self::record_unresolved(&self.stats, &mut self.ctrl);
@@ -2314,14 +2325,120 @@ async fn run_streamer(
         let mut require_idr = pair_generation > 1;
         let mut disconnected = false;
         let mut superseded = false;
-        // Only direct native legs support the optional audio grant; drop it if a
-        // replacement pair is relayed or non-Quinn.
+        // Audio grants never survive pair replacement (including direct-to-direct)
+        // and require direct native legs on both control and media.
+        if pair_generation > 1
+            && let Some(grant) = audio.take()
+        {
+            grant.revoke();
+        }
         audio = audio.filter(|_| {
             media_session.as_quinn().is_some()
                 && control_session.as_quinn().is_some()
                 && !media_session.network_path().is_relayed()
+                && !control_session.network_path().is_relayed()
         });
-        let renew = audio.as_ref().map(AudioGrant::reader);
+        let both_direct: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let vo = control_session.clone();
+            let vi = media_session.clone();
+            Arc::new(move || {
+                !vo.is_closed()
+                    && !vi.is_closed()
+                    && !vo.network_path().is_relayed()
+                    && !vi.network_path().is_relayed()
+            })
+        };
+        if let Some(grant) = audio.as_ref() {
+            grant.set_route_check(Arc::clone(&both_direct));
+        }
+        let peer_supports_audio_vo = Arc::new(AtomicBool::new(false));
+        // Advertise `AUVO` on `VO` when direct native legs support optional audio so modern
+        // viewers switch `PAQ1` renewals and audio playback onto `VO` (`AC_VO` / DSCP EF).
+        if audio.is_some() {
+            let _ = control_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+        }
+        let renew = audio
+            .as_ref()
+            .map(|g| g.reader_paired(Arc::clone(&both_direct)));
+        let ctrl_renew = audio
+            .as_ref()
+            .map(|g| g.reader_paired(Arc::clone(&both_direct)));
+        let ctrl_vo_drainer = audio.as_ref().map(AudioGrant::drainer);
+        // Dedicated host audio drain task: wakes on `AudioDrainer::ready` independently of video
+        // frame pacing and drains onto `VO` when `MAGIC_AUVO` is negotiated, else legacy `VI`.
+        let audio_tx_task = audio.as_ref().map(|grant| {
+            let drainer = grant.drainer();
+            let vo = control_session.clone();
+            let vi = media_session.clone();
+            let use_vo = Arc::clone(&peer_supports_audio_vo);
+            let mut audio_tx_shutdown = internal_shutdown_rx.clone();
+            let mut ext_shutdown = cfg.shutdown.clone();
+            let audio_stats = Arc::clone(&stats);
+            let audio_can_recover = recovery.is_some();
+            let audio_recovery = recovery.clone();
+            tokio::spawn(async move {
+                let mut audio_revocation = std::pin::pin!(cancelled(audio_recovery.as_ref()));
+                let revoke_and_notify = || {
+                    drainer.revoke();
+                    if use_vo.load(Ordering::Acquire) {
+                        drainer.drain_paired(&vo, &vi);
+                    } else {
+                        drainer.drain_paired(&vi, &vo);
+                    }
+                };
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = audio_tx_shutdown.changed() => {
+                            if changed.is_err() || *audio_tx_shutdown.borrow() {
+                                revoke_and_notify();
+                                break;
+                            }
+                        }
+                        changed = ext_shutdown.changed() => {
+                            if changed.is_err() || *ext_shutdown.borrow() {
+                                revoke_and_notify();
+                                break;
+                            }
+                        }
+                        () = &mut audio_revocation => {
+                            revoke_and_notify();
+                            break;
+                        }
+                        () = audio_stats.replacement_requested(pair_generation), if audio_can_recover => {
+                            revoke_and_notify();
+                            break;
+                        }
+                        () = vo.closed() => {
+                            revoke_and_notify();
+                            break;
+                        }
+                        () = vi.closed() => {
+                            revoke_and_notify();
+                            break;
+                        }
+                        () = drainer.ready() => {
+                            if use_vo.load(Ordering::Acquire) {
+                                drainer.drain_paired(&vo, &vi);
+                            } else {
+                                drainer.drain_paired(&vi, &vo);
+                            }
+                            if vo.is_closed()
+                                || vi.is_closed()
+                                || vo.network_path().is_relayed()
+                                || vi.network_path().is_relayed()
+                            {
+                                drainer.revoke();
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+        });
+        workers_guard.audio_tx = audio_tx_task
+            .as_ref()
+            .map(tokio::task::JoinHandle::abort_handle);
         // `VI` media reader: the viewer never sends media-plane data after binding; absorb late
         // `MAGIC_BIND` retransmits (re-ACK with `MAGIC_BOK`) and forward optional audio renewals.
         let media_rx_session = media_session.clone();
@@ -2340,7 +2457,7 @@ async fn run_streamer(
                             if !absorb_post_bind_datagram(&media_rx_session, &d, BindLegRole::Media)
                                 && let Some(request) = &renew
                             {
-                                request(&d);
+                                let _ = request(&d);
                             }
                         }
                         Err(_) => break,
@@ -2378,6 +2495,8 @@ async fn run_streamer(
         let ctrl_idr_throttle = Arc::clone(&forced_idr_throttle);
         let peer_supports_strided_fec = Arc::new(AtomicBool::new(false));
         let ctrl_strided_fec = Arc::clone(&peer_supports_strided_fec);
+        let ctrl_audio_vo = Arc::clone(&peer_supports_audio_vo);
+        let ctrl_has_audio = audio.is_some();
 
         let reusable = Arc::clone(&returned_guard);
         let can_recover = recovery.is_some();
@@ -2493,6 +2612,35 @@ async fn run_streamer(
                     ctrl_strided_fec.store(true, Ordering::Release);
                     continue;
                 }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_AUVO {
+                    if ctrl_has_audio {
+                        if !ctrl_audio_vo.swap(true, Ordering::AcqRel)
+                            && let Some(d) = &ctrl_vo_drainer
+                        {
+                            d.mark_vo_active();
+                            d.wake();
+                        }
+                        let _ =
+                            ctrl_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+                    }
+                    continue;
+                }
+                if dgram.len() == 13
+                    && dgram[0..4] == *b"PAQ1"
+                    && let Some(request) = &ctrl_renew
+                {
+                    if request(&dgram) {
+                        if !ctrl_audio_vo.swap(true, Ordering::AcqRel)
+                            && let Some(d) = &ctrl_vo_drainer
+                        {
+                            d.mark_vo_active();
+                            d.wake();
+                        }
+                        let _ =
+                            ctrl_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+                    }
+                    continue;
+                }
 
                 let rx_us = now_monotonic_us();
                 match input_processor.handle_control_datagram(&ctrl_session, &dgram, rx_us) {
@@ -2600,6 +2748,7 @@ async fn run_streamer(
         let mut host_tx_prod = telemetry.as_deref().map(TelemetryHub::create_producer);
         let mut cursor_worker = None;
         let mut bulk_worker = None;
+        let mut host_media_log = crate::host_media_log::HostMediaLogger::disabled();
         let mut pifs_acceptor: Option<(
             tokio::sync::watch::Sender<bool>,
             tokio::task::JoinHandle<()>,
@@ -2722,6 +2871,13 @@ async fn run_streamer(
                         control_session.close();
                         media_rx_task.abort();
                         workers_guard.media_rx = None;
+                        if let Some(task) = audio_tx_task {
+                            task.abort();
+                        }
+                        workers_guard.audio_tx = None;
+                        if let Some(grant) = audio.take() {
+                            grant.revoke();
+                        }
                         power.finish(None);
                         return Err(format!(
                             "failed to spawn plugged-in-screen-host thread: {e}"
@@ -2819,7 +2975,7 @@ async fn run_streamer(
 
             let mut last_media_network_path: NetworkPath = media_session.network_path();
             let mut recovery_suppressor = HostRecoverySuppressor::default();
-            let mut host_media_log = crate::host_media_log::HostMediaLogger::default_for_session();
+            host_media_log = crate::host_media_log::HostMediaLogger::default_for_session();
             host_media_log.log_lifecycle("session_start", "active", audio.is_some());
             // 10 Hz path/tier observation so relay clamping engages and lifts even on a static screen
             // (no frames flowing) and time-driven stress presets advance.
@@ -2890,9 +3046,6 @@ async fn run_streamer(
                     }
                     () = control_session.closed() => { disconnected = true; break; }
                     () = media_session.closed() => { disconnected = true; break; }
-                    () = AudioGrant::ready(audio.as_ref()), if audio.is_some() => {
-                        if let Some(grant) = &audio { grant.drain(&media_session); }
-                    }
                     ev = rebind.next_rebind() => {
                         // Tier 3: rebind the active `iroh` rig at once (Wi-Fi <-> cellular / wake).
                         #[cfg(feature = "iroh-wan")]
@@ -2922,8 +3075,17 @@ async fn run_streamer(
                             std::future::pending::<tokio::time::Instant>().await
                         }
                     }, if !deferred_parity.is_empty() && !relay_clamp.video_paused() => {
+                        let vi_audio = if peer_supports_audio_vo.load(Ordering::Acquire) {
+                            None
+                        } else {
+                            audio.as_ref()
+                        };
                         let report = deferred_parity
-                            .flush_due(&media_session, tokio::time::Instant::now().max(dl))
+                            .flush_due_with_audio(
+                                &media_session,
+                                tokio::time::Instant::now().max(dl),
+                                vi_audio,
+                            )
                             .await;
                         if report.is_repeat || deferred_parity.is_empty() {
                             commit_pending_frame_telemetry(
@@ -2961,6 +3123,7 @@ async fn run_streamer(
                                 is_stressed: v.is_stressed(now_us),
                                 is_jittery: v.is_jittery(now_us),
                                 keyframe_pending: v.is_keyframe_pending(),
+                                manual_kf_pending: gate.has_manual_keyframe_pending(),
                                 video_paused: relay_clamp.video_paused(),
                                 path_relayed: last_media_network_path.is_relayed(),
                                 frames_sent: stats.frames_sent.load(Ordering::Relaxed),
@@ -3008,10 +3171,16 @@ async fn run_streamer(
                                     );
                                     continue;
                                 }
+                                let vi_audio = if peer_supports_audio_vo.load(Ordering::Acquire) {
+                                    None
+                                } else {
+                                    audio.as_ref()
+                                };
                                 let pre_report = deferred_parity
-                                    .flush_before_next_frame(
+                                    .flush_before_next_frame_with_audio(
                                         &media_session,
                                         tokio::time::Instant::now(),
+                                        vi_audio,
                                     )
                                     .await;
                                 commit_pending_frame_telemetry(
@@ -3074,7 +3243,7 @@ async fn run_streamer(
                                         fec_group,
                                         strided_fec,
                                         (abr_kbps > 0).then_some(abr_kbps),
-                                        audio.as_ref(),
+                                        vi_audio,
                                     )
                                     .await;
                                 match outcome {
@@ -3305,6 +3474,16 @@ async fn run_streamer(
         close_pair(&control_session, &media_session, close_code);
         media_rx_task.abort();
         workers_guard.media_rx = None;
+        if let Some(task) = audio_tx_task {
+            task.abort();
+        }
+        workers_guard.audio_tx = None;
+        // Revoke and clear any active audio grant on pair loss, replacement, or shutdown
+        // so a replacement pair can never inherit a live lease or queued audio.
+        if let Some(grant) = audio.take() {
+            grant.revoke();
+        }
+        drop(host_media_log);
         if let Some((cursor_task, cursor_spawned_at)) = cursor_worker {
             if let Some(w) = workers_guard.cursor.as_mut() {
                 w.teardown_started = Some(Instant::now());

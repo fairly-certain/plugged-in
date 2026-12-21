@@ -82,8 +82,8 @@ use tokio::sync::Notify;
 
 const RENEW: Duration = Duration::from_millis(100);
 const LEASE: Duration = Duration::from_millis(1000);
-const MAX_AGE: Duration = Duration::from_millis(10);
-const CAPACITY: usize = 2;
+const MAX_AGE: Duration = Duration::from_millis(35);
+const CAPACITY: usize = 8;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -132,15 +132,19 @@ impl State {
         self.revoked = true;
         self.queue.clear();
         self.pending_hint = false;
-        self.send_stop = self.until.take().is_some();
+        self.send_stop |= self.until.take().is_some();
     }
 }
+
+type RouteCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct Shared {
     track: Track,
     state: Mutex<State>,
     ready: Notify,
     pending: AtomicBool,
+    vo_active: AtomicBool,
+    route_check: Mutex<Option<RouteCheck>>,
     silence_blocks: AtomicU64,
     read_gaps: AtomicU64,
     drift_realigns: AtomicU64,
@@ -158,28 +162,32 @@ impl Shared {
             state.revoke();
             self.wake();
         }
+        drop(state);
+        *self.route_check.lock().unwrap() = None;
     }
 
-    fn renew(&self, bytes: &[u8], now: Instant) {
+    fn renew(&self, bytes: &[u8], now: Instant, both_direct: bool) -> bool {
         if bytes != message(self.track, false) {
-            return;
+            return false;
         }
         let mut s = self.state.lock().unwrap();
-        if s.until.is_some_and(|end| now >= end) {
+        if !both_direct || s.until.is_some_and(|end| now >= end) {
             s.revoke();
         }
         if s.revoked {
             // Retry lost Stop on the next viewer renewal.
             s.send_stop = true;
             self.wake();
+            false
         } else {
             if s.awaiting_consent {
                 // Never bank requests while waiting for local approval.
                 s.pending_hint = true;
                 self.wake();
-                return;
+                return true;
             }
             s.until = Some(now + LEASE);
+            true
         }
     }
 }
@@ -191,6 +199,45 @@ pub struct AudioSource(Arc<Shared>);
 /// The non-cloneable half consumed by one host session.
 pub struct AudioGrant(Arc<Shared>);
 
+/// Internal drain handle owned solely by the active host session's dedicated
+/// audio drain task. Dropping it does NOT revoke the grant; only dropping
+/// [`AudioSource`] or [`AudioGrant`] revokes.
+#[derive(Clone)]
+pub(crate) struct AudioDrainer(Arc<Shared>);
+
+impl AudioDrainer {
+    pub(crate) async fn ready(&self) {
+        self.0.ready.notified().await;
+    }
+
+    pub(crate) fn wake(&self) {
+        self.0.wake();
+    }
+
+    pub(crate) fn mark_vo_active(&self) {
+        self.0.vo_active.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.0.revoke();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain(&self, session: &impl TransportSession) {
+        drain_shared(&self.0, session, || true);
+    }
+
+    pub(crate) fn drain_paired(
+        &self,
+        tx_session: &impl TransportSession,
+        other_session: &impl TransportSession,
+    ) {
+        drain_shared(&self.0, tx_session, || {
+            !other_session.is_closed() && !other_session.network_path().is_relayed()
+        });
+    }
+}
+
 impl AudioSource {
     /// Call only after local approval for this session and source. Create
     /// a fresh track generation on replacement or reconnect.
@@ -200,6 +247,8 @@ impl AudioSource {
             state: Mutex::default(),
             ready: Notify::new(),
             pending: AtomicBool::new(false),
+            vo_active: AtomicBool::new(false),
+            route_check: Mutex::new(None),
             silence_blocks: AtomicU64::new(0),
             read_gaps: AtomicU64::new(0),
             drift_realigns: AtomicU64::new(0),
@@ -313,9 +362,36 @@ impl Drop for AudioGrant {
 }
 
 impl AudioGrant {
+    #[cfg(test)]
     pub(crate) fn reader(&self) -> impl Fn(&[u8]) + Send + 'static + use<> {
         let shared = self.0.clone();
-        move |d| shared.renew(d, Instant::now())
+        move |d| {
+            let _ = shared.renew(d, Instant::now(), true);
+        }
+    }
+
+    /// Attach the live paired-leg directness check used by legacy `VI` drains
+    /// inside `media_send.rs`. Cleared automatically on revocation or drop.
+    pub(crate) fn set_route_check(&self, check: RouteCheck) {
+        *self.0.route_check.lock().unwrap() = Some(check);
+    }
+
+    /// Renewal callback that validates both legs are open and direct and returns
+    /// `true` iff `bytes` is a valid `PAQ1` renewal for this active grant.
+    pub(crate) fn reader_paired(
+        &self,
+        both_direct: RouteCheck,
+    ) -> impl Fn(&[u8]) -> bool + Send + 'static + use<> {
+        let shared = self.0.clone();
+        move |d| shared.renew(d, Instant::now(), both_direct())
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.0.revoke();
+    }
+
+    pub(crate) fn drainer(&self) -> AudioDrainer {
+        AudioDrainer(self.0.clone())
     }
 
     pub(crate) fn snapshot(&self) -> crate::host_media_log::HostAudioSnapshot {
@@ -336,58 +412,92 @@ impl AudioGrant {
         }
     }
 
-    pub(crate) async fn ready(grant: Option<&Self>) {
-        match grant {
-            Some(g) => g.0.ready.notified().await,
-            None => std::future::pending().await,
-        }
-    }
-
-    /// Only the media sender calls this. The same lock serialises the
-    /// synchronous Quinn enqueue and revocation. No locks across awaits.
+    /// Only the media sender (or its dedicated audio drain task) calls this.
+    /// The same lock serialises the synchronous Quinn enqueue and revocation.
+    /// No locks across awaits.
     pub(crate) fn drain(&self, session: &impl TransportSession) {
-        if !self.0.pending.swap(false, Ordering::AcqRel) {
+        // Dynamically skip legacy VI drains once AUVO is active on VO without
+        // consuming `pending`, so `audio_tx_task` drains immediately on VO.
+        if self.0.vo_active.load(Ordering::Acquire) {
             return;
         }
-        let mut s = self.0.state.lock().unwrap();
-        let now = Instant::now();
-        if session.network_path().is_relayed() || s.until.is_some_and(|end| now >= end) {
-            s.revoke();
-        }
-        let notice = if std::mem::take(&mut s.send_stop) {
-            Some(if s.failed {
-                hint(self.0.track, *b"PAE1")
-            } else {
-                message(self.0.track, true)
-            })
-        } else if std::mem::take(&mut s.pending_hint) {
-            Some(hint(self.0.track, *b"PAW1"))
+        let check = self.0.route_check.lock().unwrap().clone();
+        drain_shared(&self.0, session, || check.as_ref().is_none_or(|f| f()));
+    }
+}
+
+fn drain_shared(shared: &Shared, session: &impl TransportSession, other_direct: impl Fn() -> bool) {
+    if !shared.pending.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let mut s = shared.state.lock().unwrap();
+    let now = Instant::now();
+    if session.is_closed()
+        || session.network_path().is_relayed()
+        || !other_direct()
+        || s.until.is_some_and(|end| now >= end)
+    {
+        s.revoke();
+    }
+    let notice = if std::mem::take(&mut s.send_stop) {
+        Some(if s.failed {
+            hint(shared.track, *b"PAE1")
         } else {
-            None
-        };
-        if let Some(msg) = notice
-            && session.datagram_send_buffer_space() >= msg.len()
-            && session
-                .max_datagram_size()
-                .is_some_and(|mtu| msg.len() <= mtu)
+            message(shared.track, true)
+        })
+    } else if std::mem::take(&mut s.pending_hint) {
+        Some(hint(shared.track, *b"PAW1"))
+    } else {
+        None
+    };
+    if let Some(msg) = notice
+        && !session.is_closed()
+        && session.datagram_send_buffer_space() >= msg.len()
+        && session
+            .max_datagram_size()
+            .is_some_and(|mtu| msg.len() <= mtu)
+    {
+        let _ = session.send_raw_datagram(Bytes::copy_from_slice(&msg));
+    }
+    while let Some((at, bytes)) = s.queue.pop_front() {
+        let now = Instant::now();
+        if s.revoked
+            || s.until.is_none_or(|end| now >= end)
+            || session.is_closed()
+            || session.network_path().is_relayed()
+            || !other_direct()
         {
-            let _ = session.send_raw_datagram(Bytes::copy_from_slice(&msg));
+            s.revoke();
+            if std::mem::take(&mut s.send_stop) {
+                let stop_msg = if s.failed {
+                    hint(shared.track, *b"PAE1")
+                } else {
+                    message(shared.track, true)
+                };
+                if !session.is_closed()
+                    && session.datagram_send_buffer_space() >= stop_msg.len()
+                    && session
+                        .max_datagram_size()
+                        .is_some_and(|mtu| stop_msg.len() <= mtu)
+                {
+                    let _ = session.send_raw_datagram(Bytes::copy_from_slice(&stop_msg));
+                }
+            }
+            break;
         }
-        while let Some((at, bytes)) = s.queue.pop_front() {
-            if at.elapsed() >= MAX_AGE {
-                s.stats.expired += 1;
-                continue;
-            }
-            let len = bytes.len();
-            if session.max_datagram_size().is_some_and(|mtu| len <= mtu)
-                && session.datagram_send_buffer_space() >= len
-                && session.send_raw_datagram(bytes).is_ok()
-            {
-                s.stats.sent += 1;
-                s.stats.bytes += len as u64;
-            } else {
-                s.stats.rejected += 1;
-            }
+        if now.saturating_duration_since(at) >= MAX_AGE {
+            s.stats.expired += 1;
+            continue;
+        }
+        let len = bytes.len();
+        if session.max_datagram_size().is_some_and(|mtu| len <= mtu)
+            && session.datagram_send_buffer_space() >= len
+            && session.send_raw_datagram(bytes).is_ok()
+        {
+            s.stats.sent += 1;
+            s.stats.bytes += len as u64;
+        } else {
+            s.stats.rejected += 1;
         }
     }
 }
@@ -539,6 +649,22 @@ impl AudioPlayback {
         }
     }
 
+    pub(crate) fn tick_paired(
+        &mut self,
+        tx_session: &impl TransportSession,
+        other_session: &impl TransportSession,
+        now: Instant,
+    ) {
+        if self.stopped {
+            return;
+        }
+        if tx_session.network_path().is_relayed() || other_session.network_path().is_relayed() {
+            self.finish(SoundState::Unavailable);
+            return;
+        }
+        self.tick(tx_session, now);
+    }
+
     pub(crate) fn tick(&mut self, session: &impl TransportSession, now: Instant) {
         if self.stopped {
             return;
@@ -571,6 +697,13 @@ impl AudioPlayback {
         let mut timer = tokio::time::interval(RENEW);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         timer
+    }
+
+    pub(crate) fn is_audio_datagram(&self, bytes: &[u8]) -> bool {
+        bytes == message(self.track, true)
+            || bytes == hint(self.track, *b"PAE1")
+            || bytes == hint(self.track, *b"PAW1")
+            || Track::is_audio(bytes)
     }
 
     pub(crate) fn receive(&mut self, bytes: &[u8], now: Instant) -> bool {
@@ -849,25 +982,26 @@ mod tests {
         let (source, grant) = AudioSource::grant(TRACK);
         grant.reader()(&message(TRACK, false));
         assert!(!source.submit(packet(0), Instant::now() - MAX_AGE));
-        for n in 1..=3 {
+        let overflow_id = (CAPACITY as u64) + 1;
+        for n in 1..=overflow_id {
             assert!(source.submit(packet(n), Instant::now()));
         }
         grant.drain(&tx);
-        for id in 2..=3 {
+        for id in 2..=overflow_id {
             let got = tokio::time::timeout(Duration::from_secs(1), rx.recv_raw_datagram())
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(got, packet(id));
         }
-        assert!(source.submit(packet(4), Instant::now()));
+        assert!(source.submit(packet(overflow_id + 1), Instant::now()));
         tx.set_datagram_send_buffer_space(0);
         grant.drain(&tx);
-        assert!(source.submit(packet(5), Instant::now()));
+        assert!(source.submit(packet(overflow_id + 2), Instant::now()));
         tx.set_datagram_send_buffer_space(100);
         tx.set_max_datagram_size(21);
         grant.drain(&tx);
-        assert!(source.submit(packet(6), Instant::now()));
+        assert!(source.submit(packet(overflow_id + 3), Instant::now()));
         source.0.state.lock().unwrap().queue[0].0 = Instant::now() - MAX_AGE;
         grant.drain(&tx);
         let stats = source.stats();
@@ -879,7 +1013,7 @@ mod tests {
                 stats.overflow,
                 stats.rejected
             ),
-            (2, 44, 2, 1, 2)
+            (CAPACITY as u64, CAPACITY as u64 * 22, 2, 1, 2)
         );
     }
 
@@ -916,8 +1050,8 @@ mod tests {
         viewer.receive(&packet(2), now + LEASE);
         assert_eq!(*sink.0.lock().unwrap(), ["packet", "stop"]);
         let (source, grant) = AudioSource::grant(TRACK);
-        grant.0.renew(&message(TRACK, false), now);
-        grant.0.renew(&message(TRACK, false), now + LEASE);
+        grant.0.renew(&message(TRACK, false), now, true);
+        grant.0.renew(&message(TRACK, false), now + LEASE, true);
         assert!(!source.requested());
         let (source, grant) = AudioSource::grant(TRACK);
         grant.reader()(&message(TRACK, false));
@@ -1090,5 +1224,142 @@ mod tests {
         assert!(!pending.opted_in);
         pending.receive(&packet(1), now + Duration::from_millis(5));
         assert_eq!(*pending_sink.0.lock().unwrap(), ["mute"]);
+    }
+
+    #[tokio::test]
+    async fn auvo_routes_audio_over_vo_falls_back_to_vi_and_fails_closed_on_relay() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 101);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 102);
+        let (source, grant) = AudioSource::grant(TRACK);
+        let vo_renew = grant.reader();
+        let vi_renew = grant.reader();
+        let drainer = grant.drainer();
+        let peer_supports_audio_vo = Arc::new(AtomicBool::new(false));
+        let drain_use_vo = Arc::clone(&peer_supports_audio_vo);
+        let h_vo = host_vo.clone();
+        let h_vi = host_vi.clone();
+        let drain_task = tokio::spawn(async move {
+            loop {
+                drainer.ready().await;
+                if drain_use_vo.load(Ordering::Acquire) {
+                    drainer.drain(&h_vo);
+                } else {
+                    drainer.drain(&h_vi);
+                }
+            }
+        });
+
+        let sink = Arc::new(Sink::default());
+        let mut viewer = AudioPlayback::new(TRACK, sink.clone());
+
+        // Phase 1: unnegotiated legacy peer — renewal and audio stay on VI.
+        viewer.tick(&viewer_vi, Instant::now());
+        let req_vi = tokio::time::timeout(Duration::from_secs(1), host_vi.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        vi_renew(&req_vi);
+        assert!(source.submit(packet(1), Instant::now()));
+        let got_vi = tokio::time::timeout(Duration::from_secs(1), viewer_vi.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_vi, packet(1));
+        assert!(viewer.receive(&got_vi, Instant::now()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), viewer_vo.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+
+        // Phase 2: MAGIC_AUVO negotiated — renewals and audio move onto VO.
+        viewer_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO))
+            .unwrap();
+        let cap = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cap.as_ref(), crate::MAGIC_AUVO);
+        peer_supports_audio_vo.store(true, Ordering::Release);
+        host_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO))
+            .unwrap();
+        let echo = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echo.as_ref(), crate::MAGIC_AUVO);
+
+        viewer.tick(&viewer_vo, Instant::now());
+        let req_vo = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        vo_renew(&req_vo);
+        assert!(source.submit(packet(2), Instant::now()));
+        let got_vo = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_vo, packet(2));
+        assert!(viewer.receive(&got_vo, Instant::now()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), viewer_vi.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+        assert_eq!(viewer.status.get(), SoundState::Receiving);
+
+        // Phase 3: relay on VO fails closed on both host and viewer.
+        host_vo.set_network_path(NetworkPath::TailscalePeerRelay);
+        viewer_vo.set_network_path(NetworkPath::TailscalePeerRelay);
+        assert!(source.submit(packet(3), Instant::now()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(source.revoked());
+        assert_eq!(source.stats().sent, 2);
+        viewer.tick(&viewer_vo, Instant::now());
+        assert_eq!(viewer.status.get(), SoundState::Unavailable);
+
+        drain_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_on_other_leg_revokes_audio_and_skips_legacy_vi_when_vo_active() {
+        let (host_vo, _viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 201);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 202);
+        let (source, grant) = AudioSource::grant(TRACK);
+        let both_direct: RouteCheck = {
+            let vo = host_vo.clone();
+            let vi = host_vi.clone();
+            Arc::new(move || {
+                !vo.is_closed()
+                    && !vi.is_closed()
+                    && !vo.network_path().is_relayed()
+                    && !vi.network_path().is_relayed()
+            })
+        };
+        grant.set_route_check(Arc::clone(&both_direct));
+        let renew = grant.reader_paired(Arc::clone(&both_direct));
+        assert!(renew(&message(TRACK, false)));
+        assert!(source.submit(packet(1), Instant::now()));
+
+        // When VO is active, legacy VI drain must NOT drain or consume pending.
+        let drainer = grant.drainer();
+        drainer.mark_vo_active();
+        grant.drain(&host_vi);
+        assert_eq!(source.stats().sent, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), viewer_vi.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+
+        // Relay transition on the *other* leg (VI) revokes drain_paired on VO.
+        host_vi.set_network_path(NetworkPath::TailscalePeerRelay);
+        drainer.drain_paired(&host_vo, &host_vi);
+        assert!(source.revoked());
+        assert_eq!(source.stats().sent, 0);
+        assert!(!renew(&message(TRACK, false)));
     }
 }
