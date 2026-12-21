@@ -769,7 +769,7 @@ pub async fn scenario_idle_motion_cliff() -> BandwidthCliffReport {
                 idle_silence_cuts += 1;
             }
             if now_us >= T0 + 200_000 {
-                let base = *idle_baseline.get_or_insert(abr.current_kbps());
+                let base = *idle_baseline.get_or_insert_with(|| abr.current_kbps());
                 idle_kbps_drift = idle_kbps_drift.max(base.abs_diff(abr.current_kbps()));
             }
         }

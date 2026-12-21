@@ -512,7 +512,7 @@ pub(crate) async fn run_host_streamer_with_cursor(
     let stream_generation = next_stream_generation();
     let wire_gen = wire_stream_gen(stream_generation);
     let negotiated_preview = clamp_negotiated_video_mode(
-        requested_video_mode.unwrap_or(VideoModeRequest {
+        requested_video_mode.unwrap_or_else(|| VideoModeRequest {
             width: 1920,
             height: 1080,
             fps: receiver_video_capability

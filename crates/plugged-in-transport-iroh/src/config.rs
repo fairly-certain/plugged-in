@@ -712,7 +712,7 @@ mod tests {
             .with_relay_config(IrohRelayConfig::Custom(vec![
                 "https://relay.example.org".into(),
             ]))
-            .with_relay_auth_token(Some(token.clone()));
+            .with_relay_auth_token(Some(token));
         assert!(!format!("{cfg:?}").contains("super-secret"));
         let mode = cfg
             .relay_config

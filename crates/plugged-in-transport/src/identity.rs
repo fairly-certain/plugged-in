@@ -512,7 +512,7 @@ pub(crate) mod tests {
         let again = DeviceIdentity::from_pkcs8_der(id.pkcs8_der.clone(), 4).unwrap();
         assert_eq!(again.node_id(), id.node_id());
         assert_eq!(again.rotation_epoch(), 4);
-        assert!(DeviceIdentity::from_pkcs8_der(id.pkcs8_der.clone(), 0).is_err());
+        assert!(DeviceIdentity::from_pkcs8_der(id.pkcs8_der, 0).is_err());
 
         for alg in [
             &aws_lc_rs::signature::ML_DSA_44_SIGNING,
@@ -545,7 +545,7 @@ pub(crate) mod tests {
         let mut padded = spki.clone();
         padded.push(0);
         assert!(!is_valid_ml_dsa_65_spki_der(&padded));
-        let mut wrong_oid = spki.clone();
+        let mut wrong_oid = spki;
         wrong_oid[16] = 0x11; // id-ml-dsa-44
         assert!(!is_valid_ml_dsa_65_spki_der(&wrong_oid));
 

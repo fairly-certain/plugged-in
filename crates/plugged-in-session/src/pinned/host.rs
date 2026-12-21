@@ -3707,7 +3707,7 @@ async fn run_streamer(
 pub(super) fn resolve_receiver_video_capability(
     capability: Option<ReceiverVideoCapability>,
 ) -> ReceiverVideoCapability {
-    capability.unwrap_or(ReceiverVideoCapability {
+    capability.unwrap_or_else(|| ReceiverVideoCapability {
         max_fps: 60,
         ..ReceiverVideoCapability::default()
     })

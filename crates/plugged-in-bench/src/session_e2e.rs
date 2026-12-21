@@ -4381,7 +4381,7 @@ mod tests {
             },
             StaticVisualScore {
                 psnr_db: 37.99999,
-                ..good.clone()
+                ..good
             },
         ] {
             let merged = good.worst_with(&bad);

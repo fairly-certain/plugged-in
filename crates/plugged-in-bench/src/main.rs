@@ -1786,7 +1786,7 @@ fn main() {
                 i += 1;
             }
             let base_seed = base_seed_opt.unwrap_or(1);
-            let seeds = seeds_opt.unwrap_or(if base_seed_opt.is_some() { 1 } else { 50 });
+            let seeds = seeds_opt.unwrap_or_else(|| if base_seed_opt.is_some() { 1 } else { 50 });
             let summary = sim_gen::run_fuzz_netem(seeds, duration_s, base_seed, gate);
             if gate && !summary.passed {
                 std::process::exit(1);

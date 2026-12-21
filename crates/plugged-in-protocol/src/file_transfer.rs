@@ -1158,7 +1158,7 @@ mod tests {
         ));
 
         // Trailing bytes rejected.
-        let mut with_tail = valid.clone();
+        let mut with_tail = valid;
         with_tail.push(0);
         assert!(matches!(
             decode_pifs_frame(&with_tail),

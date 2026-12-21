@@ -974,7 +974,7 @@ mod tests {
         bad_count[21] = 3;
         assert_eq!(TRACK.parse_with_redundancy(&bad_count), None);
 
-        let mut underflow = wire1.clone();
+        let mut underflow = wire1;
         underflow[13..21].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(TRACK.parse_with_redundancy(&underflow), None);
         assert_eq!(TRACK.parse(&underflow), None);

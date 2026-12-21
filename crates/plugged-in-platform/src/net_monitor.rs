@@ -1161,7 +1161,8 @@ mod ifaddrs {
                     let sin6 =
                         unsafe { ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
                     let (v6, scope) = platform_ipv6(sin6.sin6_addr.s6_addr);
-                    let scope = scope.or((sin6.sin6_scope_id != 0).then_some(sin6.sin6_scope_id));
+                    let scope =
+                        scope.or_else(|| (sin6.sin6_scope_id != 0).then_some(sin6.sin6_scope_id));
                     (IpAddr::V6(v6), scope)
                 }
                 _ => continue,

@@ -713,7 +713,7 @@ impl SeatClient for FakeSeatClient {
                     trigger_edge: *trigger_edge,
                     enable_clipboard: *enable_clipboard,
                     candidates: Vec::new(),
-                    topology: desc.topology.clone(),
+                    topology: desc.topology,
                     expires_at_unix_s: u64::MAX,
                     ttl_secs: 30,
                 },
@@ -777,7 +777,7 @@ impl SeatClient for FakeSeatClient {
                     direction: *direction,
                     viewer_node_id: viewer_node_id.clone().unwrap_or_else(|| "22".repeat(32)),
                     viewer_media_node_id: viewer_media_node_id.clone(),
-                    viewer_label: desc.host_name.clone(),
+                    viewer_label: desc.host_name,
                     source_mode: source_mode.clone(),
                     permissions,
                     allow_input: permissions == ScreenPermission::Interactive,
@@ -1008,7 +1008,7 @@ mod tests {
             ..v2_offer()
         };
         let req = SeatRequest::AcceptScreenOffer {
-            offer: offer.clone(),
+            offer,
             peer_daemon_id: Some("daemon-1".into()),
         };
         let encoded = serde_json::to_string(&req).expect("serialize");

@@ -1035,15 +1035,16 @@ impl LiveVideoAbr {
                     } else {
                         pre_cut_mbps
                     };
-                    self.pending_false_alarm.get_or_insert(FalseAlarmRecovery {
-                        pre_cut_mbps: restore_base,
-                        cut_at_us: now_us,
-                        drops_in_window: if lan_brief_drop {
-                            self.lan_window_drops.max(delta_drop)
-                        } else {
-                            0
-                        },
-                    });
+                    self.pending_false_alarm
+                        .get_or_insert_with(|| FalseAlarmRecovery {
+                            pre_cut_mbps: restore_base,
+                            cut_at_us: now_us,
+                            drops_in_window: if lan_brief_drop {
+                                self.lan_window_drops.max(delta_drop)
+                            } else {
+                                0
+                            },
+                        });
                 }
                 return drain;
             }

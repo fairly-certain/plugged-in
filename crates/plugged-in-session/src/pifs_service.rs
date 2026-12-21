@@ -9495,7 +9495,7 @@ mod tests {
         // without touching the developer's desktop clipboard.
         let mgr = Arc::new(HostPifsManager::new(
             HostPifsManagerConfig {
-                staging_root: staging_dir.clone(),
+                staging_root: staging_dir,
                 mount_root: mount_point,
                 publish_to_clipboard: false,
                 ..HostPifsManagerConfig::default()

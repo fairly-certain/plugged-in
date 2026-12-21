@@ -813,7 +813,7 @@ mod tests {
         for (tier, path) in [
             (relay, NetworkPath::Idle),
             (relay, derp.clone()),
-            (CarrierTier::TailscaleRelay, derp.clone()),
+            (CarrierTier::TailscaleRelay, derp),
             (CarrierTier::TailscaleRelay, NetworkPath::TailscalePeerRelay),
             // Fail closed: a relayed Tailscale tier never counts as direct.
             (CarrierTier::TailscaleRelay, NetworkPath::Idle),
@@ -919,7 +919,7 @@ mod tests {
         assert!(matches!(n0.validate(), Err(IrohEndpointsError::Relay(_))));
         let no_route = IrohSessionEndpoints {
             relay_urls: Vec::new(),
-            ..ok.clone()
+            ..ok
         };
         // Viewer offer blocks may omit relays (host supplies them); dialing still needs one.
         assert!(no_route.validate().is_ok());

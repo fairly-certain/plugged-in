@@ -1964,9 +1964,9 @@ pub fn format_scorecard_report(sc: &Scorecard) -> String {
         "Network Path:          {} (handshake={}, first_frame={})\n",
         net_path_json,
         sc.handshake_ms
-            .map_or("n/a".to_owned(), |v| format!("{v:.1} ms")),
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1} ms")),
         sc.time_to_first_frame_ms
-            .map_or("n/a".to_owned(), |v| format!("{v:.1} ms")),
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1} ms")),
     ));
     if let Some(h) = &sc.hover_oracle {
         out.push_str(&format!(
@@ -3991,7 +3991,7 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("active_delivered_fps"))
         );
-        let mut loopback60 = base.clone();
+        let mut loopback60 = base;
         loopback60.active_delivered_fps = Some(60.0);
         assert!(
             GateProfile::Loopback120
@@ -4000,7 +4000,7 @@ mod tests {
                 .any(|r| r.contains("active_delivered_fps"))
         );
 
-        let mut regressed = wan120.clone();
+        let mut regressed = wan120;
         regressed.max_freeze_ms = 240.0;
         regressed.zero_copy_pct = 90.0;
         let reasons = GateProfile::Wan120.evaluate(&regressed);

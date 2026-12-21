@@ -1742,7 +1742,7 @@ impl QuicPeer {
         let step_one_ip = self
             .endpoint
             .local_addr()
-            .map_or(prev_addr.ip(), |addr| addr.ip());
+            .map_or_else(|_| prev_addr.ip(), |addr| addr.ip());
         let target = SocketAddr::new(step_one_ip, prev_addr.port());
         // Yield briefly so connection tasks process the rebind and drop their old fd handles.
         for _ in 0..5 {

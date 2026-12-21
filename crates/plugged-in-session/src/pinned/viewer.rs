@@ -4031,7 +4031,7 @@ async fn run_pinned_viewer(
                 pair.control_peer
                     .as_ref()
                     .and_then(|p| p.local_addr().ok())
-                    .map_or(local_addr.ip(), |a| a.ip()),
+                    .map_or_else(|| local_addr.ip(), |a| a.ip()),
             );
             if (media.as_quinn().is_none()
                 || control.as_quinn().is_none()
@@ -4227,7 +4227,7 @@ async fn run_pinned_viewer(
                         if recovery.is_some() {
                             let cur_ip = viewer_peers(&cfg.transport, &replacement_peers)
                                 .and_then(|(c, _)| c.local_addr().ok())
-                                .map_or(local_addr.ip(), |a| a.ip());
+                                .map_or_else(|| local_addr.ip(), |a| a.ip());
                             shadow_upgrade.on_network_change(
                                 cfg.network.as_deref(),
                                 cur_ip,
@@ -4555,7 +4555,7 @@ async fn run_pinned_viewer(
                             .control_peer
                             .as_ref()
                             .and_then(|p| p.local_addr().ok())
-                            .map_or(local_addr.ip(), |a| a.ip());
+                            .map_or_else(|| local_addr.ip(), |a| a.ip());
                         shadow_upgrade.refresh_media(cfg.network.as_deref(), new_ip);
                         let new_if = shadow_upgrade.active_if_name.clone();
                         let overlap_until_us =
@@ -4660,7 +4660,7 @@ async fn run_pinned_viewer(
                 if recovery.is_some() {
                     let cur_ip = viewer_peers(&cfg.transport, &replacement_peers)
                         .and_then(|(c, _)| c.local_addr().ok())
-                        .map_or(local_addr.ip(), |a| a.ip());
+                        .map_or_else(|| local_addr.ip(), |a| a.ip());
                     shadow_upgrade.on_network_change(
                         cfg.network.as_deref(),
                         cur_ip,
