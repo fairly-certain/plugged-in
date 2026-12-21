@@ -14,7 +14,7 @@ use plugged_in_protocol::{
 use plugged_in_session::telemetry::{TraceEvent, TraceEventKind, TraceRole};
 use plugged_in_session::{
     CursorUpdate, PinnedViewerHandle, ScreenShareHandle, SessionCommand, SessionLinkStatus,
-    TelemetryHub, ViewerEndpointAdvertisement,
+    TelemetryHub, ViewerEndpointAdvertisement, audio::SoundState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,55 @@ pub const SCROLL_PHASE_BEGAN: i32 = 0;
 pub const SCROLL_PHASE_CHANGED: i32 = 1;
 pub const SCROLL_PHASE_ENDED: i32 = 2;
 pub const SCROLL_PHASE_CANCELLED: i32 = 3;
+
+/// Stable numeric codes matching `plugged_in_session::audio::SoundState` (`#[repr(u8)]`).
+pub const SOUND_STATE_OFF: u8 = 0;
+pub const SOUND_STATE_WAITING: u8 = 1;
+pub const SOUND_STATE_RECEIVING: u8 = 2;
+pub const SOUND_STATE_MUTED: u8 = 3;
+pub const SOUND_STATE_STOPPED: u8 = 4;
+pub const SOUND_STATE_AWAITING_HOST: u8 = 5;
+pub const SOUND_STATE_TIMED_OUT: u8 = 6;
+pub const SOUND_STATE_UNAVAILABLE: u8 = 7;
+pub const SOUND_STATE_OUTPUT_FAILED: u8 = 8;
+pub const SOUND_STATE_CAPTURE_FAILED: u8 = 9;
+pub const SOUND_STATE_INTERRUPTED: u8 = 10;
+
+/// Map [`SoundState`] to its stable numeric FFI code (`SOUND_STATE_*`).
+#[must_use]
+pub const fn sound_state_code(state: SoundState) -> u8 {
+    match state {
+        SoundState::Off => SOUND_STATE_OFF,
+        SoundState::Waiting => SOUND_STATE_WAITING,
+        SoundState::Receiving => SOUND_STATE_RECEIVING,
+        SoundState::Muted => SOUND_STATE_MUTED,
+        SoundState::Stopped => SOUND_STATE_STOPPED,
+        SoundState::AwaitingHost => SOUND_STATE_AWAITING_HOST,
+        SoundState::TimedOut => SOUND_STATE_TIMED_OUT,
+        SoundState::Unavailable => SOUND_STATE_UNAVAILABLE,
+        SoundState::OutputFailed => SOUND_STATE_OUTPUT_FAILED,
+        SoundState::CaptureFailed => SOUND_STATE_CAPTURE_FAILED,
+        SoundState::Interrupted => SOUND_STATE_INTERRUPTED,
+    }
+}
+
+/// Map [`SoundState`] to a stable lowercase wire string for JSON telemetry and HUDs.
+#[must_use]
+pub const fn sound_state_str(state: SoundState) -> &'static str {
+    match state {
+        SoundState::Off => "off",
+        SoundState::Waiting => "waiting",
+        SoundState::Receiving => "receiving",
+        SoundState::Muted => "muted",
+        SoundState::Stopped => "stopped",
+        SoundState::AwaitingHost => "awaiting_host",
+        SoundState::TimedOut => "timed_out",
+        SoundState::Unavailable => "unavailable",
+        SoundState::OutputFailed => "output_failed",
+        SoundState::CaptureFailed => "capture_failed",
+        SoundState::Interrupted => "interrupted",
+    }
+}
 
 /// Seat v2 `PINNED_READY` JSON advertisement emitted by `prepare_pinned_viewer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +229,10 @@ pub struct ProbeStatsSnapshot {
     /// `"Relayed · Low-Bandwidth"` HUD pill when relayed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relayed_pill: Option<&'static str>,
+    /// Stable lowercase viewer audio state slug (`off`, `waiting`, `receiving`, `muted`, ...).
+    pub sound_state: &'static str,
+    /// Stable viewer audio state numeric code (`SOUND_STATE_*`).
+    pub sound_state_code: u8,
 }
 
 impl Default for ProbeStatsSnapshot {
@@ -208,6 +261,8 @@ impl Default for ProbeStatsSnapshot {
             carrier_tier_code: plugged_in_protocol::CarrierTier::Unavailable.to_code(),
             is_relayed_low_bandwidth: false,
             relayed_pill: None,
+            sound_state: "unavailable",
+            sound_state_code: SOUND_STATE_UNAVAILABLE,
         }
     }
 }
@@ -284,6 +339,29 @@ impl ViewerSessionBackend {
         match self {
             Self::Legacy(_) => None,
             Self::Pinned { telemetry, .. } => Some(telemetry),
+        }
+    }
+
+    /// Current viewer audio playback state (`None` on legacy unpinned sessions).
+    #[must_use]
+    pub fn sound_state(&self) -> Option<SoundState> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Pinned { handle, .. } => handle.sound_state(),
+        }
+    }
+
+    /// Mute or unmute local viewer audio playback without changing screen/input grants.
+    pub fn set_audio_muted(&self, muted: bool) {
+        if let Self::Pinned { handle, .. } = self {
+            handle.set_audio_muted(muted);
+        }
+    }
+
+    /// Cancel a pending viewer sound request even if the first packet races the click.
+    pub fn cancel_sound_request(&self) {
+        if let Self::Pinned { handle, .. } = self {
+            handle.cancel_sound_request();
         }
     }
 
@@ -694,5 +772,52 @@ mod tests {
         assert_eq!(android_keycode_to_hid(113), Some(0xE0)); // Left Ctrl
         assert_eq!(android_keycode_to_hid(117), Some(0xE3)); // Left Meta
         assert_eq!(android_keycode_to_hid(9999), None);
+    }
+
+    #[test]
+    fn sound_state_codes_and_strings_match_session_enum() {
+        let all = [
+            (SoundState::Off, SOUND_STATE_OFF, "off"),
+            (SoundState::Waiting, SOUND_STATE_WAITING, "waiting"),
+            (SoundState::Receiving, SOUND_STATE_RECEIVING, "receiving"),
+            (SoundState::Muted, SOUND_STATE_MUTED, "muted"),
+            (SoundState::Stopped, SOUND_STATE_STOPPED, "stopped"),
+            (
+                SoundState::AwaitingHost,
+                SOUND_STATE_AWAITING_HOST,
+                "awaiting_host",
+            ),
+            (SoundState::TimedOut, SOUND_STATE_TIMED_OUT, "timed_out"),
+            (
+                SoundState::Unavailable,
+                SOUND_STATE_UNAVAILABLE,
+                "unavailable",
+            ),
+            (
+                SoundState::OutputFailed,
+                SOUND_STATE_OUTPUT_FAILED,
+                "output_failed",
+            ),
+            (
+                SoundState::CaptureFailed,
+                SOUND_STATE_CAPTURE_FAILED,
+                "capture_failed",
+            ),
+            (
+                SoundState::Interrupted,
+                SOUND_STATE_INTERRUPTED,
+                "interrupted",
+            ),
+        ];
+        for (state, code, label) in all {
+            assert_eq!(sound_state_code(state), state as u8);
+            assert_eq!(sound_state_code(state), code);
+            assert_eq!(sound_state_str(state), label);
+        }
+        let snap = ProbeStatsSnapshot::default();
+        let json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&snap).expect("json")).expect("parse");
+        assert_eq!(json["sound_state"], "unavailable");
+        assert_eq!(json["sound_state_code"], SOUND_STATE_UNAVAILABLE);
     }
 }

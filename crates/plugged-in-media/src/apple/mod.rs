@@ -2,6 +2,8 @@
 //! `IOSurface` zero-copy Metal sharing, and Mach `CACurrentMediaTime` clock alignment) compiled on
 //! both macOS and iPadOS/iOS using pure C framework FFI.
 
+#[cfg(target_os = "ios")]
+pub mod audio_output;
 pub mod codec;
 pub mod ffi;
 

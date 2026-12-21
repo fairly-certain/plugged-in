@@ -1,3 +1,4 @@
+import AVFAudio
 import Combine
 import Foundation
 import IOSurface
@@ -58,10 +59,68 @@ final class PluggedInSessionCore: @unchecked Sendable {
     let renderer: PluggedInMetalRenderer?
     var onCursorUpdate: ((PluggedInCursorSnapshot) -> Void)?
 
-    private let lock = NSLock()
+    private let condition = NSCondition()
+    private let audioSessionLock = NSLock()
+    private var audioSessionGeneration: UInt64?
     private var preparedHandle: UnsafeMutableRawPointer?
     private var viewerHandle: UnsafeMutableRawPointer?
+    private var sessionGeneration: UInt64 = 0
+    private var inFlightCount: Int = 0
+    private var isStopping: Bool = true
     private var currentTouchMode: PluggedInTouchMode = .direct
+
+    @discardableResult
+    private func withActiveHandle<T>(_ body: (UnsafeMutableRawPointer) -> T, fallback: () -> T) -> T {
+        condition.lock()
+        guard !isStopping, let handle = viewerHandle else {
+            condition.unlock()
+            return fallback()
+        }
+        inFlightCount += 1
+        condition.unlock()
+
+        defer {
+            condition.lock()
+            inFlightCount -= 1
+            if inFlightCount == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+        return body(handle)
+    }
+
+    private func withActiveHandle(_ body: (UnsafeMutableRawPointer) -> Void) {
+        withActiveHandle(body, fallback: {})
+    }
+
+    func hasActiveHandle() -> Bool {
+        condition.lock()
+        let active = !isStopping && viewerHandle != nil
+        condition.unlock()
+        return active
+    }
+
+    func currentGeneration() -> UInt64 {
+        condition.lock()
+        let gen = sessionGeneration
+        condition.unlock()
+        return gen
+    }
+
+    func activeSessionGeneration() -> UInt64? {
+        condition.lock()
+        let gen: UInt64? = (!isStopping && viewerHandle != nil) ? sessionGeneration : nil
+        condition.unlock()
+        return gen
+    }
+
+    func isAudioSessionActive() -> Bool {
+        audioSessionLock.lock()
+        let active = audioSessionGeneration != nil
+        audioSessionLock.unlock()
+        return active
+    }
 
     init() {
         self.renderer = PluggedInMetalRenderer()
@@ -74,7 +133,7 @@ final class PluggedInSessionCore: @unchecked Sendable {
     }
 
     deinit {
-        stopViewer()
+        _ = stopViewer()
         cancelPreparedPinnedViewer()
     }
 
@@ -94,10 +153,10 @@ final class PluggedInSessionCore: @unchecked Sendable {
             return nil
         }
 
-        lock.lock()
+        condition.lock()
         let stale = preparedHandle
         preparedHandle = prepared
-        lock.unlock()
+        condition.unlock()
 
         if let stale {
             plugged_in_ios_cancel_prepared_pinned_viewer(stale)
@@ -106,26 +165,26 @@ final class PluggedInSessionCore: @unchecked Sendable {
     }
 
     func cancelPreparedPinnedViewer() {
-        lock.lock()
+        condition.lock()
         let old = preparedHandle
         preparedHandle = nil
-        lock.unlock()
+        condition.unlock()
 
         if let old {
             plugged_in_ios_cancel_prepared_pinned_viewer(old)
         }
     }
 
-    func startPinnedViewer(grantJson: String, tracePath: String?, flightPath: String?) -> Bool {
-        stopViewer()
+    func startPinnedViewer(grantJson: String, tracePath: String?, flightPath: String?) -> (started: Bool, deactivationNotice: String?) {
+        let (_, _, deactivationNotice) = stopViewer()
 
-        lock.lock()
+        condition.lock()
         let prepared = preparedHandle
         preparedHandle = nil
         let mode = currentTouchMode
-        lock.unlock()
+        condition.unlock()
 
-        guard let prepared else { return false }
+        guard let prepared else { return (false, deactivationNotice) }
 
         let traceStr = tracePath ?? ""
         let flightStr = flightPath ?? ""
@@ -150,19 +209,21 @@ final class PluggedInSessionCore: @unchecked Sendable {
             plugged_in_ios_set_touch_mode(rawHandle, mode.rawValue)
         }
 
-        lock.lock()
+        condition.lock()
+        sessionGeneration &+= 1
         viewerHandle = rawHandle
-        lock.unlock()
+        isStopping = (rawHandle == nil)
+        condition.unlock()
 
-        return rawHandle != nil
+        return (rawHandle != nil, deactivationNotice)
     }
 
-    func startUnpinnedViewer(dialHost: String?, listenPort: UInt16, tracePath: String?) -> Bool {
-        stopViewer()
+    func startUnpinnedViewer(dialHost: String?, listenPort: UInt16, tracePath: String?) -> (started: Bool, deactivationNotice: String?) {
+        let (_, _, deactivationNotice) = stopViewer()
 
-        lock.lock()
+        condition.lock()
         let mode = currentTouchMode
-        lock.unlock()
+        condition.unlock()
 
         let trimmedDial = (dialHost ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let traceStr = tracePath ?? ""
@@ -184,22 +245,88 @@ final class PluggedInSessionCore: @unchecked Sendable {
             plugged_in_ios_set_touch_mode(rawHandle, mode.rawValue)
         }
 
-        lock.lock()
+        condition.lock()
+        sessionGeneration &+= 1
         viewerHandle = rawHandle
-        lock.unlock()
+        isStopping = (rawHandle == nil)
+        condition.unlock()
 
-        return rawHandle != nil
+        return (rawHandle != nil, deactivationNotice)
     }
 
-    func stopViewer() {
-        lock.lock()
+    @discardableResult
+    func stopViewer(expectedGeneration: UInt64? = nil) -> (stopped: Bool, postStopGeneration: UInt64, deactivationNotice: String?) {
+        condition.lock()
+        if let expected = expectedGeneration, sessionGeneration != expected {
+            let current = sessionGeneration
+            condition.unlock()
+            return (false, current, nil)
+        }
+        let stoppedGeneration = sessionGeneration
+        isStopping = true
+        while inFlightCount > 0 {
+            condition.wait()
+        }
+        if let expected = expectedGeneration, sessionGeneration != expected {
+            let current = sessionGeneration
+            condition.unlock()
+            return (false, current, nil)
+        }
         let oldHandle = viewerHandle
         viewerHandle = nil
-        lock.unlock()
+        sessionGeneration &+= 1
+        let postStopGeneration = sessionGeneration
+        condition.unlock()
 
         if let oldHandle {
             plugged_in_ios_stop_viewer(oldHandle)
         }
+        let notice = deactivateAudioSessionIfNeeded(forGeneration: expectedGeneration != nil ? stoppedGeneration : nil)
+        return (true, postStopGeneration, notice)
+    }
+
+    func activateAudioSessionIfNeeded(forGeneration generation: UInt64) -> Result<Bool, Error> {
+        #if os(iOS)
+        audioSessionLock.lock()
+        defer { audioSessionLock.unlock() }
+        if audioSessionGeneration == generation {
+            return .success(false)
+        }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            audioSessionGeneration = generation
+            return .success(true)
+        } catch {
+            return .failure(error)
+        }
+        #else
+        return .success(false)
+        #endif
+    }
+
+    @discardableResult
+    func deactivateAudioSessionIfNeeded(forGeneration expectedGeneration: UInt64? = nil) -> String? {
+        #if os(iOS)
+        audioSessionLock.lock()
+        defer { audioSessionLock.unlock() }
+        guard let activeGen = audioSessionGeneration else { return nil }
+        if let expectedGeneration, activeGen != expectedGeneration {
+            return nil
+        }
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            audioSessionGeneration = nil
+            return nil
+        } catch {
+            let message = "audio session deactivation failed: \(error.localizedDescription)"
+            NSLog("[PluggedInAppleSurface] %@", message)
+            return message
+        }
+        #else
+        return nil
+        #endif
     }
 
     func handleDecodedFrame(frameId: UInt32, width: Int, height: Int, iosurface: IOSurfaceRef) {
@@ -216,159 +343,150 @@ final class PluggedInSessionCore: @unchecked Sendable {
     }
 
     func notifyFramePresented(frameId: UInt32, presentedTime: Double) {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        plugged_in_ios_frame_presented(handle, frameId, presentedTime)
+        withActiveHandle { handle in
+            plugged_in_ios_frame_presented(handle, frameId, presentedTime)
+        }
     }
 
     func notifyFrameOverwritten(frameId: UInt32) {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        plugged_in_ios_frame_overwritten(handle, frameId)
+        withActiveHandle { handle in
+            plugged_in_ios_frame_overwritten(handle, frameId)
+        }
     }
 
     func setTouchMode(_ mode: PluggedInTouchMode) {
-        lock.lock()
+        condition.lock()
         currentTouchMode = mode
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        plugged_in_ios_set_touch_mode(handle, mode.rawValue)
+        condition.unlock()
+        withActiveHandle { handle in
+            plugged_in_ios_set_touch_mode(handle, mode.rawValue)
+        }
     }
 
     func sendTouch(action: Int32, normX: Float, normY: Float) {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        plugged_in_ios_send_touch(handle, action, normX, normY, 0)
+        withActiveHandle { handle in
+            plugged_in_ios_send_touch(handle, action, normX, normY, 0)
+        }
     }
 
     func sendPointerMove(normX: Float, normY: Float) {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        plugged_in_ios_send_pointer_move(handle, normX, normY, 0)
+        withActiveHandle { handle in
+            plugged_in_ios_send_pointer_move(handle, normX, normY, 0)
+        }
     }
 
     func sendMouseButton(button: UInt16, pressed: Bool) {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        plugged_in_ios_send_mouse_button(handle, button, pressed ? 1 : 0, 0)
+        withActiveHandle { handle in
+            plugged_in_ios_send_mouse_button(handle, button, pressed ? 1 : 0, 0)
+        }
     }
 
     func sendScroll(dxPx: Float, dyPx: Float, phase: Int32) {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        plugged_in_ios_send_scroll(handle, dxPx, dyPx, phase, 0)
+        withActiveHandle { handle in
+            plugged_in_ios_send_scroll(handle, dxPx, dyPx, phase, 0)
+        }
     }
 
     func sendKey(hidUsage: UInt16, pressed: Bool) {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        plugged_in_ios_send_key(handle, hidUsage, pressed ? 1 : 0, 0)
+        withActiveHandle { handle in
+            plugged_in_ios_send_key(handle, hidUsage, pressed ? 1 : 0, 0)
+        }
     }
 
     func forceKeyframe() {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        plugged_in_ios_force_keyframe(handle)
+        withActiveHandle { handle in
+            plugged_in_ios_force_keyframe(handle)
+        }
     }
 
     func releaseAllInputs() {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        plugged_in_ios_release_all_keys(handle)
+        withActiveHandle { handle in
+            plugged_in_ios_release_all_keys(handle)
+        }
     }
 
     func dumpFlightRecorder(to path: String, reason: String) {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let handle else { return }
-        path.withCString { pathCStr in
-            reason.withCString { reasonCStr in
-                plugged_in_ios_dump_flight_recorder(handle, pathCStr, reasonCStr)
+        withActiveHandle { handle in
+            path.withCString { pathCStr in
+                reason.withCString { reasonCStr in
+                    plugged_in_ios_dump_flight_recorder(handle, pathCStr, reasonCStr)
+                }
             }
         }
     }
 
     func currentStatsJson() -> String {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let rawJson = plugged_in_ios_get_stats_json(handle) else {
-            return "{\"status\":\"stopped\"}"
-        }
-        defer { plugged_in_ios_free_string(rawJson) }
-        return String(cString: rawJson)
+        withActiveHandle({ handle in
+            guard let rawJson = plugged_in_ios_get_stats_json(handle) else {
+                return "{\"status\":\"stopped\"}"
+            }
+            defer { plugged_in_ios_free_string(rawJson) }
+            return String(cString: rawJson)
+        }, fallback: { "{\"status\":\"stopped\"}" })
     }
 
     func currentWanHudJson() -> String {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let rawJson = plugged_in_ios_get_wan_hud_json(handle) else { return "{}" }
-        defer { plugged_in_ios_free_string(rawJson) }
-        return String(cString: rawJson)
+        withActiveHandle({ handle in
+            guard let rawJson = plugged_in_ios_get_wan_hud_json(handle) else { return "{}" }
+            defer { plugged_in_ios_free_string(rawJson) }
+            return String(cString: rawJson)
+        }, fallback: { "{}" })
     }
 
     func notifyNetworkChange(kind: Int32, interfaceName: String?) {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        if let interfaceName {
-            interfaceName.withCString { plugged_in_ios_notify_network_change(handle, kind, $0) }
-        } else {
-            plugged_in_ios_notify_network_change(handle, kind, nil)
+        withActiveHandle { handle in
+            if let interfaceName {
+                interfaceName.withCString { plugged_in_ios_notify_network_change(handle, kind, $0) }
+            } else {
+                plugged_in_ios_notify_network_change(handle, kind, nil)
+            }
         }
     }
 
     func carrierTierCode() -> UInt8 {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        return plugged_in_ios_get_carrier_tier(handle)
+        withActiveHandle({ handle in
+            plugged_in_ios_get_carrier_tier(handle)
+        }, fallback: { 6 })
     }
 
     func startStress(_ preset: PluggedInStressPreset) -> Bool {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        return preset.rawValue.withCString { plugged_in_ios_stress_start(handle, $0) } != 0
+        withActiveHandle({ handle in
+            preset.rawValue.withCString { plugged_in_ios_stress_start(handle, $0) } != 0
+        }, fallback: { false })
     }
 
     func stopStress() {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        plugged_in_ios_stress_stop(handle)
+        withActiveHandle { handle in
+            plugged_in_ios_stress_stop(handle)
+        }
     }
 
     func exportFlightRecorderBundleJson() -> String {
-        lock.lock()
-        let handle = viewerHandle
-        lock.unlock()
-        guard let rawJson = plugged_in_ios_export_flight_recorder_bundle_json(handle) else {
-            return "{}"
-        }
-        defer { plugged_in_ios_free_string(rawJson) }
-        return String(cString: rawJson)
+        withActiveHandle({ handle in
+            guard let rawJson = plugged_in_ios_export_flight_recorder_bundle_json(handle) else {
+                return "{}"
+            }
+            defer { plugged_in_ios_free_string(rawJson) }
+            return String(cString: rawJson)
+        }, fallback: { "{}" })
+    }
+
+    func soundStateCode() -> Int32 {
+        withActiveHandle({ handle in
+            plugged_in_ios_get_sound_state(handle)
+        }, fallback: { PluggedInSoundState.unavailable.rawValue })
+    }
+
+    func setAudioMuted(_ muted: Bool) -> Bool {
+        withActiveHandle({ handle in
+            plugged_in_ios_set_audio_muted(handle, muted ? 1 : 0) != 0
+        }, fallback: { false })
+    }
+
+    func cancelSoundRequest() -> Bool {
+        withActiveHandle({ handle in
+            plugged_in_ios_cancel_sound_request(handle) != 0
+        }, fallback: { false })
     }
 }
 
@@ -377,6 +495,7 @@ final class PluggedInSessionCore: @unchecked Sendable {
 @MainActor
 public final class PluggedInViewerSession: ObservableObject {
     @Published public private(set) var stats = PluggedInViewerStats()
+    @Published public private(set) var soundState: PluggedInSoundState = .unavailable
     @Published public private(set) var cursorSnapshot = PluggedInCursorSnapshot.hidden
     @Published public private(set) var isRunning = false
     /// 3-tier WAN HUD state (carrier tier, `Relayed · Low-Bandwidth` pill, stress counters).
@@ -403,6 +522,7 @@ public final class PluggedInViewerSession: ObservableObject {
     private var lastUnpinnedConfig: UnpinnedConfig?
     private var shouldAutoResumeUnpinned = false
     private var defaultFlightPath: String?
+    private var audioSessionNotice: String?
 
     public init() {
         core.onCursorUpdate = { [weak self] snapshot in
@@ -415,7 +535,7 @@ public final class PluggedInViewerSession: ObservableObject {
     }
 
     deinit {
-        core.stopViewer()
+        _ = core.stopViewer()
         core.cancelPreparedPinnedViewer()
     }
 
@@ -473,18 +593,22 @@ public final class PluggedInViewerSession: ObservableObject {
         shouldAutoResumeUnpinned = false
         lastUnpinnedConfig = nil
         defaultFlightPath = flightPath
-        let started = core.startPinnedViewer(
+        let (started, deactivationNotice) = core.startPinnedViewer(
             grantJson: grantJson,
             tracePath: tracePath,
             flightPath: flightPath
         )
+        audioSessionNotice = deactivationNotice
         isRunning = started
         if started {
+            if let deactivationNotice {
+                stats.notice = deactivationNotice
+            }
             startPolling()
         } else {
             stopPolling()
             stats.status = "error"
-            stats.notice = "failed to start pinned viewer"
+            stats.notice = deactivationNotice ?? "failed to start pinned viewer"
         }
         return started
     }
@@ -504,18 +628,25 @@ public final class PluggedInViewerSession: ObservableObject {
             flightPath: flightPath
         )
         defaultFlightPath = flightPath
-        let started = core.startUnpinnedViewer(
+        let (started, deactivationNotice) = core.startUnpinnedViewer(
             dialHost: dialHost,
             listenPort: listenPort,
             tracePath: tracePath
         )
+        audioSessionNotice = deactivationNotice
         shouldAutoResumeUnpinned = started
         isRunning = started
         if started {
+            if let deactivationNotice {
+                stats.notice = deactivationNotice
+            }
             startPolling()
         } else {
             stopPolling()
             stats.status = "error"
+            if let deactivationNotice {
+                stats.notice = deactivationNotice
+            }
         }
         return started
     }
@@ -526,9 +657,14 @@ public final class PluggedInViewerSession: ObservableObject {
             shouldAutoResumeUnpinned = false
         }
         stopPolling()
-        core.stopViewer()
+        let (_, _, deactivationNotice) = core.stopViewer()
+        audioSessionNotice = deactivationNotice
         isRunning = false
         stats.status = "stopped"
+        if let deactivationNotice {
+            stats.notice = deactivationNotice
+        }
+        soundState = .unavailable
         cursorSnapshot = .hidden
         metalView?.updateCursor(.hidden)
     }
@@ -540,15 +676,23 @@ public final class PluggedInViewerSession: ObservableObject {
             shouldAutoResumeUnpinned = false
         }
         stopPolling()
+        let targetGeneration = core.currentGeneration()
         let sessionCore = self.core
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        let (stopped, postStopGeneration, deactivationNotice) = await withCheckedContinuation { (continuation: CheckedContinuation<(Bool, UInt64, String?), Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
-                sessionCore.stopViewer()
-                continuation.resume()
+                continuation.resume(returning: sessionCore.stopViewer(expectedGeneration: targetGeneration))
             }
         }
+        guard stopped, core.currentGeneration() == postStopGeneration else {
+            return
+        }
+        audioSessionNotice = deactivationNotice
         isRunning = false
         stats.status = "stopped"
+        if let deactivationNotice {
+            stats.notice = deactivationNotice
+        }
+        soundState = .unavailable
         cursorSnapshot = .hidden
         metalView?.updateCursor(.hidden)
     }
@@ -625,6 +769,101 @@ public final class PluggedInViewerSession: ObservableObject {
         core.exportFlightRecorderBundleJson()
     }
 
+    /// States where the user cannot unmute audio without reconnecting.
+    private static func isUnmuteBlockedSoundState(_ state: PluggedInSoundState) -> Bool {
+        switch state {
+        case .stopped, .unavailable, .outputFailed, .captureFailed, .interrupted:
+            return true
+        case .off, .waiting, .receiving, .muted, .awaitingHost, .timedOut:
+            return false
+        }
+    }
+
+    /// States where an active playback `AVAudioSession` is warranted. All other states
+    /// (including `.off`, `.muted`, `.timedOut`, and terminal states) release the audio session
+    /// and retry deactivation if a prior attempt failed.
+    private static func needsAudioSessionActive(_ state: PluggedInSoundState) -> Bool {
+        switch state {
+        case .waiting, .receiving, .awaitingHost:
+            return true
+        case .off, .muted, .timedOut, .stopped, .unavailable, .outputFailed, .captureFailed, .interrupted:
+            return false
+        }
+    }
+
+    /// Mute or unmute viewer audio playback. On unmute, verifies session eligibility and
+    /// configures `AVAudioSession` for playback-only (`mixWithOthers`) so iOS never requests
+    /// microphone permission; activation failures prevent unmuting and return `false`.
+    @discardableResult
+    public func setAudioMuted(_ muted: Bool) -> Bool {
+        if muted {
+            let ok = core.setAudioMuted(true)
+            soundState = PluggedInSoundState(code: core.soundStateCode())
+            let notice = core.deactivateAudioSessionIfNeeded()
+            audioSessionNotice = notice
+            if let notice {
+                stats.notice = notice
+            }
+            return ok
+        }
+
+        guard let activeGeneration = core.activeSessionGeneration() else {
+            soundState = .unavailable
+            let notice = core.deactivateAudioSessionIfNeeded()
+            audioSessionNotice = notice
+            if let notice {
+                stats.notice = notice
+            }
+            return false
+        }
+        let current = PluggedInSoundState(code: core.soundStateCode())
+        soundState = current
+        if Self.isUnmuteBlockedSoundState(current) {
+            let notice = core.deactivateAudioSessionIfNeeded()
+            audioSessionNotice = notice
+            if let notice {
+                stats.notice = notice
+            }
+            return false
+        }
+
+        let activatedHere: Bool
+        switch core.activateAudioSessionIfNeeded(forGeneration: activeGeneration) {
+        case .success(let didActivate):
+            activatedHere = didActivate
+            audioSessionNotice = nil
+        case .failure(let error):
+            let message = "audio session activation failed: \(error.localizedDescription)"
+            audioSessionNotice = message
+            stats.notice = message
+            return false
+        }
+
+        let ok = core.setAudioMuted(false)
+        soundState = PluggedInSoundState(code: core.soundStateCode())
+        if !ok && (activatedHere || !Self.needsAudioSessionActive(soundState)) {
+            let notice = core.deactivateAudioSessionIfNeeded(forGeneration: activeGeneration)
+            audioSessionNotice = notice
+            if let notice {
+                stats.notice = notice
+            }
+        }
+        return ok
+    }
+
+    /// Cancel a pending viewer sound request and deactivate `AVAudioSession` if activated by us.
+    @discardableResult
+    public func cancelSoundRequest() -> Bool {
+        let ok = core.cancelSoundRequest()
+        soundState = PluggedInSoundState(code: core.soundStateCode())
+        let notice = core.deactivateAudioSessionIfNeeded()
+        audioSessionNotice = notice
+        if let notice {
+            stats.notice = notice
+        }
+        return ok
+    }
+
     /// Return the latest raw `ProbeStatsSnapshot` JSON string directly from the native layer.
     public func currentStatsJson() -> String {
         core.currentStatsJson()
@@ -662,6 +901,13 @@ public final class PluggedInViewerSession: ObservableObject {
             return
         }
         stats = decoded
+        soundState = decoded.typedSoundState
+        if !Self.needsAudioSessionActive(soundState), core.isAudioSessionActive() {
+            audioSessionNotice = core.deactivateAudioSessionIfNeeded()
+        }
+        if let notice = audioSessionNotice {
+            stats.notice = notice
+        }
         if let hudData = core.currentWanHudJson().data(using: .utf8),
            let hud = try? decoder.decode(PluggedInWanHud.self, from: hudData) {
             wanHud = hud

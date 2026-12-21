@@ -123,9 +123,17 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
     public var isRelayedLowBandwidth: Bool = false
     /// `"Relayed · Low-Bandwidth"` while relayed.
     public var relayedPill: String?
+    /// Stable lowercase viewer audio state slug.
+    public var soundState: String = "unavailable"
+    /// Stable viewer audio state numeric code (`PluggedInSoundState.rawValue`).
+    public var soundStateCode: UInt8 = 7
 
     /// Typed carrier tier.
     public var carrierTier: PluggedInCarrierTier { PluggedInCarrierTier(code: carrierTierCode) }
+    /// Typed viewer audio state.
+    public var typedSoundState: PluggedInSoundState {
+        PluggedInSoundState(code: Int32(soundStateCode))
+    }
 
     public init() {}
 
@@ -152,6 +160,8 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
         case carrierTierCode = "carrier_tier_code"
         case isRelayedLowBandwidth = "is_relayed_low_bandwidth"
         case relayedPill = "relayed_pill"
+        case soundState = "sound_state"
+        case soundStateCode = "sound_state_code"
     }
 
     public init(from decoder: Decoder) throws {
@@ -178,6 +188,27 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
         carrierTierCode = try c.decodeIfPresent(UInt8.self, forKey: .carrierTierCode) ?? 6
         isRelayedLowBandwidth = try c.decodeIfPresent(Bool.self, forKey: .isRelayedLowBandwidth) ?? false
         relayedPill = try c.decodeIfPresent(String.self, forKey: .relayedPill)
+        soundState = try c.decodeIfPresent(String.self, forKey: .soundState) ?? "unavailable"
+        soundStateCode = try c.decodeIfPresent(UInt8.self, forKey: .soundStateCode) ?? 7
+    }
+}
+
+/// Viewer audio playback state matching `plugged_in_session::audio::SoundState`.
+public enum PluggedInSoundState: Int32, Equatable, Sendable {
+    case off = 0
+    case waiting = 1
+    case receiving = 2
+    case muted = 3
+    case stopped = 4
+    case awaitingHost = 5
+    case timedOut = 6
+    case unavailable = 7
+    case outputFailed = 8
+    case captureFailed = 9
+    case interrupted = 10
+
+    public init(code: Int32) {
+        self = PluggedInSoundState(rawValue: code) ?? .unavailable
     }
 }
 

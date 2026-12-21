@@ -241,6 +241,7 @@ where
                     stale_timeout,
                 )
             {
+                exiting.store(true, Ordering::Release);
                 eprintln!("screen audio stopped: {error}");
             }
             worker_ingress.close();
@@ -2048,5 +2049,263 @@ mod tests {
             assert_eq!(&paq[..4], b"PAQ1");
             playback.stop();
         });
+    }
+
+    #[test]
+    fn persistent_decode_error_fails_playback_runner_to_output_failed() {
+        use plugged_in_media::audio_output::mobile::{
+            DecodeFailureTracker, MAX_CONSECUTIVE_DECODE_FAILURES,
+        };
+
+        struct FailingDecodeOutput {
+            tracker: DecodeFailureTracker,
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl PlaybackOutput for FailingDecodeOutput {
+            fn silence_buffer(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn clear(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn concealment_wait(&self) -> Option<Duration> {
+                None
+            }
+            fn conceal_if_due(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
+                Ok(Some(0))
+            }
+            fn play(&mut self, tick: Tick) -> Result<(), String> {
+                if matches!(tick, Tick::Data(_, _)) {
+                    self.attempts.fetch_add(1, Ordering::AcqRel);
+                    return self
+                        .tracker
+                        .record_failure("AudioConverterFillComplexBuffer failed");
+                }
+                Ok(())
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let mut playback = playback_with_output(TRACK, Duration::from_millis(250), move |_, _| {
+            Ok(FailingDecodeOutput {
+                tracker: DecodeFailureTracker::new(MAX_CONSECUTIVE_DECODE_FAILURES),
+                attempts: attempts_cb,
+            })
+        })
+        .expect("lazy open succeeds");
+        playback.mark_request_issued_for_test();
+
+        let (tx, _rx) = plugged_in_transport::SimSession::pair(
+            plugged_in_transport::NetProfile::LAN_CLEAN,
+            505,
+        );
+        let now = Instant::now();
+        for id in 0..=(MAX_CONSECUTIVE_DECODE_FAILURES as u64 + 1) {
+            playback.receive(&packet(id), now + Duration::from_millis(id * 5));
+        }
+
+        assert!(wait_until(Duration::from_millis(500), || {
+            playback.sink.failed()
+        }));
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            MAX_CONSECUTIVE_DECODE_FAILURES + 1
+        );
+        playback.tick(&tx, now + Duration::from_millis(50));
+        assert_eq!(playback.status.get(), SoundState::OutputFailed);
+    }
+
+    #[test]
+    fn mute_and_resume_clears_stale_pcm_and_reinitialises_lazily() {
+        struct LazyMobileOutput {
+            decoder_initialised: Arc<AtomicBool>,
+            device_open: Arc<AtomicBool>,
+            init_count: Arc<AtomicUsize>,
+            clear_count: Arc<AtomicUsize>,
+            played_ids: Arc<Mutex<Vec<u64>>>,
+        }
+
+        impl PlaybackOutput for LazyMobileOutput {
+            fn is_open(&self) -> bool {
+                self.device_open.load(Ordering::Acquire)
+            }
+            fn warm(&mut self) -> bool {
+                if !self.decoder_initialised.load(Ordering::Acquire) {
+                    self.decoder_initialised.store(true, Ordering::Release);
+                    self.init_count.fetch_add(1, Ordering::AcqRel);
+                }
+                self.device_open.store(true, Ordering::Release);
+                true
+            }
+            fn silence_buffer(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn clear(&mut self) -> Result<(), String> {
+                self.device_open.store(false, Ordering::Release);
+                self.decoder_initialised.store(false, Ordering::Release);
+                self.clear_count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            fn concealment_wait(&self) -> Option<Duration> {
+                None
+            }
+            fn conceal_if_due(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
+                Ok(Some(0))
+            }
+            fn play(&mut self, tick: Tick) -> Result<(), String> {
+                if let Tick::Data(id, _) = tick {
+                    if !self.decoder_initialised.load(Ordering::Acquire) {
+                        self.decoder_initialised.store(true, Ordering::Release);
+                        self.init_count.fetch_add(1, Ordering::AcqRel);
+                    }
+                    self.device_open.store(true, Ordering::Release);
+                    self.played_ids.lock().unwrap().push(id);
+                }
+                Ok(())
+            }
+        }
+
+        let decoder_initialised = Arc::new(AtomicBool::new(false));
+        let device_open = Arc::new(AtomicBool::new(false));
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let clear_count = Arc::new(AtomicUsize::new(0));
+        let played_ids = Arc::new(Mutex::new(Vec::new()));
+
+        let d_init = Arc::clone(&decoder_initialised);
+        let d_open = Arc::clone(&device_open);
+        let ic = Arc::clone(&init_count);
+        let cc = Arc::clone(&clear_count);
+        let pids = Arc::clone(&played_ids);
+
+        let mut playback = playback_with_output(TRACK, Duration::from_millis(250), move |_, _| {
+            Ok(LazyMobileOutput {
+                decoder_initialised: d_init,
+                device_open: d_open,
+                init_count: ic,
+                clear_count: cc,
+                played_ids: pids,
+            })
+        })
+        .expect("lazy open succeeds immediately")
+        .wait_for_user();
+        playback.mark_request_issued_for_test();
+
+        // While waiting for user (muted/not opted in), zero codec or device init happens.
+        assert!(!decoder_initialised.load(Ordering::Acquire));
+        assert!(!device_open.load(Ordering::Acquire));
+        assert_eq!(init_count.load(Ordering::Acquire), 0);
+
+        // Unmute: warms lazily and plays fresh audio.
+        playback.mute(false);
+        assert!(wait_until(Duration::from_millis(300), || {
+            playback.sink.ready_for_stream()
+        }));
+        assert_eq!(init_count.load(Ordering::Acquire), 1);
+        let now = Instant::now();
+        playback.receive(&packet(0), now);
+        playback.receive(&packet(1), now + Duration::from_millis(5));
+        assert!(wait_until(Duration::from_millis(300), || {
+            played_ids.lock().unwrap().len() >= 2
+        }));
+
+        // Mute: clears output and resets decoder; stale packet arriving while muted is dropped.
+        playback.mute(true);
+        assert!(wait_until(Duration::from_millis(300), || {
+            clear_count.load(Ordering::Acquire) >= 1
+        }));
+        assert!(!device_open.load(Ordering::Acquire));
+        assert!(!decoder_initialised.load(Ordering::Acquire));
+        playback.receive(&packet(2), now + Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(20));
+        assert!(!played_ids.lock().unwrap().contains(&2));
+
+        // Resume: re-opens device and re-initialises decoder lazily; only fresh packets play.
+        playback.mute(false);
+        assert!(wait_until(Duration::from_millis(300), || {
+            playback.sink.ready_for_stream()
+        }));
+        assert_eq!(init_count.load(Ordering::Acquire), 2);
+        playback.receive(&packet(3), now + Duration::from_millis(40));
+        assert!(wait_until(Duration::from_millis(300), || {
+            played_ids.lock().unwrap().contains(&3)
+        }));
+        assert!(!played_ids.lock().unwrap().contains(&2));
+        playback.stop();
+    }
+
+    #[test]
+    fn device_disconnection_error_callback_transitions_playback_to_output_failed() {
+        struct DisconnectableOutput {
+            device_failed: Arc<AtomicBool>,
+            last_error: Arc<AtomicI32>,
+        }
+
+        impl PlaybackOutput for DisconnectableOutput {
+            fn silence_buffer(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn clear(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn concealment_wait(&self) -> Option<Duration> {
+                None
+            }
+            fn conceal_if_due(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
+                if self.device_failed.load(Ordering::Acquire) {
+                    let code = self.last_error.load(Ordering::Acquire);
+                    return Err(format!("AAudio stream disconnected ({code})"));
+                }
+                Ok(Some(0))
+            }
+            fn play(&mut self, _tick: Tick) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        use std::sync::atomic::AtomicI32;
+        let device_failed = Arc::new(AtomicBool::new(false));
+        let last_error = Arc::new(AtomicI32::new(0));
+        let df = Arc::clone(&device_failed);
+        let le = Arc::clone(&last_error);
+
+        let mut playback = playback_with_output(TRACK, Duration::from_millis(250), move |_, _| {
+            Ok(DisconnectableOutput {
+                device_failed: df,
+                last_error: le,
+            })
+        })
+        .expect("open succeeds");
+        playback.mark_request_issued_for_test();
+
+        let (tx, _rx) = plugged_in_transport::SimSession::pair(
+            plugged_in_transport::NetProfile::LAN_CLEAN,
+            606,
+        );
+        let now = Instant::now();
+        playback.receive(&packet(0), now);
+        thread::sleep(Duration::from_millis(20));
+        assert!(!playback.sink.failed());
+
+        // Simulate OS error callback firing (`AAUDIO_ERROR_DISCONNECTED = -899`).
+        last_error.store(-899, Ordering::Release);
+        device_failed.store(true, Ordering::Release);
+        playback.receive(&packet(1), now + Duration::from_millis(25));
+
+        assert!(wait_until(Duration::from_millis(500), || {
+            playback.sink.failed()
+        }));
+        playback.tick(&tx, now + Duration::from_millis(30));
+        assert_eq!(playback.status.get(), SoundState::OutputFailed);
     }
 }

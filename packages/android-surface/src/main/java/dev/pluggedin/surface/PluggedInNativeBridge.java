@@ -40,6 +40,19 @@ public final class PluggedInNativeBridge {
     public static final int NETWORK_ETHERNET = 2;
     public static final int NETWORK_OFFLINE = 3;
 
+    /** Viewer audio state codes matching {@code plugged_in_session::audio::SoundState}. */
+    public static final int SOUND_STATE_OFF = 0;
+    public static final int SOUND_STATE_WAITING = 1;
+    public static final int SOUND_STATE_RECEIVING = 2;
+    public static final int SOUND_STATE_MUTED = 3;
+    public static final int SOUND_STATE_STOPPED = 4;
+    public static final int SOUND_STATE_AWAITING_HOST = 5;
+    public static final int SOUND_STATE_TIMED_OUT = 6;
+    public static final int SOUND_STATE_UNAVAILABLE = 7;
+    public static final int SOUND_STATE_OUTPUT_FAILED = 8;
+    public static final int SOUND_STATE_CAPTURE_FAILED = 9;
+    public static final int SOUND_STATE_INTERRUPTED = 10;
+
     /** Stress presets accepted by {@link #stressStart(long, String)}. */
     public static final String STRESS_PATH_ROAM = "path_roam";
     public static final String STRESS_NETEM_LOSS_2PCT = "netem_loss_2pct";
@@ -248,6 +261,21 @@ public final class PluggedInNativeBridge {
         return LOADED ? nativeExportFlightRecorderBundleJson(handle) : "{}";
     }
 
+    /** Current viewer sound state code ({@code SOUND_STATE_*}); UNAVAILABLE when stopped/legacy. */
+    public static int getSoundState(long handle) {
+        return LOADED ? nativeGetSoundState(handle) : SOUND_STATE_UNAVAILABLE;
+    }
+
+    /** Mute or unmute local viewer audio playback. Returns {@code true} if forwarded. */
+    public static boolean setAudioMuted(long handle, boolean muted) {
+        return LOADED && handle != 0L && nativeSetAudioMuted(handle, muted);
+    }
+
+    /** Cancel a pending viewer sound request. Returns {@code true} if forwarded. */
+    public static boolean cancelSoundRequest(long handle) {
+        return LOADED && handle != 0L && nativeCancelSoundRequest(handle);
+    }
+
     private static native long nativePreparePinnedViewer();
 
     private static native long nativePreparePinnedViewerForDirection(int directionCode);
@@ -341,4 +369,10 @@ public final class PluggedInNativeBridge {
     private static native void nativeStressStop(long handle);
 
     private static native String nativeExportFlightRecorderBundleJson(long handle);
+
+    private static native int nativeGetSoundState(long handle);
+
+    private static native boolean nativeSetAudioMuted(long handle, boolean muted);
+
+    private static native boolean nativeCancelSoundRequest(long handle);
 }

@@ -54,7 +54,8 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
 
     private volatile Surface currentSurface;
     private Surface lastNotifiedSurface;
-    private volatile long nativeHandle = 0L;
+    private volatile PluggedInViewerSession session;
+    private volatile long sessionGeneration = 0L;
     private int videoWidth = 1920;
     private int videoHeight = 1080;
     private long lastPackedCursor = 0L;
@@ -64,15 +65,18 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         @Override
         public void doFrame(long frameTimeNanos) {
             vsyncScheduled.set(false);
-            long h = nativeHandle;
-            if (h != 0L && PluggedInNativeBridge.isLoaded()) {
-                PluggedInNativeBridge.notifyVsync(h, 0, frameTimeNanos);
-                long packed = PluggedInNativeBridge.getCursorPacked(h);
-                if (packed != lastPackedCursor) {
-                    lastPackedCursor = packed;
-                    final long cursorBits = packed;
-                    mainHandler.post(() -> applyCursorOverlay(cursorBits));
-                }
+            PluggedInViewerSession s = session;
+            long gen = sessionGeneration;
+            if (s != null && gen != 0L && PluggedInNativeBridge.isLoaded()) {
+                s.withActiveHandleIfGeneration(gen, h -> {
+                    PluggedInNativeBridge.notifyVsync(h, 0, frameTimeNanos);
+                    long packed = PluggedInNativeBridge.getCursorPacked(h);
+                    if (packed != lastPackedCursor) {
+                        lastPackedCursor = packed;
+                        final long cursorBits = packed;
+                        mainHandler.post(() -> applyCursorOverlay(cursorBits));
+                    }
+                });
             }
         }
     };
@@ -232,48 +236,57 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
     }
 
     public void setTouchMode(int mode) {
-        this.touchMode = (mode == PluggedInNativeBridge.TOUCH_MODE_TRACKPAD)
+        final int normalized = (mode == PluggedInNativeBridge.TOUCH_MODE_TRACKPAD)
                 ? PluggedInNativeBridge.TOUCH_MODE_TRACKPAD
                 : PluggedInNativeBridge.TOUCH_MODE_DIRECT;
-        long h = nativeHandle;
-        if (h != 0L) {
-            PluggedInNativeBridge.setTouchMode(h, this.touchMode);
+        this.touchMode = normalized;
+        PluggedInViewerSession s = session;
+        long gen = sessionGeneration;
+        if (s != null && gen != 0L) {
+            s.withActiveHandleIfGeneration(gen, h -> PluggedInNativeBridge.setTouchMode(h, normalized));
         }
     }
 
     /**
-     * Bind a live native viewer handle to this surface view, synchronizing touch mode and starting
-     * the on-demand {@link Choreographer} vsync + 120 Hz {@code PICR} cursor loop.
+     * Bind an active {@link PluggedInViewerSession} generation to this surface view so all JNI
+     * calls run strictly inside the session's active-handle teardown gate.
      */
-    public void attachNativeHandle(long handle, Surface initialSurface) {
-        detachNativeHandle();
-        if (handle == 0L) {
+    void attachSession(PluggedInViewerSession newSession, long generation, Surface initialSurface) {
+        detachSession();
+        if (newSession == null || generation == 0L) {
             return;
         }
         synchronized (surfaceWaitLock) {
             lastNotifiedSurface = initialSurface;
         }
-        nativeHandle = handle;
+        session = newSession;
+        sessionGeneration = generation;
         lastPackedCursor = 0L;
-        PluggedInNativeBridge.setTouchMode(handle, touchMode);
+        final int mode = touchMode;
+        newSession.withActiveHandleIfGeneration(
+                generation,
+                h -> PluggedInNativeBridge.setTouchMode(h, mode));
 
-        Surface activeSurface = getCurrentSurface();
+        final Surface activeSurface = getCurrentSurface();
         if (activeSurface != null && activeSurface.isValid() && activeSurface != initialSurface) {
             synchronized (surfaceWaitLock) {
                 lastNotifiedSurface = activeSurface;
             }
-            PluggedInNativeBridge.updateSurface(handle, activeSurface);
+            newSession.withActiveHandleIfGeneration(
+                    generation,
+                    h -> PluggedInNativeBridge.updateSurface(h, activeSurface));
         }
 
         vsyncScheduled.set(false);
-        startVsyncWaiterThread(handle);
+        startVsyncWaiterThread(newSession, generation);
     }
 
     /**
-     * Detach the current native viewer handle without destroying the view's vsync thread.
+     * Detach the current viewer session without destroying the view's vsync thread.
      */
-    public void detachNativeHandle() {
-        nativeHandle = 0L;
+    void detachSession() {
+        session = null;
+        sessionGeneration = 0L;
         vsyncScheduled.set(false);
         synchronized (surfaceWaitLock) {
             lastNotifiedSurface = null;
@@ -293,7 +306,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
      * {@code onDestroy}).
      */
     public void release() {
-        detachNativeHandle();
+        detachSession();
         HandlerThread t = vsyncThread;
         vsyncThread = null;
         vsyncHandler = null;
@@ -307,14 +320,17 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
      * if mapped to a USB HID Usage Page {@code 0x07} keycode).
      */
     public boolean handleKeyEvent(KeyEvent event) {
-        long h = nativeHandle;
-        if (h != 0L && event != null) {
+        PluggedInViewerSession s = session;
+        long gen = sessionGeneration;
+        if (s != null && gen != 0L && event != null) {
             int action = event.getAction();
             if (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP) {
-                boolean pressed = (action == KeyEvent.ACTION_DOWN);
-                if (PluggedInNativeBridge.sendKey(h, event.getKeyCode(), pressed, 0L)) {
-                    return true;
-                }
+                final boolean pressed = (action == KeyEvent.ACTION_DOWN);
+                final int keyCode = event.getKeyCode();
+                return Boolean.TRUE.equals(s.withActiveHandleIfGeneration(
+                        gen,
+                        h -> PluggedInNativeBridge.sendKey(h, keyCode, pressed, 0L),
+                        Boolean.FALSE));
             }
         }
         return false;
@@ -339,18 +355,21 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
             }
         }
         boolean shouldNotify = false;
-        long h = nativeHandle;
+        PluggedInViewerSession activeSession = session;
+        long gen = sessionGeneration;
         synchronized (surfaceWaitLock) {
             currentSurface = s;
             surfaceWaitLock.notifyAll();
-            if (h != 0L && s != lastNotifiedSurface) {
+            if (activeSession != null && gen != 0L && s != lastNotifiedSurface) {
                 lastNotifiedSurface = s;
                 shouldNotify = true;
             }
         }
         Log.i(TAG, "SurfaceView surfaceCreated (120Hz opt-in)");
         if (shouldNotify) {
-            PluggedInNativeBridge.updateSurface(h, s);
+            activeSession.withActiveHandleIfGeneration(
+                    gen,
+                    h -> PluggedInNativeBridge.updateSurface(h, s));
         }
     }
 
@@ -364,19 +383,22 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
             }
         }
         boolean shouldNotify = false;
-        long h = nativeHandle;
+        PluggedInViewerSession activeSession = session;
+        long gen = sessionGeneration;
         synchronized (surfaceWaitLock) {
             currentSurface = s;
             surfaceWaitLock.notifyAll();
             // Avoid redundant `AMediaCodec_setOutputSurface` reconfigures when only layout bounds changed.
-            if (h != 0L && s != lastNotifiedSurface) {
+            if (activeSession != null && gen != 0L && s != lastNotifiedSurface) {
                 lastNotifiedSurface = s;
                 shouldNotify = true;
             }
         }
         Log.i(TAG, "SurfaceView surfaceChanged " + width + "x" + height + " fmt=" + format);
         if (shouldNotify) {
-            PluggedInNativeBridge.updateSurface(h, s);
+            activeSession.withActiveHandleIfGeneration(
+                    gen,
+                    h -> PluggedInNativeBridge.updateSurface(h, s));
         }
     }
 
@@ -387,9 +409,12 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
             lastNotifiedSurface = null;
         }
         Log.i(TAG, "SurfaceView surfaceDestroyed");
-        long h = nativeHandle;
-        if (h != 0L) {
-            PluggedInNativeBridge.updateSurface(h, null);
+        PluggedInViewerSession activeSession = session;
+        long gen = sessionGeneration;
+        if (activeSession != null && gen != 0L) {
+            activeSession.withActiveHandleIfGeneration(
+                    gen,
+                    h -> PluggedInNativeBridge.updateSurface(h, null));
         }
     }
 
@@ -402,14 +427,18 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         vsyncHandler = new Handler(vsyncThread.getLooper());
     }
 
-    private void startVsyncWaiterThread(final long handle) {
+    private void startVsyncWaiterThread(
+            final PluggedInViewerSession targetSession,
+            final long generation) {
         ensureVsyncThread();
         final Handler vh = vsyncHandler;
         Thread waiter = new Thread(() -> {
-            while (nativeHandle == handle && PluggedInNativeBridge.waitPendingVsync(handle)) {
+            while (session == targetSession
+                    && sessionGeneration == generation
+                    && targetSession.waitPendingVsync(generation)) {
                 if (vsyncScheduled.compareAndSet(false, true)) {
                     vh.post(() -> {
-                        if (nativeHandle == handle) {
+                        if (session == targetSession && sessionGeneration == generation) {
                             Choreographer.getInstance().postFrameCallback(vsyncCallback);
                         } else {
                             vsyncScheduled.set(false);
@@ -458,81 +487,91 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
     }
 
     private boolean handleGenericMotion(View view, MotionEvent event) {
-        long h = nativeHandle;
-        if (h == 0L || !PluggedInNativeBridge.isLoaded()) {
+        PluggedInViewerSession s = session;
+        long gen = sessionGeneration;
+        if (s == null || gen == 0L || !PluggedInNativeBridge.isLoaded()) {
             return false;
         }
-        int w = view.getWidth();
-        int hPx = view.getHeight();
+        final int w = view.getWidth();
+        final int hPx = view.getHeight();
         if (w <= 0 || hPx <= 0) {
             return false;
         }
-        int action = event.getActionMasked();
+        final int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_HOVER_MOVE || action == MotionEvent.ACTION_HOVER_ENTER) {
-            int history = event.getHistorySize();
-            for (int k = 0; k < history; k++) {
-                float hx = event.getHistoricalX(0, k) / (float) w;
-                float hy = event.getHistoricalY(0, k) / (float) hPx;
-                PluggedInNativeBridge.sendPointerMove(h, hx, hy, 0L);
-            }
-            PluggedInNativeBridge.sendPointerMove(h, event.getX() / (float) w, event.getY() / (float) hPx, 0L);
-            return true;
+            return Boolean.TRUE.equals(s.withActiveHandleIfGeneration(gen, h -> {
+                int history = event.getHistorySize();
+                for (int k = 0; k < history; k++) {
+                    float hx = event.getHistoricalX(0, k) / (float) w;
+                    float hy = event.getHistoricalY(0, k) / (float) hPx;
+                    PluggedInNativeBridge.sendPointerMove(h, hx, hy, 0L);
+                }
+                PluggedInNativeBridge.sendPointerMove(h, event.getX() / (float) w, event.getY() / (float) hPx, 0L);
+                return Boolean.TRUE;
+            }, Boolean.FALSE));
         }
         if (action == MotionEvent.ACTION_SCROLL) {
-            float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 48f;
-            float hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 48f;
-            PluggedInNativeBridge.sendScroll(h, hScroll, vScroll, PluggedInNativeBridge.SCROLL_PHASE_CHANGED, 0L);
-            return true;
+            final float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 48f;
+            final float hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 48f;
+            return Boolean.TRUE.equals(s.withActiveHandleIfGeneration(gen, h -> {
+                PluggedInNativeBridge.sendScroll(h, hScroll, vScroll, PluggedInNativeBridge.SCROLL_PHASE_CHANGED, 0L);
+                return Boolean.TRUE;
+            }, Boolean.FALSE));
         }
         if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
-            boolean pressed = (action == MotionEvent.ACTION_BUTTON_PRESS);
-            int btn = event.getActionButton();
-            int wireBtn = (btn == MotionEvent.BUTTON_SECONDARY) ? 1
+            final boolean pressed = (action == MotionEvent.ACTION_BUTTON_PRESS);
+            final int btn = event.getActionButton();
+            final int wireBtn = (btn == MotionEvent.BUTTON_SECONDARY) ? 1
                     : (btn == MotionEvent.BUTTON_TERTIARY) ? 2 : 0;
-            PluggedInNativeBridge.sendMouseButton(h, wireBtn, pressed, 0L);
-            return true;
+            return Boolean.TRUE.equals(s.withActiveHandleIfGeneration(gen, h -> {
+                PluggedInNativeBridge.sendMouseButton(h, wireBtn, pressed, 0L);
+                return Boolean.TRUE;
+            }, Boolean.FALSE));
         }
         return false;
     }
 
     private boolean handleSurfaceTouch(View view, MotionEvent event) {
         view.requestUnbufferedDispatch(event);
-        long h = nativeHandle;
-        if (h == 0L || !PluggedInNativeBridge.isLoaded()) {
+        PluggedInViewerSession s = session;
+        long gen = sessionGeneration;
+        if (s == null || gen == 0L || !PluggedInNativeBridge.isLoaded()) {
             return true;
         }
-        int w = view.getWidth();
-        int hPx = view.getHeight();
+        final int w = view.getWidth();
+        final int hPx = view.getHeight();
         if (w <= 0 || hPx <= 0) {
             return true;
         }
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_MOVE) {
-            int pointerCount = event.getPointerCount();
-            int historySize = event.getHistorySize();
-            for (int hist = 0; hist < historySize; hist++) {
+        final int action = event.getActionMasked();
+        s.withActiveHandleIfGeneration(gen, h -> {
+            if (action == MotionEvent.ACTION_MOVE) {
+                int pointerCount = event.getPointerCount();
+                int historySize = event.getHistorySize();
+                for (int hist = 0; hist < historySize; hist++) {
+                    for (int i = 0; i < pointerCount; i++) {
+                        int pid = event.getPointerId(i) & 0xFFFF;
+                        float normX = event.getHistoricalX(i, hist) / (float) w;
+                        float normY = event.getHistoricalY(i, hist) / (float) hPx;
+                        PluggedInNativeBridge.sendTouch(h, action | (pid << 8), normX, normY, 0L);
+                    }
+                }
                 for (int i = 0; i < pointerCount; i++) {
                     int pid = event.getPointerId(i) & 0xFFFF;
-                    float normX = event.getHistoricalX(i, hist) / (float) w;
-                    float normY = event.getHistoricalY(i, hist) / (float) hPx;
+                    float normX = event.getX(i) / (float) w;
+                    float normY = event.getY(i) / (float) hPx;
                     PluggedInNativeBridge.sendTouch(h, action | (pid << 8), normX, normY, 0L);
                 }
-            }
-            for (int i = 0; i < pointerCount; i++) {
-                int pid = event.getPointerId(i) & 0xFFFF;
-                float normX = event.getX(i) / (float) w;
-                float normY = event.getY(i) / (float) hPx;
+            } else if (action == MotionEvent.ACTION_CANCEL) {
+                PluggedInNativeBridge.sendTouch(h, action, 0f, 0f, 0L);
+            } else {
+                int idx = event.getActionIndex();
+                int pid = event.getPointerId(idx) & 0xFFFF;
+                float normX = event.getX(idx) / (float) w;
+                float normY = event.getY(idx) / (float) hPx;
                 PluggedInNativeBridge.sendTouch(h, action | (pid << 8), normX, normY, 0L);
             }
-        } else if (action == MotionEvent.ACTION_CANCEL) {
-            PluggedInNativeBridge.sendTouch(h, action, 0f, 0f, 0L);
-        } else {
-            int idx = event.getActionIndex();
-            int pid = event.getPointerId(idx) & 0xFFFF;
-            float normX = event.getX(idx) / (float) w;
-            float normY = event.getY(idx) / (float) hPx;
-            PluggedInNativeBridge.sendTouch(h, action | (pid << 8), normX, normY, 0L);
-        }
+        });
         return true;
     }
 }

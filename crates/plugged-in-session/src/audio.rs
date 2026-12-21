@@ -29,7 +29,20 @@ pub fn desktop_playback(track: Track) -> Result<AudioPlayback, String> {
     {
         crate::linux_audio_playback::playback(track)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios_audio_playback::playback(track)
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::android_audio_playback::playback(track)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "ios",
+        target_os = "android"
+    )))]
     {
         let _ = track;
         Err("desktop audio playback is not supported on this platform".into())

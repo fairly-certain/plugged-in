@@ -1,6 +1,7 @@
 //! Clean-room Android hardware HEVC video decoder backed by the official Android NDK
 //! `AMediaCodec` (`libmediandk.so`) and `ANativeWindow` (`libandroid.so`) C APIs.
 
+pub mod audio_output;
 pub mod codec;
 
 pub use codec::{

@@ -198,6 +198,30 @@ void plugged_in_ios_stress_stop(void *handle);
  * Free with plugged_in_ios_free_string. */
 char *plugged_in_ios_export_flight_recorder_bundle_json(void *handle);
 
+/* ---- Phase 1D-1: Viewer audio playback controls ---- */
+
+/* Sound state codes matching `plugged_in_session::audio::SoundState`. */
+#define PLUGGED_IN_SOUND_STATE_OFF 0
+#define PLUGGED_IN_SOUND_STATE_WAITING 1
+#define PLUGGED_IN_SOUND_STATE_RECEIVING 2
+#define PLUGGED_IN_SOUND_STATE_MUTED 3
+#define PLUGGED_IN_SOUND_STATE_STOPPED 4
+#define PLUGGED_IN_SOUND_STATE_AWAITING_HOST 5
+#define PLUGGED_IN_SOUND_STATE_TIMED_OUT 6
+#define PLUGGED_IN_SOUND_STATE_UNAVAILABLE 7
+#define PLUGGED_IN_SOUND_STATE_OUTPUT_FAILED 8
+#define PLUGGED_IN_SOUND_STATE_CAPTURE_FAILED 9
+#define PLUGGED_IN_SOUND_STATE_INTERRUPTED 10
+
+/* Current sound state code (`PLUGGED_IN_SOUND_STATE_*`; null/legacy -> UNAVAILABLE). */
+int32_t plugged_in_ios_get_sound_state(void *handle);
+
+/* Mute (`muted != 0`) or unmute (`muted == 0`) local viewer audio. Returns 1 if forwarded. */
+uint8_t plugged_in_ios_set_audio_muted(void *handle, uint8_t muted);
+
+/* Cancel a pending viewer sound request. Returns 1 if forwarded. */
+uint8_t plugged_in_ios_cancel_sound_request(void *handle);
+
 void plugged_in_ios_stop_viewer(void *handle);
 
 #ifdef __cplusplus

@@ -1,6 +1,7 @@
 //! Platform-agnostic audio playback ring buffer, adaptive jitter reserve, and
 //! output stall watchdog shared across macOS, Linux, and mobile backends.
 
+pub mod mobile;
 pub mod pcm;
 pub mod reserve;
 

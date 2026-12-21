@@ -22,6 +22,8 @@ let package = Package(
             dependencies: ["PluggedInFFI"],
             path: "Sources/PluggedInAppleSurface",
             linkerSettings: [
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("AVFAudio"),
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("CoreMedia"),

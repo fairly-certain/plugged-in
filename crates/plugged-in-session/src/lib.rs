@@ -9,9 +9,13 @@
 //! frontend) implement [`ScreenShareHost`] to present decoded [`VideoFrame`]s and fold status.
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "android")]
+pub mod android_audio_playback;
 pub mod audio;
 pub mod binding;
 pub mod host_media_log;
+#[cfg(target_os = "ios")]
+pub mod ios_audio_playback;
 pub mod leg_pair;
 #[cfg(target_os = "linux")]
 pub mod linux_audio;

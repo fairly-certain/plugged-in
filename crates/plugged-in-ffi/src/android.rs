@@ -19,14 +19,16 @@ use plugged_in_protocol::{ScreenDialDirection, ViewerSessionGrant};
 use plugged_in_session::{
     CursorUpdate, FramePresentation, PeerDirectory, PinnedViewerConfig, PinnedViewerTransport,
     ScreenShareHandle, ScreenShareHost, SessionConfig, SessionLinkStatus, SessionStats,
-    SessionTransportKind, StaticPeerDirectory, TelemetryHub, spawn_pinned_viewer,
+    SessionTransportKind, StaticPeerDirectory, TelemetryHub, audio,
+    spawn_pinned_viewer_audio_unavailable, spawn_pinned_viewer_with_audio,
 };
 
 use crate::{
     CursorSnapshot, MobileSessionMetaContext, PinnedReadyPayload, ProbeStatsSnapshot,
-    TOUCH_ACTION_POINTER_DOWN, TOUCH_ACTION_POINTER_UP, TOUCH_MODE_TRACKPAD, ViewerSessionBackend,
-    android_keycode_to_hid, link_status_str, make_key_event, make_mouse_button_event,
-    make_pointer_move_event, make_scroll_continuous_event,
+    SOUND_STATE_UNAVAILABLE, TOUCH_ACTION_POINTER_DOWN, TOUCH_ACTION_POINTER_UP,
+    TOUCH_MODE_TRACKPAD, ViewerSessionBackend, android_keycode_to_hid, link_status_str,
+    make_key_event, make_mouse_button_event, make_pointer_move_event, make_scroll_continuous_event,
+    sound_state_code, sound_state_str,
 };
 
 /// C `JNIEnv` (`const struct JNINativeInterface*` from `<jni.h>`).
@@ -662,7 +664,21 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         ),
     );
 
-    let pinned_handle = spawn_pinned_viewer(cfg, probe_host);
+    let track = audio::desktop_track(&grant.session_binding_token);
+    let pinned_handle =
+        match audio::desktop_playback(track).map(audio::AudioPlayback::wait_for_user) {
+            Ok(playback) => spawn_pinned_viewer_with_audio(cfg, probe_host, playback),
+            Err(err) => {
+                log_android(
+                    ANDROID_LOG_WARN,
+                    &format!("audio playback unavailable, continuing video-only: {err}"),
+                );
+                if let Ok(mut st) = state.lock() {
+                    st.snapshot.notice = Some(format!("audio playback unavailable: {err}"));
+                }
+                spawn_pinned_viewer_audio_unavailable(cfg, probe_host)
+            }
+        };
 
     let handle = Box::new(AndroidViewerHandle {
         session: Some(ViewerSessionBackend::Pinned {
@@ -1287,6 +1303,14 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         .ok()
         .map(|st| st.snapshot.clone())
         .and_then(|mut snap| {
+            if let Some(sound) = viewer
+                .session
+                .as_ref()
+                .and_then(ViewerSessionBackend::sound_state)
+            {
+                snap.sound_state = sound_state_str(sound);
+                snap.sound_state_code = sound_state_code(sound);
+            }
             crate::wan_hud::global().decorate(&mut snap, viewer.session.as_ref());
             serde_json::to_string(&snap).ok()
         })
@@ -1307,6 +1331,67 @@ unsafe fn viewer_session<'a>(handle: JLong) -> Option<&'a ViewerSessionBackend> 
     // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
     let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
     viewer.session.as_ref()
+}
+
+/// Return the viewer's current sound state code (`SOUND_STATE_*`).
+/// Null handles or legacy sessions return `SOUND_STATE_UNAVAILABLE`.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetSoundState(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JInt {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let Some(state) =
+        (unsafe { viewer_session(handle) }).and_then(ViewerSessionBackend::sound_state)
+    else {
+        return JInt::from(SOUND_STATE_UNAVAILABLE);
+    };
+    JInt::from(sound_state_code(state))
+}
+
+/// Mute (`muted != 0`) or unmute (`muted == 0`) local viewer audio playback.
+/// Returns `1` when forwarded to a live pinned session, `0` otherwise.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSetAudioMuted(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    muted: JBoolean,
+) -> JBoolean {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let Some(session @ ViewerSessionBackend::Pinned { .. }) = (unsafe { viewer_session(handle) })
+    else {
+        return 0;
+    };
+    session.set_audio_muted(muted != 0);
+    1
+}
+
+/// Cancel a pending viewer sound request.
+/// Returns `1` when forwarded to a live pinned session, `0` otherwise.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeCancelSoundRequest(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JBoolean {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let Some(session @ ViewerSessionBackend::Pinned { .. }) = (unsafe { viewer_session(handle) })
+    else {
+        return 0;
+    };
+    session.cancel_sound_request();
+    1
 }
 
 /// Live companion carrier tier code (`CarrierTier::to_code`; `IrohRelay` clamped = `0x84`).

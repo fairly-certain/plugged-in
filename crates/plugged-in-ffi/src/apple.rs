@@ -22,14 +22,16 @@ use plugged_in_session::telemetry::TraceRole;
 use plugged_in_session::{
     CursorUpdate, FramePresentation, PeerDirectory, PinnedViewerConfig, PinnedViewerTransport,
     ScreenShareHandle, ScreenShareHost, SessionConfig, SessionLinkStatus, SessionStats,
-    SessionTransportKind, StaticPeerDirectory, TelemetryHub, spawn_pinned_viewer,
+    SessionTransportKind, StaticPeerDirectory, TelemetryHub, audio,
+    spawn_pinned_viewer_audio_unavailable, spawn_pinned_viewer_with_audio,
 };
 
 use crate::{
     CursorSnapshot, MobileSessionMetaContext, PinnedReadyPayload, ProbeStatsSnapshot,
-    TOUCH_ACTION_POINTER_DOWN, TOUCH_ACTION_POINTER_UP, TOUCH_MODE_TRACKPAD, ViewerSessionBackend,
-    link_status_str, make_key_event, make_mouse_button_event, make_pointer_move_event,
-    make_scroll_continuous_event,
+    SOUND_STATE_UNAVAILABLE, TOUCH_ACTION_POINTER_DOWN, TOUCH_ACTION_POINTER_UP,
+    TOUCH_MODE_TRACKPAD, ViewerSessionBackend, link_status_str, make_key_event,
+    make_mouse_button_event, make_pointer_move_event, make_scroll_continuous_event,
+    sound_state_code, sound_state_str,
 };
 
 /// C callback invoked from the session decode thread whenever a new hardware-decoded video frame
@@ -495,9 +497,19 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
         cursor_cb: Arc::clone(&cursor_cb),
     });
 
-    // Leave `cfg.decoder_factory` as `None` so `spawn_pinned_viewer` uses `NativeDecoderFactory`
-    // AND overlaps `prewarm_platform_decoder_async()` with the QUIC handshake.
-    let pinned_handle = spawn_pinned_viewer(cfg, host);
+    // Leave `cfg.decoder_factory` as `None` so `spawn_pinned_viewer_*` uses
+    // `NativeDecoderFactory` AND overlaps `prewarm_platform_decoder_async()` with the handshake.
+    let track = audio::desktop_track(&grant.session_binding_token);
+    let pinned_handle =
+        match audio::desktop_playback(track).map(audio::AudioPlayback::wait_for_user) {
+            Ok(playback) => spawn_pinned_viewer_with_audio(cfg, host, playback),
+            Err(err) => {
+                if let Ok(mut st) = state.lock() {
+                    st.snapshot.notice = Some(format!("audio playback unavailable: {err}"));
+                }
+                spawn_pinned_viewer_audio_unavailable(cfg, host)
+            }
+        };
 
     let handle = Box::new(IosViewerHandle {
         session: Some(ViewerSessionBackend::Pinned {
@@ -935,6 +947,14 @@ pub unsafe extern "C" fn plugged_in_ios_get_stats_json(handle: *mut c_void) -> *
             .ok()
             .map(|st| st.snapshot.clone())
             .and_then(|mut snap| {
+                if let Some(sound) = viewer
+                    .session
+                    .as_ref()
+                    .and_then(ViewerSessionBackend::sound_state)
+                {
+                    snap.sound_state = sound_state_str(sound);
+                    snap.sound_state_code = sound_state_code(sound);
+                }
                 crate::wan_hud::global().decorate(&mut snap, viewer.session.as_ref());
                 serde_json::to_string(&snap).ok()
             })
@@ -942,6 +962,54 @@ pub unsafe extern "C" fn plugged_in_ios_get_stats_json(handle: *mut c_void) -> *
     };
 
     alloc_c_string(&json)
+}
+
+/// Return the viewer's current sound state code (`PLUGGED_IN_SOUND_STATE_*`).
+/// Null handles or legacy sessions without audio return `PLUGGED_IN_SOUND_STATE_UNAVAILABLE`.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_get_sound_state(handle: *mut c_void) -> i32 {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let Some(state) =
+        (unsafe { viewer_session(handle) }).and_then(ViewerSessionBackend::sound_state)
+    else {
+        return i32::from(SOUND_STATE_UNAVAILABLE);
+    };
+    i32::from(sound_state_code(state))
+}
+
+/// Mute (`muted != 0`) or unmute (`muted == 0`) local viewer audio playback.
+/// Returns `1` when forwarded to a live pinned session, `0` otherwise.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_audio_muted(handle: *mut c_void, muted: u8) -> u8 {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let Some(session @ ViewerSessionBackend::Pinned { .. }) = (unsafe { viewer_session(handle) })
+    else {
+        return 0;
+    };
+    session.set_audio_muted(muted != 0);
+    1
+}
+
+/// Cancel a pending viewer sound request.
+/// Returns `1` when forwarded to a live pinned session, `0` otherwise.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_cancel_sound_request(handle: *mut c_void) -> u8 {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let Some(session @ ViewerSessionBackend::Pinned { .. }) = (unsafe { viewer_session(handle) })
+    else {
+        return 0;
+    };
+    session.cancel_sound_request();
+    1
 }
 
 /// Live companion carrier tier code (`CarrierTier::to_code`: `0` DirectLan, `1`
