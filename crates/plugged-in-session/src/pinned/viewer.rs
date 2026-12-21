@@ -1132,6 +1132,10 @@ struct DirectInputState {
     /// fallback sends can never re-open input emission after final release (F-13 Bug 10).
     deactivated: AtomicBool,
     telemetry: std::sync::Weak<TelemetryHub>,
+    /// Immutable copy of `TelemetryHub::has_writer()` so high-rate `MouseAbs` moves avoid
+    /// `Weak::upgrade()`, `now_monotonic_us()`, and the `FlightRecorder` mutex when no JSONL
+    /// trace writer is attached.
+    telemetry_has_writer: bool,
     key_tracker: Mutex<ViewerKeyTracker>,
 }
 
@@ -1144,6 +1148,7 @@ impl DirectInputState {
             active: AtomicBool::new(false),
             deactivated: AtomicBool::new(false),
             telemetry: Arc::downgrade(telemetry),
+            telemetry_has_writer: telemetry.has_writer(),
             key_tracker: Mutex::new(ViewerKeyTracker::default()),
         }
     }
@@ -1419,11 +1424,14 @@ impl DirectInputState {
         if control.is_closed() {
             return TrySendOutcome::Deactivated;
         }
-        let tx_us = now_monotonic_us();
+        let should_trace = self.telemetry_has_writer || ev.kind != InputKind::MouseAbs;
+        let tx_us = (should_trace && self.telemetry.strong_count() > 0).then(now_monotonic_us);
         if !self.send_input_on(control.as_ref(), ev) {
             return TrySendOutcome::Handled;
         }
-        if let Some(tele) = self.telemetry.upgrade() {
+        if let Some(tx_us) = tx_us
+            && let Some(tele) = self.telemetry.upgrade()
+        {
             let rec = telemetry::FlightRecord::input_trace(
                 tx_us,
                 telemetry::TraceRole::Viewer,
@@ -1437,7 +1445,9 @@ impl DirectInputState {
                 0,
             );
             tele.record_flight(rec);
-            tele.emit_record_if_tracing(rec);
+            if self.telemetry_has_writer {
+                tele.emit_record_if_tracing(rec);
+            }
         }
         TrySendOutcome::Handled
     }
@@ -5875,6 +5885,89 @@ mod tests {
 
         let _ = unlock_tx.send(());
         holder.join().expect("holder join");
+        server.close();
+        client.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_input_skips_mouse_abs_flight_recording_without_trace_writer() {
+        use plugged_in_protocol::hid::KEY_A;
+
+        let endpoint =
+            || QuicPeer::bind(SocketAddr::new(LOOPBACK, 0), PathKind::DirectLan).expect("bind");
+        let server = endpoint();
+        let client = endpoint();
+        let addr = server.local_addr().expect("server addr");
+        let (accepted, connected) = tokio::join!(
+            server.accept(),
+            client.connect_with_role(addr, PathKind::DirectLan, SessionRole::Input)
+        );
+        let _other = accepted.expect("accept").expect("peer");
+        let session = connected.expect("connect");
+
+        // 1. In-memory hub (no JSONL writer): MouseAbs skips flight ring + clock + upgrade,
+        //    while discrete KeyDown is still recorded into the always-on flight ring.
+        let tele_no_writer = Arc::new(TelemetryHub::in_memory());
+        let direct = DirectInputState::new(&tele_no_writer);
+        direct.publish_legs(
+            LegSession::from(session.clone()),
+            LegSession::from(session.clone()),
+        );
+        assert!(!direct.telemetry_has_writer);
+        let move_ev = InputEvent::new(10, 100, InputKind::MouseAbs, 0, 1000, 2000);
+        let key_ev = InputEvent::new(11, 110, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
+        assert_eq!(direct.try_send_input(&move_ev), TrySendOutcome::Handled);
+        assert_eq!(direct.try_send_input(&key_ev), TrySendOutcome::Handled);
+
+        let events = tele_no_writer.flight_recorder().to_trace_events("test");
+        let seqs: Vec<(u64, String)> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                telemetry::TraceEventKind::InputTrace { seq, kind, .. } => {
+                    Some((*seq, kind.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs, vec![(11, "KeyDown".to_owned())]);
+
+        // 2. Hub with trace writer: both MouseAbs and KeyDown are recorded identically.
+        let trace_path = std::env::temp_dir().join(format!(
+            "plugged-in-viewer-input-fast-path-{}-{}.jsonl",
+            std::process::id(),
+            now_monotonic_us()
+        ));
+        let tele_with_writer =
+            Arc::new(TelemetryHub::with_trace_out(&trace_path).expect("trace writer"));
+        let direct_traced = DirectInputState::new(&tele_with_writer);
+        direct_traced.publish_legs(LegSession::from(session.clone()), LegSession::from(session));
+        assert!(direct_traced.telemetry_has_writer);
+        assert_eq!(
+            direct_traced.try_send_input(&move_ev),
+            TrySendOutcome::Handled
+        );
+        assert_eq!(
+            direct_traced.try_send_input(&key_ev),
+            TrySendOutcome::Handled
+        );
+
+        let traced_events = tele_with_writer.flight_recorder().to_trace_events("test");
+        let traced_seqs: Vec<(u64, String)> = traced_events
+            .iter()
+            .filter_map(|e| match &e.event {
+                telemetry::TraceEventKind::InputTrace { seq, kind, .. } => {
+                    Some((*seq, kind.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            traced_seqs,
+            vec![(10, "MouseAbs".to_owned()), (11, "KeyDown".to_owned())]
+        );
+
+        drop(tele_with_writer);
+        let _ = std::fs::remove_file(&trace_path);
         server.close();
         client.close();
     }

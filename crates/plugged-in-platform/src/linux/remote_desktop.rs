@@ -829,16 +829,108 @@ trait EisLoopHandler<E> {
     fn on_cmd(&mut self, cmd: EisCmd, needs_flush: &mut bool) -> EisLoopAction;
     fn flush_batch(&mut self) -> Result<(), PlatformError>;
     fn on_shutdown(&mut self);
+    fn has_held_mouse_button(&self) -> bool {
+        false
+    }
     fn idle_timeout(&self) -> Option<std::time::Duration> {
         None
     }
     fn on_idle_tick(&mut self) {}
 }
 
+/// Bitmask of currently injected mouse buttons (`0..16`, matching `plugged-in-session`'s
+/// 16-button mouse mask). Updated ONLY after a button press/release is claimed and injected.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldMouseButtons(u16);
+
+impl HeldMouseButtons {
+    #[inline]
+    fn apply(&mut self, code: u16, pressed: bool) {
+        if let Some(bit) = 1u16.checked_shl(u32::from(code)) {
+            if pressed {
+                self.0 |= bit;
+            } else {
+                self.0 &= !bit;
+            }
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    #[inline]
+    fn any(self) -> bool {
+        self.0 != 0
+    }
+}
+
+#[inline]
+fn is_coalescable_mouse_abs(cmd: &EisCmd) -> bool {
+    matches!(
+        cmd,
+        EisCmd::Event {
+            event,
+            ack: None,
+            cancel_state: None,
+        } if event.kind == InputKind::MouseAbs
+    )
+}
+
+/// Coalesces consecutive unpressed, non-ack `MouseAbs` commands within a single drained batch
+/// to the newest sequenced position while strictly preserving:
+/// - relative ordering around every non-`MouseAbs` command and any ack-/cancel-bearing command,
+/// - newest `seq` when UDP packets arrive slightly out of order (never overwriting seq 102 with 101),
+/// - every drag trajectory sample while the handler reports any injected mouse button held.
+#[derive(Default)]
+struct MouseAbsCoalescer {
+    pending: Option<EisCmd>,
+}
+
+impl MouseAbsCoalescer {
+    fn push(&mut self, cmd: EisCmd, buttons_held: bool) -> (Option<EisCmd>, Option<EisCmd>) {
+        if !buttons_held && is_coalescable_mouse_abs(&cmd) {
+            if let (Some(EisCmd::Event { event: prev, .. }), EisCmd::Event { event: next, .. }) =
+                (&self.pending, &cmd)
+                && next.seq != 0
+                && prev.seq != 0
+                && next.seq < prev.seq
+            {
+                // Reordered older mouse move within this batch: retain the newer position.
+                return (None, None);
+            }
+            self.pending = Some(cmd);
+            (None, None)
+        } else {
+            (self.pending.take(), Some(cmd))
+        }
+    }
+
+    fn flush(&mut self) -> Option<EisCmd> {
+        self.pending.take()
+    }
+}
+
+fn finish_exit_flush<E, H: EisLoopHandler<E>>(
+    handler: &mut H,
+    needs_flush: &mut bool,
+) -> Result<(), PlatformError> {
+    if *needs_flush {
+        *needs_flush = false;
+        if let Err(err) = handler.flush_batch() {
+            handler.on_shutdown();
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 /// Fair event-driven `tokio::select!` loop awaiting EIS protocol events, injector commands,
 /// and (only when active UHID contacts exist) the gesture inactivity timeout. After waking on
-/// a command, drains up to `EIS_MAX_BATCH_DRAIN` immediately queued commands and flushes once
-/// so bursts stay coalesced while neither source can starve the other (or shutdown teardown).
+/// a command, drains up to `EIS_MAX_BATCH_DRAIN` immediately queued commands, coalesces
+/// consecutive `MouseAbs` events to the latest position within the batch, and flushes once so
+/// bursts stay coalesced while neither source can starve the other (or shutdown teardown).
 async fn run_eis_select_loop<S, E, H>(
     ei_stream: &mut S,
     cmd_rx: &mut EisCmdReceiver,
@@ -848,6 +940,7 @@ where
     S: futures_util::Stream<Item = Result<E, PlatformError>> + Unpin,
     H: EisLoopHandler<E>,
 {
+    let mut coalescer = MouseAbsCoalescer::default();
     loop {
         let idle_timeout = handler.idle_timeout();
         let idle_sleep = async {
@@ -890,24 +983,20 @@ where
                 let mut needs_flush = false;
                 let mut cmd = first_cmd;
                 let mut processed = 0usize;
+                let mut closed_during_drain = false;
                 loop {
-                    match handler.on_cmd(cmd, &mut needs_flush) {
-                        EisLoopAction::Continue => {}
-                        EisLoopAction::Exit => {
-                            if needs_flush {
-                                if let Err(err) = handler.flush_batch() {
-                                    handler.on_shutdown();
-                                    return Err(err);
-                                }
-                                needs_flush = false;
+                    let (pending, ready) = coalescer.push(cmd, handler.has_held_mouse_button());
+                    for item in pending.into_iter().chain(ready) {
+                        match handler.on_cmd(item, &mut needs_flush) {
+                            EisLoopAction::Continue => {}
+                            EisLoopAction::Exit => {
+                                return finish_exit_flush(handler, &mut needs_flush);
                             }
-                            let _ = needs_flush;
-                            return Ok(());
-                        }
-                        EisLoopAction::Fatal(err) => {
-                            // Never retry flushing unsent bytes after a fatal flush failure.
-                            handler.on_shutdown();
-                            return Err(err);
+                            EisLoopAction::Fatal(err) => {
+                                // Never retry flushing unsent bytes after a fatal flush failure.
+                                handler.on_shutdown();
+                                return Err(err);
+                            }
                         }
                     }
                     processed += 1;
@@ -918,16 +1007,20 @@ where
                         EisTryRecv::Cmd(next_cmd) => cmd = next_cmd,
                         EisTryRecv::Empty => break,
                         EisTryRecv::Closed => {
-                            if needs_flush {
-                                if let Err(err) = handler.flush_batch() {
-                                    handler.on_shutdown();
-                                    return Err(err);
-                                }
-                                needs_flush = false;
-                            }
-                            let _ = needs_flush;
+                            closed_during_drain = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(trailing) = coalescer.flush() {
+                    match handler.on_cmd(trailing, &mut needs_flush) {
+                        EisLoopAction::Continue => {}
+                        EisLoopAction::Exit => {
+                            return finish_exit_flush(handler, &mut needs_flush);
+                        }
+                        EisLoopAction::Fatal(err) => {
                             handler.on_shutdown();
-                            return Ok(());
+                            return Err(err);
                         }
                     }
                 }
@@ -939,6 +1032,10 @@ where
                     needs_flush = false;
                 }
                 let _ = needs_flush;
+                if closed_during_drain {
+                    handler.on_shutdown();
+                    return Ok(());
+                }
                 if processed >= EIS_MAX_BATCH_DRAIN {
                     // Yield after a saturated batch so the current-thread Tokio runtime services
                     // its I/O reactor (EIS socket readiness) even under continuous ring traffic.
@@ -959,6 +1056,7 @@ struct LiveEisHandler {
     reg_h: u32,
     policy: ModifierPolicy,
     mouse_acc: MouseAccumulator,
+    held_mouse_buttons: HeldMouseButtons,
     scroll_planner: EisScrollPlanner,
     uhid_scroll: super::uhid::LinuxUhidScrollSink,
 }
@@ -992,6 +1090,13 @@ impl EisLoopHandler<EiEvent> for LiveEisHandler {
                     self.scroll_planner.reset();
                     self.uhid_scroll.release_all();
                 }
+                if self
+                    .devices
+                    .emulating_slot_for(DeviceCapability::Button)
+                    .is_none()
+                {
+                    self.held_mouse_buttons.clear();
+                }
                 EisLoopAction::Continue
             }
             EiEvent::DeviceResumed(resumed) => {
@@ -1009,9 +1114,17 @@ impl EisLoopHandler<EiEvent> for LiveEisHandler {
                     self.scroll_planner.reset();
                     self.uhid_scroll.release_all();
                 }
+                if self
+                    .devices
+                    .emulating_slot_for(DeviceCapability::Button)
+                    .is_none()
+                {
+                    self.held_mouse_buttons.clear();
+                }
                 EisLoopAction::Continue
             }
             EiEvent::Disconnected(d) => {
+                self.held_mouse_buttons.clear();
                 self.uhid_scroll.release_all();
                 eprintln!(
                     "plugged-in EIS disconnected: reason={:?}, last_serial={}, explanation={:?}",
@@ -1121,6 +1234,7 @@ impl EisLoopHandler<EiEvent> for LiveEisHandler {
                                     let flush_res = self.flush_conn("mouse button");
                                     if flush_res.is_ok() {
                                         *needs_flush = false;
+                                        self.held_mouse_buttons.apply(ev.code, ev.val_a != 0);
                                     } else if let Err(ref e) = flush_res {
                                         fatal_err = Some(PlatformError::Unavailable(e.to_string()));
                                     }
@@ -1273,6 +1387,10 @@ impl EisLoopHandler<EiEvent> for LiveEisHandler {
         self.flush_conn("batch")
     }
 
+    fn has_held_mouse_button(&self) -> bool {
+        self.held_mouse_buttons.any()
+    }
+
     fn on_shutdown(&mut self) {
         self.uhid_scroll.release_all();
     }
@@ -1334,6 +1452,7 @@ async fn run_eis_injector_loop(
         reg_h,
         policy,
         mouse_acc: MouseAccumulator::new(),
+        held_mouse_buttons: HeldMouseButtons::default(),
         scroll_planner: EisScrollPlanner::default(),
         uhid_scroll: super::uhid::LinuxUhidScrollSink::from_env(),
     };
@@ -2015,15 +2134,9 @@ mod tests {
         assert_eq!(shutdown_count.load(Ordering::Relaxed), 1);
         assert_eq!(
             *received.lock().unwrap(),
-            vec![
-                InputKind::MouseAbs,
-                InputKind::MouseAbs,
-                InputKind::MouseAbs,
-                InputKind::MouseAbs,
-                InputKind::KeyDown,
-            ]
+            vec![InputKind::MouseAbs, InputKind::KeyDown]
         );
-        // The 4 MouseAbs events coalesced before KeyDown flushed once -> total 1 flush.
+        // The 4 MouseAbs events coalesced to 1 before KeyDown and flushed once -> total 1 flush.
         assert_eq!(flush_count.load(Ordering::Relaxed), 1);
     }
 
@@ -2101,7 +2214,8 @@ mod tests {
         .await
         .expect("fair select loop must not starve commands or shutdown");
         assert!(res.is_ok());
-        assert_eq!(received.lock().unwrap().len(), 80);
+        // 64 MouseAbs in batch 1 collapse to 1; 16 MouseAbs + Shutdown in batch 2 collapse to 1.
+        assert_eq!(received.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -2371,5 +2485,403 @@ mod tests {
             .expect("select loop exited cleanly")
             .unwrap();
         assert!(res.is_ok());
+    }
+
+    fn coalesce_batch(cmds: Vec<EisCmd>) -> Vec<EisCmd> {
+        let mut coalescer = MouseAbsCoalescer::default();
+        let mut held = HeldMouseButtons::default();
+        let mut out = Vec::with_capacity(cmds.len());
+        for cmd in cmds {
+            let (pending, ready) = coalescer.push(cmd, held.any());
+            for item in pending.into_iter().chain(ready) {
+                if let EisCmd::Event { event, .. } = &item {
+                    match event.kind {
+                        InputKind::MouseButton => held.apply(event.code, event.val_a != 0),
+                        InputKind::ReleaseAll => held.clear(),
+                        _ => {}
+                    }
+                }
+                out.push(item);
+            }
+        }
+        out.extend(coalescer.flush());
+        out
+    }
+
+    fn mouse_abs_cmd(seq: u64, x: i32, y: i32) -> EisCmd {
+        EisCmd::Event {
+            event: InputEvent::new(seq, 0, InputKind::MouseAbs, 0, x, y),
+            ack: None,
+            cancel_state: None,
+        }
+    }
+
+    fn event_cmd(seq: u64, kind: InputKind, code: u16, a: i32, b: i32) -> EisCmd {
+        EisCmd::Event {
+            event: InputEvent::new(seq, 0, kind, code, a, b),
+            ack: None,
+            cancel_state: None,
+        }
+    }
+
+    type CmdSummary = (&'static str, u64, i32, i32);
+
+    fn summarize_cmds(cmds: &[EisCmd]) -> Vec<CmdSummary> {
+        cmds.iter()
+            .map(|c| match c {
+                EisCmd::Event { event, .. } => {
+                    let label = match event.kind {
+                        InputKind::MouseAbs => "MouseAbs",
+                        InputKind::MouseAccum => "MouseAccum",
+                        InputKind::MouseButton => "MouseButton",
+                        InputKind::KeyDown => "KeyDown",
+                        InputKind::KeyUp => "KeyUp",
+                        InputKind::ScrollContinuous => "ScrollContinuous",
+                        InputKind::ScrollDiscrete => "ScrollDiscrete",
+                        InputKind::GesturePinch => "GesturePinch",
+                        InputKind::ReleaseAll => "ReleaseAll",
+                        _ => "Other",
+                    };
+                    (label, event.seq, event.val_a, event.val_b)
+                }
+                EisCmd::WarpNorm(x, y) => {
+                    ("WarpNorm", 0, (*x * 1000.0) as i32, (*y * 1000.0) as i32)
+                }
+                EisCmd::ResetAcc => ("ResetAcc", 0, 0, 0),
+                EisCmd::Shutdown => ("Shutdown", 0, 0, 0),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mouse_abs_coalescer_handles_empty_single_and_64_burst() {
+        assert!(coalesce_batch(Vec::new()).is_empty());
+
+        let single = coalesce_batch(vec![mouse_abs_cmd(7, 123, 456)]);
+        assert_eq!(summarize_cmds(&single), vec![("MouseAbs", 7, 123, 456)]);
+
+        let burst: Vec<EisCmd> = (0..EIS_MAX_BATCH_DRAIN as u64)
+            .map(|seq| mouse_abs_cmd(seq, seq as i32 * 10, seq as i32 * 20))
+            .collect();
+        let collapsed = coalesce_batch(burst);
+        assert_eq!(
+            summarize_cmds(&collapsed),
+            vec![("MouseAbs", 63, 630, 1260)]
+        );
+    }
+
+    #[test]
+    fn mouse_abs_coalescer_preserves_order_click_coords_drag_and_reordered_seq() {
+        let cmds = vec![
+            mouse_abs_cmd(1, 100, 100),
+            mouse_abs_cmd(2, 200, 200),
+            event_cmd(3, InputKind::MouseButton, 0, 1, 0),
+            // Drag trajectory while button 0 is held: away and back must NOT collapse.
+            mouse_abs_cmd(4, 250, 250),
+            mouse_abs_cmd(5, 200, 200),
+            event_cmd(6, InputKind::MouseButton, 0, 0, 0),
+            // Post-release hover moves coalesce again.
+            mouse_abs_cmd(7, 300, 300),
+            mouse_abs_cmd(8, 310, 310),
+            event_cmd(9, InputKind::KeyDown, u16::from(KEY_A), 1, 0),
+            mouse_abs_cmd(10, 320, 320),
+            event_cmd(11, InputKind::ScrollDiscrete, 0, 0, 120),
+            mouse_abs_cmd(12, 400, 400),
+            mouse_abs_cmd(13, 450, 450),
+            EisCmd::WarpNorm(0.5, 0.25),
+            mouse_abs_cmd(14, 500, 500),
+            mouse_abs_cmd(15, 600, 600),
+            event_cmd(16, InputKind::ReleaseAll, 0, 0, 0),
+            mouse_abs_cmd(17, 700, 700),
+        ];
+        assert_eq!(
+            summarize_cmds(&coalesce_batch(cmds)),
+            vec![
+                ("MouseAbs", 2, 200, 200),
+                ("MouseButton", 3, 1, 0),
+                ("MouseAbs", 4, 250, 250),
+                ("MouseAbs", 5, 200, 200),
+                ("MouseButton", 6, 0, 0),
+                ("MouseAbs", 8, 310, 310),
+                ("KeyDown", 9, 1, 0),
+                ("MouseAbs", 10, 320, 320),
+                ("ScrollDiscrete", 11, 0, 120),
+                ("MouseAbs", 13, 450, 450),
+                ("WarpNorm", 0, 500, 250),
+                ("MouseAbs", 15, 600, 600),
+                ("ReleaseAll", 16, 0, 0),
+                ("MouseAbs", 17, 700, 700),
+            ]
+        );
+
+        // Reordered UDP burst (102, 101, ButtonDown) must keep newest position 102 before click.
+        let reordered = vec![
+            mouse_abs_cmd(102, 800, 900),
+            mouse_abs_cmd(101, 100, 200),
+            event_cmd(103, InputKind::MouseButton, 0, 1, 0),
+        ];
+        assert_eq!(
+            summarize_cmds(&coalesce_batch(reordered)),
+            vec![("MouseAbs", 102, 800, 900), ("MouseButton", 103, 1, 0),]
+        );
+    }
+
+    #[test]
+    fn mouse_abs_coalescer_never_drops_ack_or_cancel_bearing_mouse_abs() {
+        let (ack_tx, _ack_rx) = mpsc::sync_channel(1);
+        let cancel = Arc::new(AtomicU8::new(EIS_CMD_QUEUED));
+        let cmds = vec![
+            mouse_abs_cmd(1, 10, 10),
+            EisCmd::Event {
+                event: InputEvent::new(2, 0, InputKind::MouseAbs, 0, 20, 20),
+                ack: Some(ack_tx),
+                cancel_state: None,
+            },
+            EisCmd::Event {
+                event: InputEvent::new(3, 0, InputKind::MouseAbs, 0, 30, 30),
+                ack: None,
+                cancel_state: Some(cancel),
+            },
+            mouse_abs_cmd(4, 40, 40),
+            mouse_abs_cmd(5, 50, 50),
+        ];
+        assert_eq!(
+            summarize_cmds(&coalesce_batch(cmds)),
+            vec![
+                ("MouseAbs", 1, 10, 10),
+                ("MouseAbs", 2, 20, 20),
+                ("MouseAbs", 3, 30, 30),
+                ("MouseAbs", 5, 50, 50),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn eis_select_loop_coalesces_mouse_abs_around_click_and_trailing_burst() {
+        #[derive(Default)]
+        struct SeqHandler {
+            dispatched: Arc<std::sync::Mutex<Vec<CmdSummary>>>,
+            flushes: Arc<std::sync::atomic::AtomicUsize>,
+            held: HeldMouseButtons,
+        }
+
+        impl EisLoopHandler<()> for SeqHandler {
+            fn on_ei_event(&mut self, (): ()) -> EisLoopAction {
+                EisLoopAction::Continue
+            }
+            fn on_cmd(&mut self, cmd: EisCmd, needs_flush: &mut bool) -> EisLoopAction {
+                let entry = summarize_cmds(std::slice::from_ref(&cmd))[0];
+                if let EisCmd::Event { event, .. } = &cmd {
+                    match event.kind {
+                        InputKind::MouseButton => self.held.apply(event.code, event.val_a != 0),
+                        InputKind::ReleaseAll => self.held.clear(),
+                        _ => {}
+                    }
+                }
+                self.dispatched.lock().unwrap().push(entry);
+                *needs_flush = true;
+                if matches!(cmd, EisCmd::Shutdown) {
+                    EisLoopAction::Exit
+                } else {
+                    EisLoopAction::Continue
+                }
+            }
+            fn flush_batch(&mut self) -> Result<(), PlatformError> {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn on_shutdown(&mut self) {}
+            fn has_held_mouse_button(&self) -> bool {
+                self.held.any()
+            }
+        }
+
+        let (mut cmd_tx, mut cmd_rx) = eis_cmd_channel(16);
+        let mut ei_stream = futures_util::stream::pending::<Result<(), PlatformError>>();
+        let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handler = SeqHandler {
+            dispatched: Arc::clone(&dispatched),
+            flushes: Arc::clone(&flushes),
+            held: HeldMouseButtons::default(),
+        };
+
+        cmd_tx.try_send(mouse_abs_cmd(1, 100, 100)).unwrap();
+        cmd_tx.try_send(mouse_abs_cmd(2, 200, 200)).unwrap();
+        cmd_tx
+            .try_send(event_cmd(3, InputKind::MouseButton, 0, 1, 0))
+            .unwrap();
+        // Drag while held is preserved; release then resumes coalescing for trailing hover burst.
+        cmd_tx.try_send(mouse_abs_cmd(4, 210, 210)).unwrap();
+        cmd_tx
+            .try_send(event_cmd(5, InputKind::MouseButton, 0, 0, 0))
+            .unwrap();
+        cmd_tx.try_send(mouse_abs_cmd(6, 260, 260)).unwrap();
+        cmd_tx.try_send(mouse_abs_cmd(7, 300, 300)).unwrap();
+        drop(cmd_tx);
+
+        let res = run_eis_select_loop(&mut ei_stream, &mut cmd_rx, &mut handler).await;
+        assert!(res.is_ok());
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec![
+                ("MouseAbs", 2, 200, 200),
+                ("MouseButton", 3, 1, 0),
+                ("MouseAbs", 4, 210, 210),
+                ("MouseButton", 5, 0, 0),
+                ("MouseAbs", 7, 300, 300),
+            ]
+        );
+        // Trailing MouseAbs(300, 300) was flushed even though channel closed during drain.
+        assert_eq!(flushes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn held_mouse_buttons_tracks_all_16_buttons_without_overflow() {
+        // Press 9 buttons (0..9), release the first 8 (0..8): button 8 must remain held so
+        // drag moves are still NOT coalesced; releasing button 8 restores hover coalescing.
+        let mut cmds = Vec::new();
+        let mut seq = 1u64;
+        for btn in 0..9u16 {
+            cmds.push(event_cmd(seq, InputKind::MouseButton, btn, 1, 0));
+            seq += 1;
+        }
+        for btn in 0..8u16 {
+            cmds.push(event_cmd(seq, InputKind::MouseButton, btn, 0, 0));
+            seq += 1;
+        }
+        // Drag while button 8 (9th button) is still held: must preserve both points.
+        cmds.push(mouse_abs_cmd(seq, 100, 100));
+        let drag1_seq = seq;
+        seq += 1;
+        cmds.push(mouse_abs_cmd(seq, 200, 200));
+        let drag2_seq = seq;
+        seq += 1;
+        // Release button 8 -> hover coalescing resumes.
+        cmds.push(event_cmd(seq, InputKind::MouseButton, 8, 0, 0));
+        seq += 1;
+        cmds.push(mouse_abs_cmd(seq, 300, 300));
+        seq += 1;
+        cmds.push(mouse_abs_cmd(seq, 400, 400));
+        let hover_seq = seq;
+
+        let out = summarize_cmds(&coalesce_batch(cmds));
+        let abs_only: Vec<CmdSummary> = out
+            .into_iter()
+            .filter(|(label, _, _, _)| *label == "MouseAbs")
+            .collect();
+        assert_eq!(
+            abs_only,
+            vec![
+                ("MouseAbs", drag1_seq, 100, 100),
+                ("MouseAbs", drag2_seq, 200, 200),
+                ("MouseAbs", hover_seq, 400, 400),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn eis_select_loop_tracks_only_successful_button_transitions_for_coalescing() {
+        struct OutcomeHandler {
+            dispatched: Arc<std::sync::Mutex<Vec<CmdSummary>>>,
+            held: HeldMouseButtons,
+            fail_next_release: bool,
+        }
+
+        impl EisLoopHandler<()> for OutcomeHandler {
+            fn on_ei_event(&mut self, (): ()) -> EisLoopAction {
+                EisLoopAction::Continue
+            }
+            fn on_cmd(&mut self, cmd: EisCmd, needs_flush: &mut bool) -> EisLoopAction {
+                if let EisCmd::Event {
+                    event,
+                    cancel_state,
+                    ..
+                } = &cmd
+                {
+                    let claimed = cancel_state.as_ref().is_none_or(|s| try_claim_discrete(s));
+                    if !claimed {
+                        return EisLoopAction::Continue;
+                    }
+                    if event.kind == InputKind::MouseButton {
+                        if event.val_a == 0 && self.fail_next_release {
+                            self.fail_next_release = false;
+                            return EisLoopAction::Continue;
+                        }
+                        self.held.apply(event.code, event.val_a != 0);
+                    }
+                }
+                let entry = summarize_cmds(std::slice::from_ref(&cmd))[0];
+                self.dispatched.lock().unwrap().push(entry);
+                *needs_flush = true;
+                EisLoopAction::Continue
+            }
+            fn flush_batch(&mut self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn on_shutdown(&mut self) {}
+            fn has_held_mouse_button(&self) -> bool {
+                self.held.any()
+            }
+        }
+
+        let (mut cmd_tx, mut cmd_rx) = eis_cmd_channel(32);
+        let mut ei_stream = futures_util::stream::pending::<Result<(), PlatformError>>();
+        let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut handler = OutcomeHandler {
+            dispatched: Arc::clone(&dispatched),
+            held: HeldMouseButtons::default(),
+            fail_next_release: true,
+        };
+
+        // 1) Cancelled press must NOT set held state -> following hover burst still coalesces.
+        let cancelled = Arc::new(AtomicU8::new(EIS_CMD_CANCELLED));
+        cmd_tx
+            .try_send(EisCmd::Event {
+                event: InputEvent::new(1, 0, InputKind::MouseButton, 0, 1, 0),
+                ack: None,
+                cancel_state: Some(cancelled),
+            })
+            .unwrap();
+        cmd_tx.try_send(mouse_abs_cmd(2, 10, 10)).unwrap();
+        cmd_tx.try_send(mouse_abs_cmd(3, 20, 20)).unwrap();
+
+        // 2) Successful press, then FAILED release + successful ReleaseAll (UHID-only, sends no
+        //    EIS button releases) -> button stays held -> drag still NOT coalesced.
+        cmd_tx
+            .try_send(event_cmd(4, InputKind::MouseButton, 0, 1, 0))
+            .unwrap();
+        cmd_tx
+            .try_send(event_cmd(5, InputKind::MouseButton, 0, 0, 0))
+            .unwrap();
+        cmd_tx
+            .try_send(event_cmd(6, InputKind::ReleaseAll, 0, 0, 0))
+            .unwrap();
+        cmd_tx.try_send(mouse_abs_cmd(7, 30, 30)).unwrap();
+        cmd_tx.try_send(mouse_abs_cmd(8, 40, 40)).unwrap();
+
+        // 3) Successful release -> hover coalescing resumes.
+        cmd_tx
+            .try_send(event_cmd(9, InputKind::MouseButton, 0, 0, 0))
+            .unwrap();
+        cmd_tx.try_send(mouse_abs_cmd(10, 50, 50)).unwrap();
+        cmd_tx.try_send(mouse_abs_cmd(11, 60, 60)).unwrap();
+        drop(cmd_tx);
+
+        run_eis_select_loop(&mut ei_stream, &mut cmd_rx, &mut handler)
+            .await
+            .unwrap();
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec![
+                ("MouseAbs", 3, 20, 20),
+                ("MouseButton", 4, 1, 0),
+                ("ReleaseAll", 6, 0, 0),
+                ("MouseAbs", 7, 30, 30),
+                ("MouseAbs", 8, 40, 40),
+                ("MouseButton", 9, 0, 0),
+                ("MouseAbs", 11, 60, 60),
+            ]
+        );
     }
 }
