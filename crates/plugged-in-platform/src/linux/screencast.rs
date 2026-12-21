@@ -188,10 +188,16 @@ impl LinuxScreenCastSession {
         let handle = thread::Builder::new()
             .name("plugged-in-linux-screencast".into())
             .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
+                let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .expect("screencast current_thread rt");
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(PlatformError::Io(err)));
+                        return;
+                    }
+                };
                 rt.block_on(run_screencast_session(
                     mode,
                     cursor_policy,

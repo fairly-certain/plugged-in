@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -343,6 +343,69 @@ fn should_update_vaapi_cpb(current_cpb_kb: u32, desired_cpb_kb: u32) -> bool {
     u64::from(desired_cpb_kb) * 3 <= u64::from(current_cpb_kb) * 2
 }
 
+/// Configuration knobs for GStreamer's VA-API `vah265enc` element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VaHevcConfig {
+    target_usage: u32,
+    target_percentage: u32,
+    b_frames: u32,
+    min_qp: u32,
+    bitrate_kbps: u32,
+    cpb_kb: u32,
+    key_int_max: u32,
+    ref_frames: u32,
+    num_slices: u32,
+    aud: bool,
+}
+
+impl VaHevcConfig {
+    /// Production default settings shared across live PipeWire, `AppSrcNv12`, and tests.
+    fn new(bitrate_kbps: u32) -> Self {
+        let clamped = bitrate_kbps.clamp(750, 120_000);
+        Self {
+            target_usage: 6,
+            target_percentage: 90,
+            b_frames: 0,
+            // Measured on AMD Radeon 780M: `vah265enc_hardware_ab_bench` showed `min-qp=15` gains
+            // +1.48 dB luma PSNR on 35 Mbps 1080p desktop text/UI (50.57 vs 49.09 dB) at flat
+            // 4.37 ms P50 latency and identical IDR/20 Mbps sizes; an out-of-band `gst-launch-1.0`
+            // `pattern=snow` 35 Mbps probe also produced equal total bytes vs `min-qp=18` (5,415,361 B).
+            min_qp: 15,
+            bitrate_kbps: clamped,
+            cpb_kb: vaapi_cpb_size_kb(clamped),
+            // Max allowed by `vah265enc`'s `GParamSpecUInt` (`1024`); avoids unforced periodic
+            // 2-second 235 KB IDRs while on-demand `force_keyframe()` still handles instant recovery.
+            key_int_max: 1024,
+            ref_frames: 1,
+            num_slices: 1,
+            aud: true,
+        }
+    }
+
+    /// Format the `vah265enc` pipeline element fragment so live PipeWire, `AppSrcNv12`, tests,
+    /// and A/B benchmarks cannot drift.
+    fn vah265enc_pipeline_fragment(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut frag = format!(
+            "vah265enc name=vaenc b-frames={} target-usage={} rate-control=vbr target-percentage={} min-qp={} bitrate={} cpb-size={} key-int-max={} ref-frames={} aud={}",
+            self.b_frames,
+            self.target_usage,
+            self.target_percentage,
+            self.min_qp,
+            self.bitrate_kbps,
+            self.cpb_kb,
+            self.key_int_max,
+            self.ref_frames,
+            self.aud,
+        );
+        if self.num_slices > 1 {
+            let _ = write!(frag, " num-slices={}", self.num_slices);
+        }
+        frag
+    }
+}
+
 struct PipeWireIngressState {
     raw: Option<RawQueue>,
     capture_seq: AtomicU64,
@@ -350,7 +413,7 @@ struct PipeWireIngressState {
     hold_after_first: AtomicBool,
     hold_admitted_first: AtomicBool,
     hold_dropped_count: AtomicU64,
-    input_seq_source: Mutex<Option<Arc<AtomicU64>>>,
+    input_seq_source: OnceLock<Arc<AtomicU64>>,
     pending: Mutex<VecDeque<(u64, PipeWireCaptureMeta)>>,
 }
 
@@ -368,7 +431,7 @@ impl PipeWireIngressState {
             hold_after_first: AtomicBool::new(hold_after_first),
             hold_admitted_first: AtomicBool::new(false),
             hold_dropped_count: AtomicU64::new(0),
-            input_seq_source: Mutex::new(None),
+            input_seq_source: OnceLock::new(),
             pending: Mutex::new(VecDeque::with_capacity(CAPTURE_HISTORY)),
         }
     }
@@ -463,17 +526,18 @@ impl PipeWireIngressState {
     }
 
     fn set_input_seq_source(&self, src: Arc<AtomicU64>) {
-        if let Ok(mut guard) = self.input_seq_source.lock() {
-            *guard = Some(src);
+        if self.input_seq_source.set(src).is_err() {
+            debug_assert!(
+                false,
+                "input_seq_source set more than once on PipeWireIngressState"
+            );
         }
     }
 
     fn current_input_seq(&self) -> u64 {
         self.input_seq_source
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|a| a.load(Ordering::Acquire)))
-            .unwrap_or(0)
+            .get()
+            .map_or(0, |a| a.load(Ordering::Acquire))
     }
 
     fn record(&self, pts: u64, meta: PipeWireCaptureMeta) {
@@ -732,6 +796,17 @@ impl LinuxVaapiHevcEncoder {
         hold_after_first: bool,
         use_raw_queue: bool,
     ) -> Result<Self, MediaError> {
+        let va_cfg = VaHevcConfig::new(cfg.target_bitrate_bps / 1_000);
+        Self::new_with_va_config(cfg, source, hold_after_first, use_raw_queue, va_cfg)
+    }
+
+    fn new_with_va_config(
+        cfg: EncoderConfig,
+        source: LinuxEncoderSource,
+        hold_after_first: bool,
+        use_raw_queue: bool,
+        va_cfg: VaHevcConfig,
+    ) -> Result<Self, MediaError> {
         if cfg.width == 0
             || cfg.height == 0
             || !cfg.width.is_multiple_of(2)
@@ -751,11 +826,9 @@ impl LinuxVaapiHevcEncoder {
 
         let api = GstApi::get().map_err(MediaError::Unavailable)?;
         let fps = cfg.fps.max(1);
-        let bitrate_kbps = (cfg.target_bitrate_bps / 1_000).clamp(750, 120_000);
-        let cpb_kb = vaapi_cpb_size_kb(bitrate_kbps);
-        // Max allowed by `vah265enc`'s `GParamSpecUInt` (`1024`); avoids unforced periodic
-        // 2-second 235 KB IDRs while on-demand `force_keyframe()` still handles instant recovery.
-        let gop = 1024u32;
+        let bitrate_kbps = va_cfg.bitrate_kbps;
+        let cpb_kb = va_cfg.cpb_kb;
+        let vaenc_frag = va_cfg.vah265enc_pipeline_fragment();
 
         let colorimetry = match cfg.matrix {
             crate::types::ColorMatrix::Bt709Full => "1:3:5:1",
@@ -783,7 +856,8 @@ impl LinuxVaapiHevcEncoder {
             // and hint the target framerate via `capssetter` after `vapostproc` (preserving
             // upstream `memory:DMABuf` negotiation) so `vah265enc` does not fall back to 30 fps
             // when PipeWire negotiates variable `framerate=0/1`.
-            // Clamp `min-qp=18` (visually lossless >48 dB / 0.999 SSIM) so high-frequency foliage
+            // Clamp `min-qp=15` (>50 dB desktop UI/text on 35 Mbps Direct LAN; byte-identical to
+            // `min-qp=18` at 20 Mbps and on 35 Mbps high-entropy `snow`) so high-frequency foliage
             // P-frames never explode to ~1 MB / 870 slices under VBR's default `min-qp=1`.
             // Apply backpressure before encoding. Discarding an encoded P-frame
             // at appsink would invalidate later references until the next IDR.
@@ -792,7 +866,7 @@ impl LinuxVaapiHevcEncoder {
                  ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},colorimetry=bt709 \
                  ! queue name=va_vpp_decouple max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
                  ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
-                 ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate={bitrate_kbps} cpb-size={cpb_kb} key-int-max={gop} ref-frames=1 aud=true \
+                 ! {vaenc_frag} \
                  ! h265parse config-interval=-1 \
                  ! video/x-h265,stream-format=byte-stream,alignment=au \
                  ! appsink name=sink sync=false drop=false max-buffers=2",
@@ -809,11 +883,11 @@ impl LinuxVaapiHevcEncoder {
                      caps=video/x-raw,format=NV12,width={},height={},framerate={}/1,colorimetry={} \
                      ! vapostproc qos=false \
                      ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709 \
-                     ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate={} cpb-size={} key-int-max={} ref-frames=1 aud=true \
+                     ! {vaenc_frag} \
                      ! h265parse config-interval=-1 \
                      ! video/x-h265,stream-format=byte-stream,alignment=au \
                      ! appsink name=sink sync=false drop=false max-buffers=4",
-                    cfg.width, cfg.height, fps, colorimetry, bitrate_kbps, cpb_kb, gop
+                    cfg.width, cfg.height, fps, colorimetry
                 ),
                 true,
                 None,
@@ -1157,6 +1231,10 @@ impl LinuxVaapiHevcEncoder {
 
     /// Attach a shared host `last_injected_input_seq` counter sampled at PipeWire buffer
     /// ingress (before `vapostproc` + `vah265enc`) rather than post-encode.
+    ///
+    /// **Single-use contract:** must be called at most once per fresh encoder instance (backed by
+    /// a lock-free [`std::sync::OnceLock`] to keep the PipeWire pad probe mutex-free). A second
+    /// call panics in debug builds and is ignored in release builds.
     pub fn set_input_seq_source(&self, src: Arc<AtomicU64>) {
         self.pw_ingress.set_input_seq_source(src);
     }
@@ -2574,6 +2652,7 @@ mod tests {
         };
         // SAFETY: `probe_va` is a freshly-parsed probe pipeline; unref immediately.
         unsafe { (api.gst_object_unref)(probe_va) };
+        let vaenc_frag = VaHevcConfig::new(10_000).vah265enc_pipeline_fragment();
         for (label, caps, fps) in [
             ("monitor-60", &monitor_60, 60u32),
             ("monitor-120", &monitor_120, 120u32),
@@ -2584,7 +2663,7 @@ mod tests {
                  ! video/x-raw(memory:VAMemory),format=NV12,width=640,height=360,colorimetry=bt709 \
                  ! queue name=va_vpp_decouple max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
                  ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
-                 ! vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr target-percentage=90 min-qp=18 bitrate=10000 cpb-size=5000 key-int-max=1024 ref-frames=1 aud=true \
+                 ! {vaenc_frag} \
                  ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au \
                  ! fakesink"
             );
@@ -2665,5 +2744,323 @@ mod tests {
             "7.5 ms interval (within 1.0 ms slack) must be admitted at 120 fps"
         );
         assert_eq!(gate_120.dropped_count(), 1);
+    }
+
+    #[test]
+    fn va_hevc_config_matches_production_defaults_and_emits_num_slices() {
+        let default = VaHevcConfig::new(20_000);
+        assert_eq!(
+            default.vah265enc_pipeline_fragment(),
+            format!(
+                "vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr \
+                 target-percentage=90 min-qp=15 bitrate=20000 cpb-size={} key-int-max=1024 \
+                 ref-frames=1 aud=true",
+                vaapi_cpb_size_kb(20_000),
+            )
+        );
+        let sliced = VaHevcConfig {
+            min_qp: 12,
+            ref_frames: 2,
+            num_slices: 4,
+            ..default
+        };
+        assert_eq!(
+            sliced.vah265enc_pipeline_fragment(),
+            format!(
+                "vah265enc name=vaenc b-frames=0 target-usage=6 rate-control=vbr \
+                 target-percentage=90 min-qp=12 bitrate=20000 cpb-size={} key-int-max=1024 \
+                 ref-frames=2 aud=true num-slices=4",
+                vaapi_cpb_size_kb(20_000),
+            )
+        );
+    }
+
+    /// Generate a high-contrast 1920x1080 BT.709 video-range NV12 desktop UI/text frame with
+    /// 1 px grid lines, pseudo-glyph blocks, smooth gradients, and scrolling motion.
+    fn fill_desktop_ui_nv12(
+        buf: &mut crate::types::Nv12Buffer,
+        width: usize,
+        height: usize,
+        frame_idx: usize,
+    ) {
+        let scroll_y = frame_idx * 4;
+        let scroll_x = frame_idx * 6;
+        let y_plane = &mut buf.y_plane;
+        let uv_plane = &mut buf.uv_plane;
+
+        for y in 0..height {
+            let row = &mut y_plane[y * width..(y + 1) * width];
+            let sy = y + scroll_y;
+            if y < height / 3 {
+                // Dark terminal/editor pane with sharp 1 px grid lines and light glyph-like blocks.
+                for (x, px) in row.iter_mut().enumerate() {
+                    let sx = x + scroll_x;
+                    if x.is_multiple_of(128) || sy.is_multiple_of(64) {
+                        *px = 86;
+                    } else {
+                        let cell_x = sx % 8;
+                        let cell_y = sy % 14;
+                        let glyph_id = ((sx / 8).wrapping_mul(31) ^ (sy / 14).wrapping_mul(17)) & 7;
+                        let ink = (1..=5).contains(&cell_x)
+                            && (2..=9).contains(&cell_y)
+                            && (((cell_x + cell_y * 3 + glyph_id) & 1) == 0);
+                        *px = if ink { 226 } else { 26 };
+                    }
+                }
+            } else if y < (height * 2) / 3 {
+                // Light document pane with crisp dark glyph-like text and 1 px table borders.
+                for (x, px) in row.iter_mut().enumerate() {
+                    let sx = x + scroll_x / 2;
+                    if sx.is_multiple_of(96) || sy.is_multiple_of(48) {
+                        *px = 148;
+                    } else {
+                        let cell_x = sx % 7;
+                        let cell_y = sy % 12;
+                        let col = sx / 7;
+                        let line = sy / 12;
+                        let active_word = ((col + line * 5) % 11) < 8;
+                        let ink = active_word
+                            && (1..=4).contains(&cell_x)
+                            && (2..=8).contains(&cell_y)
+                            && !(cell_x * 5 + cell_y + col).is_multiple_of(3);
+                        *px = if ink { 22 } else { 228 };
+                    }
+                }
+            } else {
+                // Smooth luma gradient + crisp 1 px vertical reference bars to expose banding & ringing.
+                for (x, px) in row.iter_mut().enumerate() {
+                    let sx = x + scroll_x;
+                    if sx.is_multiple_of(16) || y.is_multiple_of(32) {
+                        *px = if (sx / 16).is_multiple_of(2) { 235 } else { 16 };
+                    } else {
+                        let grad = 16 + ((sx % width) * 219) / width;
+                        *px = grad as u8;
+                    }
+                }
+            }
+        }
+
+        let uv_h = height / 2;
+        for cy in 0..uv_h {
+            let row = &mut uv_plane[cy * width..(cy + 1) * width];
+            let sy = cy * 2;
+            for cx in 0..(width / 2) {
+                let sx = cx * 2 + scroll_x;
+                let (u, v) = if sy < height / 3 {
+                    if cx < 16 { (176, 108) } else { (128, 128) }
+                } else if sy < (height * 2) / 3 {
+                    (126, 130)
+                } else {
+                    let u = 96 + ((sx % width) * 64) / width;
+                    let v = 160 - ((sx % width) * 64) / width;
+                    (u as u8, v as u8)
+                };
+                row[cx * 2] = u;
+                row[cx * 2 + 1] = v;
+            }
+        }
+    }
+
+    fn luma_psnr_db(src_y: &[u8], dec_y: &[u8]) -> f64 {
+        assert_eq!(src_y.len(), dec_y.len());
+        let sse: u64 = src_y
+            .iter()
+            .zip(dec_y.iter())
+            .map(|(&a, &b)| {
+                let d = i32::from(a) - i32::from(b);
+                (d * d) as u64
+            })
+            .sum();
+        if sse == 0 {
+            return f64::INFINITY;
+        }
+        let mse = sse as f64 / src_y.len() as f64;
+        10.0 * ((255.0_f64 * 255.0_f64) / mse).log10()
+    }
+
+    fn percentile_ms(samples: &[f64], pct: f64) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let idx = (((sorted.len() - 1) as f64) * pct).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    }
+
+    fn decode_luma_via_ffmpeg(
+        annex_b: Vec<u8>,
+        width: usize,
+        height: usize,
+        frames: usize,
+    ) -> Option<Vec<u8>> {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+
+        let y_len = width * height;
+        let frame_bytes = y_len + y_len / 2;
+        let expected_bytes = frames * frame_bytes;
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "hevc",
+                "-i",
+                "-",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "nv12",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+
+        let mut stdin = child.stdin.take()?;
+        let writer = thread::spawn(move || {
+            let _ = stdin.write_all(&annex_b);
+        });
+        let mut decoded = Vec::with_capacity(expected_bytes);
+        let read_res = child.stdout.take()?.read_to_end(&mut decoded);
+        let _ = writer.join();
+        let status = child.wait().ok()?;
+        if !status.success() || read_res.is_err() || decoded.len() != expected_bytes {
+            return None;
+        }
+        let mut luma = Vec::with_capacity(frames * y_len);
+        for i in 0..frames {
+            let start = i * frame_bytes;
+            luma.extend_from_slice(&decoded[start..start + y_len]);
+        }
+        Some(luma)
+    }
+
+    #[test]
+    #[ignore = "real-hardware AMD/Intel VA-API vah265enc A/B micro-benchmark"]
+    fn vah265enc_hardware_ab_bench() {
+        const WIDTH: u32 = 1920;
+        const HEIGHT: u32 = 1080;
+        const FPS: u32 = 60;
+        const FRAMES: usize = 30;
+
+        assert!(
+            Path::new("/dev/dri/renderD128").exists(),
+            "/dev/dri/renderD128 missing"
+        );
+
+        let w = WIDTH as usize;
+        let h = HEIGHT as usize;
+        let y_len = w * h;
+        let mut frames = Vec::with_capacity(FRAMES);
+        for idx in 0..FRAMES {
+            let mut buf =
+                crate::types::Nv12Buffer::new(WIDTH, HEIGHT, crate::types::ColorMatrix::Bt709Video);
+            fill_desktop_ui_nv12(&mut buf, w, h, idx);
+            frames.push(buf);
+        }
+
+        let variants: [(&str, u32, u32, u32, u32); 5] = [
+            ("baseline", 6, 18, 1, 1),
+            ("min-qp=15", 6, 15, 1, 1),
+            ("min-qp=12", 6, 12, 1, 1),
+            ("ref-frames=2", 6, 18, 2, 1),
+            ("num-slices=4", 6, 18, 1, 4),
+        ];
+
+        println!(
+            "| Bitrate | Variant | IDR (B) | Mean P (B) | IDR (ms) | P50 (ms) | P95 (ms) | IDR PSNR (dB) | Mean P PSNR (dB) |"
+        );
+        println!("|---:|---|---:|---:|---:|---:|---:|---:|---:|");
+
+        for bitrate_kbps in [20_000u32, 35_000u32] {
+            for (label, tu, min_qp, ref_frames, num_slices) in variants {
+                let enc_cfg = EncoderConfig {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    fps: FPS,
+                    target_bitrate_bps: bitrate_kbps * 1_000,
+                    codec: crate::types::VideoCodec::Hevc,
+                    pixel_format: crate::types::PixelFormat::Nv12,
+                    matrix: crate::types::ColorMatrix::Bt709Video,
+                    data_rate_limit_multiplier: None,
+                };
+                let va_cfg = VaHevcConfig {
+                    target_usage: tu,
+                    min_qp,
+                    ref_frames,
+                    num_slices,
+                    ..VaHevcConfig::new(bitrate_kbps)
+                };
+                let mut enc = LinuxVaapiHevcEncoder::new_with_va_config(
+                    enc_cfg,
+                    LinuxEncoderSource::AppSrcNv12,
+                    false,
+                    false,
+                    va_cfg,
+                )
+                .unwrap_or_else(|e| panic!("init {bitrate_kbps} kbps {label}: {e}"));
+
+                let mut annex_b_stream = Vec::new();
+                let mut tmp_au = Vec::new();
+                let mut idr_bytes = 0usize;
+                let mut idr_ms = 0.0_f64;
+                let mut p_bytes = Vec::with_capacity(FRAMES - 1);
+                let mut p_latencies_ms = Vec::with_capacity(FRAMES - 1);
+
+                for (idx, frame) in frames.iter().enumerate() {
+                    let t0 = std::time::Instant::now();
+                    let ef = enc
+                        .encode_nv12(frame.planes(), (idx + 1) as u32, now_monotonic_us())
+                        .unwrap_or_else(|e| {
+                            panic!("encode frame {idx} {bitrate_kbps} kbps {label}: {e}")
+                        });
+                    let dt_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                    let wire_bytes = ef.hvcc_payload.len();
+                    if idx == 0 {
+                        idr_bytes = wire_bytes;
+                        idr_ms = dt_ms;
+                    } else {
+                        p_bytes.push(wire_bytes);
+                        p_latencies_ms.push(dt_ms);
+                    }
+                    ef.to_annex_b_streaming(&mut tmp_au, idx == 0, true)
+                        .expect("to_annex_b_streaming");
+                    annex_b_stream.extend_from_slice(&tmp_au);
+                }
+                drop(enc);
+
+                let mean_p_bytes =
+                    p_bytes.iter().copied().sum::<usize>() as f64 / p_bytes.len() as f64;
+                let p50_ms = percentile_ms(&p_latencies_ms, 0.50);
+                let p95_ms = percentile_ms(&p_latencies_ms, 0.95);
+
+                let (idr_psnr_str, mean_p_psnr_str) =
+                    match decode_luma_via_ffmpeg(annex_b_stream, w, h, FRAMES) {
+                        Some(decoded) => {
+                            let idr_psnr = luma_psnr_db(&frames[0].y_plane, &decoded[..y_len]);
+                            let p_psnr_sum: f64 = (1..FRAMES)
+                                .map(|i| {
+                                    luma_psnr_db(
+                                        &frames[i].y_plane,
+                                        &decoded[i * y_len..(i + 1) * y_len],
+                                    )
+                                })
+                                .sum();
+                            let mean_p_psnr = p_psnr_sum / ((FRAMES - 1) as f64);
+                            (format!("{idr_psnr:.2}"), format!("{mean_p_psnr:.2}"))
+                        }
+                        None => ("n/a".to_owned(), "n/a".to_owned()),
+                    };
+
+                println!(
+                    "| {} Mbps | {label} | {idr_bytes} | {mean_p_bytes:.0} | {idr_ms:.2} | {p50_ms:.2} | {p95_ms:.2} | {idr_psnr_str} | {mean_p_psnr_str} |",
+                    bitrate_kbps / 1_000,
+                );
+            }
+        }
     }
 }
