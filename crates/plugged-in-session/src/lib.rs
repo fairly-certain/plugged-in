@@ -132,8 +132,10 @@ pub use recovery::{
 pub mod hillclimb_support {
     pub use crate::media_send::{
         DEFERRED_PARITY_IDLE_FLUSH, DEFERRED_PARITY_SECOND_FLUSH, DeferredFlushReport,
-        DeferredParityQueue, DeferredStage, FlushStats, FrameSendError, SlicedSendReport,
-        TX_PACING_QUANTUM_US, compute_slice_config, compute_tx_pacing_plan, flush_deferred_parity,
+        DeferredParityQueue, DeferredStage, FlushStats, FrameSendError, SLICE_RETX_MAX_BYTES,
+        SLICE_RETX_MAX_FRAMES, SLICE_RETX_MAX_RESPONSES_PER_FRAME, SLICE_RETX_MAX_RTT_US,
+        SLICE_RETX_MAX_SLICES_PER_REQUEST, SliceRetxCache, SlicedSendReport, TX_PACING_QUANTUM_US,
+        compute_slice_config, compute_tx_pacing_plan, flush_deferred_parity,
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -191,6 +193,9 @@ pub const MAGIC_AUVO: [u8; 4] = *b"AUVO";
 /// `MAGIC_AUVO` to opt into `PIA2` `N-1` piggyback audio redundancy (0 ms added latency).
 /// Legacy peers ignore unknown 4-byte datagrams and continue receiving `PIA1`.
 pub const MAGIC_ARED: [u8; 4] = *b"ARED";
+/// 4-byte capability datagram (`NACK`) and selective slice retransmit request (`SNK1`) for
+/// Direct-LAN selective slice NACK recovery on `VO`.
+pub use plugged_in_media::{MAGIC_NACK, MAGIC_SNK1, SliceNackRequest};
 /// Authorized stress directive datagram (`VO`, viewer -> host): `STRS` + JSON
 /// [`plugged_in_protocol::StressDirective`]. Applied only with the host-side
 /// `diagnostics_stress` / owner permission.

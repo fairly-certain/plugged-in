@@ -36,7 +36,7 @@ use plugged_in_media::wire::{
 };
 use plugged_in_protocol::{ControlMessage, InputEvent, NetworkPath};
 use plugged_in_session::hillclimb_support::{
-    DEFERRED_PARITY_IDLE_FLUSH, DEFERRED_PARITY_SECOND_FLUSH, DeferredParityQueue,
+    DEFERRED_PARITY_IDLE_FLUSH, DEFERRED_PARITY_SECOND_FLUSH, DeferredParityQueue, SliceRetxCache,
     SlicedSendReport, TX_PACING_QUANTUM_US, compute_slice_config, compute_tx_pacing_plan,
     flush_deferred_parity, send_scheduled,
 };
@@ -2030,4 +2030,182 @@ async fn tier5_lan_wifi_isp_off_channel_scan() {
     assert!(!reasm.needs_keyframe());
     assert!(!abr.is_keyframe_pending());
     assert!(reasm.drain_drops().is_empty());
+}
+
+/// Companion Direct-LAN hill-climb comparing clean 5 ms Wi-Fi with periodic 2-slice drops
+/// (zero FEC, typical of clean Direct LAN): without NACK, every drop forces an IDR and
+/// drops frames; with `SliceRetxCache` + `FrameReassembler::poll_nacks` (`SNK1`), drops recover
+/// inside 1 LAN RTT with 0 IDRs forced and 0 frames dropped.
+#[tokio::test]
+async fn tier5_lan_wifi_burst_drop_nack_recovery() {
+    async fn run_scenario(enable_nack: bool) -> (u64, u64, u64, u64, u64, u64, Vec<u64>) {
+        let mut reasm = FrameReassembler::new(8).with_reorder_grace_us(DEFAULT_REORDER_GRACE_US);
+        let rec = RecordingTransportSession::new(LAN_MAX_DGRAM, 55);
+        let mut retx_cache = SliceRetxCache::new();
+        let stream_gen = 1u32;
+        let base_rtt_us: u64 = 5_000;
+        let half_rtt_us: u64 = base_rtt_us / 2;
+        let mut rx_queue: BTreeMap<(u64, u64), Bytes> = BTreeMap::new();
+        let mut nack_queue: BTreeMap<(u64, u64), Bytes> = BTreeMap::new();
+        let mut event_id: u64 = 0;
+        let mut total_sent: u64 = 0;
+        let mut idrs_forced: u64 = 0;
+        let mut nacks_sent: u64 = 0;
+        let mut nack_slices_resent: u64 = 0;
+        let mut frame_send_times: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut recovery_latencies_us: Vec<u64> = Vec::new();
+        let mut drop_frames = std::collections::BTreeSet::new();
+
+        for fid in 1..=60u32 {
+            let send_us = 1_000_000 + u64::from(fid) * 8_333;
+            let is_kf = fid == 1 || reasm.needs_keyframe();
+            if fid > 1 && is_kf {
+                idrs_forced += 1;
+            }
+            let frame = make_frame(fid, 12_000, is_kf, send_us);
+            frame_send_times.insert(fid, send_us);
+            total_sent += 1;
+
+            let (_rep, paced_slices) =
+                send_frame_and_capture(&rec, &frame, LAN_MAX_DGRAM, 0, true, Some(25_000)).await;
+
+            // Record data slices into production `SliceRetxCache`.
+            let data_slices: Vec<Bytes> = paced_slices
+                .iter()
+                .filter(|(_, b)| VideoSliceHeader::decode(b).is_some_and(|h| !h.is_parity()))
+                .map(|(_, b)| b.clone())
+                .collect();
+            retx_cache.record_frame(stream_gen, fid, data_slices.len() as u16, data_slices);
+
+            // Inject deterministic 2-slice drops on every 10th P-frame (1 interior + 1 tail).
+            let inject_drop = !is_kf && fid % 10 == 0 && paced_slices.len() >= 5;
+            if inject_drop {
+                drop_frames.insert(fid);
+            }
+            let last_idx = paced_slices.len().saturating_sub(1);
+            for (idx, (offset_us, slice)) in paced_slices.into_iter().enumerate() {
+                if inject_drop && (idx == 1 || idx == last_idx) {
+                    continue;
+                }
+                event_id += 1;
+                let arrive_us = send_us + offset_us + half_rtt_us;
+                rx_queue.insert((arrive_us, event_id), slice);
+            }
+
+            // Chronologically drain RX datagrams, NACK checks, grace deadlines, and SNK1 replies
+            // up to the next frame send time (and fully drain after the final frame).
+            let until_us = if fid == 60 { u64::MAX } else { send_us + 8_333 };
+            let mut cur_us = send_us;
+            loop {
+                let next_rx = rx_queue.first_key_value().map(|(&(t, _), _)| t);
+                let next_nack_evt = nack_queue.first_key_value().map(|(&(t, _), _)| t);
+                let next_grace = reasm.next_grace_deadline_us();
+                let next_poll = reasm.next_nack_check_us(cur_us, base_rtt_us, 1, enable_nack);
+                let Some(t) = [next_rx, next_nack_evt, next_grace, next_poll]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                else {
+                    break;
+                };
+                if t >= until_us {
+                    break;
+                }
+                cur_us = t;
+
+                if next_rx == Some(t) {
+                    let (_, bytes) = rx_queue.pop_first().expect("rx event");
+                    if let Some(done) = reasm.push_datagram_bytes_at(bytes, t).unwrap() {
+                        if drop_frames.contains(&done.frame_id)
+                            && let Some(&fs) = frame_send_times.get(&done.frame_id)
+                        {
+                            recovery_latencies_us.push(t.saturating_sub(fs));
+                        }
+                        while let Some(u) = reasm.poll_ready_at(t).unwrap() {
+                            if drop_frames.contains(&u.frame_id)
+                                && let Some(&fs) = frame_send_times.get(&u.frame_id)
+                            {
+                                recovery_latencies_us.push(t.saturating_sub(fs));
+                            }
+                        }
+                    }
+                    if enable_nack {
+                        for req in reasm.poll_nacks(t, base_rtt_us, stream_gen, true) {
+                            nacks_sent += 1;
+                            let pkt = req.encode().expect("valid SNK1");
+                            event_id += 1;
+                            nack_queue.insert((t + half_rtt_us, event_id), pkt);
+                        }
+                    }
+                } else if next_nack_evt == Some(t) {
+                    let (_, pkt) = nack_queue.pop_first().expect("nack event");
+                    let req =
+                        plugged_in_session::SliceNackRequest::decode(&pkt).expect("decode SNK1");
+                    let slices =
+                        retx_cache.lookup_slices(req.stream_gen, req.frame_id, &req.indices);
+                    for s in slices {
+                        nack_slices_resent += 1;
+                        event_id += 1;
+                        rx_queue.insert((t + half_rtt_us, event_id), s);
+                    }
+                } else if next_grace == Some(t) {
+                    while let Some(u) = reasm.poll_ready_at(t).unwrap() {
+                        if drop_frames.contains(&u.frame_id)
+                            && let Some(&fs) = frame_send_times.get(&u.frame_id)
+                        {
+                            recovery_latencies_us.push(t.saturating_sub(fs));
+                        }
+                    }
+                } else if next_poll == Some(t) && enable_nack {
+                    for req in reasm.poll_nacks(t, base_rtt_us, stream_gen, true) {
+                        nacks_sent += 1;
+                        let pkt = req.encode().expect("valid SNK1");
+                        event_id += 1;
+                        nack_queue.insert((t + half_rtt_us, event_id), pkt);
+                    }
+                }
+            }
+        }
+
+        let st = reasm.stats();
+        let drops = st.frames_dropped_incomplete + st.frames_lost_whole;
+        (
+            total_sent,
+            st.frames_completed,
+            drops,
+            idrs_forced,
+            nacks_sent,
+            nack_slices_resent,
+            recovery_latencies_us,
+        )
+    }
+
+    let (off_sent, off_completed, off_drops, off_idrs, _, _, _) = run_scenario(false).await;
+    let (on_sent, on_completed, on_drops, on_idrs, on_nacks, on_resent, on_lat) =
+        run_scenario(true).await;
+
+    eprintln!(
+        "tier5_lan_wifi_burst_drop_nack_recovery: OFF(sent={off_sent} completed={off_completed} drops={off_drops} idrs={off_idrs}) | ON(sent={on_sent} completed={on_completed} drops={on_drops} idrs={on_idrs} nacks={on_nacks} resent={on_resent} recov_us={on_lat:?})"
+    );
+
+    assert!(
+        off_drops > 0 && off_idrs > 0,
+        "baseline without NACK must drop frames and force IDRs"
+    );
+    assert_eq!(
+        on_drops, 0,
+        "Direct-LAN NACK must recover every 2-slice drop with 0 frames dropped"
+    );
+    assert_eq!(
+        on_idrs, 0,
+        "Direct-LAN NACK must recover every 2-slice drop with 0 IDRs forced"
+    );
+    assert_eq!(
+        on_completed, on_sent,
+        "100% of frames must complete with NACK enabled"
+    );
+    assert!(
+        !on_lat.is_empty(),
+        "must measure recovery latencies for dropped frames"
+    );
 }

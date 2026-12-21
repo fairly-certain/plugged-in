@@ -4,6 +4,7 @@
 //! production code (generic over [`TransportSession`]) is exercised by deterministic
 //! [`SimSession`](plugged_in_transport::SimSession) tests.
 
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -92,7 +93,132 @@ const _: () = {
 };
 /// Headroom kept free in the QUIC datagram send buffer before handing over another slice
 /// (~1 MTU margin; avoids stalling tight buffers prematurely while slices actively drain).
-const SEND_BUFFER_HEADROOM: usize = 1536;
+pub(crate) const SEND_BUFFER_HEADROOM: usize = 1536;
+/// Maximum number of recent frames retained in [`SliceRetxCache`] for Direct-LAN NACK resends.
+pub const SLICE_RETX_MAX_FRAMES: usize = 3;
+/// Maximum total payload bytes retained in [`SliceRetxCache`] (512 KiB).
+pub const SLICE_RETX_MAX_BYTES: usize = 512 * 1024;
+/// Maximum `SNK1` responses served per `(stream_gen, frame_id)` to bound amplification.
+pub const SLICE_RETX_MAX_RESPONSES_PER_FRAME: u8 = 2;
+/// Maximum slice datagrams retransmitted for a single `SNK1` request.
+pub const SLICE_RETX_MAX_SLICES_PER_REQUEST: usize = plugged_in_media::SNK1_MAX_INDICES;
+/// Maximum smoothed RTT (microseconds) at which the host serves `SNK1` retransmits.
+pub const SLICE_RETX_MAX_RTT_US: u64 = 15_000;
+
+struct SliceRetxEntry {
+    stream_gen: u32,
+    frame_id: u32,
+    responses_sent: u8,
+    total_bytes: usize,
+    slices: Vec<Bytes>,
+}
+
+/// Bounded zero-copy host retransmit cache holding already-framed `PIVD` data slices (`Bytes`
+/// clones, O(1) refcount bumps) for Direct-LAN selective slice NACK (`SNK1`) recovery.
+#[derive(Default)]
+pub struct SliceRetxCache {
+    frames: VecDeque<SliceRetxEntry>,
+    total_bytes: usize,
+}
+
+impl SliceRetxCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear all cached frames (called on pair replacement, stream-gen reset, or relay shift).
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.total_bytes = 0;
+    }
+
+    /// Number of frames currently retained.
+    #[must_use]
+    pub fn cached_frames(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Total payload bytes currently retained across cached frames.
+    #[must_use]
+    pub fn cached_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Record the already-framed data slices (`slice_idx < data_count`) of one transmitted frame.
+    ///
+    /// Frames exceeding [`SLICE_RETX_MAX_BYTES`] (`512 KiB`) are skipped so giant IDRs never
+    /// thrash or bloat RAM. Evicts oldest frames to stay within `<= 3` frames and `<= 512 KiB`.
+    pub fn record_frame(
+        &mut self,
+        stream_gen: u32,
+        frame_id: u32,
+        data_count: u16,
+        slices: Vec<Bytes>,
+    ) {
+        if stream_gen == 0 || data_count == 0 || slices.len() != usize::from(data_count) {
+            return;
+        }
+        let frame_bytes = slices
+            .iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+        if frame_bytes == 0 || frame_bytes > SLICE_RETX_MAX_BYTES {
+            return;
+        }
+        if self
+            .frames
+            .back()
+            .is_some_and(|f| f.stream_gen != stream_gen)
+        {
+            self.clear();
+        }
+        while self.frames.len() >= SLICE_RETX_MAX_FRAMES
+            || self.total_bytes.saturating_add(frame_bytes) > SLICE_RETX_MAX_BYTES
+        {
+            if let Some(old) = self.frames.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.total_bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(frame_bytes);
+        self.frames.push_back(SliceRetxEntry {
+            stream_gen,
+            frame_id,
+            responses_sent: 0,
+            total_bytes: frame_bytes,
+            slices,
+        });
+    }
+
+    /// Look up zero-copy `Bytes` clones of the requested data-slice indices for
+    /// `(stream_gen, frame_id)`.
+    ///
+    /// Returns an empty vec when the frame is absent, `stream_gen` mismatches, or the per-frame
+    /// cap ([`SLICE_RETX_MAX_RESPONSES_PER_FRAME`] = `2`) has been reached. Ignores out-of-range
+    /// slice indices and never returns more than [`SLICE_RETX_MAX_SLICES_PER_REQUEST`] (`16`).
+    pub fn lookup_slices(&mut self, stream_gen: u32, frame_id: u32, indices: &[u16]) -> Vec<Bytes> {
+        let Some(entry) = self
+            .frames
+            .iter_mut()
+            .rev()
+            .find(|e| e.stream_gen == stream_gen && e.frame_id == frame_id)
+        else {
+            return Vec::new();
+        };
+        if entry.responses_sent >= SLICE_RETX_MAX_RESPONSES_PER_FRAME {
+            return Vec::new();
+        }
+        entry.responses_sent = entry.responses_sent.saturating_add(1);
+        let mut out = Vec::with_capacity(indices.len().min(SLICE_RETX_MAX_SLICES_PER_REQUEST));
+        for &idx in indices.iter().take(SLICE_RETX_MAX_SLICES_PER_REQUEST) {
+            if let Some(slice) = entry.slices.get(usize::from(idx)) {
+                out.push(slice.clone());
+            }
+        }
+        out
+    }
+}
 /// Idle flush delay for deferred parity slices of 1- and 2-slice P-frames (4 ms sits cleanly
 /// past a 0.5–2 ms Wi-Fi A-MPDU burst while landing mid-interval at 120 Hz / 8.33 ms before
 /// the next frame starts).
@@ -845,6 +971,36 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
     target_bitrate_kbps: Option<u32>,
     audio: Option<&crate::audio::AudioGrant>,
 ) -> Result<SlicedSendReport, FrameSendError> {
+    send_scheduled_with_retx(
+        session,
+        frame,
+        max_dgram,
+        fec_group_size,
+        include_ext_meta,
+        strided_fec,
+        target_bitrate_kbps,
+        audio,
+        None,
+    )
+    .await
+}
+
+/// [`send_scheduled`] with optional Direct-LAN zero-copy [`SliceRetxCache`] population.
+///
+/// The cache mutex is locked strictly for nanoseconds after frame send completion — never held
+/// across `.await`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_scheduled_with_retx<S: TransportSession>(
+    session: &S,
+    frame: &EncodedFrame,
+    max_dgram: usize,
+    fec_group_size: usize,
+    include_ext_meta: bool,
+    strided_fec: bool,
+    target_bitrate_kbps: Option<u32>,
+    audio: Option<&crate::audio::AudioGrant>,
+    retx: Option<(&std::sync::Mutex<SliceRetxCache>, u32)>,
+) -> Result<SlicedSendReport, FrameSendError> {
     let frame_deadline = Instant::now() + frame_send_budget(frame, target_bitrate_kbps);
     let clamped_dgram = max_dgram.saturating_sub(16).max(VIDEO_SLICE_HDR_LEN + 64);
     let max_payload = clamped_dgram - VIDEO_SLICE_HDR_LEN;
@@ -875,6 +1031,10 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
     let mut sent_in_cb: usize = 0;
     let mut pacing_plan: Option<(usize, Duration)> = None;
     let mut checked_pacing = false;
+    let mut retx_collect = retx.is_some() && max_dgram > TAILSCALE_SAFE_MAX_DGRAM;
+    let mut retx_data_count: u16 = 0;
+    let mut retx_bytes: usize = 0;
+    let mut retx_slices: Vec<(u16, Bytes)> = Vec::new();
     slice_encoded_frame_cb_with_ext(frame, max_dgram, slice_cfg, include_ext_meta, |slice| {
         if aborted.is_some() {
             return;
@@ -883,9 +1043,14 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
             aborted = Some(FrameSendError::Backpressure);
             return;
         }
+        let decoded_hdr = if !checked_pacing || retx_collect || fec_group_size > 0 {
+            VideoSliceHeader::decode(&slice)
+        } else {
+            None
+        };
         if !checked_pacing {
             checked_pacing = true;
-            if let Some(hdr) = VideoSliceHeader::decode(&slice) {
+            if let Some(hdr) = decoded_hdr {
                 let fec_slices = usize::from(hdr.fec_slices);
                 let total_slices = usize::from(hdr.data_slices) + fec_slices;
                 pacing_plan = compute_tx_pacing_plan(
@@ -899,8 +1064,21 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
         slice_count = slice_count.saturating_add(1);
         wire_with_fec_bytes =
             wire_with_fec_bytes.saturating_add(slice.len().min(u32::MAX as usize) as u32);
+        if retx_collect
+            && let Some(hdr) = decoded_hdr
+            && !hdr.is_parity()
+        {
+            retx_data_count = hdr.data_slices;
+            retx_bytes = retx_bytes.saturating_add(slice.len());
+            if retx_bytes > SLICE_RETX_MAX_BYTES {
+                retx_collect = false;
+                retx_slices.clear();
+            } else {
+                retx_slices.push((hdr.slice_idx, slice.clone()));
+            }
+        }
         if fec_group_size > 0
-            && let Some(hdr) = VideoSliceHeader::decode(&slice)
+            && let Some(hdr) = decoded_hdr
             && uses_deferred_parity(frame.is_keyframe, hdr.data_slices, hdr.fec_slices)
             && hdr.is_parity()
         {
@@ -928,6 +1106,28 @@ pub(crate) async fn send_scheduled<S: TransportSession>(
     });
     if let Some(err) = aborted {
         return Err(err);
+    }
+    // Publish all data slices into the retransmit cache BEFORE the async pacing loop so
+    // an immediate interior-hole `SNK1` arriving during a 2.5 ms LAN burst pace hits on
+    // NACK #1 instead of missing until the last paced slice finishes transmitting.
+    if retx_collect
+        && retx_data_count > 0
+        && retx_slices.len() == usize::from(retx_data_count)
+        && let Some((cache, stream_gen)) = retx
+    {
+        let mut ordered = vec![Bytes::new(); usize::from(retx_data_count)];
+        let mut valid = true;
+        for (idx, bytes) in retx_slices {
+            if let Some(slot) = ordered.get_mut(usize::from(idx)) {
+                *slot = bytes;
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if valid && let Ok(mut guard) = cache.lock() {
+            guard.record_frame(stream_gen, frame.frame_id, retx_data_count, ordered);
+        }
     }
     for (sent_total, slice) in (sent_in_cb..).zip(pending) {
         if let Some((burst_slices, _)) = pacing_plan
@@ -2521,5 +2721,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn slice_retx_cache_bounds_isolation_and_response_cap() {
+        let mut cache = SliceRetxCache::new();
+        let mk = |n: usize, len: usize, tag: u8| -> Vec<Bytes> {
+            (0..n)
+                .map(|i| Bytes::from(vec![tag.wrapping_add(i as u8); len]))
+                .collect()
+        };
+
+        // Retains at most 3 frames (4th evicts 1st).
+        for fid in 1..=4u32 {
+            cache.record_frame(1, fid, 2, mk(2, 100, fid as u8));
+        }
+        assert_eq!(cache.cached_frames(), SLICE_RETX_MAX_FRAMES);
+        assert_eq!(cache.cached_bytes(), 600);
+        assert!(cache.lookup_slices(1, 1, &[0]).is_empty());
+        assert_eq!(cache.lookup_slices(1, 2, &[0, 1, 99]).len(), 2);
+
+        // Per-frame max-2 response cap (3rd lookup returns empty).
+        assert_eq!(cache.lookup_slices(1, 2, &[0]).len(), 1);
+        assert!(cache.lookup_slices(1, 2, &[0]).is_empty());
+
+        // stream_gen isolation: wrong gen rejected, new gen clears old entries.
+        assert!(cache.lookup_slices(2, 4, &[0]).is_empty());
+        cache.record_frame(2, 10, 1, mk(1, 200 * 1024, 0xA0));
+        assert_eq!(cache.cached_frames(), 1);
+        assert!(cache.lookup_slices(1, 4, &[0]).is_empty());
+
+        // Byte cap (<= 512 KiB): evicts oldest frame when sum would exceed 512 KiB.
+        cache.record_frame(2, 11, 1, mk(1, 200 * 1024, 0xB0));
+        assert_eq!(cache.cached_frames(), 2);
+        cache.record_frame(2, 12, 1, mk(1, 200 * 1024, 0xC0));
+        assert_eq!(cache.cached_frames(), 2);
+        assert!(cache.cached_bytes() <= SLICE_RETX_MAX_BYTES);
+        assert!(cache.lookup_slices(2, 10, &[0]).is_empty());
+        assert_eq!(cache.lookup_slices(2, 11, &[0]).len(), 1);
+
+        // Giant frame (> 512 KiB) is skipped without thrashing existing entries.
+        cache.record_frame(2, 13, 1, mk(1, SLICE_RETX_MAX_BYTES + 1, 0xD0));
+        assert_eq!(cache.cached_frames(), 2);
+        assert!(cache.lookup_slices(2, 13, &[0]).is_empty());
+        assert_eq!(cache.lookup_slices(2, 12, &[0]).len(), 1);
     }
 }

@@ -38,7 +38,8 @@ use crate::host_streamer::{HostCursor, spawn_cursor_sender};
 use crate::leg_pair::LegSession;
 use crate::media_send::{
     DeferredFlushReport, DeferredParityQueue, FrameSendError, HostRecoverySuppressor,
-    PendingHostFrameTelemetry, commit_pending_frame_telemetry, effective_max_dgram, send_scheduled,
+    PendingHostFrameTelemetry, SEND_BUFFER_HEADROOM, SLICE_RETX_MAX_RTT_US, SliceRetxCache,
+    commit_pending_frame_telemetry, effective_max_dgram, send_scheduled_with_retx,
 };
 use crate::recovery::{
     FirstPictureRecoveryConfig, ForcedIdrThrottle, GateAckOutcome, GenerationFencedAbrGate,
@@ -807,9 +808,73 @@ pub(crate) async fn send_encoded_frame_pinned<S: TransportSession>(
         false,
         None,
         None,
+        None,
     )
     .await
     .0
+}
+
+/// Handle one incoming Direct-LAN `MAGIC_NACK` capability probe or `MAGIC_SNK1` selective
+/// slice retransmit request on `VO` BEFORE [`PinnedHostInputProcessor`] so neither ever
+/// refreshes the host input deadman timer or perturbs ABR state.
+///
+/// Returns `true` when the datagram belonged to the `NACK`/`SNK1` namespace (even if malformed
+/// or rejected by policy gates) and must not be forwarded further.
+pub(crate) fn handle_nack_control_datagram<C: TransportSession, M: TransportSession>(
+    ctrl_session: &C,
+    media_session: &M,
+    media_tier: CarrierTier,
+    dgram: &[u8],
+    peer_supports_nack: &AtomicBool,
+    retx_cache: &std::sync::Mutex<SliceRetxCache>,
+    current_wire_gen: u32,
+) -> bool {
+    if dgram.len() < 4 {
+        return false;
+    }
+    let is_nack_cap = dgram[0..4] == crate::MAGIC_NACK;
+    let is_snk1 = dgram[0..4] == crate::MAGIC_SNK1;
+    if !is_nack_cap && !is_snk1 {
+        return false;
+    }
+    let direct_lan = !ctrl_session.network_path().is_relayed()
+        && !media_session.network_path().is_relayed()
+        && media_tier == CarrierTier::DirectLan;
+    if is_nack_cap {
+        if dgram.len() == 4 && direct_lan {
+            peer_supports_nack.store(true, Ordering::Release);
+            let _ = ctrl_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
+        }
+        return true;
+    }
+    // Always consume `SNK1` before `input_processor`, even if gated out or malformed.
+    if !direct_lan
+        || !peer_supports_nack.load(Ordering::Acquire)
+        || current_wire_gen == 0
+        || media_session.rtt().as_micros() >= u128::from(SLICE_RETX_MAX_RTT_US)
+    {
+        return true;
+    }
+    let Some(req) = crate::SliceNackRequest::decode(dgram) else {
+        return true;
+    };
+    if req.stream_gen != current_wire_gen {
+        return true;
+    }
+    let slices = match retx_cache.lock() {
+        Ok(mut cache) => cache.lookup_slices(req.stream_gen, req.frame_id, &req.indices),
+        Err(_) => return true,
+    };
+    for slice in slices {
+        if media_session
+            .max_datagram_size()
+            .is_some_and(|mtu| slice.len() <= mtu)
+            && media_session.datagram_send_buffer_space() >= slice.len() + SEND_BUFFER_HEADROOM
+        {
+            let _ = media_session.send_raw_datagram(slice);
+        }
+    }
+    true
 }
 
 /// [`send_encoded_frame_pinned`] plus the slice count, total wire-with-FEC bytes handed to
@@ -824,8 +889,9 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
     strided_fec: bool,
     target_bitrate_kbps: Option<u32>,
     audio: Option<&AudioGrant>,
+    retx: Option<(&std::sync::Mutex<SliceRetxCache>, u32)>,
 ) -> (PinnedSendOutcome, u16, u32, Vec<Bytes>, bool) {
-    let outcome = match send_scheduled(
+    let outcome = match send_scheduled_with_retx(
         media_session,
         frame,
         max_dgram,
@@ -834,6 +900,7 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
         strided_fec,
         target_bitrate_kbps,
         audio,
+        retx,
     )
     .await
     {
@@ -2497,6 +2564,10 @@ async fn run_streamer(
         let ctrl_idr_throttle = Arc::clone(&forced_idr_throttle);
         let peer_supports_strided_fec = Arc::new(AtomicBool::new(false));
         let ctrl_strided_fec = Arc::clone(&peer_supports_strided_fec);
+        let peer_supports_nack = Arc::new(AtomicBool::new(false));
+        let ctrl_peer_supports_nack = Arc::clone(&peer_supports_nack);
+        let retx_cache = Arc::new(std::sync::Mutex::new(SliceRetxCache::new()));
+        let ctrl_retx_cache = Arc::clone(&retx_cache);
         let ctrl_audio_vo = Arc::clone(&peer_supports_audio_vo);
         let ctrl_has_audio = audio.is_some();
 
@@ -2635,6 +2706,22 @@ async fn run_streamer(
                         let _ =
                             ctrl_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
                     }
+                    continue;
+                }
+                if dgram.len() >= 4
+                    && (dgram[0..4] == crate::MAGIC_NACK || dgram[0..4] == crate::MAGIC_SNK1)
+                {
+                    let current_wire_gen =
+                        ctrl_abr.lock().map(|g| g.wire_stream_gen()).unwrap_or(0);
+                    let _ = handle_nack_control_datagram(
+                        &ctrl_session,
+                        &feedback_media,
+                        feedback_media.carrier_tier(),
+                        &dgram,
+                        &ctrl_peer_supports_nack,
+                        &ctrl_retx_cache,
+                        current_wire_gen,
+                    );
                     continue;
                 }
                 if dgram.len() == 13
@@ -3241,6 +3328,13 @@ async fn run_streamer(
                                 // Query the live `VI` datagram ceiling per frame (never cached).
                                 let max_dgram = effective_max_dgram(&media_session, remote_ip);
                                 let strided_fec = peer_supports_strided_fec.load(Ordering::Acquire);
+                                let use_retx = peer_supports_nack.load(Ordering::Acquire)
+                                    && !media_session.network_path().is_relayed()
+                                    && !control_session.network_path().is_relayed()
+                                    && media_session.carrier_tier() == CarrierTier::DirectLan
+                                    && max_dgram > crate::TAILSCALE_SAFE_MAX_DGRAM;
+                                let retx_arg =
+                                    use_retx.then_some((retx_cache.as_ref(), current_wire_gen));
                                 let (
                                     outcome,
                                     slice_count,
@@ -3256,6 +3350,7 @@ async fn run_streamer(
                                         strided_fec,
                                         (abr_kbps > 0).then_some(abr_kbps),
                                         vi_audio,
+                                        retx_arg,
                                     )
                                     .await;
                                 match outcome {
@@ -3722,6 +3817,276 @@ mod recovery_tests {
             plugged_in_protocol::ControlMessage::from_bytes(&vcfg_120[4..]),
             Ok(plugged_in_protocol::ControlMessage::VideoStreamConfig { fps: 120, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn nack_snk1_loopback_recovers_drops_and_fails_closed_on_relay_and_deadman() {
+        use plugged_in_media::FrameReassembler;
+        use plugged_in_protocol::{InputEvent, InputKind, NetworkPath};
+        use plugged_in_transport::TransportSession;
+
+        struct RecordingInjector;
+        impl plugged_in_platform::InputInjector for RecordingInjector {
+            fn inject(
+                &mut self,
+                _ev: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+            fn warp_normalized(
+                &mut self,
+                _x: f64,
+                _y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+            fn release_all(
+                &mut self,
+                state: &mut ReceiverKeyState,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                *state = ReceiverKeyState::default();
+                Ok(())
+            }
+        }
+
+        let (vo_host, vo_viewer) = SimSession::pair(NetProfile::LAN_CLEAN, 11);
+        let (vi_host, vi_viewer) = SimSession::pair(NetProfile::LAN_CLEAN, 22);
+        vi_host.set_rtt_override(Some(Duration::from_millis(2)));
+        let max_dgram = vi_host.max_datagram_size().unwrap_or(1452);
+
+        let peer_supports_nack = AtomicBool::new(false);
+        let retx_cache = std::sync::Mutex::new(SliceRetxCache::new());
+        let stream_gen = 7u32;
+
+        // 1) Trailing-byte NACK is consumed without negotiating; exact 4-byte MAGIC_NACK negotiates.
+        assert!(handle_nack_control_datagram(
+            &vo_host,
+            &vi_host,
+            CarrierTier::DirectLan,
+            b"NACK\x01",
+            &peer_supports_nack,
+            &retx_cache,
+            stream_gen,
+        ));
+        assert!(!peer_supports_nack.load(Ordering::Acquire));
+
+        assert!(handle_nack_control_datagram(
+            &vo_host,
+            &vi_host,
+            CarrierTier::DirectLan,
+            &crate::MAGIC_NACK,
+            &peer_supports_nack,
+            &retx_cache,
+            stream_gen,
+        ));
+        assert!(peer_supports_nack.load(Ordering::Acquire));
+        let echo = tokio::time::timeout(Duration::from_millis(50), vo_viewer.recv_raw_datagram())
+            .await
+            .expect("NACK echo arrives")
+            .unwrap();
+        assert_eq!(&echo[..], &crate::MAGIC_NACK);
+
+        // 2) Send a multi-slice frame via production send_scheduled_with_retx, drop 1 interior +
+        //    1 tail slice, and recover cleanly via SNK1 with 0 IDRs and 0 drops.
+        let frame = EncodedFrame {
+            frame_id: 1,
+            capture_seq: 1,
+            capture_ts_us: 10_000,
+            source_pts_us: 0,
+            encode_done_us: 10_500,
+            last_injected_input_seq: 0,
+            send_ts_us: 10_600,
+            first_slice_rx_us: 0,
+            fec_recovered: false,
+            width: 1920,
+            height: 1080,
+            codec: plugged_in_media::VideoCodec::Hevc,
+            is_keyframe: false,
+            param_sets: None,
+            hvcc_payload: (0..7_000).map(|i| (i * 13) as u8).collect(),
+        };
+        let rep = send_scheduled_with_retx(
+            &vi_host,
+            &frame,
+            max_dgram,
+            0,
+            true,
+            false,
+            Some(30_000),
+            None,
+            Some((&retx_cache, stream_gen)),
+        )
+        .await
+        .expect("send_scheduled_with_retx succeeds");
+        assert!(rep.slice_count >= 5);
+
+        let mut reasm = FrameReassembler::new(8);
+        let mut received = Vec::new();
+        for _ in 0..rep.slice_count {
+            let pkt =
+                tokio::time::timeout(Duration::from_millis(50), vi_viewer.recv_raw_datagram())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            received.push(pkt);
+        }
+        let last = received.len() - 1;
+        for (idx, pkt) in received.iter().enumerate() {
+            if idx == 1 || idx == last {
+                continue;
+            }
+            assert!(
+                reasm
+                    .push_datagram_bytes_at(pkt.clone(), 1_000)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let nacks = reasm.poll_nacks(1_760, 2_000, stream_gen, true);
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].indices, vec![1, last as u16]);
+        let snk1_bytes = nacks[0].encode().expect("encode SNK1");
+
+        // Wrong stream_gen must NOT retransmit.
+        let bad_gen = crate::SliceNackRequest::new(1, stream_gen + 1, vec![1])
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(handle_nack_control_datagram(
+            &vo_host,
+            &vi_host,
+            CarrierTier::DirectLan,
+            &bad_gen,
+            &peer_supports_nack,
+            &retx_cache,
+            stream_gen,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), vi_viewer.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+
+        // Matching stream_gen + Direct LAN + RTT < 15 ms retransmits exact missing slices.
+        assert!(handle_nack_control_datagram(
+            &vo_host,
+            &vi_host,
+            CarrierTier::DirectLan,
+            &snk1_bytes,
+            &peer_supports_nack,
+            &retx_cache,
+            stream_gen,
+        ));
+        let mut completed = None;
+        for _ in 0..2 {
+            let retx_pkt =
+                tokio::time::timeout(Duration::from_millis(50), vi_viewer.recv_raw_datagram())
+                    .await
+                    .expect("retransmitted slice arrives")
+                    .unwrap();
+            if let Some(f) = reasm.push_datagram_bytes_at(retx_pkt, 3_000).unwrap() {
+                completed = Some(f);
+            }
+        }
+        let done = completed.expect("frame recovers cleanly via SNK1");
+        assert_eq!(done.hvcc_payload, frame.hvcc_payload);
+        assert!(!reasm.needs_keyframe());
+        assert!(reasm.drain_drops().is_empty());
+
+        // 3) RTT >= 15 ms gate refuses retransmits.
+        vi_host.set_rtt_override(Some(Duration::from_millis(15)));
+        assert!(handle_nack_control_datagram(
+            &vo_host,
+            &vi_host,
+            CarrierTier::DirectLan,
+            &snk1_bytes,
+            &peer_supports_nack,
+            &retx_cache,
+            stream_gen,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), vi_viewer.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+        vi_host.set_rtt_override(Some(Duration::from_millis(2)));
+
+        // 4) Relay fail-closed: neither MAGIC_NACK echo nor SNK1 retransmit fires.
+        let relay = NetworkPath::TailscaleDerp {
+            region: "fra".into(),
+        };
+        vi_host.set_network_path(relay.clone());
+        let relay_nack = AtomicBool::new(false);
+        assert!(handle_nack_control_datagram(
+            &vo_host,
+            &vi_host,
+            CarrierTier::TailscaleRelay,
+            &crate::MAGIC_NACK,
+            &relay_nack,
+            &retx_cache,
+            stream_gen,
+        ));
+        assert!(!relay_nack.load(Ordering::Acquire));
+        assert!(handle_nack_control_datagram(
+            &vo_host,
+            &vi_host,
+            CarrierTier::TailscaleRelay,
+            &snk1_bytes,
+            &peer_supports_nack,
+            &retx_cache,
+            stream_gen,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), vi_viewer.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), vo_viewer.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+        vi_host.set_network_path(NetworkPath::DirectLan);
+
+        // 5) NACK and SNK1 are intercepted before input_processor and never refresh deadman.
+        let stats = Arc::new(PinnedHostStats::default());
+        let mut proc = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(RecordingInjector)),
+            Arc::clone(&stats),
+        );
+        let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 4, 1, 0);
+        let mut ev_buf = [0u8; plugged_in_protocol::INPUT_EVENT_WIRE_LEN];
+        key_down.encode(&mut ev_buf);
+        let mut piin = Vec::with_capacity(crate::pinned::PINNED_INPUT_WIRE_LEN);
+        piin.extend_from_slice(&crate::pinned::MAGIC_PIIN);
+        piin.extend_from_slice(&ev_buf);
+        let _ = proc.handle_control_datagram(&vo_host, &piin, 100);
+        assert!(proc.key_state().unwrap().has_held_inputs());
+        let rx_before = stats.control_packets_rx();
+        // Both intercepted before input_processor -> control_packets_rx unchanged, deadman fires.
+        assert!(handle_nack_control_datagram(
+            &vo_host,
+            &vi_host,
+            CarrierTier::DirectLan,
+            &crate::MAGIC_NACK,
+            &peer_supports_nack,
+            &retx_cache,
+            stream_gen,
+        ));
+        assert!(handle_nack_control_datagram(
+            &vo_host,
+            &vi_host,
+            CarrierTier::DirectLan,
+            &snk1_bytes,
+            &peer_supports_nack,
+            &retx_cache,
+            stream_gen,
+        ));
+        assert_eq!(stats.control_packets_rx(), rx_before);
+        let released = proc.tick(100 + crate::pinned::PINNED_DEADMAN_TIMEOUT_US + 1);
+        assert!(released > 0);
+        assert!(!proc.key_state().unwrap().has_held_inputs());
     }
 }
 

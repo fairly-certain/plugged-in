@@ -20,6 +20,122 @@ use crate::types::{EncodedFrame, MediaError};
 /// 4-byte datagram magic identifying `plugged-in` video slices.
 pub const VIDEO_SLICE_MAGIC: [u8; 4] = *b"PIVD";
 
+/// 4-byte capability datagram exchanged by modern viewers and hosts on `VO` to opt into
+/// Direct-LAN selective slice NACK (`SNK1`) recovery. Legacy peers ignore unknown 4-byte
+/// datagrams and continue relying strictly on FEC / IDR recovery.
+pub const MAGIC_NACK: [u8; 4] = *b"NACK";
+
+/// 4-byte wire magic for Direct-LAN selective slice NACK requests (`VO`, viewer -> host).
+///
+/// Layout (all integers little-endian, `16..=46` bytes exact):
+/// - `0..4`:   magic (`b"SNK1"`)
+/// - `4..8`:   `frame_id: u32`
+/// - `8..12`:  `stream_gen: u32`
+/// - `12`:     `count: u8` (`1..=16`)
+/// - `13`:     `flags: u8` (`0`; non-zero rejected)
+/// - `14..14 + 2 * count`: `count` strictly sorted, deduplicated `u16` data-slice indices
+pub const MAGIC_SNK1: [u8; 4] = *b"SNK1";
+
+/// Maximum number of missing slice indices carried in a single [`SliceNackRequest`].
+pub const SNK1_MAX_INDICES: usize = 16;
+/// Minimum valid wire length of an `SNK1` datagram (`1` index).
+pub const SNK1_MIN_LEN: usize = 14 + 2;
+/// Maximum valid wire length of an `SNK1` datagram (`16` indices).
+pub const SNK1_MAX_LEN: usize = 14 + 2 * SNK1_MAX_INDICES;
+/// Maximum measured RTT (microseconds) at which the viewer triggers selective `SNK1` NACKs.
+pub const NACK_MAX_RTT_US: u64 = 12_000;
+/// Debounce window (microseconds) before NACKing a tail hole or single-gap interior hole.
+pub const NACK_DEBOUNCE_US: u64 = 750;
+/// Minimum spacing (microseconds) between repeated NACKs for the same frame.
+pub const NACK_MIN_SPACING_US: u64 = 2_000;
+/// Maximum selective NACK requests sent per frame.
+pub const NACK_MAX_PER_FRAME: u8 = 2;
+/// Maximum hold deadline (microseconds) for an incomplete frame awaiting a NACK response.
+pub const NACK_MAX_DEADLINE_US: u64 = 15_000;
+/// Number of strictly higher data slices that immediately confirm an interior hole without
+/// waiting for [`NACK_DEBOUNCE_US`].
+const NACK_INTERIOR_REORDER_SLICES: usize = 2;
+
+/// Validated selective slice NACK request (`SNK1`) sent from viewer to host over `VO`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SliceNackRequest {
+    pub frame_id: u32,
+    pub stream_gen: u32,
+    /// Strictly sorted, deduplicated data-slice indices (`1..=16`).
+    pub indices: Vec<u16>,
+}
+
+impl SliceNackRequest {
+    /// Construct a validated request (`None` if empty, `> 16`, or not strictly sorted/deduped).
+    #[must_use]
+    pub fn new(frame_id: u32, stream_gen: u32, indices: Vec<u16>) -> Option<Self> {
+        if !Self::indices_valid(&indices) {
+            return None;
+        }
+        Some(Self {
+            frame_id,
+            stream_gen,
+            indices,
+        })
+    }
+
+    #[inline]
+    fn indices_valid(indices: &[u16]) -> bool {
+        if indices.is_empty() || indices.len() > SNK1_MAX_INDICES {
+            return false;
+        }
+        indices.windows(2).all(|w| w[0] < w[1])
+    }
+
+    /// Encode this request into an exact-length `SNK1` datagram (`16..=46` bytes).
+    #[must_use]
+    pub fn encode(&self) -> Option<Bytes> {
+        if !Self::indices_valid(&self.indices) {
+            return None;
+        }
+        let mut out = BytesMut::with_capacity(14 + 2 * self.indices.len());
+        out.extend_from_slice(&MAGIC_SNK1);
+        out.extend_from_slice(&self.frame_id.to_le_bytes());
+        out.extend_from_slice(&self.stream_gen.to_le_bytes());
+        out.extend_from_slice(&[self.indices.len() as u8, 0u8]);
+        for &idx in &self.indices {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+        Some(out.freeze())
+    }
+
+    /// Strictly decode an `SNK1` datagram, rejecting wrong magic, bad lengths, trailing bytes,
+    /// non-zero flags, `count == 0`, `count > 16`, and unsorted or duplicate slice indices.
+    #[must_use]
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if !(SNK1_MIN_LEN..=SNK1_MAX_LEN).contains(&buf.len()) || buf[0..4] != MAGIC_SNK1 {
+            return None;
+        }
+        let count = usize::from(buf[12]);
+        let flags = buf[13];
+        if !(1..=SNK1_MAX_INDICES).contains(&count) || flags != 0 || buf.len() != 14 + 2 * count {
+            return None;
+        }
+        let frame_id = rd_u32(buf, 4);
+        let stream_gen = rd_u32(buf, 8);
+        let mut indices = Vec::with_capacity(count);
+        for i in 0..count {
+            let idx = rd_u16(buf, 14 + 2 * i);
+            if let Some(&prev) = indices.last()
+                && idx <= prev
+            {
+                return None;
+            }
+            indices.push(idx);
+        }
+        Some(Self {
+            frame_id,
+            stream_gen,
+            indices,
+        })
+    }
+}
+
 /// 4-byte datagram magic identifying 120 Hz hardware cursor position datagrams on the Media
 /// connection (demultiplexed before `PIVD` frame reassembly).
 pub const CURSOR_DATAGRAM_MAGIC: [u8; 4] = *b"PICR";
@@ -1014,6 +1130,11 @@ struct InFlightFrame {
     parity: Vec<Option<Bytes>>,
     received_parity: usize,
     fec_recovered: bool,
+    saw_any_data: bool,
+    highest_data_idx_seen: u16,
+    nacks_sent: u8,
+    last_nack_us: u64,
+    nack_deadline_us: u64,
 }
 
 /// Whether a non-keyframe with `(data_slices, fec_slices)` uses host-side deferred parity
@@ -1045,6 +1166,11 @@ impl InFlightFrame {
             parity: vec![None; header.fec_slices as usize],
             received_parity: 0,
             fec_recovered: false,
+            saw_any_data: false,
+            highest_data_idx_seen: 0,
+            nacks_sent: 0,
+            last_nack_us: 0,
+            nack_deadline_us: 0,
         }
     }
 
@@ -1290,6 +1416,32 @@ impl FrameReassembler {
         })
     }
 
+    /// Whether every missing data slice in `entry` fits in a single `SNK1` packet
+    /// (`<= SNK1_MAX_INDICES` = 16 slices), so both NACK rounds cover all remaining holes
+    /// without truncation regardless of XOR parity group layout.
+    #[inline]
+    fn nack_recoverable(entry: &InFlightFrame) -> bool {
+        entry.missing_data_slices() <= SNK1_MAX_INDICES
+    }
+
+    /// Release any active NACK eviction holds without fencing future NACKs (e.g. when NACK
+    /// is temporarily disabled by a path or RTT change).
+    pub fn release_nack_holds(&mut self) {
+        for entry in self.in_flight.values_mut() {
+            entry.nack_deadline_us = 0;
+        }
+    }
+
+    /// Fence all currently in-flight incomplete frames against future NACK requests and
+    /// release their NACK eviction holds (used on pair handover / `stream_gen` change so
+    /// frames from a previous generation are never NACKed under a new `stream_gen`).
+    pub fn fence_nack_state(&mut self) {
+        for entry in self.in_flight.values_mut() {
+            entry.nacks_sent = NACK_MAX_PER_FRAME;
+            entry.nack_deadline_us = 0;
+        }
+    }
+
     /// Compute the grace expiration deadline for an older incomplete frame `older` relative to a
     /// newer complete non-keyframe that completed at `ready_completed_at`. Returns `None` if
     /// `older` has too many missing data slices to be eligible for reorder grace.
@@ -1299,31 +1451,55 @@ impl FrameReassembler {
         older: &InFlightFrame,
         ready_completed_at: u64,
     ) -> Option<u64> {
+        let nack_deadline =
+            (older.nacks_sent > 0 && older.nack_deadline_us > 0 && Self::nack_recoverable(older))
+                .then_some(older.nack_deadline_us);
         if (older.header.flags & FLAG_KEYFRAME) != 0 {
             let kf_grace = self
                 .reorder_grace_us
                 .saturating_mul(InFlightFrame::DEFERRED_PARITY_MAX_AGE_MULT);
-            return Some(
+            let grace = (self.reorder_grace_us > 0).then(|| {
                 ready_completed_at
                     .saturating_add(kf_grace)
-                    .min(older.last_slice_rx_us.saturating_add(kf_grace)),
-            );
+                    .min(older.last_slice_rx_us.saturating_add(kf_grace))
+            });
+            return match (grace, nack_deadline) {
+                (Some(g), Some(n)) => Some(g.max(n)),
+                (Some(g), None) => Some(g),
+                (None, Some(n)) => Some(n),
+                (None, None) => None,
+            };
         }
-        let ready_deadline = ready_completed_at.saturating_add(self.reorder_grace_us);
-        if older.awaiting_deferred_parity() {
-            if older.missing_data_slices() > usize::from(older.header.fec_slices) {
-                return None;
-            }
-            let max_age = self
-                .reorder_grace_us
-                .saturating_mul(InFlightFrame::DEFERRED_PARITY_MAX_AGE_MULT);
-            Some(ready_deadline.min(older.last_slice_rx_us.saturating_add(max_age)))
+        let grace = if self.reorder_grace_us == 0 {
+            None
         } else {
-            let max_recoverable = usize::from(older.header.fec_slices).max(2);
-            if older.missing_data_slices() > max_recoverable {
-                return None;
+            let ready_deadline = ready_completed_at.saturating_add(self.reorder_grace_us);
+            if older.awaiting_deferred_parity() {
+                if older.missing_data_slices() <= usize::from(older.header.fec_slices) {
+                    let max_age = self
+                        .reorder_grace_us
+                        .saturating_mul(InFlightFrame::DEFERRED_PARITY_MAX_AGE_MULT);
+                    Some(ready_deadline.min(older.last_slice_rx_us.saturating_add(max_age)))
+                } else {
+                    None
+                }
+            } else {
+                let max_recoverable = usize::from(older.header.fec_slices).max(2);
+                if older.missing_data_slices() <= max_recoverable {
+                    Some(
+                        ready_deadline
+                            .min(older.last_slice_rx_us.saturating_add(self.reorder_grace_us)),
+                    )
+                } else {
+                    None
+                }
             }
-            Some(ready_deadline.min(older.last_slice_rx_us.saturating_add(self.reorder_grace_us)))
+        };
+        match (grace, nack_deadline) {
+            (Some(g), Some(n)) => Some(g.max(n)),
+            (Some(g), None) => Some(g),
+            (None, Some(n)) => Some(n),
+            (None, None) => None,
         }
     }
 
@@ -1332,9 +1508,6 @@ impl FrameReassembler {
     /// [`Self::try_emit_ready`] so timer scheduling and eviction decisions never diverge.
     #[inline]
     fn defer_deadline_for_ready(&self, ready_id: u32, ready_completed_at: u64) -> Option<u64> {
-        if self.reorder_grace_us == 0 {
-            return None;
-        }
         // Always protect an older in-flight keyframe (including while `needs_keyframe == true`)
         // so a fast dependent P-frame cannot evict a recovery IDR whose trailing paced bursts are
         // still arriving over WAN. Older incomplete P-frames `< kf_id` are ignored because the
@@ -1351,29 +1524,183 @@ impl FrameReassembler {
             return None;
         }
         let mut deadline = ready_completed_at.saturating_add(self.reorder_grace_us);
+        let mut any_deadline = false;
         let mut has_older = false;
         for (_, older) in self.in_flight.range(..ready_id) {
             has_older = true;
             let older_dl = self.older_grace_deadline_us(older, ready_completed_at)?;
-            deadline = deadline.min(older_dl);
+            if !any_deadline {
+                deadline = older_dl;
+                any_deadline = true;
+            } else {
+                deadline = deadline.min(older_dl);
+            }
         }
-        let has_gap = !has_older && self.has_single_frame_gap(ready_id);
-        (has_older || has_gap).then_some(deadline)
+        let has_gap =
+            self.reorder_grace_us > 0 && !has_older && self.has_single_frame_gap(ready_id);
+        (any_deadline || has_gap).then_some(deadline)
     }
 
     /// Monotonic microsecond deadline when a currently deferred completed frame should expire
-    /// its reorder grace window and evict older incomplete frames (`None` when nothing is deferred).
+    /// its reorder grace / pending NACK hold window and evict older incomplete frames (`None`
+    /// when nothing is deferred).
     #[must_use]
     pub fn next_grace_deadline_us(&self) -> Option<u64> {
-        if self.reorder_grace_us == 0 {
-            return None;
-        }
         let (&ready_id, ready) = self.in_flight.iter().find(|(_, f)| f.is_complete())?;
         if (ready.header.flags & FLAG_KEYFRAME) != 0 {
             return None;
         }
         let ready_completed_at = ready.completed_at_us?;
         self.defer_deadline_for_ready(ready_id, ready_completed_at)
+    }
+
+    /// Earliest monotonic timestamp when `entry` becomes eligible for its next NACK request.
+    ///
+    /// Shared directly by [`Self::next_nack_check_us`] and [`Self::poll_nacks`] so wake
+    /// scheduling and emission can never diverge or spin at `0 us`.
+    fn next_nack_due_for_entry(entry: &InFlightFrame, min_spacing: u64) -> Option<u64> {
+        if entry.is_complete()
+            || entry.nacks_sent >= NACK_MAX_PER_FRAME
+            || !Self::nack_recoverable(entry)
+        {
+            return None;
+        }
+        let silence_due = entry.last_slice_rx_us.saturating_add(NACK_DEBOUNCE_US);
+        let first_due = entry.first_slice_rx_us.saturating_add(NACK_DEBOUNCE_US);
+        let mut received_above = 0usize;
+        let mut hole_due: Option<u64> = None;
+        for idx in (0..entry.data.len()).rev() {
+            if entry.data[idx].is_some() {
+                received_above += 1;
+                continue;
+            }
+            let is_interior = entry.saw_any_data && (idx as u16) < entry.highest_data_idx_seen;
+            let idx_due = if is_interior {
+                if received_above >= NACK_INTERIOR_REORDER_SLICES {
+                    0
+                } else {
+                    silence_due.min(first_due)
+                }
+            } else {
+                silence_due
+            };
+            hole_due = Some(hole_due.map_or(idx_due, |cur| cur.min(idx_due)));
+        }
+        let hole_due = hole_due?;
+        let due = if entry.nacks_sent == 0 {
+            hole_due
+        } else {
+            hole_due.max(entry.last_nack_us.saturating_add(min_spacing))
+        };
+        Some(due)
+    }
+
+    /// Next monotonic microsecond timestamp when the caller should wake to call
+    /// [`Self::poll_nacks`] for tail-slice silence or retry spacing (`None` when disabled,
+    /// `stream_gen == 0`, or nothing is eligible).
+    #[must_use]
+    pub fn next_nack_check_us(
+        &self,
+        now_us: u64,
+        rtt_us: u64,
+        stream_gen: u32,
+        nack_enabled: bool,
+    ) -> Option<u64> {
+        if !nack_enabled || rtt_us >= NACK_MAX_RTT_US || stream_gen == 0 {
+            return None;
+        }
+        let min_spacing = rtt_us.max(NACK_MIN_SPACING_US);
+        let mut next: Option<u64> = None;
+        for entry in self.in_flight.values() {
+            if self.needs_keyframe && (entry.header.flags & FLAG_KEYFRAME) == 0 {
+                continue;
+            }
+            let Some(due) = Self::next_nack_due_for_entry(entry, min_spacing) else {
+                continue;
+            };
+            let clamped = due.max(now_us);
+            next = Some(next.map_or(clamped, |cur| cur.min(clamped)));
+        }
+        next
+    }
+
+    /// Poll all in-flight incomplete frames for Direct-LAN selective slice NACK (`SNK1`) requests.
+    ///
+    /// - Disabled immediately when `!nack_enabled`, `rtt_us >= NACK_MAX_RTT_US`, or
+    ///   `stream_gen == 0`.
+    /// - When [`Self::needs_keyframe`] is true, only requests missing slices of keyframes.
+    /// - Detects interior holes immediately when `>= 2` strictly higher data slices have arrived,
+    ///   or after [`NACK_DEBOUNCE_US`] (`750 us`); detects tail holes after [`NACK_DEBOUNCE_US`]
+    ///   since the last non-duplicate slice arrived.
+    /// - Caps at [`NACK_MAX_PER_FRAME`] (`2`) NACKs per frame with minimum spacing
+    ///   `max(rtt_us, 2 ms)` and at most [`SNK1_MAX_INDICES`] (`16`) sorted, deduplicated indices
+    ///   per request.
+    /// - On the first NACK for a frame, latches `nack_deadline_us = now_us + min(15 ms, 2 * rtt + 3 ms)`
+    ///   so newer frames will not evict it before the retransmitted slice returns.
+    pub fn poll_nacks(
+        &mut self,
+        now_us: u64,
+        rtt_us: u64,
+        stream_gen: u32,
+        nack_enabled: bool,
+    ) -> Vec<SliceNackRequest> {
+        if !nack_enabled || rtt_us >= NACK_MAX_RTT_US || stream_gen == 0 {
+            self.release_nack_holds();
+            return Vec::new();
+        }
+        let min_spacing = rtt_us.max(NACK_MIN_SPACING_US);
+        let mut out = Vec::new();
+        for entry in self.in_flight.values_mut() {
+            if self.needs_keyframe && (entry.header.flags & FLAG_KEYFRAME) == 0 {
+                continue;
+            }
+            if Self::next_nack_due_for_entry(entry, min_spacing).is_none_or(|due| now_us < due) {
+                continue;
+            }
+            let silence_elapsed = now_us.saturating_sub(entry.last_slice_rx_us) >= NACK_DEBOUNCE_US;
+            let first_elapsed = now_us.saturating_sub(entry.first_slice_rx_us) >= NACK_DEBOUNCE_US;
+            let data_slices = entry.data.len();
+            // Count received data slices strictly above each index in one reverse pass (O(N)).
+            let mut received_above = 0usize;
+            let mut missing_rev = Vec::new();
+            for idx in (0..data_slices).rev() {
+                if entry.data[idx].is_some() {
+                    received_above += 1;
+                    continue;
+                }
+                let is_interior = entry.saw_any_data && (idx as u16) < entry.highest_data_idx_seen;
+                let eligible = if is_interior {
+                    received_above >= NACK_INTERIOR_REORDER_SLICES
+                        || silence_elapsed
+                        || first_elapsed
+                } else {
+                    silence_elapsed
+                };
+                if eligible {
+                    missing_rev.push(idx as u16);
+                }
+            }
+            if missing_rev.is_empty() {
+                continue;
+            }
+            missing_rev.reverse();
+            missing_rev.truncate(SNK1_MAX_INDICES);
+            if entry.nacks_sent == 0 {
+                let budget = 2u64
+                    .saturating_mul(rtt_us)
+                    .saturating_add(3_000)
+                    .min(NACK_MAX_DEADLINE_US);
+                entry.nack_deadline_us = now_us.saturating_add(budget);
+            }
+            entry.nacks_sent = entry.nacks_sent.saturating_add(1);
+            entry.last_nack_us = now_us;
+            out.push(SliceNackRequest {
+                frame_id: entry.header.frame_id,
+                stream_gen,
+                indices: missing_rev,
+            });
+        }
+        out
     }
 
     pub fn stats(&self) -> ReassemblerStats {
@@ -1664,6 +1991,10 @@ impl FrameReassembler {
                 entry.data[d_idx] = Some(payload);
                 entry.received_data += 1;
                 entry.last_slice_rx_us = now_us;
+                if !entry.saw_any_data || (d_idx as u16) > entry.highest_data_idx_seen {
+                    entry.saw_any_data = true;
+                    entry.highest_data_idx_seen = d_idx as u16;
+                }
             }
         }
 
@@ -4053,5 +4384,378 @@ mod tests {
         assert_eq!(rx5.poll_ready_at(19_000).unwrap().unwrap().frame_id, 5);
         assert!(rx5.drain_drops().is_empty());
         assert_eq!(rx5.stats().frames_lost_whole, 0);
+    }
+
+    #[test]
+    fn snk1_roundtrip_and_strict_malformed_rejection() {
+        let single = SliceNackRequest::new(42, 7, vec![3]).expect("valid single-slice NACK");
+        let single_bytes = single.encode().expect("encode single");
+        assert_eq!(single_bytes.len(), SNK1_MIN_LEN);
+        assert_eq!(SliceNackRequest::decode(&single_bytes), Some(single));
+
+        let max_indices: Vec<u16> = (0..16).map(|i| i * 2).collect();
+        let full = SliceNackRequest::new(u32::MAX, 99, max_indices).expect("valid 16-slice NACK");
+        let full_bytes = full.encode().expect("encode full");
+        assert_eq!(full_bytes.len(), SNK1_MAX_LEN);
+        assert_eq!(SliceNackRequest::decode(&full_bytes), Some(full));
+
+        // Constructor & encoder reject empty, >16, unsorted, and duplicates.
+        assert!(SliceNackRequest::new(1, 1, vec![]).is_none());
+        assert!(SliceNackRequest::new(1, 1, (0..17).collect()).is_none());
+        assert!(SliceNackRequest::new(1, 1, vec![3, 2]).is_none());
+        assert!(SliceNackRequest::new(1, 1, vec![4, 4]).is_none());
+        assert!(
+            SliceNackRequest {
+                frame_id: 1,
+                stream_gen: 1,
+                indices: vec![5, 5],
+            }
+            .encode()
+            .is_none()
+        );
+
+        // Wrong magic.
+        let mut bad_magic = single_bytes.to_vec();
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        assert!(SliceNackRequest::decode(&bad_magic).is_none());
+
+        // Count == 0.
+        let mut count_zero = single_bytes.to_vec();
+        count_zero[12] = 0;
+        assert!(SliceNackRequest::decode(&count_zero).is_none());
+
+        // Count == 17.
+        let mut count_17 = full_bytes.to_vec();
+        count_17[12] = 17;
+        count_17.extend_from_slice(&32u16.to_le_bytes());
+        assert!(SliceNackRequest::decode(&count_17).is_none());
+
+        // Non-zero flags.
+        let mut bad_flags = single_bytes.to_vec();
+        bad_flags[13] = 1;
+        assert!(SliceNackRequest::decode(&bad_flags).is_none());
+
+        // Truncated buffer.
+        assert!(SliceNackRequest::decode(&single_bytes[..single_bytes.len() - 1]).is_none());
+
+        // Trailing garbage.
+        let mut trailing = single_bytes.to_vec();
+        trailing.push(0xAA);
+        assert!(SliceNackRequest::decode(&trailing).is_none());
+
+        // Unsorted indices on wire.
+        let mut unsorted = single_bytes.to_vec();
+        unsorted[12] = 2;
+        unsorted[14..16].copy_from_slice(&5u16.to_le_bytes());
+        unsorted.extend_from_slice(&4u16.to_le_bytes());
+        assert!(SliceNackRequest::decode(&unsorted).is_none());
+
+        // Duplicate indices on wire.
+        let mut dup = single_bytes.to_vec();
+        dup[12] = 2;
+        dup[14..16].copy_from_slice(&5u16.to_le_bytes());
+        dup.extend_from_slice(&5u16.to_le_bytes());
+        assert!(SliceNackRequest::decode(&dup).is_none());
+    }
+
+    #[test]
+    fn reassembler_selective_nack_interior_and_tail_recovery() {
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+        let frame = sample_frame(1, 6_000, false);
+        let slices = slice_encoded_frame(&frame, 1_452, cfg);
+        assert!(slices.len() >= 5, "need >= 5 slices (got {})", slices.len());
+
+        // Interior hole with >= 2 strictly higher slices fires immediately (no debounce).
+        let mut rx = FrameReassembler::new(4);
+        assert!(
+            rx.push_datagram_bytes_at(slices[0].clone(), 1_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx.push_datagram_bytes_at(slices[2].clone(), 1_010)
+                .unwrap()
+                .is_none()
+        );
+        // Only 1 higher slice so far and < 750 us elapsed -> wait.
+        assert!(rx.poll_nacks(1_100, 2_000, 9, true).is_empty());
+        assert!(
+            rx.push_datagram_bytes_at(slices[3].clone(), 1_020)
+                .unwrap()
+                .is_none()
+        );
+        let reqs = rx.poll_nacks(1_020, 2_000, 9, true);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].frame_id, 1);
+        assert_eq!(reqs[0].stream_gen, 9);
+        assert_eq!(reqs[0].indices, vec![1]);
+
+        // Regression: after retransmitted interior slice arrives at >= min_spacing while tail
+        // slices are still missing, next_nack_check_us must wait for 750 us silence (never spin
+        // at now_us).
+        assert!(
+            rx.push_datagram_bytes_at(slices[1].clone(), 3_500)
+                .unwrap()
+                .is_none()
+        );
+        assert!(rx.poll_nacks(3_500, 2_000, 9, true).is_empty());
+        assert_eq!(rx.next_nack_check_us(3_500, 2_000, 9, true), Some(4_250));
+        assert!(rx.next_nack_check_us(3_500, 2_000, 0, true).is_none());
+
+        // Tail slice dropped: no NACK until 750 us silence elapsed, then recovers cleanly.
+        let mut rx_tail = FrameReassembler::new(4);
+        for slice in &slices[..slices.len() - 1] {
+            assert!(
+                rx_tail
+                    .push_datagram_bytes_at(slice.clone(), 5_000)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            rx_tail.next_nack_check_us(5_000, 2_000, 9, true),
+            Some(5_750)
+        );
+        assert!(rx_tail.poll_nacks(5_749, 2_000, 9, true).is_empty());
+        let tail_reqs = rx_tail.poll_nacks(5_750, 2_000, 9, true);
+        assert_eq!(tail_reqs.len(), 1);
+        assert_eq!(tail_reqs[0].indices, vec![(slices.len() - 1) as u16]);
+
+        // Retransmitted tail slice completes frame with 0 drops and no IDR forced.
+        let done = rx_tail
+            .push_datagram_bytes_at(slices[slices.len() - 1].clone(), 7_000)
+            .unwrap()
+            .expect("retransmitted tail slice completes frame");
+        assert_eq!(done.frame_id, 1);
+        assert_eq!(done.hvcc_payload, frame.hvcc_payload);
+        assert!(!rx_tail.needs_keyframe());
+        assert!(rx_tail.drain_drops().is_empty());
+    }
+
+    #[test]
+    fn reassembler_nack_respects_needs_keyframe_cap_and_disabled() {
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+        let pframe = sample_frame(1, 6_000, false);
+        let p_slices = slice_encoded_frame(&pframe, 1_452, cfg);
+        let kframe = sample_frame(2, 6_000, true);
+        let k_slices = slice_encoded_frame(&kframe, 1_452, cfg);
+
+        let mut rx = FrameReassembler::new(4);
+        rx.mark_decode_error();
+        assert!(rx.needs_keyframe());
+
+        for slice in [
+            p_slices[0].clone(),
+            p_slices[2].clone(),
+            p_slices[3].clone(),
+        ] {
+            let _ = rx.push_datagram_bytes_at(slice, 1_000).unwrap();
+        }
+        // P-frames must never be NACKed while awaiting a keyframe.
+        assert!(rx.poll_nacks(2_000, 2_000, 3, true).is_empty());
+        assert!(rx.next_nack_check_us(2_000, 2_000, 3, true).is_none());
+
+        for slice in [
+            k_slices[0].clone(),
+            k_slices[2].clone(),
+            k_slices[3].clone(),
+        ] {
+            let _ = rx.push_datagram_bytes_at(slice, 2_000).unwrap();
+        }
+        // Disabled, high RTT (>= 12 ms), or stream_gen == 0 never emit NACKs or schedule wakes.
+        assert!(rx.poll_nacks(2_000, 2_000, 3, false).is_empty());
+        assert!(rx.poll_nacks(2_000, NACK_MAX_RTT_US, 3, true).is_empty());
+        assert!(rx.poll_nacks(2_000, 2_000, 0, true).is_empty());
+        assert!(rx.next_nack_check_us(2_000, 2_000, 3, false).is_none());
+        assert!(rx.next_nack_check_us(2_000, 2_000, 0, true).is_none());
+
+        // Keyframe IS NACKed, capped at 2 NACKs with min spacing max(rtt, 2 ms).
+        let first = rx.poll_nacks(2_000, 1_000, 3, true);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].frame_id, 2);
+        assert_eq!(first[0].indices, vec![1]);
+        assert!(rx.poll_nacks(3_999, 1_000, 3, true).is_empty());
+        let second = rx.poll_nacks(4_000, 1_000, 3, true);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].frame_id, 2);
+        assert!(rx.poll_nacks(10_000, 1_000, 3, true).is_empty());
+        assert!(rx.next_nack_check_us(10_000, 1_000, 3, true).is_none());
+    }
+
+    #[test]
+    fn reassembler_nack_holds_eviction_until_nack_deadline() {
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+        let f1 = sample_frame(1, 7_500, false);
+        let f2 = sample_frame(2, 1_200, false);
+        let s1 = slice_encoded_frame(&f1, 1_452, cfg);
+        let s2 = slice_encoded_frame(&f2, 1_452, cfg);
+        assert!(s1.len() >= 6);
+        assert_eq!(s2.len(), 1);
+
+        // Even with reorder_grace_us == 0, an active NACK holds frame 2 until nack_deadline_us.
+        let mut rx = FrameReassembler::new(4);
+        assert!(
+            rx.push_datagram_bytes_at(s1[0].clone(), 1_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx.push_datagram_bytes_at(s1[4].clone(), 1_010)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx.push_datagram_bytes_at(s1[5].clone(), 1_020)
+                .unwrap()
+                .is_none()
+        );
+        let nacks = rx.poll_nacks(1_020, 4_000, 5, true);
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].indices, vec![1, 2, 3]);
+        // Budget = min(15_000, 2 * 4_000 + 3_000) = 11_000 -> deadline = 12_020.
+        assert!(
+            rx.push_datagram_bytes_at(s2[0].clone(), 3_000)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(rx.next_grace_deadline_us(), Some(12_020));
+        assert!(rx.poll_ready_at(11_999).unwrap().is_none());
+
+        // Retransmitted slices arrive before deadline -> both frames emit with 0 drops / 0 IDR.
+        assert!(
+            rx.push_datagram_bytes_at(s1[1].clone(), 5_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rx.push_datagram_bytes_at(s1[2].clone(), 5_010)
+                .unwrap()
+                .is_none()
+        );
+        let out1 = rx
+            .push_datagram_bytes_at(s1[3].clone(), 5_020)
+            .unwrap()
+            .expect("frame 1 completes before deadline");
+        let out2 = rx
+            .poll_ready_at(5_020)
+            .unwrap()
+            .expect("held frame 2 unblocks immediately");
+        assert_eq!(out1.frame_id, 1);
+        assert_eq!(out2.frame_id, 2);
+        assert!(!rx.needs_keyframe());
+        assert!(rx.drain_drops().is_empty());
+
+        // Verify deadline expiry still evicts cleanly if retransmits never return.
+        let f3 = sample_frame(3, 7_500, false);
+        let f4 = sample_frame(4, 1_200, false);
+        let s3 = slice_encoded_frame(&f3, 1_452, cfg);
+        let s4 = slice_encoded_frame(&f4, 1_452, cfg);
+        let _ = rx.push_datagram_bytes_at(s3[0].clone(), 20_000).unwrap();
+        let _ = rx.push_datagram_bytes_at(s3[4].clone(), 20_010).unwrap();
+        let _ = rx.push_datagram_bytes_at(s3[5].clone(), 20_020).unwrap();
+        assert_eq!(rx.poll_nacks(20_020, 4_000, 5, true).len(), 1);
+        assert!(
+            rx.push_datagram_bytes_at(s4[0].clone(), 21_000)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(rx.next_grace_deadline_us(), Some(31_020));
+        assert!(rx.poll_ready_at(31_019).unwrap().is_none());
+        // Expires at 31_020, evicting 3 and suppressing dependent 4 while latching needs_keyframe.
+        assert!(rx.poll_ready_at(31_020).unwrap().is_none());
+        assert!(rx.needs_keyframe());
+        assert_eq!(rx.stats().frames_dropped_incomplete, 1);
+    }
+
+    #[test]
+    fn reassembler_nack_releases_unrecoverable_disabled_and_fenced_holds() {
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+        // 20-slice frame missing 17 slices (> 16 single-SNK1 cap with 0 FEC): must neither NACK
+        // nor hold eviction of a subsequent frame.
+        let huge = sample_frame(1, 28_000, false);
+        let huge_slices = slice_encoded_frame(&huge, 1_452, cfg);
+        assert!(huge_slices.len() >= 20);
+        let mut rx = FrameReassembler::new(4);
+        let _ = rx
+            .push_datagram_bytes_at(huge_slices[0].clone(), 1_000)
+            .unwrap();
+        let _ = rx
+            .push_datagram_bytes_at(huge_slices[huge_slices.len() - 2].clone(), 1_010)
+            .unwrap();
+        let _ = rx
+            .push_datagram_bytes_at(huge_slices[huge_slices.len() - 1].clone(), 1_020)
+            .unwrap();
+        assert!(rx.next_nack_check_us(1_020, 2_000, 5, true).is_none());
+        assert!(rx.poll_nacks(1_020, 2_000, 5, true).is_empty());
+        assert_eq!(rx.next_grace_deadline_us(), None);
+
+        // Non-zero FEC case: 24 data slices with strided parity (6 parity slices), missing 18
+        // data slices (0..=16 and 22 -> two holes in group 4, > 16 single-SNK1 cap): must neither
+        // emit truncated NACKs nor hold eviction.
+        let fec_cfg = SliceConfig {
+            fec_group_size: 4,
+            strided_fec: true,
+            ..SliceConfig::default()
+        };
+        let fec_frame = sample_frame(2, 33_500, false);
+        let fec_slices = slice_encoded_frame(&fec_frame, 1_452, fec_cfg);
+        let data_cnt = VideoSliceHeader::decode(&fec_slices[0])
+            .unwrap()
+            .data_slices as usize;
+        assert!(data_cnt >= 23, "need >= 23 data slices (got {data_cnt})");
+        let mut rx_fec = FrameReassembler::new(4);
+        for slice in &fec_slices {
+            let hdr = VideoSliceHeader::decode(slice).unwrap();
+            let keep = if hdr.is_parity() {
+                true
+            } else {
+                let idx = hdr.slice_idx as usize;
+                idx > 16 && idx != 22
+            };
+            if keep {
+                let _ = rx_fec.push_datagram_bytes_at(slice.clone(), 1_000).unwrap();
+            }
+        }
+        assert!(rx_fec.next_nack_check_us(2_000, 2_000, 5, true).is_none());
+        assert!(rx_fec.poll_nacks(2_000, 2_000, 5, true).is_empty());
+        assert_eq!(rx_fec.next_grace_deadline_us(), None);
+
+        // Disabling NACK releases any active eviction hold immediately.
+        let f1 = sample_frame(10, 7_500, false);
+        let f2 = sample_frame(11, 1_200, false);
+        let s1 = slice_encoded_frame(&f1, 1_452, cfg);
+        let s2 = slice_encoded_frame(&f2, 1_452, cfg);
+        let mut rx2 = FrameReassembler::new(4);
+        let _ = rx2.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap();
+        let _ = rx2.push_datagram_bytes_at(s1[4].clone(), 1_010).unwrap();
+        let _ = rx2.push_datagram_bytes_at(s1[5].clone(), 1_020).unwrap();
+        assert_eq!(rx2.poll_nacks(1_020, 4_000, 5, true).len(), 1);
+        let _ = rx2.push_datagram_bytes_at(s2[0].clone(), 2_000).unwrap();
+        assert_eq!(rx2.next_grace_deadline_us(), Some(12_020));
+        // Path switch disables NACK -> hold cleared immediately.
+        assert!(rx2.poll_nacks(2_500, 4_000, 5, false).is_empty());
+        assert_eq!(rx2.next_grace_deadline_us(), None);
+
+        // Fencing on shadow upgrade / stream_gen change prevents old incomplete frames from
+        // being NACKed under the new generation and drops their hold.
+        let mut rx3 = FrameReassembler::new(4);
+        let _ = rx3.push_datagram_bytes_at(s1[0].clone(), 1_000).unwrap();
+        let _ = rx3.push_datagram_bytes_at(s1[4].clone(), 1_010).unwrap();
+        let _ = rx3.push_datagram_bytes_at(s1[5].clone(), 1_020).unwrap();
+        rx3.fence_nack_state();
+        assert!(rx3.next_nack_check_us(1_020, 2_000, 6, true).is_none());
+        assert!(rx3.poll_nacks(1_020, 2_000, 6, true).is_empty());
     }
 }

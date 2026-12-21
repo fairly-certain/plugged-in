@@ -3698,6 +3698,7 @@ async fn run_pinned_viewer(
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+    let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
 
     let describe = |carrier, path, label_addr: SocketAddr| match (carrier, path) {
         (plugged_in_protocol::CarrierTier::IrohRelay { .. }, _) => (
@@ -3819,14 +3820,22 @@ async fn run_pinned_viewer(
     }
     let mut host_supports_audio_vo = false;
     let mut host_supports_audio_red = false;
+    let mut host_supports_nack = false;
     let mut auvo_audio_on_vo = false;
     let mut auvo_retry_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(50),
         Duration::from_millis(50),
     );
     auvo_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut nack_retry_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    nack_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut auvo_retries: u8 = 0;
     let mut ared_retries: u8 = 0;
+    let mut nack_retries: u8 = 0;
+    let mut last_rtt_us: u64 = u64::MAX;
     let mut renew = crate::audio::AudioPlayback::timer();
 
     let recovery = cfg.recovery.as_ref().filter(|c| c.enabled);
@@ -4024,9 +4033,13 @@ async fn run_pinned_viewer(
             }
             host_supports_audio_vo = false;
             host_supports_audio_red = false;
+            host_supports_nack = false;
             auvo_audio_on_vo = false;
             auvo_retries = 0;
             ared_retries = 0;
+            nack_retries = 0;
+            last_rtt_us = u64::MAX;
+            reassembler.fence_nack_state();
             if replacement_peers.is_none() {
                 cfg.transport.close();
             }
@@ -4063,6 +4076,7 @@ async fn run_pinned_viewer(
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+            let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
             send_clkp_probe(&control);
             status.phase = RecoveryPhase::AwaitingFirstFrame;
             status.pair_generation = pair_generation;
@@ -4102,12 +4116,70 @@ async fn run_pinned_viewer(
                 blackout = None;
             }
         }
-        let was_waiting = reassembler.needs_keyframe();
+        let mut was_waiting = reassembler.needs_keyframe();
         let mut scheduled_vack = None;
         let mut ready_frames = Vec::new();
-        let grace_wait = reassembler.next_grace_deadline_us().map(|deadline_us| {
-            Duration::from_micros(deadline_us.saturating_sub(now_monotonic_us()))
-        });
+        let now_loop_us = now_monotonic_us();
+        let nack_enabled = host_supports_nack
+            && active_stream_gen > 0
+            && !control.network_path().is_relayed()
+            && !media.network_path().is_relayed()
+            && media.carrier_tier() == plugged_in_protocol::CarrierTier::DirectLan
+            && last_rtt_us < plugged_in_media::NACK_MAX_RTT_US;
+        if !nack_enabled {
+            reassembler.release_nack_holds();
+            while let Ok(Some(ef)) = reassembler.poll_ready() {
+                ready_frames.push(ef);
+            }
+            drain_reassembler_drops(
+                &mut reassembler,
+                decode_queue.as_ref(),
+                host.as_ref(),
+                telemetry.as_ref(),
+                &mut flight_prod,
+            );
+            if !ready_frames.is_empty() {
+                submit_ready_frames_to_decode_queue(
+                    std::mem::take(&mut ready_frames),
+                    decode_queue.as_ref(),
+                    &mut reassembler,
+                    host.as_ref(),
+                    telemetry.as_ref(),
+                    &mut flight_prod,
+                    &mut last_probe_ts_us,
+                    &mut last_probe_rx_us,
+                );
+            }
+            if !was_waiting
+                && reassembler.needs_keyframe()
+                && active_stream_gen != 0
+                && (pair_generation == 1
+                    || decode_stats.decoder_generation.load(Ordering::Acquire) == pair_generation)
+            {
+                let _ = maybe_send_vack(
+                    &control,
+                    &reassembler,
+                    active_stream_gen,
+                    &mut manual_keyframe_req,
+                    &mut ack_seq,
+                    &mut last_vack_sent_us,
+                    decode_stats.last_decoded_frame.load(Ordering::Acquire),
+                    decode_stats.last_presented_frame.load(Ordering::Acquire),
+                    last_probe_ts_us,
+                    last_probe_rx_us,
+                    win_bytes,
+                    last_hud,
+                    0,
+                );
+                was_waiting = true;
+            }
+        }
+        let grace_wait = reassembler
+            .next_grace_deadline_us()
+            .map(|deadline_us| Duration::from_micros(deadline_us.saturating_sub(now_loop_us)));
+        let nack_wait = reassembler
+            .next_nack_check_us(now_loop_us, last_rtt_us, active_stream_gen, nack_enabled)
+            .map(|deadline_us| Duration::from_micros(deadline_us.saturating_sub(now_loop_us)));
         tokio::select! {
             () = &mut revocation => { close_code = APP_CLOSE_REVOKED; break; }
             cmd = cmd_rx.recv() => match cmd {
@@ -4310,6 +4382,16 @@ async fn run_pinned_viewer(
                     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
                 }
             }
+            _ = nack_retry_tick.tick(), if !host_supports_nack
+                && nack_retries < 10
+                && blackout.is_none()
+                && !control.network_path().is_relayed()
+                && !media.network_path().is_relayed()
+                && media.carrier_tier() == plugged_in_protocol::CarrierTier::DirectLan =>
+            {
+                nack_retries = nack_retries.saturating_add(1);
+                let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
+            }
             _ = ack_tick.tick() => {
                 if decode_stats.decode_error_flag.swap(false, Ordering::AcqRel) {
                     reassembler.mark_decode_error();
@@ -4494,9 +4576,17 @@ async fn run_pinned_viewer(
                         }
                         host_supports_audio_vo = false;
                         host_supports_audio_red = false;
+                        host_supports_nack = false;
                         auvo_audio_on_vo = false;
                         auvo_retries = 0;
                         ared_retries = 0;
+                        nack_retries = 0;
+                        last_rtt_us = u64::MAX;
+                        active_stream_gen = 0;
+                        reassembler.fence_nack_state();
+                        while let Ok(Some(ef)) = reassembler.poll_ready() {
+                            ready_frames.push(ef);
+                        }
                         replacement_peers = Some((pair.control_peer, pair.media_peer));
                         relay_clamp.observe_legs(
                             media.carrier_tier(),
@@ -4525,6 +4615,7 @@ async fn run_pinned_viewer(
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+                        let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
                         send_clkp_probe(&control);
                         status.phase = RecoveryPhase::Recovered;
                         status.pair_generation = pair_generation;
@@ -4601,6 +4692,12 @@ async fn run_pinned_viewer(
                     host_supports_audio_red = true;
                     continue;
                 }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_NACK {
+                    if dgram.len() == 4 {
+                        host_supports_nack = true;
+                    }
+                    continue;
+                }
                 if let Some(a) = &mut audio {
                     if control.network_path().is_relayed() || media.network_path().is_relayed() {
                         let consumed = a.is_audio_datagram(&dgram);
@@ -4623,8 +4720,10 @@ async fn run_pinned_viewer(
                     let t4 = now_monotonic_us();
                     let t1 = u64::from_le_bytes(dgram[4..12].try_into().unwrap_or([0; 8]));
                     let t_host = u64::from_le_bytes(dgram[12..20].try_into().unwrap_or([0; 8]));
-                    let rtt_ms = t4.saturating_sub(t1) as f64 / 1000.0;
+                    let rtt_us = t4.saturating_sub(t1);
+                    let rtt_ms = rtt_us as f64 / 1000.0;
                     if rtt_ms.is_finite() && rtt_ms < 5_000.0 {
+                        last_rtt_us = rtt_us;
                         host.on_rtt_ms(rtt_ms);
                         // Pinned `CLKR` carries one host timestamp: t2 == t3.
                         host.on_clock_sync(t1, t_host, t_host, t4);
@@ -4656,8 +4755,12 @@ async fn run_pinned_viewer(
                         ..
                     }) = ControlMessage::from_bytes(&dgram[4..])
                 {
-                    if stream_gen > 0 {
+                    if stream_gen > 0 && stream_gen != active_stream_gen {
                         active_stream_gen = stream_gen;
+                        reassembler.fence_nack_state();
+                        while let Ok(Some(ef)) = reassembler.poll_ready() {
+                            ready_frames.push(ef);
+                        }
                     }
                     if width > 0 && height > 0 {
                         last_dims = (u32::from(width), u32::from(height));
@@ -4704,6 +4807,19 @@ async fn run_pinned_viewer(
             }, if grace_wait.is_some() => {
                 while let Ok(Some(ef)) = reassembler.poll_ready() {
                     ready_frames.push(ef);
+                }
+            }
+            () = async {
+                match nack_wait {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if nack_enabled && nack_wait.is_some() => {
+                let now_us = now_monotonic_us();
+                for req in reassembler.poll_nacks(now_us, last_rtt_us, active_stream_gen, nack_enabled) {
+                    if let Some(pkt) = req.encode() {
+                        let _ = control.send_raw_datagram(pkt);
+                    }
                 }
             }
             // One media reader routes negotiated sound before video reassembly.
@@ -4778,6 +4894,19 @@ async fn run_pinned_viewer(
                             &mut last_probe_ts_us,
                             &mut last_probe_rx_us,
                         );
+                    }
+                    if nack_enabled {
+                        let now_us = now_monotonic_us();
+                        for req in reassembler.poll_nacks(
+                            now_us,
+                            last_rtt_us,
+                            active_stream_gen,
+                            nack_enabled,
+                        ) {
+                            if let Some(pkt) = req.encode() {
+                                let _ = control.send_raw_datagram(pkt);
+                            }
+                        }
                     }
                 }
             }
