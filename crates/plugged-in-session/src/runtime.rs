@@ -352,7 +352,7 @@ pub(crate) async fn run_session(
                     #[cfg(target_os = "macos")]
                     {
                         if active {
-                            let req = requested_video_mode.unwrap_or(VideoModeRequest {
+                            let req = requested_video_mode.unwrap_or_else(|| VideoModeRequest {
                                 width: 1920,
                                 height: 1080,
                                 fps: receiver_video_capability
