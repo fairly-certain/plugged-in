@@ -3,6 +3,7 @@
 
 pub mod audio_output;
 pub mod codec;
+pub mod mic_capture;
 
 pub use codec::{
     ANativeWindow, AndroidHevcDecoder, AndroidSurfaceDecoderFactory, SendNativeWindow,

@@ -2778,6 +2778,15 @@ async fn run_streamer(
                     }
                     continue;
                 }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_UMPC {
+                    if let Some(m) = &mut ctrl_mic_guard.0
+                        && !m.handle_umpc_on_vo(&ctrl_session, &feedback_media)
+                        && !m.has_pending_notice()
+                    {
+                        ctrl_mic_guard.0 = None;
+                    }
+                    continue;
+                }
                 if crate::audio::uplink::is_host_mic_control_datagram(&dgram)
                     || plugged_in_media::audio::MicTrack::is_mic(&dgram)
                 {

@@ -6,6 +6,7 @@
 pub mod audio_output;
 pub mod codec;
 pub mod ffi;
+pub mod mic_capture;
 
 pub use codec::{
     AppleAvcDecoder, AppleHevcDecoder, ApplePixelBuffer, MacAvcDecoder, MacHevcDecoder,

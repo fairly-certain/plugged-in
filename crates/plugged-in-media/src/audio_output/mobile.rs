@@ -5,12 +5,13 @@
 //! for `OpusHead` CSD builders, Apple `AudioStreamBasicDescription` constants/layout,
 //! Opus packet validation, and uninitialised/unaligned PCM scratch filling.
 
-use crate::audio::{FRAMES, PERIOD_US, SAMPLES};
+use crate::audio::{FRAMES, MIC_SAMPLES, PERIOD_US, SAMPLES};
 use crate::audio_output::Ring;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Condvar, Mutex};
+use std::time::Instant;
 
 /// Canonical playback sample rate (Hz) shared across desktop and mobile.
 pub const MOBILE_SAMPLE_RATE: u32 = 48_000;
@@ -58,6 +59,8 @@ pub struct AudioStreamBasicDescription {
 pub const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 /// CoreAudio `kAudioFormatOpus` (`'opus'`).
 pub const K_AUDIO_FORMAT_OPUS: u32 = u32::from_be_bytes(*b"opus");
+/// `kAudioFormatFlagIsFloat` (1) | `kAudioFormatFlagIsPacked` (8).
+pub const K_AUDIO_FORMAT_FLAGS_F32_PACKED: u32 = 1 | 8;
 /// `kAudioFormatFlagIsSignedInteger` (4) | `kAudioFormatFlagIsPacked` (8).
 pub const K_AUDIO_FORMAT_FLAGS_S16_PACKED: u32 = 4 | 8;
 
@@ -77,6 +80,38 @@ pub const fn asbd_pcm_s16le_48k_stereo() -> AudioStreamBasicDescription {
     }
 }
 
+/// 48 kHz mono signed 16-bit packed PCM format descriptor (uplink microphone).
+#[must_use]
+pub const fn asbd_pcm_s16le_48k_mono() -> AudioStreamBasicDescription {
+    AudioStreamBasicDescription {
+        sample_rate: MOBILE_SAMPLE_RATE as f64,
+        format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+        format_flags: K_AUDIO_FORMAT_FLAGS_S16_PACKED,
+        bytes_per_packet: 2,
+        frames_per_packet: 1,
+        bytes_per_frame: 2,
+        channels_per_frame: 1,
+        bits_per_channel: 16,
+        reserved: 0,
+    }
+}
+
+/// 48 kHz mono 32-bit float packed PCM format descriptor (VoiceProcessingIO fallback).
+#[must_use]
+pub const fn asbd_pcm_f32_48k_mono() -> AudioStreamBasicDescription {
+    AudioStreamBasicDescription {
+        sample_rate: MOBILE_SAMPLE_RATE as f64,
+        format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+        format_flags: K_AUDIO_FORMAT_FLAGS_F32_PACKED,
+        bytes_per_packet: 4,
+        frames_per_packet: 1,
+        bytes_per_frame: 4,
+        channels_per_frame: 1,
+        bits_per_channel: 32,
+        reserved: 0,
+    }
+}
+
 /// 48 kHz stereo Opus compressed format descriptor (`frames_per_packet` is `0` for
 /// TOC-driven variable frame counts, or `FRAMES as u32` for fixed 5 ms blocks).
 #[must_use]
@@ -89,6 +124,22 @@ pub const fn asbd_opus_48k_stereo(frames_per_packet: u32) -> AudioStreamBasicDes
         frames_per_packet,
         bytes_per_frame: 0,
         channels_per_frame: MOBILE_CHANNELS as u32,
+        bits_per_channel: 0,
+        reserved: 0,
+    }
+}
+
+/// 48 kHz mono Opus compressed format descriptor (uplink microphone).
+#[must_use]
+pub const fn asbd_opus_48k_mono(frames_per_packet: u32) -> AudioStreamBasicDescription {
+    AudioStreamBasicDescription {
+        sample_rate: MOBILE_SAMPLE_RATE as f64,
+        format_id: K_AUDIO_FORMAT_OPUS,
+        format_flags: 0,
+        bytes_per_packet: 0,
+        frames_per_packet,
+        bytes_per_frame: 0,
+        channels_per_frame: 1,
         bits_per_channel: 0,
         reserved: 0,
     }
@@ -143,6 +194,234 @@ pub const fn opus_csd_nanos(ns: u64) -> [u8; 8] {
 #[must_use]
 pub const fn validate_opus_packet(data: &[u8]) -> bool {
     !data.is_empty() && data.len() <= MAX_OPUS_PACKET_BYTES
+}
+
+/// Parse an RFC 6716 §3.1/§3.2 Opus TOC header and return the total packet duration in
+/// 48 kHz samples per channel, or `None` for empty, truncated, or malformed packets.
+#[must_use]
+pub const fn opus_toc_frame_samples_48k(packet: &[u8]) -> Option<usize> {
+    if packet.is_empty() {
+        return None;
+    }
+    let toc = packet[0];
+    let config = toc >> 3;
+    let frame_samples: usize = match config {
+        // SILK-only (NB/MB/WB): 10, 20, 40, 60 ms.
+        0..=11 => match config & 0x03 {
+            0 => 480,
+            1 => 960,
+            2 => 1_920,
+            _ => 2_880,
+        },
+        // Hybrid (SWB/FB): 10, 20 ms.
+        12..=15 => {
+            if config & 0x01 == 0 {
+                480
+            } else {
+                960
+            }
+        }
+        // CELT-only (NB/WB/SWB/FB): 2.5, 5, 10, 20 ms.
+        16..=31 => match config & 0x03 {
+            0 => 120,
+            1 => 240,
+            2 => 480,
+            _ => 960,
+        },
+        _ => unreachable!(),
+    };
+    let frame_count = match toc & 0x03 {
+        0 => 1,
+        1 => {
+            // Code 1 carries two equal-size frames, so payload bytes after TOC must be even.
+            if !(packet.len() - 1).is_multiple_of(2) {
+                return None;
+            }
+            2
+        }
+        2 => {
+            // Code 2 requires at least one frame-length byte after TOC.
+            if packet.len() < 2 {
+                return None;
+            }
+            2
+        }
+        _ => {
+            // Code 3 requires the frame-count byte (M = low 6 bits, valid range 1..=48).
+            if packet.len() < 2 {
+                return None;
+            }
+            let m = (packet[1] & 0x3F) as usize;
+            if m == 0 || m > 48 {
+                return None;
+            }
+            m
+        }
+    };
+    let Some(total) = frame_samples.checked_mul(frame_count) else {
+        return None;
+    };
+    // RFC 6716 §3.2.5: maximum Opus packet duration is 120 ms (5,760 samples at 48 kHz).
+    if total > 5_760 {
+        return None;
+    }
+    Some(total)
+}
+
+/// Android `AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG` flag (`NdkMediaCodec.h`).
+pub const AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
+/// Maximum initial input blocks tolerated before the Android Opus encoder emits its first packet.
+pub const ANDROID_MIC_ENCODER_WARMUP_TICKS: usize = 4;
+/// Maximum queued `(pts_us, captured_at)` entries tracked for Android Opus encoder output matching.
+pub const ANDROID_MIC_ENCODER_MAX_PENDING_PTS: usize = 16;
+
+/// Pure-Rust queue/PTS/config-skip/5ms-validation state machine for Android's
+/// `AMediaCodec` (`audio/opus`) uplink microphone encoder.
+#[derive(Debug)]
+pub struct AndroidOpusEncoderState {
+    next_pts_us: u64,
+    pending_pts: VecDeque<(u64, Instant)>,
+    has_started_output: bool,
+    pub failures: DecodeFailureTracker,
+}
+
+impl AndroidOpusEncoderState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_pts_us: 0,
+            pending_pts: VecDeque::with_capacity(ANDROID_MIC_ENCODER_MAX_PENDING_PTS),
+            has_started_output: false,
+            failures: DecodeFailureTracker::default(),
+        }
+    }
+
+    /// Clear pending PTS timestamps, warmup state, and failure counters on mute/reset.
+    pub fn reset(&mut self) {
+        self.next_pts_us = 0;
+        self.pending_pts.clear();
+        self.has_started_output = false;
+        self.failures.reset();
+    }
+
+    /// Register one queued 5 ms mono PCM block captured at `captured_at`, returning its
+    /// monotonic microsecond PTS.
+    pub fn record_input(&mut self, captured_at: Instant) -> u64 {
+        let pts = self.next_pts_us;
+        self.next_pts_us = self.next_pts_us.saturating_add(PERIOD_US);
+        if self.pending_pts.len() >= ANDROID_MIC_ENCODER_MAX_PENDING_PTS {
+            let _ = self.pending_pts.pop_front();
+        }
+        self.pending_pts.push_back((pts, captured_at));
+        pts
+    }
+
+    /// Validate one dequeued `AMediaCodec` output buffer.
+    ///
+    /// - Skips `AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG` buffers without treating them as audio.
+    /// - Rejects negative or oversized (`> max_payload`) buffers without truncating.
+    /// - Discards negative `info_pts_us` BEFORE matching so unmatched negative timestamps can
+    ///   never alias `0` and consume the genuine first input block's PTS.
+    /// - Validates RFC 6716 TOC duration is exactly [`MIC_SAMPLES`] (240 samples = 5 ms at 48 kHz).
+    /// - Matches `info_pts_us` back to the original input capture [`Instant`], discarding any
+    ///   unmatched output instead of forging a timestamp.
+    pub fn process_output(
+        &mut self,
+        flags: u32,
+        info_size: i32,
+        info_pts_us: i64,
+        payload: &[u8],
+        max_payload: usize,
+    ) -> Result<Option<(usize, Instant)>, String> {
+        if flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG != 0 {
+            return Ok(None);
+        }
+        if info_size < 0 {
+            return Err(format!(
+                "AMediaCodec audio/opus encoder negative output size {info_size}"
+            ));
+        }
+        let len = info_size as usize;
+        if len == 0 {
+            return Ok(None);
+        }
+        if len > max_payload {
+            return Err(format!(
+                "AMediaCodec audio/opus encoder output {len} exceeds limit {max_payload}"
+            ));
+        }
+        if payload.len() < len {
+            return Err(format!(
+                "AMediaCodec audio/opus encoder truncated output ({} < {len})",
+                payload.len()
+            ));
+        }
+        let duration = opus_toc_frame_samples_48k(&payload[..len]);
+        if duration != Some(MIC_SAMPLES) {
+            return Err(format!(
+                "AMediaCodec audio/opus packet duration {duration:?} != {MIC_SAMPLES} samples (5 ms)"
+            ));
+        }
+        if info_pts_us < 0 {
+            return Ok(None);
+        }
+        let Some(captured_at) = self.resolve_output_timestamp(info_pts_us as u64) else {
+            return Ok(None);
+        };
+        self.has_started_output = true;
+        self.failures.record_success();
+        Ok(Some((len, captured_at)))
+    }
+
+    /// Account for a tick where no audio output buffer was produced.
+    /// Allows bounded initial warmup ticks before incrementing [`DecodeFailureTracker`].
+    pub fn record_no_output(&mut self, input_queued: bool) -> Result<(), String> {
+        if !self.has_started_output
+            && input_queued
+            && self.pending_pts.len() <= ANDROID_MIC_ENCODER_WARMUP_TICKS
+        {
+            return Ok(());
+        }
+        self.failures
+            .record_failure("AMediaCodec audio/opus encoder produced no output")
+    }
+
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.pending_pts.len()
+    }
+
+    fn resolve_output_timestamp(&mut self, pts_us: u64) -> Option<Instant> {
+        while let Some(&(front_pts, _)) = self.pending_pts.front() {
+            if front_pts < pts_us {
+                let _ = self.pending_pts.pop_front();
+            } else if front_pts == pts_us {
+                return self.pending_pts.pop_front().map(|(_, ts)| ts);
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+impl Default for AndroidOpusEncoderState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Compute the end timestamp (in monotonic microseconds) for an intermediate slice within a
+/// multi-slice 48 kHz audio callback ending at `callback_end_us`, given `remaining_after_frames`
+/// frames still following this slice in the same callback.
+#[must_use]
+pub const fn slice_end_timestamp_us(callback_end_us: u64, remaining_after_frames: usize) -> u64 {
+    let lag_us = ((remaining_after_frames as u128) * 1_000_000u128) / (MOBILE_SAMPLE_RATE as u128);
+    callback_end_us.saturating_sub(if lag_us > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        lag_us as u64
+    })
 }
 
 /// Validate decoded Android Opus output format matches 48 kHz stereo signed 16-bit PCM.
@@ -879,8 +1158,174 @@ mod tests {
         for w in workers {
             w.join().unwrap();
         }
+        // Verify that the stopper exits cleanly after the last in-flight call finishes.
         stopper.join().unwrap();
         assert!(stopped_flag.load(Ordering::Acquire));
         assert!(gate.with_active(|&h| h).is_none());
+    }
+
+    #[test]
+    fn opus_toc_frame_samples_48k_parses_rfc6716_durations_and_frame_counts() {
+        // Empty packet rejected.
+        assert_eq!(opus_toc_frame_samples_48k(&[]), None);
+
+        // CELT FB (config 28..=31), code 0 (1 frame): 2.5, 5, 10, 20 ms.
+        assert_eq!(opus_toc_frame_samples_48k(&[(28 << 3), 0x00]), Some(120));
+        assert_eq!(opus_toc_frame_samples_48k(&[(29 << 3), 0x00]), Some(240));
+        assert_eq!(opus_toc_frame_samples_48k(&[(30 << 3), 0x00]), Some(480));
+        assert_eq!(opus_toc_frame_samples_48k(&[(31 << 3), 0x00]), Some(960));
+
+        // CELT NB (config 16..=19), code 0: 2.5, 5, 10, 20 ms.
+        assert_eq!(opus_toc_frame_samples_48k(&[(16 << 3)]), Some(120));
+        assert_eq!(opus_toc_frame_samples_48k(&[(17 << 3)]), Some(240));
+
+        // SILK WB (config 8..=11), code 0: 10, 20, 40, 60 ms.
+        assert_eq!(opus_toc_frame_samples_48k(&[(8 << 3), 0x00]), Some(480));
+        assert_eq!(opus_toc_frame_samples_48k(&[(9 << 3), 0x00]), Some(960));
+        assert_eq!(opus_toc_frame_samples_48k(&[(10 << 3), 0x00]), Some(1_920));
+        assert_eq!(opus_toc_frame_samples_48k(&[(11 << 3), 0x00]), Some(2_880));
+
+        // Hybrid FB (config 14..=15), code 0: 10, 20 ms.
+        assert_eq!(opus_toc_frame_samples_48k(&[(14 << 3), 0x00]), Some(480));
+        assert_eq!(opus_toc_frame_samples_48k(&[(15 << 3), 0x00]), Some(960));
+
+        // Code 1: 2 equal-size frames (even payload byte count after TOC).
+        assert_eq!(
+            opus_toc_frame_samples_48k(&[(29 << 3) | 1, 0xAA, 0xBB]),
+            Some(480)
+        );
+        // Odd payload byte count after TOC is invalid for code 1.
+        assert_eq!(opus_toc_frame_samples_48k(&[(29 << 3) | 1, 0xAA]), None);
+
+        // Code 2: 2 different-size frames; requires at least 1 length byte.
+        assert_eq!(
+            opus_toc_frame_samples_48k(&[(29 << 3) | 2, 0x01, 0xAA]),
+            Some(480)
+        );
+        assert_eq!(opus_toc_frame_samples_48k(&[(29 << 3) | 2]), None);
+
+        // Code 3: arbitrary M frames in byte 1 low 6 bits.
+        assert_eq!(
+            opus_toc_frame_samples_48k(&[(29 << 3) | 3, 3, 0xAA]),
+            Some(720)
+        );
+        assert_eq!(
+            opus_toc_frame_samples_48k(&[(28 << 3) | 3, 0x80 | 2, 0xAA]),
+            Some(240)
+        );
+        // Truncated code 3 (no frame-count byte), M=0, M=49, and > 120 ms rejected.
+        assert_eq!(opus_toc_frame_samples_48k(&[(29 << 3) | 3]), None);
+        assert_eq!(opus_toc_frame_samples_48k(&[(29 << 3) | 3, 0]), None);
+        assert_eq!(opus_toc_frame_samples_48k(&[(29 << 3) | 3, 49]), None);
+        assert_eq!(opus_toc_frame_samples_48k(&[(11 << 3) | 3, 3]), None); // 180 ms > 120 ms
+    }
+
+    #[test]
+    fn android_opus_encoder_state_skips_config_validates_5ms_and_tracks_pts_timestamps() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(5);
+        let t2 = t0 + Duration::from_millis(10);
+        let mut st = AndroidOpusEncoderState::new();
+
+        // Warmup ticks before first output do not fail.
+        let p0 = st.record_input(t0);
+        let p1 = st.record_input(t1);
+        assert_eq!((p0, p1), (0, PERIOD_US));
+        assert!(st.record_no_output(true).is_ok());
+        assert_eq!(st.failures.consecutive_failures(), 0);
+
+        // CODEC_CONFIG buffer is skipped cleanly (even with non-Opus bytes / any duration).
+        assert_eq!(
+            st.process_output(AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG, 8, 0, b"OpusHead", 960,)
+                .unwrap(),
+            None
+        );
+        assert_eq!(st.pending_len(), 2);
+
+        // Negative output PTS must be discarded without aliasing 0 or consuming p0.
+        let pkt_5ms = [29u8 << 3, 0x11, 0x22, 0x33];
+        assert_eq!(
+            st.process_output(0, pkt_5ms.len() as i32, -1, &pkt_5ms, 960)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            st.process_output(0, pkt_5ms.len() as i32, -5_000, &pkt_5ms, 960)
+                .unwrap(),
+            None
+        );
+        assert_eq!(st.pending_len(), 2);
+
+        // Valid 5 ms CELT packet matches p0 (0) -> recovers t0 exactly.
+        let (len, captured) = st
+            .process_output(0, pkt_5ms.len() as i32, p0 as i64, &pkt_5ms, 960)
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, pkt_5ms.len());
+        assert_eq!(captured, t0);
+        assert_eq!(st.pending_len(), 1);
+
+        // Unmatched future PTS returns None (discarded, never forged).
+        assert_eq!(
+            st.process_output(
+                0,
+                pkt_5ms.len() as i32,
+                (p1 + PERIOD_US * 10) as i64,
+                &pkt_5ms,
+                960
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(st.pending_len(), 0);
+
+        // Re-record p1 and verify validation errors + exact match recovery.
+        let p2 = st.record_input(t1);
+
+        // Non-5 ms packet (20 ms SILK) is rejected.
+        let pkt_20ms = [9u8 << 3, 0x11, 0x22];
+        assert!(
+            st.process_output(0, pkt_20ms.len() as i32, p2 as i64, &pkt_20ms, 960)
+                .is_err()
+        );
+
+        // Oversized packet (> max_payload) is rejected, never truncated.
+        assert!(st.process_output(0, 10, p2 as i64, &pkt_5ms, 8).is_err());
+
+        // Negative size rejected.
+        assert!(st.process_output(0, -1, p2 as i64, &pkt_5ms, 960).is_err());
+
+        // Subsequent p2 output recovers t1.
+        let (_, cap1) = st
+            .process_output(0, pkt_5ms.len() as i32, p2 as i64, &pkt_5ms, 960)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cap1, t1);
+        assert_eq!(st.pending_len(), 0);
+
+        // Output with empty pending PTS queue is discarded (returns None).
+        assert_eq!(
+            st.process_output(0, pkt_5ms.len() as i32, p2 as i64, &pkt_5ms, 960)
+                .unwrap(),
+            None
+        );
+
+        // Verify Android split-callback slice timestamp helper (1,024 frames in 512-frame slices).
+        assert_eq!(slice_end_timestamp_us(100_000, 512), 89_334);
+        assert_eq!(slice_end_timestamp_us(100_000, 0), 100_000);
+
+        // After output has started, persistent empty outputs fail bounded via DecodeFailureTracker.
+        for _ in 0..MAX_CONSECUTIVE_DECODE_FAILURES {
+            assert!(st.record_no_output(true).is_ok());
+        }
+        assert!(st.record_no_output(true).is_err());
+
+        // Reset clears everything cleanly.
+        st.reset();
+        assert_eq!(st.pending_len(), 0);
+        assert_eq!(st.failures.consecutive_failures(), 0);
+        assert_eq!(st.record_input(t2), 0);
     }
 }

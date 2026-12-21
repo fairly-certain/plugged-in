@@ -10,6 +10,7 @@ pub mod audio_output;
 pub mod avc;
 pub mod encode;
 pub mod gst_ffi;
+pub mod mic_capture;
 pub mod opus;
 mod range;
 pub mod virtual_mic;

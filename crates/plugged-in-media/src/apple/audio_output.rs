@@ -35,94 +35,13 @@ const PARAM_ERR: i32 = -50;
 const OUTPUT_BUS: u32 = 0;
 const INPUT_BUS: u32 = 1;
 
-type Handle = *mut c_void;
-type AudioConverterRef = *mut c_void;
-
-#[repr(C)]
-struct AudioComponentDescription {
-    component_type: u32,
-    component_sub_type: u32,
-    component_manufacturer: u32,
-    component_flags: u32,
-    component_flags_mask: u32,
-}
-
-#[repr(C)]
-struct AudioBuffer {
-    number_channels: u32,
-    data_byte_size: u32,
-    data: *mut c_void,
-}
-
-#[repr(C)]
-struct AudioBufferList {
-    number_buffers: u32,
-    buffers: [AudioBuffer; 1],
-}
-
-#[repr(C)]
-struct AURenderCallbackStruct {
-    input_proc: unsafe extern "C" fn(
-        Handle,
-        *mut u32,
-        *const c_void,
-        u32,
-        u32,
-        *mut AudioBufferList,
-    ) -> i32,
-    input_proc_ref_con: Handle,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct AudioStreamPacketDescription {
-    start_offset: i64,
-    variable_frames_in_packet: u32,
-    data_byte_size: u32,
-}
-
-type AudioConverterComplexInputDataProc = unsafe extern "C" fn(
-    AudioConverterRef,
-    *mut u32,
-    *mut AudioBufferList,
-    *mut *mut AudioStreamPacketDescription,
-    *mut c_void,
-) -> i32;
-
-#[link(name = "AudioToolbox", kind = "framework")]
-unsafe extern "C" {
-    fn AudioComponentFindNext(previous: Handle, desc: *const AudioComponentDescription) -> Handle;
-    fn AudioComponentInstanceNew(component: Handle, unit: *mut Handle) -> i32;
-    fn AudioComponentInstanceDispose(unit: Handle) -> i32;
-    fn AudioUnitSetProperty(
-        unit: Handle,
-        id: u32,
-        scope: u32,
-        element: u32,
-        data: *const c_void,
-        size: u32,
-    ) -> i32;
-    fn AudioUnitInitialize(unit: Handle) -> i32;
-    fn AudioUnitUninitialize(unit: Handle) -> i32;
-    fn AudioOutputUnitStart(unit: Handle) -> i32;
-    fn AudioOutputUnitStop(unit: Handle) -> i32;
-
-    fn AudioConverterNew(
-        in_source_format: *const AudioStreamBasicDescription,
-        in_destination_format: *const AudioStreamBasicDescription,
-        out_audio_converter: *mut AudioConverterRef,
-    ) -> i32;
-    fn AudioConverterReset(in_audio_converter: AudioConverterRef) -> i32;
-    fn AudioConverterDispose(in_audio_converter: AudioConverterRef) -> i32;
-    fn AudioConverterFillComplexBuffer(
-        in_audio_converter: AudioConverterRef,
-        in_input_data_proc: AudioConverterComplexInputDataProc,
-        in_input_data_proc_user_data: *mut c_void,
-        io_output_data_packet_size: *mut u32,
-        out_output_data: *mut AudioBufferList,
-        out_packet_description: *mut AudioStreamPacketDescription,
-    ) -> i32;
-}
+use super::mic_capture::{
+    AURenderCallbackStruct, AudioBuffer, AudioBufferList, AudioComponentDescription,
+    AudioComponentFindNext, AudioComponentInstanceDispose, AudioComponentInstanceNew,
+    AudioConverterDispose, AudioConverterFillComplexBuffer, AudioConverterNew, AudioConverterRef,
+    AudioConverterReset, AudioOutputUnitStart, AudioOutputUnitStop, AudioStreamPacketDescription,
+    AudioUnitInitialize, AudioUnitSetProperty, AudioUnitUninitialize, Handle,
+};
 
 fn status(code: i32, context: &str) -> Result<(), String> {
     if code == 0 {

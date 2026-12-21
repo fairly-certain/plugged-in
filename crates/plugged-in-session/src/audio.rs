@@ -9,10 +9,16 @@ pub mod capture;
 pub mod controls;
 pub mod playback_runner;
 pub mod uplink;
+pub mod uplink_capture;
 
 pub use uplink::{
     MicControlHandle, MicGrant, MicIndicator, MicReceiver, MicSink, MicSource, MicState, MicStats,
-    desktop_mic_track, desktop_mic_track_for_binding,
+    desktop_mic_track, desktop_mic_track_for_binding, desktop_mic_track_for_viewer,
+    desktop_mic_track_with_codec, preferred_mic_codec,
+};
+pub use uplink_capture::{
+    CapturedMicChunk, MicBlockAssembler, MicCaptureDevice, MicCaptureFactory, MicEncodeBackend,
+    PcmMicEncoder, ViewerMicController, spawn_viewer_mic_capture,
 };
 
 use bytes::Bytes;
@@ -67,6 +73,42 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
     {
         let _ = track;
         Err("desktop virtual microphone is not supported on this platform".into())
+    }
+}
+
+/// Start platform viewer microphone capture with hardware AEC for `source` and `track`.
+///
+/// Hardware stays closed until BOTH local opt-in (`ViewerMicController::set_enabled(true)`)
+/// and a live host request (`UMQ1`) hold.
+pub fn desktop_mic_capture(
+    source: MicSource,
+    track: MicTrack,
+) -> Result<ViewerMicController, String> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_mic::desktop_mic_capture(source, track)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_mic_capture::desktop_mic_capture(source, track)
+    }
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios_mic_capture::desktop_mic_capture(source, track)
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::android_mic_capture::desktop_mic_capture(source, track)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android"
+    )))]
+    {
+        let _ = (source, track);
+        Err("viewer microphone capture is not supported on this platform".into())
     }
 }
 

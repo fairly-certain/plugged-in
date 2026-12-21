@@ -3737,8 +3737,12 @@ async fn run_pinned_viewer(
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
-    if mic.is_some() {
-        let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_UMIC));
+    let mic_cap_magic = mic.as_ref().map(|m| match m.track().codec {
+        plugged_in_media::audio::Codec::Opus => &crate::MAGIC_UMIC,
+        plugged_in_media::audio::Codec::PcmS16Le => &crate::MAGIC_UMPC,
+    });
+    if let Some(cap) = mic_cap_magic {
+        let _ = control.send_raw_datagram(Bytes::from_static(cap));
     }
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
 
@@ -4503,7 +4507,9 @@ async fn run_pinned_viewer(
                 }
                 if mic.is_some() && !host_supports_mic_vo && umic_retries < 10 {
                     umic_retries = umic_retries.saturating_add(1);
-                    let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_UMIC));
+                    if let Some(cap) = mic_cap_magic {
+                        let _ = control.send_raw_datagram(Bytes::from_static(cap));
+                    }
                 }
                 if !host_supports_audio_red && ared_retries < 10 {
                     ared_retries = ared_retries.saturating_add(1);
@@ -4843,7 +4849,15 @@ async fn run_pinned_viewer(
                     }
                     continue;
                 }
-                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_UMIC {
+                if dgram.len() >= 4
+                    && (dgram[0..4] == crate::MAGIC_UMIC || dgram[0..4] == crate::MAGIC_UMPC)
+                {
+                    let matches_codec = mic_drainer.as_ref().is_some_and(|d| {
+                        (dgram[0..4] == crate::MAGIC_UMIC
+                            && d.track().codec == plugged_in_media::audio::Codec::Opus)
+                            || (dgram[0..4] == crate::MAGIC_UMPC
+                                && d.track().codec == plugged_in_media::audio::Codec::PcmS16Le)
+                    });
                     if control.network_path().is_relayed() || media.network_path().is_relayed() {
                         if let Some(m) = mic.take() {
                             m.revoke();
@@ -4853,7 +4867,7 @@ async fn run_pinned_viewer(
                         if let Some(task) = mic_tx_task.take() {
                             task.abort();
                         }
-                    } else if let Some(d) = &mic_drainer {
+                    } else if matches_codec && let Some(d) = &mic_drainer {
                         host_supports_mic_vo = true;
                         d.mark_vo_active();
                         d.wake();
@@ -4878,8 +4892,9 @@ async fn run_pinned_viewer(
                         host_supports_mic_vo = true;
                         d.mark_vo_active();
                         d.wake();
-                        let _ =
-                            control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_UMIC));
+                        if let Some(cap) = mic_cap_magic {
+                            let _ = control.send_raw_datagram(Bytes::from_static(cap));
+                        }
                     }
                     continue;
                 }

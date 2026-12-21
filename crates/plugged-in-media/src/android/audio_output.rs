@@ -41,77 +41,78 @@ const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
 const AAUDIO_CALLBACK_RESULT_STOP: i32 = 1;
 
 #[repr(C)]
-struct AMediaCodec {
+pub(super) struct AMediaCodec {
     _private: [u8; 0],
 }
 
 #[repr(C)]
-struct AMediaFormat {
+pub(super) struct AMediaFormat {
     _private: [u8; 0],
 }
 
 #[repr(C)]
-struct AMediaCrypto {
+pub(super) struct AMediaCrypto {
     _private: [u8; 0],
 }
 
 #[repr(C)]
-struct ANativeWindow {
+pub(super) struct ANativeWindow {
     _private: [u8; 0],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct AMediaCodecBufferInfo {
-    offset: i32,
-    size: i32,
-    presentation_time_us: i64,
-    flags: u32,
+pub(super) struct AMediaCodecBufferInfo {
+    pub(super) offset: i32,
+    pub(super) size: i32,
+    pub(super) presentation_time_us: i64,
+    pub(super) flags: u32,
 }
 
 #[repr(C)]
-struct AAudioStreamBuilder {
+pub(super) struct AAudioStreamBuilder {
     _private: [u8; 0],
 }
 
 #[repr(C)]
-struct AAudioStream {
+pub(super) struct AAudioStream {
     _private: [u8; 0],
 }
 
-type AAudioDataCallback =
+pub(super) type AAudioDataCallback =
     unsafe extern "C" fn(*mut AAudioStream, *mut c_void, *mut c_void, i32) -> i32;
-type AAudioErrorCallback = unsafe extern "C" fn(*mut AAudioStream, *mut c_void, i32);
+pub(super) type AAudioErrorCallback = unsafe extern "C" fn(*mut AAudioStream, *mut c_void, i32);
 
 #[link(name = "mediandk")]
 unsafe extern "C" {
-    static AMEDIAFORMAT_KEY_MIME: *const c_char;
-    static AMEDIAFORMAT_KEY_SAMPLE_RATE: *const c_char;
-    static AMEDIAFORMAT_KEY_CHANNEL_COUNT: *const c_char;
+    pub(super) static AMEDIAFORMAT_KEY_MIME: *const c_char;
+    pub(super) static AMEDIAFORMAT_KEY_SAMPLE_RATE: *const c_char;
+    pub(super) static AMEDIAFORMAT_KEY_CHANNEL_COUNT: *const c_char;
     static AMEDIAFORMAT_KEY_PCM_ENCODING: *const c_char;
     static AMEDIAFORMAT_KEY_CSD_0: *const c_char;
     static AMEDIAFORMAT_KEY_CSD_1: *const c_char;
     static AMEDIAFORMAT_KEY_CSD_2: *const c_char;
 
     fn AMediaCodec_createDecoderByType(mime_type: *const c_char) -> *mut AMediaCodec;
-    fn AMediaCodec_delete(codec: *mut AMediaCodec) -> i32;
-    fn AMediaCodec_configure(
+    pub(super) fn AMediaCodec_delete(codec: *mut AMediaCodec) -> i32;
+    pub(super) fn AMediaCodec_configure(
         codec: *mut AMediaCodec,
         format: *const AMediaFormat,
         surface: *mut ANativeWindow,
         crypto: *mut AMediaCrypto,
         flags: u32,
     ) -> i32;
-    fn AMediaCodec_start(codec: *mut AMediaCodec) -> i32;
-    fn AMediaCodec_stop(codec: *mut AMediaCodec) -> i32;
-    fn AMediaCodec_flush(codec: *mut AMediaCodec) -> i32;
-    fn AMediaCodec_getInputBuffer(
+    pub(super) fn AMediaCodec_start(codec: *mut AMediaCodec) -> i32;
+    pub(super) fn AMediaCodec_stop(codec: *mut AMediaCodec) -> i32;
+    pub(super) fn AMediaCodec_flush(codec: *mut AMediaCodec) -> i32;
+    pub(super) fn AMediaCodec_getInputBuffer(
         codec: *mut AMediaCodec,
         idx: usize,
         out_size: *mut usize,
     ) -> *mut u8;
-    fn AMediaCodec_dequeueInputBuffer(codec: *mut AMediaCodec, timeout_us: i64) -> isize;
-    fn AMediaCodec_queueInputBuffer(
+    pub(super) fn AMediaCodec_dequeueInputBuffer(codec: *mut AMediaCodec, timeout_us: i64)
+    -> isize;
+    pub(super) fn AMediaCodec_queueInputBuffer(
         codec: *mut AMediaCodec,
         idx: usize,
         offset: c_long,
@@ -119,23 +120,31 @@ unsafe extern "C" {
         time: u64,
         flags: u32,
     ) -> i32;
-    fn AMediaCodec_dequeueOutputBuffer(
+    pub(super) fn AMediaCodec_dequeueOutputBuffer(
         codec: *mut AMediaCodec,
         info: *mut AMediaCodecBufferInfo,
         timeout_us: i64,
     ) -> isize;
-    fn AMediaCodec_getOutputBuffer(
+    pub(super) fn AMediaCodec_getOutputBuffer(
         codec: *mut AMediaCodec,
         idx: usize,
         out_size: *mut usize,
     ) -> *mut u8;
     fn AMediaCodec_getOutputFormat(codec: *mut AMediaCodec) -> *mut AMediaFormat;
-    fn AMediaCodec_releaseOutputBuffer(codec: *mut AMediaCodec, idx: usize, render: bool) -> i32;
+    pub(super) fn AMediaCodec_releaseOutputBuffer(
+        codec: *mut AMediaCodec,
+        idx: usize,
+        render: bool,
+    ) -> i32;
 
-    fn AMediaFormat_new() -> *mut AMediaFormat;
-    fn AMediaFormat_delete(format: *mut AMediaFormat) -> i32;
-    fn AMediaFormat_setInt32(format: *mut AMediaFormat, name: *const c_char, value: i32);
-    fn AMediaFormat_setString(format: *mut AMediaFormat, name: *const c_char, value: *const c_char);
+    pub(super) fn AMediaFormat_new() -> *mut AMediaFormat;
+    pub(super) fn AMediaFormat_delete(format: *mut AMediaFormat) -> i32;
+    pub(super) fn AMediaFormat_setInt32(format: *mut AMediaFormat, name: *const c_char, value: i32);
+    pub(super) fn AMediaFormat_setString(
+        format: *mut AMediaFormat,
+        name: *const c_char,
+        value: *const c_char,
+    );
     fn AMediaFormat_setBuffer(
         format: *mut AMediaFormat,
         name: *const c_char,
@@ -148,32 +157,44 @@ unsafe extern "C" {
 
 #[link(name = "aaudio")]
 unsafe extern "C" {
-    fn AAudio_createStreamBuilder(builder: *mut *mut AAudioStreamBuilder) -> i32;
-    fn AAudioStreamBuilder_delete(builder: *mut AAudioStreamBuilder) -> i32;
-    fn AAudioStreamBuilder_setDirection(builder: *mut AAudioStreamBuilder, direction: i32);
-    fn AAudioStreamBuilder_setSampleRate(builder: *mut AAudioStreamBuilder, sample_rate: i32);
-    fn AAudioStreamBuilder_setChannelCount(builder: *mut AAudioStreamBuilder, channel_count: i32);
-    fn AAudioStreamBuilder_setFormat(builder: *mut AAudioStreamBuilder, format: i32);
-    fn AAudioStreamBuilder_setPerformanceMode(builder: *mut AAudioStreamBuilder, mode: i32);
-    fn AAudioStreamBuilder_setSharingMode(builder: *mut AAudioStreamBuilder, mode: i32);
+    pub(super) fn AAudio_createStreamBuilder(builder: *mut *mut AAudioStreamBuilder) -> i32;
+    pub(super) fn AAudioStreamBuilder_delete(builder: *mut AAudioStreamBuilder) -> i32;
+    pub(super) fn AAudioStreamBuilder_setDirection(
+        builder: *mut AAudioStreamBuilder,
+        direction: i32,
+    );
+    pub(super) fn AAudioStreamBuilder_setSampleRate(
+        builder: *mut AAudioStreamBuilder,
+        sample_rate: i32,
+    );
+    pub(super) fn AAudioStreamBuilder_setChannelCount(
+        builder: *mut AAudioStreamBuilder,
+        channel_count: i32,
+    );
+    pub(super) fn AAudioStreamBuilder_setFormat(builder: *mut AAudioStreamBuilder, format: i32);
+    pub(super) fn AAudioStreamBuilder_setPerformanceMode(
+        builder: *mut AAudioStreamBuilder,
+        mode: i32,
+    );
+    pub(super) fn AAudioStreamBuilder_setSharingMode(builder: *mut AAudioStreamBuilder, mode: i32);
     fn AAudioStreamBuilder_setUsage(builder: *mut AAudioStreamBuilder, usage: i32);
-    fn AAudioStreamBuilder_setDataCallback(
+    pub(super) fn AAudioStreamBuilder_setDataCallback(
         builder: *mut AAudioStreamBuilder,
         callback: Option<AAudioDataCallback>,
         user_data: *mut c_void,
     );
-    fn AAudioStreamBuilder_setErrorCallback(
+    pub(super) fn AAudioStreamBuilder_setErrorCallback(
         builder: *mut AAudioStreamBuilder,
         callback: Option<AAudioErrorCallback>,
         user_data: *mut c_void,
     );
-    fn AAudioStreamBuilder_openStream(
+    pub(super) fn AAudioStreamBuilder_openStream(
         builder: *mut AAudioStreamBuilder,
         stream: *mut *mut AAudioStream,
     ) -> i32;
-    fn AAudioStream_requestStart(stream: *mut AAudioStream) -> i32;
-    fn AAudioStream_requestStop(stream: *mut AAudioStream) -> i32;
-    fn AAudioStream_close(stream: *mut AAudioStream) -> i32;
+    pub(super) fn AAudioStream_requestStart(stream: *mut AAudioStream) -> i32;
+    pub(super) fn AAudioStream_requestStop(stream: *mut AAudioStream) -> i32;
+    pub(super) fn AAudioStream_close(stream: *mut AAudioStream) -> i32;
 }
 
 struct MediaFormatGuard(NonNull<AMediaFormat>);

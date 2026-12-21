@@ -11,11 +11,15 @@
 
 #[cfg(target_os = "android")]
 pub mod android_audio_playback;
+#[cfg(target_os = "android")]
+pub mod android_mic_capture;
 pub mod audio;
 pub mod binding;
 pub mod host_media_log;
 #[cfg(target_os = "ios")]
 pub mod ios_audio_playback;
+#[cfg(target_os = "ios")]
+pub mod ios_mic_capture;
 pub mod leg_pair;
 #[cfg(target_os = "linux")]
 pub mod linux_audio;
@@ -27,6 +31,8 @@ pub mod linux_mic;
 pub mod mac_audio;
 #[cfg(target_os = "macos")]
 pub mod mac_audio_capture;
+#[cfg(target_os = "macos")]
+pub mod mac_mic_capture;
 pub mod pifs_service;
 pub mod recovery;
 mod session_recovery;
@@ -205,9 +211,14 @@ pub const MAGIC_AUVO: [u8; 4] = *b"AUVO";
 /// Legacy peers ignore unknown 4-byte datagrams and continue receiving `PIA1`.
 pub const MAGIC_ARED: [u8; 4] = *b"ARED";
 /// 4-byte capability datagram exchanged by modern viewers and hosts on `VO` to opt into
-/// uplink microphone streaming (`UMQ1`/`UMX1`/`UMW1`/`UME1` + `MIC1`/`MIC2`).
+/// uplink microphone streaming (`UMQ1`/`UMX1`/`UMW1`/`UME1`/`UMM1` + `MIC1`/`MIC2`).
 /// Legacy peers ignore unknown 4-byte datagrams and stay uplink-silent.
 pub const MAGIC_UMIC: [u8; 4] = *b"UMIC";
+/// 4-byte capability datagram sent on `VO` by viewers that cannot produce 5 ms Opus
+/// (e.g. Android devices without 5 ms `AMediaCodec` `audio/opus` framing) to negotiate
+/// uncompressed 48 kHz mono `Codec::PcmS16Le` uplink streaming before audio flows.
+/// Legacy hosts without `UMPC` support ignore it so mismatched Opus `UMQ1` is never sent.
+pub const MAGIC_UMPC: [u8; 4] = *b"UMPC";
 /// 4-byte capability datagram (`NACK`) and selective slice retransmit request (`SNK1`) for
 /// Direct-LAN selective slice NACK recovery on `VO`.
 pub use plugged_in_media::{MAGIC_NACK, MAGIC_SNK1, SliceNackRequest};

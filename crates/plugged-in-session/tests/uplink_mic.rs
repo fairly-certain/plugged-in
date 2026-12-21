@@ -13,15 +13,18 @@ use plugged_in_protocol::{
     INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, PinScheme, ReceiverKeyState, ScreenDialDirection,
     ScreenPermission,
 };
-use plugged_in_session::audio::uplink::{TAG_UME1, TAG_UMP1, TAG_UMQ1, TAG_UMW1, TAG_UMX1};
+use plugged_in_session::audio::uplink::{
+    TAG_UME1, TAG_UMM1, TAG_UMP1, TAG_UMQ1, TAG_UMW1, TAG_UMX1,
+};
 use plugged_in_session::audio::{MicReceiver, MicSink, MicSource, MicState, desktop_mic_track};
 use plugged_in_session::{
     BindLegRole, FramePresentation, HostSourceMode, LegSession, LegTransport, MAGIC_UMIC,
-    PinnedControlDatagramOutcome, PinnedHostConfig, PinnedHostInputProcessor, PinnedHostStats,
-    PinnedViewerConfig, PinnedViewerTransport, RecoveryError, ReplacementFuture,
-    ReplacementPairProvider, ReplacementPairRequest, ScreenShareHost, SessionRecoveryConfig,
-    SingleUseBindSlot, VtDataRateLimitsMode, accept_pinned_leg, dial_pinned_leg_with_scope_ids,
-    generate_session_binding_token, run_pinned_host_with_media, spawn_pinned_viewer_with_media,
+    MAGIC_UMPC, PinnedControlDatagramOutcome, PinnedHostConfig, PinnedHostInputProcessor,
+    PinnedHostStats, PinnedViewerConfig, PinnedViewerTransport, PrestartedMonitorCapture,
+    RecoveryError, ReplacementFuture, ReplacementPairProvider, ReplacementPairRequest,
+    ScreenShareHost, SessionRecoveryConfig, SingleUseBindSlot, VtDataRateLimitsMode,
+    accept_pinned_leg, dial_pinned_leg_with_scope_ids, generate_session_binding_token,
+    run_pinned_host_with_media, spawn_pinned_viewer_with_media,
 };
 use plugged_in_transport::{
     NetProfile, PathKind, QuicPeer, SessionRole, SimSession, TransportSession,
@@ -143,15 +146,18 @@ fn deadman_isolation_mic_datagrams_never_refresh_input_deadman_or_abr() {
     let umx1 = make_tag13(TAG_UMX1, track);
     let umw1 = make_tag13(TAG_UMW1, track);
     let ume1 = make_tag13(TAG_UME1, track);
+    let umm1 = make_seq21(TAG_UMM1, track, 1);
 
     for t in [1_200_000u64, 1_400_000, 1_600_000, 1_800_000] {
         for frame in [
             &MAGIC_UMIC[..],
+            &MAGIC_UMPC[..],
             &umq1[..],
             &ump1[..],
             &umx1[..],
             &umw1[..],
             &ume1[..],
+            &umm1[..],
             &mic1[..],
             &mic2[..],
         ] {
@@ -271,6 +277,14 @@ async fn umic_negotiates_and_streams_uplink_over_loopback_quinn() {
     let (host_c, host_m) = accept_task.await.unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let host_stats = Arc::new(PinnedHostStats::default());
+    // Headless GPU-free host video worker (same pattern as `phase3_bounded_teardown.rs`):
+    // avoids touching `/dev/dri/renderD128` on CI runners without a render node.
+    let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+    let prestarted =
+        PrestartedMonitorCapture::from_test_worker(HostSourceMode::Synthetic, move || {
+            let _ = unblock_rx.recv_timeout(Duration::from_secs(10));
+        })
+        .expect("spawn headless synthetic prestarted worker");
     let host_task = tokio::spawn(run_pinned_host_with_media(
         PinnedHostConfig {
             recovery: None,
@@ -301,7 +315,7 @@ async fn umic_negotiates_and_streams_uplink_over_loopback_quinn() {
             diagnostics_stress: false,
             iroh_rig: None,
         },
-        None,
+        Some(prestarted),
         None,
         Some(mic_sink),
     ));
@@ -334,6 +348,7 @@ async fn umic_negotiates_and_streams_uplink_over_loopback_quinn() {
     // Shutdown immediately revokes MicSink (as Unavailable) and MicSource.
     let _ = shutdown_tx.send(true);
     let _ = host_task.await;
+    let _ = unblock_tx.send(());
     viewer.shutdown();
     assert!(mic_stopped.load(Ordering::Acquire));
     assert_eq!(mic_ctrl.state(), MicState::Unavailable);
@@ -435,6 +450,13 @@ async fn pair_replacement_immediately_revokes_mic_sink() {
     let mut recovery =
         SessionRecoveryConfig::new(sid.to_string(), 1, Arc::new(NoopReplacementProvider));
     recovery.enabled = true;
+    // Headless GPU-free host video worker (same pattern as `phase3_bounded_teardown.rs`).
+    let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+    let prestarted =
+        PrestartedMonitorCapture::from_test_worker(HostSourceMode::Synthetic, move || {
+            let _ = unblock_rx.recv_timeout(Duration::from_secs(10));
+        })
+        .expect("spawn headless synthetic prestarted worker");
     let host_task = tokio::spawn(run_pinned_host_with_media(
         PinnedHostConfig {
             recovery: Some(recovery),
@@ -465,7 +487,7 @@ async fn pair_replacement_immediately_revokes_mic_sink() {
             diagnostics_stress: false,
             iroh_rig: None,
         },
-        None,
+        Some(prestarted),
         None,
         Some(mic_sink),
     ));
@@ -483,6 +505,7 @@ async fn pair_replacement_immediately_revokes_mic_sink() {
     assert_eq!(mic_ctrl.state(), MicState::Unavailable);
     let _ = shutdown_tx.send(true);
     let _ = host_task.await;
+    let _ = unblock_tx.send(());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

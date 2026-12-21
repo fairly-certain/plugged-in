@@ -19,6 +19,7 @@ const INGRESS_CAPACITY: usize = 32;
 
 enum MicCommand {
     Packet(Instant, u64, Vec<u8>),
+    SetCodec(Codec),
     Mute(bool),
     Warm,
     Stop,
@@ -243,6 +244,10 @@ impl MicReceiver for LinuxVirtualMicReceiver {
         self.queue.push_packet(bytes.to_vec());
     }
 
+    fn set_codec(&self, codec: Codec) {
+        self.queue.push_control(MicCommand::SetCodec(codec));
+    }
+
     fn mute(&self, muted: bool) {
         self.queue.set_paused(muted);
         self.queue.push_control(MicCommand::Mute(muted));
@@ -322,8 +327,9 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
             };
             let _ = ready_tx.send(Ok(()));
 
+            let mut active_track = track;
             let mut mic: Option<VirtualMic> = None;
-            let mut playout = MicPlayout::new(track, 3).expect("15 ms fits MicPlayout");
+            let mut playout = MicPlayout::new(active_track, 3).expect("15 ms fits MicPlayout");
             let mut playout_epoch: Option<u64> = None;
             let mut pcm = [0i16; MIC_SAMPLES];
 
@@ -345,6 +351,34 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
                         continue;
                     }
                     Some(MicCommand::Stop) => break,
+                    Some(MicCommand::SetCodec(codec)) => {
+                        if active_track.codec != codec {
+                            active_track.codec = codec;
+                            playout.close();
+                            playout =
+                                MicPlayout::new(active_track, 3).expect("15 ms fits MicPlayout");
+                            playout_epoch = None;
+                            match codec {
+                                Codec::PcmS16Le => {
+                                    decoder = None;
+                                }
+                                Codec::Opus => {
+                                    if decoder.is_none() {
+                                        match MonoOpusDecoder::new() {
+                                            Ok(d) => decoder = Some(d),
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "[plugged-in] virtual mic opus decoder unavailable: {e}"
+                                                );
+                                                worker_q.mark_failed();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Some(MicCommand::Mute(true)) => {
                         playout.flush_preserving_fence();
                         playout_epoch = None;
@@ -470,6 +504,66 @@ pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
             Err(e.to_string())
         }
     }
+}
+
+struct LinuxMicCaptureDevice(plugged_in_media::linux::mic_capture::LinuxMicCapture);
+
+impl crate::audio::uplink_capture::MicCaptureDevice for LinuxMicCaptureDevice {
+    fn poll_chunk(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<crate::audio::uplink_capture::CapturedMicChunk>, String> {
+        Ok(self.0.poll_chunk(timeout)?.map(|(pcm, captured_at)| {
+            crate::audio::uplink_capture::CapturedMicChunk { pcm, captured_at }
+        }))
+    }
+
+    fn check_healthy(&self) -> Result<(), String> {
+        self.0.check_healthy()
+    }
+}
+
+struct LinuxMicCaptureFactory;
+
+impl crate::audio::uplink_capture::MicCaptureFactory for LinuxMicCaptureFactory {
+    fn open(&self) -> Result<Box<dyn crate::audio::uplink_capture::MicCaptureDevice>, String> {
+        Ok(Box::new(LinuxMicCaptureDevice(
+            plugged_in_media::linux::mic_capture::LinuxMicCapture::open()?,
+        )))
+    }
+}
+
+struct LinuxMonoOpusBackend(plugged_in_media::linux::opus::MonoOpusEncoder);
+
+impl crate::audio::uplink_capture::MicEncodeBackend for LinuxMonoOpusBackend {
+    fn encode(
+        &mut self,
+        pcm: &[i16; plugged_in_media::audio::MIC_SAMPLES],
+        out: &mut [u8; MIC_PCM_BYTES],
+    ) -> Result<usize, String> {
+        self.0.encode(pcm, out)
+    }
+}
+
+/// Start a Linux viewer microphone uplink capture worker backed by `libpulse.so.0`.
+/// Hardware stays closed until both local opt-in (`set_enabled(true)`) and a live host
+/// request (`UMQ1`) hold.
+pub fn desktop_mic_capture(
+    source: crate::audio::uplink::MicSource,
+    track: MicTrack,
+) -> Result<crate::audio::uplink_capture::ViewerMicController, String> {
+    let codec = track.codec;
+    crate::audio::uplink_capture::spawn_viewer_mic_capture(
+        source,
+        track,
+        Arc::new(LinuxMicCaptureFactory),
+        move || match codec {
+            Codec::Opus => Ok(Box::new(LinuxMonoOpusBackend(
+                plugged_in_media::linux::opus::MonoOpusEncoder::new()?,
+            ))),
+            Codec::PcmS16Le => Ok(Box::new(crate::audio::uplink_capture::PcmMicEncoder)),
+        },
+    )
 }
 
 #[cfg(test)]

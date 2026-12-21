@@ -33,12 +33,34 @@ pub const TAG_UMP1: [u8; 4] = *b"UMP1";
 pub const TAG_UMX1: [u8; 4] = *b"UMX1";
 pub const TAG_UMW1: [u8; 4] = *b"UMW1";
 pub const TAG_UME1: [u8; 4] = *b"UME1";
+pub const TAG_UMM1: [u8; 4] = *b"UMM1";
 pub const MIC_CONTROL_LEN: usize = 13;
 pub const MIC_CONTROL_SEQ_LEN: usize = 21;
 
-/// Per-session discriminator only. Authentication belongs to the mutually pinned legs.
+/// Return the preferred uplink microphone codec for the current platform.
+///
+/// On Android, probes `AMediaCodec` (`audio/opus`) for verified 5 ms (240-sample)
+/// framing and automatically falls back to `Codec::PcmS16Le` when unsupported.
 #[must_use]
-pub fn desktop_mic_track(binding: &[u8; 32]) -> MicTrack {
+pub fn preferred_mic_codec() -> Codec {
+    #[cfg(target_os = "android")]
+    {
+        if plugged_in_media::android::mic_capture::probe_5ms_opus_encoder() {
+            Codec::Opus
+        } else {
+            Codec::PcmS16Le
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Codec::Opus
+    }
+}
+
+/// Derive a per-session uplink mic track discriminator using an explicit codec.
+/// Authentication belongs to the mutually pinned legs.
+#[must_use]
+pub fn desktop_mic_track_with_codec(binding: &[u8; 32], codec: Codec) -> MicTrack {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(b"plugged-in/desktop-mic/v1");
@@ -46,9 +68,22 @@ pub fn desktop_mic_track(binding: &[u8; 32]) -> MicTrack {
     let bytes = hash.finalize();
     let id = u64::from_le_bytes(bytes[..8].try_into().expect("SHA256 prefix"));
     MicTrack {
-        codec: Codec::Opus,
+        codec,
         generation: NonZeroU64::new(id).unwrap_or(NonZeroU64::MIN),
     }
+}
+
+/// Per-session discriminator only. Authentication belongs to the mutually pinned legs.
+#[must_use]
+pub fn desktop_mic_track(binding: &[u8; 32]) -> MicTrack {
+    desktop_mic_track_with_codec(binding, Codec::Opus)
+}
+
+/// Derive a per-session uplink mic track for the viewer using [`preferred_mic_codec`].
+/// On Android this automatically selects `Codec::PcmS16Le` when 5 ms Opus encoding is unavailable.
+#[must_use]
+pub fn desktop_mic_track_for_viewer(binding: &[u8; 32]) -> MicTrack {
+    desktop_mic_track_with_codec(binding, preferred_mic_codec())
 }
 
 /// Convenience wrapper deriving the 32-byte binding digest from a string binding token.
@@ -127,7 +162,7 @@ fn stamp_mic_generation(packet: &mut [u8], generation: NonZeroU64) {
 
 #[must_use]
 pub(crate) fn is_host_mic_control_datagram(dgram: &[u8]) -> bool {
-    (dgram.len() == MIC_CONTROL_SEQ_LEN && matches!(&dgram[0..4], b"UMQ1" | b"UMP1"))
+    (dgram.len() == MIC_CONTROL_SEQ_LEN && matches!(&dgram[0..4], b"UMQ1" | b"UMP1" | b"UMM1"))
         || (dgram.len() == MIC_CONTROL_LEN && matches!(&dgram[0..4], b"UMX1" | b"UMW1" | b"UME1"))
 }
 
@@ -266,11 +301,14 @@ struct SourceState {
     queue: VecDeque<QueuedMicPacket>,
     revoked: bool,
     send_stop: bool,
+    local_gen: u64,
     control_seq: u64,
     paused_seq: Option<u64>,
     send_pause_ack_seq: Option<u64>,
     awaiting_consent: bool,
     pending_hint: bool,
+    locally_muted: bool,
+    send_local_mute_hint: bool,
     failed: bool,
     stats: MicStats,
 }
@@ -281,6 +319,7 @@ impl SourceState {
         self.active_since = None;
         self.queue.clear();
         self.pending_hint = false;
+        self.send_local_mute_hint = false;
         self.control_seq = self.control_seq.max(seq);
         self.paused_seq = Some(seq);
         self.send_pause_ack_seq = Some(seq);
@@ -291,6 +330,7 @@ impl SourceState {
         self.active_since = None;
         self.queue.clear();
         self.pending_hint = false;
+        self.send_local_mute_hint = false;
         self.send_pause_ack_seq = None;
         self.send_stop |= self.until.take().is_some();
     }
@@ -369,6 +409,10 @@ impl SourceShared {
                 s.active_since = Some(now);
                 s.queue.clear();
             }
+            if s.locally_muted {
+                s.send_local_mute_hint = true;
+                self.wake();
+            }
             true
         }
     }
@@ -386,6 +430,11 @@ pub struct MicGrant(Arc<SourceShared>);
 pub(crate) struct MicDrainer(Arc<SourceShared>);
 
 impl MicDrainer {
+    #[must_use]
+    pub(crate) fn track(&self) -> MicTrack {
+        self.0.track
+    }
+
     pub(crate) async fn ready(&self) {
         self.0.ready.notified().await;
     }
@@ -418,6 +467,12 @@ impl MicDrainer {
 }
 
 impl MicSource {
+    /// Return the negotiated uplink track descriptor (codec and session generation).
+    #[must_use]
+    pub fn track(&self) -> MicTrack {
+        self.0.track
+    }
+
     /// Create an already-authorised uplink mic source (e.g. after viewer mic approval).
     pub fn grant(track: MicTrack) -> (Self, MicGrant) {
         let shared = Arc::new(SourceShared {
@@ -465,6 +520,44 @@ impl MicSource {
             .is_some_and(|end| Instant::now() < end)
     }
 
+    /// Synchronously advance the local mute generation and clear all queued packets
+    /// so in-flight encoders holding an older `local_gen` are rejected under the source lock.
+    pub fn bump_local_gen_and_clear(&self) -> u64 {
+        let mut s = self.0.state.lock().unwrap();
+        s.local_gen = s.local_gen.wrapping_add(1);
+        s.queue.clear();
+        s.local_gen
+    }
+
+    /// Mark the viewer microphone locally muted or unmuted, advancing `local_gen` and
+    /// clearing queued packets synchronously under the source lock.
+    ///
+    /// While muted on an active unrevoked lease, emits a 21-byte sequenced `UMM1` liveness
+    /// heartbeat carrying `local_gen` so the host keeps the session resumable across mutes
+    /// longer than `LEASE` without weakening the audio deadman.
+    pub fn set_locally_muted(&self, muted: bool) -> u64 {
+        let mut s = self.0.state.lock().unwrap();
+        s.local_gen = s.local_gen.wrapping_add(1);
+        s.queue.clear();
+        s.locally_muted = muted;
+        if muted && !s.revoked && s.until.is_some() {
+            s.send_local_mute_hint = true;
+            self.0.wake();
+        } else if !muted {
+            s.send_local_mute_hint = false;
+        }
+        s.local_gen
+    }
+
+    /// Return `Some((local_gen, control_seq))` only when the grant is active, unrevoked,
+    /// not locally muted, and its host lease has not expired.
+    #[must_use]
+    pub fn active_session_epoch(&self) -> Option<(u64, u64)> {
+        let s = self.0.state.lock().unwrap();
+        (!s.revoked && !s.locally_muted && s.until.is_some_and(|end| Instant::now() < end))
+            .then_some((s.local_gen, s.control_seq))
+    }
+
     /// True only when both `MAGIC_UMIC` and `MAGIC_ARED` are negotiated on `VO`.
     #[must_use]
     pub fn redundancy_enabled(&self) -> bool {
@@ -480,9 +573,44 @@ impl MicSource {
         }
     }
 
+    /// Mark capture failed and revoke the grant only if unrevoked and `(local_gen, control_seq)`
+    /// still matches under the source mutex. Returns `false` if the failure belonged to a
+    /// superseded epoch (e.g. during a concurrent mute/resume) without touching the new session.
+    pub fn capture_failed_for_epoch(
+        &self,
+        expected_local_gen: u64,
+        expected_control_seq: u64,
+    ) -> bool {
+        let mut s = self.0.state.lock().unwrap();
+        if s.revoked || s.local_gen != expected_local_gen || s.control_seq != expected_control_seq {
+            return false;
+        }
+        s.failed = true;
+        s.revoke();
+        self.0.wake();
+        true
+    }
+
     /// Submit a framed `MIC1` packet stamped when its samples were captured locally.
     pub fn submit(&self, packet: Vec<u8>, captured: Instant) -> bool {
-        self.submit_queued(packet, captured, None)
+        self.submit_queued(packet, captured, None, None)
+    }
+
+    /// Submit a framed `MIC1` packet only if `(local_gen, control_seq)` still matches
+    /// the source state under lock (rejecting in-flight audio across local mute or host pause).
+    pub fn submit_for_epoch(
+        &self,
+        packet: Vec<u8>,
+        captured: Instant,
+        expected_local_gen: u64,
+        expected_control_seq: u64,
+    ) -> bool {
+        self.submit_queued(
+            packet,
+            captured,
+            None,
+            Some((expected_local_gen, expected_control_seq)),
+        )
     }
 
     /// Submit a `MIC2` packet alongside a matching `MIC1` primary-only fallback so
@@ -494,7 +622,31 @@ impl MicSource {
         fallback_mic1: Vec<u8>,
         redundant_captured: Instant,
     ) -> bool {
-        self.submit_queued(packet, captured, Some((redundant_captured, fallback_mic1)))
+        self.submit_queued(
+            packet,
+            captured,
+            Some((redundant_captured, fallback_mic1)),
+            None,
+        )
+    }
+
+    /// Submit a `MIC2` packet with matching `MIC1` fallback only if `(local_gen, control_seq)`
+    /// still matches the source state under lock.
+    pub fn submit_with_redundancy_for_epoch(
+        &self,
+        packet: Vec<u8>,
+        captured: Instant,
+        fallback_mic1: Vec<u8>,
+        redundant_captured: Instant,
+        expected_local_gen: u64,
+        expected_control_seq: u64,
+    ) -> bool {
+        self.submit_queued(
+            packet,
+            captured,
+            Some((redundant_captured, fallback_mic1)),
+            Some((expected_local_gen, expected_control_seq)),
+        )
     }
 
     fn submit_queued(
@@ -502,14 +654,24 @@ impl MicSource {
         mut packet: Vec<u8>,
         captured: Instant,
         mut fallback: Option<(Instant, Vec<u8>)>,
+        expected_epoch: Option<(u64, u64)>,
     ) -> bool {
         let mut s = self.0.state.lock().unwrap();
         let now = Instant::now();
+        if let Some((expected_local_gen, expected_control_seq)) = expected_epoch
+            && (s.revoked
+                || s.local_gen != expected_local_gen
+                || s.control_seq != expected_control_seq)
+        {
+            s.stats.rejected += 1;
+            return false;
+        }
         let Some((primary_idx, primary_payload)) = self.0.track.parse(&packet) else {
             s.stats.rejected += 1;
             return false;
         };
-        if s.until.is_none_or(|end| now >= end)
+        if s.locally_muted
+            || s.until.is_none_or(|end| now >= end)
             || captured > now
             || s.active_since.is_some_and(|start| captured < start)
         {
@@ -597,6 +759,12 @@ impl Drop for MicGrant {
 }
 
 impl MicGrant {
+    /// Return the negotiated uplink track descriptor (codec and session generation).
+    #[must_use]
+    pub fn track(&self) -> MicTrack {
+        self.0.track
+    }
+
     pub(crate) fn reader_paired(
         &self,
         both_direct: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -642,6 +810,12 @@ fn drain_shared(
             shared.track,
             TAG_UMP1,
             ack_seq,
+        )))
+    } else if std::mem::take(&mut s.send_local_mute_hint) {
+        Some(Bytes::copy_from_slice(&mic_sequenced(
+            shared.track,
+            TAG_UMM1,
+            s.local_gen,
         )))
     } else if std::mem::take(&mut s.pending_hint) {
         Some(Bytes::copy_from_slice(&mic_hint(shared.track, TAG_UMW1)))
@@ -724,6 +898,8 @@ pub trait MicReceiver: Send + Sync + 'static {
         true
     }
     fn ensure_warm(&self) {}
+    /// Switch decoder/playout codec before audio flows (e.g. negotiated Android PCM fallback).
+    fn set_codec(&self, _codec: Codec) {}
     fn packet(&self, bytes: &[u8]);
     fn mute(&self, muted: bool);
     fn stop(&self);
@@ -743,6 +919,8 @@ pub struct MicSink {
     peer_ared: bool,
     stopped: bool,
     muted: bool,
+    viewer_locally_muted: bool,
+    last_viewer_mute_gen: u64,
     opted_in: bool,
     request_issued: bool,
     control_seq: u64,
@@ -771,6 +949,8 @@ impl MicSink {
             peer_ared: false,
             stopped: false,
             muted: false,
+            viewer_locally_muted: false,
+            last_viewer_mute_gen: 0,
             opted_in: true,
             request_issued: false,
             control_seq: 0,
@@ -852,6 +1032,45 @@ impl MicSink {
         true
     }
 
+    /// Handle an incoming viewer `MAGIC_UMPC` capability probe on `VO` requesting
+    /// uncompressed 48 kHz mono `Codec::PcmS16Le` uplink streaming.
+    /// Fails closed to `MicState::Unavailable` if either leg is closed or relayed;
+    /// preserves any pending `UMX1`/`UMP1` notice without echoing; switches the sink
+    /// and receiver to `Codec::PcmS16Le` only before any request/audio has flowed.
+    pub fn handle_umpc_on_vo(
+        &mut self,
+        tx_session: &impl TransportSession,
+        other_session: &impl TransportSession,
+    ) -> bool {
+        if tx_session.is_closed()
+            || other_session.is_closed()
+            || tx_session.network_path().is_relayed()
+            || other_session.network_path().is_relayed()
+        {
+            self.finish(MicState::Unavailable);
+            self.send_stop = false;
+            self.send_pause = false;
+            self.pause_until = None;
+            return false;
+        }
+        if self.has_pending_notice() {
+            return true;
+        }
+        if self.stopped {
+            return false;
+        }
+        if !self.request_issued && self.last.is_none() {
+            self.track.codec = Codec::PcmS16Le;
+            self.receiver.set_codec(Codec::PcmS16Le);
+            self.peer_umic = true;
+            let _ = tx_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_UMPC));
+        } else if self.track.codec == Codec::PcmS16Le {
+            self.peer_umic = true;
+            let _ = tx_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_UMPC));
+        }
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn mark_request_issued_for_test(&mut self) {
         self.request_issued = true;
@@ -870,14 +1089,21 @@ impl MicSink {
                 // Keep any unacknowledged send_pause armed until a superseding UMQ1
                 // actually transmits so re-enabling during cold warm-up and re-muting
                 // before UMQ1 goes out never drops the viewer's pause notice.
+                // Preserve `viewer_locally_muted` until fresh audio arrives so ongoing
+                // `UMM1` heartbeats with the same mute_gen remain valid after host
+                // pause/resume.
                 self.waiting_since = None;
                 self.last_hint = None;
                 self.status.set(if self.last.is_some() {
                     MicState::Receiving
+                } else if self.viewer_locally_muted {
+                    MicState::AwaitingViewer
                 } else {
                     MicState::Waiting
                 });
-                self.receiver.mute(false);
+                if !self.viewer_locally_muted {
+                    self.receiver.mute(false);
+                }
             }
         } else if self.opted_in || !self.muted {
             // Advance control_seq so any delayed pre-mute UMQ1, delayed pre-mute
@@ -1060,7 +1286,7 @@ impl MicSink {
             return self.try_send_notice(tx_session, now);
         }
         if self.opted_in {
-            if !self.muted {
+            if !self.muted && !self.viewer_locally_muted {
                 if !self.receiver.ready_for_stream() {
                     if self.has_pending_notice() {
                         let _ = self.try_send_notice(tx_session, now);
@@ -1078,10 +1304,12 @@ impl MicSink {
             }
             if self.last.is_none() {
                 let since = *self.waiting_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= APPROVAL_TIMEOUT
-                    || now.saturating_duration_since(self.last_hint.unwrap_or(since))
-                        >= RESPONSE_TIMEOUT
-                {
+                let approval_expired = !self.viewer_locally_muted
+                    && now.saturating_duration_since(since) >= APPROVAL_TIMEOUT;
+                let response_expired = now
+                    .saturating_duration_since(self.last_hint.unwrap_or(since))
+                    >= RESPONSE_TIMEOUT;
+                if approval_expired || response_expired {
                     self.cancel(MicState::TimedOut);
                     let _ = self.try_send_notice(tx_session, now);
                     return true;
@@ -1118,6 +1346,7 @@ impl MicSink {
     pub fn is_mic_datagram(&self, bytes: &[u8]) -> bool {
         bytes == mic_stop_message(self.track)
             || parse_mic_sequenced(self.track, TAG_UMP1, bytes).is_some()
+            || parse_mic_sequenced(self.track, TAG_UMM1, bytes).is_some()
             || bytes == mic_hint(self.track, TAG_UME1)
             || bytes == mic_hint(self.track, TAG_UMW1)
             || MicTrack::is_mic(bytes)
@@ -1146,6 +1375,33 @@ impl MicSink {
             if !self.stopped && self.opted_in && self.last.is_none() {
                 self.last_hint = Some(now);
                 self.status.set(MicState::AwaitingViewer);
+            }
+            return true;
+        }
+        if let Some(mute_gen) = parse_mic_sequenced(self.track, TAG_UMM1, bytes) {
+            if self
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) >= LEASE)
+            {
+                self.finish(MicState::Interrupted);
+                return true;
+            }
+            if !self.stopped && self.opted_in && self.request_issued && self.peer_umic {
+                if mute_gen > self.last_viewer_mute_gen {
+                    // Advance control_seq so any delayed pre-mute MIC1/MIC2 from the
+                    // previous epoch is rejected and can never undo viewer-local mute.
+                    self.last_viewer_mute_gen = mute_gen;
+                    self.control_seq = self.control_seq.saturating_add(1);
+                    self.last = None;
+                    self.highest_index = 0;
+                    self.last_hint = Some(now);
+                    self.waiting_since = None;
+                    self.viewer_locally_muted = true;
+                    self.receiver.mute(true);
+                    self.status.set(MicState::AwaitingViewer);
+                } else if mute_gen == self.last_viewer_mute_gen && self.viewer_locally_muted {
+                    self.last_hint = Some(now);
+                }
             }
             return true;
         }
@@ -1191,7 +1447,11 @@ impl MicSink {
             self.last = Some(progress);
             self.waiting_since = None;
             self.last_hint = None;
+            let was_viewer_muted = std::mem::replace(&mut self.viewer_locally_muted, false);
             if !self.muted {
+                if was_viewer_muted {
+                    self.receiver.mute(false);
+                }
                 if self.status.get() != MicState::Receiving {
                     self.status.set(MicState::Receiving);
                 }
@@ -2349,5 +2609,278 @@ mod tests {
             generation: epoch_generation(TRACK.generation, 2),
         };
         assert_eq!(epoch2_track.parse(&sent), Some((1, &[42][..])));
+    }
+
+    #[tokio::test]
+    async fn umpc_negotiates_pcm_fallback_from_default_opus_host_end_to_end() {
+        struct CodecRecordingReceiver {
+            codecs: Mutex<Vec<Codec>>,
+            packets: Mutex<Vec<Vec<u8>>>,
+        }
+        impl MicReceiver for CodecRecordingReceiver {
+            fn set_codec(&self, codec: Codec) {
+                self.codecs.lock().unwrap().push(codec);
+            }
+            fn packet(&self, bytes: &[u8]) {
+                self.packets.lock().unwrap().push(bytes.to_vec());
+            }
+            fn mute(&self, _muted: bool) {}
+            fn stop(&self) {}
+        }
+
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 211);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 212);
+        let binding = [0xABu8; 32];
+        let host_track = desktop_mic_track(&binding);
+        let viewer_track = desktop_mic_track_with_codec(&binding, Codec::PcmS16Le);
+        assert_eq!(host_track.codec, Codec::Opus);
+        assert_eq!(viewer_track.codec, Codec::PcmS16Le);
+        assert_eq!(host_track.generation, viewer_track.generation);
+
+        let rec = Arc::new(CodecRecordingReceiver {
+            codecs: Mutex::new(Vec::new()),
+            packets: Mutex::new(Vec::new()),
+        });
+        let mut host_sink = MicSink::new(host_track, rec.clone());
+        let (mic_source, mic_grant) = MicSource::grant(viewer_track);
+        let viewer_renew = mic_grant.reader_paired(Arc::new(|| true));
+        let viewer_drainer = mic_grant.drainer();
+
+        // Viewer announces MAGIC_UMPC on VO.
+        viewer_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_UMPC))
+            .unwrap();
+        let cap = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cap.as_ref(), crate::MAGIC_UMPC);
+
+        // Host switches track and receiver to PcmS16Le and echoes MAGIC_UMPC.
+        assert!(host_sink.handle_umpc_on_vo(&host_vo, &host_vi));
+        assert_eq!(host_sink.track().codec, Codec::PcmS16Le);
+        assert_eq!(*rec.codecs.lock().unwrap(), vec![Codec::PcmS16Le]);
+        let echo = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echo.as_ref(), crate::MAGIC_UMPC);
+        viewer_drainer.mark_vo_active();
+
+        // Host sends PCM UMQ1(0); viewer renews and streams PCM MIC1.
+        let t0 = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0));
+        let umq1 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(umq1.as_ref(), mic_sequenced(viewer_track, TAG_UMQ1, 0));
+        assert!(viewer_renew(&umq1));
+        assert!(mic_source.requested());
+
+        let pcm_payload = [0x12u8; plugged_in_media::audio::MIC_PCM_BYTES];
+        let pcm_mic1 = viewer_track.packet(0, &pcm_payload).unwrap();
+        assert!(mic_source.submit(pcm_mic1, Instant::now()));
+        viewer_drainer.drain_paired(&viewer_vo, &viewer_vi);
+        let wire_pcm = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(host_sink.receive_on_lane(&wire_pcm, t0, true));
+        assert_eq!(host_sink.state(), MicState::Receiving);
+        let got = rec.packets.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(viewer_track.parse(&got[0]), Some((0, &pcm_payload[..])));
+    }
+
+    #[tokio::test]
+    async fn umm1_survives_past_approval_timeout_and_still_times_out_if_heartbeats_stop() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 221);
+        let (host_vi, _viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 222);
+        let rec = Arc::new(RecordingReceiver::default());
+        let mut sink = MicSink::new(TRACK, rec);
+        sink.set_peer_umic(true);
+        let t0 = Instant::now();
+
+        assert!(sink.tick_paired(&host_vo, &host_vi, t0));
+        let _ = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let umm1 = mic_sequenced(TRACK, TAG_UMM1, 1);
+
+        // Live UMM1(1) heartbeats every 100 ms for 2 minutes (> 90 s APPROVAL_TIMEOUT) keep host alive.
+        let mut now = t0;
+        for _ in 0..1200 {
+            now += RENEW;
+            assert!(sink.receive_on_lane(&umm1, now, true));
+            assert!(sink.tick_paired(&host_vo, &host_vi, now));
+            assert_eq!(sink.state(), MicState::AwaitingViewer);
+        }
+
+        // If UMM1 heartbeats stop (viewer crash/network death), RESPONSE_TIMEOUT (8 s) fires.
+        now += RESPONSE_TIMEOUT;
+        assert!(sink.tick_paired(&host_vo, &host_vi, now));
+        assert_eq!(sink.state(), MicState::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn delayed_pre_mute_audio_cannot_undo_viewer_local_mute_umm1() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 223);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 224);
+        let rec = Arc::new(RecordingReceiver::default());
+        let mut host_sink = MicSink::new(TRACK, rec.clone());
+        host_sink.set_peer_umic(true);
+        let (mic_source, mic_grant) = MicSource::grant(TRACK);
+        let viewer_drainer = mic_grant.drainer();
+        viewer_drainer.mark_vo_active();
+
+        let t0 = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0));
+        let umq1_0 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(mic_grant.0.renew(&umq1_0, t0, true));
+
+        // Viewer emits idx 0 and idx 5 under epoch 0; host receives idx 0, idx 5 is delayed.
+        assert!(mic_source.submit(mic1(0), t0));
+        assert!(mic_source.submit(mic1(5), t0));
+        viewer_drainer.drain_paired(&viewer_vo, &viewer_vi);
+        let pkt0 = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let delayed_pre_mute_pkt5 =
+            tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(host_sink.receive_on_lane(&pkt0, t0, true));
+        assert_eq!(rec.packets.lock().unwrap().len(), 1);
+        assert_eq!(host_sink.state(), MicState::Receiving);
+
+        // Viewer locally mutes -> emits sequenced UMM1(1); host advances control_seq to 1.
+        let mute_gen = mic_source.set_locally_muted(true);
+        assert_eq!(mute_gen, 1);
+        viewer_drainer.drain_paired(&viewer_vo, &viewer_vi);
+        let umm1 = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(umm1.as_ref(), mic_sequenced(TRACK, TAG_UMM1, 1));
+        assert!(host_sink.receive_on_lane(&umm1, t0 + RENEW, true));
+        assert_eq!(host_sink.state(), MicState::AwaitingViewer);
+
+        // Delayed pre-mute idx 5 (unseen index, stamped with epoch 0) arrives AFTER UMM1(1) ->
+        // MUST be rejected and MUST NOT unmute the receiver or restore Receiving state.
+        assert!(host_sink.receive_on_lane(&delayed_pre_mute_pkt5, t0 + RENEW, true));
+        assert_eq!(rec.packets.lock().unwrap().len(), 1);
+        assert_eq!(host_sink.state(), MicState::AwaitingViewer);
+
+        // Host emits UMQ1(1) -> viewer adopts control_seq 1, then unmutes and streams idx 6.
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0 + RENEW * 2));
+        let umq1_1 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(umq1_1.as_ref(), mic_sequenced(TRACK, TAG_UMQ1, 1));
+        assert!(mic_grant.0.renew(&umq1_1, Instant::now(), true));
+        mic_source.set_locally_muted(false);
+        assert!(mic_source.submit(mic1(6), Instant::now()));
+        viewer_drainer.drain_paired(&viewer_vo, &viewer_vi);
+        let fresh_pkt6 = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(host_sink.receive_on_lane(&fresh_pkt6, t0 + RENEW * 2, true));
+        assert_eq!(rec.packets.lock().unwrap().len(), 2);
+        assert_eq!(host_sink.state(), MicState::Receiving);
+
+        // Delayed stale UMM1(1) arriving after viewer already resumed MUST NOT re-mute host.
+        assert!(host_sink.receive_on_lane(&umm1, t0 + RENEW * 3, true));
+        assert_eq!(host_sink.state(), MicState::Receiving);
+    }
+
+    #[tokio::test]
+    async fn viewer_local_mute_heartbeats_survive_host_pause_and_resume_past_response_timeout() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 225);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 226);
+        let rec = Arc::new(RecordingReceiver::default());
+        let mut host_sink = MicSink::new(TRACK, rec.clone());
+        host_sink.set_peer_umic(true);
+        let (mic_source, mic_grant) = MicSource::grant(TRACK);
+        let viewer_drainer = mic_grant.drainer();
+        viewer_drainer.mark_vo_active();
+
+        let mut now = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, now));
+        let umq1_0 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(mic_grant.0.renew(&umq1_0, now, true));
+
+        // 1. Viewer mutes locally -> host accepts UMM1(1).
+        assert_eq!(mic_source.set_locally_muted(true), 1);
+        viewer_drainer.drain_paired(&viewer_vo, &viewer_vi);
+        let umm1 = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(umm1.as_ref(), mic_sequenced(TRACK, TAG_UMM1, 1));
+        assert!(host_sink.receive_on_lane(&umm1, now, true));
+        assert_eq!(host_sink.state(), MicState::AwaitingViewer);
+
+        // 2. Host pauses (disables) and re-enables while viewer remains locally muted at gen 1.
+        now += RENEW;
+        host_sink.set_mic_enabled(false);
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, now));
+        let ump1 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(mic_grant.0.renew(&ump1, now, true));
+        viewer_drainer.drain_paired(&viewer_vo, &viewer_vi);
+        let ump1_ack = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(host_sink.receive_on_lane(&ump1_ack, now, true));
+
+        now += RENEW;
+        host_sink.set_mic_enabled(true);
+        assert_eq!(host_sink.state(), MicState::AwaitingViewer);
+
+        // 3. Viewer continues emitting UMM1(1) past RESPONSE_TIMEOUT (8 s -> test 12 s = 120 ticks).
+        for _ in 0..120 {
+            now += RENEW;
+            assert!(host_sink.tick_paired(&host_vo, &host_vi, now));
+            let umq1 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(mic_grant.0.renew(&umq1, Instant::now(), true));
+            viewer_drainer.drain_paired(&viewer_vo, &viewer_vi);
+            let hb = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hb.as_ref(), mic_sequenced(TRACK, TAG_UMM1, 1));
+            assert!(host_sink.receive_on_lane(&hb, now, true));
+            assert_eq!(host_sink.state(), MicState::AwaitingViewer);
+        }
+
+        // 4. Viewer unmutes -> fresh MIC1 arrives under the new host control_seq and resumes cleanly.
+        mic_source.set_locally_muted(false);
+        assert!(mic_source.submit(mic1(7), Instant::now()));
+        viewer_drainer.drain_paired(&viewer_vo, &viewer_vi);
+        let fresh = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(host_sink.receive_on_lane(&fresh, now + RENEW, true));
+        assert_eq!(host_sink.state(), MicState::Receiving);
+        assert_eq!(rec.packets.lock().unwrap().len(), 1);
     }
 }
