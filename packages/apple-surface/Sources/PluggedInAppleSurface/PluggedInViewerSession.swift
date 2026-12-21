@@ -59,9 +59,18 @@ final class PluggedInSessionCore: @unchecked Sendable {
     let renderer: PluggedInMetalRenderer?
     var onCursorUpdate: ((PluggedInCursorSnapshot) -> Void)?
 
+    private enum AudioSessionMode {
+        case inactive
+        case playback
+        case voiceChat
+    }
+
     private let condition = NSCondition()
     private let audioSessionLock = NSLock()
     private var audioSessionGeneration: UInt64?
+    private var audioSessionMode: AudioSessionMode = .inactive
+    private var audioSessionNeedsReconcile: Bool = false
+    private var micSessionEnabled: Bool = false
     private var preparedHandle: UnsafeMutableRawPointer?
     private var viewerHandle: UnsafeMutableRawPointer?
     private var sessionGeneration: UInt64 = 0
@@ -120,6 +129,26 @@ final class PluggedInSessionCore: @unchecked Sendable {
         let active = audioSessionGeneration != nil
         audioSessionLock.unlock()
         return active
+    }
+
+    func isAudioSessionModeVoiceChat() -> Bool {
+        audioSessionLock.lock()
+        let voice = audioSessionMode == .voiceChat
+        audioSessionLock.unlock()
+        return voice
+    }
+
+    func needsAudioSessionReconcile() -> Bool {
+        audioSessionLock.lock()
+        let needs = audioSessionNeedsReconcile
+        audioSessionLock.unlock()
+        return needs
+    }
+
+    func setAudioSessionNeedsReconcile(_ value: Bool) {
+        audioSessionLock.lock()
+        audioSessionNeedsReconcile = value
+        audioSessionLock.unlock()
     }
 
     init() {
@@ -278,6 +307,10 @@ final class PluggedInSessionCore: @unchecked Sendable {
         let postStopGeneration = sessionGeneration
         condition.unlock()
 
+        audioSessionLock.lock()
+        micSessionEnabled = false
+        audioSessionLock.unlock()
+
         if let oldHandle {
             plugged_in_ios_stop_viewer(oldHandle)
         }
@@ -285,25 +318,135 @@ final class PluggedInSessionCore: @unchecked Sendable {
         return (true, postStopGeneration, notice)
     }
 
-    func activateAudioSessionIfNeeded(forGeneration generation: UInt64) -> Result<Bool, Error> {
+    func activateAudioSessionIfNeeded(
+        forGeneration generation: UInt64,
+        voiceChat: Bool = false
+    ) -> Result<Bool, Error> {
         #if os(iOS)
         audioSessionLock.lock()
         defer { audioSessionLock.unlock() }
-        if audioSessionGeneration == generation {
+        let targetMode: AudioSessionMode = voiceChat ? .voiceChat : .playback
+        if audioSessionGeneration == generation
+            && audioSessionMode == targetMode
+            && !audioSessionNeedsReconcile {
             return .success(false)
         }
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            if voiceChat {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .voiceChat,
+                    options: [.defaultToSpeaker, .allowBluetoothHFP]
+                )
+            } else {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
             try session.setActive(true)
             audioSessionGeneration = generation
+            audioSessionMode = targetMode
+            audioSessionNeedsReconcile = false
             return .success(true)
         } catch {
+            audioSessionNeedsReconcile = true
             return .failure(error)
         }
         #else
         return .success(false)
         #endif
+    }
+
+    @discardableResult
+    func reconcileAudioSession(
+        forGeneration generation: UInt64?,
+        soundNeedsPlayback: Bool
+    ) -> String? {
+        #if os(iOS)
+        audioSessionLock.lock()
+        defer { audioSessionLock.unlock() }
+        let session = AVAudioSession.sharedInstance()
+        let wantVoiceChat = micSessionEnabled && generation != nil
+        let wantPlayback = !wantVoiceChat && soundNeedsPlayback && generation != nil
+
+        if wantVoiceChat, let generation {
+            if audioSessionGeneration == generation
+                && audioSessionMode == .voiceChat
+                && !audioSessionNeedsReconcile {
+                return nil
+            }
+            do {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .voiceChat,
+                    options: [.defaultToSpeaker, .allowBluetoothHFP]
+                )
+                try session.setActive(true)
+                audioSessionGeneration = generation
+                audioSessionMode = .voiceChat
+                audioSessionNeedsReconcile = false
+                return nil
+            } catch {
+                audioSessionNeedsReconcile = true
+                let message = "voice chat audio session failed: \(error.localizedDescription)"
+                NSLog("[PluggedInAppleSurface] %@", message)
+                return message
+            }
+        }
+
+        if wantPlayback, let generation {
+            if audioSessionGeneration == generation
+                && audioSessionMode == .playback
+                && !audioSessionNeedsReconcile {
+                return nil
+            }
+            do {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+                audioSessionGeneration = generation
+                audioSessionMode = .playback
+                audioSessionNeedsReconcile = false
+                return nil
+            } catch {
+                audioSessionNeedsReconcile = true
+                let message = "audio session switch failed: \(error.localizedDescription)"
+                NSLog("[PluggedInAppleSurface] %@", message)
+                return message
+            }
+        }
+
+        guard audioSessionGeneration != nil
+            || audioSessionMode != .inactive
+            || audioSessionNeedsReconcile else {
+            return nil
+        }
+        do {
+            try session.setActive(false, options: .notifyOthersOnDeactivation)
+            audioSessionGeneration = nil
+            audioSessionMode = .inactive
+            audioSessionNeedsReconcile = false
+            return nil
+        } catch {
+            audioSessionNeedsReconcile = true
+            let message = "audio session deactivation failed: \(error.localizedDescription)"
+            NSLog("[PluggedInAppleSurface] %@", message)
+            return message
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    func setMicSessionEnabled(_ enabled: Bool) {
+        audioSessionLock.lock()
+        micSessionEnabled = enabled
+        audioSessionLock.unlock()
+    }
+
+    func isMicSessionEnabled() -> Bool {
+        audioSessionLock.lock()
+        let enabled = micSessionEnabled
+        audioSessionLock.unlock()
+        return enabled
     }
 
     @discardableResult
@@ -318,8 +461,11 @@ final class PluggedInSessionCore: @unchecked Sendable {
         do {
             try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             audioSessionGeneration = nil
+            audioSessionMode = .inactive
+            audioSessionNeedsReconcile = false
             return nil
         } catch {
+            audioSessionNeedsReconcile = true
             let message = "audio session deactivation failed: \(error.localizedDescription)"
             NSLog("[PluggedInAppleSurface] %@", message)
             return message
@@ -488,6 +634,85 @@ final class PluggedInSessionCore: @unchecked Sendable {
             plugged_in_ios_cancel_sound_request(handle) != 0
         }, fallback: { false })
     }
+
+    func qualityPresetCode() -> Int32 {
+        withActiveHandle({ handle in
+            plugged_in_ios_get_quality_preset(handle)
+        }, fallback: { PluggedInQualityPreset.auto.rawValue })
+    }
+
+    func setQualityPreset(_ preset: PluggedInQualityPreset) -> Bool {
+        withActiveHandle({ handle in
+            plugged_in_ios_set_quality_preset(handle, preset.rawValue) != 0
+        }, fallback: { false })
+    }
+
+    func micStateCode() -> Int32 {
+        withActiveHandle({ handle in
+            plugged_in_ios_get_mic_state(handle)
+        }, fallback: { PluggedInMicState.unavailable.rawValue })
+    }
+
+    func setMicEnabled(_ enabled: Bool) -> Bool {
+        withActiveHandle({ handle in
+            plugged_in_ios_set_mic_enabled(handle, enabled ? 1 : 0) != 0
+        }, fallback: { false })
+    }
+
+    func cameraStateCode() -> Int32 {
+        withActiveHandle({ handle in
+            plugged_in_ios_get_camera_state(handle)
+        }, fallback: { PluggedInCameraState.unavailable.rawValue })
+    }
+
+    func cameraFacingCode() -> Int32 {
+        withActiveHandle({ handle in
+            plugged_in_ios_get_camera_facing(handle)
+        }, fallback: { PluggedInCameraFacing.front.rawValue })
+    }
+
+    func setCameraEnabled(_ enabled: Bool) -> Bool {
+        withActiveHandle({ handle in
+            plugged_in_ios_set_camera_enabled(handle, enabled ? 1 : 0) != 0
+        }, fallback: { false })
+    }
+
+    func flipCamera() -> Bool {
+        withActiveHandle({ handle in
+            plugged_in_ios_flip_camera(handle) != 0
+        }, fallback: { false })
+    }
+
+    func pushCameraNv12(
+        y: UnsafePointer<UInt8>,
+        yLen: Int,
+        uv: UnsafePointer<UInt8>,
+        uvLen: Int,
+        width: Int32,
+        height: Int32,
+        yStride: Int32,
+        uvStride: Int32,
+        facing: PluggedInCameraFacing,
+        rotationDeg: Int32,
+        captureTsUs: UInt64
+    ) -> Bool {
+        withActiveHandle({ handle in
+            plugged_in_ios_push_camera_nv12(
+                handle,
+                y,
+                UInt(max(0, yLen)),
+                uv,
+                UInt(max(0, uvLen)),
+                width,
+                height,
+                yStride,
+                uvStride,
+                facing.rawValue,
+                rotationDeg,
+                captureTsUs
+            ) != 0
+        }, fallback: { false })
+    }
 }
 
 /// High-level `@MainActor` viewer session controller for embedding a zero-copy VideoToolbox +
@@ -496,6 +721,10 @@ final class PluggedInSessionCore: @unchecked Sendable {
 public final class PluggedInViewerSession: ObservableObject {
     @Published public private(set) var stats = PluggedInViewerStats()
     @Published public private(set) var soundState: PluggedInSoundState = .unavailable
+    @Published public private(set) var qualityPreset: PluggedInQualityPreset = .auto
+    @Published public private(set) var micState: PluggedInMicState = .unavailable
+    @Published public private(set) var cameraState: PluggedInCameraState = .unavailable
+    @Published public private(set) var cameraFacing: PluggedInCameraFacing = .front
     @Published public private(set) var cursorSnapshot = PluggedInCursorSnapshot.hidden
     @Published public private(set) var isRunning = false
     /// 3-tier WAN HUD state (carrier tier, `Relayed · Low-Bandwidth` pill, stress counters).
@@ -665,6 +894,10 @@ public final class PluggedInViewerSession: ObservableObject {
             stats.notice = deactivationNotice
         }
         soundState = .unavailable
+        qualityPreset = .auto
+        micState = .unavailable
+        cameraState = .unavailable
+        cameraFacing = .front
         cursorSnapshot = .hidden
         metalView?.updateCursor(.hidden)
     }
@@ -693,6 +926,10 @@ public final class PluggedInViewerSession: ObservableObject {
             stats.notice = deactivationNotice
         }
         soundState = .unavailable
+        qualityPreset = .auto
+        micState = .unavailable
+        cameraState = .unavailable
+        cameraFacing = .front
         cursorSnapshot = .hidden
         metalView?.updateCursor(.hidden)
     }
@@ -700,6 +937,11 @@ public final class PluggedInViewerSession: ObservableObject {
     /// Send an ungated 3x redundant `ReleaseAll` burst to clear any held remote keys/buttons.
     public func releaseAllInputs() {
         core.releaseAllInputs()
+    }
+
+    /// Forward a USB HID Usage Page `0x07` key press or release directly to the active session.
+    public func sendKey(hidUsage: UInt16, pressed: Bool) {
+        core.sendKey(hidUsage: hidUsage, pressed: pressed)
     }
 
     /// Request an immediate recovery IDR keyframe from the remote host.
@@ -791,44 +1033,70 @@ public final class PluggedInViewerSession: ObservableObject {
         }
     }
 
+    /// Mic states that must release `.playAndRecord` / `.voiceChat` immediately.
+    private static func isInactiveMicState(_ state: PluggedInMicState) -> Bool {
+        switch state {
+        case .off, .muted, .unavailable, .captureFailed:
+            return true
+        case .awaitingHost, .live:
+            return false
+        }
+    }
+
     /// Mute or unmute viewer audio playback. On unmute, verifies session eligibility and
-    /// configures `AVAudioSession` for playback-only (`mixWithOthers`) so iOS never requests
-    /// microphone permission; activation failures prevent unmuting and return `false`.
+    /// configures `AVAudioSession` for playback-only (`mixWithOthers`) unless the uplink mic is
+    /// active (in which case `.playAndRecord` / `.voiceChat` is retained for hardware AEC).
     @discardableResult
     public func setAudioMuted(_ muted: Bool) -> Bool {
         if muted {
             let ok = core.setAudioMuted(true)
             soundState = PluggedInSoundState(code: core.soundStateCode())
-            let notice = core.deactivateAudioSessionIfNeeded()
-            audioSessionNotice = notice
-            if let notice {
-                stats.notice = notice
+            if !core.isMicSessionEnabled() {
+                let notice = core.reconcileAudioSession(
+                    forGeneration: core.activeSessionGeneration(),
+                    soundNeedsPlayback: false
+                )
+                audioSessionNotice = notice
+                if let notice {
+                    stats.notice = notice
+                }
             }
             return ok
         }
 
         guard let activeGeneration = core.activeSessionGeneration() else {
             soundState = .unavailable
-            let notice = core.deactivateAudioSessionIfNeeded()
-            audioSessionNotice = notice
-            if let notice {
-                stats.notice = notice
+            if !core.isMicSessionEnabled() {
+                let notice = core.reconcileAudioSession(
+                    forGeneration: nil,
+                    soundNeedsPlayback: false
+                )
+                audioSessionNotice = notice
+                if let notice {
+                    stats.notice = notice
+                }
             }
             return false
         }
         let current = PluggedInSoundState(code: core.soundStateCode())
         soundState = current
         if Self.isUnmuteBlockedSoundState(current) {
-            let notice = core.deactivateAudioSessionIfNeeded()
-            audioSessionNotice = notice
-            if let notice {
-                stats.notice = notice
+            if !core.isMicSessionEnabled() {
+                let notice = core.reconcileAudioSession(
+                    forGeneration: activeGeneration,
+                    soundNeedsPlayback: false
+                )
+                audioSessionNotice = notice
+                if let notice {
+                    stats.notice = notice
+                }
             }
             return false
         }
 
+        let voiceChat = core.isMicSessionEnabled()
         let activatedHere: Bool
-        switch core.activateAudioSessionIfNeeded(forGeneration: activeGeneration) {
+        switch core.activateAudioSessionIfNeeded(forGeneration: activeGeneration, voiceChat: voiceChat) {
         case .success(let didActivate):
             activatedHere = didActivate
             audioSessionNotice = nil
@@ -841,8 +1109,11 @@ public final class PluggedInViewerSession: ObservableObject {
 
         let ok = core.setAudioMuted(false)
         soundState = PluggedInSoundState(code: core.soundStateCode())
-        if !ok && (activatedHere || !Self.needsAudioSessionActive(soundState)) {
-            let notice = core.deactivateAudioSessionIfNeeded(forGeneration: activeGeneration)
+        if !ok && !voiceChat && (activatedHere || !Self.needsAudioSessionActive(soundState)) {
+            let notice = core.reconcileAudioSession(
+                forGeneration: activeGeneration,
+                soundNeedsPlayback: false
+            )
             audioSessionNotice = notice
             if let notice {
                 stats.notice = notice
@@ -851,17 +1122,139 @@ public final class PluggedInViewerSession: ObservableObject {
         return ok
     }
 
-    /// Cancel a pending viewer sound request and deactivate `AVAudioSession` if activated by us.
+    /// Cancel a pending viewer sound request and deactivate `AVAudioSession` if neither sound nor
+    /// uplink mic remains active.
     @discardableResult
     public func cancelSoundRequest() -> Bool {
         let ok = core.cancelSoundRequest()
         soundState = PluggedInSoundState(code: core.soundStateCode())
-        let notice = core.deactivateAudioSessionIfNeeded()
-        audioSessionNotice = notice
-        if let notice {
-            stats.notice = notice
+        if !core.isMicSessionEnabled() {
+            let notice = core.reconcileAudioSession(
+                forGeneration: core.activeSessionGeneration(),
+                soundNeedsPlayback: false
+            )
+            audioSessionNotice = notice
+            if let notice {
+                stats.notice = notice
+            }
         }
         return ok
+    }
+
+    /// Update the live quality preset (`auto`, `crispText`, `lowLatencyMotion`).
+    @discardableResult
+    public func setQualityPreset(_ preset: PluggedInQualityPreset) -> Bool {
+        let ok = core.setQualityPreset(preset)
+        qualityPreset = PluggedInQualityPreset(code: core.qualityPresetCode())
+        return ok
+    }
+
+    /// Enable or disable local viewer microphone uplink.
+    /// Enabling switches `AVAudioSession` to `.playAndRecord` / `.voiceChat` for hardware AEC;
+    /// disabling restores `.playback` while downlink sound is active or deactivates cleanly.
+    @discardableResult
+    public func setMicEnabled(_ enabled: Bool) -> Bool {
+        if !enabled {
+            let ok = core.setMicEnabled(false)
+            core.setMicSessionEnabled(false)
+            micState = PluggedInMicState(code: core.micStateCode())
+            let notice = core.reconcileAudioSession(
+                forGeneration: core.activeSessionGeneration(),
+                soundNeedsPlayback: Self.needsAudioSessionActive(soundState)
+            )
+            audioSessionNotice = notice
+            if let notice {
+                stats.notice = notice
+            }
+            return ok
+        }
+
+        guard let activeGeneration = core.activeSessionGeneration() else {
+            micState = .unavailable
+            core.setMicSessionEnabled(false)
+            audioSessionNotice = core.reconcileAudioSession(
+                forGeneration: nil,
+                soundNeedsPlayback: false
+            )
+            return false
+        }
+        switch core.activateAudioSessionIfNeeded(forGeneration: activeGeneration, voiceChat: true) {
+        case .success:
+            audioSessionNotice = nil
+        case .failure(let error):
+            let message = "voice chat audio session failed: \(error.localizedDescription)"
+            audioSessionNotice = message
+            stats.notice = message
+            return false
+        }
+        let ok = core.setMicEnabled(true)
+        core.setMicSessionEnabled(ok)
+        micState = PluggedInMicState(code: core.micStateCode())
+        if !ok {
+            let notice = core.reconcileAudioSession(
+                forGeneration: activeGeneration,
+                soundNeedsPlayback: Self.needsAudioSessionActive(soundState)
+            )
+            audioSessionNotice = notice
+            if let notice {
+                stats.notice = notice
+            }
+        }
+        return ok
+    }
+
+    /// Current process-monotonic timestamp in microseconds (matches `pushCameraNv12` clock domain).
+    public static func monotonicUs() -> UInt64 {
+        plugged_in_ios_monotonic_us()
+    }
+
+    /// Enable or disable local viewer camera uplink.
+    @discardableResult
+    public func setCameraEnabled(_ enabled: Bool) -> Bool {
+        let ok = core.setCameraEnabled(enabled)
+        cameraState = PluggedInCameraState(code: core.cameraStateCode())
+        cameraFacing = PluggedInCameraFacing(code: core.cameraFacingCode())
+        return ok
+    }
+
+    /// Flip local uplink camera lens facing (`front <-> back`) and drop any active encoder.
+    @discardableResult
+    public func flipCamera() -> Bool {
+        let ok = core.flipCamera()
+        cameraFacing = PluggedInCameraFacing(code: core.cameraFacingCode())
+        cameraState = PluggedInCameraState(code: core.cameraStateCode())
+        return ok
+    }
+
+    /// Submit one bi-planar NV12 camera frame for hardware H.264 uplink encoding.
+    /// Callers MUST pass a non-zero monotonic `captureTsUs` from `PluggedInViewerSession.monotonicUs()`.
+    @discardableResult
+    public func pushCameraNv12(
+        y: UnsafePointer<UInt8>,
+        yLen: Int,
+        uv: UnsafePointer<UInt8>,
+        uvLen: Int,
+        width: Int32,
+        height: Int32,
+        yStride: Int32,
+        uvStride: Int32,
+        facing: PluggedInCameraFacing,
+        rotationDeg: Int32,
+        captureTsUs: UInt64
+    ) -> Bool {
+        core.pushCameraNv12(
+            y: y,
+            yLen: yLen,
+            uv: uv,
+            uvLen: uvLen,
+            width: width,
+            height: height,
+            yStride: yStride,
+            uvStride: uvStride,
+            facing: facing,
+            rotationDeg: rotationDeg,
+            captureTsUs: captureTsUs
+        )
     }
 
     /// Return the latest raw `ProbeStatsSnapshot` JSON string directly from the native layer.
@@ -902,8 +1295,25 @@ public final class PluggedInViewerSession: ObservableObject {
         }
         stats = decoded
         soundState = decoded.typedSoundState
-        if !Self.needsAudioSessionActive(soundState), core.isAudioSessionActive() {
-            audioSessionNotice = core.deactivateAudioSessionIfNeeded()
+        qualityPreset = decoded.typedQualityPreset
+        micState = decoded.typedMicState
+        cameraState = decoded.typedCameraState
+        cameraFacing = decoded.typedCameraFacing
+        if core.isMicSessionEnabled(), Self.isInactiveMicState(micState) {
+            core.setMicSessionEnabled(false)
+            core.setAudioSessionNeedsReconcile(true)
+        }
+        let soundNeedsPlayback = Self.needsAudioSessionActive(soundState)
+        if core.needsAudioSessionReconcile()
+            || (core.isAudioSessionModeVoiceChat() && !core.isMicSessionEnabled())
+            || ((soundNeedsPlayback || core.isMicSessionEnabled()) && !core.isAudioSessionActive())
+            || (!soundNeedsPlayback
+                && !core.isMicSessionEnabled()
+                && core.isAudioSessionActive()) {
+            audioSessionNotice = core.reconcileAudioSession(
+                forGeneration: core.activeSessionGeneration(),
+                soundNeedsPlayback: soundNeedsPlayback
+            )
         }
         if let notice = audioSessionNotice {
             stats.notice = notice

@@ -127,12 +127,42 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
     public var soundState: String = "unavailable"
     /// Stable viewer audio state numeric code (`PluggedInSoundState.rawValue`).
     public var soundStateCode: UInt8 = 7
+    /// Stable lowercase quality preset slug.
+    public var qualityPreset: String = "auto"
+    /// Stable quality preset numeric code (`PluggedInQualityPreset.rawValue`).
+    public var qualityPresetCode: UInt8 = 0
+    /// Stable lowercase uplink microphone state slug.
+    public var micState: String = "unavailable"
+    /// Stable uplink microphone state numeric code (`PluggedInMicState.rawValue`).
+    public var micStateCode: UInt8 = 4
+    /// Stable lowercase uplink camera state slug.
+    public var cameraState: String = "unavailable"
+    /// Stable uplink camera state numeric code (`PluggedInCameraState.rawValue`).
+    public var cameraStateCode: UInt8 = 4
+    /// Current uplink camera lens facing (`PluggedInCameraFacing.rawValue`).
+    public var cameraFacing: UInt8 = 0
 
     /// Typed carrier tier.
     public var carrierTier: PluggedInCarrierTier { PluggedInCarrierTier(code: carrierTierCode) }
     /// Typed viewer audio state.
     public var typedSoundState: PluggedInSoundState {
         PluggedInSoundState(code: Int32(soundStateCode))
+    }
+    /// Typed viewer quality preset.
+    public var typedQualityPreset: PluggedInQualityPreset {
+        PluggedInQualityPreset(code: Int32(qualityPresetCode))
+    }
+    /// Typed uplink microphone state.
+    public var typedMicState: PluggedInMicState {
+        PluggedInMicState(code: Int32(micStateCode))
+    }
+    /// Typed uplink camera state.
+    public var typedCameraState: PluggedInCameraState {
+        PluggedInCameraState(code: Int32(cameraStateCode))
+    }
+    /// Typed uplink camera lens facing.
+    public var typedCameraFacing: PluggedInCameraFacing {
+        PluggedInCameraFacing(code: Int32(cameraFacing))
     }
 
     public init() {}
@@ -162,6 +192,13 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
         case relayedPill = "relayed_pill"
         case soundState = "sound_state"
         case soundStateCode = "sound_state_code"
+        case qualityPreset = "quality_preset"
+        case qualityPresetCode = "quality_preset_code"
+        case micState = "mic_state"
+        case micStateCode = "mic_state_code"
+        case cameraState = "camera_state"
+        case cameraStateCode = "camera_state_code"
+        case cameraFacing = "camera_facing"
     }
 
     public init(from decoder: Decoder) throws {
@@ -190,6 +227,70 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
         relayedPill = try c.decodeIfPresent(String.self, forKey: .relayedPill)
         soundState = try c.decodeIfPresent(String.self, forKey: .soundState) ?? "unavailable"
         soundStateCode = try c.decodeIfPresent(UInt8.self, forKey: .soundStateCode) ?? 7
+        qualityPreset = try c.decodeIfPresent(String.self, forKey: .qualityPreset) ?? "auto"
+        qualityPresetCode = try c.decodeIfPresent(UInt8.self, forKey: .qualityPresetCode) ?? 0
+        micState = try c.decodeIfPresent(String.self, forKey: .micState) ?? "unavailable"
+        micStateCode = try c.decodeIfPresent(UInt8.self, forKey: .micStateCode) ?? 4
+        cameraState = try c.decodeIfPresent(String.self, forKey: .cameraState) ?? "unavailable"
+        cameraStateCode = try c.decodeIfPresent(UInt8.self, forKey: .cameraStateCode) ?? 4
+        cameraFacing = try c.decodeIfPresent(UInt8.self, forKey: .cameraFacing) ?? 0
+    }
+}
+
+/// Live quality preset requested by the viewer (`PLUGGED_IN_QUALITY_PRESET_*`).
+public enum PluggedInQualityPreset: Int32, Equatable, Sendable, CaseIterable {
+    case auto = 0
+    case crispText = 1
+    case lowLatencyMotion = 2
+
+    public init(code: Int32) {
+        self = PluggedInQualityPreset(rawValue: code) ?? .auto
+    }
+
+    public var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .crispText: return "Crisp Text"
+        case .lowLatencyMotion: return "Low-Latency Motion"
+        }
+    }
+}
+
+/// Mobile uplink microphone state (`PLUGGED_IN_MIC_STATE_*`).
+public enum PluggedInMicState: Int32, Equatable, Sendable {
+    case off = 0
+    case awaitingHost = 1
+    case live = 2
+    case muted = 3
+    case unavailable = 4
+    case captureFailed = 5
+
+    public init(code: Int32) {
+        self = PluggedInMicState(rawValue: code) ?? .unavailable
+    }
+}
+
+/// Mobile uplink camera state (`PLUGGED_IN_CAMERA_STATE_*`).
+public enum PluggedInCameraState: Int32, Equatable, Sendable {
+    case off = 0
+    case awaitingHost = 1
+    case live = 2
+    case muted = 3
+    case unavailable = 4
+    case captureFailed = 5
+
+    public init(code: Int32) {
+        self = PluggedInCameraState(rawValue: code) ?? .unavailable
+    }
+}
+
+/// Mobile uplink camera lens facing (`PLUGGED_IN_CAMERA_FACING_*`).
+public enum PluggedInCameraFacing: Int32, Equatable, Sendable {
+    case front = 0
+    case back = 1
+
+    public init(code: Int32) {
+        self = PluggedInCameraFacing(rawValue: code) ?? .front
     }
 }
 

@@ -5,7 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1575,6 +1575,7 @@ pub struct PinnedViewerHandle {
     camera_revoke: Option<crate::camera::uplink::CameraDrainer>,
     sound: Option<crate::audio::SoundIndicator>,
     audio_telemetry: Option<crate::audio::AudioTelemetryHandle>,
+    quality_preset: Arc<AtomicU8>,
     relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
     pifs_capabilities: Arc<std::sync::Mutex<Option<plugged_in_protocol::PifsCapabilities>>>,
     incoming_pifs_config: Arc<std::sync::Mutex<Option<IncomingPifsSlot>>>,
@@ -1638,7 +1639,15 @@ impl PinnedViewerHandle {
     /// Update the host's live quality preset (`Auto` / `CrispText` / `LowLatencyMotion`) over
     /// the control plane without requesting an IDR or bypassing ABR congestion cuts.
     pub fn set_quality_preset(&self, preset: plugged_in_protocol::QualityPreset) {
+        self.quality_preset.store(preset as u8, Ordering::Release);
         let _ = self.tx.send(PinnedViewerCommand::SetQualityPreset(preset));
+    }
+
+    /// Return the viewer's current quality preset (`Auto` until updated via
+    /// [`Self::set_quality_preset`]).
+    #[must_use]
+    pub fn quality_preset(&self) -> plugged_in_protocol::QualityPreset {
+        plugged_in_protocol::QualityPreset::from_u8(self.quality_preset.load(Ordering::Acquire))
     }
 
     /// Send an authorized `STRS` stress directive to the host on `VO` (applied host-side only
@@ -2058,6 +2067,9 @@ fn spawn_viewer(
     let audio_telemetry = audio
         .as_ref()
         .map(crate::audio::AudioPlayback::telemetry_handle);
+    let quality_preset = Arc::new(AtomicU8::new(
+        plugged_in_protocol::QualityPreset::Auto as u8,
+    ));
     let mic_revoke = mic.as_ref().map(crate::audio::MicGrant::drainer);
     let guard_mic_revoke = mic_revoke.clone();
     let camera_revoke = camera.as_ref().map(crate::camera::CameraGrant::drainer);
@@ -2156,6 +2168,7 @@ fn spawn_viewer(
         camera_revoke,
         sound,
         audio_telemetry,
+        quality_preset,
         relay_clamp,
         pifs_capabilities,
         incoming_pifs_config,
@@ -7941,5 +7954,73 @@ mod tests {
         assert!(!tracker.on_ack(2, QualityPreset::CrispText));
         assert!(tracker.on_ack(2, QualityPreset::LowLatencyMotion));
         assert_eq!(tracker.pending_send(), None);
+    }
+
+    #[test]
+    fn quality_preset_handle_defaults_to_auto_and_updates_atomically() {
+        use plugged_in_protocol::QualityPreset;
+
+        struct StubHost;
+        impl ScreenShareHost for StubHost {
+            fn on_video_frame(
+                &self,
+                _frame: &plugged_in_media::VideoFrame,
+                _is_warmup: bool,
+            ) -> crate::config::FramePresentation {
+                crate::config::FramePresentation::default()
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let guard_tx = tx.clone();
+        let telemetry = Arc::new(TelemetryHub::in_memory());
+        let direct_input = Arc::new(DirectInputState::new(&telemetry));
+        let active_presentation = Arc::new(AtomicBool::new(true));
+        let handle = PinnedViewerHandle {
+            tx,
+            allow_input: false,
+            direct_input: Arc::clone(&direct_input),
+            mic_revoke: None,
+            camera_revoke: None,
+            sound: None,
+            audio_telemetry: None,
+            quality_preset: Arc::new(AtomicU8::new(QualityPreset::Auto as u8)),
+            relay_clamp: Arc::new(crate::relay_clamp::RelayClampGovernor::default()),
+            pifs_capabilities: Arc::new(std::sync::Mutex::new(None)),
+            incoming_pifs_config: Arc::new(std::sync::Mutex::new(None)),
+            incoming_pifs_manager: Arc::new(std::sync::Mutex::new(None)),
+            active_lazy_mounts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            inflight_transfers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            _shutdown_guard: Arc::new(PinnedViewerShutdownGuard {
+                tx: guard_tx,
+                allow_input: false,
+                direct_input,
+                mic_revoke: None,
+                camera_revoke: None,
+                active_presentation,
+                host: std::sync::Weak::<StubHost>::new(),
+                spawned_at: Instant::now(),
+                join: std::sync::Mutex::new(None),
+            }),
+        };
+
+        assert_eq!(handle.quality_preset(), QualityPreset::Auto);
+        handle.set_quality_preset(QualityPreset::CrispText);
+        assert_eq!(handle.quality_preset(), QualityPreset::CrispText);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PinnedViewerCommand::SetQualityPreset(
+                QualityPreset::CrispText
+            ))
+        ));
+
+        handle.set_quality_preset(QualityPreset::LowLatencyMotion);
+        assert_eq!(handle.quality_preset(), QualityPreset::LowLatencyMotion);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PinnedViewerCommand::SetQualityPreset(
+                QualityPreset::LowLatencyMotion
+            ))
+        ));
     }
 }

@@ -2,6 +2,7 @@ package dev.pluggedin.surface;
 
 import android.util.Log;
 import android.view.Surface;
+import java.nio.ByteBuffer;
 
 /**
  * High-level Android viewer session controller binding {@link PluggedInNativeBridge} to a
@@ -374,6 +375,99 @@ public final class PluggedInViewerSession implements AutoCloseable {
     /** Cancel a pending viewer sound request. Returns {@code true} if forwarded. */
     public boolean cancelSoundRequest() {
         return withActiveHandle(PluggedInNativeBridge::cancelSoundRequest, false);
+    }
+
+    /** Current viewer quality preset code ({@code PluggedInNativeBridge.QUALITY_PRESET_*}). */
+    public int getQualityPreset() {
+        return withActiveHandle(
+                PluggedInNativeBridge::getQualityPreset,
+                PluggedInNativeBridge.QUALITY_PRESET_AUTO);
+    }
+
+    /** Set live quality preset ({@code PluggedInNativeBridge.QUALITY_PRESET_*}). */
+    public boolean setQualityPreset(int preset) {
+        return withActiveHandle(h -> PluggedInNativeBridge.setQualityPreset(h, preset), false);
+    }
+
+    /** Current uplink microphone state code ({@code PluggedInNativeBridge.MIC_STATE_*}). */
+    public int getMicState() {
+        return withActiveHandle(
+                PluggedInNativeBridge::getMicState,
+                PluggedInNativeBridge.MIC_STATE_UNAVAILABLE);
+    }
+
+    /** Enable or disable local viewer microphone uplink. */
+    public boolean setMicEnabled(boolean enabled) {
+        return withActiveHandle(h -> PluggedInNativeBridge.setMicEnabled(h, enabled), false);
+    }
+
+    /** Current uplink camera state code ({@code PluggedInNativeBridge.CAMERA_STATE_*}). */
+    public int getCameraState() {
+        return withActiveHandle(
+                PluggedInNativeBridge::getCameraState,
+                PluggedInNativeBridge.CAMERA_STATE_UNAVAILABLE);
+    }
+
+    /** Current uplink camera lens facing code ({@code PluggedInNativeBridge.CAMERA_FACING_*}). */
+    public int getCameraFacing() {
+        return withActiveHandle(
+                PluggedInNativeBridge::getCameraFacing,
+                PluggedInNativeBridge.CAMERA_FACING_FRONT);
+    }
+
+    /** Enable or disable local viewer camera uplink. */
+    public boolean setCameraEnabled(boolean enabled) {
+        return withActiveHandle(h -> PluggedInNativeBridge.setCameraEnabled(h, enabled), false);
+    }
+
+    /** Flip local uplink camera lens facing ({@code Front <-> Back}) and drop active encoder. */
+    public boolean flipCamera() {
+        return withActiveHandle(PluggedInNativeBridge::flipCamera, false);
+    }
+
+    /** Current process-monotonic timestamp in microseconds (matches camera {@code captureTsUs}). */
+    public static long monotonicUs() {
+        return PluggedInNativeBridge.monotonicUs();
+    }
+
+    /** Submit one NV12 camera frame backed by Java {@code byte[]} planes. */
+    public boolean pushCameraNv12(
+            byte[] y,
+            byte[] uv,
+            int width,
+            int height,
+            int yStride,
+            int uvStride,
+            int facing,
+            int rotationDeg,
+            long captureTsUs) {
+        if (y == null || uv == null) {
+            return false;
+        }
+        return withActiveHandle(
+                h -> PluggedInNativeBridge.pushCameraNv12(
+                        h, y, uv, width, height, yStride, uvStride, facing, rotationDeg, captureTsUs),
+                false);
+    }
+
+    /** Submit one NV12 camera frame backed by direct {@link ByteBuffer} planes. */
+    public boolean pushCameraNv12Direct(
+            ByteBuffer y,
+            ByteBuffer uv,
+            int width,
+            int height,
+            int yStride,
+            int uvStride,
+            int facing,
+            int rotationDeg,
+            long captureTsUs) {
+        if (y == null || uv == null) {
+            return false;
+        }
+        return withActiveHandle(
+                h -> PluggedInNativeBridge.pushCameraNv12Direct(
+                        h, y, uv, width, height, yStride, uvStride, facing, rotationDeg, captureTsUs),
+                false);
     }
 
     public void dumpFlightRecorder(String path, String reason) {

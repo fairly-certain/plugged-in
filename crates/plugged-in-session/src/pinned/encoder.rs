@@ -16,11 +16,11 @@ use plugged_in_media::abr::AdaptiveFps;
 use plugged_in_media::decoder::CodecHealBudget;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use plugged_in_media::{
-    ColorMatrix, IdleDecision, IdleDetector, MediaError, PixelFormat, RefineAction,
-    RefineEligibilityInput, StaticRefinePolicy, StaticRefiner, VideoModeRequest,
-    clamp_negotiated_video_mode, is_refine_eligible, now_monotonic_us,
+    ColorMatrix, IdleDecision, IdleDetector, MediaError, RefineAction, RefineEligibilityInput,
+    StaticRefinePolicy, StaticRefiner, VideoModeRequest, clamp_negotiated_video_mode,
+    is_refine_eligible, now_monotonic_us,
 };
-use plugged_in_media::{EncodedFrame, ReceiverVideoCapability};
+use plugged_in_media::{EncodedFrame, PixelFormat, ReceiverVideoCapability};
 use plugged_in_transport::BulkPressureFeed;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

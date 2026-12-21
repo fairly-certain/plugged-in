@@ -13,22 +13,29 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use plugged_in_core::{
     TouchGestureEngine, TouchMode, TouchPhase, TouchPoint, empty_gesture_event_buf,
 };
-use plugged_in_media::android::{ANativeWindow, AndroidSurfaceDecoderFactory, SendNativeWindow};
+use plugged_in_media::android::{
+    ANativeWindow, AndroidAvcEncoder, AndroidSurfaceDecoderFactory, SendNativeWindow,
+};
+use plugged_in_media::camera::CameraEncodeConfig;
 use plugged_in_media::{DecoderFactory, ReceiverVideoCapability, VideoFrame, now_monotonic_us};
 use plugged_in_protocol::{ScreenDialDirection, ViewerSessionGrant};
+use plugged_in_session::camera::AndroidAvcCameraEncoder;
 use plugged_in_session::{
     CursorUpdate, FramePresentation, PeerDirectory, PinnedViewerConfig, PinnedViewerTransport,
     ScreenShareHandle, ScreenShareHost, SessionConfig, SessionLinkStatus, SessionStats,
-    SessionTransportKind, StaticPeerDirectory, TelemetryHub, audio,
-    spawn_pinned_viewer_audio_unavailable, spawn_pinned_viewer_with_audio,
+    SessionTransportKind, StaticPeerDirectory, TelemetryHub, audio, camera,
+    spawn_pinned_viewer_with_camera,
 };
 
 use crate::{
-    CursorSnapshot, MobileSessionMetaContext, PinnedReadyPayload, ProbeStatsSnapshot,
-    SOUND_STATE_UNAVAILABLE, TOUCH_ACTION_POINTER_DOWN, TOUCH_ACTION_POINTER_UP,
-    TOUCH_MODE_TRACKPAD, ViewerSessionBackend, android_keycode_to_hid, link_status_str,
-    make_key_event, make_mouse_button_event, make_pointer_move_event, make_scroll_continuous_event,
-    sound_state_code, sound_state_str,
+    CAMERA_FACING_FRONT, CAMERA_STATE_UNAVAILABLE, CursorSnapshot, MIC_STATE_UNAVAILABLE,
+    MobileCameraRuntime, MobileSessionMetaContext, PinnedReadyPayload, ProbeStatsSnapshot,
+    QUALITY_PRESET_AUTO, SOUND_STATE_OUTPUT_FAILED, SOUND_STATE_UNAVAILABLE,
+    TOUCH_ACTION_POINTER_DOWN, TOUCH_ACTION_POINTER_UP, TOUCH_MODE_TRACKPAD, ViewerSessionBackend,
+    android_keycode_to_hid, camera_state_str, derive_mic_state, link_status_str, make_key_event,
+    make_mouse_button_event, make_pointer_move_event, make_scroll_continuous_event, mic_state_str,
+    quality_preset_code, quality_preset_from_code, quality_preset_str, sound_state_code,
+    sound_state_str, validate_camera_nv12_ffi,
 };
 
 /// C `JNIEnv` (`const struct JNINativeInterface*` from `<jni.h>`).
@@ -37,6 +44,7 @@ pub type JNIEnv = *const *const c_void;
 pub type JObject = *mut c_void;
 pub type JClass = JObject;
 pub type JString = JObject;
+pub type JByteArray = JObject;
 pub type JInt = i32;
 pub type JLong = i64;
 pub type JFloat = f32;
@@ -96,10 +104,20 @@ fn vsync_registry() -> &'static Mutex<HashMap<JLong, Arc<VsyncNotify>>> {
 const JNI_IDX_NEW_STRING_UTF: usize = 167;
 const JNI_IDX_GET_STRING_UTF_CHARS: usize = 169;
 const JNI_IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
+const JNI_IDX_GET_ARRAY_LENGTH: usize = 171;
+const JNI_IDX_GET_BYTE_ARRAY_REGION: usize = 200;
+const JNI_IDX_EXCEPTION_CHECK: usize = 228;
+const JNI_IDX_GET_DIRECT_BUFFER_ADDRESS: usize = 230;
+const JNI_IDX_GET_DIRECT_BUFFER_CAPACITY: usize = 231;
 
 type NewStringUtfFn = unsafe extern "C" fn(*mut JNIEnv, *const c_char) -> JString;
 type GetStringUtfCharsFn = unsafe extern "C" fn(*mut JNIEnv, JString, *mut u8) -> *const c_char;
 type ReleaseStringUtfCharsFn = unsafe extern "C" fn(*mut JNIEnv, JString, *const c_char);
+type GetArrayLengthFn = unsafe extern "C" fn(*mut JNIEnv, JObject) -> JInt;
+type GetByteArrayRegionFn = unsafe extern "C" fn(*mut JNIEnv, JByteArray, JInt, JInt, *mut i8);
+type ExceptionCheckFn = unsafe extern "C" fn(*mut JNIEnv) -> JBoolean;
+type GetDirectBufferAddressFn = unsafe extern "C" fn(*mut JNIEnv, JObject) -> *mut c_void;
+type GetDirectBufferCapacityFn = unsafe extern "C" fn(*mut JNIEnv, JObject) -> JLong;
 
 const ANDROID_LOG_INFO: c_int = 4;
 const ANDROID_LOG_WARN: c_int = 5;
@@ -190,6 +208,126 @@ unsafe fn rust_str_to_jstring(env: *mut JNIEnv, text: &str) -> JString {
     };
     // SAFETY: `cstr` is a valid NUL-terminated C string and `env` is a valid `JNIEnv*`.
     unsafe { new_str_fn(env, cstr.as_ptr()) }
+}
+
+/// Return the element count of a Java array (`jbyteArray`), or `None` on null/invalid input.
+///
+/// # Safety
+/// `env` must be a valid non-null `JNIEnv*` and `arr` must be null or a valid array reference.
+unsafe fn jarray_length(env: *mut JNIEnv, arr: JObject) -> Option<usize> {
+    if env.is_null() || arr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `env` is a valid non-null `JNIEnv*`.
+    let vtable = unsafe { *env };
+    if vtable.is_null() {
+        return None;
+    }
+    // SAFETY: Index 171 is `GetArrayLength` verified against NDK 27.0 `<jni.h>`.
+    let len_fn: GetArrayLengthFn = unsafe {
+        std::mem::transmute::<*const c_void, GetArrayLengthFn>(
+            *vtable.add(JNI_IDX_GET_ARRAY_LENGTH),
+        )
+    };
+    // SAFETY: `arr` is a valid non-null `jarray` reference in `env`.
+    let len = unsafe { len_fn(env, arr) };
+    usize::try_from(len).ok()
+}
+
+/// Return `true` if a JNI exception is currently pending on `env`.
+///
+/// # Safety
+/// `env` must be a valid non-null `JNIEnv*` for the current JVM thread.
+unsafe fn jni_exception_check(env: *mut JNIEnv) -> bool {
+    if env.is_null() {
+        return true;
+    }
+    // SAFETY: Caller guarantees `env` is a valid non-null `JNIEnv*`.
+    let vtable = unsafe { *env };
+    if vtable.is_null() {
+        return true;
+    }
+    // SAFETY: Index 228 is `ExceptionCheck` verified against NDK 27.0 `<jni.h>`.
+    let exc_fn: ExceptionCheckFn = unsafe {
+        std::mem::transmute::<*const c_void, ExceptionCheckFn>(*vtable.add(JNI_IDX_EXCEPTION_CHECK))
+    };
+    // SAFETY: `env` is a valid non-null `JNIEnv*` for the current JVM thread.
+    unsafe { exc_fn(env) != 0 }
+}
+
+/// Copy `count` bytes from Java `byte[]` into `dst` using `GetByteArrayRegion`.
+///
+/// Returns `false` if inputs are invalid or if the JVM reports a pending exception via
+/// `ExceptionCheck` immediately after the copy.
+///
+/// # Safety
+/// `env` must be a valid non-null `JNIEnv*`, `arr` must be a valid `jbyteArray` with at least
+/// `count` bytes, and `count` must fit in `i32`.
+unsafe fn copy_jbyte_array_prefix(
+    env: *mut JNIEnv,
+    arr: JByteArray,
+    count: usize,
+    dst: &mut Vec<u8>,
+) -> bool {
+    let Ok(count_i32) = i32::try_from(count) else {
+        return false;
+    };
+    if env.is_null() || arr.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees `env` is a valid non-null `JNIEnv*`.
+    let vtable = unsafe { *env };
+    if vtable.is_null() {
+        return false;
+    }
+    // SAFETY: Index 200 is `GetByteArrayRegion` verified against NDK 27.0 `<jni.h>`.
+    let region_fn: GetByteArrayRegionFn = unsafe {
+        std::mem::transmute::<*const c_void, GetByteArrayRegionFn>(
+            *vtable.add(JNI_IDX_GET_BYTE_ARRAY_REGION),
+        )
+    };
+    dst.resize(count, 0);
+    // SAFETY: `arr` has length `>= count` and `dst` has exact writable capacity `count`.
+    unsafe { region_fn(env, arr, 0, count_i32, dst.as_mut_ptr().cast::<i8>()) };
+    // SAFETY: `env` is a valid non-null `JNIEnv*`; abort before any further JNI call if the
+    // JVM raised an exception (e.g. `ArrayIndexOutOfBoundsException`).
+    !unsafe { jni_exception_check(env) }
+}
+
+/// Return `(ptr, capacity)` for a direct `java.nio.ByteBuffer`, or `None` if non-direct/null.
+///
+/// # Safety
+/// `env` must be a valid non-null `JNIEnv*` and `buf` must be null or a valid `ByteBuffer` object.
+unsafe fn jdirect_buffer_parts(env: *mut JNIEnv, buf: JObject) -> Option<(*const u8, usize)> {
+    if env.is_null() || buf.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `env` is a valid non-null `JNIEnv*`.
+    let vtable = unsafe { *env };
+    if vtable.is_null() {
+        return None;
+    }
+    // SAFETY: Indices 230 and 231 are `GetDirectBufferAddress` / `GetDirectBufferCapacity`
+    // verified against NDK 27.0 `<jni.h>`.
+    let (addr_fn, cap_fn): (GetDirectBufferAddressFn, GetDirectBufferCapacityFn) = unsafe {
+        (
+            std::mem::transmute::<*const c_void, GetDirectBufferAddressFn>(
+                *vtable.add(JNI_IDX_GET_DIRECT_BUFFER_ADDRESS),
+            ),
+            std::mem::transmute::<*const c_void, GetDirectBufferCapacityFn>(
+                *vtable.add(JNI_IDX_GET_DIRECT_BUFFER_CAPACITY),
+            ),
+        )
+    };
+    // SAFETY: `buf` is a valid non-null `ByteBuffer` reference in `env`.
+    let ptr = unsafe { addr_fn(env, buf) };
+    // SAFETY: `buf` is a valid non-null `ByteBuffer` reference in `env`.
+    let cap = unsafe { cap_fn(env, buf) };
+    if ptr.is_null() || cap <= 0 {
+        return None;
+    }
+    let len = usize::try_from(cap).ok()?;
+    Some((ptr.cast::<u8>(), len))
 }
 
 const MAX_PENDING_VSYNC_FRAMES: usize = 256;
@@ -410,8 +548,17 @@ struct PreparedAndroidPinnedViewer {
     ready_json: String,
 }
 
+struct AndroidCameraSlot {
+    runtime: MobileCameraRuntime<AndroidAvcCameraEncoder>,
+    scratch_y: Vec<u8>,
+    scratch_uv: Vec<u8>,
+}
+
 struct AndroidViewerHandle {
     session: Option<ViewerSessionBackend>,
+    audio_open_failed: bool,
+    mic: Option<Mutex<audio::ViewerMicController>>,
+    camera: Option<Mutex<AndroidCameraSlot>>,
     decoder_factory: Arc<AndroidSurfaceDecoderFactory>,
     state: Arc<Mutex<ProbeState>>,
     pending_vsync_frames: Arc<Mutex<VecDeque<(u32, u64)>>>,
@@ -665,9 +812,9 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     );
 
     let track = audio::desktop_track(&grant.session_binding_token);
-    let pinned_handle =
+    let (playback, audio_open_failed) =
         match audio::desktop_playback(track).map(audio::AudioPlayback::wait_for_user) {
-            Ok(playback) => spawn_pinned_viewer_with_audio(cfg, probe_host, playback),
+            Ok(pb) => (Some(pb), false),
             Err(err) => {
                 log_android(
                     ANDROID_LOG_WARN,
@@ -676,15 +823,63 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
                 if let Ok(mut st) = state.lock() {
                     st.snapshot.notice = Some(format!("audio playback unavailable: {err}"));
                 }
-                spawn_pinned_viewer_audio_unavailable(cfg, probe_host)
+                (None, true)
             }
         };
+
+    // Derive uplink mic track using the same session generation as the host while choosing
+    // `preferred_mic_codec()` (verified 5 ms Opus or automatic PCM S16LE fallback).
+    let base_mic_track = audio::desktop_mic_track_for_binding(&grant.session_binding_token);
+    let mic_track = plugged_in_media::audio::MicTrack {
+        codec: audio::preferred_mic_codec(),
+        generation: base_mic_track.generation,
+    };
+    let (mic_source, mic_grant) = audio::MicSource::pending(mic_track);
+    let (mic, mic_grant_opt) = match audio::desktop_mic_capture(mic_source, mic_track) {
+        Ok(ctrl) => (Some(Mutex::new(ctrl)), Some(mic_grant)),
+        Err(err) => {
+            log_android(ANDROID_LOG_WARN, &format!("mic uplink unavailable: {err}"));
+            (None, None)
+        }
+    };
+
+    // Uplink camera starts dormant with no `AMediaCodec` encoder allocated until active.
+    let camera_track = camera::desktop_camera_track_for_binding(&grant.session_binding_token);
+    let (camera_source, camera_grant) = camera::CameraSource::pending(camera_track);
+    let camera_rt = MobileCameraRuntime::new(
+        camera_source,
+        Box::new(|width, height, fps, bitrate_kbps| {
+            AndroidAvcEncoder::new(CameraEncodeConfig {
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+            })
+            .map(AndroidAvcCameraEncoder)
+            .map_err(|e| e.to_string())
+        }),
+    );
+
+    let pinned_handle = spawn_pinned_viewer_with_camera(
+        cfg,
+        probe_host,
+        playback,
+        mic_grant_opt,
+        Some(camera_grant),
+    );
 
     let handle = Box::new(AndroidViewerHandle {
         session: Some(ViewerSessionBackend::Pinned {
             handle: pinned_handle,
             telemetry,
         }),
+        audio_open_failed,
+        mic,
+        camera: Some(Mutex::new(AndroidCameraSlot {
+            runtime: camera_rt,
+            scratch_y: Vec::new(),
+            scratch_uv: Vec::new(),
+        })),
         decoder_factory,
         state,
         pending_vsync_frames,
@@ -804,6 +999,9 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
 
     let handle = Box::new(AndroidViewerHandle {
         session: Some(ViewerSessionBackend::Legacy(session)),
+        audio_open_failed: false,
+        mic: None,
+        camera: None,
         decoder_factory,
         state,
         pending_vsync_frames,
@@ -1310,7 +1508,25 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
             {
                 snap.sound_state = sound_state_str(sound);
                 snap.sound_state_code = sound_state_code(sound);
+            } else if viewer.audio_open_failed {
+                snap.sound_state = "output_failed";
+                snap.sound_state_code = SOUND_STATE_OUTPUT_FAILED;
             }
+            if let Some(preset) = viewer
+                .session
+                .as_ref()
+                .and_then(ViewerSessionBackend::quality_preset)
+            {
+                snap.quality_preset = quality_preset_str(preset);
+                snap.quality_preset_code = quality_preset_code(preset);
+            }
+            let mic_code = android_mic_state_code(viewer);
+            snap.mic_state = mic_state_str(mic_code);
+            snap.mic_state_code = mic_code;
+            let (cam_code, cam_facing) = android_camera_state_and_facing(viewer);
+            snap.camera_state = camera_state_str(cam_code);
+            snap.camera_state_code = cam_code;
+            snap.camera_facing = cam_facing;
             crate::wan_hud::global().decorate(&mut snap, viewer.session.as_ref());
             serde_json::to_string(&snap).ok()
         })
@@ -1344,13 +1560,22 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     _clazz: JClass,
     handle: JLong,
 ) -> JInt {
-    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
-    let Some(state) =
-        (unsafe { viewer_session(handle) }).and_then(ViewerSessionBackend::sound_state)
-    else {
+    if handle == 0 {
         return JInt::from(SOUND_STATE_UNAVAILABLE);
-    };
-    JInt::from(sound_state_code(state))
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    if let Some(state) = viewer
+        .session
+        .as_ref()
+        .and_then(ViewerSessionBackend::sound_state)
+    {
+        return JInt::from(sound_state_code(state));
+    }
+    if viewer.audio_open_failed {
+        return JInt::from(SOUND_STATE_OUTPUT_FAILED);
+    }
+    JInt::from(SOUND_STATE_UNAVAILABLE)
 }
 
 /// Mute (`muted != 0`) or unmute (`muted == 0`) local viewer audio playback.
@@ -1392,6 +1617,366 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     };
     session.cancel_sound_request();
     1
+}
+
+fn android_mic_state_code(viewer: &AndroidViewerHandle) -> u8 {
+    let Some(mic_mu) = viewer.mic.as_ref() else {
+        return MIC_STATE_UNAVAILABLE;
+    };
+    let Ok(mic) = mic_mu.lock() else {
+        return MIC_STATE_UNAVAILABLE;
+    };
+    derive_mic_state(
+        mic.is_enabled(),
+        mic.requested(),
+        mic.revoked(),
+        mic.failed(),
+    )
+}
+
+fn android_camera_state_and_facing(viewer: &AndroidViewerHandle) -> (u8, u8) {
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return (CAMERA_STATE_UNAVAILABLE, CAMERA_FACING_FRONT);
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return (CAMERA_STATE_UNAVAILABLE, CAMERA_FACING_FRONT);
+    };
+    (cam.runtime.state_code(), cam.runtime.facing_code())
+}
+
+/// Current process-monotonic timestamp in microseconds for camera frame capture stamping.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeMonotonicUs(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+) -> JLong {
+    i64::try_from(now_monotonic_us()).unwrap_or(i64::MAX)
+}
+
+/// Return the viewer's current quality preset code (`QUALITY_PRESET_*`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetQualityPreset(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JInt {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let Some(preset) =
+        (unsafe { viewer_session(handle) }).and_then(ViewerSessionBackend::quality_preset)
+    else {
+        return JInt::from(QUALITY_PRESET_AUTO);
+    };
+    JInt::from(quality_preset_code(preset))
+}
+
+/// Update the viewer's live quality preset (`QUALITY_PRESET_*`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSetQualityPreset(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    preset_code: JInt,
+) -> JBoolean {
+    let Some(preset) = quality_preset_from_code(preset_code) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let Some(session) = (unsafe { viewer_session(handle) }) else {
+        return 0;
+    };
+    JBoolean::from(session.set_quality_preset(preset))
+}
+
+/// Return the viewer's current uplink microphone state (`MIC_STATE_*`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetMicState(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JInt {
+    if handle == 0 {
+        return JInt::from(MIC_STATE_UNAVAILABLE);
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    JInt::from(android_mic_state_code(viewer))
+}
+
+/// Enable or disable local viewer microphone uplink.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSetMicEnabled(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    enabled: JBoolean,
+) -> JBoolean {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(mic_mu) = viewer.mic.as_ref() else {
+        return 0;
+    };
+    let Ok(mic) = mic_mu.lock() else {
+        return 0;
+    };
+    if enabled != 0 {
+        if mic.revoked() || mic.failed() {
+            return 0;
+        }
+        let _ = mic.authorise();
+        mic.set_enabled(true);
+    } else {
+        mic.set_enabled(false);
+    }
+    1
+}
+
+/// Return the viewer's current uplink camera state (`CAMERA_STATE_*`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetCameraState(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JInt {
+    if handle == 0 {
+        return JInt::from(CAMERA_STATE_UNAVAILABLE);
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    JInt::from(android_camera_state_and_facing(viewer).0)
+}
+
+/// Return the viewer's current uplink camera lens facing (`CAMERA_FACING_*`).
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetCameraFacing(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JInt {
+    if handle == 0 {
+        return JInt::from(CAMERA_FACING_FRONT);
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    JInt::from(android_camera_state_and_facing(viewer).1)
+}
+
+/// Enable or disable local viewer camera uplink.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeSetCameraEnabled(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    enabled: JBoolean,
+) -> JBoolean {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return 0;
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return 0;
+    };
+    JBoolean::from(cam.runtime.set_enabled(enabled != 0))
+}
+
+/// Toggle local uplink camera facing (`Front <-> Back`) and drop any active encoder.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeFlipCamera(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JBoolean {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return 0;
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return 0;
+    };
+    let _ = cam.runtime.flip();
+    1
+}
+
+/// Submit one NV12 camera frame from Java `byte[]` planes.
+/// Fast-returns `0` before copying any pixel bytes when camera is disabled/muted/unrequested.
+///
+/// # Safety
+/// `env` must be valid, `handle` must be `0` or a live handle, and `y`/`uv` must be valid
+/// `jbyteArray` references (or null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativePushCameraNv12(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    y: JByteArray,
+    uv: JByteArray,
+    width: JInt,
+    height: JInt,
+    y_stride: JInt,
+    uv_stride: JInt,
+    facing_code: JInt,
+    rotation_deg: JInt,
+    capture_ts_us: JLong,
+) -> JBoolean {
+    if handle == 0 || env.is_null() || y.is_null() || uv.is_null() || capture_ts_us <= 0 {
+        return 0;
+    }
+    // SAFETY: `env`, `y`, and `uv` are valid JNI arguments supplied by the JVM on this thread.
+    let (Some(y_len), Some(uv_len)) = (unsafe { jarray_length(env, y) }, unsafe {
+        jarray_length(env, uv)
+    }) else {
+        return 0;
+    };
+    let Some(layout) = validate_camera_nv12_ffi(
+        width,
+        height,
+        y_stride,
+        uv_stride,
+        y_len,
+        uv_len,
+        facing_code,
+        rotation_deg,
+    ) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return 0;
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return 0;
+    };
+    // Fast-return before copying bytes across JNI when camera is inactive or facing mismatches.
+    if !cam.runtime.is_push_eligible(layout.facing) {
+        return 0;
+    }
+    let cam_slot = &mut *cam;
+    // SAFETY: Lengths were validated against `layout.y_min_len`. Abort immediately on JNI
+    // exception before issuing a second JNI call for the UV plane.
+    if !unsafe { copy_jbyte_array_prefix(env, y, layout.y_min_len, &mut cam_slot.scratch_y) } {
+        return 0;
+    }
+    // SAFETY: Lengths were validated against `layout.uv_min_len`.
+    if !unsafe { copy_jbyte_array_prefix(env, uv, layout.uv_min_len, &mut cam_slot.scratch_uv) } {
+        return 0;
+    }
+    JBoolean::from(cam_slot.runtime.push_nv12(
+        &cam_slot.scratch_y,
+        &cam_slot.scratch_uv,
+        layout,
+        capture_ts_us as u64,
+    ))
+}
+
+/// Submit one NV12 camera frame from direct `java.nio.ByteBuffer` planes already sliced to
+/// `[position(), limit())` with explicit `y_len` / `uv_len` bounds.
+/// Fast-returns `0` before reading pixel memory when camera is disabled/muted/unrequested.
+///
+/// # Safety
+/// `env` must be valid, `handle` must be `0` or a live handle, and `y_buf`/`uv_buf` must be
+/// valid direct `ByteBuffer` references (or null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativePushCameraNv12Direct(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+    y_buf: JObject,
+    y_len: JInt,
+    uv_buf: JObject,
+    uv_len: JInt,
+    width: JInt,
+    height: JInt,
+    y_stride: JInt,
+    uv_stride: JInt,
+    facing_code: JInt,
+    rotation_deg: JInt,
+    capture_ts_us: JLong,
+) -> JBoolean {
+    if handle == 0 || env.is_null() || y_buf.is_null() || uv_buf.is_null() || capture_ts_us <= 0 {
+        return 0;
+    }
+    let (Ok(y_len), Ok(uv_len)) = (usize::try_from(y_len), usize::try_from(uv_len)) else {
+        return 0;
+    };
+    // SAFETY: `env`, `y_buf`, and `uv_buf` are valid JNI arguments on this thread.
+    let (Some((y_ptr, y_cap)), Some((uv_ptr, uv_cap))) =
+        (unsafe { jdirect_buffer_parts(env, y_buf) }, unsafe {
+            jdirect_buffer_parts(env, uv_buf)
+        })
+    else {
+        return 0;
+    };
+    if y_cap < y_len || uv_cap < uv_len {
+        return 0;
+    }
+    let Some(layout) = validate_camera_nv12_ffi(
+        width,
+        height,
+        y_stride,
+        uv_stride,
+        y_len,
+        uv_len,
+        facing_code,
+        rotation_deg,
+    ) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return 0;
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return 0;
+    };
+    if !cam.runtime.is_push_eligible(layout.facing) {
+        return 0;
+    }
+    // SAFETY: `y_ptr` is non-null, `y_cap >= y_len`, and `validate_camera_nv12_ffi` verified
+    // `y_len >= layout.y_min_len <= isize::MAX`.
+    let y_slice = unsafe { std::slice::from_raw_parts(y_ptr, layout.y_min_len) };
+    // SAFETY: `uv_ptr` is non-null, `uv_cap >= uv_len`, and `validate_camera_nv12_ffi` verified
+    // `uv_len >= layout.uv_min_len <= isize::MAX`.
+    let uv_slice = unsafe { std::slice::from_raw_parts(uv_ptr, layout.uv_min_len) };
+    JBoolean::from(
+        cam.runtime
+            .push_nv12(y_slice, uv_slice, layout, capture_ts_us as u64),
+    )
 }
 
 /// Live companion carrier tier code (`CarrierTier::to_code`; `IrohRelay` clamped = `0x84`).
@@ -1571,9 +2156,20 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     {
         notify.stop();
     }
-    // SAFETY: Reconstructs the `Box<AndroidViewerHandle>` allocated on start, shutting down,
-    // joining the viewer thread, flushing telemetry, and freeing it exactly once.
+    // SAFETY: Reconstructs the `Box<AndroidViewerHandle>` allocated on start, stops uplinks
+    // first, joins the viewer thread, flushes telemetry, and frees it exactly once.
     let mut viewer = unsafe { Box::from_raw(handle as *mut AndroidViewerHandle) };
+    if let Some(mic_mu) = viewer.mic.take() {
+        if let Ok(mic) = mic_mu.lock() {
+            mic.stop();
+        }
+        drop(mic_mu);
+    }
+    if let Some(cam_mu) = viewer.camera.take()
+        && let Ok(cam) = cam_mu.into_inner()
+    {
+        cam.runtime.revoke_and_drop();
+    }
     viewer.decoder_factory.set_window(None);
 
     let telemetry = viewer

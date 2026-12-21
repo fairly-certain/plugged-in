@@ -736,6 +736,23 @@ impl CameraSource {
         s.local_gen
     }
 
+    /// Synchronously clear all queued outgoing camera frames (for example on local camera flip).
+    pub fn clear_queued_frames(&self) {
+        let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.clear_queue();
+    }
+
+    /// Number of queued outgoing camera frames awaiting transport drain.
+    #[must_use]
+    pub fn queued_frame_count(&self) -> usize {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .queue
+            .len()
+    }
+
     /// Mark the viewer camera locally off/muted (privacy mute), advancing `local_gen`,
     /// clearing queued frames atomically, latching `unacked_mute_gen`, and sending `UCM1`
     /// until acknowledged by the host.
@@ -1002,6 +1019,12 @@ impl CameraGrant {
     #[must_use]
     pub fn track(&self) -> CameraTrack {
         self.0.track
+    }
+
+    /// Apply one incoming host camera control datagram (`UCQ1`, `UCP1`, `UCF1`, `UCX1`) to this
+    /// grant's state machine.
+    pub fn handle_control(&self, bytes: &[u8], now: Instant, both_direct: bool) -> bool {
+        self.0.handle_control(bytes, now, both_direct)
     }
 
     pub(crate) fn reader_paired(

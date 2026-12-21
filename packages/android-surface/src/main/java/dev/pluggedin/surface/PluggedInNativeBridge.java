@@ -2,6 +2,7 @@ package dev.pluggedin.surface;
 
 import android.util.Log;
 import android.view.Surface;
+import java.nio.ByteBuffer;
 
 /**
  * Public Java/Kotlin JNI bridge to {@code libplugged_in_ffi.so}
@@ -52,6 +53,31 @@ public final class PluggedInNativeBridge {
     public static final int SOUND_STATE_OUTPUT_FAILED = 8;
     public static final int SOUND_STATE_CAPTURE_FAILED = 9;
     public static final int SOUND_STATE_INTERRUPTED = 10;
+
+    /** Live quality preset codes matching {@code plugged_in_protocol::QualityPreset}. */
+    public static final int QUALITY_PRESET_AUTO = 0;
+    public static final int QUALITY_PRESET_CRISP_TEXT = 1;
+    public static final int QUALITY_PRESET_LOW_LATENCY_MOTION = 2;
+
+    /** Uplink microphone state codes. */
+    public static final int MIC_STATE_OFF = 0;
+    public static final int MIC_STATE_AWAITING_HOST = 1;
+    public static final int MIC_STATE_LIVE = 2;
+    public static final int MIC_STATE_MUTED = 3;
+    public static final int MIC_STATE_UNAVAILABLE = 4;
+    public static final int MIC_STATE_CAPTURE_FAILED = 5;
+
+    /** Uplink camera state codes. */
+    public static final int CAMERA_STATE_OFF = 0;
+    public static final int CAMERA_STATE_AWAITING_HOST = 1;
+    public static final int CAMERA_STATE_LIVE = 2;
+    public static final int CAMERA_STATE_MUTED = 3;
+    public static final int CAMERA_STATE_UNAVAILABLE = 4;
+    public static final int CAMERA_STATE_CAPTURE_FAILED = 5;
+
+    /** Uplink camera lens facing codes. */
+    public static final int CAMERA_FACING_FRONT = 0;
+    public static final int CAMERA_FACING_BACK = 1;
 
     /** Stress presets accepted by {@link #stressStart(long, String)}. */
     public static final String STRESS_PATH_ROAM = "path_roam";
@@ -276,6 +302,113 @@ public final class PluggedInNativeBridge {
         return LOADED && handle != 0L && nativeCancelSoundRequest(handle);
     }
 
+    /** Current viewer quality preset code ({@code QUALITY_PRESET_*}). */
+    public static int getQualityPreset(long handle) {
+        return (LOADED && handle != 0L) ? nativeGetQualityPreset(handle) : QUALITY_PRESET_AUTO;
+    }
+
+    /** Set live quality preset ({@code QUALITY_PRESET_*}). Returns {@code true} if forwarded. */
+    public static boolean setQualityPreset(long handle, int presetCode) {
+        return LOADED && handle != 0L && nativeSetQualityPreset(handle, presetCode);
+    }
+
+    /** Current uplink microphone state code ({@code MIC_STATE_*}). */
+    public static int getMicState(long handle) {
+        return (LOADED && handle != 0L) ? nativeGetMicState(handle) : MIC_STATE_UNAVAILABLE;
+    }
+
+    /** Enable or disable local viewer microphone uplink. */
+    public static boolean setMicEnabled(long handle, boolean enabled) {
+        return LOADED && handle != 0L && nativeSetMicEnabled(handle, enabled);
+    }
+
+    /** Current uplink camera state code ({@code CAMERA_STATE_*}). */
+    public static int getCameraState(long handle) {
+        return (LOADED && handle != 0L) ? nativeGetCameraState(handle) : CAMERA_STATE_UNAVAILABLE;
+    }
+
+    /** Current uplink camera lens facing code ({@code CAMERA_FACING_*}). */
+    public static int getCameraFacing(long handle) {
+        return (LOADED && handle != 0L) ? nativeGetCameraFacing(handle) : CAMERA_FACING_FRONT;
+    }
+
+    /** Enable or disable local viewer camera uplink. */
+    public static boolean setCameraEnabled(long handle, boolean enabled) {
+        return LOADED && handle != 0L && nativeSetCameraEnabled(handle, enabled);
+    }
+
+    /** Flip local uplink camera lens facing ({@code Front <-> Back}) and drop active encoder. */
+    public static boolean flipCamera(long handle) {
+        return LOADED && handle != 0L && nativeFlipCamera(handle);
+    }
+
+    /** Current process-monotonic timestamp in microseconds (matches camera {@code captureTsUs}). */
+    public static long monotonicUs() {
+        return LOADED ? nativeMonotonicUs() : 0L;
+    }
+
+    /** Submit one NV12 camera frame backed by Java {@code byte[]} planes.
+     * {@code captureTsUs} must be a non-zero timestamp from {@link #monotonicUs()}. */
+    public static boolean pushCameraNv12(
+            long handle,
+            byte[] y,
+            byte[] uv,
+            int width,
+            int height,
+            int yStride,
+            int uvStride,
+            int facing,
+            int rotationDeg,
+            long captureTsUs) {
+        return LOADED
+                && handle != 0L
+                && y != null
+                && uv != null
+                && captureTsUs > 0L
+                && nativePushCameraNv12(
+                        handle, y, uv, width, height, yStride, uvStride, facing, rotationDeg, captureTsUs);
+    }
+
+    /** Submit one NV12 camera frame backed by direct {@link ByteBuffer} planes.
+     * Respects each buffer's {@code position()} and {@code limit()} via zero-copy slices.
+     * {@code captureTsUs} must be a non-zero timestamp from {@link #monotonicUs()}. */
+    public static boolean pushCameraNv12Direct(
+            long handle,
+            ByteBuffer y,
+            ByteBuffer uv,
+            int width,
+            int height,
+            int yStride,
+            int uvStride,
+            int facing,
+            int rotationDeg,
+            long captureTsUs) {
+        if (!LOADED
+                || handle == 0L
+                || y == null
+                || uv == null
+                || !y.isDirect()
+                || !uv.isDirect()
+                || captureTsUs <= 0L) {
+            return false;
+        }
+        ByteBuffer ySlice = y.slice();
+        ByteBuffer uvSlice = uv.slice();
+        return nativePushCameraNv12Direct(
+                handle,
+                ySlice,
+                ySlice.remaining(),
+                uvSlice,
+                uvSlice.remaining(),
+                width,
+                height,
+                yStride,
+                uvStride,
+                facing,
+                rotationDeg,
+                captureTsUs);
+    }
+
     private static native long nativePreparePinnedViewer();
 
     private static native long nativePreparePinnedViewerForDirection(int directionCode);
@@ -375,4 +508,48 @@ public final class PluggedInNativeBridge {
     private static native boolean nativeSetAudioMuted(long handle, boolean muted);
 
     private static native boolean nativeCancelSoundRequest(long handle);
+
+    private static native int nativeGetQualityPreset(long handle);
+
+    private static native boolean nativeSetQualityPreset(long handle, int presetCode);
+
+    private static native int nativeGetMicState(long handle);
+
+    private static native boolean nativeSetMicEnabled(long handle, boolean enabled);
+
+    private static native int nativeGetCameraState(long handle);
+
+    private static native int nativeGetCameraFacing(long handle);
+
+    private static native boolean nativeSetCameraEnabled(long handle, boolean enabled);
+
+    private static native boolean nativeFlipCamera(long handle);
+
+    private static native long nativeMonotonicUs();
+
+    private static native boolean nativePushCameraNv12(
+            long handle,
+            byte[] y,
+            byte[] uv,
+            int width,
+            int height,
+            int yStride,
+            int uvStride,
+            int facing,
+            int rotationDeg,
+            long captureTsUs);
+
+    private static native boolean nativePushCameraNv12Direct(
+            long handle,
+            ByteBuffer y,
+            int yLen,
+            ByteBuffer uv,
+            int uvLen,
+            int width,
+            int height,
+            int yStride,
+            int uvStride,
+            int facing,
+            int rotationDeg,
+            long captureTsUs);
 }

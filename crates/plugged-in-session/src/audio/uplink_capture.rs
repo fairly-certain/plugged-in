@@ -361,6 +361,21 @@ impl ViewerMicController {
         self.wake.notify();
     }
 
+    /// Perform the one-way consent transition on the underlying [`MicSource`].
+    pub fn authorise(&self) -> bool {
+        self.source.authorise()
+    }
+
+    #[must_use]
+    pub fn requested(&self) -> bool {
+        self.source.requested()
+    }
+
+    #[must_use]
+    pub fn revoked(&self) -> bool {
+        self.source.revoked()
+    }
+
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.local_enabled.load(Ordering::Acquire)

@@ -222,6 +222,78 @@ uint8_t plugged_in_ios_set_audio_muted(void *handle, uint8_t muted);
 /* Cancel a pending viewer sound request. Returns 1 if forwarded. */
 uint8_t plugged_in_ios_cancel_sound_request(void *handle);
 
+/* ---- Phase 4A-2: Quality presets, uplink microphone, uplink camera ---- */
+
+/* Quality preset codes matching `plugged_in_protocol::QualityPreset`. */
+#define PLUGGED_IN_QUALITY_PRESET_AUTO 0
+#define PLUGGED_IN_QUALITY_PRESET_CRISP_TEXT 1
+#define PLUGGED_IN_QUALITY_PRESET_LOW_LATENCY_MOTION 2
+
+/* Uplink microphone state codes. */
+#define PLUGGED_IN_MIC_STATE_OFF 0
+#define PLUGGED_IN_MIC_STATE_AWAITING_HOST 1
+#define PLUGGED_IN_MIC_STATE_LIVE 2
+#define PLUGGED_IN_MIC_STATE_MUTED 3
+#define PLUGGED_IN_MIC_STATE_UNAVAILABLE 4
+#define PLUGGED_IN_MIC_STATE_CAPTURE_FAILED 5
+
+/* Uplink camera state codes. */
+#define PLUGGED_IN_CAMERA_STATE_OFF 0
+#define PLUGGED_IN_CAMERA_STATE_AWAITING_HOST 1
+#define PLUGGED_IN_CAMERA_STATE_LIVE 2
+#define PLUGGED_IN_CAMERA_STATE_MUTED 3
+#define PLUGGED_IN_CAMERA_STATE_UNAVAILABLE 4
+#define PLUGGED_IN_CAMERA_STATE_CAPTURE_FAILED 5
+
+/* Uplink camera lens facing codes. */
+#define PLUGGED_IN_CAMERA_FACING_FRONT 0
+#define PLUGGED_IN_CAMERA_FACING_BACK 1
+
+/* Current quality preset (`PLUGGED_IN_QUALITY_PRESET_*`; null/legacy -> AUTO). */
+int32_t plugged_in_ios_get_quality_preset(void *handle);
+
+/* Set live quality preset. Returns 1 if valid and forwarded to a pinned session. */
+uint8_t plugged_in_ios_set_quality_preset(void *handle, int32_t preset_code);
+
+/* Current uplink mic state (`PLUGGED_IN_MIC_STATE_*`; null/legacy -> UNAVAILABLE). */
+int32_t plugged_in_ios_get_mic_state(void *handle);
+
+/* Enable (`enabled != 0`) or disable local mic uplink. Returns 1 if accepted. */
+uint8_t plugged_in_ios_set_mic_enabled(void *handle, uint8_t enabled);
+
+/* Current uplink camera state (`PLUGGED_IN_CAMERA_STATE_*`; null/legacy -> UNAVAILABLE). */
+int32_t plugged_in_ios_get_camera_state(void *handle);
+
+/* Current uplink camera facing (`PLUGGED_IN_CAMERA_FACING_*`; null/legacy -> FRONT). */
+int32_t plugged_in_ios_get_camera_facing(void *handle);
+
+/* Enable (`enabled != 0`) or disable local camera uplink. Returns 1 if accepted. */
+uint8_t plugged_in_ios_set_camera_enabled(void *handle, uint8_t enabled);
+
+/* Flip local camera facing (Front <-> Back) and drop active encoder. Returns 1 if accepted. */
+uint8_t plugged_in_ios_flip_camera(void *handle);
+
+/* Current process-monotonic timestamp in microseconds (matches capture_ts_us clock domain). */
+uint64_t plugged_in_ios_monotonic_us(void);
+
+/* Submit one bi-planar NV12 camera frame for hardware H.264 uplink encoding.
+ * Fast-returns 0 before copying if disabled, muted, unrequested, revoked, or wrong facing.
+ * `capture_ts_us` MUST be a non-zero timestamp from `plugged_in_ios_monotonic_us()`. */
+uint8_t plugged_in_ios_push_camera_nv12(
+    void *handle,
+    const uint8_t *y_ptr,
+    uintptr_t y_len,
+    const uint8_t *uv_ptr,
+    uintptr_t uv_len,
+    int32_t width,
+    int32_t height,
+    int32_t y_stride,
+    int32_t uv_stride,
+    int32_t facing_code,
+    int32_t rotation_deg,
+    uint64_t capture_ts_us
+);
+
 void plugged_in_ios_stop_viewer(void *handle);
 
 #ifdef __cplusplus

@@ -12,26 +12,31 @@ use std::sync::{Arc, Mutex};
 use plugged_in_core::{
     TouchGestureEngine, TouchMode, TouchPhase, TouchPoint, empty_gesture_event_buf,
 };
-use plugged_in_media::apple::ca_media_time_to_monotonic_us;
+use plugged_in_media::apple::{AppleAvcEncoder, ca_media_time_to_monotonic_us};
+use plugged_in_media::camera::CameraEncodeConfig;
 use plugged_in_media::{
     DecoderFactory, FrameBacking, NativeDecoderFactory, ReceiverVideoCapability, VideoFrame,
     now_monotonic_us,
 };
 use plugged_in_protocol::{ScreenDialDirection, ViewerSessionGrant};
+use plugged_in_session::camera::AppleAvcCameraEncoder;
 use plugged_in_session::telemetry::TraceRole;
 use plugged_in_session::{
     CursorUpdate, FramePresentation, PeerDirectory, PinnedViewerConfig, PinnedViewerTransport,
     ScreenShareHandle, ScreenShareHost, SessionConfig, SessionLinkStatus, SessionStats,
-    SessionTransportKind, StaticPeerDirectory, TelemetryHub, audio,
-    spawn_pinned_viewer_audio_unavailable, spawn_pinned_viewer_with_audio,
+    SessionTransportKind, StaticPeerDirectory, TelemetryHub, audio, camera,
+    spawn_pinned_viewer_with_camera,
 };
 
 use crate::{
-    CursorSnapshot, MobileSessionMetaContext, PinnedReadyPayload, ProbeStatsSnapshot,
-    SOUND_STATE_UNAVAILABLE, TOUCH_ACTION_POINTER_DOWN, TOUCH_ACTION_POINTER_UP,
-    TOUCH_MODE_TRACKPAD, ViewerSessionBackend, link_status_str, make_key_event,
-    make_mouse_button_event, make_pointer_move_event, make_scroll_continuous_event,
-    sound_state_code, sound_state_str,
+    CAMERA_FACING_FRONT, CAMERA_STATE_UNAVAILABLE, CursorSnapshot, MIC_STATE_UNAVAILABLE,
+    MobileCameraRuntime, MobileSessionMetaContext, PinnedReadyPayload, ProbeStatsSnapshot,
+    QUALITY_PRESET_AUTO, SOUND_STATE_OUTPUT_FAILED, SOUND_STATE_UNAVAILABLE,
+    TOUCH_ACTION_POINTER_DOWN, TOUCH_ACTION_POINTER_UP, TOUCH_MODE_TRACKPAD, ViewerSessionBackend,
+    camera_state_str, derive_mic_state, link_status_str, make_key_event, make_mouse_button_event,
+    make_pointer_move_event, make_scroll_continuous_event, mic_state_str, quality_preset_code,
+    quality_preset_from_code, quality_preset_str, sound_state_code, sound_state_str,
+    validate_camera_nv12_ffi,
 };
 
 /// C callback invoked from the session decode thread whenever a new hardware-decoded video frame
@@ -296,6 +301,9 @@ struct PreparedIosPinnedViewer {
 
 struct IosViewerHandle {
     session: Option<ViewerSessionBackend>,
+    audio_open_failed: bool,
+    mic: Option<Mutex<audio::ViewerMicController>>,
+    camera: Option<Mutex<MobileCameraRuntime<AppleAvcCameraEncoder>>>,
     state: Arc<Mutex<AppleProbeState>>,
     active: Arc<AtomicBool>,
     presented_frames: Arc<AtomicU64>,
@@ -500,22 +508,59 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
     // Leave `cfg.decoder_factory` as `None` so `spawn_pinned_viewer_*` uses
     // `NativeDecoderFactory` AND overlaps `prewarm_platform_decoder_async()` with the handshake.
     let track = audio::desktop_track(&grant.session_binding_token);
-    let pinned_handle =
+    let (playback, audio_open_failed) =
         match audio::desktop_playback(track).map(audio::AudioPlayback::wait_for_user) {
-            Ok(playback) => spawn_pinned_viewer_with_audio(cfg, host, playback),
+            Ok(pb) => (Some(pb), false),
             Err(err) => {
                 if let Ok(mut st) = state.lock() {
                     st.snapshot.notice = Some(format!("audio playback unavailable: {err}"));
                 }
-                spawn_pinned_viewer_audio_unavailable(cfg, host)
+                (None, true)
             }
         };
+
+    // Uplink microphone starts locally disabled and awaiting explicit user consent so OS mic
+    // hardware is never opened until the user enables it AND the host requests `UMQ1`.
+    let mic_track = audio::desktop_mic_track_for_binding(&grant.session_binding_token);
+    let (mic_source, mic_grant) = audio::MicSource::pending(mic_track);
+    let (mic, mic_grant_opt) = match audio::desktop_mic_capture(mic_source, mic_track) {
+        Ok(ctrl) => (Some(Mutex::new(ctrl)), Some(mic_grant)),
+        Err(err) => {
+            if let Ok(mut st) = state.lock() {
+                st.snapshot.notice = Some(format!("mic uplink unavailable: {err}"));
+            }
+            (None, None)
+        }
+    };
+
+    // Uplink camera starts dormant with no `VTCompressionSession` allocated until active.
+    let camera_track = camera::desktop_camera_track_for_binding(&grant.session_binding_token);
+    let (camera_source, camera_grant) = camera::CameraSource::pending(camera_track);
+    let camera_rt = MobileCameraRuntime::new(
+        camera_source,
+        Box::new(|width, height, fps, bitrate_kbps| {
+            AppleAvcEncoder::new(CameraEncodeConfig {
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+            })
+            .map(AppleAvcCameraEncoder)
+            .map_err(|e| e.to_string())
+        }),
+    );
+
+    let pinned_handle =
+        spawn_pinned_viewer_with_camera(cfg, host, playback, mic_grant_opt, Some(camera_grant));
 
     let handle = Box::new(IosViewerHandle {
         session: Some(ViewerSessionBackend::Pinned {
             handle: pinned_handle,
             telemetry,
         }),
+        audio_open_failed,
+        mic,
+        camera: Some(Mutex::new(camera_rt)),
         state,
         active,
         presented_frames,
@@ -607,6 +652,9 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
 
     let handle = Box::new(IosViewerHandle {
         session: Some(ViewerSessionBackend::Legacy(session)),
+        audio_open_failed: false,
+        mic: None,
+        camera: None,
         state,
         active,
         presented_frames,
@@ -954,7 +1002,25 @@ pub unsafe extern "C" fn plugged_in_ios_get_stats_json(handle: *mut c_void) -> *
                 {
                     snap.sound_state = sound_state_str(sound);
                     snap.sound_state_code = sound_state_code(sound);
+                } else if viewer.audio_open_failed {
+                    snap.sound_state = "output_failed";
+                    snap.sound_state_code = SOUND_STATE_OUTPUT_FAILED;
                 }
+                if let Some(preset) = viewer
+                    .session
+                    .as_ref()
+                    .and_then(ViewerSessionBackend::quality_preset)
+                {
+                    snap.quality_preset = quality_preset_str(preset);
+                    snap.quality_preset_code = quality_preset_code(preset);
+                }
+                let mic_code = ios_mic_state_code(viewer);
+                snap.mic_state = mic_state_str(mic_code);
+                snap.mic_state_code = mic_code;
+                let (cam_code, cam_facing) = ios_camera_state_and_facing(viewer);
+                snap.camera_state = camera_state_str(cam_code);
+                snap.camera_state_code = cam_code;
+                snap.camera_facing = cam_facing;
                 crate::wan_hud::global().decorate(&mut snap, viewer.session.as_ref());
                 serde_json::to_string(&snap).ok()
             })
@@ -971,13 +1037,22 @@ pub unsafe extern "C" fn plugged_in_ios_get_stats_json(handle: *mut c_void) -> *
 /// `handle` must be null or a live handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugged_in_ios_get_sound_state(handle: *mut c_void) -> i32 {
-    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
-    let Some(state) =
-        (unsafe { viewer_session(handle) }).and_then(ViewerSessionBackend::sound_state)
-    else {
+    if handle.is_null() {
         return i32::from(SOUND_STATE_UNAVAILABLE);
-    };
-    i32::from(sound_state_code(state))
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    if let Some(state) = viewer
+        .session
+        .as_ref()
+        .and_then(ViewerSessionBackend::sound_state)
+    {
+        return i32::from(sound_state_code(state));
+    }
+    if viewer.audio_open_failed {
+        return i32::from(SOUND_STATE_OUTPUT_FAILED);
+    }
+    i32::from(SOUND_STATE_UNAVAILABLE)
 }
 
 /// Mute (`muted != 0`) or unmute (`muted == 0`) local viewer audio playback.
@@ -1010,6 +1085,248 @@ pub unsafe extern "C" fn plugged_in_ios_cancel_sound_request(handle: *mut c_void
     };
     session.cancel_sound_request();
     1
+}
+
+fn ios_mic_state_code(viewer: &IosViewerHandle) -> u8 {
+    let Some(mic_mu) = viewer.mic.as_ref() else {
+        return MIC_STATE_UNAVAILABLE;
+    };
+    let Ok(mic) = mic_mu.lock() else {
+        return MIC_STATE_UNAVAILABLE;
+    };
+    derive_mic_state(
+        mic.is_enabled(),
+        mic.requested(),
+        mic.revoked(),
+        mic.failed(),
+    )
+}
+
+fn ios_camera_state_and_facing(viewer: &IosViewerHandle) -> (u8, u8) {
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return (CAMERA_STATE_UNAVAILABLE, CAMERA_FACING_FRONT);
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return (CAMERA_STATE_UNAVAILABLE, CAMERA_FACING_FRONT);
+    };
+    (cam.state_code(), cam.facing_code())
+}
+
+/// Current process-monotonic timestamp in microseconds for camera frame capture stamping.
+/// Matches the clock domain expected by `plugged_in_ios_push_camera_nv12`.
+#[unsafe(no_mangle)]
+pub extern "C" fn plugged_in_ios_monotonic_us() -> u64 {
+    now_monotonic_us()
+}
+
+/// Return the viewer's current quality preset code (`PLUGGED_IN_QUALITY_PRESET_*`).
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_get_quality_preset(handle: *mut c_void) -> i32 {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let Some(preset) =
+        (unsafe { viewer_session(handle) }).and_then(ViewerSessionBackend::quality_preset)
+    else {
+        return i32::from(QUALITY_PRESET_AUTO);
+    };
+    i32::from(quality_preset_code(preset))
+}
+
+/// Update the viewer's live quality preset (`PLUGGED_IN_QUALITY_PRESET_*`).
+/// Returns `1` if the preset code is valid and forwarded to a live pinned session.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_quality_preset(
+    handle: *mut c_void,
+    preset_code: i32,
+) -> u8 {
+    let Some(preset) = quality_preset_from_code(preset_code) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let Some(session) = (unsafe { viewer_session(handle) }) else {
+        return 0;
+    };
+    u8::from(session.set_quality_preset(preset))
+}
+
+/// Return the viewer's current uplink microphone state (`PLUGGED_IN_MIC_STATE_*`).
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_get_mic_state(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return i32::from(MIC_STATE_UNAVAILABLE);
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    i32::from(ios_mic_state_code(viewer))
+}
+
+/// Enable (`enabled != 0`) or disable (`enabled == 0`) local viewer microphone uplink.
+/// Disabling immediately mutes, clears queued packets, and closes OS mic hardware.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_mic_enabled(handle: *mut c_void, enabled: u8) -> u8 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(mic_mu) = viewer.mic.as_ref() else {
+        return 0;
+    };
+    let Ok(mic) = mic_mu.lock() else {
+        return 0;
+    };
+    if enabled != 0 {
+        if mic.revoked() || mic.failed() {
+            return 0;
+        }
+        let _ = mic.authorise();
+        mic.set_enabled(true);
+    } else {
+        mic.set_enabled(false);
+    }
+    1
+}
+
+/// Return the viewer's current uplink camera state (`PLUGGED_IN_CAMERA_STATE_*`).
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_get_camera_state(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return i32::from(CAMERA_STATE_UNAVAILABLE);
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    i32::from(ios_camera_state_and_facing(viewer).0)
+}
+
+/// Return the viewer's current uplink camera facing (`PLUGGED_IN_CAMERA_FACING_*`).
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_get_camera_facing(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return i32::from(CAMERA_FACING_FRONT);
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    i32::from(ios_camera_state_and_facing(viewer).1)
+}
+
+/// Enable (`enabled != 0`) or disable (`enabled == 0`) local viewer camera uplink.
+/// Disabling immediately mutes `CameraSource`, clears queued frames, and drops any active
+/// `VTCompressionSession`.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_camera_enabled(handle: *mut c_void, enabled: u8) -> u8 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return 0;
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return 0;
+    };
+    u8::from(cam.set_enabled(enabled != 0))
+}
+
+/// Toggle local uplink camera facing (`Front <-> Back`) and drop any active encoder so no
+/// stale frames from the previous lens can escape.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_flip_camera(handle: *mut c_void) -> u8 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return 0;
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return 0;
+    };
+    let _ = cam.flip();
+    1
+}
+
+/// Submit one bi-planar NV12 camera frame for hardware H.264 uplink encoding.
+///
+/// Fast-returns `0` before copying any pixel bytes when the camera is disabled, muted,
+/// unrequested, revoked, facing-mismatched, or stamped with `capture_ts_us == 0`.
+/// Strictly validates pointers, even dimensions (`16..=3840`), strides (`>= width`),
+/// `min_strided_plane_len`, facing, and rotation.
+///
+/// # Safety
+/// - `handle` must be null or a live handle.
+/// - `y_ptr` must be readable for `y_len` bytes and `uv_ptr` must be readable for `uv_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_push_camera_nv12(
+    handle: *mut c_void,
+    y_ptr: *const u8,
+    y_len: usize,
+    uv_ptr: *const u8,
+    uv_len: usize,
+    width: i32,
+    height: i32,
+    y_stride: i32,
+    uv_stride: i32,
+    facing_code: i32,
+    rotation_deg: i32,
+    capture_ts_us: u64,
+) -> u8 {
+    if handle.is_null() || y_ptr.is_null() || uv_ptr.is_null() || capture_ts_us == 0 {
+        return 0;
+    }
+    let Some(layout) = validate_camera_nv12_ffi(
+        width,
+        height,
+        y_stride,
+        uv_stride,
+        y_len,
+        uv_len,
+        facing_code,
+        rotation_deg,
+    ) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return 0;
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return 0;
+    };
+    // Fast-return before reading/copying pixel memory if camera is inactive or wrong facing.
+    if !cam.is_push_eligible(layout.facing) {
+        return 0;
+    }
+    // SAFETY: `y_ptr` is non-null and `validate_camera_nv12_ffi` verified `y_len >= layout.y_min_len <= isize::MAX`.
+    let y_slice = unsafe { std::slice::from_raw_parts(y_ptr, layout.y_min_len) };
+    // SAFETY: `uv_ptr` is non-null and `validate_camera_nv12_ffi` verified `uv_len >= layout.uv_min_len <= isize::MAX`.
+    let uv_slice = unsafe { std::slice::from_raw_parts(uv_ptr, layout.uv_min_len) };
+    u8::from(cam.push_nv12(y_slice, uv_slice, layout, capture_ts_us))
 }
 
 /// Live companion carrier tier code (`CarrierTier::to_code`: `0` DirectLan, `1`
@@ -1154,10 +1471,22 @@ pub unsafe extern "C" fn plugged_in_ios_stop_viewer(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
-    // SAFETY: Reconstructs the `Box<IosViewerHandle>` created on start, stops callbacks, joins
-    // the viewer thread, flushes telemetry, and frees it.
+    // SAFETY: Reconstructs the `Box<IosViewerHandle>` created on start, stops uplinks first,
+    // joins the viewer thread, flushes telemetry, and frees it.
     let mut viewer = unsafe { Box::from_raw(handle.cast::<IosViewerHandle>()) };
     viewer.active.store(false, Ordering::Release);
+
+    if let Some(mic_mu) = viewer.mic.take() {
+        if let Ok(mic) = mic_mu.lock() {
+            mic.stop();
+        }
+        drop(mic_mu);
+    }
+    if let Some(cam_mu) = viewer.camera.take()
+        && let Ok(cam) = cam_mu.into_inner()
+    {
+        cam.revoke_and_drop();
+    }
 
     let telemetry = viewer
         .session
