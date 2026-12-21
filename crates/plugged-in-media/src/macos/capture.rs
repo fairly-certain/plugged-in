@@ -1374,10 +1374,7 @@ impl MacScreenCapturer {
             }
 
             let sc_cfg = msg_0(msg_0(cls_sc_cfg, sel_alloc), sel_init);
-            let pix_fmt = match cfg.matrix {
-                ColorMatrix::Bt709Full => ffi::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                ColorMatrix::Bt709Video => ffi::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-            };
+            let pix_fmt = crate::apple::codec::cv_pixel_format_for(cfg.pixel_format, cfg.matrix);
             msg_set_usize(
                 sc_cfg,
                 sel_registerName(c"setWidth:".as_ptr()),
@@ -1876,6 +1873,42 @@ mod tests {
         assert_eq!(
             mach_ticks_to_monotonic_us(0, now_mach, now_us, 125, 3),
             now_us
+        );
+    }
+
+    #[test]
+    fn sc_pixel_format_maps_p010_and_nv12_for_full_and_video_ranges() {
+        assert_eq!(
+            crate::apple::codec::cv_pixel_format_for(PixelFormat::P010, ColorMatrix::Bt709Full),
+            ffi::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        );
+        assert_eq!(
+            crate::apple::codec::cv_pixel_format_for(PixelFormat::P010, ColorMatrix::Bt709Video),
+            ffi::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        );
+        assert_eq!(
+            crate::apple::codec::cv_pixel_format_for(PixelFormat::Nv12, ColorMatrix::Bt709Full),
+            ffi::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        );
+        assert_eq!(
+            crate::apple::codec::cv_pixel_format_for(PixelFormat::Nv12, ColorMatrix::Bt709Video),
+            ffi::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        );
+        assert_eq!(
+            crate::apple::codec::cv_pixel_format_for(PixelFormat::P422_10, ColorMatrix::Bt709Full),
+            ffi::kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+        );
+        assert_eq!(
+            crate::apple::codec::cv_pixel_format_for(PixelFormat::P422_10, ColorMatrix::Bt709Video),
+            ffi::kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+        );
+        assert_eq!(
+            crate::apple::codec::cv_pixel_format_for(PixelFormat::P444_8, ColorMatrix::Bt709Full),
+            ffi::kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+        );
+        assert_eq!(
+            crate::apple::codec::cv_pixel_format_for(PixelFormat::P444_8, ColorMatrix::Bt709Video),
+            ffi::kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
         );
     }
 }

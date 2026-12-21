@@ -90,8 +90,9 @@ impl IosurfaceImportCache {
     }
 }
 
-/// Import a planar biplanar `IOSurfaceRef` (`Nv12` 8-bit 4:2:0 or `P422_10` 10-bit 4:2:2 `'xf22'`)
-/// as two zero-copy `wgpu::Texture`s `(y_tex, uv_tex)`.
+/// Import a planar biplanar `IOSurfaceRef` (`Nv12` 8-bit 4:2:0, `P010` 10-bit 4:2:0 `'xf20'`/`'x420'`,
+/// `P422_10` 10-bit 4:2:2 `'xf22'`, or `P444_8` 8-bit 4:4:4 `'444f'`) as two zero-copy
+/// `wgpu::Texture`s `(y_tex, uv_tex)`.
 ///
 /// The caller MUST keep the owning `MacPixelBuffer` / `IOSurface` retained for at least as long
 /// as any submitted GPU command buffer references the returned textures.
@@ -115,7 +116,7 @@ pub fn import_iosurface_biplanar(
             wgpu::TextureFormat::R8Unorm,
             wgpu::TextureFormat::Rg8Unorm,
         ),
-        PixelFormat::P422_10 => (
+        PixelFormat::P422_10 | PixelFormat::P010 => (
             MTLPixelFormat::R16Unorm,
             MTLPixelFormat::RG16Unorm,
             wgpu::TextureFormat::R16Unorm,

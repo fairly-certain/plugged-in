@@ -21,7 +21,7 @@ pub mod wan;
 pub use barrier::{Edge, EdgeBarrier, EdgeBarrierConfig};
 pub use control::{
     ControlMessage, CursorShapeData, DisplayRect, DisplayTopology, MAX_CURSOR_DIM,
-    PeerCapabilities, ReceiverTelemetry, VideoAckData,
+    PeerCapabilities, QualityPreset, ReceiverTelemetry, VideoAckData,
 };
 pub use cursor::{
     CURSOR_HOTSPOT_Q4_SCALE, CURSOR_SCALE_1X_Q8, CURSOR_SCALE_2X_Q8, CapturedDisplayGeometry,

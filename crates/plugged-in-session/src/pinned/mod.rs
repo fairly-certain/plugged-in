@@ -961,6 +961,7 @@ mod tests {
             carrier_tier: None,
             iroh: None,
             relay: None,
+            negotiated_chroma: None,
         }
     }
 
@@ -1101,6 +1102,7 @@ mod tests {
             high_entropy_synthetic: false,
             vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
             receiver_video_capability: None,
+            pixel_format: None,
             diagnostics_stress: false,
             relay_clamp: None,
             iroh_rig: None,

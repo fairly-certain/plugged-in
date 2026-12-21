@@ -38,11 +38,13 @@ fragment float4 nv12Fragment(
     VertexOut in [[stage_in]],
     texture2d<float> yTex [[texture(0)]],
     texture2d<float> uvTex [[texture(1)]],
-    sampler linearSampler [[sampler(0)]]
+    sampler linearSampler [[sampler(0)]],
+    constant float4 &colorParams [[buffer(0)]]
 ) {
-    // Exact BT.709 full-range inverse matching plugged-in-media::pattern::yuv_to_rgb_bt709_full.
-    const float y = yTex.sample(linearSampler, in.texCoord).r;
-    const float2 uv = uvTex.sample(linearSampler, in.texCoord).rg - float2(128.0 / 255.0);
+    // Exact BT.709 inverse matching plugged-in-wgpu `color_params`:
+    // colorParams = (y_offset, y_scale, uv_offset, uv_scale).
+    const float y = saturate((yTex.sample(linearSampler, in.texCoord).r - colorParams.x) * colorParams.y);
+    const float2 uv = (uvTex.sample(linearSampler, in.texCoord).rg - float2(colorParams.z)) * colorParams.w;
     const float u = uv.x;
     const float v = uv.y;
 
@@ -237,8 +239,58 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         }
 
         // Zero-copy Metal textures directly backed by VideoToolbox's IOSurface planes.
+        // Match 10-bit P010 ('xf20'/'x420') and P422_10 ('xf22'/'x422') vs 8-bit NV12 ('420f'/'420v')
+        // and 4:4:4 ('444f'/'444v').
+        let osType = IOSurfaceGetPixelFormat(frame.iosurface)
+        let is10Bit: Bool
+        let uvWidthDiv: Int
+        let uvHeightDiv: Int
+        var colorParams: SIMD4<Float>
+        switch osType {
+        case 0x78663230: // 'xf20' (10-bit 4:2:0 P010 full range)
+            is10Bit = true
+            uvWidthDiv = 2
+            uvHeightDiv = 2
+            colorParams = SIMD4<Float>(0.0, 65535.0 / 65472.0, 32768.0 / 65535.0, 65535.0 / 65472.0)
+        case 0x78343230: // 'x420' (10-bit 4:2:0 P010 video range)
+            is10Bit = true
+            uvWidthDiv = 2
+            uvHeightDiv = 2
+            colorParams = SIMD4<Float>(4096.0 / 65535.0, 65535.0 / 56064.0, 32768.0 / 65535.0, 65535.0 / 57344.0)
+        case 0x78663232: // 'xf22' (10-bit 4:2:2 P210 full range)
+            is10Bit = true
+            uvWidthDiv = 2
+            uvHeightDiv = 1
+            colorParams = SIMD4<Float>(0.0, 65535.0 / 65472.0, 32768.0 / 65535.0, 65535.0 / 65472.0)
+        case 0x78343232: // 'x422' (10-bit 4:2:2 P210 video range)
+            is10Bit = true
+            uvWidthDiv = 2
+            uvHeightDiv = 1
+            colorParams = SIMD4<Float>(4096.0 / 65535.0, 65535.0 / 56064.0, 32768.0 / 65535.0, 65535.0 / 57344.0)
+        case 0x34343466: // '444f' (8-bit 4:4:4 full range)
+            is10Bit = false
+            uvWidthDiv = 1
+            uvHeightDiv = 1
+            colorParams = SIMD4<Float>(0.0, 1.0, 128.0 / 255.0, 1.0)
+        case 0x34343476: // '444v' (8-bit 4:4:4 video range)
+            is10Bit = false
+            uvWidthDiv = 1
+            uvHeightDiv = 1
+            colorParams = SIMD4<Float>(16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0)
+        case 0x34323076: // '420v' (8-bit 4:2:0 NV12 video range)
+            is10Bit = false
+            uvWidthDiv = 2
+            uvHeightDiv = 2
+            colorParams = SIMD4<Float>(16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0)
+        default: // '420f' (8-bit 4:2:0 NV12 full range)
+            is10Bit = false
+            uvWidthDiv = 2
+            uvHeightDiv = 2
+            colorParams = SIMD4<Float>(0.0, 1.0, 128.0 / 255.0, 1.0)
+        }
+
         let yDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .r8Unorm,
+            pixelFormat: is10Bit ? .r16Unorm : .r8Unorm,
             width: frame.width,
             height: frame.height,
             mipmapped: false
@@ -246,9 +298,9 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         yDesc.usage = .shaderRead
 
         let uvDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rg8Unorm,
-            width: frame.width / 2,
-            height: frame.height / 2,
+            pixelFormat: is10Bit ? .rg16Unorm : .rg8Unorm,
+            width: max(1, frame.width / uvWidthDiv),
+            height: max(1, frame.height / uvHeightDiv),
             mipmapped: false
         )
         uvDesc.usage = .shaderRead
@@ -308,6 +360,11 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         encoder.setFragmentTexture(yTex, index: 0)
         encoder.setFragmentTexture(uvTex, index: 1)
         encoder.setFragmentSamplerState(samplerState, index: 0)
+        encoder.setFragmentBytes(
+            &colorParams,
+            length: MemoryLayout<SIMD4<Float>>.stride,
+            index: 0
+        )
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
 

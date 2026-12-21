@@ -54,23 +54,16 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
 @group(0) @binding(1) var uv_tex: texture_2d<f32>;
 @group(0) @binding(2) var tex_sampler: sampler;
-@group(0) @binding(3) var<uniform> color_params: vec4<f32>; // x: 0=Bt709Full, 1=Bt709Video
+@group(0) @binding(3) var<uniform> color_params: vec4<f32>; // x: y_offset, y: y_scale, z: uv_offset, w: uv_scale
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let y_raw = textureSample(y_tex, tex_sampler, in.uv).r;
     let uv_raw = textureSample(uv_tex, tex_sampler, in.uv).rg;
 
-    var y = y_raw;
-    var u = uv_raw.r - 0.5019608; // 128.0 / 255.0
-    var v = uv_raw.g - 0.5019608;
-
-    if (color_params.x > 0.5) {
-        // BT.709 video range: Y in [16..235], UV in [16..240]
-        y = clamp((y_raw - 0.0627451) * 1.1643835, 0.0, 1.0);
-        u = (uv_raw.r - 0.5019608) * 1.1383929;
-        v = (uv_raw.g - 0.5019608) * 1.1383929;
-    }
+    let y = clamp((y_raw - color_params.x) * color_params.y, 0.0, 1.0);
+    let u = (uv_raw.r - color_params.z) * color_params.w;
+    let v = (uv_raw.g - color_params.z) * color_params.w;
 
     let r = clamp(y + 1.5748 * v, 0.0, 1.0);
     let g = clamp(y - 0.1873 * u - 0.4681 * v, 0.0, 1.0);
@@ -78,6 +71,29 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(r, g, b, 1.0);
 }
 "#;
+
+/// Exact `(y_offset, y_scale, uv_offset, uv_scale)` BT.709 color-range conversion parameters
+/// for both 8-bit (`Nv12`, `P444_8`) and 10-bit MSB-aligned (`P010`, `P422_10`) textures.
+#[must_use]
+pub const fn color_params_for(pixel_format: PixelFormat, matrix: ColorMatrix) -> [f32; 4] {
+    match (pixel_format, matrix) {
+        (PixelFormat::Nv12 | PixelFormat::P444_8, ColorMatrix::Bt709Full) => {
+            [0.0, 1.0, 128.0 / 255.0, 1.0]
+        }
+        (PixelFormat::Nv12 | PixelFormat::P444_8, ColorMatrix::Bt709Video) => {
+            [16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0]
+        }
+        (PixelFormat::P010 | PixelFormat::P422_10, ColorMatrix::Bt709Full) => {
+            [0.0, 65535.0 / 65472.0, 32768.0 / 65535.0, 65535.0 / 65472.0]
+        }
+        (PixelFormat::P010 | PixelFormat::P422_10, ColorMatrix::Bt709Video) => [
+            4096.0 / 65535.0,
+            65535.0 / 56064.0,
+            32768.0 / 65535.0,
+            65535.0 / 57344.0,
+        ],
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum WgpuMediaError {
@@ -242,7 +258,7 @@ pub struct Nv12Renderer {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
-    last_matrix: Option<ColorMatrix>,
+    last_color_key: Option<(PixelFormat, ColorMatrix)>,
     /// Geometry and format of the CPU-writable upload textures (`y_tex`, `uv_tex`, `bind_group`).
     /// Never overwritten by zero-copy `IOSurface` or `DMA-BUF` imports.
     cpu_dims: (u32, u32, PixelFormat),
@@ -366,7 +382,7 @@ impl Nv12Renderer {
             bind_group_layout,
             sampler,
             uniform_buf,
-            last_matrix: None,
+            last_color_key: None,
             cpu_dims: (0, 0, PixelFormat::Nv12),
             y_tex: None,
             uv_tex: None,
@@ -413,21 +429,22 @@ impl Nv12Renderer {
         }
     }
 
-    fn write_color_matrix(&mut self, queue: &wgpu::Queue, matrix: ColorMatrix) {
-        if self.last_matrix == Some(matrix) {
+    fn write_color_params(
+        &mut self,
+        queue: &wgpu::Queue,
+        pixel_format: PixelFormat,
+        matrix: ColorMatrix,
+    ) {
+        if self.last_color_key == Some((pixel_format, matrix)) {
             return;
         }
-        let matrix_flag: f32 = match matrix {
-            ColorMatrix::Bt709Full => 0.0,
-            ColorMatrix::Bt709Video => 1.0,
-        };
-        let params: [f32; 4] = [matrix_flag, 0.0, 0.0, 0.0];
+        let params = color_params_for(pixel_format, matrix);
         let mut param_bytes = [0u8; 16];
         for (i, v) in params.iter().enumerate() {
             param_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
         queue.write_buffer(&self.uniform_buf, 0, &param_bytes);
-        self.last_matrix = Some(matrix);
+        self.last_color_key = Some((pixel_format, matrix));
     }
 
     fn make_bind_group_from_views(
@@ -493,7 +510,7 @@ impl Nv12Renderer {
             PixelFormat::Nv12 | PixelFormat::P444_8 => {
                 (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm)
             }
-            PixelFormat::P422_10 => (
+            PixelFormat::P422_10 | PixelFormat::P010 => (
                 wgpu::TextureFormat::R16Unorm,
                 wgpu::TextureFormat::Rg16Unorm,
             ),
@@ -551,7 +568,7 @@ impl Nv12Renderer {
                     .into(),
             ));
         }
-        self.write_color_matrix(queue, frame.matrix);
+        self.write_color_params(queue, frame.pixel_format, frame.matrix);
 
         #[cfg(target_os = "macos")]
         if let FrameBacking::MacPixelBuffer(pb) = &frame.backing
@@ -697,7 +714,7 @@ impl Nv12Renderer {
             self.retained_dmabuf = None;
         }
         self.ensure_textures(device, planes.width, planes.height, planes.pixel_format);
-        self.write_color_matrix(queue, planes.matrix);
+        self.write_color_params(queue, planes.pixel_format, planes.matrix);
         let uv_width = planes.width / planes.pixel_format.chroma_width_div();
         let uv_height = planes.height / planes.pixel_format.chroma_height_div();
 
@@ -1120,6 +1137,7 @@ impl HeadlessVideoRenderer {
         for optional_feat in [
             wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
             wgpu::Features::TEXTURE_FORMAT_NV12,
+            wgpu::Features::TEXTURE_FORMAT_P010,
             wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
         ] {
             if adapter.features().contains(optional_feat) {
@@ -1513,6 +1531,45 @@ mod tests {
         assert!(
             report.max_colorbar_err <= 3,
             "GPU P444_8 color bar err too high: {}",
+            report.max_colorbar_err
+        );
+    }
+
+    #[test]
+    fn headless_wgpu_p010_10bit_shader_matches_bt709_oracle() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new())
+            .expect("init headless wgpu Metal/Vulkan renderer");
+
+        let (yuv, ref_rgba) = generate_test_card_with_format(640, 360, 0x1010, PixelFormat::P010);
+        let frame = VideoFrame {
+            frame_id: 0x1010,
+            width: 640,
+            height: 360,
+            pixel_format: PixelFormat::P010,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(yuv),
+        };
+
+        let timing = renderer.render_frame(&frame).expect("render P010 on GPU");
+        let rendered_rgba = renderer.readback_rgba().expect("readback RGBA");
+        let report = verify_rendered_rgba(&ref_rgba, &rendered_rgba, 640, 360, 0x1010);
+        assert!(report.barcode_ok, "GPU P010 barcode mismatch: {report:?}");
+        assert!(
+            report.psnr_db > 36.0,
+            "GPU P010 PSNR too low: {:.2} dB (timing={timing:?})",
+            report.psnr_db
+        );
+        assert!(
+            report.max_colorbar_err <= 4,
+            "GPU P010 color bar err too high: {}",
             report.max_colorbar_err
         );
     }
@@ -2024,5 +2081,111 @@ mod tests {
         assert_eq!(y_size_after, (1920, 1080));
         assert!(y_usage_after.contains(wgpu::TextureUsages::COPY_DST));
         assert_eq!(renderer.last_device_error(), None);
+    }
+
+    #[test]
+    fn p010_video_and_full_range_endpoints_and_neutral_grey_on_gpu() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new())
+            .expect("init headless wgpu Metal/Vulkan renderer");
+
+        let make_solid_p010 = |y_10bit: u16, u_10bit: u16, v_10bit: u16, matrix: ColorMatrix| {
+            let mut buf =
+                plugged_in_media::Nv12Buffer::with_format(16, 16, PixelFormat::P010, matrix);
+            for px in buf.y_plane.as_chunks_mut::<2>().0 {
+                *px = (y_10bit << 6).to_ne_bytes();
+            }
+            for px in buf.uv_plane.as_chunks_mut::<4>().0 {
+                px[0..2].copy_from_slice(&(u_10bit << 6).to_ne_bytes());
+                px[2..4].copy_from_slice(&(v_10bit << 6).to_ne_bytes());
+            }
+            VideoFrame {
+                frame_id: 1,
+                width: 16,
+                height: 16,
+                pixel_format: PixelFormat::P010,
+                matrix,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::CpuNv12(buf),
+            }
+        };
+
+        // 10-bit video range: black (Y=64) -> 0, white (Y=940) -> 255, neutral grey (Y=502, UV=512) -> R==G==B.
+        let vid_black = make_solid_p010(64, 512, 512, ColorMatrix::Bt709Video);
+        renderer
+            .render_frame(&vid_black)
+            .expect("render P010 video black");
+        let rgba = renderer.readback_rgba().expect("readback P010 video black");
+        assert!(
+            rgba[0] <= 1 && rgba[1] <= 1 && rgba[2] <= 1,
+            "video black got {:?}",
+            &rgba[..4]
+        );
+
+        let vid_white = make_solid_p010(940, 512, 512, ColorMatrix::Bt709Video);
+        renderer
+            .render_frame(&vid_white)
+            .expect("render P010 video white");
+        let rgba = renderer.readback_rgba().expect("readback P010 video white");
+        assert!(
+            rgba[0] >= 254 && rgba[1] >= 254 && rgba[2] >= 254,
+            "video white got {:?}",
+            &rgba[..4]
+        );
+
+        let vid_grey = make_solid_p010(502, 512, 512, ColorMatrix::Bt709Video);
+        renderer
+            .render_frame(&vid_grey)
+            .expect("render P010 video grey");
+        let rgba = renderer.readback_rgba().expect("readback P010 video grey");
+        assert_eq!(rgba[0], rgba[1], "video grey R!=G: {:?}", &rgba[..4]);
+        assert_eq!(rgba[1], rgba[2], "video grey G!=B: {:?}", &rgba[..4]);
+        assert!(
+            (126..=129).contains(&rgba[0]),
+            "video grey level out of range: {:?}",
+            &rgba[..4]
+        );
+
+        // 10-bit full range: black (Y=0) -> 0, white (Y=1023) -> 255, neutral grey (Y=512, UV=512) -> R==G==B.
+        let full_black = make_solid_p010(0, 512, 512, ColorMatrix::Bt709Full);
+        renderer
+            .render_frame(&full_black)
+            .expect("render P010 full black");
+        let rgba = renderer.readback_rgba().expect("readback P010 full black");
+        assert!(
+            rgba[0] <= 1 && rgba[1] <= 1 && rgba[2] <= 1,
+            "full black got {:?}",
+            &rgba[..4]
+        );
+
+        let full_white = make_solid_p010(1023, 512, 512, ColorMatrix::Bt709Full);
+        renderer
+            .render_frame(&full_white)
+            .expect("render P010 full white");
+        let rgba = renderer.readback_rgba().expect("readback P010 full white");
+        assert!(
+            rgba[0] >= 254 && rgba[1] >= 254 && rgba[2] >= 254,
+            "full white got {:?}",
+            &rgba[..4]
+        );
+
+        let full_grey = make_solid_p010(512, 512, 512, ColorMatrix::Bt709Full);
+        renderer
+            .render_frame(&full_grey)
+            .expect("render P010 full grey");
+        let rgba = renderer.readback_rgba().expect("readback P010 full grey");
+        assert_eq!(rgba[0], rgba[1], "full grey R!=G: {:?}", &rgba[..4]);
+        assert_eq!(rgba[1], rgba[2], "full grey G!=B: {:?}", &rgba[..4]);
+        assert!(
+            (126..=129).contains(&rgba[0]),
+            "full grey level out of range: {:?}",
+            &rgba[..4]
+        );
     }
 }

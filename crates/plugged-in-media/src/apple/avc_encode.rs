@@ -9,20 +9,17 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use crate::apple::codec::{CfGuard, MacPixelBuffer, cf_number_i32, new_cf_dict};
 use crate::apple::ffi;
 use crate::bounded_native::{
-    CallbackFence, CallbackRegistry, CallbackWaitError, TEARDOWN_BUDGET, run_bounded_teardown,
+    CALLBACK_WAIT_BUDGET, CallbackFence, CallbackRegistry, CallbackWaitError, TEARDOWN_BUDGET,
+    run_bounded_teardown,
 };
 use crate::camera::{
     CameraEncodeConfig, CameraEncodedFrame, avcc_to_annex_b, validate_nv12_plane_geometry,
 };
 use crate::types::MediaError;
-
-/// Bounded hot-path callback wait budget (no blocking `VTCompressionSessionCompleteFrames`).
-const AVC_CALLBACK_WAIT_BUDGET: Duration = Duration::from_millis(100);
 
 struct AvcEncodeFrameTag {
     capture_ts_us: u64,
@@ -706,7 +703,7 @@ impl AppleAvcEncoder {
         // With `RealTime = true`, `AllowFrameReordering = false`, and `MaxFrameDelayCount = 0`,
         // wait on the bounded callback deadline without blocking in `CompleteFrames` on the hot
         // capture path. `VTCompressionSessionCompleteFrames` is reserved for `Drop` teardown.
-        let mut frame = match self.ctx.fence.wait(ticket, AVC_CALLBACK_WAIT_BUDGET) {
+        let mut frame = match self.ctx.fence.wait(ticket, CALLBACK_WAIT_BUDGET) {
             Ok(res) => res?,
             Err(CallbackWaitError::TimedOut { waited }) => {
                 return Err(MediaError::FrameDropped(format!(

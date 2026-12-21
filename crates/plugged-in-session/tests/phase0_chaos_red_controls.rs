@@ -569,6 +569,7 @@ fn interactive_host_cfg(
         high_entropy_synthetic: false,
         vt_data_rate_limits_mode: VtDataRateLimitsMode::Off,
         receiver_video_capability: None,
+        pixel_format: None,
         relay_clamp: None,
         diagnostics_stress: false,
         iroh_rig: None,

@@ -449,6 +449,8 @@ pub struct PinnedViewerConfig {
     pub iroh: Option<plugged_in_protocol::IrohSessionEndpoints>,
     /// Grant expiry (bounds the Tier 3 ticket).
     pub expires_at_unix_s: u64,
+    /// Optional negotiated video pixel format (`None` defaults to `PixelFormat::Nv12`).
+    pub pixel_format: Option<PixelFormat>,
 }
 
 impl fmt::Debug for PinnedViewerConfig {
@@ -601,7 +603,15 @@ impl PinnedViewerConfig {
             relay_clamp: None,
             iroh,
             expires_at_unix_s: grant.expires_at_unix_s,
+            pixel_format: grant.negotiated_chroma.map(PixelFormat::from),
         })
+    }
+
+    /// Override the negotiated video pixel format (`Nv12` when `None`).
+    #[must_use]
+    pub fn with_pixel_format(mut self, pixel_format: PixelFormat) -> Self {
+        self.pixel_format = Some(pixel_format);
+        self
     }
 
     /// Use a custom [`DecoderFactory`] (e.g. `NullDecoderFactory` in headless harnesses).
@@ -671,6 +681,8 @@ enum PinnedViewerCommand {
     NetworkChange(plugged_in_protocol::MobileNetworkKind, Option<String>),
     ReleaseAllNow,
     ForceKeyframe,
+    /// Update the host's live quality preset (`Auto` / `CrispText` / `LowLatencyMotion`).
+    SetQualityPreset(plugged_in_protocol::QualityPreset),
     /// Compositor/vsync confirmation `(frame_id, present_ts_us)`.
     FramePresented(u32, u64),
     /// Initiate a low-priority `PIFS` v1 file offer on the live `VO` control leg.
@@ -1621,6 +1633,12 @@ impl PinnedViewerHandle {
     /// Request an immediate recovery IDR keyframe from the host.
     pub fn force_keyframe(&self) {
         let _ = self.tx.send(PinnedViewerCommand::ForceKeyframe);
+    }
+
+    /// Update the host's live quality preset (`Auto` / `CrispText` / `LowLatencyMotion`) over
+    /// the control plane without requesting an IDR or bypassing ABR congestion cuts.
+    pub fn set_quality_preset(&self, preset: plugged_in_protocol::QualityPreset) {
+        let _ = self.tx.send(PinnedViewerCommand::SetQualityPreset(preset));
     }
 
     /// Send an authorized `STRS` stress directive to the host on `VO` (applied host-side only
@@ -2950,6 +2968,7 @@ fn spawn_pinned_decoder_thread(
     shared: Arc<SharedDecodeStats>,
     vack_notify: Arc<tokio::sync::Notify>,
     decoder_factory: Arc<dyn DecoderFactory>,
+    pixel_format: PixelFormat,
     host: Arc<dyn ScreenShareHost>,
     telemetry: Arc<TelemetryHub>,
     bound_control: std::sync::mpsc::Receiver<LegSession>,
@@ -2976,7 +2995,7 @@ fn spawn_pinned_decoder_thread(
                     .create(
                         1920,
                         1080,
-                        PixelFormat::Nv12,
+                        pixel_format,
                         crate::HEVC_DECODE_FALLBACK,
                         Some(Arc::new(move || q_cb.notify_decoder_ready())),
                     )
@@ -3199,7 +3218,7 @@ fn spawn_pinned_decoder_thread(
                         match decoder_factory.create(
                             dims.0,
                             dims.1,
-                            PixelFormat::Nv12,
+                            pixel_format,
                             crate::HEVC_DECODE_FALLBACK,
                             Some(Arc::new(move || q_cb.notify_decoder_ready())),
                         ) {
@@ -3621,10 +3640,11 @@ async fn run_pinned_viewer(
     let mut sleep_listener = ViewerSleepListener::register(cfg.power.as_ref());
     let mut sleep_ack: Option<SleepAck> = None;
 
+    let pixel_format = cfg.pixel_format.unwrap_or(PixelFormat::Nv12);
     // Pre-warm platform hardware decoder XPC services (e.g., macOS `VTDecoderXPCService`) in
     // parallel with the QUIC handshake and remote encoder startup so Frame #1 avoids ~80-190 ms
-    // of cold decoder service startup.
-    if cfg.decoder_factory.is_none() {
+    // of cold decoder service startup. Only warm the default NV12 VT slot when NV12 is negotiated.
+    if cfg.decoder_factory.is_none() && pixel_format == PixelFormat::Nv12 {
         plugged_in_media::prewarm_platform_decoder_async();
     }
 
@@ -3649,11 +3669,14 @@ async fn run_pinned_viewer(
         Arc::clone(&decode_stats),
         Arc::clone(&vack_notify),
         decoder_factory,
+        pixel_format,
         Arc::clone(&host),
         Arc::clone(&telemetry),
         control_rx,
         Arc::clone(&active_presentation),
     );
+
+    let mut preset_tracker = QualityPresetTracker::new();
 
     let setup = {
         let mut setup_fut = Box::pin(establish_legs(&cfg));
@@ -3685,6 +3708,9 @@ async fn run_pinned_viewer(
                         {
                             let _ = tokio::task::spawn_blocking(move || mgr.teardown()).await;
                         }
+                    }
+                    Some(PinnedViewerCommand::SetQualityPreset(preset)) => {
+                        preset_tracker.set_desired(preset);
                     }
                     Some(_) => {}
                 },
@@ -3780,6 +3806,9 @@ async fn run_pinned_viewer(
         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_UCAM));
     }
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
+    if let Some((seq, preset)) = preset_tracker.pending_send() {
+        let _ = control.send_raw_datagram(crate::encode_quality_preset_datagram(seq, preset));
+    }
 
     let describe = |carrier, path, label_addr: SocketAddr| match (carrier, path) {
         (plugged_in_protocol::CarrierTier::IrohRelay { .. }, _) => (
@@ -3873,6 +3902,8 @@ async fn run_pinned_viewer(
     let mut ack_tick = tokio::time::interval(Duration::from_millis(50));
     let mut key_snapshot_tick = tokio::time::interval(PINNED_KEY_SNAPSHOT_INTERVAL);
     key_snapshot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut preset_retry_tick = tokio::time::interval(Duration::from_millis(150));
+    preset_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Fast bounded startup `CLKP` retry (15 ms, max 20 attempts) so a lost or bind-raced initial
     // probe never stalls TTFF for a full 250 ms `hud_tick` interval; disarms on first `CLKR`.
     let mut startup_clkp_tick = tokio::time::interval_at(
@@ -4211,6 +4242,9 @@ async fn run_pinned_viewer(
                                     let _ = tokio::task::spawn_blocking(move || mgr.teardown()).await;
                                 }
                             }
+                            Some(PinnedViewerCommand::SetQualityPreset(preset)) => {
+                                preset_tracker.set_desired(preset);
+                            }
                             Some(_) => continue,
                         },
                         () = vack_notify.notified() => {
@@ -4320,6 +4354,11 @@ async fn run_pinned_viewer(
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
+            preset_tracker.on_reconnect();
+            if let Some((seq, preset)) = preset_tracker.pending_send() {
+                let _ =
+                    control.send_raw_datagram(crate::encode_quality_preset_datagram(seq, preset));
+            }
             send_clkp_probe(&control);
             status.phase = RecoveryPhase::AwaitingFirstFrame;
             status.pair_generation = pair_generation;
@@ -4568,6 +4607,13 @@ async fn run_pinned_viewer(
                     reassembler.mark_decode_error();
                     scheduled_vack = Some(0);
                 }
+                Some(PinnedViewerCommand::SetQualityPreset(preset)) => {
+                    preset_tracker.set_desired(preset);
+                    if let Some((seq, preset)) = preset_tracker.pending_send() {
+                        let _ = control
+                            .send_raw_datagram(crate::encode_quality_preset_datagram(seq, preset));
+                    }
+                }
                 Some(PinnedViewerCommand::Shutdown) | None => {
                     close_code = APP_CLOSE_USER_STOP;
                     if allow_input {
@@ -4653,6 +4699,11 @@ async fn run_pinned_viewer(
             {
                 nack_retries = nack_retries.saturating_add(1);
                 let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
+            }
+            _ = preset_retry_tick.tick(), if preset_tracker.pending_send().is_some() && blackout.is_none() => {
+                if let Some((seq, preset)) = preset_tracker.pending_send() {
+                    let _ = control.send_raw_datagram(crate::encode_quality_preset_datagram(seq, preset));
+                }
             }
             _ = ack_tick.tick() => {
                 if decode_stats.decode_error_flag.swap(false, Ordering::AcqRel) {
@@ -5100,6 +5151,14 @@ async fn run_pinned_viewer(
                     }
                     continue;
                 }
+                if dgram.len() == crate::QUALITY_PRESET_DATAGRAM_LEN
+                    && dgram[0..4] == crate::MAGIC_QPRA
+                {
+                    if let Some((seq, preset)) = crate::decode_quality_preset_ack_datagram(&dgram) {
+                        preset_tracker.on_ack(seq, preset);
+                    }
+                    continue;
+                }
                 if let Some(a) = &mut audio {
                     if control.network_path().is_relayed() || media.network_path().is_relayed() {
                         let consumed = a.is_audio_datagram(&dgram);
@@ -5490,6 +5549,51 @@ fn try_recv_raw_datagram_now(
     match fut.as_mut().poll(&mut cx) {
         std::task::Poll::Ready(res) => Some(res),
         std::task::Poll::Pending => None,
+    }
+}
+
+/// Tracks viewer-requested [`plugged_in_protocol::QualityPreset`] updates, sequence numbers,
+/// reconnect reconciliation, and `QPRA` acknowledgements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QualityPresetTracker {
+    desired_preset: plugged_in_protocol::QualityPreset,
+    desired_seq: u64,
+    acked_seq: u64,
+}
+
+impl QualityPresetTracker {
+    const fn new() -> Self {
+        Self {
+            desired_preset: plugged_in_protocol::QualityPreset::Auto,
+            desired_seq: 0,
+            acked_seq: 0,
+        }
+    }
+
+    fn set_desired(&mut self, preset: plugged_in_protocol::QualityPreset) {
+        self.desired_preset = preset;
+        self.desired_seq = self.desired_seq.wrapping_add(1).max(1);
+    }
+
+    const fn on_reconnect(&mut self) {
+        self.acked_seq = 0;
+    }
+
+    fn on_ack(&mut self, seq: u64, preset: plugged_in_protocol::QualityPreset) -> bool {
+        if seq == self.desired_seq && preset == self.desired_preset && seq > self.acked_seq {
+            self.acked_seq = seq;
+            true
+        } else {
+            false
+        }
+    }
+
+    const fn pending_send(&self) -> Option<(u64, plugged_in_protocol::QualityPreset)> {
+        if self.acked_seq < self.desired_seq {
+            Some((self.desired_seq, self.desired_preset))
+        } else {
+            None
+        }
     }
 }
 
@@ -5944,6 +6048,7 @@ mod tests {
                 carrier_tier: None,
                 iroh: None,
                 relay: None,
+                negotiated_chroma: None,
             };
             let cfg = PinnedViewerConfig::from_grant(&grant, transport).expect("grant shape ok");
             let Err(err) = establish_legs(&cfg).await else {
@@ -6452,6 +6557,7 @@ mod tests {
             relay_clamp: None,
             iroh: None,
             expires_at_unix_s: 0,
+            pixel_format: None,
         };
         struct NullHost;
         impl ScreenShareHost for NullHost {
@@ -6801,6 +6907,7 @@ mod tests {
                 relay_clamp: None,
                 iroh: None,
                 expires_at_unix_s: 0,
+                pixel_format: None,
             },
             Arc::new(NullHost(connected_host)),
         );
@@ -7056,6 +7163,7 @@ mod tests {
                 relay_clamp: None,
                 iroh: None,
                 expires_at_unix_s: 0,
+                pixel_format: None,
             },
             Arc::new(NullHost(connected_host)),
         );
@@ -7787,5 +7895,51 @@ mod tests {
         assert!(mic_source.revoked());
         // mic_grant is still alive here, proving revocation came from the guard itself.
         drop(mic_grant);
+    }
+
+    #[test]
+    fn quality_preset_tracker_requires_matching_seq_and_preset_and_resyncs_on_reconnect() {
+        use plugged_in_protocol::QualityPreset;
+
+        let mut tracker = QualityPresetTracker::new();
+        assert_eq!(tracker.pending_send(), None);
+
+        // (c) Setting a preset during setup preserves it for sending once connected.
+        tracker.set_desired(QualityPreset::CrispText);
+        assert_eq!(tracker.pending_send(), Some((1, QualityPreset::CrispText)));
+
+        // (a) Matching seq with mismatched preset MUST NOT clear retries.
+        assert!(!tracker.on_ack(1, QualityPreset::Auto));
+        assert!(!tracker.on_ack(1, QualityPreset::LowLatencyMotion));
+        assert_eq!(tracker.pending_send(), Some((1, QualityPreset::CrispText)));
+
+        // Older/newer seq also MUST NOT clear retries.
+        assert!(!tracker.on_ack(0, QualityPreset::CrispText));
+        assert!(!tracker.on_ack(2, QualityPreset::CrispText));
+        assert_eq!(tracker.pending_send(), Some((1, QualityPreset::CrispText)));
+
+        // (b) Matching seq AND preset stops retries.
+        assert!(tracker.on_ack(1, QualityPreset::CrispText));
+        assert_eq!(tracker.pending_send(), None);
+        // Duplicate ack is ignored.
+        assert!(!tracker.on_ack(1, QualityPreset::CrispText));
+
+        // (d) Reconnect forces re-sync of the desired preset even after prior ack.
+        tracker.on_reconnect();
+        assert_eq!(tracker.pending_send(), Some((1, QualityPreset::CrispText)));
+        assert!(tracker.on_ack(1, QualityPreset::CrispText));
+        assert_eq!(tracker.pending_send(), None);
+
+        // Changing preset during recovery bumps seq and reconciles on reconnect.
+        tracker.set_desired(QualityPreset::LowLatencyMotion);
+        tracker.on_reconnect();
+        assert_eq!(
+            tracker.pending_send(),
+            Some((2, QualityPreset::LowLatencyMotion))
+        );
+        assert!(!tracker.on_ack(1, QualityPreset::CrispText));
+        assert!(!tracker.on_ack(2, QualityPreset::CrispText));
+        assert!(tracker.on_ack(2, QualityPreset::LowLatencyMotion));
+        assert_eq!(tracker.pending_send(), None);
     }
 }

@@ -112,7 +112,8 @@ pub use pinned::{
 };
 pub use plugged_in_media::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,
-    ReceiverVideoCapability, VideoFrame, VideoModeRequest, clamp_negotiated_video_mode,
+    PixelFormat, ReceiverVideoCapability, VideoFrame, VideoModeRequest,
+    clamp_negotiated_video_mode,
 };
 pub use plugged_in_media::{prewarm_platform_decoder_async, prewarm_platform_encoder_async};
 pub use plugged_in_platform::{
@@ -238,9 +239,87 @@ pub use plugged_in_media::{MAGIC_NACK, MAGIC_SNK1, SliceNackRequest};
 /// [`plugged_in_protocol::StressDirective`]. Applied only with the host-side
 /// `diagnostics_stress` / owner permission.
 pub const MAGIC_STRS: [u8; 4] = *b"STRS";
+/// Live quality preset control datagram (`VO`, viewer -> host):
+/// `QPRT(4) + seq(u64 BE) + preset(u8)` (13 bytes). Never overrides ABR congestion cuts or relay caps.
+pub const MAGIC_QPRT: [u8; 4] = *b"QPRT";
+/// Host acknowledgement for a sequenced `QPRT` datagram (`VO`, host -> viewer):
+/// `QPRA(4) + seq(u64 BE) + preset(u8)` (13 bytes).
+pub const MAGIC_QPRA: [u8; 4] = *b"QPRA";
+/// Exact wire byte length of `QPRT` and `QPRA` datagrams.
+pub const QUALITY_PRESET_DATAGRAM_LEN: usize = 13;
 /// Authoritative viewer -> host key-state snapshot datagram magic (`PIKS`).
 pub use plugged_in_protocol::MAGIC_PIKS;
 pub(crate) const MAX_HOLD_US: u32 = 10_000_000;
+
+fn parse_quality_preset_byte(byte: u8) -> Option<plugged_in_protocol::QualityPreset> {
+    match byte {
+        0 => Some(plugged_in_protocol::QualityPreset::Auto),
+        1 => Some(plugged_in_protocol::QualityPreset::CrispText),
+        2 => Some(plugged_in_protocol::QualityPreset::LowLatencyMotion),
+        _ => None,
+    }
+}
+
+fn encode_tagged_quality_preset(
+    magic: [u8; 4],
+    seq: u64,
+    preset: plugged_in_protocol::QualityPreset,
+) -> Bytes {
+    let mut out = [0u8; QUALITY_PRESET_DATAGRAM_LEN];
+    out[0..4].copy_from_slice(&magic);
+    out[4..12].copy_from_slice(&seq.to_be_bytes());
+    out[12] = preset as u8;
+    Bytes::copy_from_slice(&out)
+}
+
+fn decode_tagged_quality_preset(
+    magic: [u8; 4],
+    dgram: &[u8],
+) -> Option<(u64, plugged_in_protocol::QualityPreset)> {
+    if dgram.len() != QUALITY_PRESET_DATAGRAM_LEN || dgram[0..4] != magic {
+        return None;
+    }
+    let seq = u64::from_be_bytes(dgram[4..12].try_into().ok()?);
+    if seq == 0 {
+        return None;
+    }
+    let preset = parse_quality_preset_byte(dgram[12])?;
+    Some((seq, preset))
+}
+
+/// Encode a sequenced 13-byte `QPRT` live quality preset datagram.
+#[must_use]
+pub fn encode_quality_preset_datagram(
+    seq: u64,
+    preset: plugged_in_protocol::QualityPreset,
+) -> Bytes {
+    encode_tagged_quality_preset(MAGIC_QPRT, seq, preset)
+}
+
+/// Decode a sequenced 13-byte `QPRT` live quality preset datagram (`None` when malformed or `seq == 0`).
+#[must_use]
+pub fn decode_quality_preset_datagram(
+    dgram: &[u8],
+) -> Option<(u64, plugged_in_protocol::QualityPreset)> {
+    decode_tagged_quality_preset(MAGIC_QPRT, dgram)
+}
+
+/// Encode a sequenced 13-byte `QPRA` host acknowledgement datagram.
+#[must_use]
+pub fn encode_quality_preset_ack_datagram(
+    seq: u64,
+    preset: plugged_in_protocol::QualityPreset,
+) -> Bytes {
+    encode_tagged_quality_preset(MAGIC_QPRA, seq, preset)
+}
+
+/// Decode a sequenced 13-byte `QPRA` host acknowledgement datagram (`None` when malformed or `seq == 0`).
+#[must_use]
+pub fn decode_quality_preset_ack_datagram(
+    dgram: &[u8],
+) -> Option<(u64, plugged_in_protocol::QualityPreset)> {
+    decode_tagged_quality_preset(MAGIC_QPRA, dgram)
+}
 
 /// Encode an `STRS` stress directive datagram.
 #[must_use]
@@ -436,6 +515,8 @@ pub enum PinnedControlDatagramOutcome {
     VideoAck(VideoAckData),
     /// `STRS` stress directive decoded (caller should authorize and apply it).
     StressDirective(plugged_in_protocol::StressDirective),
+    /// `QPRT` live quality preset decoded (caller should update encoder & refiner policy).
+    QualityPreset(plugged_in_protocol::QualityPreset),
     /// `PIKS` authoritative key-state snapshot handled.
     KeyStateSnapshot { accepted: bool, released: u32 },
     /// `PIIN` input event handled (`injected` is `true` iff OS injection committed).
@@ -458,6 +539,8 @@ pub struct PinnedHostInputProcessor {
     last_pointer_kind: Option<plugged_in_protocol::InputKind>,
     saw_piks: bool,
     last_accepted_snapshot: Option<plugged_in_protocol::KeyStateSnapshot>,
+    last_preset_seq: u64,
+    last_preset: plugged_in_protocol::QualityPreset,
     stats: std::sync::Arc<PinnedHostStats>,
     first_rx: Option<std::sync::Arc<tokio::sync::Notify>>,
     last_injected_input_seq: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
@@ -493,6 +576,8 @@ impl PinnedHostInputProcessor {
             last_pointer_kind: None,
             saw_piks: false,
             last_accepted_snapshot: None,
+            last_preset_seq: 0,
+            last_preset: plugged_in_protocol::QualityPreset::Auto,
             stats,
             first_rx: None,
             last_injected_input_seq: None,
@@ -521,6 +606,8 @@ impl PinnedHostInputProcessor {
             last_pointer_kind: None,
             saw_piks: false,
             last_accepted_snapshot: None,
+            last_preset_seq: 0,
+            last_preset: plugged_in_protocol::QualityPreset::Auto,
             stats,
             first_rx: Some(first_rx),
             last_injected_input_seq: Some(last_injected_input_seq),
@@ -649,6 +736,28 @@ impl PinnedHostInputProcessor {
                 return PinnedControlDatagramOutcome::StressDirective(directive);
             }
             return PinnedControlDatagramOutcome::Ignored;
+        }
+        if dgram.len() == QUALITY_PRESET_DATAGRAM_LEN && dgram[0..4] == MAGIC_QPRT {
+            let Some((seq, preset)) = decode_quality_preset_datagram(dgram) else {
+                return PinnedControlDatagramOutcome::Ignored;
+            };
+            self.note_control_rx();
+            if seq < self.last_preset_seq {
+                // Reject stale out-of-order datagrams so a delayed older selection never reverts
+                // a newer preset.
+                return PinnedControlDatagramOutcome::Ignored;
+            }
+            if seq == self.last_preset_seq {
+                // Duplicate of the latest applied seq: echo QPRA so lost acks converge cleanly.
+                let _ = ctrl_session
+                    .send_raw_datagram(encode_quality_preset_ack_datagram(seq, self.last_preset));
+                return PinnedControlDatagramOutcome::Ignored;
+            }
+            self.last_preset_seq = seq;
+            self.last_preset = preset;
+            self.stats.set_quality_preset(preset);
+            let _ = ctrl_session.send_raw_datagram(encode_quality_preset_ack_datagram(seq, preset));
+            return PinnedControlDatagramOutcome::QualityPreset(preset);
         }
         if dgram.len() == KEY_STATE_SNAPSHOT_DATAGRAM_LEN && dgram[0..4] == MAGIC_PIKS {
             // Hard refusal: `PIKS` snapshots on a `ViewOnly` session are never decoded,
@@ -1748,6 +1857,114 @@ mod tests {
                 accepted: true,
                 injected: true,
             }
+        );
+    }
+
+    #[test]
+    fn quality_preset_control_datagram_roundtrips_and_updates_stats() {
+        use plugged_in_protocol::QualityPreset;
+
+        let stats = Arc::new(PinnedHostStats::new());
+        assert_eq!(stats.quality_preset(), QualityPreset::Auto);
+
+        // Non-collision check against all existing VO/VI datagram magics.
+        let known_magics: [[u8; 4]; 15] = [
+            MAGIC_CLKP, MAGIC_CLKR, MAGIC_SYNC, MAGIC_RDY0, MAGIC_VACK, MAGIC_VCFG, MAGIC_EXTM,
+            MAGIC_SFEC, MAGIC_AUVO, MAGIC_ARED, MAGIC_UMIC, MAGIC_UCAM, MAGIC_UMPC, MAGIC_STRS,
+            MAGIC_PIKS,
+        ];
+        assert_ne!(MAGIC_QPRT, MAGIC_QPRA);
+        for m in known_magics {
+            assert_ne!(MAGIC_QPRT, m, "MAGIC_QPRT collides with {m:?}");
+            assert_ne!(MAGIC_QPRA, m, "MAGIC_QPRA collides with {m:?}");
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (viewer_sim, host_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 11);
+        let mut proc = PinnedHostInputProcessor::new(false, None, Arc::clone(&stats));
+        let recv_ack = |sim: &plugged_in_transport::SimSession| {
+            rt.block_on(async {
+                use plugged_in_transport::TransportSession;
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    sim.recv_raw_datagram(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+            })
+        };
+
+        let mut seq = 0u64;
+        for preset in [
+            QualityPreset::CrispText,
+            QualityPreset::LowLatencyMotion,
+            QualityPreset::Auto,
+        ] {
+            seq += 1;
+            let pkt = encode_quality_preset_datagram(seq, preset);
+            assert_eq!(pkt.len(), QUALITY_PRESET_DATAGRAM_LEN);
+            assert_eq!(decode_quality_preset_datagram(&pkt), Some((seq, preset)));
+            // Allowed even in ViewOnly mode because it does not inject input.
+            let outcome = proc.handle_control_datagram(&host_sim, &pkt, 100);
+            assert_eq!(outcome, PinnedControlDatagramOutcome::QualityPreset(preset));
+            assert_eq!(stats.quality_preset(), preset);
+            let ack = recv_ack(&viewer_sim).expect("host must echo QPRA");
+            assert_eq!(
+                decode_quality_preset_ack_datagram(&ack),
+                Some((seq, preset))
+            );
+        }
+
+        // Delayed older QPRT (seq=2 < last_preset_seq=3) is ignored and must NOT revert stats.
+        let stale = encode_quality_preset_datagram(2, QualityPreset::LowLatencyMotion);
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &stale, 150),
+            PinnedControlDatagramOutcome::Ignored
+        );
+        assert_eq!(stats.quality_preset(), QualityPreset::Auto);
+        assert!(recv_ack(&viewer_sim).is_none());
+
+        // Duplicate latest QPRT (seq=3 == last_preset_seq=3) echoes QPRA(3, Auto) for lost-ack convergence.
+        let dup = encode_quality_preset_datagram(3, QualityPreset::CrispText);
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &dup, 160),
+            PinnedControlDatagramOutcome::Ignored
+        );
+        assert_eq!(stats.quality_preset(), QualityPreset::Auto);
+        let dup_ack = recv_ack(&viewer_sim).expect("host must re-echo QPRA for duplicate seq");
+        assert_eq!(
+            decode_quality_preset_ack_datagram(&dup_ack),
+            Some((3, QualityPreset::Auto))
+        );
+
+        // Malformed, zero-seq, wrong-len, and invalid preset byte QPRT/QPRA datagrams are rejected.
+        assert_eq!(decode_quality_preset_datagram(b"QPRT"), None);
+        assert_eq!(decode_quality_preset_datagram(b"QPRT\xFF\xFF"), None);
+        assert_eq!(
+            decode_quality_preset_datagram(&encode_quality_preset_datagram(
+                0,
+                QualityPreset::CrispText
+            )),
+            None
+        );
+        let mut bad_preset = encode_quality_preset_datagram(4, QualityPreset::Auto).to_vec();
+        bad_preset[12] = 9;
+        assert_eq!(decode_quality_preset_datagram(&bad_preset), None);
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &bad_preset, 200),
+            PinnedControlDatagramOutcome::Ignored
+        );
+        let mut wrong = Vec::from(&MAGIC_QPRT[..]);
+        wrong.extend_from_slice(&ControlMessage::TelemetryRequest.to_bytes().unwrap());
+        assert_eq!(decode_quality_preset_datagram(&wrong), None);
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &wrong, 200),
+            PinnedControlDatagramOutcome::Ignored
         );
     }
 }

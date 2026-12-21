@@ -963,6 +963,7 @@ struct PendingScreenViewerOffer {
     viewer_media_candidates: Vec<CandidateAddr>,
     expires_at: Instant,
     expires_at_unix_s: u64,
+    viewer_video_chroma: Option<VideoChromaCapabilities>,
     custody: ViewerCustody,
 }
 
@@ -3468,6 +3469,8 @@ impl SeatService {
             };
 
         let expires_at_unix_s = now_unix_secs().saturating_add(OFFER_TTL_SECS);
+        let local_chroma = local_chroma_capabilities();
+        let advertised_chroma = (!local_chroma.is_nv12_only()).then_some(local_chroma);
         let offer = ScreenShareOffer {
             protocol_version: SEAT_PROTOCOL_VERSION,
             session_id: session_id.clone(),
@@ -3488,6 +3491,7 @@ impl SeatService {
             iroh: None,
             max_fps,
             pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::eager_and_lazy()),
+            video_chroma: advertised_chroma,
             // Advertise Tier 3 WAN capability (and the operator relay) when enabled.
             relay: (self.options.iroh_tier.enabled
                 && direction == ScreenDialDirection::ViewerDialsHost)
@@ -3511,6 +3515,7 @@ impl SeatService {
             viewer_media_candidates: media_cands,
             expires_at: Instant::now() + Duration::from_secs(OFFER_TTL_SECS),
             expires_at_unix_s,
+            viewer_video_chroma: advertised_chroma,
             custody,
         };
         Ok((offer, pending))
@@ -3699,6 +3704,7 @@ impl SeatService {
                     iroh: None,
                     relay: None,
                     pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::none()),
+                    video_chroma: None,
                 },
             };
         }
@@ -3727,29 +3733,33 @@ impl SeatService {
         // Keyed by generation, so it never touches a newer accept of the same session.
         drop(custody);
         match res {
-            Ok(started) => SeatResponse::ScreenAnswer {
-                answer: ScreenShareAnswer {
-                    protocol_version: SEAT_PROTOCOL_VERSION,
-                    session_id: offer.session_id,
-                    pin_scheme: offer.pin_scheme,
-                    direction: offer.direction,
-                    host_node_id: started.host_node_id,
-                    host_media_node_id: Some(started.host_media_node_id),
-                    host_label: self.host_name.clone(),
-                    source_mode,
-                    permissions: started.permissions,
-                    allow_input: started.permissions == ScreenPermission::Interactive,
-                    control_candidates: started.control_candidates,
-                    media_candidates: started.media_candidates,
-                    candidates: Vec::new(),
-                    topology,
-                    readiness: SeatReadiness::Ready,
-                    os_permissions: permissions,
-                    iroh: started.iroh,
-                    relay: started.relay,
-                    pifs_capabilities: Some(started.pifs_capabilities),
-                },
-            },
+            Ok(started) => {
+                let local_chroma = local_chroma_capabilities();
+                SeatResponse::ScreenAnswer {
+                    answer: ScreenShareAnswer {
+                        protocol_version: SEAT_PROTOCOL_VERSION,
+                        session_id: offer.session_id,
+                        pin_scheme: offer.pin_scheme,
+                        direction: offer.direction,
+                        host_node_id: started.host_node_id,
+                        host_media_node_id: Some(started.host_media_node_id),
+                        host_label: self.host_name.clone(),
+                        source_mode,
+                        permissions: started.permissions,
+                        allow_input: started.permissions == ScreenPermission::Interactive,
+                        control_candidates: started.control_candidates,
+                        media_candidates: started.media_candidates,
+                        candidates: Vec::new(),
+                        topology,
+                        readiness: SeatReadiness::Ready,
+                        os_permissions: permissions,
+                        iroh: started.iroh,
+                        relay: started.relay,
+                        pifs_capabilities: Some(started.pifs_capabilities),
+                        video_chroma: (!local_chroma.is_nv12_only()).then_some(local_chroma),
+                    },
+                }
+            }
             Err(r) => reject(r),
         }
     }
@@ -4345,13 +4355,14 @@ impl SeatService {
         recovery.enabled = true;
         let task_provider = Arc::clone(&provider);
         let sup_task = Arc::clone(&supervisor);
-        let (offer_video_capability, _negotiated_chroma) =
+        let (offer_video_capability, negotiated_chroma) =
             resolve_offer_video_capability_with_chroma(
                 offer.max_fps,
                 Some(local_chroma_capabilities()),
-                None,
+                offer.video_chroma,
                 false,
             );
+        let negotiated_pixel_format = plugged_in_session::PixelFormat::from(negotiated_chroma);
         let task = tokio::spawn(async move {
             let legs = legs_task;
             // A stop can win the race to this task's first poll: start no capture then.
@@ -4366,10 +4377,11 @@ impl SeatService {
             let mut started_capture = if stopped {
                 None
             } else {
-                PrestartedMonitorCapture::try_start_for(
+                PrestartedMonitorCapture::try_start_for_with_format(
                     host_source,
                     cursor_owner,
                     offer_video_capability,
+                    Some(negotiated_pixel_format),
                     None,
                 )
             };
@@ -4502,6 +4514,7 @@ impl SeatService {
                     high_entropy_synthetic: false,
                     vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
                     receiver_video_capability: offer_video_capability,
+                    pixel_format: Some(negotiated_pixel_format),
                     diagnostics_stress,
                     relay_clamp: Some(relay_clamp),
                     recovery: Some(recovery),
@@ -4674,6 +4687,12 @@ impl SeatService {
                 pending.viewer_media_candidates.clone(),
             ),
         };
+        let (_, negotiated_chroma) = resolve_offer_video_capability_with_chroma(
+            None,
+            answer.video_chroma,
+            pending.viewer_video_chroma,
+            false,
+        );
         let grant = ViewerSessionGrant {
             session_id: pending.session_id.clone(),
             host_label: answer.host_label.clone(),
@@ -4689,6 +4708,8 @@ impl SeatService {
             carrier_tier: None,
             iroh: answer.iroh.clone(),
             relay: answer.relay.clone(),
+            negotiated_chroma: (negotiated_chroma != NegotiatedChroma::Nv12)
+                .then_some(negotiated_chroma),
         };
         let allow_input = answer.permissions == ScreenPermission::Interactive;
         let label = pending.peer_label.clone();
@@ -5743,12 +5764,15 @@ fn validate_screen_offer(offer: &ScreenShareOffer) -> Result<ValidatedScreenOffe
 
 /// Hardware HEVC chroma capabilities advertised by this host platform.
 ///
-/// Apple Silicon (`macOS` + `aarch64`) supports hardware `HEVC_Main444_AutoLevel` (`'444f'`);
-/// Linux/AMD VA-API and Intel Macs advertise NV12 (4:2:0) only.
+/// Apple Silicon (`macOS` + `aarch64`) supports hardware `HEVC_Main444_AutoLevel` (`'444f'`)
+/// and Main 10 `P010` (`'xf20'`/`'x420'`); Linux/AMD VA-API and iOS/iPadOS advertise Main 10
+/// `P010` only; other targets advertise NV12 (4:2:0 8-bit) only.
 #[must_use]
 pub const fn local_chroma_capabilities() -> VideoChromaCapabilities {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        VideoChromaCapabilities::apple_hevc_444_8()
+        VideoChromaCapabilities::apple_hevc_444_8_and_p010_10()
+    } else if cfg!(any(target_os = "linux", target_os = "ios")) {
+        VideoChromaCapabilities::hevc_p010_10()
     } else {
         VideoChromaCapabilities::nv12_only()
     }
@@ -7231,6 +7255,7 @@ mod tests {
             relay: None,
             max_fps: None,
             pifs_capabilities: None,
+            video_chroma: None,
         }
     }
 
@@ -7262,6 +7287,7 @@ mod tests {
             iroh: None,
             relay: None,
             pifs_capabilities: None,
+            video_chroma: None,
         }
     }
 
@@ -12244,34 +12270,82 @@ mod tests {
     }
 
     #[test]
+    fn p010_negotiation_flows_to_pixel_format_with_legacy_nv12_fallback() {
+        let p010 = Some(VideoChromaCapabilities::hevc_p010_10());
+        let (_cap, chroma) =
+            resolve_offer_video_capability_with_chroma(Some(60), p010, p010, false);
+        assert_eq!(chroma, NegotiatedChroma::P010);
+        assert_eq!(
+            plugged_in_session::PixelFormat::from(chroma),
+            plugged_in_session::PixelFormat::P010
+        );
+
+        let (_cap, legacy_chroma) =
+            resolve_offer_video_capability_with_chroma(Some(60), p010, None, false);
+        assert_eq!(legacy_chroma, NegotiatedChroma::Nv12);
+        assert_eq!(
+            plugged_in_session::PixelFormat::from(legacy_chroma),
+            plugged_in_session::PixelFormat::Nv12
+        );
+    }
+
+    #[test]
     fn chroma_capability_negotiation_matrix_and_platform_default() {
-        let apple = Some(VideoChromaCapabilities::apple_hevc_444_8());
-        let linux = Some(VideoChromaCapabilities::nv12_only());
+        let apple_both = Some(VideoChromaCapabilities::apple_hevc_444_8_and_p010_10());
+        let apple_444_only = Some(VideoChromaCapabilities::apple_hevc_444_8());
+        let linux_p010 = Some(VideoChromaCapabilities::hevc_p010_10());
+        let nv12 = Some(VideoChromaCapabilities::nv12_only());
         let legacy = None;
 
-        // Apple <-> Apple negotiates P444_8 only when opted in, preserving max_fps capability.
+        // Apple <-> Apple negotiates P444_8 only when opted in; otherwise falls through to P010.
         let (cap, chroma) =
-            resolve_offer_video_capability_with_chroma(Some(120), apple, apple, true);
+            resolve_offer_video_capability_with_chroma(Some(120), apple_both, apple_both, true);
         assert_eq!(cap, Some(ReceiverVideoCapability::hevc_4k120()));
         assert_eq!(chroma, NegotiatedChroma::P444_8);
 
         let (cap, chroma) =
-            resolve_offer_video_capability_with_chroma(Some(120), apple, apple, false);
+            resolve_offer_video_capability_with_chroma(Some(120), apple_both, apple_both, false);
+        assert_eq!(cap, Some(ReceiverVideoCapability::hevc_4k120()));
+        assert_eq!(chroma, NegotiatedChroma::P010);
+
+        let (cap, chroma) = resolve_offer_video_capability_with_chroma(
+            Some(120),
+            apple_444_only,
+            apple_444_only,
+            false,
+        );
         assert_eq!(cap, Some(ReceiverVideoCapability::hevc_4k120()));
         assert_eq!(chroma, NegotiatedChroma::Nv12);
 
         // Legacy max_fps=None fallback is preserved even when P444_8 is negotiated.
-        let (cap, chroma) = resolve_offer_video_capability_with_chroma(None, apple, apple, true);
+        let (cap, chroma) =
+            resolve_offer_video_capability_with_chroma(None, apple_both, apple_both, true);
         assert_eq!(cap, None);
         assert_eq!(chroma, NegotiatedChroma::P444_8);
 
-        // Cross-platform and legacy peer pairs ALWAYS fall back to NV12.
+        // Real cross-platform Mac <-> Linux (and Linux <-> Linux) negotiate Main 10 P010.
         for (host, viewer) in [
-            (apple, linux),
-            (linux, apple),
-            (linux, linux),
-            (apple, legacy),
-            (legacy, apple),
+            (apple_both, linux_p010),
+            (linux_p010, apple_both),
+            (linux_p010, linux_p010),
+        ] {
+            let (_cap, chroma) =
+                resolve_offer_video_capability_with_chroma(Some(60), host, viewer, true);
+            assert_eq!(
+                chroma,
+                NegotiatedChroma::P010,
+                "expected P010 for host={host:?}, viewer={viewer:?}"
+            );
+        }
+
+        // Legacy (None) and NV12-only peers ALWAYS fall back to NV12.
+        for (host, viewer) in [
+            (apple_both, nv12),
+            (linux_p010, nv12),
+            (apple_both, legacy),
+            (legacy, apple_both),
+            (linux_p010, legacy),
+            (legacy, linux_p010),
             (legacy, legacy),
         ] {
             let (_cap, chroma) =
@@ -12283,9 +12357,11 @@ mod tests {
             );
         }
 
-        // Local platform capability matches hardware HEVC 4:4:4 availability.
+        // Local platform capability advertises hardware HEVC 4:4:4 and/or Main 10 P010 support.
         let expected_local = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            VideoChromaCapabilities::apple_hevc_444_8()
+            VideoChromaCapabilities::apple_hevc_444_8_and_p010_10()
+        } else if cfg!(any(target_os = "linux", target_os = "ios")) {
+            VideoChromaCapabilities::hevc_p010_10()
         } else {
             VideoChromaCapabilities::nv12_only()
         };
@@ -12365,6 +12441,7 @@ mod tests {
                 relay: answer.relay.clone(),
                 iroh: answer.iroh.clone(),
                 carrier_tier: None,
+                negotiated_chroma: None,
             };
 
         // Case 1: Interactive + offer.pifs_capabilities == None (`swd` direct-offer path)

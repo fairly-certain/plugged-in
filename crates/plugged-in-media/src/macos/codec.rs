@@ -305,6 +305,7 @@ pub struct MacHevcEncoder {
     callback_token: usize,
     config: EncoderConfig,
     frame_counter: i64,
+    quality_preset: plugged_in_protocol::QualityPreset,
     data_rate_limits_active: bool,
     data_rate_limits_initial_status: Option<ffi::OSStatus>,
     data_rate_limits_last_status: Option<ffi::OSStatus>,
@@ -444,6 +445,7 @@ impl MacHevcEncoder {
             let mut owned_profile_guard: Option<CfGuard> = None;
             let profile_level = match config.pixel_format {
                 PixelFormat::Nv12 => ffi::kVTProfileLevel_HEVC_Main_AutoLevel,
+                PixelFormat::P010 => ffi::kVTProfileLevel_HEVC_Main10_AutoLevel,
                 PixelFormat::P422_10 => ffi::kVTProfileLevel_HEVC_Main42210_AutoLevel,
                 PixelFormat::P444_8 => {
                     // `kVTProfileLevel_HEVC_Main444_AutoLevel` is advertised at runtime by Apple
@@ -509,10 +511,45 @@ impl MacHevcEncoder {
             callback_token,
             config,
             frame_counter: 0,
+            quality_preset: plugged_in_protocol::QualityPreset::Auto,
             data_rate_limits_active,
             data_rate_limits_initial_status,
             data_rate_limits_last_status: data_rate_limits_initial_status,
         })
+    }
+
+    /// Apply a live viewer-selected [`plugged_in_protocol::QualityPreset`] on the active
+    /// `VTCompressionSession` without recreating it or modifying `DataRateLimits` / bitrate:
+    /// - `CrispText`: `PrioritizeEncodingSpeedOverQuality = false`
+    /// - `Auto` / `LowLatencyMotion`: `PrioritizeEncodingSpeedOverQuality = true`
+    pub fn set_quality_preset(
+        &mut self,
+        preset: plugged_in_protocol::QualityPreset,
+    ) -> Result<(), MediaError> {
+        if preset == self.quality_preset {
+            return Ok(());
+        }
+        // SAFETY: `self.session` is live and both key/value are SDK constants.
+        let st = unsafe {
+            let speed_over_quality = match preset {
+                plugged_in_protocol::QualityPreset::CrispText => ffi::kCFBooleanFalse,
+                plugged_in_protocol::QualityPreset::Auto
+                | plugged_in_protocol::QualityPreset::LowLatencyMotion => ffi::kCFBooleanTrue,
+            };
+            ffi::VTSessionSetProperty(
+                self.session.cast(),
+                ffi::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                speed_over_quality,
+            )
+        };
+        if st != 0 {
+            return Err(MediaError::OsStatus {
+                context: "VTSessionSetProperty(PrioritizeEncodingSpeedOverQuality)",
+                status: st,
+            });
+        }
+        self.quality_preset = preset;
+        Ok(())
     }
 
     /// Returns `true` when VideoToolbox selected Apple Silicon's hardware Media Engine.
@@ -1268,6 +1305,81 @@ mod tests {
             assert!(
                 report.max_colorbar_err <= 8,
                 "422-10b frame {frame_id} color bar err too high: {}",
+                report.max_colorbar_err
+            );
+        }
+    }
+
+    #[test]
+    fn macos_videotoolbox_hevc_p010_gradient_roundtrip_and_preset() {
+        use plugged_in_protocol::QualityPreset;
+
+        let width = 1280u32;
+        let height = 720u32;
+        let cfg = EncoderConfig {
+            width,
+            height,
+            fps: 60,
+            target_bitrate_bps: 20_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::P010,
+            matrix: ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: EncoderConfig::default_vt_data_rate_limit_multiplier(),
+        };
+        let mut enc = MacHevcEncoder::new(cfg).expect("create VT HEVC Main10 P010 encoder");
+        assert!(
+            enc.is_hardware_accelerated(),
+            "HEVC Main10 P010 must run on Apple Silicon Media Engine hardware"
+        );
+        let limits_before = enc.data_rate_limits_active();
+        enc.set_quality_preset(QualityPreset::CrispText)
+            .expect("set CrispText on VTCompressionSession");
+        assert_eq!(
+            enc.data_rate_limits_active(),
+            limits_before,
+            "quality preset must never disturb DataRateLimits"
+        );
+        enc.set_quality_preset(QualityPreset::LowLatencyMotion)
+            .expect("set LowLatencyMotion on VTCompressionSession");
+        enc.set_quality_preset(QualityPreset::Auto)
+            .expect("restore Auto on VTCompressionSession");
+
+        let mut dec = MacHevcDecoder::with_format(PixelFormat::P010, ColorMatrix::Bt709Full);
+        let mut src_pb = MacPixelBuffer::new_with_format(
+            width,
+            height,
+            PixelFormat::P010,
+            ColorMatrix::Bt709Full,
+        )
+        .expect("create xf20 IOSurface CVPixelBuffer");
+
+        // Encode 10-bit gradient ramp + test card frames and verify Main10 decode produces P010.
+        for frame_id in 1..=3u32 {
+            let (yuv, ref_rgba) =
+                generate_test_card_with_format(width, height, frame_id, PixelFormat::P010);
+            src_pb.copy_from_nv12(yuv.planes()).unwrap();
+            let encoded = enc
+                .encode_pixel_buffer(&src_pb, frame_id, frame_id as u64 * 16_666, frame_id == 1)
+                .expect("encode HEVC Main10 P010 frame");
+            let decoded = dec.decode(&encoded).expect("decode HEVC Main10 P010 frame");
+            assert!(decoded.is_gpu_backed());
+            assert_eq!(decoded.pixel_format, PixelFormat::P010);
+            let decoded_rgba = decoded
+                .with_nv12_planes(nv12_to_rgba_bt709_full)
+                .expect("read decoded P010 planes");
+            let report = verify_rendered_rgba(&ref_rgba, &decoded_rgba, width, height, frame_id);
+            assert!(
+                report.barcode_ok,
+                "P010 frame {frame_id} barcode failed: {report:?}"
+            );
+            assert!(
+                report.psnr_db >= 35.0,
+                "P010 frame {frame_id} PSNR too low: {:.2} dB",
+                report.psnr_db
+            );
+            assert!(
+                report.max_colorbar_err <= 8,
+                "P010 frame {frame_id} color bar err too high: {}",
                 report.max_colorbar_err
             );
         }

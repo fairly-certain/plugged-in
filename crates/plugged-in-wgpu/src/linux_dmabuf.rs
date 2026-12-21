@@ -1,6 +1,7 @@
-//! Zero-copy Linux `DMA-BUF` (`VA-API` NV12) → Vulkan `VkImage` (`VK_FORMAT_G8_B8R8_2PLANE_420_UNORM`
-//! with `VK_EXT_image_drm_format_modifier`) → `wgpu::Texture` (`TextureFormat::NV12`) import with
-//! pinned `(st_dev, st_ino)` surface-pool caching.
+//! Zero-copy Linux `DMA-BUF` (`VA-API` NV12 / P010) → Vulkan `VkImage`
+//! (`VK_FORMAT_G8_B8R8_2PLANE_420_UNORM` / `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`
+//! with `VK_EXT_image_drm_format_modifier`) → `wgpu::Texture` (`TextureFormat::NV12` /
+//! `TextureFormat::P010`) import with pinned `(st_dev, st_ino)` surface-pool caching.
 //!
 //! Eliminates `hwdownload`, 1 MB pipe readback, and 3.11 MB/frame CPU→GPU `write_texture` uploads.
 
@@ -8,8 +9,46 @@ use std::os::fd::IntoRawFd;
 
 use ash::vk;
 use plugged_in_media::linux::LinuxDmabufFrame;
+use plugged_in_media::linux::gst_ffi::{DRM_FORMAT_NV12, DRM_FORMAT_P010};
 
 const MAX_CACHED_SURFACES: usize = 16;
+
+#[derive(Clone, Copy)]
+struct DmabufFormatSpec {
+    label: &'static str,
+    wgpu_feature: wgpu::Features,
+    wgpu_format: wgpu::TextureFormat,
+    wgpu_y_format: wgpu::TextureFormat,
+    wgpu_uv_format: wgpu::TextureFormat,
+    vk_format: vk::Format,
+    vk_view_formats: [vk::Format; 2],
+}
+
+fn dmabuf_format_spec(drm_fourcc: u32) -> Result<DmabufFormatSpec, String> {
+    match drm_fourcc {
+        DRM_FORMAT_NV12 => Ok(DmabufFormatSpec {
+            label: "NV12",
+            wgpu_feature: wgpu::Features::TEXTURE_FORMAT_NV12,
+            wgpu_format: wgpu::TextureFormat::NV12,
+            wgpu_y_format: wgpu::TextureFormat::R8Unorm,
+            wgpu_uv_format: wgpu::TextureFormat::Rg8Unorm,
+            vk_format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            vk_view_formats: [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM],
+        }),
+        DRM_FORMAT_P010 => Ok(DmabufFormatSpec {
+            label: "P010",
+            wgpu_feature: wgpu::Features::TEXTURE_FORMAT_P010,
+            wgpu_format: wgpu::TextureFormat::P010,
+            wgpu_y_format: wgpu::TextureFormat::R16Unorm,
+            wgpu_uv_format: wgpu::TextureFormat::Rg16Unorm,
+            vk_format: vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            vk_view_formats: [vk::Format::R16_UNORM, vk::Format::R16G16_UNORM],
+        }),
+        other => Err(format!(
+            "unsupported DMA-BUF fourcc {other:#x}; expected NV12 or P010"
+        )),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DmabufCacheKey {
@@ -68,23 +107,20 @@ impl DmabufImportCache {
         dmabuf: &LinuxDmabufFrame,
         make_bind_group: impl FnOnce(&wgpu::TextureView, &wgpu::TextureView) -> wgpu::BindGroup,
     ) -> Result<(&wgpu::BindGroup, bool), String> {
-        // Strictly validate NV12 format, 2 planes, positive strides, and single-BO identity
+        // Strictly validate NV12/P010 format, 2 planes, positive strides, and single-BO identity
         // BEFORE cache lookup so mismatched multi-BO surfaces can never alias a cached bind group.
-        let fourcc_nv12 = u32::from_le_bytes(*b"NV12");
-        if dmabuf.drm_fourcc != fourcc_nv12 {
-            return Err(format!(
-                "unsupported DMA-BUF fourcc {:#x}; expected NV12",
-                dmabuf.drm_fourcc
-            ));
-        }
+        let spec = dmabuf_format_spec(dmabuf.drm_fourcc)?;
         if dmabuf.num_planes != 2 || dmabuf.planes[0].stride == 0 || dmabuf.planes[1].stride == 0 {
             return Err(format!(
-                "invalid NV12 DMA-BUF layout (planes={}, strides=[{}, {}])",
-                dmabuf.num_planes, dmabuf.planes[0].stride, dmabuf.planes[1].stride
+                "invalid {} DMA-BUF layout (planes={}, strides=[{}, {}])",
+                spec.label, dmabuf.num_planes, dmabuf.planes[0].stride, dmabuf.planes[1].stride
             ));
         }
         if !dmabuf.is_single_bo() {
-            return Err("disjoint multi-BO NV12 DMA-BUF not supported".into());
+            return Err(format!(
+                "disjoint multi-BO {} DMA-BUF not supported",
+                spec.label
+            ));
         }
 
         let key = DmabufCacheKey::from_frame(dmabuf);
@@ -96,16 +132,16 @@ impl DmabufImportCache {
             return Ok((&self.entries.last().expect("just pushed").bind_group, true));
         }
 
-        let texture = import_nv12_dmabuf_texture(device, dmabuf)?;
+        let texture = import_biplanar_dmabuf_texture(device, dmabuf, spec)?;
         let y_view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("plugged-in-dmabuf-y"),
-            format: Some(wgpu::TextureFormat::R8Unorm),
+            format: Some(spec.wgpu_y_format),
             aspect: wgpu::TextureAspect::Plane0,
             ..Default::default()
         });
         let uv_view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("plugged-in-dmabuf-uv"),
-            format: Some(wgpu::TextureFormat::Rg8Unorm),
+            format: Some(spec.wgpu_uv_format),
             aspect: wgpu::TextureAspect::Plane1,
             ..Default::default()
         });
@@ -130,11 +166,12 @@ fn find_memory_type_index(
     (0..mem_props.memory_type_count).find(|&i| (type_bits_req & (1u32 << i)) != 0)
 }
 
-/// Import a single-BO multi-plane NV12 `DMA-BUF` (including tiled AMD GFX11/RDNA 3 modifiers like
-/// `0x0200000010401b04`) as a native `wgpu::Texture` (`TextureFormat::NV12`).
-fn import_nv12_dmabuf_texture(
+/// Import a single-BO multi-plane NV12 or P010 `DMA-BUF` (including tiled AMD GFX11/RDNA 3
+/// modifiers like `0x0200000010401b04`) as a native `wgpu::Texture`.
+fn import_biplanar_dmabuf_texture(
     device: &wgpu::Device,
     dmabuf: &LinuxDmabufFrame,
+    spec: DmabufFormatSpec,
 ) -> Result<wgpu::Texture, String> {
     if !device
         .features()
@@ -142,17 +179,23 @@ fn import_nv12_dmabuf_texture(
     {
         return Err("wgpu device missing VULKAN_EXTERNAL_MEMORY_DMA_BUF feature".into());
     }
-    if !device
-        .features()
-        .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
-    {
-        return Err("wgpu device missing TEXTURE_FORMAT_NV12 feature".into());
+    if !device.features().contains(spec.wgpu_feature) {
+        return Err(format!(
+            "wgpu device missing {:?} feature",
+            spec.wgpu_feature
+        ));
     }
     if dmabuf.num_planes != 2 {
-        return Err(format!("expected 2 NV12 planes, got {}", dmabuf.num_planes));
+        return Err(format!(
+            "expected 2 {} planes, got {}",
+            spec.label, dmabuf.num_planes
+        ));
     }
     if !dmabuf.is_single_bo() {
-        return Err("disjoint multi-BO NV12 DMA-BUF not yet supported".into());
+        return Err(format!(
+            "disjoint multi-BO {} DMA-BUF not yet supported",
+            spec.label
+        ));
     }
 
     let dup_fd = dmabuf
@@ -160,7 +203,7 @@ fn import_nv12_dmabuf_texture(
         .ok_or_else(|| "failed to dup DMA-BUF plane 0 fd".to_string())?;
 
     let wgpu_desc = wgpu::TextureDescriptor {
-        label: Some("plugged-in-dmabuf-nv12"),
+        label: Some("plugged-in-dmabuf-biplanar"),
         size: wgpu::Extent3d {
             width: dmabuf.width,
             height: dmabuf.height,
@@ -169,13 +212,13 @@ fn import_nv12_dmabuf_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::NV12,
+        format: spec.wgpu_format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     };
 
     let hal_desc = wgpu::hal::TextureDescriptor {
-        label: Some("plugged-in-dmabuf-nv12"),
+        label: Some("plugged-in-dmabuf-biplanar"),
         size: wgpu_desc.size,
         mip_level_count: 1,
         sample_count: 1,
@@ -183,11 +226,11 @@ fn import_nv12_dmabuf_texture(
         format: wgpu_desc.format,
         usage: wgpu::wgt::TextureUses::RESOURCE,
         memory_flags: wgpu::hal::MemoryFlags::empty(),
-        view_formats: vec![wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm],
+        view_formats: vec![spec.wgpu_y_format, spec.wgpu_uv_format],
     };
 
     // SAFETY: Borrows the active `wgpu::hal::api::Vulkan` device to create and bind a
-    // `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM` image backed by `dup_fd`, then transfers full ownership
+    // multi-plane image backed by `dup_fd`, then transfers full ownership
     // of both `vk_image` and `vk_memory` to `wgpu-hal` via `TextureMemory::Dedicated`.
     let hal_tex = unsafe {
         let hal_dev = device
@@ -200,32 +243,27 @@ fn import_nv12_dmabuf_texture(
         // 1. Verify modifier support & DRM memory plane count on this physical device.
         let mut mod_list_count = vk::DrmFormatModifierPropertiesListEXT::default();
         let mut fmt_props2 = vk::FormatProperties2::default().push_next(&mut mod_list_count);
-        raw_instance.get_physical_device_format_properties2(
-            phys,
-            vk::Format::G8_B8R8_2PLANE_420_UNORM,
-            &mut fmt_props2,
-        );
+        raw_instance.get_physical_device_format_properties2(phys, spec.vk_format, &mut fmt_props2);
         let count = mod_list_count.drm_format_modifier_count as usize;
         if count == 0 {
-            return Err("Vulkan driver reports 0 DRM format modifiers for NV12".into());
+            return Err(format!(
+                "Vulkan driver reports 0 DRM format modifiers for {}",
+                spec.label
+            ));
         }
         let mut mod_props = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
         let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default()
             .drm_format_modifier_properties(&mut mod_props);
         let mut fmt_props2 = vk::FormatProperties2::default().push_next(&mut mod_list);
-        raw_instance.get_physical_device_format_properties2(
-            phys,
-            vk::Format::G8_B8R8_2PLANE_420_UNORM,
-            &mut fmt_props2,
-        );
+        raw_instance.get_physical_device_format_properties2(phys, spec.vk_format, &mut fmt_props2);
 
         let matched = mod_props
             .iter()
             .find(|p| p.drm_format_modifier == dmabuf.drm_modifier)
             .ok_or_else(|| {
                 format!(
-                    "Vulkan driver does not support NV12 modifier {:#x}",
-                    dmabuf.drm_modifier
+                    "Vulkan driver does not support {} modifier {:#x}",
+                    spec.label, dmabuf.drm_modifier
                 )
             })?;
         if !matched
@@ -233,14 +271,17 @@ fn import_nv12_dmabuf_texture(
             .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
         {
             return Err(format!(
-                "NV12 modifier {:#x} lacks SAMPLED_IMAGE feature",
-                dmabuf.drm_modifier
+                "{} modifier {:#x} lacks SAMPLED_IMAGE feature",
+                spec.label, dmabuf.drm_modifier
             ));
         }
         if matched.drm_format_modifier_plane_count != dmabuf.num_planes as u32 {
             return Err(format!(
-                "NV12 modifier {:#x} expects {} DRM memory planes, got {}",
-                dmabuf.drm_modifier, matched.drm_format_modifier_plane_count, dmabuf.num_planes
+                "{} modifier {:#x} expects {} DRM memory planes, got {}",
+                spec.label,
+                dmabuf.drm_modifier,
+                matched.drm_format_modifier_plane_count,
+                dmabuf.num_planes
             ));
         }
 
@@ -261,7 +302,7 @@ fn import_nv12_dmabuf_texture(
                 depth_pitch: 0,
             },
         ];
-        let view_formats = [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM];
+        let view_formats = spec.vk_view_formats;
 
         let mut ext_mem_info = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -274,7 +315,7 @@ fn import_nv12_dmabuf_texture(
         let img_info = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::G8_B8R8_2PLANE_420_UNORM)
+            .format(spec.vk_format)
             .extent(vk::Extent3D {
                 width: dmabuf.width,
                 height: dmabuf.height,

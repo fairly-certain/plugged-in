@@ -53,6 +53,8 @@ pub const kCVReturnSuccess: CVReturn = 0;
 pub const kCVPixelBufferLock_ReadOnly: u64 = 1;
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: OSType = 0x3432_3066; // '420f'
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: OSType = 0x3432_3076; // '420v'
+pub const kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: OSType = 0x7866_3230; // 'xf20'
+pub const kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: OSType = 0x7834_3230; // 'x420'
 pub const kCVPixelFormatType_422YpCbCr10BiPlanarFullRange: OSType = 0x7866_3232; // 'xf22'
 pub const kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange: OSType = 0x7834_3232; // 'x422'
 pub const kCVPixelFormatType_444YpCbCr8BiPlanarFullRange: OSType = 0x3434_3466; // '444f'
@@ -413,6 +415,7 @@ unsafe extern "C" {
     pub static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
     pub static kVTProfileLevel_H264_Main_AutoLevel: CFStringRef;
     pub static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
+    pub static kVTProfileLevel_HEVC_Main10_AutoLevel: CFStringRef;
     pub static kVTProfileLevel_HEVC_Main42210_AutoLevel: CFStringRef;
     pub static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 

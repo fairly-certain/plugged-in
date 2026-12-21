@@ -791,6 +791,7 @@ impl SeatClient for FakeSeatClient {
                     relay: None,
                     max_fps: *max_fps,
                     pifs_capabilities: None,
+                    video_chroma: None,
                 };
                 self.screen_sessions().insert(session_id.clone(), session);
                 Ok(SeatResponse::ScreenOffer { offer })
@@ -833,6 +834,7 @@ impl SeatClient for FakeSeatClient {
                         }),
                         relay: offer.relay.clone(),
                         pifs_capabilities: offer.pifs_capabilities,
+                        video_chroma: offer.video_chroma,
                     },
                 })
             }
@@ -872,6 +874,7 @@ impl SeatClient for FakeSeatClient {
                         carrier_tier: None,
                         iroh: answer.iroh.clone(),
                         relay: answer.relay.clone(),
+                        negotiated_chroma: None,
                     }),
                 })
             }
@@ -950,6 +953,7 @@ mod tests {
             relay: None,
             max_fps: None,
             pifs_capabilities: None,
+            video_chroma: None,
         }
     }
 
@@ -1035,6 +1039,7 @@ mod tests {
             iroh: None,
             relay: None,
             pifs_capabilities: None,
+            video_chroma: None,
         };
         let resp = SeatResponse::ScreenAnswer { answer };
         let resp_json = serde_json::to_string(&resp).expect("serialize resp");
@@ -1329,6 +1334,7 @@ mod tests {
             carrier_tier: None,
             iroh: None,
             relay: None,
+            negotiated_chroma: None,
         };
         let answer = ScreenShareAnswer {
             protocol_version: SEAT_PROTOCOL_VERSION,
@@ -1350,6 +1356,7 @@ mod tests {
             iroh: None,
             relay: None,
             pifs_capabilities: None,
+            video_chroma: None,
         };
         let committed = |grant: Option<ViewerSessionGrant>| {
             CannedSeatClient(SeatResponse::ScreenCommitted {

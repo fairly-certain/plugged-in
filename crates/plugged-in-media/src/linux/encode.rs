@@ -3,23 +3,24 @@
 //! `ScreenCast` PipeWire (`pipewiresrc`) and headless NV12 `appsrc` test-card injection.
 
 use std::collections::VecDeque;
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_int, c_ulong, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::linux::gst_ffi::{
     GST_CLOCK_TIME_NONE, GST_FLOW_OK, GST_MAP_READ, GST_MAP_WRITE, GST_PAD_PROBE_OK,
-    GST_PAD_PROBE_TYPE_BUFFER, GST_STATE_CHANGE_FAILURE, GST_STATE_NULL, GST_STATE_PLAYING, GstApi,
-    GstBufferHeader, GstMapInfo, GstPadProbeInfo,
+    GST_PAD_PROBE_REMOVE, GST_PAD_PROBE_TYPE_BUFFER, GST_PAD_PROBE_TYPE_IDLE,
+    GST_STATE_CHANGE_FAILURE, GST_STATE_NULL, GST_STATE_PLAYING, GstApi, GstBufferHeader,
+    GstMapInfo, GstPadProbeInfo,
 };
 use crate::linux::{OwnedPipeline, PipelineTeardown, activate_and_spawn_pipeline};
 use crate::now_monotonic_us;
-use crate::types::{EncodedFrame, EncoderConfig, MediaError, Nv12PlanesRef};
+use crate::types::{EncodedFrame, EncoderConfig, MediaError, Nv12PlanesRef, PixelFormat};
 
 /// Input source for [`LinuxVaapiHevcEncoder`].
 pub enum LinuxEncoderSource {
@@ -37,12 +38,30 @@ pub enum LinuxEncoderSource {
     FinitePattern,
 }
 
+/// Classification of an encoded frame emitted by [`LinuxVaapiHevcEncoder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodedFrameKind {
+    /// Real desktop or synthetic content frame whose pixels may have changed.
+    Content,
+    /// Repeated PipeWire `keepalive-time` frame reusing the previous buffer's `GstMemory` handle.
+    Keepalive,
+    /// Re-injected `VAMemory` frame emitted by [`LinuxVaapiHevcEncoder::trigger_pipewire_refine`].
+    StaticRefine,
+}
+
+/// Encoded frame paired with its [`EncodedFrameKind`] provenance.
+pub struct LinuxEncodedOutput {
+    pub frame: EncodedFrame,
+    pub kind: EncodedFrameKind,
+}
+
 struct SubmittedEncMeta {
     frame_id: u32,
     capture_seq: u64,
     capture_ts_us: u64,
     source_pts_us: u64,
     last_injected_input_seq: u64,
+    kind: EncodedFrameKind,
 }
 
 #[derive(Clone, Copy)]
@@ -51,10 +70,15 @@ struct PipeWireCaptureMeta {
     capture_ts_us: u64,
     source_pts_us: u64,
     last_injected_input_seq: u64,
+    kind: EncodedFrameKind,
 }
 
 const CAPTURE_HISTORY: usize = 64;
 const ENCODED_BACKLOG: usize = 2;
+/// Synthetic PTS namespace (`>= 2^62`, strictly `< GST_CLOCK_TIME_NONE`) tagging frames
+/// re-injected by `PipeWireRefineTap` so `appsink` matches them against `refine_pending`
+/// without ever consuming real PipeWire capture metadata or fabricating a regressing sequence.
+const REFINE_PTS_BASE: u64 = 1u64 << 62;
 /// GStreamer 1.x `GstPadProbeReturn::GST_PAD_PROBE_DROP` (`0`), dropping a raw buffer
 /// upstream before `vapostproc` + `vah265enc` without disturbing the HEVC reference chain.
 const GST_PAD_PROBE_DROP: c_int = 0;
@@ -166,6 +190,7 @@ struct WaitingImage {
     pts: u64,
     ingress_us: u64,
     input_seq: u64,
+    mem0: usize,
 }
 
 #[derive(Default)]
@@ -304,7 +329,13 @@ impl RawQueue {
             let Some(image) = slot.queued.pop_front() else {
                 return false;
             };
-            if !state.admit(now, image.ingress_us, pts, Some(image.input_seq)) {
+            if !state.admit_with_mem0(
+                now,
+                image.ingress_us,
+                pts,
+                Some(image.input_seq),
+                image.mem0,
+            ) {
                 return false;
             }
             slot.recovery = false;
@@ -406,15 +437,45 @@ impl VaHevcConfig {
     }
 }
 
+/// PLAYING-safe `vah265enc` `target-usage` mapping for [`plugged_in_protocol::QualityPreset`].
+///
+/// Verified via `gst-inspect-1.0 vah265enc`: `target-usage` is mutable in `NULL`, `READY`,
+/// `PAUSED`, and `PLAYING` (`min-qp`/`max-qp` are NOT mutable while `PLAYING`).
+const fn vaapi_target_usage_for_preset(preset: plugged_in_protocol::QualityPreset) -> u32 {
+    match preset {
+        plugged_in_protocol::QualityPreset::CrispText => 4,
+        plugged_in_protocol::QualityPreset::Auto => 6,
+        plugged_in_protocol::QualityPreset::LowLatencyMotion => 7,
+    }
+}
+
+/// Return GStreamer raw format name and optional HEVC src profile caps for `pixel_format`.
+fn vaapi_caps_for_format(
+    pixel_format: PixelFormat,
+) -> Result<(&'static str, &'static str), MediaError> {
+    match pixel_format {
+        PixelFormat::Nv12 => Ok(("NV12", "")),
+        PixelFormat::P010 => Ok(("P010_10LE", "profile=main-10,")),
+        other => Err(MediaError::Unavailable(format!(
+            "Linux VA-API HEVC encoder does not support pixel format {other:?}; expected Nv12 or P010"
+        ))),
+    }
+}
+
 struct PipeWireIngressState {
+    api: Option<&'static GstApi>,
     raw: Option<RawQueue>,
     capture_seq: AtomicU64,
+    last_mem0: AtomicUsize,
     pre_encode_gate: PreEncodeAdmissionGate,
     hold_after_first: AtomicBool,
     hold_admitted_first: AtomicBool,
     hold_dropped_count: AtomicU64,
     input_seq_source: OnceLock<Arc<AtomicU64>>,
     pending: Mutex<VecDeque<(u64, PipeWireCaptureMeta)>>,
+    refine_seq: AtomicU64,
+    refine_pending: Mutex<VecDeque<(u64, PipeWireCaptureMeta)>>,
+    last_refine_meta: Mutex<Option<PipeWireCaptureMeta>>,
 }
 
 impl PipeWireIngressState {
@@ -425,14 +486,19 @@ impl PipeWireIngressState {
 
     fn new_with_hold(hold_after_first: bool) -> Self {
         Self {
+            api: None,
             raw: None,
             capture_seq: AtomicU64::new(0),
+            last_mem0: AtomicUsize::new(0),
             pre_encode_gate: PreEncodeAdmissionGate::new(),
             hold_after_first: AtomicBool::new(hold_after_first),
             hold_admitted_first: AtomicBool::new(false),
             hold_dropped_count: AtomicU64::new(0),
             input_seq_source: OnceLock::new(),
             pending: Mutex::new(VecDeque::with_capacity(CAPTURE_HISTORY)),
+            refine_seq: AtomicU64::new(0),
+            refine_pending: Mutex::new(VecDeque::with_capacity(CAPTURE_HISTORY)),
+            last_refine_meta: Mutex::new(None),
         }
     }
 
@@ -491,11 +557,23 @@ impl PipeWireIngressState {
     /// Dropped buffers (either from the post-frame-1 prestart hold gate or from pre-encode
     /// relay pacing) are rejected BEFORE incrementing `capture_seq` or recording into the
     /// bounded timestamp history so they never cause sequence gaps or pollute PTS matching.
+    #[cfg(test)]
     fn on_raw_buffer(&self, ingress_us: u64, buf_pts: u64) -> bool {
-        self.admit(ingress_us, ingress_us, buf_pts, None)
+        self.admit_with_mem0(ingress_us, ingress_us, buf_pts, None, 0)
     }
 
-    fn admit(&self, admit_us: u64, ingress_us: u64, buf_pts: u64, input_seq: Option<u64>) -> bool {
+    fn on_raw_buffer_with_mem0(&self, ingress_us: u64, buf_pts: u64, mem0: usize) -> bool {
+        self.admit_with_mem0(ingress_us, ingress_us, buf_pts, None, mem0)
+    }
+
+    fn admit_with_mem0(
+        &self,
+        admit_us: u64,
+        ingress_us: u64,
+        buf_pts: u64,
+        input_seq: Option<u64>,
+        mem0: usize,
+    ) -> bool {
         if self.hold_after_first.load(Ordering::Acquire)
             && self.hold_admitted_first.load(Ordering::Acquire)
         {
@@ -514,15 +592,98 @@ impl PipeWireIngressState {
             self.hold_dropped_count.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        // `pipewiresrc` keepalive re-emits shallow copies (`gst_mini_object_copy(last_buffer)`)
+        // that share the exact same first `GstMemory*` pointer, whereas fresh compositor frames
+        // cycle across distinct PipeWire pool buffers. Checking `last_mem0` only on admitted frames
+        // ensures a buffer previously dropped by pacing is still treated as fresh content if its
+        // keepalive is the first copy to enter the encoder.
+        let kind = if mem0 != 0 && self.last_mem0.swap(mem0, Ordering::AcqRel) == mem0 {
+            EncodedFrameKind::Keepalive
+        } else {
+            EncodedFrameKind::Content
+        };
         let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let meta = PipeWireCaptureMeta {
             capture_seq: seq,
             capture_ts_us: admit_us,
             source_pts_us: ingress_us,
             last_injected_input_seq: input_seq.unwrap_or_else(|| self.current_input_seq()),
+            kind,
         };
         self.record(buf_pts, meta);
         true
+    }
+
+    /// Non-destructively look up the capture metadata matching `pts` for a buffer passing
+    /// `va_refine_tap:src` (strictly upstream of `vah265enc` / `appsink`, so its entry is still
+    /// live in `pending`). Never falls back to a newer capture at the back of `pending`.
+    fn peek_for_pts(&self, pts: u64) -> Option<PipeWireCaptureMeta> {
+        let pending = self.pending.lock().ok()?;
+        if pts != GST_CLOCK_TIME_NONE {
+            pending
+                .iter()
+                .find(|(stamp, _)| *stamp == pts)
+                .map(|(_, meta)| *meta)
+        } else {
+            pending.front().map(|(_, meta)| *meta)
+        }
+    }
+
+    /// Record dedicated capture metadata snapshotted alongside the retained `VAMemory` buffer
+    /// for a `PipeWireRefineTap` re-injection without touching `pending` or advancing
+    /// `capture_seq`.
+    fn record_refine_for_meta(&self, base: PipeWireCaptureMeta, trigger_us: u64) -> u64 {
+        let seq = self.refine_seq.fetch_add(1, Ordering::Relaxed);
+        let refine_pts = REFINE_PTS_BASE.wrapping_add(seq & ((1u64 << 61) - 1));
+        let meta = PipeWireCaptureMeta {
+            capture_seq: base.capture_seq,
+            capture_ts_us: trigger_us,
+            source_pts_us: base.source_pts_us,
+            last_injected_input_seq: base.last_injected_input_seq,
+            kind: EncodedFrameKind::StaticRefine,
+        };
+        if let Ok(mut last) = self.last_refine_meta.lock() {
+            *last = Some(meta);
+        }
+        if let Ok(mut pending) = self.refine_pending.lock() {
+            if pending.len() == CAPTURE_HISTORY {
+                pending.pop_front();
+            }
+            pending.push_back((refine_pts, meta));
+        }
+        refine_pts
+    }
+
+    fn cancel_refine(&self, refine_pts: u64) {
+        if let Ok(mut pending) = self.refine_pending.lock()
+            && let Some(pos) = pending.iter().rposition(|(stamp, _)| *stamp == refine_pts)
+        {
+            pending.remove(pos);
+        }
+    }
+
+    fn take_refine_for_pts(&self, pts: u64, fallback_ts_us: u64) -> Option<PipeWireCaptureMeta> {
+        if let Ok(mut pending) = self.refine_pending.lock() {
+            if pts != GST_CLOCK_TIME_NONE
+                && let Some(index) = pending.iter().position(|(stamp, _)| *stamp == pts)
+            {
+                pending.drain(..index);
+            }
+            if let Some((_, meta)) = pending.pop_front() {
+                return Some(meta);
+            }
+        }
+        self.last_refine_meta
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|base| PipeWireCaptureMeta {
+                capture_seq: base.capture_seq,
+                capture_ts_us: fallback_ts_us,
+                source_pts_us: base.source_pts_us,
+                last_injected_input_seq: base.last_injected_input_seq,
+                kind: EncodedFrameKind::StaticRefine,
+            })
     }
 
     fn set_input_seq_source(&self, src: Arc<AtomicU64>) {
@@ -586,6 +747,17 @@ unsafe extern "C" fn pipewire_ingress_probe(
     }
     // SAFETY: non-null buffer owned by this pad for this callback.
     let buf_pts = unsafe { (*data).pts };
+    let mem0 = state.api.map_or(0, |api| {
+        // SAFETY: `data` is a live `GstBuffer` owned by this pad for the duration of the probe.
+        unsafe {
+            let raw_buf = data.cast::<c_void>();
+            if (api.gst_buffer_n_memory)(raw_buf) > 0 {
+                (api.gst_buffer_peek_memory)(raw_buf, 0) as usize
+            } else {
+                0
+            }
+        }
+    });
     if let Some(raw) = &state.raw {
         let buffer = data as usize;
         raw.offer(WaitingImage {
@@ -593,10 +765,11 @@ unsafe extern "C" fn pipewire_ingress_probe(
             pts: buf_pts,
             ingress_us,
             input_seq: state.current_input_seq(),
+            mem0,
         });
         return GST_PAD_PROBE_OK;
     }
-    if state.on_raw_buffer(ingress_us, buf_pts) {
+    if state.on_raw_buffer_with_mem0(ingress_us, buf_pts, mem0) {
         GST_PAD_PROBE_OK
     } else {
         GST_PAD_PROBE_DROP
@@ -637,6 +810,261 @@ unsafe extern "C" fn pipewire_ingress_destroy(user_data: *mut c_void) {
         // SAFETY: Reclaims the `Arc<PipeWireIngressState>` reference transferred via `Arc::into_raw`
         // when registering `pipewire_ingress_probe`.
         unsafe { drop(Arc::from_raw(user_data as *const PipeWireIngressState)) };
+    }
+}
+
+/// Retained `VAMemory` buffer paired atomically with the capture metadata of that exact buffer
+/// so a newer capture admitted upstream into `vapostproc` can never stamp its sequence or input
+/// acknowledgement onto an older retained frame's pixels.
+#[derive(Clone, Copy)]
+struct RetainedRefineBuffer {
+    buf_addr: usize,
+    meta: PipeWireCaptureMeta,
+}
+
+/// Shared state for the live PipeWire `va_refine_tap:src` buffer probe that retains a single
+/// `memory:VAMemory` buffer from `vapostproc`'s pool (after Mutter's DMA-BUF has returned) for
+/// re-injection into `vah265enc:sink` during Crisp Still Paint-Over.
+struct PipeWireRefineState {
+    api: &'static GstApi,
+    ingress: Arc<PipeWireIngressState>,
+    last_buf: Mutex<Option<RetainedRefineBuffer>>,
+    closing: AtomicBool,
+}
+
+impl Drop for PipeWireRefineState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.last_buf.lock()
+            && let Some(retained) = guard.take()
+        {
+            // SAFETY: Last owner of `PipeWireRefineState`; release any remaining retained buffer.
+            unsafe { (self.api.gst_mini_object_unref)(retained.buf_addr as *mut c_void) };
+        }
+    }
+}
+
+struct PipeWireRefineTap {
+    pad: *mut c_void,
+    buf_probe_id: c_ulong,
+    state: Arc<PipeWireRefineState>,
+}
+
+// SAFETY: `pad` is owned exclusively by `PipeWireRefineTap` and only accessed during
+// `trigger_pipewire_refine(&mut self)` and `teardown(&mut self)` prior to `STATE_NULL`.
+unsafe impl Send for PipeWireRefineTap {}
+
+impl PipeWireRefineTap {
+    fn install(
+        api: &'static GstApi,
+        pipeline: *mut c_void,
+        ingress: Arc<PipeWireIngressState>,
+    ) -> Option<Self> {
+        // SAFETY: `pipeline` is a live `GstPipeline` containing `capssetter name=va_refine_tap`.
+        let tap = unsafe { api.bin_get_by_name(pipeline, "va_refine_tap") }.ok()?;
+        // SAFETY: `tap` is a live `GstElement`; `"src"` is a valid NUL-terminated pad name.
+        let pad = unsafe { (api.gst_element_get_static_pad)(tap, c"src".as_ptr()) };
+        // SAFETY: Release our temporary ref to the `capssetter` element.
+        unsafe { (api.gst_object_unref)(tap) };
+        if pad.is_null() {
+            return None;
+        }
+        let state = Arc::new(PipeWireRefineState {
+            api,
+            ingress,
+            last_buf: Mutex::new(None),
+            closing: AtomicBool::new(false),
+        });
+        let probe_ptr = Arc::into_raw(Arc::clone(&state)) as *mut c_void;
+        // SAFETY: Registers a `GST_PAD_PROBE_TYPE_BUFFER` probe on `va_refine_tap:src`; GStreamer
+        // invokes `pipewire_refine_destroy` when the probe is removed or the pad is destroyed.
+        let buf_probe_id = unsafe {
+            (api.gst_pad_add_probe)(
+                pad,
+                GST_PAD_PROBE_TYPE_BUFFER,
+                pipewire_refine_buffer_probe,
+                probe_ptr,
+                Some(pipewire_refine_destroy),
+            )
+        };
+        if buf_probe_id == 0 {
+            // SAFETY: Registration of a BUFFER probe failed (never executes synchronously), so
+            // reclaim `probe_ptr` and release `pad`.
+            unsafe {
+                drop(Arc::from_raw(probe_ptr as *const PipeWireRefineState));
+                (api.gst_object_unref)(pad);
+            }
+            return None;
+        }
+        Some(Self {
+            pad,
+            buf_probe_id,
+            state,
+        })
+    }
+
+    fn trigger(&mut self) -> Result<bool, MediaError> {
+        let has_buf = self
+            .state
+            .last_buf
+            .lock()
+            .is_ok_and(|g| !self.state.closing.load(Ordering::Acquire) && g.is_some());
+        if !has_buf || self.pad.is_null() {
+            return Ok(false);
+        }
+        let probe_ptr = Arc::into_raw(Arc::clone(&self.state)) as *mut c_void;
+        // SAFETY: `self.pad` is an owned ref to `va_refine_tap:src` kept alive until `teardown`
+        // (before `STATE_NULL`). GStreamer calls `pipewire_refine_destroy` exactly once when the
+        // one-shot `IDLE` probe finishes (including synchronous execution returning
+        // `GST_PAD_PROBE_REMOVE`, where `gst_pad_add_probe` returns `0`) or on pad teardown.
+        let _probe_id = unsafe {
+            (self.state.api.gst_pad_add_probe)(
+                self.pad,
+                GST_PAD_PROBE_TYPE_IDLE,
+                pipewire_refine_idle_probe,
+                probe_ptr,
+                Some(pipewire_refine_destroy),
+            )
+        };
+        Ok(true)
+    }
+
+    fn teardown(&mut self) {
+        // Hold `last_buf` while flipping `closing` and draining the retained buffer so
+        // `pipewire_refine_buffer_probe` can never retain a fresh buffer after drain.
+        let retained = if let Ok(mut guard) = self.state.last_buf.lock() {
+            self.state.closing.store(true, Ordering::Release);
+            guard.take()
+        } else {
+            self.state.closing.store(true, Ordering::Release);
+            None
+        };
+        if !self.pad.is_null() {
+            if self.buf_probe_id != 0 {
+                // SAFETY: `self.pad` is owned by `self` and `self.buf_probe_id` is live.
+                unsafe { (self.state.api.gst_pad_remove_probe)(self.pad, self.buf_probe_id) };
+                self.buf_probe_id = 0;
+            }
+            // SAFETY: Release our owned ref to `va_refine_tap:src` before `STATE_NULL`.
+            unsafe { (self.state.api.gst_object_unref)(self.pad) };
+            self.pad = ptr::null_mut();
+        }
+        if let Some(retained) = retained {
+            // SAFETY: Unref the retained `VAMemory` buffer before `STATE_NULL` so `vapostproc`'s
+            // pool shuts down cleanly with zero leaked VA surfaces.
+            unsafe { (self.state.api.gst_mini_object_unref)(retained.buf_addr as *mut c_void) };
+        }
+    }
+}
+
+impl Drop for PipeWireRefineTap {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+unsafe extern "C" fn pipewire_refine_buffer_probe(
+    _pad: *mut c_void,
+    info: *mut GstPadProbeInfo,
+    user_data: *mut c_void,
+) -> c_int {
+    if user_data.is_null() || info.is_null() {
+        return GST_PAD_PROBE_OK;
+    }
+    // SAFETY: `user_data` is an `Arc::into_raw` pointer kept alive until `pipewire_refine_destroy`.
+    let state = unsafe { &*(user_data as *const PipeWireRefineState) };
+    // SAFETY: BUFFER probe guarantees `info.data` points to a valid `GstBuffer` owned by the pad.
+    let buf = unsafe { (*info).data };
+    if buf.is_null() {
+        return GST_PAD_PROBE_OK;
+    }
+    // SAFETY: `buf` is a live `GstBuffer` owned by the pad; read its PTS to match the exact
+    // capture metadata recorded at PipeWire ingress before retaining it.
+    let buf_pts = unsafe { (*buf.cast::<GstBufferHeader>()).pts };
+    let Some(meta) = state.ingress.peek_for_pts(buf_pts) else {
+        return GST_PAD_PROBE_OK;
+    };
+    let prev = if let Ok(mut guard) = state.last_buf.lock() {
+        if state.closing.load(Ordering::Acquire) {
+            None
+        } else {
+            // SAFETY: `buf` is valid for the duration of this probe callback; retain one ref.
+            let reffed = unsafe { (state.api.gst_mini_object_ref)(buf) } as usize;
+            guard.replace(RetainedRefineBuffer {
+                buf_addr: reffed,
+                meta,
+            })
+        }
+    } else {
+        None
+    };
+    if let Some(old) = prev {
+        // SAFETY: Release the superseded buffer ref outside the mutex.
+        unsafe { (state.api.gst_mini_object_unref)(old.buf_addr as *mut c_void) };
+    }
+    GST_PAD_PROBE_OK
+}
+
+unsafe extern "C" fn pipewire_refine_idle_probe(
+    pad: *mut c_void,
+    _info: *mut GstPadProbeInfo,
+    user_data: *mut c_void,
+) -> c_int {
+    if user_data.is_null() || pad.is_null() {
+        return GST_PAD_PROBE_REMOVE;
+    }
+    // SAFETY: `user_data` is an `Arc::into_raw` pointer kept alive until `pipewire_refine_destroy`.
+    let state = unsafe { &*(user_data as *const PipeWireRefineState) };
+    let snapshot = if let Ok(guard) = state.last_buf.lock() {
+        if state.closing.load(Ordering::Acquire) {
+            None
+        } else if let Some(retained) = *guard {
+            // SAFETY: `retained.buf_addr` holds an owned ref while locked; copy produces an
+            // independent `GstBuffer` sharing the refcounted `VAMemory` surface, snapshotted
+            // atomically with `retained.meta`.
+            let copy =
+                unsafe { (state.api.gst_mini_object_copy)(retained.buf_addr as *const c_void) };
+            (!copy.is_null()).then_some((copy, retained.meta))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((copy, base_meta)) = snapshot {
+        // SAFETY: `pad` is a live `GstPad` with `GST_PAD_STREAM_LOCK` held by the IDLE probe.
+        let peer = unsafe { (state.api.gst_pad_get_peer)(pad) };
+        if !peer.is_null() {
+            let refine_pts = state
+                .ingress
+                .record_refine_for_meta(base_meta, now_monotonic_us());
+            // SAFETY: `copy` is a freshly allocated writable `GstBuffer` (refcount == 1)
+            // returned by `gst_mini_object_copy`; stamping its PTS/DTS in the disjoint
+            // `REFINE_PTS_BASE` range does not mutate the retained buffer.
+            unsafe {
+                let hdr = &mut *copy.cast::<GstBufferHeader>();
+                hdr.pts = refine_pts;
+                hdr.dts = refine_pts;
+            }
+            // SAFETY: `gst_pad_chain` takes ownership of `copy` and feeds `vah265enc:sink`
+            // directly without re-entering `va_refine_tap:src`.
+            let flow = unsafe { (state.api.gst_pad_chain)(peer, copy) };
+            if flow != GST_FLOW_OK {
+                state.ingress.cancel_refine(refine_pts);
+            }
+            // SAFETY: Release our temporary ref to `peer`.
+            unsafe { (state.api.gst_object_unref)(peer) };
+        } else {
+            // SAFETY: No downstream peer; release unchained `copy`.
+            unsafe { (state.api.gst_mini_object_unref)(copy) };
+        }
+    }
+    GST_PAD_PROBE_REMOVE
+}
+
+unsafe extern "C" fn pipewire_refine_destroy(user_data: *mut c_void) {
+    if !user_data.is_null() {
+        // SAFETY: Reclaims the `Arc<PipeWireRefineState>` reference transferred via `Arc::into_raw`.
+        unsafe { drop(Arc::from_raw(user_data as *const PipeWireRefineState)) };
     }
 }
 
@@ -700,12 +1128,15 @@ pub struct LinuxVaapiHevcEncoder {
     rx: Option<EncoderChannel>,
     pending_fifo: Arc<Mutex<VecDeque<SubmittedEncMeta>>>,
     pw_ingress: Arc<PipeWireIngressState>,
+    refine_tap: Option<PipeWireRefineTap>,
     appsrc_capture_seq: u64,
     width: u32,
     height: u32,
     fps: u32,
+    pixel_format: PixelFormat,
     bitrate_kbps: u32,
     last_cpb_kb: u32,
+    current_target_usage: u32,
     pending_reconfig: bool,
     hw_accelerated: bool,
 }
@@ -825,9 +1256,11 @@ impl LinuxVaapiHevcEncoder {
         }
 
         let api = GstApi::get().map_err(MediaError::Unavailable)?;
+        let (raw_fmt, h265_profile_prefix) = vaapi_caps_for_format(cfg.pixel_format)?;
         let fps = cfg.fps.max(1);
         let bitrate_kbps = va_cfg.bitrate_kbps;
         let cpb_kb = va_cfg.cpb_kb;
+        let initial_target_usage = va_cfg.target_usage;
         let vaenc_frag = va_cfg.vah265enc_pipeline_fragment();
 
         let colorimetry = match cfg.matrix {
@@ -863,12 +1296,12 @@ impl LinuxVaapiHevcEncoder {
             // at appsink would invalidate later references until the next IDR.
             format!(
                 "{src}{queue} ! vapostproc qos=false \
-                 ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},colorimetry=bt709 \
+                 ! video/x-raw(memory:VAMemory),format={raw_fmt},width={},height={},colorimetry=bt709 \
                  ! queue name=va_vpp_decouple max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
-                 ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
+                 ! capssetter name=va_refine_tap join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
                  ! {vaenc_frag} \
                  ! h265parse config-interval=-1 \
-                 ! video/x-h265,stream-format=byte-stream,alignment=au \
+                 ! video/x-h265,{h265_profile_prefix}stream-format=byte-stream,alignment=au \
                  ! appsink name=sink sync=false drop=false max-buffers=2",
                 cfg.width, cfg.height
             )
@@ -880,12 +1313,12 @@ impl LinuxVaapiHevcEncoder {
                 // signals video range) decodes with exact BT.709 colorimetry on macOS VideoToolbox.
                 format!(
                     "appsrc name=src is-live=true format=time do-timestamp=false \
-                     caps=video/x-raw,format=NV12,width={},height={},framerate={}/1,colorimetry={} \
+                     caps=video/x-raw,format={raw_fmt},width={},height={},framerate={}/1,colorimetry={} \
                      ! vapostproc qos=false \
-                     ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709 \
+                     ! video/x-raw(memory:VAMemory),format={raw_fmt},colorimetry=bt709 \
                      ! {vaenc_frag} \
                      ! h265parse config-interval=-1 \
-                     ! video/x-h265,stream-format=byte-stream,alignment=au \
+                     ! video/x-h265,{h265_profile_prefix}stream-format=byte-stream,alignment=au \
                      ! appsink name=sink sync=false drop=false max-buffers=4",
                     cfg.width, cfg.height, fps, colorimetry
                 ),
@@ -978,6 +1411,7 @@ impl LinuxVaapiHevcEncoder {
         })?;
 
         let mut ingress = PipeWireIngressState::new_with_hold(hold_after_first);
+        ingress.api = Some(api);
         ingress.raw = use_raw_queue.then(|| RawQueue::new(fps));
         let pw_ingress = Arc::new(ingress);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -989,6 +1423,7 @@ impl LinuxVaapiHevcEncoder {
             appsink,
             stop_flag,
             pipewire_fd: pw_fd_opt,
+            refine_tap: None,
             send_eos_on_stop: false,
         };
         let pw_ingress_activate = Arc::clone(&pw_ingress);
@@ -1054,6 +1489,8 @@ impl LinuxVaapiHevcEncoder {
                             "failed to attach PipeWire admission pad probe".into(),
                         ));
                     }
+                    native.refine_tap =
+                        PipeWireRefineTap::install(api, pipeline, Arc::clone(&pw_ingress_activate));
                 }
                 // SAFETY: Transition newly built pipeline to PLAYING and fail cleanly on state
                 // error.
@@ -1140,9 +1577,17 @@ impl LinuxVaapiHevcEncoder {
                                             .unwrap_or_else(|| {
                                                 auto_frame_id =
                                                     auto_frame_id.wrapping_add(1).max(1);
-                                                if let Some(pw) =
-                                                    pw_ingress_rx.take_for_pts(out_pts)
+                                                let pw = if out_pts != GST_CLOCK_TIME_NONE
+                                                    && out_pts >= REFINE_PTS_BASE
                                                 {
+                                                    pw_ingress_rx.take_refine_for_pts(
+                                                        out_pts,
+                                                        encode_done_us,
+                                                    )
+                                                } else {
+                                                    pw_ingress_rx.take_for_pts(out_pts)
+                                                };
+                                                if let Some(pw) = pw {
                                                     SubmittedEncMeta {
                                                         frame_id: auto_frame_id,
                                                         capture_seq: pw.capture_seq,
@@ -1150,6 +1595,7 @@ impl LinuxVaapiHevcEncoder {
                                                         source_pts_us: pw.source_pts_us,
                                                         last_injected_input_seq: pw
                                                             .last_injected_input_seq,
+                                                        kind: pw.kind,
                                                     }
                                                 } else {
                                                     SubmittedEncMeta {
@@ -1158,9 +1604,17 @@ impl LinuxVaapiHevcEncoder {
                                                         capture_ts_us: encode_done_us,
                                                         source_pts_us: encode_done_us,
                                                         last_injected_input_seq: 0,
+                                                        kind: if out_pts != GST_CLOCK_TIME_NONE
+                                                            && out_pts >= REFINE_PTS_BASE
+                                                        {
+                                                            EncodedFrameKind::StaticRefine
+                                                        } else {
+                                                            EncodedFrameKind::Content
+                                                        },
                                                     }
                                                 }
                                             });
+                                        let kind = meta.kind;
                                         let res = EncodedFrame::from_annex_b(
                                             slice,
                                             meta.frame_id,
@@ -1174,7 +1628,7 @@ impl LinuxVaapiHevcEncoder {
                                             ef.source_pts_us = meta.source_pts_us;
                                             ef.last_injected_input_seq =
                                                 meta.last_injected_input_seq;
-                                            ef
+                                            LinuxEncodedOutput { frame: ef, kind }
                                         });
                                         (api.gst_buffer_unmap)(buf, &mut map);
                                         (api.gst_sample_unref)(sample_raw);
@@ -1203,6 +1657,7 @@ impl LinuxVaapiHevcEncoder {
             appsink,
             stop_flag,
             pipewire_fd,
+            refine_tap,
             ..
         } = native;
 
@@ -1218,12 +1673,15 @@ impl LinuxVaapiHevcEncoder {
             rx: Some(EncoderChannel::new(rx)),
             pending_fifo,
             pw_ingress,
+            refine_tap,
             appsrc_capture_seq: 0,
             width,
             height,
             fps,
+            pixel_format: cfg.pixel_format,
             bitrate_kbps,
             last_cpb_kb: cpb_kb,
+            current_target_usage: initial_target_usage,
             pending_reconfig: false,
             hw_accelerated: true,
         })
@@ -1295,10 +1753,45 @@ impl LinuxVaapiHevcEncoder {
         self.bitrate_kbps
     }
 
+    /// Apply a live viewer-selected [`plugged_in_protocol::QualityPreset`] using only
+    /// PLAYING-safe `vah265enc` properties (`target-usage`: `CrispText = 4`, `Auto = 6`,
+    /// `LowLatencyMotion = 7`). Never mutates `min-qp`/`max-qp` while PLAYING and never
+    /// overrides ABR bitrate or CPB limits.
+    pub fn set_quality_preset(
+        &mut self,
+        preset: plugged_in_protocol::QualityPreset,
+    ) -> Result<(), MediaError> {
+        let tu = vaapi_target_usage_for_preset(preset);
+        if tu == self.current_target_usage {
+            return Ok(());
+        }
+        // SAFETY: `self.vaenc` is an owned live `vah265enc` element; `gst-inspect-1.0 vah265enc`
+        // reports `target-usage` as changeable in NULL, READY, PAUSED, or PLAYING state.
+        unsafe {
+            self.api
+                .set_uint_property(self.vaenc, "target-usage", tu)
+                .map_err(MediaError::Unavailable)?;
+        }
+        self.current_target_usage = tu;
+        Ok(())
+    }
+
+    /// Re-inject a copy of the last retained `memory:VAMemory` buffer from `vapostproc`'s pool
+    /// directly into `vah265enc:sink` via a one-shot `GST_PAD_PROBE_TYPE_IDLE` probe on
+    /// `va_refine_tap:src` for Crisp Still Paint-Over on live PipeWire sessions.
+    ///
+    /// Returns `Ok(false)` when no retained `VAMemory` buffer is available (for example, on
+    /// `AppSrcNv12` encoders or before the first live frame passes `va_refine_tap:src`).
+    pub fn trigger_pipewire_refine(&mut self) -> Result<bool, MediaError> {
+        let Some(tap) = self.refine_tap.as_mut() else {
+            return Ok(false);
+        };
+        tap.trigger()
+    }
+
     /// True after a dynamic [`Self::set_bitrate_kbps`] call on an `AppSrcNv12` encoder has armed
     /// a pending `vah265enc` reconfiguration IDR that has not yet been observed as a keyframe
-    /// from [`Self::encode_nv12_with_meta`]. Always `false` in live `PipeWire` mode, where
-    /// `StaticRefiner` does not run.
+    /// from [`Self::encode_nv12_with_meta`]. Always `false` in live `PipeWire` mode.
     pub fn has_pending_reconfig(&self) -> bool {
         self.appsrc.is_some() && self.pending_reconfig
     }
@@ -1384,9 +1877,10 @@ impl LinuxVaapiHevcEncoder {
         if self.appsrc.is_none() {
             return Ok(None);
         }
-        let dummy = crate::types::Nv12Buffer::new(
+        let dummy = crate::types::Nv12Buffer::with_format(
             self.width,
             self.height,
+            self.pixel_format,
             crate::types::ColorMatrix::Bt709Full,
         );
         let warm_au = self.encode_nv12(dummy.planes(), 0, now_monotonic_us())?;
@@ -1431,14 +1925,46 @@ impl LinuxVaapiHevcEncoder {
         if self.rx.as_ref().is_some_and(EncoderChannel::is_closed) {
             return Err(encoder_output_closed());
         }
-        let w = self.width as usize;
+        if planes.pixel_format != self.pixel_format {
+            return Err(MediaError::InvalidBitstream(format!(
+                "encoder expected {:?}, got {:?}",
+                self.pixel_format, planes.pixel_format
+            )));
+        }
+        if planes.width != self.width || planes.height != self.height {
+            return Err(MediaError::InvalidDimensions {
+                width: planes.width,
+                height: planes.height,
+            });
+        }
         let h = self.height as usize;
-        // GStreamer uses four-byte row alignment for both NV12 planes without
-        // GstVideoMeta. A valid even width (e.g. 1918) may still need padding.
-        let stride = w.next_multiple_of(4);
-        let y_bytes = stride * h;
-        let uv_h = h / 2;
-        let uv_bytes = stride * uv_h;
+        let uv_h = h / self.pixel_format.chroma_height_div() as usize;
+        let y_row_bytes = self.pixel_format.y_row_bytes(self.width);
+        let uv_row_bytes = self.pixel_format.uv_row_bytes(self.width);
+        let y_min_len =
+            min_strided_plane_len(h, planes.y_stride, y_row_bytes).ok_or_else(|| {
+                MediaError::InvalidBitstream("invalid Y plane stride/dimensions".into())
+            })?;
+        let uv_min_len =
+            min_strided_plane_len(uv_h, planes.uv_stride, uv_row_bytes).ok_or_else(|| {
+                MediaError::InvalidBitstream("invalid UV plane stride/dimensions".into())
+            })?;
+        if planes.y_plane.len() < y_min_len || planes.uv_plane.len() < uv_min_len {
+            return Err(MediaError::InvalidBitstream(format!(
+                "truncated {:?} plane buffer (y={} < {}, uv={} < {})",
+                planes.pixel_format,
+                planes.y_plane.len(),
+                y_min_len,
+                planes.uv_plane.len(),
+                uv_min_len
+            )));
+        }
+        // GStreamer uses four-byte row alignment for both NV12 and P010_10LE planes without
+        // GstVideoMeta.
+        let y_dst_stride = y_row_bytes.next_multiple_of(4);
+        let uv_dst_stride = uv_row_bytes.next_multiple_of(4);
+        let y_bytes = y_dst_stride * h;
+        let uv_bytes = uv_dst_stride * uv_h;
         let frame_bytes = y_bytes + uv_bytes;
 
         let frame_step_ns = 1_000_000_000 / u64::from(self.fps.max(1));
@@ -1450,6 +1976,7 @@ impl LinuxVaapiHevcEncoder {
                 capture_ts_us,
                 source_pts_us,
                 last_injected_input_seq,
+                kind: EncodedFrameKind::Content,
             });
         }
 
@@ -1484,8 +2011,20 @@ impl LinuxVaapiHevcEncoder {
             }
             let dst = std::slice::from_raw_parts_mut(map.data, frame_bytes);
             let (y, uv) = dst.split_at_mut(y_bytes);
-            copy_nv12_rows(y, stride, planes.y_plane, planes.y_stride, w);
-            copy_nv12_rows(uv, stride, planes.uv_plane, planes.uv_stride, w);
+            copy_nv12_rows(
+                y,
+                y_dst_stride,
+                planes.y_plane,
+                planes.y_stride,
+                y_row_bytes,
+            );
+            copy_nv12_rows(
+                uv,
+                uv_dst_stride,
+                planes.uv_plane,
+                planes.uv_stride,
+                uv_row_bytes,
+            );
             (self.api.gst_buffer_unmap)(gbuf, &mut map);
             let hdr = &mut *gbuf.cast::<GstBufferHeader>();
             hdr.pts = pts;
@@ -1516,22 +2055,32 @@ impl LinuxVaapiHevcEncoder {
 
     /// Pull the next live-encoded frame (used in `PipeWire` `ScreenCast` mode).
     pub fn recv_timeout(&self, timeout: Duration) -> Option<Result<EncodedFrame, MediaError>> {
+        self.recv_timeout_with_kind(timeout)
+            .map(|res| res.map(|out| out.frame))
+    }
+
+    /// Pull the next live-encoded frame together with its [`EncodedFrameKind`] provenance
+    /// (`Content`, `Keepalive`, or `StaticRefine`).
+    pub fn recv_timeout_with_kind(
+        &self,
+        timeout: Duration,
+    ) -> Option<Result<LinuxEncodedOutput, MediaError>> {
         receive_encoded(self.rx.as_ref()?, timeout)
     }
 
     /// Non-blocking poll for the next live-encoded frame.
     pub fn try_recv(&self) -> Option<Result<EncodedFrame, MediaError>> {
-        try_receive_encoded(self.rx.as_ref()?)
+        try_receive_encoded(self.rx.as_ref()?).map(|res| res.map(|out| out.frame))
     }
 }
 
 struct EncoderChannel {
-    rx: mpsc::Receiver<Result<EncodedFrame, MediaError>>,
+    rx: mpsc::Receiver<Result<LinuxEncodedOutput, MediaError>>,
     disconnect_reported: AtomicBool,
 }
 
 impl EncoderChannel {
-    fn new(rx: mpsc::Receiver<Result<EncodedFrame, MediaError>>) -> Self {
+    fn new(rx: mpsc::Receiver<Result<LinuxEncodedOutput, MediaError>>) -> Self {
         Self {
             rx,
             disconnect_reported: AtomicBool::new(false),
@@ -1542,7 +2091,7 @@ impl EncoderChannel {
         self.disconnect_reported.load(Ordering::Acquire)
     }
 
-    fn on_disconnected(&self) -> Option<Result<EncodedFrame, MediaError>> {
+    fn on_disconnected(&self) -> Option<Result<LinuxEncodedOutput, MediaError>> {
         if !self.disconnect_reported.swap(true, Ordering::AcqRel) {
             Some(Err(encoder_output_closed()))
         } else {
@@ -1555,7 +2104,7 @@ fn encoder_output_closed() -> MediaError {
     MediaError::Unavailable("VA-API HEVC encoder output closed".into())
 }
 
-fn try_receive_encoded(ch: &EncoderChannel) -> Option<Result<EncodedFrame, MediaError>> {
+fn try_receive_encoded(ch: &EncoderChannel) -> Option<Result<LinuxEncodedOutput, MediaError>> {
     match ch.rx.try_recv() {
         Ok(frame) => Some(frame),
         Err(mpsc::TryRecvError::Empty) => None,
@@ -1568,7 +2117,7 @@ fn try_receive_encoded(ch: &EncoderChannel) -> Option<Result<EncodedFrame, Media
 fn receive_encoded(
     ch: &EncoderChannel,
     timeout: Duration,
-) -> Option<Result<EncodedFrame, MediaError>> {
+) -> Option<Result<LinuxEncodedOutput, MediaError>> {
     match ch.rx.recv_timeout(timeout) {
         Ok(frame) => Some(frame),
         Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -1590,6 +2139,7 @@ struct EncoderPipeline {
     appsink: *mut c_void,
     stop_flag: Arc<AtomicBool>,
     pipewire_fd: Option<OwnedFd>,
+    refine_tap: Option<PipeWireRefineTap>,
     send_eos_on_stop: bool,
 }
 
@@ -1600,6 +2150,11 @@ unsafe impl Send for EncoderPipeline {}
 impl OwnedPipeline for EncoderPipeline {
     fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        // Remove the `va_refine_tap:src` buffer probe and release any retained `VAMemory` buffer
+        // BEFORE `GST_STATE_NULL` so `vapostproc`'s pool shuts down with zero leaked VA surfaces.
+        if let Some(mut tap) = self.refine_tap.take() {
+            tap.teardown();
+        }
         // SAFETY: Signal EOS (when activated) and transition the live pipeline to NULL so the
         // pull thread exits.
         unsafe {
@@ -1645,6 +2200,7 @@ impl Drop for LinuxVaapiHevcEncoder {
             appsink: self.appsink,
             stop_flag: Arc::clone(&self.stop_flag),
             pipewire_fd: self.pipewire_fd.take(),
+            refine_tap: self.refine_tap.take(),
             send_eos_on_stop: true,
         };
         // `STATE_NULL` and the reader join can wedge in the VA-API or PipeWire stack. Bound them
@@ -1691,6 +2247,16 @@ fn ingress_probe_element_name(use_raw_queue: bool, is_pipewire: bool) -> &'stati
     }
 }
 
+fn min_strided_plane_len(height: usize, stride: usize, row_bytes: usize) -> Option<usize> {
+    if stride < row_bytes {
+        return None;
+    }
+    height
+        .checked_sub(1)
+        .and_then(|rows| rows.checked_mul(stride))
+        .and_then(|offset| offset.checked_add(row_bytes))
+}
+
 fn copy_nv12_rows(dst: &mut [u8], stride: usize, src: &[u8], src_stride: usize, width: usize) {
     if stride == width && src_stride == width {
         dst.copy_from_slice(&src[..dst.len()]);
@@ -1714,6 +2280,7 @@ mod tests {
             capture_ts_us: seq * 100,
             source_pts_us: seq * 100,
             last_injected_input_seq: seq * 3,
+            kind: EncodedFrameKind::Content,
         }
     }
 
@@ -1748,6 +2315,7 @@ mod tests {
             pts: buffer as u64,
             ingress_us: now_monotonic_us(),
             input_seq: buffer as u64,
+            mem0: 0,
         }
     }
 
@@ -1760,12 +2328,14 @@ mod tests {
             pts: 101,
             ingress_us: 1_000_000,
             input_seq: 10,
+            mem0: 0,
         };
         let img2 = WaitingImage {
             buffer: 102,
             pts: 102,
             ingress_us: 1_008_333,
             input_seq: 11,
+            mem0: 0,
         };
         // Simulate `raw_latest` popping buffer 101 right as PipeWire offers buffer 102.
         q.offer(img1);
@@ -1807,12 +2377,14 @@ mod tests {
             pts: 10_000_000,
             ingress_us: 1_000_000,
             input_seq: 41,
+            mem0: 0,
         };
         let survivor = WaitingImage {
             buffer: 0x2000,
             pts: 26_666_667,
             ingress_us: 1_016_667,
             input_seq: 42,
+            mem0: 0,
         };
         q.offer(leaked);
         q.offer(survivor);
@@ -1843,6 +2415,7 @@ mod tests {
             pts: GST_CLOCK_TIME_NONE,
             ingress_us: 1_033_333,
             input_seq: 43,
+            mem0: 0,
         });
         assert!(!q.admit_latest(&state, 0x3001, GST_CLOCK_TIME_NONE));
         assert!(q.admit_latest(&state, 0x3000, GST_CLOCK_TIME_NONE));
@@ -2662,7 +3235,7 @@ mod tests {
                 "videotestsrc num-buffers=2 ! {caps} ! vapostproc qos=false \
                  ! video/x-raw(memory:VAMemory),format=NV12,width=640,height=360,colorimetry=bt709 \
                  ! queue name=va_vpp_decouple max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
-                 ! capssetter join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
+                 ! capssetter name=va_refine_tap join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
                  ! {vaenc_frag} \
                  ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au \
                  ! fakesink"
@@ -3062,5 +3635,243 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn linux_vaapi_p010_gradient_roundtrip_and_live_quality_preset() {
+        use crate::linux::LinuxVaapiHevcDecoder;
+        use crate::types::Nv12Buffer;
+        use plugged_in_protocol::QualityPreset;
+
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return;
+        }
+        let width = 640u32;
+        let height = 360u32;
+        let cfg = EncoderConfig {
+            width,
+            height,
+            fps: 60,
+            target_bitrate_bps: 16_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::P010,
+            matrix: ColorMatrix::Bt709Video,
+            data_rate_limit_multiplier: None,
+        };
+        let mut enc = match LinuxVaapiHevcEncoder::new(cfg, LinuxEncoderSource::AppSrcNv12) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("[skip] VA-API P010 encoder unavailable: {e}");
+                return;
+            }
+        };
+
+        // Live PLAYING-safe `target-usage` preset switching must never fail or require reconfig.
+        enc.set_quality_preset(QualityPreset::CrispText)
+            .expect("set CrispText target-usage=4");
+        enc.set_quality_preset(QualityPreset::LowLatencyMotion)
+            .expect("set LowLatencyMotion target-usage=7");
+        enc.set_quality_preset(QualityPreset::Auto)
+            .expect("restore Auto target-usage=6");
+
+        // Verify plane validation rejects mismatched pixel formats before copying.
+        let wrong_fmt = Nv12Buffer::new(width, height, ColorMatrix::Bt709Video);
+        assert!(
+            enc.encode_nv12(wrong_fmt.planes(), 1, now_monotonic_us())
+                .is_err(),
+            "P010 encoder must reject NV12 plane buffer"
+        );
+
+        // Smooth 10-bit horizontal luma ramp (BT.709 video range 10-bit: 64..=940, MSB-aligned << 6)
+        // with neutral 10-bit chroma (512 << 6 = 0x8000).
+        let mut ramp =
+            Nv12Buffer::with_format(width, height, PixelFormat::P010, ColorMatrix::Bt709Video);
+        for y in 0..height as usize {
+            let row_off = y * ramp.y_stride;
+            for x in 0..width as usize {
+                let code10 = (64 + (x * (940 - 64)) / (width as usize - 1)) as u16;
+                let sample = (code10 << 6).to_ne_bytes();
+                ramp.y_plane[row_off + x * 2..row_off + x * 2 + 2].copy_from_slice(&sample);
+            }
+        }
+
+        let mut dec = LinuxVaapiHevcDecoder::new(width, height, ColorMatrix::Bt709Video)
+            .expect("create Linux VA-API HEVC decoder");
+        let mut saw_p010 = false;
+        let mut saw_keyframe = false;
+        for frame_id in 1..=3u32 {
+            let ef = enc
+                .encode_nv12(ramp.planes(), frame_id, now_monotonic_us())
+                .expect("encode P010 gradient frame");
+            if frame_id == 1 {
+                assert!(ef.is_keyframe, "frame 1 must be IDR");
+                saw_keyframe = true;
+            }
+            dec.submit(&ef, now_monotonic_us())
+                .expect("submit Main10 AU to vah265dec");
+            if let Some(Ok(decoded)) = dec.recv_timeout(Duration::from_millis(500))
+                && decoded.frame.pixel_format == PixelFormat::P010
+            {
+                saw_p010 = true;
+            }
+        }
+        dec.finish_input();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !saw_p010 && std::time::Instant::now() < deadline {
+            match dec.recv_timeout(Duration::from_millis(100)) {
+                Some(Ok(decoded)) => {
+                    if decoded.frame.pixel_format == PixelFormat::P010 {
+                        saw_p010 = true;
+                    }
+                }
+                Some(Err(e)) => panic!("unexpected VA-API decode error: {e}"),
+                None => break,
+            }
+        }
+        assert!(saw_keyframe);
+        assert!(
+            saw_p010,
+            "decoded VA-API DMA-BUF frame must propagate PixelFormat::P010"
+        );
+    }
+
+    #[test]
+    fn min_strided_plane_len_allows_exact_final_row_without_trailing_padding() {
+        // 4 rows, row_bytes=10, padded stride=16: exact valid buffer ends at 3*16 + 10 = 58.
+        let min = min_strided_plane_len(4, 16, 10).expect("valid padded plane geometry");
+        assert_eq!(min, 58);
+
+        // Tightly packed buffer: 3*10 + 10 = 40.
+        assert_eq!(min_strided_plane_len(4, 10, 10), Some(40));
+
+        // 1-byte shorter check rejects 57 bytes while accepting 58 bytes.
+        let exact = [0u8; 58];
+        let short = [0u8; 57];
+        assert!(exact.len() >= min);
+        assert!(short.len() < min);
+
+        // Degenerate dimensions and stride < row_bytes are rejected.
+        assert_eq!(min_strided_plane_len(0, 16, 10), None);
+        assert_eq!(min_strided_plane_len(4, 9, 10), None);
+        assert_eq!(min_strided_plane_len(usize::MAX, 2, 2), None);
+    }
+
+    #[test]
+    fn live_pipeline_trigger_pipewire_refine_emits_second_p_frame() {
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return;
+        }
+        let cfg = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            target_bitrate_bps: 8_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Video,
+            data_rate_limit_multiplier: None,
+        };
+        // Hold after frame #1 so the ONLY way a second encoded frame can arrive is via
+        // `trigger_pipewire_refine()` re-injecting the retained `VAMemory` buffer.
+        let mut enc = match LinuxVaapiHevcEncoder::new_inner(
+            cfg,
+            LinuxEncoderSource::TestPattern,
+            true,
+            false,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("[skip] VA-API live_pipeline unavailable: {e}");
+                return;
+            }
+        };
+        let first = enc
+            .recv_timeout_with_kind(Duration::from_secs(3))
+            .expect("first live frame arrives")
+            .expect("first live frame encodes cleanly");
+        assert!(first.frame.is_keyframe, "first frame must be an IDR");
+        assert_eq!(first.kind, EncodedFrameKind::Content);
+        assert!(
+            enc.recv_timeout(Duration::from_millis(80)).is_none(),
+            "hold_after_first must stop subsequent live frames"
+        );
+        assert!(
+            enc.trigger_pipewire_refine()
+                .expect("trigger_pipewire_refine"),
+            "retained VAMemory buffer must be available after frame #1"
+        );
+        let refine = enc
+            .recv_timeout_with_kind(Duration::from_secs(3))
+            .expect("refined frame arrives")
+            .expect("refined frame encodes cleanly");
+        assert!(
+            !refine.frame.is_keyframe,
+            "refined frame re-injected into vah265enc:sink must be a P-frame"
+        );
+        assert_eq!(
+            refine.kind,
+            EncodedFrameKind::StaticRefine,
+            "refined frame must carry StaticRefine provenance"
+        );
+        assert_eq!(
+            refine.frame.capture_seq, first.frame.capture_seq,
+            "refined frame must preserve the last admitted capture_seq without regressing"
+        );
+    }
+
+    #[test]
+    fn pipewire_ingress_separates_refine_meta_from_real_pending_and_tags_keepalives() {
+        let ingress = PipeWireIngressState::new();
+        let input_seq = Arc::new(AtomicU64::new(42));
+        ingress.set_input_seq_source(Arc::clone(&input_seq));
+
+        // Frame #1 (A) arrives with distinct GstMemory pointer 0x1000 -> Content.
+        assert!(ingress.on_raw_buffer_with_mem0(100_000, 10_000, 0x1000));
+        // A passes `va_refine_tap:src` and snapshots its paired metadata while still in `pending`.
+        let retained_a_meta = ingress
+            .peek_for_pts(10_000)
+            .expect("tap snapshots A metadata");
+        assert_eq!(retained_a_meta.capture_seq, 1);
+        assert_eq!(retained_a_meta.last_injected_input_seq, 42);
+
+        // A 1 s PipeWire keepalive reuses the exact same GstMemory pointer 0x1000 -> Keepalive.
+        assert!(ingress.on_raw_buffer_with_mem0(1_100_000, 20_000, 0x1000));
+        // Newer capture B arrives upstream (new GstMemory 0x2000, newer input_seq 99) BEFORE
+        // the tap reinjects A.
+        input_seq.store(99, Ordering::Release);
+        assert!(ingress.on_raw_buffer_with_mem0(1_116_667, 30_000, 0x2000));
+
+        // Reinjecting A must carry A's snapshotted capture_seq (1) and input_seq (42), NOT B's
+        // (3 / 99), and must NOT consume any entry from `pending`.
+        let refine_pts = ingress.record_refine_for_meta(retained_a_meta, 1_250_000);
+        assert!(refine_pts >= REFINE_PTS_BASE);
+        assert!(refine_pts < GST_CLOCK_TIME_NONE);
+
+        let r = ingress
+            .take_refine_for_pts(refine_pts, 1_250_500)
+            .expect("refine meta");
+        assert_eq!(r.kind, EncodedFrameKind::StaticRefine);
+        assert_eq!(r.capture_seq, 1);
+        assert_eq!(r.capture_ts_us, 1_250_000);
+        assert_eq!(r.source_pts_us, 100_000);
+        assert_eq!(r.last_injected_input_seq, 42);
+
+        // All three real PipeWire entries (A, keepalive, B) must remain intact in `pending`.
+        let m1 = ingress.take_for_pts(10_000).expect("frame A");
+        assert_eq!(m1.capture_seq, 1);
+        assert_eq!(m1.kind, EncodedFrameKind::Content);
+        assert_eq!(m1.last_injected_input_seq, 42);
+        let m2 = ingress.take_for_pts(20_000).expect("keepalive");
+        assert_eq!(m2.capture_seq, 2);
+        assert_eq!(m2.kind, EncodedFrameKind::Keepalive);
+        let m3 = ingress.take_for_pts(30_000).expect("frame B still pending");
+        assert_eq!(m3.capture_seq, 3);
+        assert_eq!(m3.kind, EncodedFrameKind::Content);
+        assert_eq!(m3.last_injected_input_seq, 99);
+
+        // Cancelled refine leaves no orphan entry.
+        let cancelled_pts = ingress.record_refine_for_meta(retained_a_meta, 1_300_000);
+        ingress.cancel_refine(cancelled_pts);
+        assert!(ingress.refine_pending.lock().unwrap().is_empty());
     }
 }

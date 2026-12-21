@@ -2564,6 +2564,7 @@ fn pinned_host_config(
         high_entropy_synthetic,
         vt_data_rate_limits_mode,
         receiver_video_capability: Some(video_capability),
+        pixel_format: None,
         diagnostics_stress: false,
         relay_clamp: None,
         iroh_rig: None,
@@ -2879,6 +2880,7 @@ fn run_loopback_pinned(cfg: &SessionE2eConfig) -> Result<LoopbackRunOutcome, Str
         carrier_tier: None,
         iroh: None,
         relay: None,
+        negotiated_chroma: None,
     };
     let handshake_start_us = now_monotonic_us();
     let viewer_grant_ready_ms = Some(elapsed_ms_since_us(viewer_ready_us, handshake_start_us));

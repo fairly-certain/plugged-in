@@ -121,6 +121,8 @@ pub struct PinnedHostStats {
     pub stress_directives_applied: AtomicU64,
     /// Refused (unauthorized) `STRS` stress directives.
     pub stress_directives_refused: AtomicU64,
+    /// Active viewer-requested [`plugged_in_protocol::QualityPreset`] (`u8` tag, default `Auto = 0`).
+    quality_preset: AtomicU8,
     /// Count of duplicate or out-of-window `PIIN` input datagrams dropped by
     /// [`DualLegInputDeduper`](crate::DualLegInputDeduper) on the `VO` control leg.
     pub input_duplicates_dropped: AtomicU64,
@@ -240,6 +242,17 @@ impl PinnedHostStats {
     #[must_use]
     pub fn is_relayed_low_bandwidth(&self) -> bool {
         self.relayed_low_bandwidth.load(Ordering::Acquire)
+    }
+
+    /// Active viewer-requested [`plugged_in_protocol::QualityPreset`].
+    #[must_use]
+    pub fn quality_preset(&self) -> plugged_in_protocol::QualityPreset {
+        plugged_in_protocol::QualityPreset::from_u8(self.quality_preset.load(Ordering::Acquire))
+    }
+
+    /// Update the active [`plugged_in_protocol::QualityPreset`] for the encoder loop to apply live.
+    pub fn set_quality_preset(&self, preset: plugged_in_protocol::QualityPreset) {
+        self.quality_preset.store(preset as u8, Ordering::Release);
     }
 
     #[must_use]
@@ -628,6 +641,8 @@ pub struct PinnedHostConfig {
     /// Optional receiver hardware decoder ceiling (e.g. `ReceiverVideoCapability::hevc_1080p60()`
     /// for mobile SoCs such as Qualcomm SM6375 with a hard `1920x1088` HEVC ceiling).
     pub receiver_video_capability: Option<ReceiverVideoCapability>,
+    /// Optional negotiated video pixel format (`None` defaults to `PixelFormat::Nv12`).
+    pub pixel_format: Option<plugged_in_media::PixelFormat>,
     /// Locked Decision 3 relay governor (`None` = fresh default `CappedRecovery` governor).
     /// Clamps video to `<= 1.5 Mbps` / `<= 30 fps` while the `VI` leg is relayed over
     /// HTTPS/TCP and lifts the clamp the instant a direct path returns.
@@ -1854,6 +1869,26 @@ impl PrestartedMonitorCapture {
         capability: Option<ReceiverVideoCapability>,
         initial_bitrate_kbps: Option<u32>,
     ) -> Option<Self> {
+        Self::try_start_for_with_format(
+            source,
+            cursor_owner,
+            capability,
+            None,
+            initial_bitrate_kbps,
+        )
+    }
+
+    /// Variant of [`Self::try_start_for`] that honours the negotiated video `pixel_format`
+    /// (`None` defaults to `PixelFormat::Nv12`).
+    #[must_use]
+    pub fn try_start_for_with_format(
+        source: HostSourceMode,
+        cursor_owner: Option<CursorOwner>,
+        capability: Option<ReceiverVideoCapability>,
+        pixel_format: Option<plugged_in_media::PixelFormat>,
+        initial_bitrate_kbps: Option<u32>,
+    ) -> Option<Self> {
+        let resolved_pixel_format = pixel_format.unwrap_or(plugged_in_media::PixelFormat::Nv12);
         #[cfg(target_os = "linux")]
         {
             let owner = cursor_owner.unwrap_or(CursorOwner::PicrOverlay);
@@ -1868,7 +1903,9 @@ impl PrestartedMonitorCapture {
                         if cancel_bg.load(Ordering::Acquire) {
                             return;
                         }
-                        if let Some(enc) = super::encoder::prewarm_host_encoder(source) {
+                        if let Some(enc) =
+                            super::encoder::prewarm_host_encoder(source, resolved_pixel_format)
+                        {
                             if cancel_bg.load(Ordering::Acquire) {
                                 drop(enc);
                                 return;
@@ -1891,9 +1928,13 @@ impl PrestartedMonitorCapture {
                         linux_prestart_error: Arc::new(std::sync::Mutex::new(None)),
                     })
                 }
-                HostSourceMode::Display => {
-                    Self::start_linux_display(owner, false, capability, initial_bitrate_kbps)
-                }
+                HostSourceMode::Display => Self::start_linux_display(
+                    owner,
+                    false,
+                    capability,
+                    resolved_pixel_format,
+                    initial_bitrate_kbps,
+                ),
                 _ => None,
             }
         }
@@ -1922,7 +1963,7 @@ impl PrestartedMonitorCapture {
                     width: clamped.width,
                     height: clamped.height,
                     fps: clamped.fps,
-                    pixel_format: plugged_in_media::PixelFormat::Nv12,
+                    pixel_format: resolved_pixel_format,
                     matrix: plugged_in_media::ColorMatrix::Bt709Full,
                     shows_cursor: decision.capture_shows_cursor,
                     queue_depth: 4,
@@ -1952,7 +1993,7 @@ impl PrestartedMonitorCapture {
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cap);
                     }
                 } else {
-                    let _ = super::encoder::prewarm_host_encoder(source);
+                    let _ = super::encoder::prewarm_host_encoder(source, resolved_pixel_format);
                 }
             })
             .ok();
@@ -1975,7 +2016,9 @@ impl PrestartedMonitorCapture {
             let prewarmed_encoder = Arc::new(std::sync::Mutex::new(None));
             let slot = Arc::clone(&prewarmed_encoder);
             let worker = EncoderStartup::start(move || {
-                if let Some(enc) = super::encoder::prewarm_host_encoder(source) {
+                if let Some(enc) =
+                    super::encoder::prewarm_host_encoder(source, resolved_pixel_format)
+                {
                     *slot
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(enc);
@@ -1997,6 +2040,7 @@ impl PrestartedMonitorCapture {
         owner: CursorOwner,
         external: bool,
         capability: Option<ReceiverVideoCapability>,
+        pixel_format: plugged_in_media::PixelFormat,
         initial_bitrate_kbps: Option<u32>,
     ) -> Option<Self> {
         let pending =
@@ -2027,6 +2071,7 @@ impl PrestartedMonitorCapture {
             if let Some(prebuilt) = super::encoder::prebuild_linux_pipewire(
                 session,
                 capability,
+                pixel_format,
                 initial_bitrate_kbps,
                 cancel_bg.as_ref(),
             ) {
@@ -2343,6 +2388,9 @@ async fn run_streamer(
         }
         None => None,
     };
+    let pixel_format = cfg
+        .pixel_format
+        .unwrap_or(plugged_in_media::PixelFormat::Nv12);
     // Overlap persisted Linux `Monitor` ScreenCast + PipeWire encoder setup with `CLKP` /
     // `first_viewer_activity` (keep `Virtual` and tokenless `Monitor` gated on activity).
     #[cfg(target_os = "linux")]
@@ -2351,6 +2399,7 @@ async fn run_streamer(
             cursor.requested,
             cursor.external,
             cfg.receiver_video_capability,
+            pixel_format,
             cfg.target_bitrate_kbps,
         );
         if let Some(prestarted) = prestarted_capture.as_mut() {
@@ -3004,6 +3053,9 @@ async fn run_streamer(
                                 .fetch_add(1, Ordering::AcqRel),
                         };
                     }
+                    PinnedControlDatagramOutcome::QualityPreset(preset) => {
+                        ctrl_stats.set_quality_preset(preset);
+                    }
                     PinnedControlDatagramOutcome::ClockProbe
                     | PinnedControlDatagramOutcome::Sync
                     | PinnedControlDatagramOutcome::KeyStateSnapshot { .. }
@@ -3142,6 +3194,7 @@ async fn run_streamer(
                         high_entropy_synthetic,
                         vt_data_rate_limits_mode,
                         receiver_video_capability,
+                        pixel_format,
                         prestarted_capture,
                         enc_wan_hooks,
                         renderer,

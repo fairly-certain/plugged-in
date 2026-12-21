@@ -56,7 +56,10 @@ const LINUX_STARTUP: EncoderConfig = EncoderConfig {
 /// Owns an unused AppSrc pipeline. Cancellation and mismatches run the encoder's
 /// normal Drop, which stops the pipeline and joins its reader.
 #[cfg(target_os = "linux")]
-pub(super) struct PrewarmedHostEncoder<E = LinuxVaapiHevcEncoder>(E);
+pub(super) struct PrewarmedHostEncoder<E = LinuxVaapiHevcEncoder> {
+    encoder: E,
+    pixel_format: PixelFormat,
+}
 
 #[cfg(target_os = "linux")]
 impl<E> PrewarmedHostEncoder<E> {
@@ -65,30 +68,41 @@ impl<E> PrewarmedHostEncoder<E> {
         cfg: EncoderConfig,
         set_bitrate: impl FnOnce(&mut E, u32) -> Result<(), MediaError>,
     ) -> Option<E> {
-        // AppSrc caps fix all three values, including the framerate.
+        // AppSrc caps fix width, height, fps, and pixel format.
         if cfg.width != LINUX_STARTUP.width
             || cfg.height != LINUX_STARTUP.height
             || cfg.fps != LINUX_STARTUP.fps
+            || cfg.pixel_format != self.pixel_format
         {
             return None;
         }
         if cfg.target_bitrate_bps != LINUX_STARTUP.target_bitrate_bps {
-            set_bitrate(&mut self.0, cfg.target_bitrate_bps / 1_000).ok()?;
+            set_bitrate(&mut self.encoder, cfg.target_bitrate_bps / 1_000).ok()?;
         }
-        Some(self.0)
+        Some(self.encoder)
     }
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn prewarm_host_encoder(source: HostSourceMode) -> Option<PrewarmedHostEncoder> {
+pub(super) fn prewarm_host_encoder(
+    source: HostSourceMode,
+    pixel_format: PixelFormat,
+) -> Option<PrewarmedHostEncoder> {
     plugged_in_media::linux::prewarm_vaapi_encoder_plugins();
     if source != HostSourceMode::Synthetic {
         return None;
     }
+    let cfg = EncoderConfig {
+        pixel_format,
+        ..LINUX_STARTUP
+    };
     // Request PLAYING but submit no pixels. The first real frame remains the initial IDR.
-    LinuxVaapiHevcEncoder::new(LINUX_STARTUP, LinuxEncoderSource::AppSrcNv12)
+    LinuxVaapiHevcEncoder::new(cfg, LinuxEncoderSource::AppSrcNv12)
         .ok()
-        .map(PrewarmedHostEncoder)
+        .map(|encoder| PrewarmedHostEncoder {
+            encoder,
+            pixel_format,
+        })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -101,15 +115,86 @@ impl Drop for PrewarmedHostEncoder {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn prewarm_host_encoder(_source: HostSourceMode) -> Option<PrewarmedHostEncoder> {
+pub(super) fn prewarm_host_encoder(
+    _source: HostSourceMode,
+    _pixel_format: PixelFormat,
+) -> Option<PrewarmedHostEncoder> {
     plugged_in_media::macos::codec::rearm_hevc_encoder_prewarm();
     None
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn prewarm_host_encoder(_source: HostSourceMode) -> Option<PrewarmedHostEncoder> {
+pub(super) fn prewarm_host_encoder(
+    _source: HostSourceMode,
+    _pixel_format: PixelFormat,
+) -> Option<PrewarmedHostEncoder> {
     plugged_in_media::prewarm_platform_encoder_async();
     None
+}
+
+/// Tracks requested vs successfully applied [`plugged_in_protocol::QualityPreset`] across
+/// live changes, transient encoder errors, and encoder rebuilds/recoveries.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+struct QualityPresetSync {
+    policy_preset: plugged_in_protocol::QualityPreset,
+    applied_preset: Option<plugged_in_protocol::QualityPreset>,
+    retry_after_us: u64,
+    failures: u32,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+impl QualityPresetSync {
+    const fn new(initial: plugged_in_protocol::QualityPreset) -> Self {
+        Self {
+            policy_preset: initial,
+            applied_preset: None,
+            retry_after_us: 0,
+            failures: 0,
+        }
+    }
+
+    /// Force the next sync pass to reapply the current requested preset after an encoder rebuild.
+    fn on_encoder_rebuilt(&mut self) {
+        self.applied_preset = None;
+        self.retry_after_us = 0;
+        self.failures = 0;
+    }
+
+    /// Update refiner policy immediately on preset change, and only mark `applied_preset` once
+    /// the encoder confirms `Ok(())`. Failed applies retry with bounded exponential backoff.
+    fn sync(
+        &mut self,
+        requested: plugged_in_protocol::QualityPreset,
+        now_us: u64,
+        on_policy: impl FnOnce(plugged_in_protocol::QualityPreset),
+        apply: impl FnOnce(plugged_in_protocol::QualityPreset) -> Result<(), MediaError>,
+    ) {
+        if requested != self.policy_preset {
+            self.policy_preset = requested;
+            self.retry_after_us = 0;
+            self.failures = 0;
+            on_policy(requested);
+        }
+        if self.applied_preset != Some(requested) && now_us >= self.retry_after_us {
+            match apply(requested) {
+                Ok(()) => {
+                    self.applied_preset = Some(requested);
+                    self.failures = 0;
+                    self.retry_after_us = 0;
+                }
+                Err(err) => {
+                    self.failures = self.failures.saturating_add(1);
+                    let delay_us =
+                        (250_000u64 << self.failures.saturating_sub(1).min(4)).min(4_000_000);
+                    self.retry_after_us = now_us.saturating_add(delay_us);
+                    eprintln!(
+                        "[plugged-in-session] failed to apply quality preset {requested:?} (attempt {}): {err}",
+                        self.failures
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Prebuilt Linux PipeWire encoder + `ScreenCast` session prepared during bind.
@@ -124,6 +209,7 @@ pub(super) struct PrebuiltPipeWire<E, S> {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) fps: u32,
+    pub(super) pixel_format: PixelFormat,
     pub(super) bitrate_kbps: u32,
 }
 
@@ -133,12 +219,22 @@ pub(super) type LinuxPrebuiltPipeWire =
 
 #[cfg(any(target_os = "linux", test))]
 impl<E, S> PrebuiltPipeWire<E, S> {
-    /// Consume this prebuilt pair only if `(width, height, fps)` match the live negotiated mode.
+    /// Consume this prebuilt pair only if `(width, height, fps, pixel_format)` match the live negotiated mode.
     ///
     /// On ANY mismatch, returns `None` and drops `self` immediately, releasing `encoder` strictly
     /// before `session` so the PipeWire FD is never reused or duplicated across fallback.
-    pub(super) fn into_matching(self, width: u32, height: u32, fps: u32) -> Option<(E, S, u32)> {
-        if self.width == width && self.height == height && self.fps == fps {
+    pub(super) fn into_matching(
+        self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        pixel_format: PixelFormat,
+    ) -> Option<(E, S, u32)> {
+        if self.width == width
+            && self.height == height
+            && self.fps == fps
+            && self.pixel_format == pixel_format
+        {
             Some((self.encoder, self.session, self.bitrate_kbps))
         } else {
             drop(self);
@@ -153,6 +249,7 @@ impl<E, S> PrebuiltPipeWire<E, S> {
 pub(super) fn prebuild_linux_pipewire(
     mut session: plugged_in_platform::linux::LinuxScreenCastSession,
     capability: Option<ReceiverVideoCapability>,
+    pixel_format: PixelFormat,
     initial_bitrate_kbps: Option<u32>,
     cancel: &AtomicBool,
 ) -> Option<LinuxPrebuiltPipeWire> {
@@ -177,6 +274,7 @@ pub(super) fn prebuild_linux_pipewire(
         width: clamped.width,
         height: clamped.height,
         fps: clamped.fps,
+        pixel_format,
         target_bitrate_bps: bitrate_kbps.saturating_mul(1_000),
         ..LINUX_STARTUP
     };
@@ -198,6 +296,7 @@ pub(super) fn prebuild_linux_pipewire(
         width: clamped.width,
         height: clamped.height,
         fps: clamped.fps,
+        pixel_format,
         bitrate_kbps,
     };
     if cancel.load(Ordering::Acquire) {
@@ -714,6 +813,7 @@ pub(super) fn run_pinned_blocking_encoder(
     high_entropy_synthetic: bool,
     vt_data_rate_limits_mode: VtDataRateLimitsMode,
     receiver_video_capability: ReceiverVideoCapability,
+    pixel_format: PixelFormat,
     prestarted_capture: Option<super::host::PrestartedMonitorCapture>,
     wan_hooks: EncoderWanHooks,
     renderer: Option<super::host::SyntheticRenderer>,
@@ -721,7 +821,7 @@ pub(super) fn run_pinned_blocking_encoder(
     #[cfg(not(target_os = "linux"))]
     let _ = renderer;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let _ = receiver_video_capability;
+    let _ = (receiver_video_capability, pixel_format);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let tele = telemetry.as_deref();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -734,7 +834,7 @@ pub(super) fn run_pinned_blocking_encoder(
         };
         use plugged_in_media::{
             EncoderConfig, FastTestCardNv12Generator, VideoCodec,
-            generate_high_entropy_test_card_with_format,
+            generate_high_entropy_test_card_with_format, generate_test_card_with_format,
         };
 
         if stop_flag.load(Ordering::Acquire) {
@@ -766,21 +866,23 @@ pub(super) fn run_pinned_blocking_encoder(
         let drl_mult = vt_data_rate_limits_mode.resolve();
         // Overlap synthetic test-card + IOSurface ring setup with any in-flight background
         // `prewarm_hevc_encoder_service` before taking the warmed 1080p VTCompressionSession.
-        let mut fast_test_card = (source == HostSourceMode::Synthetic && !high_entropy_synthetic)
+        let mut fast_test_card = (source == HostSourceMode::Synthetic
+            && !high_entropy_synthetic
+            && pixel_format == PixelFormat::Nv12)
             .then(|| FastTestCardNv12Generator::new(width, height));
         let mut synth_pb_ring = if source == HostSourceMode::Synthetic {
             Some([
                 MacPixelBuffer::new_with_format(
                     width,
                     height,
-                    PixelFormat::Nv12,
+                    pixel_format,
                     ColorMatrix::Bt709Full,
                 )
                 .map_err(|e| format!("macOS synthetic pixel buffer[0] alloc failed: {e}"))?,
                 MacPixelBuffer::new_with_format(
                     width,
                     height,
-                    PixelFormat::Nv12,
+                    pixel_format,
                     ColorMatrix::Bt709Full,
                 )
                 .map_err(|e| format!("macOS synthetic pixel buffer[1] alloc failed: {e}"))?,
@@ -794,7 +896,7 @@ pub(super) fn run_pinned_blocking_encoder(
             fps,
             target_bitrate_bps: initial_bitrate_kbps.saturating_mul(1_000),
             codec: VideoCodec::Hevc,
-            pixel_format: PixelFormat::Nv12,
+            pixel_format,
             matrix: ColorMatrix::Bt709Full,
             data_rate_limit_multiplier: drl_mult,
         };
@@ -821,7 +923,7 @@ pub(super) fn run_pinned_blocking_encoder(
             width,
             height,
             fps,
-            pixel_format: PixelFormat::Nv12,
+            pixel_format,
             matrix: ColorMatrix::Bt709Full,
             // Single cursor owner: capture draws the cursor only when embedded in video.
             shows_cursor: cursor
@@ -917,7 +1019,15 @@ pub(super) fn run_pinned_blocking_encoder(
         // Emit real frame #1 directly as the initial IDR instead of an unpresented dummy frame #0
         // so TTFF does not pay for encoding, sending, and discarding a throwaway warm-up AU.
         let mut idle_detector = IdleDetector::new();
-        let mut static_refiner = StaticRefiner::new(StaticRefinePolicy::default());
+        let initial_preset = stats.quality_preset();
+        let mut preset_sync = QualityPresetSync::new(initial_preset);
+        let mut static_refiner = StaticRefiner::new(StaticRefinePolicy::for_preset(initial_preset));
+        preset_sync.sync(
+            initial_preset,
+            now_monotonic_us(),
+            |p| static_refiner.set_policy(StaticRefinePolicy::for_preset(p)),
+            |p| encoder.set_quality_preset(p),
+        );
         let mut last_observed_input_seq = last_injected_input_seq.load(Ordering::Acquire);
         let mut heal = CodecHealBudget::default();
         let mut frame_id: u32 = 1;
@@ -951,6 +1061,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     return Ok(());
                 };
                 encoder = fresh;
+                preset_sync.on_encoder_rebuilt();
                 idle_detector.invalidate();
                 static_refiner.cancel();
                 paced_pending = false;
@@ -1018,6 +1129,13 @@ pub(super) fn run_pinned_blocking_encoder(
                         .store(true, Ordering::Release);
                 }
             }
+            let requested_preset = stats.quality_preset();
+            preset_sync.sync(
+                requested_preset,
+                now_us,
+                |p| static_refiner.set_policy(StaticRefinePolicy::for_preset(p)),
+                |p| encoder.set_quality_preset(p),
+            );
             let stress_kf = wan_hooks.stress_keyframe();
             let action_kf = action.is_some_and(|a| a.force_keyframe);
             let mut force_kf = heal.needs_keyframe() || frame_id == 1 || action_kf || stress_kf;
@@ -1150,16 +1268,24 @@ pub(super) fn run_pinned_blocking_encoder(
                     if force_kf {
                         idle_detector.invalidate();
                     }
-                    let high_entropy_buf = high_entropy_synthetic.then(|| {
-                        generate_high_entropy_test_card_with_format(
-                            width,
-                            height,
-                            frame_id,
-                            PixelFormat::Nv12,
+                    let synth_buf = if high_entropy_synthetic {
+                        Some(
+                            generate_high_entropy_test_card_with_format(
+                                width,
+                                height,
+                                frame_id,
+                                pixel_format,
+                            )
+                            .0,
                         )
-                        .0
-                    });
-                    let planes = if let Some(ref yuv) = high_entropy_buf {
+                    } else if fast_test_card.is_none() {
+                        Some(
+                            generate_test_card_with_format(width, height, frame_id, pixel_format).0,
+                        )
+                    } else {
+                        None
+                    };
+                    let planes = if let Some(ref yuv) = synth_buf {
                         yuv.planes()
                     } else {
                         fast_test_card
@@ -1271,6 +1397,7 @@ pub(super) fn run_pinned_blocking_encoder(
     {
         use plugged_in_media::{
             FastTestCardNv12Generator, generate_high_entropy_test_card_with_format,
+            generate_test_card_with_format,
         };
         use plugged_in_platform::linux::{LinuxScreenCastSession, ScreenCastMode};
 
@@ -1328,7 +1455,12 @@ pub(super) fn run_pinned_blocking_encoder(
                     && prebuilt.encoder.has_raw_queue() == wan_hooks.media_queue.is_some()
                 {
                     // Mismatch drops BOTH `encoder` and `session` cleanly before fallback.
-                    prebuilt.into_matching(expected.width, expected.height, expected.fps)
+                    prebuilt.into_matching(
+                        expected.width,
+                        expected.height,
+                        expected.fps,
+                        pixel_format,
+                    )
                 } else {
                     drop(prebuilt);
                     None
@@ -1386,6 +1518,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     width: clamped.width,
                     height: clamped.height,
                     fps: clamped.fps,
+                    pixel_format,
                     target_bitrate_bps: startup_kbps.saturating_mul(1_000),
                     ..LINUX_STARTUP
                 };
@@ -1429,13 +1562,14 @@ pub(super) fn run_pinned_blocking_encoder(
                 width: clamped.width,
                 height: clamped.height,
                 fps: clamped.fps,
+                pixel_format,
                 target_bitrate_bps: startup_kbps.saturating_mul(1_000),
                 ..LINUX_STARTUP
             };
             // An idle AppSrc cannot have output. A queued error or a closed reader
             // means PLAYING failed asynchronously during the handshake.
             let enc = prewarmed
-                .filter(|warm| warm.0.recv_timeout(Duration::ZERO).is_none())
+                .filter(|warm| warm.encoder.recv_timeout(Duration::ZERO).is_none())
                 .and_then(|warm| {
                     warm.into_matching(enc_cfg, LinuxVaapiHevcEncoder::set_bitrate_kbps)
                 })
@@ -1468,10 +1602,21 @@ pub(super) fn run_pinned_blocking_encoder(
 
         // Emit real frame #1 directly as the initial IDR instead of dummy frame #0 `prewarm()`.
         let mut idle_detector = IdleDetector::new();
-        let mut static_refiner = StaticRefiner::new(StaticRefinePolicy::default());
+        let initial_preset = stats.quality_preset();
+        let mut preset_sync = QualityPresetSync::new(initial_preset);
+        let mut static_refiner = StaticRefiner::new(StaticRefinePolicy::for_preset(initial_preset));
+        preset_sync.sync(
+            initial_preset,
+            now_monotonic_us(),
+            |p| static_refiner.set_policy(StaticRefinePolicy::for_preset(p)),
+            |p| encoder.set_quality_preset(p),
+        );
         let mut last_observed_input_seq = last_injected_input_seq.load(Ordering::Acquire);
         let mut renderer = renderer;
-        let mut fast_test_card = (!is_pipewire && !high_entropy_synthetic && renderer.is_none())
+        let mut fast_test_card = (!is_pipewire
+            && !high_entropy_synthetic
+            && renderer.is_none()
+            && pixel_format == PixelFormat::Nv12)
             .then(|| FastTestCardNv12Generator::new(width, height));
         let mut heal = CodecHealBudget::default();
         let mut frame_id: u32 = 1;
@@ -1489,6 +1634,8 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut pw_idr_guard = crate::capture_loop::PipeWireIdrGuard::new();
         let mut last_tick_idle = false;
         let mut last_active_frame_us: Option<u64> = None;
+        const PW_REFINE_IN_FLIGHT_TIMEOUT_US: u64 = 200_000;
+        let mut pw_refine_triggered_us: Option<u64> = None;
 
         // AppSrc can configure the next submission synchronously. PipeWire already owns
         // its buffers, so keep polling after receive and never discard an encoded frame.
@@ -1572,13 +1719,20 @@ pub(super) fn run_pinned_blocking_encoder(
                 return Err("PipeWire cursor stream stopped".into());
             }
             let loop_start = Instant::now();
+            let mut enc_start_us = now_monotonic_us();
+            let requested_preset = stats.quality_preset();
+            preset_sync.sync(
+                requested_preset,
+                enc_start_us,
+                |p| static_refiner.set_policy(StaticRefinePolicy::for_preset(p)),
+                |p| encoder.set_quality_preset(p),
+            );
             let mut input_seq = last_injected_input_seq.load(Ordering::Acquire);
             let input_pending = input_seq != last_observed_input_seq;
             last_observed_input_seq = input_seq;
             if input_pending {
                 static_refiner.cancel();
             }
-            let mut enc_start_us = now_monotonic_us();
             // AppSrc owns the next frame. Arm recovery before its idle check:
             // a force-key-unit event alone cannot make unchanged pixels flow.
             // Keep normal admission pacing even if the request arrived early.
@@ -1607,8 +1761,9 @@ pub(super) fn run_pinned_blocking_encoder(
                     enc_start_us,
                 );
             }
-            let mut emitted_refine = false;
-            let encode_attempt: Option<Result<EncodedFrame, MediaError>> = if is_pipewire {
+            let encode_attempt: Option<
+                Result<plugged_in_media::linux::LinuxEncodedOutput, MediaError>,
+            > = if is_pipewire {
                 // Pre-encode relay FPS admission runs inside the GStreamer `pwsrc:src` pad probe
                 // BEFORE `vapostproc` + `vah265enc`; never drop already-encoded HEVC frames here.
                 encoder.set_pre_encode_min_interval_ns(
@@ -1629,13 +1784,13 @@ pub(super) fn run_pinned_blocking_encoder(
                         } else {
                             remaining
                         };
-                        let result = encoder.recv_timeout(wait);
+                        let result = encoder.recv_timeout_with_kind(wait);
                         if result.is_some() || wait == remaining {
                             break result;
                         }
                     }
                 } else {
-                    encoder.recv_timeout(timeout)
+                    encoder.recv_timeout_with_kind(timeout)
                 }
             } else if !wan_hooks.admit(now_monotonic_us(), heal.needs_keyframe() || frame_id == 1) {
                 None
@@ -1652,16 +1807,20 @@ pub(super) fn run_pinned_blocking_encoder(
                     // pixels. Leave it pending so it can wake the next render.
                     input_seq = last_injected_input_seq.load(Ordering::Acquire);
                     Some(render(width, height, frame_id))
-                } else {
-                    high_entropy_synthetic.then(|| {
+                } else if high_entropy_synthetic {
+                    Some(
                         generate_high_entropy_test_card_with_format(
                             width,
                             height,
                             frame_id,
-                            PixelFormat::Nv12,
+                            pixel_format,
                         )
-                        .0
-                    })
+                        .0,
+                    )
+                } else if fast_test_card.is_none() {
+                    Some(generate_test_card_with_format(width, height, frame_id, pixel_format).0)
+                } else {
+                    None
                 };
                 let planes = if let Some(ref yuv) = generated {
                     yuv.planes()
@@ -1673,6 +1832,7 @@ pub(super) fn run_pinned_blocking_encoder(
                 };
                 let skip_idle =
                     idle_detector.inspect_nv12(planes, force_kf) == IdleDecision::SkipIdle;
+                let mut appsrc_refine = false;
                 let emit_now = if !skip_idle {
                     true
                 } else {
@@ -1694,7 +1854,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     if static_refiner.poll(enc_start_us, refine_eligible)
                         == RefineAction::EmitRefine
                     {
-                        emitted_refine = true;
+                        appsrc_refine = true;
                         true
                     } else {
                         false
@@ -1709,24 +1869,44 @@ pub(super) fn run_pinned_blocking_encoder(
                         input_seq = last_injected_input_seq.load(Ordering::Acquire);
                     }
                     enc_start_us = cap_ts;
-                    Some(encoder.encode_nv12_with_meta(
-                        planes,
-                        frame_id,
-                        synth_capture_seq,
-                        cap_ts,
-                        cap_ts,
-                        input_seq,
-                    ))
+                    let kind = if appsrc_refine {
+                        plugged_in_media::linux::EncodedFrameKind::StaticRefine
+                    } else {
+                        plugged_in_media::linux::EncodedFrameKind::Content
+                    };
+                    Some(
+                        encoder
+                            .encode_nv12_with_meta(
+                                planes,
+                                frame_id,
+                                synth_capture_seq,
+                                cap_ts,
+                                cap_ts,
+                                input_seq,
+                            )
+                            .map(|frame| plugged_in_media::linux::LinuxEncodedOutput {
+                                frame,
+                                kind,
+                            }),
+                    )
                 }
             };
             let replacement = heal.needs_keyframe();
             let encode_attempt = encode_attempt.map(|result| -> Result<_, MediaError> {
-                let mut frame = check_encoded(&mut heal, result)?;
-                // PipeWire restarts its internal counter at one. Wire IDs must not rewind.
-                if is_pipewire {
-                    frame.frame_id = frame_id;
+                match result {
+                    Ok(mut out) => {
+                        out.frame = check_encoded(&mut heal, Ok(out.frame))?;
+                        // PipeWire restarts its internal counter at one. Wire IDs must not rewind.
+                        if is_pipewire {
+                            out.frame.frame_id = frame_id;
+                        }
+                        Ok(out)
+                    }
+                    Err(e) => match check_encoded(&mut heal, Err(e)) {
+                        Err(err) => Err(err),
+                        Ok(_) => unreachable!("check_encoded never turns Err into Ok"),
+                    },
                 }
-                Ok(frame)
             });
             let now_us = now_monotonic_us();
             last_tick_idle = !is_pipewire && encode_attempt.is_none();
@@ -1734,10 +1914,15 @@ pub(super) fn run_pinned_blocking_encoder(
             // poll so it does not trigger a duplicate IDR on frame two.
             // Static refinement P-frames are excluded from `recent_encoded_sum` so VA-API VBR
             // ceiling checks never see a phantom spike and trigger a spurious upward-probe IDR.
-            if let Some(Ok(ref ef)) = encode_attempt {
+            if let Some(Ok(ref out)) = encode_attempt {
+                let ef = &out.frame;
                 last_active_frame_us = Some(now_us);
+                let is_refine = out.kind == plugged_in_media::linux::EncodedFrameKind::StaticRefine;
+                if is_refine {
+                    pw_refine_triggered_us = None;
+                }
                 let wire_bytes = ef.hvcc_payload.len();
-                if emitted_refine {
+                if is_refine {
                     static_refiner.on_refine_encoded_for_kbps(
                         wire_bytes,
                         now_us,
@@ -1746,7 +1931,9 @@ pub(super) fn run_pinned_blocking_encoder(
                 } else {
                     recent_encoded_bytes.push_back((now_us, wire_bytes));
                     recent_encoded_sum = recent_encoded_sum.saturating_add(wire_bytes);
-                    if !is_pipewire && !recovery {
+                    // Only genuine content frames arm `StaticRefiner`; PipeWire 1 s keepalives
+                    // (`EncodedFrameKind::Keepalive`) and recovery IDRs must never re-arm it.
+                    if !recovery && out.kind == plugged_in_media::linux::EncodedFrameKind::Content {
                         static_refiner.on_content(now_us);
                     }
                 }
@@ -1775,7 +1962,7 @@ pub(super) fn run_pinned_blocking_encoder(
                     &mut adaptive,
                     wan_hooks.clamp.is_relayed(),
                 );
-                apply_action(
+                let poll_recovery = apply_action(
                     action,
                     &mut encoder,
                     &mut idle_detector,
@@ -1787,8 +1974,44 @@ pub(super) fn run_pinned_blocking_encoder(
                     adaptive.ceiling(),
                     now_us,
                 );
+                if poll_recovery {
+                    pw_refine_triggered_us = None;
+                }
+                if is_pipewire && encode_attempt.is_none() {
+                    if let Some(triggered_us) = pw_refine_triggered_us
+                        && now_us.saturating_sub(triggered_us) >= PW_REFINE_IN_FLIGHT_TIMEOUT_US
+                    {
+                        pw_refine_triggered_us = None;
+                    }
+                    let refine_eligible = is_refine_eligible(
+                        RefineEligibilityInput {
+                            relayed: wan_hooks.clamp.is_relayed(),
+                            video_paused: wan_hooks.clamp.video_paused(),
+                            effective_kbps: wan_hooks
+                                .effective_kbps(encoder.current_bitrate_kbps()),
+                            force_keyframe: poll_recovery
+                                || heal.needs_keyframe()
+                                || encoder.has_pending_reconfig(),
+                            stress_keyframe: poll_recovery,
+                            drain_active: action
+                                .is_some_and(|a| a.abr.drain_pause_ms.is_some_and(|ms| ms > 0)),
+                            input_pending,
+                            new_capture_pending: false,
+                        },
+                        static_refiner.policy(),
+                    );
+                    if !refine_eligible || poll_recovery || heal.needs_keyframe() {
+                        pw_refine_triggered_us = None;
+                    }
+                    if pw_refine_triggered_us.is_none()
+                        && static_refiner.poll(now_us, refine_eligible) == RefineAction::EmitRefine
+                        && encoder.trigger_pipewire_refine().is_ok_and(|ok| ok)
+                    {
+                        pw_refine_triggered_us = Some(now_us);
+                    }
+                }
             } else if recovery
-                && !matches!(&encode_attempt, Some(Ok(ef)) if ef.is_keyframe)
+                && !matches!(&encode_attempt, Some(Ok(out)) if out.frame.is_keyframe)
                 && let Ok(mut gate) = abr.lock()
             {
                 // Admission can defer a frame, and a driver may ignore a reconfiguration
@@ -1799,7 +2022,8 @@ pub(super) fn run_pinned_blocking_encoder(
 
             if let Some(res) = encode_attempt {
                 match res {
-                    Ok(ef) => {
+                    Ok(out) => {
+                        let ef = out.frame;
                         if is_pipewire {
                             if prev_pw_capture_seq > 0
                                 && ef.capture_seq > prev_pw_capture_seq.saturating_add(1)
@@ -1815,7 +2039,7 @@ pub(super) fn run_pinned_blocking_encoder(
                                     );
                                 }
                             }
-                            if ef.capture_seq > 0 {
+                            if ef.capture_seq > prev_pw_capture_seq {
                                 prev_pw_capture_seq = ef.capture_seq;
                             }
                         }
@@ -1870,6 +2094,7 @@ pub(super) fn run_pinned_blocking_encoder(
                                     width,
                                     height,
                                     fps,
+                                    pixel_format,
                                     ..LINUX_STARTUP
                                 },
                                 &last_injected_input_seq,
@@ -1882,8 +2107,10 @@ pub(super) fn run_pinned_blocking_encoder(
                                 return Ok(());
                             };
                             encoder = fresh;
+                            preset_sync.on_encoder_rebuilt();
                             idle_detector.invalidate();
                             static_refiner.cancel();
+                            pw_refine_triggered_us = None;
                             recent_encoded_bytes.clear();
                             recent_encoded_sum = 0;
                             last_vaapi_reconfig_us = now_monotonic_us().max(1);
@@ -1952,32 +2179,71 @@ mod tests {
 
         #[test]
         fn matching_caps_reuse_and_apply_only_changed_bitrate() {
-            let warm = PrewarmedHostEncoder(20_000);
+            let warm = PrewarmedHostEncoder {
+                encoder: 20_000,
+                pixel_format: plugged_in_media::PixelFormat::Nv12,
+            };
             let unchanged = warm.into_matching(LINUX_STARTUP, |_, _| panic!("redundant update"));
             assert_eq!(unchanged, Some(20_000));
             let relay = EncoderConfig {
                 target_bitrate_bps: 1_500_000,
                 ..LINUX_STARTUP
             };
-            let updated = PrewarmedHostEncoder(20_000).into_matching(relay, |rate, kbps| {
+            let updated = PrewarmedHostEncoder {
+                encoder: 20_000,
+                pixel_format: plugged_in_media::PixelFormat::Nv12,
+            }
+            .into_matching(relay, |rate, kbps| {
                 *rate = kbps;
                 Ok(())
             });
             assert_eq!(updated, Some(1_500));
             assert!(
-                PrewarmedHostEncoder(())
-                    .into_matching(relay, |_, _| {
-                        Err(MediaError::Unavailable("update failed".into()))
-                    })
-                    .is_none()
+                PrewarmedHostEncoder {
+                    encoder: (),
+                    pixel_format: plugged_in_media::PixelFormat::Nv12,
+                }
+                .into_matching(relay, |_, _| {
+                    Err(MediaError::Unavailable("update failed".into()))
+                })
+                .is_none()
             );
+        }
+
+        #[test]
+        fn pixel_format_mismatch_releases_pipeline_before_fallback() {
+            use plugged_in_media::PixelFormat;
+            for (warm_fmt, req_fmt) in [
+                (PixelFormat::Nv12, PixelFormat::P010),
+                (PixelFormat::P010, PixelFormat::Nv12),
+            ] {
+                let owner = Arc::new(());
+                let warm = PrewarmedHostEncoder {
+                    encoder: Arc::clone(&owner),
+                    pixel_format: warm_fmt,
+                };
+                let cfg = EncoderConfig {
+                    pixel_format: req_fmt,
+                    ..LINUX_STARTUP
+                };
+                let fresh = warm
+                    .into_matching(cfg, |_, _| panic!("incompatible pixel format"))
+                    .unwrap_or_else(|| {
+                        assert_eq!(Arc::strong_count(&owner), 1);
+                        Arc::new(())
+                    });
+                assert!(!Arc::ptr_eq(&fresh, &owner));
+            }
         }
 
         #[test]
         fn fixed_caps_mismatch_releases_pipeline_before_fallback() {
             for (width, height, fps) in [(1280, 1080, 60), (1920, 720, 60), (1920, 1080, 120)] {
                 let owner = Arc::new(());
-                let warm = PrewarmedHostEncoder(Arc::clone(&owner));
+                let warm = PrewarmedHostEncoder {
+                    encoder: Arc::clone(&owner),
+                    pixel_format: plugged_in_media::PixelFormat::Nv12,
+                };
                 let cfg = EncoderConfig {
                     width,
                     height,
@@ -1999,15 +2265,19 @@ mod tests {
             fn assert_send<T: Send + 'static>() {}
             assert_send::<PrewarmedHostEncoder>();
             let owner = Arc::new(());
-            drop(PrewarmedHostEncoder(Arc::clone(&owner)));
+            drop(PrewarmedHostEncoder {
+                encoder: Arc::clone(&owner),
+                pixel_format: plugged_in_media::PixelFormat::Nv12,
+            });
             assert_eq!(Arc::strong_count(&owner), 1);
         }
 
         #[test]
         fn startup_is_optional_on_headless_linux() {
-            assert!(prewarm_host_encoder(HostSourceMode::Display).is_none());
-            assert!(prewarm_host_encoder(HostSourceMode::Virtual).is_none());
-            let warm = prewarm_host_encoder(HostSourceMode::Synthetic);
+            use plugged_in_media::PixelFormat;
+            assert!(prewarm_host_encoder(HostSourceMode::Display, PixelFormat::Nv12).is_none());
+            assert!(prewarm_host_encoder(HostSourceMode::Virtual, PixelFormat::Nv12).is_none());
+            let warm = prewarm_host_encoder(HostSourceMode::Synthetic, PixelFormat::Nv12);
             if !std::path::Path::new("/dev/dri/renderD128").exists() {
                 assert!(warm.is_none());
             }
@@ -2650,6 +2920,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 60,
+            pixel_format: plugged_in_media::PixelFormat::Nv12,
             bitrate_kbps: 20_000,
         };
         drop(prebuilt);
@@ -2658,6 +2929,7 @@ mod tests {
 
     #[test]
     fn prebuilt_mismatch_drops_encoder_and_session() {
+        use plugged_in_media::PixelFormat;
         struct DropTag(&'static str, Arc<Mutex<Vec<&'static str>>>);
         impl Drop for DropTag {
             fn drop(&mut self) {
@@ -2665,7 +2937,12 @@ mod tests {
             }
         }
 
-        for (width, height, fps) in [(1280, 1080, 60), (1920, 720, 60), (1920, 1080, 120)] {
+        for (width, height, fps, fmt) in [
+            (1280, 1080, 60, PixelFormat::Nv12),
+            (1920, 720, 60, PixelFormat::Nv12),
+            (1920, 1080, 120, PixelFormat::Nv12),
+            (1920, 1080, 60, PixelFormat::P010),
+        ] {
             let log = Arc::new(Mutex::new(Vec::new()));
             let prebuilt = super::PrebuiltPipeWire {
                 encoder: DropTag("encoder", Arc::clone(&log)),
@@ -2673,9 +2950,10 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 fps: 60,
+                pixel_format: PixelFormat::Nv12,
                 bitrate_kbps: 20_000,
             };
-            let matched = prebuilt.into_matching(width, height, fps);
+            let matched = prebuilt.into_matching(width, height, fps, fmt);
             assert!(matched.is_none());
             // Both encoder and session MUST be dropped (encoder first) before fallback starts.
             assert_eq!(*log.lock().unwrap(), vec!["encoder", "session"]);
@@ -2688,16 +2966,79 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 60,
+            pixel_format: PixelFormat::Nv12,
             bitrate_kbps: 20_000,
         };
         let (enc, sess, kbps) = prebuilt
-            .into_matching(1920, 1080, 60)
-            .expect("matching geometry and fps must reuse prebuilt pair");
+            .into_matching(1920, 1080, 60, PixelFormat::Nv12)
+            .expect("matching geometry, fps, and pixel format must reuse prebuilt pair");
         assert_eq!(kbps, 20_000);
         assert!(log.lock().unwrap().is_empty());
         drop(enc);
         drop(sess);
         assert_eq!(*log.lock().unwrap(), vec!["encoder", "session"]);
+    }
+
+    #[test]
+    fn quality_preset_sync_retries_errors_and_reapplies_after_rebuild() {
+        use plugged_in_media::MediaError;
+        use plugged_in_protocol::QualityPreset;
+
+        let mut sync = super::QualityPresetSync::new(QualityPreset::Auto);
+        let mut applied = Vec::new();
+        let mut policies = Vec::new();
+
+        // First apply fails -> applied_preset stays None and backs off for 250 ms.
+        sync.sync(
+            QualityPreset::CrispText,
+            1_000,
+            |p| policies.push(p),
+            |_| Err(MediaError::Unavailable("transient".into())),
+        );
+        assert_eq!(policies, vec![QualityPreset::CrispText]);
+        assert_eq!(sync.applied_preset, None);
+        // Inside backoff window: does not hammer the encoder.
+        let mut called = false;
+        sync.sync(
+            QualityPreset::CrispText,
+            100_000,
+            |p| policies.push(p),
+            |_| {
+                called = true;
+                Ok(())
+            },
+        );
+        assert!(!called);
+        // After backoff expires: retries and records applied_preset on Ok(()).
+        sync.sync(
+            QualityPreset::CrispText,
+            300_000,
+            |p| policies.push(p),
+            |p| {
+                applied.push(p);
+                Ok(())
+            },
+        );
+        assert_eq!(applied, vec![QualityPreset::CrispText]);
+        assert_eq!(sync.applied_preset, Some(QualityPreset::CrispText));
+
+        // Encoder rebuild clears applied_preset and reapplies the requested preset immediately.
+        sync.on_encoder_rebuilt();
+        assert_eq!(sync.applied_preset, None);
+        sync.sync(
+            QualityPreset::CrispText,
+            301_000,
+            |p| policies.push(p),
+            |p| {
+                applied.push(p);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            applied,
+            vec![QualityPreset::CrispText, QualityPreset::CrispText]
+        );
+        assert_eq!(sync.applied_preset, Some(QualityPreset::CrispText));
     }
 
     #[test]

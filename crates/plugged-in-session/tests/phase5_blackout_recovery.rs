@@ -582,6 +582,7 @@ async fn connect(provider: Arc<dyn ReplacementPairProvider>, wires: &Wires) -> R
         relay: None,
         iroh: None,
         carrier_tier: None,
+        negotiated_chroma: None,
     };
     let power = MockPowerBackend::new();
     let mut config = PinnedViewerConfig::from_grant(&grant, transport)
@@ -840,6 +841,7 @@ async fn blackout(failure: LegFailureKind, stop_during_cut: bool) {
         high_entropy_synthetic: false,
         vt_data_rate_limits_mode: VtDataRateLimitsMode::Off,
         receiver_video_capability: None,
+        pixel_format: None,
         relay_clamp: None,
         diagnostics_stress: false,
         iroh_rig: None,

@@ -559,6 +559,7 @@ async fn pinned_viewer_streams_over_tier3_iroh_only_grant() {
                 high_entropy_synthetic: false,
                 vt_data_rate_limits_mode: VtDataRateLimitsMode::Off,
                 receiver_video_capability: None,
+                pixel_format: None,
                 relay_clamp: None,
                 iroh_rig: None,
                 diagnostics_stress: false,

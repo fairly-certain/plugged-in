@@ -47,6 +47,7 @@ pub(crate) fn cf_number_i32(val: i32) -> ffi::CFNumberRef {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn cf_number_i64(val: i64) -> ffi::CFNumberRef {
     // SAFETY: `val` is valid for the duration of `CFNumberCreate`, which copies the scalar.
     unsafe {
@@ -58,6 +59,7 @@ pub(crate) fn cf_number_i64(val: i64) -> ffi::CFNumberRef {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn cf_number_f64(val: f64) -> ffi::CFNumberRef {
     // SAFETY: `val` is valid for the duration of `CFNumberCreate`, which copies the scalar.
     unsafe {
@@ -76,6 +78,12 @@ pub(crate) fn cv_pixel_format_for(pixel_format: PixelFormat, matrix: ColorMatrix
         }
         (PixelFormat::Nv12, ColorMatrix::Bt709Video) => {
             ffi::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
+        (PixelFormat::P010, ColorMatrix::Bt709Full) => {
+            ffi::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        }
+        (PixelFormat::P010, ColorMatrix::Bt709Video) => {
+            ffi::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
         }
         (PixelFormat::P422_10, ColorMatrix::Bt709Full) => {
             ffi::kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
@@ -225,13 +233,68 @@ impl MacPixelBuffer {
         Self { raw, width, height }
     }
 
-    /// Populate this `IOSurface`-backed `CVPixelBuffer` from CPU NV12 planes.
+    /// Populate this `IOSurface`-backed `CVPixelBuffer` from CPU biplanar YUV planes.
+    ///
+    /// Validates source dimensions/strides/slice lengths (with checked arithmetic) and the
+    /// destination `CVPixelBuffer`'s actual pixel format, plane count, plane dimensions,
+    /// non-null base addresses, and row strides before touching any memory.
     pub fn copy_from_nv12(&mut self, src: Nv12PlanesRef<'_>) -> Result<(), MediaError> {
-        if src.width != self.width || src.height != self.height {
+        if src.width != self.width || src.height != self.height || src.width == 0 || src.height == 0
+        {
             return Err(MediaError::InvalidDimensions {
                 width: src.width,
                 height: src.height,
             });
+        }
+
+        let w_div = src.pixel_format.chroma_width_div();
+        let h_div = src.pixel_format.chroma_height_div();
+        if !src.width.is_multiple_of(w_div) || !src.height.is_multiple_of(h_div) {
+            return Err(MediaError::InvalidDimensions {
+                width: src.width,
+                height: src.height,
+            });
+        }
+
+        let w = src.width as usize;
+        let h = src.height as usize;
+        let uv_width = w / w_div as usize;
+        let uv_height = h / h_div as usize;
+        let bpc = src.pixel_format.bytes_per_component();
+
+        let y_row_bytes = w
+            .checked_mul(bpc)
+            .ok_or_else(|| MediaError::InvalidBitstream("Y row byte count overflow".into()))?;
+        let uv_row_bytes = uv_width
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(bpc))
+            .ok_or_else(|| MediaError::InvalidBitstream("UV row byte count overflow".into()))?;
+
+        if src.y_stride < y_row_bytes || src.uv_stride < uv_row_bytes {
+            return Err(MediaError::InvalidBitstream(format!(
+                "source {:?} stride too short (y_stride={} < {}, uv_stride={} < {})",
+                src.pixel_format, src.y_stride, y_row_bytes, src.uv_stride, uv_row_bytes
+            )));
+        }
+
+        let y_min_len = (h - 1)
+            .checked_mul(src.y_stride)
+            .and_then(|v| v.checked_add(y_row_bytes))
+            .ok_or_else(|| MediaError::InvalidBitstream("Y plane length overflow".into()))?;
+        let uv_min_len = (uv_height - 1)
+            .checked_mul(src.uv_stride)
+            .and_then(|v| v.checked_add(uv_row_bytes))
+            .ok_or_else(|| MediaError::InvalidBitstream("UV plane length overflow".into()))?;
+
+        if src.y_plane.len() < y_min_len || src.uv_plane.len() < uv_min_len {
+            return Err(MediaError::InvalidBitstream(format!(
+                "truncated {:?} source planes (y={} < {}, uv={} < {})",
+                src.pixel_format,
+                src.y_plane.len(),
+                y_min_len,
+                src.uv_plane.len(),
+                uv_min_len
+            )));
         }
 
         // SAFETY: Exclusive `&mut self` lock for writing base addresses.
@@ -243,18 +306,88 @@ impl MacPixelBuffer {
             });
         }
 
-        // SAFETY: Buffer is locked; plane 0 is Y (`height` rows), plane 1 is UV (`height/div` rows).
+        struct WriteLock(ffi::CVPixelBufferRef);
+        impl Drop for WriteLock {
+            fn drop(&mut self) {
+                // SAFETY: Created only after a successful write lock.
+                unsafe {
+                    ffi::CVPixelBufferUnlockBaseAddress(self.0, 0);
+                }
+            }
+        }
+        let _lock = WriteLock(self.raw);
+
+        unsafe extern "C" {
+            fn CVPixelBufferGetPixelFormatType(buffer: ffi::CVPixelBufferRef) -> ffi::OSType;
+            fn CVPixelBufferGetPlaneCount(buffer: ffi::CVPixelBufferRef) -> usize;
+            fn CVPixelBufferGetWidthOfPlane(buffer: ffi::CVPixelBufferRef, plane: usize) -> usize;
+            fn CVPixelBufferGetHeightOfPlane(buffer: ffi::CVPixelBufferRef, plane: usize) -> usize;
+        }
+
+        let invalid_dst = |msg: &str| MediaError::InvalidBitstream(msg.into());
+
+        // SAFETY: Buffer is live and write-locked.
+        let (actual_fmt, plane_count) = unsafe {
+            (
+                CVPixelBufferGetPixelFormatType(self.raw),
+                CVPixelBufferGetPlaneCount(self.raw),
+            )
+        };
+        let matches_format = actual_fmt
+            == cv_pixel_format_for(src.pixel_format, ColorMatrix::Bt709Full)
+            || actual_fmt == cv_pixel_format_for(src.pixel_format, ColorMatrix::Bt709Video)
+            || (src.pixel_format == PixelFormat::P422_10
+                && actual_fmt == u32::from_be_bytes(*b"p422"));
+        if !matches_format || plane_count != 2 {
+            return Err(invalid_dst(&format!(
+                "CVPixelBuffer destination format/plane mismatch (fmt={actual_fmt:#x}, planes={plane_count}, expected={:?})",
+                src.pixel_format
+            )));
+        }
+
+        // SAFETY: Plane indices 0 and 1 exist (`plane_count == 2`) and buffer is write-locked.
+        let (y_dst, y_bpr, dst_y_w, dst_y_h, uv_dst, uv_bpr, dst_uv_w, dst_uv_h) = unsafe {
+            (
+                ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 0).cast::<u8>(),
+                ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 0),
+                CVPixelBufferGetWidthOfPlane(self.raw, 0),
+                CVPixelBufferGetHeightOfPlane(self.raw, 0),
+                ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 1).cast::<u8>(),
+                ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 1),
+                CVPixelBufferGetWidthOfPlane(self.raw, 1),
+                CVPixelBufferGetHeightOfPlane(self.raw, 1),
+            )
+        };
+
+        if y_dst.is_null()
+            || uv_dst.is_null()
+            || dst_y_w != w
+            || dst_y_h != h
+            || dst_uv_w != uv_width
+            || dst_uv_h != uv_height
+            || y_bpr < y_row_bytes
+            || uv_bpr < uv_row_bytes
+        {
+            return Err(invalid_dst(
+                "CVPixelBuffer destination plane geometry or stride mismatch",
+            ));
+        }
+
+        let dst_y_span = (h - 1)
+            .checked_mul(y_bpr)
+            .and_then(|v| v.checked_add(y_row_bytes))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| invalid_dst("CVPixelBuffer Y destination span overflow"))?;
+        let dst_uv_span = (uv_height - 1)
+            .checked_mul(uv_bpr)
+            .and_then(|v| v.checked_add(uv_row_bytes))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| invalid_dst("CVPixelBuffer UV destination span overflow"))?;
+        let _ = (dst_y_span, dst_uv_span);
+
+        // SAFETY: Both source slices and destination planes were validated for format,
+        // dimensions, non-null pointers, row byte counts, and checked spans above.
         unsafe {
-            let y_dst = ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 0).cast::<u8>();
-            let y_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 0);
-            let uv_dst = ffi::CVPixelBufferGetBaseAddressOfPlane(self.raw, 1).cast::<u8>();
-            let uv_bpr = ffi::CVPixelBufferGetBytesPerRowOfPlane(self.raw, 1);
-
-            let y_row_bytes = self.width as usize * src.pixel_format.bytes_per_component();
-            let uv_row_bytes = src.pixel_format.uv_row_bytes(self.width);
-            let h = self.height as usize;
-            let uv_rows = h / src.pixel_format.chroma_height_div() as usize;
-
             for row in 0..h {
                 ptr::copy_nonoverlapping(
                     src.y_plane.as_ptr().add(row * src.y_stride),
@@ -262,15 +395,13 @@ impl MacPixelBuffer {
                     y_row_bytes,
                 );
             }
-            for row in 0..uv_rows {
+            for row in 0..uv_height {
                 ptr::copy_nonoverlapping(
                     src.uv_plane.as_ptr().add(row * src.uv_stride),
                     uv_dst.add(row * uv_bpr),
                     uv_row_bytes,
                 );
             }
-
-            ffi::CVPixelBufferUnlockBaseAddress(self.raw, 0);
         }
 
         Ok(())
@@ -1382,6 +1513,65 @@ pub fn prewarm_hevc_decoder_service() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copy_from_nv12_rejects_format_mismatch_truncation_and_short_stride() {
+        let matrix = ColorMatrix::Bt709Full;
+        let width = 32u32;
+        let height = 16u32;
+        let mut nv12_pb = MacPixelBuffer::new_nv12(width, height, matrix).expect("allocate NV12");
+        let p010_src =
+            crate::types::Nv12Buffer::with_format(width, height, PixelFormat::P010, matrix);
+
+        // P010 -> NV12 destination pixel format mismatch must fail cleanly without writing.
+        assert!(matches!(
+            nv12_pb.copy_from_nv12(p010_src.planes()),
+            Err(MediaError::InvalidBitstream(_))
+        ));
+
+        // Truncated Y or UV source planes must fail cleanly.
+        let nv12_src = crate::types::Nv12Buffer::new(width, height, matrix);
+        let trunc_y = Nv12PlanesRef {
+            y_plane: &nv12_src.y_plane[..nv12_src.y_plane.len() - 1],
+            ..nv12_src.planes()
+        };
+        assert!(matches!(
+            nv12_pb.copy_from_nv12(trunc_y),
+            Err(MediaError::InvalidBitstream(_))
+        ));
+        let trunc_uv = Nv12PlanesRef {
+            uv_plane: &nv12_src.uv_plane[..nv12_src.uv_plane.len() - 1],
+            ..nv12_src.planes()
+        };
+        assert!(matches!(
+            nv12_pb.copy_from_nv12(trunc_uv),
+            Err(MediaError::InvalidBitstream(_))
+        ));
+
+        // Short Y or UV source strides must fail cleanly.
+        let short_y_stride = Nv12PlanesRef {
+            y_stride: nv12_src.y_stride - 1,
+            ..nv12_src.planes()
+        };
+        assert!(matches!(
+            nv12_pb.copy_from_nv12(short_y_stride),
+            Err(MediaError::InvalidBitstream(_))
+        ));
+        let short_uv_stride = Nv12PlanesRef {
+            uv_stride: nv12_src.uv_stride - 1,
+            ..nv12_src.planes()
+        };
+        assert!(matches!(
+            nv12_pb.copy_from_nv12(short_uv_stride),
+            Err(MediaError::InvalidBitstream(_))
+        ));
+
+        // Matching NV12 copy still succeeds cleanly afterwards.
+        nv12_pb
+            .copy_from_nv12(nv12_src.planes())
+            .expect("matching NV12 copy succeeds");
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

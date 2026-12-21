@@ -19,7 +19,10 @@ pub mod virtual_mic;
 
 pub use avc::{LinuxVaapiAvcDecoder, prewarm_vaapi_avc_decoder_plugins};
 pub use avc_encode::{LinuxAvcBackend, LinuxAvcEncoder};
-pub use encode::{LinuxEncoderSource, LinuxVaapiHevcEncoder, prewarm_vaapi_encoder_plugins};
+pub use encode::{
+    EncodedFrameKind, LinuxEncodedOutput, LinuxEncoderSource, LinuxVaapiHevcEncoder,
+    prewarm_vaapi_encoder_plugins,
+};
 
 /// Pre-warm GStreamer `dlopen` + VA-API HEVC decoder plugin (`vah265dec`) once per Linux process.
 pub fn prewarm_vaapi_decoder_plugins() {
@@ -62,9 +65,9 @@ use crate::bounded_native::{
     TEARDOWN_BUDGET, TeardownOutcome, TeardownRegistry, native_teardown_registry,
 };
 use crate::linux::gst_ffi::{
-    GST_CLOCK_TIME_NONE, GST_FLOW_OK, GST_STATE_CHANGE_FAILURE, GST_STATE_NULL, GST_STATE_PLAYING,
-    GST_STATE_READY, GstApi, GstBufferHeader, OwnedGstSample, parse_drm_format_caps,
-    propose_video_meta_allocation, wait_dmabuf_read_ready,
+    DRM_FORMAT_NV12, DRM_FORMAT_P010, GST_CLOCK_TIME_NONE, GST_FLOW_OK, GST_STATE_CHANGE_FAILURE,
+    GST_STATE_NULL, GST_STATE_PLAYING, GST_STATE_READY, GstApi, GstBufferHeader, OwnedGstSample,
+    parse_drm_format_caps, propose_video_meta_allocation, wait_dmabuf_read_ready,
 };
 use crate::now_monotonic_us;
 use crate::types::{
@@ -891,10 +894,14 @@ impl LinuxVaapiHevcDecoder {
                                         )))
                                     } else {
                                         let vmeta = &*vmeta_ptr;
-                                        let fourcc_nv12 = u32::from_le_bytes(*b"NV12");
-                                        if cached_fourcc != fourcc_nv12 || vmeta.n_planes != 2 {
+                                        let decoded_fmt = match cached_fourcc {
+                                            DRM_FORMAT_NV12 => Some(PixelFormat::Nv12),
+                                            DRM_FORMAT_P010 => Some(PixelFormat::P010),
+                                            _ => None,
+                                        };
+                                        if decoded_fmt.is_none() || vmeta.n_planes != 2 {
                                             Err(MediaError::InvalidBitstream(format!(
-                                                "expected 2-plane NV12 DMA-BUF, got fourcc={cached_fourcc:#x} n_planes={}",
+                                                "expected 2-plane NV12/P010 DMA-BUF, got fourcc={cached_fourcc:#x} n_planes={}",
                                                 vmeta.n_planes
                                             )))
                                         } else {
@@ -1008,11 +1015,15 @@ impl LinuxVaapiHevcDecoder {
                                 is_keyframe: false,
                             });
 
+                            let decoded_pixel_format = match dmabuf.drm_fourcc {
+                                DRM_FORMAT_P010 => PixelFormat::P010,
+                                _ => PixelFormat::Nv12,
+                            };
                             let vf = VideoFrame {
                                 frame_id: meta.frame_id,
                                 width: dmabuf.width,
                                 height: dmabuf.height,
-                                pixel_format: PixelFormat::Nv12,
+                                pixel_format: decoded_pixel_format,
                                 matrix: negotiated_matrix,
                                 is_keyframe: meta.is_keyframe,
                                 capture_ts_us: meta.capture_ts_us,

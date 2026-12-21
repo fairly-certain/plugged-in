@@ -32,29 +32,58 @@ pub struct VideoChromaCapabilities {
     /// Peer supports 8-bit 4:4:4 HEVC (`'444f'` / `HEVC_Main444_AutoLevel`, e.g. Apple Silicon).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hevc_444_8: bool,
+    /// Peer supports 10-bit 4:2:0 HEVC (`P010_10LE` / `'xf20'` / `'x420'`, Main 10 profile).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hevc_p010_10: bool,
 }
 
 impl VideoChromaCapabilities {
-    /// Capabilities for a 4:2:0-only peer (Linux/AMD VA-API, Intel macOS, legacy peers).
+    /// Capabilities for a 4:2:0 8-bit-only peer (legacy peers or hardware without Main 10 / 4:4:4).
     #[must_use]
     pub const fn nv12_only() -> Self {
-        Self { hevc_444_8: false }
+        Self {
+            hevc_444_8: false,
+            hevc_p010_10: false,
+        }
     }
 
     /// Capabilities for an Apple Silicon peer supporting hardware HEVC 4:4:4 8-bit (`'444f'`).
     #[must_use]
     pub const fn apple_hevc_444_8() -> Self {
-        Self { hevc_444_8: true }
+        Self {
+            hevc_444_8: true,
+            hevc_p010_10: false,
+        }
     }
 
-    /// Returns `true` when no optional high-chroma capabilities are set.
+    /// Capabilities for a peer supporting hardware HEVC Main 10 10-bit 4:2:0 (`P010`).
+    #[must_use]
+    pub const fn hevc_p010_10() -> Self {
+        Self {
+            hevc_444_8: false,
+            hevc_p010_10: true,
+        }
+    }
+
+    /// Capabilities for a peer supporting both HEVC 4:4:4 8-bit and Main 10 `P010`.
+    #[must_use]
+    pub const fn apple_hevc_444_8_and_p010_10() -> Self {
+        Self {
+            hevc_444_8: true,
+            hevc_p010_10: true,
+        }
+    }
+
+    /// Returns `true` when no optional high-chroma or 10-bit capabilities are set.
     #[must_use]
     pub const fn is_nv12_only(self) -> bool {
-        !self.hevc_444_8
+        !self.hevc_444_8 && !self.hevc_p010_10
     }
 }
 
 /// Negotiated HEVC chroma layout selected from host and viewer capabilities.
+///
+/// New variants are strictly append-only to preserve wire discriminants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NegotiatedChroma {
@@ -63,26 +92,35 @@ pub enum NegotiatedChroma {
     Nv12,
     /// 8-bit 4:4:4 (`'444f'`) — Apple-to-Apple hardware path.
     P444_8,
+    /// 10-bit 4:2:0 (`P010_10LE` / `'xf20'` / `'x420'`) — HEVC Main 10 hardware path.
+    P010,
 }
 
-/// Select the highest chroma format mutually supported by both host and viewer when
-/// high-chroma streaming is explicitly opted in (`prefer_hevc_444_8`).
+/// Select the highest mutually supported chroma/bit-depth format from host and viewer
+/// capabilities.
 ///
-/// Always falls back to [`NegotiatedChroma::Nv12`] when either peer is legacy (`None` /
-/// `false`), Linux/AMD 4:2:0-only, or has not opted in.
+/// Preference order:
+/// 1. [`NegotiatedChroma::P444_8`] when `prefer_hevc_444_8` is `true` and BOTH peers advertise
+///    `hevc_444_8`.
+/// 2. [`NegotiatedChroma::P010`] when BOTH peers advertise `hevc_p010_10`.
+/// 3. [`NegotiatedChroma::Nv12`] universal fallback (including when either peer is legacy
+///    `None` or advertises only one-sided support).
 #[must_use]
 pub const fn negotiate_video_chroma(
     host: Option<VideoChromaCapabilities>,
     viewer: Option<VideoChromaCapabilities>,
     prefer_hevc_444_8: bool,
 ) -> NegotiatedChroma {
-    if prefer_hevc_444_8
-        && let Some(h) = host
+    if let Some(h) = host
         && let Some(v) = viewer
-        && h.hevc_444_8
-        && v.hevc_444_8
     {
-        NegotiatedChroma::P444_8
+        if prefer_hevc_444_8 && h.hevc_444_8 && v.hevc_444_8 {
+            NegotiatedChroma::P444_8
+        } else if h.hevc_p010_10 && v.hevc_p010_10 {
+            NegotiatedChroma::P010
+        } else {
+            NegotiatedChroma::Nv12
+        }
     } else {
         NegotiatedChroma::Nv12
     }
@@ -407,6 +445,9 @@ pub struct ViewerSessionGrant {
     /// Expected/initial carrier tier hint (live tier is reported in session telemetry).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carrier_tier: Option<CarrierTier>,
+    /// Negotiated HEVC chroma/bit-depth layout confirmed for this session (omitted for legacy NV12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_chroma: Option<NegotiatedChroma>,
 }
 
 /// One candidate UDP endpoint advertised inside a [`SeatOffer`] or [`SeatAnswer`].
@@ -624,6 +665,9 @@ pub struct ScreenShareOffer {
     /// Optional `PIFS` v1 file-transfer and lazy virtual-FS capabilities (N-1/N+1 compatible).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pifs_capabilities: Option<PifsCapabilities>,
+    /// Optional video chroma/bit-depth capabilities (N-1/N+1 compatible; omitted for NV12-only/legacy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_chroma: Option<VideoChromaCapabilities>,
 }
 
 /// Fresh host legs for an existing grant. No binding secret or permission changes.
@@ -691,6 +735,9 @@ pub struct ScreenShareAnswer {
     /// Optional `PIFS` v1 file-transfer and lazy virtual-FS capabilities (N-1/N+1 compatible).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pifs_capabilities: Option<PifsCapabilities>,
+    /// Optional video chroma/bit-depth capabilities (N-1/N+1 compatible; omitted for NV12-only/legacy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_chroma: Option<VideoChromaCapabilities>,
 }
 
 /// Newline-delimited JSON request envelope spoken over the local `seat.sock` Unix socket.
@@ -984,6 +1031,7 @@ mod tests {
             carrier_tier: None,
             iroh: None,
             relay: None,
+            negotiated_chroma: None,
         };
         let raw = serde_json::to_string(&grant).expect("serialize grant");
         let back: ViewerSessionGrant = serde_json::from_str(&raw).expect("deserialize grant");
@@ -1029,6 +1077,7 @@ mod tests {
             relay: None,
             max_fps: None,
             pifs_capabilities: None,
+            video_chroma: None,
         };
         let offer_val = serde_json::to_value(&offer).expect("serialize offer");
         assert_eq!(offer_val["protocol_version"], 2);
@@ -1061,6 +1110,7 @@ mod tests {
             iroh: None,
             relay: None,
             pifs_capabilities: None,
+            video_chroma: None,
         };
         let answer_val = serde_json::to_value(&answer).expect("serialize answer");
         assert_eq!(answer_val["permissions"], "view_only");
@@ -1325,11 +1375,34 @@ mod tests {
         }))
         .expect("future fields ignored");
         assert_eq!(future, apple);
+
+        // P010 capability omits `hevc_444_8` when false and round-trips cleanly.
+        let p010 = VideoChromaCapabilities::hevc_p010_10();
+        assert!(!p010.is_nv12_only());
+        let p010_json = serde_json::to_value(p010).expect("serialize p010 capabilities");
+        assert_eq!(p010_json, serde_json::json!({ "hevc_p010_10": true }));
+        let p010_rt: VideoChromaCapabilities =
+            serde_json::from_value(p010_json).expect("deserialize p010 capabilities");
+        assert_eq!(p010_rt, p010);
+
+        // Legacy peer with only `hevc_444_8` defaults `hevc_p010_10` to `false`.
+        let legacy_444: VideoChromaCapabilities =
+            serde_json::from_value(serde_json::json!({ "hevc_444_8": true }))
+                .expect("legacy 444 without p010");
+        assert!(!legacy_444.hevc_p010_10);
+        assert!(legacy_444.hevc_444_8);
+
+        // Append-only `NegotiatedChroma` discriminants.
+        assert_eq!(NegotiatedChroma::Nv12 as u8, 0);
+        assert_eq!(NegotiatedChroma::P444_8 as u8, 1);
+        assert_eq!(NegotiatedChroma::P010 as u8, 2);
     }
 
     #[test]
     fn negotiate_video_chroma_matrix() {
         let apple = Some(VideoChromaCapabilities::apple_hevc_444_8());
+        let apple_both = Some(VideoChromaCapabilities::apple_hevc_444_8_and_p010_10());
+        let p010_only = Some(VideoChromaCapabilities::hevc_p010_10());
         let linux = Some(VideoChromaCapabilities::nv12_only());
         let legacy = None;
 
@@ -1340,6 +1413,56 @@ mod tests {
         );
         assert_eq!(
             negotiate_video_chroma(apple, apple, false),
+            NegotiatedChroma::Nv12
+        );
+
+        // Both advertise 4:4:4 + P010: opt-in selects P444_8, otherwise P010.
+        assert_eq!(
+            negotiate_video_chroma(apple_both, apple_both, true),
+            NegotiatedChroma::P444_8
+        );
+        assert_eq!(
+            negotiate_video_chroma(apple_both, apple_both, false),
+            NegotiatedChroma::P010
+        );
+
+        // Both advertise P010 (even when only one has 4:4:4): negotiates P010.
+        assert_eq!(
+            negotiate_video_chroma(p010_only, p010_only, false),
+            NegotiatedChroma::P010
+        );
+        assert_eq!(
+            negotiate_video_chroma(p010_only, p010_only, true),
+            NegotiatedChroma::P010
+        );
+        assert_eq!(
+            negotiate_video_chroma(apple_both, p010_only, true),
+            NegotiatedChroma::P010
+        );
+        assert_eq!(
+            negotiate_video_chroma(p010_only, apple_both, true),
+            NegotiatedChroma::P010
+        );
+
+        // One-sided P010 or legacy always falls back to NV12.
+        assert_eq!(
+            negotiate_video_chroma(p010_only, linux, true),
+            NegotiatedChroma::Nv12
+        );
+        assert_eq!(
+            negotiate_video_chroma(linux, p010_only, true),
+            NegotiatedChroma::Nv12
+        );
+        assert_eq!(
+            negotiate_video_chroma(p010_only, apple, false),
+            NegotiatedChroma::Nv12
+        );
+        assert_eq!(
+            negotiate_video_chroma(p010_only, legacy, true),
+            NegotiatedChroma::Nv12
+        );
+        assert_eq!(
+            negotiate_video_chroma(legacy, p010_only, true),
             NegotiatedChroma::Nv12
         );
 
@@ -1461,6 +1584,79 @@ mod tests {
                 eager: true,
                 lazy_mount: false,
             })
+        );
+    }
+
+    #[test]
+    fn screen_offer_answer_and_grant_video_chroma_backwards_compat() {
+        // Legacy JSON omits video_chroma / negotiated_chroma -> None -> Nv12 fallback.
+        let offer_none = ScreenShareOffer::default();
+        let offer_val = serde_json::to_value(&offer_none).expect("serialize offer");
+        assert!(offer_val.get("video_chroma").is_none());
+        let offer_back: ScreenShareOffer =
+            serde_json::from_value(offer_val).expect("deserialize legacy offer");
+        assert_eq!(offer_back.video_chroma, None);
+        assert_eq!(
+            negotiate_video_chroma(
+                offer_back.video_chroma,
+                Some(VideoChromaCapabilities::hevc_p010_10()),
+                false
+            ),
+            NegotiatedChroma::Nv12
+        );
+
+        let p010 = VideoChromaCapabilities::hevc_p010_10();
+        let offer_p010 = ScreenShareOffer {
+            video_chroma: Some(p010),
+            ..ScreenShareOffer::default()
+        };
+        let offer_p010_val = serde_json::to_value(&offer_p010).expect("serialize p010 offer");
+        assert_eq!(
+            offer_p010_val["video_chroma"],
+            serde_json::json!({ "hevc_p010_10": true })
+        );
+        let offer_p010_back: ScreenShareOffer =
+            serde_json::from_value(offer_p010_val).expect("deserialize p010 offer");
+        assert_eq!(offer_p010_back.video_chroma, Some(p010));
+
+        let answer_p010 = ScreenShareAnswer {
+            video_chroma: Some(p010),
+            ..ScreenShareAnswer::default()
+        };
+        let answer_p010_val = serde_json::to_value(&answer_p010).expect("serialize p010 answer");
+        let answer_p010_back: ScreenShareAnswer =
+            serde_json::from_value(answer_p010_val).expect("deserialize p010 answer");
+        assert_eq!(answer_p010_back.video_chroma, Some(p010));
+        assert_eq!(
+            negotiate_video_chroma(
+                answer_p010_back.video_chroma,
+                offer_p010_back.video_chroma,
+                false
+            ),
+            NegotiatedChroma::P010
+        );
+
+        let grant_none = ViewerSessionGrant::default();
+        let grant_val = serde_json::to_value(&grant_none).expect("serialize grant");
+        assert!(grant_val.get("negotiated_chroma").is_none());
+        let grant_back: ViewerSessionGrant =
+            serde_json::from_value(grant_val).expect("deserialize legacy grant");
+        assert_eq!(grant_back.negotiated_chroma, None);
+
+        let grant_p010 = ViewerSessionGrant {
+            negotiated_chroma: Some(NegotiatedChroma::P010),
+            ..ViewerSessionGrant::default()
+        };
+        let grant_p010_val = serde_json::to_value(&grant_p010).expect("serialize p010 grant");
+        assert_eq!(
+            grant_p010_val["negotiated_chroma"],
+            serde_json::json!("p010")
+        );
+        let grant_p010_back: ViewerSessionGrant =
+            serde_json::from_value(grant_p010_val).expect("deserialize p010 grant");
+        assert_eq!(
+            grant_p010_back.negotiated_chroma,
+            Some(NegotiatedChroma::P010)
         );
     }
 

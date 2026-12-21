@@ -24,6 +24,11 @@ pub const GST_CLOCK_TIME_NONE: u64 = u64::MAX;
 pub const GST_MESSAGE_EOS: c_uint = 1 << 0;
 pub const GST_MESSAGE_ERROR: c_uint = 1 << 1;
 
+/// DRM fourcc `NV12` (`u32::from_le_bytes(*b"NV12")`).
+pub const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+/// DRM fourcc `P010` (`u32::from_le_bytes(*b"P010")` == `0x3031_3050`).
+pub const DRM_FORMAT_P010: u32 = 0x3031_3050;
+
 /// Result of a single filtered GStreamer bus poll for `GST_MESSAGE_ERROR | GST_MESSAGE_EOS`.
 pub enum GstBusEvent {
     Error(String),
@@ -83,8 +88,10 @@ pub struct GstMapInfo {
 
 pub const GST_MAP_READ: c_int = 1;
 pub const GST_MAP_WRITE: c_int = 2;
+pub const GST_PAD_PROBE_TYPE_IDLE: c_uint = 1 << 0;
 pub const GST_PAD_PROBE_TYPE_BUFFER: c_uint = 1 << 4;
 pub const GST_PAD_PROBE_OK: c_int = 1;
+pub const GST_PAD_PROBE_REMOVE: c_int = 2;
 
 #[repr(C)]
 pub struct GstPadProbeInfo {
@@ -145,7 +152,12 @@ pub struct GstApi {
         *mut c_void,
         Option<GDestroyNotify>,
     ) -> c_ulong,
+    pub gst_pad_remove_probe: unsafe extern "C" fn(*mut c_void, c_ulong),
+    pub gst_pad_get_peer: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    pub gst_pad_chain: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
     pub gst_object_unref: unsafe extern "C" fn(*mut c_void),
+    pub gst_mini_object_ref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    pub gst_mini_object_copy: unsafe extern "C" fn(*const c_void) -> *mut c_void,
     pub gst_mini_object_unref: unsafe extern "C" fn(*mut c_void),
 
     pub gst_buffer_new_allocate:
@@ -309,10 +321,35 @@ impl GstApi {
                     Option<GDestroyNotify>,
                 ) -> c_ulong
             ),
+            gst_pad_remove_probe: load_sym!(
+                lib_gst,
+                b"gst_pad_remove_probe\0",
+                unsafe extern "C" fn(*mut c_void, c_ulong)
+            ),
+            gst_pad_get_peer: load_sym!(
+                lib_gst,
+                b"gst_pad_get_peer\0",
+                unsafe extern "C" fn(*mut c_void) -> *mut c_void
+            ),
+            gst_pad_chain: load_sym!(
+                lib_gst,
+                b"gst_pad_chain\0",
+                unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int
+            ),
             gst_object_unref: load_sym!(
                 lib_gst,
                 b"gst_object_unref\0",
                 unsafe extern "C" fn(*mut c_void)
+            ),
+            gst_mini_object_ref: load_sym!(
+                lib_gst,
+                b"gst_mini_object_ref\0",
+                unsafe extern "C" fn(*mut c_void) -> *mut c_void
+            ),
+            gst_mini_object_copy: load_sym!(
+                lib_gst,
+                b"gst_mini_object_copy\0",
+                unsafe extern "C" fn(*const c_void) -> *mut c_void
             ),
             gst_mini_object_unref: load_sym!(
                 lib_gst,

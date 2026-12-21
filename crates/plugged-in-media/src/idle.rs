@@ -135,11 +135,46 @@ pub struct StaticRefinePolicy {
 }
 
 impl StaticRefinePolicy {
+    /// Preset policy for the viewer-selected [`plugged_in_protocol::QualityPreset`]:
+    /// - `Auto`: existing defaults (`150 ms` settle, `2` passes, `64 KiB`).
+    /// - `CrispText`: `120 ms` settle, `3` passes, up to `128 KiB` on direct LAN (`>= 8 Mbps`).
+    /// - `LowLatencyMotion`: `passes = 0` (idle refinement disabled for lowest latency).
+    #[must_use]
+    pub const fn for_preset(preset: plugged_in_protocol::QualityPreset) -> Self {
+        match preset {
+            plugged_in_protocol::QualityPreset::Auto => Self {
+                settle_us: 150_000,
+                pass_interval_us: 50_000,
+                passes: 2,
+                min_kbps: 750,
+                max_bytes: 65_536,
+                overshoot_backoff_us: 30_000_000,
+            },
+            plugged_in_protocol::QualityPreset::CrispText => Self {
+                settle_us: 120_000,
+                pass_interval_us: 50_000,
+                passes: 3,
+                min_kbps: 750,
+                max_bytes: 131_072,
+                overshoot_backoff_us: 30_000_000,
+            },
+            plugged_in_protocol::QualityPreset::LowLatencyMotion => Self {
+                settle_us: 150_000,
+                pass_interval_us: 50_000,
+                passes: 0,
+                min_kbps: 750,
+                max_bytes: 65_536,
+                overshoot_backoff_us: 30_000_000,
+            },
+        }
+    }
+
     /// Effective per-refinement encoded payload ceiling scaled proportionally to link bitrate
-    /// so constrained direct links (e.g. Near-3G) get crisp pause refinement without stalling:
+    /// so constrained direct links get crisp pause refinement without stalling:
     /// - `< 2_000` kbps: `16 KiB` (`16 * 1024`)
     /// - `< 4_000` kbps: `32 KiB` (`32 * 1024`)
-    /// - `>= 4_000` kbps: `self.max_bytes` (default `64 KiB`)
+    /// - `< 8_000` kbps: `64 KiB` (`64 * 1024`)
+    /// - `>= 8_000` kbps: `self.max_bytes` (`64 KiB` for `Auto`, `128 KiB` for `CrispText`)
     #[must_use]
     pub const fn max_bytes_for_kbps(&self, effective_kbps: u32) -> usize {
         if effective_kbps < 2_000 {
@@ -156,6 +191,13 @@ impl StaticRefinePolicy {
             } else {
                 cap
             }
+        } else if effective_kbps < 8_000 {
+            let cap = 64 * 1024;
+            if self.max_bytes < cap {
+                self.max_bytes
+            } else {
+                cap
+            }
         } else {
             self.max_bytes
         }
@@ -164,14 +206,7 @@ impl StaticRefinePolicy {
 
 impl Default for StaticRefinePolicy {
     fn default() -> Self {
-        Self {
-            settle_us: 150_000,
-            pass_interval_us: 50_000,
-            passes: 2,
-            min_kbps: 750,
-            max_bytes: 65_536,
-            overshoot_backoff_us: 30_000_000,
-        }
+        Self::for_preset(plugged_in_protocol::QualityPreset::Auto)
     }
 }
 
@@ -276,6 +311,26 @@ impl StaticRefiner {
         &self.policy
     }
 
+    /// Update the active refinement policy live without clearing any active overshoot backoff.
+    /// Cancels any active refinement immediately when `policy.passes == 0` or when the number of
+    /// completed passes in the current episode already meets or exceeds `policy.passes`.
+    pub fn set_policy(&mut self, policy: StaticRefinePolicy) {
+        self.policy = policy;
+        match self.state {
+            StaticRefineState::Idle => {}
+            StaticRefineState::Active { .. } => {
+                if policy.passes == 0 {
+                    self.state = StaticRefineState::Idle;
+                }
+            }
+            StaticRefineState::Refining { passes_done, .. } => {
+                if passes_done >= policy.passes {
+                    self.state = StaticRefineState::Idle;
+                }
+            }
+        }
+    }
+
     /// Returns `true` when the current static episode is finished and asleep (`0.000 Mbps`).
     #[must_use]
     pub const fn is_idle(&self) -> bool {
@@ -334,7 +389,7 @@ impl StaticRefiner {
                 next_emit_us,
                 passes_done,
             } => {
-                if self.policy.passes == 0 || in_backoff {
+                if passes_done >= self.policy.passes || in_backoff {
                     self.state = StaticRefineState::Idle;
                     return RefineAction::None;
                 }
@@ -758,6 +813,84 @@ mod tests {
         assert_eq!(
             mid.poll(policy.settle_us + policy.pass_interval_us, true),
             RefineAction::EmitRefine
+        );
+    }
+
+    #[test]
+    fn static_refine_policy_presets_and_overshoot_safety() {
+        use plugged_in_protocol::QualityPreset;
+
+        let auto = StaticRefinePolicy::for_preset(QualityPreset::Auto);
+        assert_eq!(auto, StaticRefinePolicy::default());
+        assert_eq!(auto.settle_us, 150_000);
+        assert_eq!(auto.passes, 2);
+        assert_eq!(auto.max_bytes, 65_536);
+
+        let crisp = StaticRefinePolicy::for_preset(QualityPreset::CrispText);
+        assert_eq!(crisp.settle_us, 120_000);
+        assert_eq!(crisp.passes, 3);
+        assert_eq!(crisp.max_bytes, 131_072);
+        // Bandwidth caps remain strictly enforced below 8 Mbps LAN.
+        assert_eq!(crisp.max_bytes_for_kbps(1_500), 16 * 1024);
+        assert_eq!(crisp.max_bytes_for_kbps(3_000), 32 * 1024);
+        assert_eq!(crisp.max_bytes_for_kbps(6_000), 64 * 1024);
+        assert_eq!(crisp.max_bytes_for_kbps(8_000), 128 * 1024);
+        assert_eq!(crisp.max_bytes_for_kbps(25_000), 128 * 1024);
+
+        let low_lat = StaticRefinePolicy::for_preset(QualityPreset::LowLatencyMotion);
+        assert_eq!(low_lat.passes, 0);
+
+        // CrispText emits 3 passes on LAN and stays strictly suppressed during overshoot backoff.
+        let mut refiner = StaticRefiner::new(crisp);
+        refiner.on_content(0);
+        let mut emits = Vec::new();
+        for t in (0u64..=1_000_000).step_by(1_000) {
+            if refiner.poll(t, true) == RefineAction::EmitRefine {
+                emits.push(t);
+                refiner.on_refine_encoded_for_kbps(96 * 1024, t, 20_000);
+            }
+        }
+        assert_eq!(emits, vec![120_000, 170_000, 220_000]);
+        assert!(refiner.is_idle());
+        assert_eq!(refiner.stats().suppressed_overshoot, 0);
+
+        // Switching policy live does NOT clear overshoot backoff!
+        refiner.on_content(1_000_000);
+        let t_over = 1_120_000;
+        assert_eq!(refiner.poll(t_over, true), RefineAction::EmitRefine);
+        // Overshoot at 4 Mbps (> 64 KiB cap).
+        refiner.on_refine_encoded_for_kbps(80 * 1024, t_over, 4_000);
+        assert_eq!(refiner.stats().suppressed_overshoot, 1);
+        refiner.set_policy(StaticRefinePolicy::for_preset(QualityPreset::Auto));
+        refiner.set_policy(crisp);
+        refiner.on_content(2_000_000);
+        assert_eq!(refiner.poll(2_120_000, true), RefineAction::None);
+
+        // Switching to LowLatencyMotion cancels any pending refinement immediately.
+        let mut cancel_test = StaticRefiner::new(crisp);
+        cancel_test.on_content(0);
+        cancel_test.set_policy(low_lat);
+        assert!(cancel_test.is_idle());
+        assert_eq!(cancel_test.poll(120_000, true), RefineAction::None);
+
+        // Switching CrispText (3 passes) -> Auto (2 passes) after 2 completed passes cancels
+        // immediately so no 3rd pass is emitted.
+        let mut reduce_test = StaticRefiner::new(crisp);
+        reduce_test.on_content(0);
+        assert_eq!(
+            reduce_test.poll(crisp.settle_us, true),
+            RefineAction::EmitRefine
+        );
+        reduce_test.on_refine_encoded_for_kbps(8 * 1024, crisp.settle_us, 20_000);
+        let t2 = crisp.settle_us + crisp.pass_interval_us;
+        assert_eq!(reduce_test.poll(t2, true), RefineAction::EmitRefine);
+        reduce_test.on_refine_encoded_for_kbps(8 * 1024, t2, 20_000);
+        assert!(!reduce_test.is_idle());
+        reduce_test.set_policy(auto);
+        assert!(reduce_test.is_idle());
+        assert_eq!(
+            reduce_test.poll(t2 + crisp.pass_interval_us, true),
+            RefineAction::None
         );
     }
 }

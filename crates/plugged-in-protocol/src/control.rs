@@ -117,6 +117,31 @@ impl CursorShapeData {
     }
 }
 
+/// Live quality preset requested by the viewer over the control plane.
+///
+/// Tuning changes static-frame refinement and encoder speed/quality bias only. ABR congestion
+/// cuts and relay caps strictly dominate every preset.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum QualityPreset {
+    #[default]
+    Auto = 0,
+    CrispText = 1,
+    LowLatencyMotion = 2,
+}
+
+impl QualityPreset {
+    /// Convert a compact wire/atomic `u8` tag back into a [`QualityPreset`].
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::CrispText,
+            2 => Self::LowLatencyMotion,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Receiver-to-sender video feedback driving live ABR (`VirtualAbrV4`) and keyframe/IDR recovery.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoAckData {
@@ -203,6 +228,12 @@ pub enum ControlMessage {
         virtual_display: bool,
         cursor_separated: bool,
     },
+    // --- Appended in Phase 4A-1 (preserve existing Postcard discriminants above) ---
+    /// Viewer-requested live quality preset (`Auto` / `CrispText` / `LowLatencyMotion`).
+    /// Never overrides ABR congestion cuts or relay caps.
+    SetQualityPreset {
+        preset: QualityPreset,
+    },
 }
 
 impl ControlMessage {
@@ -286,5 +317,24 @@ mod tests {
             let bytes = msg.to_bytes().unwrap();
             assert_eq!(ControlMessage::from_bytes(&bytes).unwrap(), msg);
         }
+    }
+
+    #[test]
+    fn phase4a1_set_quality_preset_round_trip_and_discriminant() {
+        for (preset, tag) in [
+            (QualityPreset::Auto, 0u8),
+            (QualityPreset::CrispText, 1u8),
+            (QualityPreset::LowLatencyMotion, 2u8),
+        ] {
+            assert_eq!(preset as u8, tag);
+            assert_eq!(QualityPreset::from_u8(tag), preset);
+            let msg = ControlMessage::SetQualityPreset { preset };
+            let encoded = msg.to_bytes().unwrap();
+            // Variant index 15 (appended after VideoStreamConfig = 14).
+            assert_eq!(encoded[0], 15);
+            assert_eq!(encoded[1], tag);
+            assert_eq!(ControlMessage::from_bytes(&encoded).unwrap(), msg);
+        }
+        assert_eq!(QualityPreset::from_u8(99), QualityPreset::Auto);
     }
 }

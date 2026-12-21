@@ -28,34 +28,44 @@ pub enum PixelFormat {
     /// UV plane `Rg8Unorm` — full horizontal & vertical chroma for bit-sharp syntax text on
     /// Apple-to-Apple `HEVC_Main444_AutoLevel` hardware pipelines).
     P444_8 = 3,
+    /// 10-bit 4:2:0 biplanar (`P010_10LE` / `'xf20'` / `'x420'`: Y plane `R16Unorm` MSBs,
+    /// half-width/half-height interleaved UV plane `Rg16Unorm` MSBs — 10-bit precision for
+    /// banding-free gradients and crisp anti-aliased text on HEVC Main 10 hardware pipelines).
+    P010 = 4,
 }
 
 impl PixelFormat {
-    /// Horizontal chroma subsampling divisor (`2` for 4:2:0 NV12 and 4:2:2 P422_10, `1` for 4:4:4).
+    /// Horizontal chroma subsampling divisor (`2` for 4:2:0 NV12/P010 and 4:2:2 P422_10, `1` for 4:4:4).
     #[inline]
     pub const fn chroma_width_div(self) -> u32 {
         match self {
-            Self::Nv12 | Self::P422_10 => 2,
+            Self::Nv12 | Self::P422_10 | Self::P010 => 2,
             Self::P444_8 => 1,
         }
     }
 
-    /// Vertical chroma subsampling divisor (`2` for 4:2:0 NV12, `1` for 4:2:2 P422_10 and 4:4:4).
+    /// Vertical chroma subsampling divisor (`2` for 4:2:0 NV12/P010, `1` for 4:2:2 P422_10 and 4:4:4).
     #[inline]
     pub const fn chroma_height_div(self) -> u32 {
         match self {
-            Self::Nv12 => 2,
+            Self::Nv12 | Self::P010 => 2,
             Self::P422_10 | Self::P444_8 => 1,
         }
     }
 
-    /// Bytes per Y sample (`1` for 8-bit NV12/P444_8, `2` for 10-bit-in-16-bit P422_10).
+    /// Bytes per Y sample (`1` for 8-bit NV12/P444_8, `2` for 10-bit-in-16-bit P422_10/P010).
     #[inline]
     pub const fn bytes_per_component(self) -> usize {
         match self {
             Self::Nv12 | Self::P444_8 => 1,
-            Self::P422_10 => 2,
+            Self::P422_10 | Self::P010 => 2,
         }
+    }
+
+    /// Minimum tight row byte count for the Y plane of a frame `width` pixels wide.
+    #[inline]
+    pub const fn y_row_bytes(self, width: u32) -> usize {
+        width as usize * self.bytes_per_component()
     }
 
     /// Minimum tight row byte count for the interleaved UV plane of a frame `width` pixels wide.
@@ -71,6 +81,7 @@ impl From<plugged_in_protocol::NegotiatedChroma> for PixelFormat {
         match chroma {
             plugged_in_protocol::NegotiatedChroma::Nv12 => Self::Nv12,
             plugged_in_protocol::NegotiatedChroma::P444_8 => Self::P444_8,
+            plugged_in_protocol::NegotiatedChroma::P010 => Self::P010,
         }
     }
 }
@@ -86,7 +97,7 @@ pub enum ColorMatrix {
     Bt709Video = 2,
 }
 
-/// Owned CPU biplanar YUV frame buffer (`Nv12`, `P422_10`, or `P444_8`).
+/// Owned CPU biplanar YUV frame buffer (`Nv12`, `P422_10`, `P444_8`, or `P010`).
 #[derive(Clone, Debug)]
 pub struct Nv12Buffer {
     pub width: u32,
@@ -105,8 +116,8 @@ impl Nv12Buffer {
         Self::with_format(width, height, PixelFormat::Nv12, matrix)
     }
 
-    /// Allocate a biplanar buffer for `Nv12` (8-bit 4:2:0), `P422_10` (10-bit 4:2:2), or
-    /// `P444_8` (8-bit 4:4:4).
+    /// Allocate a biplanar buffer for `Nv12` (8-bit 4:2:0), `P422_10` (10-bit 4:2:2),
+    /// `P444_8` (8-bit 4:4:4), or `P010` (10-bit 4:2:0).
     pub fn with_format(
         width: u32,
         height: u32,
@@ -114,15 +125,14 @@ impl Nv12Buffer {
         matrix: ColorMatrix,
     ) -> Self {
         assert!(width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2));
-        let bpc = pixel_format.bytes_per_component();
-        let y_stride = width as usize * bpc;
+        let y_stride = pixel_format.y_row_bytes(width);
         let uv_stride = pixel_format.uv_row_bytes(width);
         let uv_rows = height as usize / pixel_format.chroma_height_div() as usize;
         let y_plane = vec![0u8; y_stride * height as usize];
         let mut uv_plane = vec![0u8; uv_stride * uv_rows];
         match pixel_format {
             PixelFormat::Nv12 | PixelFormat::P444_8 => uv_plane.fill(128),
-            PixelFormat::P422_10 => {
+            PixelFormat::P422_10 | PixelFormat::P010 => {
                 for chunk in uv_plane.as_chunks_mut::<2>().0 {
                     *chunk = 0x8000u16.to_ne_bytes();
                 }
@@ -771,5 +781,29 @@ mod tests {
         assert_eq!(buf.y_plane.len(), 16 * 10);
         assert_eq!(buf.uv_plane.len(), 32 * 10);
         assert!(buf.uv_plane.iter().all(|&b| b == 128));
+    }
+
+    #[test]
+    fn p010_geometry_and_negotiated_chroma_mapping() {
+        assert_eq!(PixelFormat::P010 as u8, 4);
+        assert_eq!(
+            PixelFormat::from(plugged_in_protocol::NegotiatedChroma::P010),
+            PixelFormat::P010
+        );
+
+        let buf = Nv12Buffer::with_format(16, 10, PixelFormat::P010, ColorMatrix::Bt709Full);
+        assert_eq!(buf.pixel_format, PixelFormat::P010);
+        assert_eq!(buf.pixel_format.chroma_width_div(), 2);
+        assert_eq!(buf.pixel_format.chroma_height_div(), 2);
+        assert_eq!(buf.pixel_format.bytes_per_component(), 2);
+        assert_eq!(buf.pixel_format.y_row_bytes(16), 32);
+        assert_eq!(buf.pixel_format.uv_row_bytes(16), 32);
+        assert_eq!(buf.y_stride, 32);
+        assert_eq!(buf.uv_stride, 32);
+        assert_eq!(buf.y_plane.len(), 32 * 10);
+        assert_eq!(buf.uv_plane.len(), 32 * 5);
+        for chunk in buf.uv_plane.as_chunks::<2>().0 {
+            assert_eq!(u16::from_ne_bytes(*chunk), 0x8000);
+        }
     }
 }

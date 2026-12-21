@@ -201,6 +201,7 @@ pub fn generate_test_card_with_format(
         PixelFormat::Nv12 => rgba_to_nv12_bt709_full(&rgba, width, height),
         PixelFormat::P422_10 => rgba_to_p422_10_bt709_full(&rgba, width, height),
         PixelFormat::P444_8 => rgba_to_p444_8_bt709_full(&rgba, width, height),
+        PixelFormat::P010 => rgba_to_p010_bt709_full(&rgba, width, height),
     };
     (yuv, rgba)
 }
@@ -515,8 +516,70 @@ pub fn generate_high_entropy_test_card_with_format(
         PixelFormat::Nv12 => rgba_to_nv12_bt709_full(&rgba, width, height),
         PixelFormat::P422_10 => rgba_to_p422_10_bt709_full(&rgba, width, height),
         PixelFormat::P444_8 => rgba_to_p444_8_bt709_full(&rgba, width, height),
+        PixelFormat::P010 => rgba_to_p010_bt709_full(&rgba, width, height),
     };
     (yuv, rgba)
+}
+
+/// Convert RGBA8 → 10-bit 4:2:0 biplanar (`P010_10LE` / `'xf20'`, full-range BT.709, 10 bits in
+/// MSBs of each native-endian `u16`).
+pub fn rgba_to_p010_bt709_full(rgba: &[u8], width: u32, height: u32) -> Nv12Buffer {
+    let mut buf = Nv12Buffer::with_format(width, height, PixelFormat::P010, ColorMatrix::Bt709Full);
+    let w = width as usize;
+    let h = height as usize;
+
+    let to_u16_msb10 = |val_0_to_1: f32| -> u16 {
+        let q10 = (val_0_to_1 * 1023.0).round().clamp(0.0, 1023.0) as u16;
+        q10 << 6
+    };
+
+    for y in 0..h {
+        let y_row = y * buf.y_stride;
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            let r = rgba[off] as f32 / 255.0;
+            let g = rgba[off + 1] as f32 / 255.0;
+            let b = rgba[off + 2] as f32 / 255.0;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let y16 = to_u16_msb10(luma);
+            buf.y_plane[y_row + x * 2..y_row + x * 2 + 2].copy_from_slice(&y16.to_ne_bytes());
+        }
+    }
+
+    for cy in 0..(h / 2) {
+        let uv_row = cy * buf.uv_stride;
+        let y0 = cy * 2;
+        let y1 = y0 + 1;
+        for cx in 0..(w / 2) {
+            let x0 = cx * 2;
+            let x1 = x0 + 1;
+            let p00 = (y0 * w + x0) * 4;
+            let p10 = (y0 * w + x1) * 4;
+            let p01 = (y1 * w + x0) * 4;
+            let p11 = (y1 * w + x1) * 4;
+            let r = (rgba[p00] as f32 + rgba[p10] as f32 + rgba[p01] as f32 + rgba[p11] as f32)
+                / (4.0 * 255.0);
+            let g = (rgba[p00 + 1] as f32
+                + rgba[p10 + 1] as f32
+                + rgba[p01 + 1] as f32
+                + rgba[p11 + 1] as f32)
+                / (4.0 * 255.0);
+            let b = (rgba[p00 + 2] as f32
+                + rgba[p10 + 2] as f32
+                + rgba[p01 + 2] as f32
+                + rgba[p11 + 2] as f32)
+                / (4.0 * 255.0);
+            let u = -0.1146 * r - 0.3854 * g + 0.5000 * b + 0.5;
+            let v = 0.5000 * r - 0.4542 * g - 0.0458 * b + 0.5;
+            let u16_val = to_u16_msb10(u);
+            let v16_val = to_u16_msb10(v);
+            let dst = uv_row + cx * 4;
+            buf.uv_plane[dst..dst + 2].copy_from_slice(&u16_val.to_ne_bytes());
+            buf.uv_plane[dst + 2..dst + 4].copy_from_slice(&v16_val.to_ne_bytes());
+        }
+    }
+
+    buf
 }
 
 /// Convert RGBA8 → 8-bit 4:4:4 biplanar (`'444f'`, full-range BT.709: full-res Y plane + full-res
@@ -683,10 +746,11 @@ pub fn nv12_to_rgba_bt709(planes: Nv12PlanesRef<'_>) -> Vec<u8> {
                 }
             }
         }
-        PixelFormat::P422_10 => {
+        PixelFormat::P422_10 | PixelFormat::P010 => {
+            let uv_div = planes.pixel_format.chroma_height_div() as usize;
             for y in 0..h {
                 let y_row = y * planes.y_stride;
-                let uv_row = y * planes.uv_stride;
+                let uv_row = (y / uv_div) * planes.uv_stride;
                 for x in 0..w {
                     let y16 = u16::from_ne_bytes([
                         planes.y_plane[y_row + x * 2],
