@@ -8,9 +8,15 @@
 pub mod capture;
 pub mod controls;
 pub mod playback_runner;
+pub mod uplink;
+
+pub use uplink::{
+    MicControlHandle, MicGrant, MicIndicator, MicReceiver, MicSink, MicSource, MicState, MicStats,
+    desktop_mic_track, desktop_mic_track_for_binding,
+};
 
 use bytes::Bytes;
-use plugged_in_media::audio::{Codec, Track};
+use plugged_in_media::audio::{Codec, MicTrack, Track};
 use plugged_in_transport::TransportSession;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
@@ -46,6 +52,21 @@ pub fn desktop_playback(track: Track) -> Result<AudioPlayback, String> {
     {
         let _ = track;
         Err("desktop audio playback is not supported on this platform".into())
+    }
+}
+
+/// Open platform host virtual microphone sink for `track`.
+/// On Linux this uses the zero-root PipeWire `"Plugged-In Microphone"`. Non-Linux
+/// platforms return `Err` (fail-closed) until Phase 2B adds macOS HAL support.
+pub fn desktop_mic_sink(track: MicTrack) -> Result<MicSink, String> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_mic::desktop_mic_sink(track)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = track;
+        Err("desktop virtual microphone is not supported on this platform".into())
     }
 }
 

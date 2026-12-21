@@ -223,6 +223,227 @@ impl Drop for OpusEncoder {
     }
 }
 
+/// Single-worker 48 kHz mono Opus encoder for five-millisecond microphone blocks (32 kbps).
+#[cfg(target_os = "macos")]
+pub struct MonoOpusEncoder {
+    state: NonNull<c_void>,
+    encode: Encode,
+    destroy: Destroy,
+    _library: Library,
+}
+
+#[cfg(target_os = "macos")]
+impl MonoOpusEncoder {
+    /// Open a 48 kHz mono restricted-low-delay Opus encoder at 32 kbps.
+    pub fn new() -> Result<Self, String> {
+        const OPUS_APPLICATION_RESTRICTED_LOWDELAY: i32 = 2051;
+        const OPUS_SET_BITRATE_REQUEST: i32 = 4002;
+        let library = open_opus_library()?;
+        // SAFETY: Signatures match opus.h. The library stays alive until after
+        // the encoder state is destroyed in Drop.
+        let (create, ctl, encode, destroy) = unsafe {
+            let create = *library
+                .get::<EncoderCreate>(b"opus_encoder_create")
+                .map_err(|e| e.to_string())?;
+            let ctl = *library
+                .get::<Reset>(b"opus_encoder_ctl")
+                .map_err(|e| e.to_string())?;
+            let encode = *library
+                .get::<Encode>(b"opus_encode")
+                .map_err(|e| e.to_string())?;
+            let destroy = *library
+                .get::<Destroy>(b"opus_encoder_destroy")
+                .map_err(|e| e.to_string())?;
+            (create, ctl, encode, destroy)
+        };
+        let mut error = 0;
+        // SAFETY: Supported 48 kHz mono low-delay configuration and valid error output.
+        let state = unsafe { create(48_000, 1, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &mut error) };
+        let encoder = Self {
+            state: NonNull::new(state)
+                .ok_or_else(|| format!("Opus mono encoder creation failed: {error}"))?,
+            encode,
+            destroy,
+            _library: library,
+        };
+        // SAFETY: Live exclusive encoder and i32 bitrate required by OPUS_SET_BITRATE_REQUEST.
+        if unsafe { ctl(encoder.state.as_ptr(), OPUS_SET_BITRATE_REQUEST, 32_000_i32) } != 0 {
+            return Err("Opus mono bitrate unsupported".into());
+        }
+        Ok(encoder)
+    }
+
+    /// Encode one 5 ms mono PCM block into `out`.
+    pub fn encode(
+        &mut self,
+        pcm: &[i16; crate::audio::MIC_SAMPLES],
+        out: &mut [u8; crate::audio::MIC_PCM_BYTES],
+    ) -> Result<usize, String> {
+        // SAFETY: Exclusive live mono encoder, one sample per frame, output bound matches
+        // the fixed packet capacity, and neither pointer escapes this call.
+        let n = unsafe {
+            (self.encode)(
+                self.state.as_ptr(),
+                pcm.as_ptr(),
+                crate::audio::MIC_FRAMES as i32,
+                out.as_mut_ptr(),
+                out.len() as i32,
+            )
+        };
+        if n <= 0 || n as usize > out.len() {
+            return Err(format!("Opus mono encode error {n}"));
+        }
+        Ok(n as usize)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MonoOpusEncoder {
+    fn drop(&mut self) {
+        // SAFETY: The worker is the sole owner of this encoder.
+        unsafe { (self.destroy)(self.state.as_ptr()) }
+    }
+}
+
+/// Single-worker 48 kHz mono Opus decoder for five-millisecond microphone blocks with PLC.
+#[cfg(target_os = "macos")]
+pub struct MonoOpusDecoder {
+    state: NonNull<c_void>,
+    decode: Decode,
+    destroy: Destroy,
+    ctl: Reset,
+    _library: Library,
+}
+
+#[cfg(target_os = "macos")]
+impl MonoOpusDecoder {
+    pub fn new() -> Result<Self, String> {
+        let library = open_opus_library()?;
+        // SAFETY: Signatures match opus.h, and the handle stays alive until
+        // after the decoder is destroyed.
+        unsafe {
+            let create = *library
+                .get::<Create>(b"opus_decoder_create")
+                .map_err(|e| e.to_string())?;
+            let decode = *library
+                .get::<Decode>(b"opus_decode")
+                .map_err(|e| e.to_string())?;
+            let destroy = *library
+                .get::<Destroy>(b"opus_decoder_destroy")
+                .map_err(|e| e.to_string())?;
+            let ctl = *library
+                .get::<Reset>(b"opus_decoder_ctl")
+                .map_err(|e| e.to_string())?;
+            let mut error = 0;
+            let state = NonNull::new(create(48_000, 1, &mut error))
+                .ok_or_else(|| format!("Opus mono decoder creation failed: {error}"))?;
+            Ok(Self {
+                state,
+                decode,
+                destroy,
+                ctl,
+                _library: library,
+            })
+        }
+    }
+
+    pub fn reset(&mut self) {
+        // SAFETY: Exclusive live decoder. OPUS_RESET_STATE has no argument.
+        unsafe {
+            (self.ctl)(self.state.as_ptr(), 4028);
+        }
+    }
+
+    pub fn decode(
+        &mut self,
+        packet: &[u8],
+        out: &mut [i16; crate::audio::MIC_SAMPLES],
+    ) -> Result<(), String> {
+        if packet.is_empty() || packet.len() > crate::audio::MIC_PCM_BYTES {
+            out.fill(0);
+            return Err(format!("Opus mono packet length invalid: {}", packet.len()));
+        }
+        // SAFETY: Decoder owns one channel. Both slices live for this call,
+        // with capacity for MIC_FRAMES samples.
+        let n = unsafe {
+            (self.decode)(
+                self.state.as_ptr(),
+                packet.as_ptr(),
+                packet.len() as i32,
+                out.as_mut_ptr(),
+                crate::audio::MIC_FRAMES as i32,
+                0,
+            )
+        };
+        if n != crate::audio::MIC_FRAMES as i32 {
+            out.fill(0);
+            self.reset();
+            return Err(format!(
+                "Opus mono decode returned {n}, expected {}",
+                crate::audio::MIC_FRAMES
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn conceal(&mut self, out: &mut [i16; crate::audio::MIC_SAMPLES]) -> Result<(), String> {
+        // SAFETY: Decoder owns one channel. Null/zero requests PLC for MIC_FRAMES samples.
+        let n = unsafe {
+            (self.decode)(
+                self.state.as_ptr(),
+                ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                crate::audio::MIC_FRAMES as i32,
+                0,
+            )
+        };
+        if n != crate::audio::MIC_FRAMES as i32 {
+            out.fill(0);
+            self.reset();
+            return Err(format!(
+                "Opus mono conceal returned {n}, expected {}",
+                crate::audio::MIC_FRAMES
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MonoOpusDecoder {
+    fn drop(&mut self) {
+        // SAFETY: The worker is the sole owner of this decoder.
+        unsafe { (self.destroy)(self.state.as_ptr()) }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mono_opus_tests {
+    use super::*;
+
+    #[test]
+    fn macos_mono_encoder_decoder_roundtrip_and_plc() {
+        let Ok(mut enc) = MonoOpusEncoder::new() else {
+            return;
+        };
+        let mut dec = MonoOpusDecoder::new().expect("mono decoder when encoder opened");
+        let mut pcm = [0i16; crate::audio::MIC_SAMPLES];
+        for (i, slot) in pcm.iter_mut().enumerate() {
+            let t = i as f32 / 48_000.0;
+            *slot = ((t * 440.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16;
+        }
+        let mut pkt = [0u8; crate::audio::MIC_PCM_BYTES];
+        let n = enc.encode(&pcm, &mut pkt).unwrap();
+        assert!(n > 0 && n <= pkt.len());
+        let mut out = [0i16; crate::audio::MIC_SAMPLES];
+        dec.decode(&pkt[..n], &mut out).unwrap();
+        dec.conceal(&mut out).unwrap();
+        assert!(dec.decode(&[], &mut out).is_err());
+        assert!(out.iter().all(|&v| v == 0));
+    }
+}
+
 // AudioToolbox/AudioUnit.h and CoreAudioTypes/AudioStreamBasicDescription.
 // All packets are native-endian interleaved stereo PCM on supported Macs.
 #[cfg(target_os = "macos")]

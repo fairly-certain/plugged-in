@@ -18,6 +18,16 @@ const MAGIC_RED: &[u8; 4] = b"PIA2";
 const MAX_RED_BLOCKS: usize = 2;
 const LIMIT: usize = 16;
 
+/// Uplink microphone constants: 48 kHz mono 5 ms blocks.
+pub const MIC_CHANNELS: usize = 1;
+pub const MIC_FRAMES: usize = FRAMES;
+pub const MIC_SAMPLES: usize = MIC_CHANNELS * MIC_FRAMES;
+pub const MIC_PCM_BYTES: usize = MIC_SAMPLES * 2;
+pub const MAGIC_MIC1: [u8; 4] = *b"MIC1";
+pub const MAGIC_MIC2: [u8; 4] = *b"MIC2";
+pub const MAX_MIC_RED_BLOCKS: usize = 2;
+pub const MAX_MIC_DATAGRAM: usize = HEADER + MIC_PCM_BYTES;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Codec {
     PcmS16Le,
@@ -237,6 +247,332 @@ impl Track {
             primary_index,
             &bytes[len_table_end..len_table_end + primary_len],
         ))
+    }
+}
+
+/// Separate framing track for 48 kHz mono 5 ms uplink microphone audio (`MIC1`/`MIC2`).
+/// Uses distinct magic tags so [`Track::is_audio`] and [`MicTrack::is_mic`] never collide.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MicTrack {
+    pub generation: NonZeroU64,
+    pub codec: Codec,
+}
+
+impl MicTrack {
+    fn valid(self, index: u64, len: usize) -> bool {
+        index <= u64::MAX / MIC_FRAMES as u64
+            && match self.codec {
+                Codec::PcmS16Le => len == MIC_PCM_BYTES,
+                Codec::Opus => (1..=MIC_PCM_BYTES).contains(&len),
+            }
+    }
+
+    /// Encode a `MIC1` uplink datagram (`21`-byte header + payload).
+    pub fn packet(self, index: u64, data: &[u8]) -> Option<Vec<u8>> {
+        if !self.valid(index, data.len()) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(HEADER + data.len());
+        bytes.extend_from_slice(&MAGIC_MIC1);
+        bytes.push(match self.codec {
+            Codec::PcmS16Le => 0,
+            Codec::Opus => 1,
+        });
+        bytes.extend_from_slice(&self.generation.get().to_le_bytes());
+        bytes.extend_from_slice(&index.to_le_bytes());
+        bytes.extend_from_slice(data);
+        Some(bytes)
+    }
+
+    /// Encode an Opus `MIC2` datagram piggybacking up to 2 immediately preceding
+    /// redundant blocks (`primary_index - 1`, `primary_index - 2`). Falls back to
+    /// `MIC1` when codec is non-Opus, `redundant` is empty, indices are non-contiguous,
+    /// or the combined wire length would exceed [`MAX_MIC_DATAGRAM`].
+    pub fn packet_with_redundancy(
+        self,
+        primary_index: u64,
+        primary_data: &[u8],
+        redundant: &[(u64, &[u8])],
+    ) -> Option<Vec<u8>> {
+        if !self.valid(primary_index, primary_data.len()) {
+            return None;
+        }
+        if self.codec != Codec::Opus || redundant.is_empty() || primary_index == 0 {
+            return self.packet(primary_index, primary_data);
+        }
+        let mut accepted: Vec<(u64, &[u8])> = Vec::with_capacity(MAX_MIC_RED_BLOCKS);
+        let mut red_bytes = 0usize;
+        for (k, &(ridx, rdata)) in redundant.iter().take(MAX_MIC_RED_BLOCKS).enumerate() {
+            let expected = primary_index.checked_sub((k + 1) as u64);
+            if Some(ridx) != expected || !self.valid(ridx, rdata.len()) {
+                break;
+            }
+            let next_count = accepted.len() + 1;
+            let next_red_bytes = red_bytes.checked_add(rdata.len())?;
+            let total = RED_HEADER + 2 * next_count + primary_data.len() + next_red_bytes;
+            if total > MAX_MIC_DATAGRAM {
+                break;
+            }
+            accepted.push((ridx, rdata));
+            red_bytes = next_red_bytes;
+        }
+        if accepted.is_empty() {
+            return self.packet(primary_index, primary_data);
+        }
+        let total = RED_HEADER + 2 * accepted.len() + primary_data.len() + red_bytes;
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(&MAGIC_MIC2);
+        bytes.push(1);
+        bytes.extend_from_slice(&self.generation.get().to_le_bytes());
+        bytes.extend_from_slice(&primary_index.to_le_bytes());
+        bytes.push(accepted.len() as u8);
+        bytes.extend_from_slice(&(primary_data.len() as u16).to_le_bytes());
+        for &(_, rdata) in &accepted {
+            bytes.extend_from_slice(&(rdata.len() as u16).to_le_bytes());
+        }
+        bytes.extend_from_slice(primary_data);
+        for &(_, rdata) in &accepted {
+            bytes.extend_from_slice(rdata);
+        }
+        debug_assert!(bytes.len() <= MAX_MIC_DATAGRAM);
+        Some(bytes)
+    }
+
+    pub fn is_mic(bytes: &[u8]) -> bool {
+        bytes.starts_with(&MAGIC_MIC1) || bytes.starts_with(&MAGIC_MIC2)
+    }
+
+    fn parse_mic1(self, bytes: &[u8]) -> Option<(u64, &[u8])> {
+        if !bytes.starts_with(&MAGIC_MIC1) || bytes.len() > MAX_MIC_DATAGRAM {
+            return None;
+        }
+        let data = bytes.get(HEADER..)?;
+        let codec = match bytes[4] {
+            0 => Codec::PcmS16Le,
+            1 => Codec::Opus,
+            _ => return None,
+        };
+        let generation = u64::from_le_bytes(bytes[5..13].try_into().ok()?);
+        let index = u64::from_le_bytes(bytes[13..HEADER].try_into().ok()?);
+        (generation == self.generation.get()
+            && codec == self.codec
+            && self.valid(index, data.len()))
+        .then_some((index, data))
+    }
+
+    /// Validate a `MIC1` or `MIC2` datagram and return `(primary_index, primary_data, redundant)`.
+    /// Rejects non-Opus `MIC2`, invalid lengths, out-of-range `red_count`, underflowing indices,
+    /// oversize datagrams (> [`MAX_MIC_DATAGRAM`]), and any trailing bytes.
+    #[allow(clippy::type_complexity)]
+    pub fn parse_with_redundancy(self, bytes: &[u8]) -> Option<(u64, &[u8], Vec<(u64, &[u8])>)> {
+        if bytes.starts_with(&MAGIC_MIC1) {
+            let (idx, data) = self.parse_mic1(bytes)?;
+            return Some((idx, data, Vec::new()));
+        }
+        if !bytes.starts_with(&MAGIC_MIC2)
+            || bytes.len() > MAX_MIC_DATAGRAM
+            || bytes.len() < RED_HEADER
+        {
+            return None;
+        }
+        if bytes[4] != 1 || self.codec != Codec::Opus {
+            return None;
+        }
+        let generation = u64::from_le_bytes(bytes[5..13].try_into().ok()?);
+        if generation != self.generation.get() {
+            return None;
+        }
+        let primary_index = u64::from_le_bytes(bytes[13..21].try_into().ok()?);
+        let red_count = usize::from(bytes[21]);
+        if !(1..=MAX_MIC_RED_BLOCKS).contains(&red_count) {
+            return None;
+        }
+        let primary_len = usize::from(u16::from_le_bytes(bytes[22..24].try_into().ok()?));
+        if !self.valid(primary_index, primary_len) {
+            return None;
+        }
+        let len_table_end = RED_HEADER + 2 * red_count;
+        if bytes.len() < len_table_end {
+            return None;
+        }
+        let mut cursor = len_table_end.checked_add(primary_len)?;
+        let mut red_meta = [(0u64, 0usize); MAX_MIC_RED_BLOCKS];
+        for (k, slot) in red_meta.iter_mut().take(red_count).enumerate() {
+            let off = RED_HEADER + 2 * k;
+            let rlen = usize::from(u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?));
+            let ridx = primary_index.checked_sub((k + 1) as u64)?;
+            if !self.valid(ridx, rlen) {
+                return None;
+            }
+            cursor = cursor.checked_add(rlen)?;
+            *slot = (ridx, rlen);
+        }
+        if cursor != bytes.len() {
+            return None;
+        }
+        let primary_end = len_table_end + primary_len;
+        let primary_data = &bytes[len_table_end..primary_end];
+        let mut offset = primary_end;
+        let mut redundant = Vec::with_capacity(red_count);
+        for &(ridx, rlen) in red_meta.iter().take(red_count) {
+            redundant.push((ridx, &bytes[offset..offset + rlen]));
+            offset += rlen;
+        }
+        Some((primary_index, primary_data, redundant))
+    }
+
+    /// Validate framing and return the primary `(index, payload)` for either `MIC1` or `MIC2`.
+    pub fn parse(self, bytes: &[u8]) -> Option<(u64, &[u8])> {
+        let (idx, primary, _) = self.parse_with_redundancy(bytes)?;
+        Some((idx, primary))
+    }
+}
+
+/// Reorder and redundancy jitter queue for one authorised 48 kHz mono 5 ms mic track.
+pub struct MicPlayout {
+    track: MicTrack,
+    delay: u64,
+    started: bool,
+    next: u64,
+    queue: VecDeque<(u64, Vec<u8>)>,
+    closed: bool,
+    counts: Counts,
+}
+
+impl MicPlayout {
+    pub fn new(track: MicTrack, delay_blocks: u8) -> Option<Self> {
+        if usize::from(delay_blocks) >= LIMIT {
+            return None;
+        }
+        Some(Self {
+            track,
+            delay: u64::from(delay_blocks) * PERIOD_US,
+            started: false,
+            next: 0,
+            queue: VecDeque::with_capacity(LIMIT),
+            closed: false,
+            counts: Counts::default(),
+        })
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    pub fn flush_preserving_fence(&mut self) {
+        if let Some((last, _)) = self.queue.back() {
+            self.next = self.next.max(last.saturating_add(1));
+        }
+        self.queue.clear();
+        self.started = false;
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.started = false;
+        self.queue.clear();
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> bool {
+        if self.closed {
+            return false;
+        }
+        let Some((index, data, redundant)) = self.track.parse_with_redundancy(bytes) else {
+            self.counts.invalid += 1;
+            return false;
+        };
+        let mut inserted = self.push_primary(index, data);
+        for (ridx, rdata) in redundant {
+            if self.push_redundant(ridx, rdata) {
+                inserted = true;
+            }
+        }
+        inserted
+    }
+
+    fn push_primary(&mut self, index: u64, data: &[u8]) -> bool {
+        if index < self.next {
+            self.counts.late += 1;
+            return false;
+        }
+        if !self.started {
+            self.next = index;
+            self.started = true;
+        }
+        if index - self.next >= LIMIT as u64 {
+            let resume = index - self.delay / PERIOD_US;
+            self.skip_to(resume);
+        }
+        let pos = self.queue.partition_point(|(seq, _)| *seq < index);
+        if self.queue.get(pos).is_some_and(|(seq, _)| *seq == index) {
+            self.counts.duplicate += 1;
+            return false;
+        }
+        self.queue.insert(pos, (index, data.to_vec()));
+        self.counts.peak = self.counts.peak.max(self.queue.len());
+        true
+    }
+
+    pub fn push_redundant(&mut self, index: u64, data: &[u8]) -> bool {
+        if self.closed || !self.started || !self.track.valid(index, data.len()) {
+            return false;
+        }
+        if index < self.next || index.saturating_sub(self.next) >= LIMIT as u64 {
+            return false;
+        }
+        let pos = self.queue.partition_point(|(seq, _)| *seq < index);
+        if self.queue.get(pos).is_some_and(|(seq, _)| *seq == index) {
+            return false;
+        }
+        self.queue.insert(pos, (index, data.to_vec()));
+        self.counts.peak = self.counts.peak.max(self.queue.len());
+        true
+    }
+
+    fn skip_to(&mut self, resume: u64) {
+        self.counts.skipped = self.counts.skipped.saturating_add(resume - self.next);
+        self.next = resume;
+        while self.queue.front().is_some_and(|(i, _)| *i < resume) {
+            self.queue.pop_front();
+        }
+    }
+
+    pub fn pull_for_device(&mut self, buffered_samples: usize) -> Tick {
+        let Some(&(first, _)) = self.queue.front() else {
+            return Tick::Wait;
+        };
+        let target = (self.delay / PERIOD_US) as usize + 1;
+        let in_device = buffered_samples / MIC_SAMPLES;
+        if self.queue.len() + in_device > 2 * target {
+            let retain = target.saturating_sub(in_device).max(1);
+            self.skip_to(self.queue[self.queue.len() - retain].0);
+        } else if first > self.next
+            && buffered_samples >= 2 * MIC_SAMPLES
+            && self.queue.len() < target
+        {
+            return Tick::Wait;
+        }
+        let first = self.queue[0].0;
+        if first.saturating_sub(self.next) > self.delay / PERIOD_US {
+            self.skip_to(first);
+        }
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        if let Some((_, data)) = self.queue.pop_front_if(|(i, _)| *i == id) {
+            self.counts.delivered += 1;
+            Tick::Data(id, data)
+        } else {
+            self.counts.missing += 1;
+            if self.queue.is_empty() {
+                self.started = false;
+                self.counts.rebuffered += 1;
+            }
+            Tick::Gap(id)
+        }
     }
 }
 
@@ -1071,5 +1407,168 @@ mod tests {
         assert_eq!(clean.counts().missing, 0);
         assert_eq!(clean.counts().late, 0);
         assert_eq!(clean.counts().duplicate, 0);
+    }
+
+    const MIC_TRACK: MicTrack = MicTrack {
+        generation: NonZeroU64::MIN,
+        codec: Codec::Opus,
+    };
+
+    #[test]
+    fn mic1_mic2_roundtrip_non_collision_and_malformed_rejection() {
+        let p0 = vec![0x10u8; 20];
+        let p1 = vec![0x20u8; 25];
+        let p2 = vec![0x30u8; 30];
+
+        // MIC1 round-trip and strict isolation from downlink Track::is_audio.
+        let m1 = MIC_TRACK.packet(7, &p2).unwrap();
+        assert_eq!(m1.len(), HEADER + p2.len());
+        assert!(MicTrack::is_mic(&m1));
+        assert!(!Track::is_audio(&m1));
+        assert_eq!(MIC_TRACK.parse(&m1), Some((7, p2.as_slice())));
+        assert_eq!(
+            MIC_TRACK.parse_with_redundancy(&m1),
+            Some((7, p2.as_slice(), Vec::new()))
+        );
+        // Downlink PIA1/PIA2 must never satisfy MicTrack::is_mic.
+        let pia1 = TRACK.packet(7, &p2).unwrap();
+        assert!(!MicTrack::is_mic(&pia1));
+        assert_eq!(MIC_TRACK.parse(&pia1), None);
+
+        // MIC1 with variable-length Opus parses full slice; fixed-length PCM rejects trailing bytes.
+        let pcm_track_chk = MicTrack {
+            codec: Codec::PcmS16Le,
+            ..MIC_TRACK
+        };
+        let mut pcm_garbage = pcm_track_chk.packet(7, &[0x44u8; MIC_PCM_BYTES]).unwrap();
+        pcm_garbage.push(0);
+        assert_eq!(pcm_track_chk.parse(&pcm_garbage), None);
+        assert_eq!(pcm_track_chk.parse_with_redundancy(&pcm_garbage), None);
+
+        // MIC2 1-block and 2-block round-trip.
+        let m2_one = MIC_TRACK
+            .packet_with_redundancy(2, &p2, &[(1, &p1)])
+            .unwrap();
+        assert!(MicTrack::is_mic(&m2_one));
+        assert!(!Track::is_audio(&m2_one));
+        assert!(m2_one.starts_with(&MAGIC_MIC2));
+        assert!(m2_one.len() <= MAX_MIC_DATAGRAM);
+        assert_eq!(
+            MIC_TRACK.parse_with_redundancy(&m2_one),
+            Some((2, p2.as_slice(), vec![(1, p1.as_slice())]))
+        );
+
+        let m2_two = MIC_TRACK
+            .packet_with_redundancy(2, &p2, &[(1, &p1), (0, &p0)])
+            .unwrap();
+        assert!(m2_two.starts_with(&MAGIC_MIC2));
+        assert!(m2_two.len() <= MAX_MIC_DATAGRAM);
+        assert_eq!(
+            MIC_TRACK.parse_with_redundancy(&m2_two),
+            Some((
+                2,
+                p2.as_slice(),
+                vec![(1, p1.as_slice()), (0, p0.as_slice())]
+            ))
+        );
+
+        // Truncated, trailing garbage, wrong codec, wrong generation, bad red_count, underflow.
+        for n in 0..m2_one.len() {
+            assert_eq!(MIC_TRACK.parse_with_redundancy(&m2_one[..n]), None);
+            assert_eq!(MIC_TRACK.parse(&m2_one[..n]), None);
+        }
+        let mut garbage = m2_one.clone();
+        garbage.push(0xFF);
+        assert_eq!(MIC_TRACK.parse_with_redundancy(&garbage), None);
+        assert_eq!(MIC_TRACK.parse(&garbage), None);
+
+        let mut bad_codec = m2_one.clone();
+        bad_codec[4] = 0;
+        assert_eq!(MIC_TRACK.parse_with_redundancy(&bad_codec), None);
+
+        let mut bad_gen = m2_one.clone();
+        bad_gen[5] ^= 1;
+        assert_eq!(MIC_TRACK.parse_with_redundancy(&bad_gen), None);
+
+        let mut bad_count = m2_one.clone();
+        bad_count[21] = 0;
+        assert_eq!(MIC_TRACK.parse_with_redundancy(&bad_count), None);
+        bad_count[21] = 3;
+        assert_eq!(MIC_TRACK.parse_with_redundancy(&bad_count), None);
+
+        let mut underflow = m2_one;
+        underflow[13..21].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(MIC_TRACK.parse_with_redundancy(&underflow), None);
+
+        // PCM mono strict exact length (480 bytes) and falls back from redundancy to MIC1.
+        let pcm_track = MicTrack {
+            codec: Codec::PcmS16Le,
+            ..MIC_TRACK
+        };
+        assert!(pcm_track.packet(0, &[0; MIC_PCM_BYTES - 1]).is_none());
+        let pcm_buf = [0x44u8; MIC_PCM_BYTES];
+        let pcm_wire = pcm_track
+            .packet_with_redundancy(1, &pcm_buf, &[(0, &pcm_buf)])
+            .unwrap();
+        assert!(pcm_wire.starts_with(&MAGIC_MIC1));
+        assert_eq!(pcm_wire.len(), MAX_MIC_DATAGRAM);
+
+        // Oversize MIC2 drops 2nd block or falls back to MIC1 cleanly.
+        let big = vec![0x11u8; 200];
+        let r1 = vec![0x22u8; 200];
+        let r2 = vec![0x33u8; 200];
+        let trimmed = MIC_TRACK
+            .packet_with_redundancy(2, &big, &[(1, &r1), (0, &r2)])
+            .unwrap();
+        assert!(trimmed.starts_with(&MAGIC_MIC2));
+        assert_eq!(
+            MIC_TRACK.parse_with_redundancy(&trimmed),
+            Some((2, big.as_slice(), vec![(1, r1.as_slice())]))
+        );
+        let huge = vec![0x77u8; 300];
+        let fallback = MIC_TRACK
+            .packet_with_redundancy(2, &huge, &[(1, &r1)])
+            .unwrap();
+        assert!(fallback.starts_with(&MAGIC_MIC1));
+        assert_eq!(MIC_TRACK.parse(&fallback), Some((2, huge.as_slice())));
+    }
+
+    #[test]
+    fn mic2_recovers_100_percent_under_50_percent_drop() {
+        let mut q = MicPlayout::new(MIC_TRACK, 3).unwrap();
+        let total = 100u64;
+        let payload = |id: u64| vec![id as u8, (id >> 8) as u8];
+        let mut delivered = Vec::new();
+        for id in (0..total).step_by(2) {
+            let primary = payload(id);
+            let wire = if id == 0 {
+                MIC_TRACK.packet(id, &primary).unwrap()
+            } else {
+                let prev = payload(id - 1);
+                MIC_TRACK
+                    .packet_with_redundancy(id, &primary, &[(id - 1, &prev)])
+                    .unwrap()
+            };
+            assert!(q.push(&wire));
+            while let Tick::Data(got, data) = q.pull_for_device(2 * MIC_SAMPLES) {
+                assert_eq!(data, payload(got));
+                delivered.push(got);
+            }
+        }
+        while q.has_pending() {
+            match q.pull_for_device(0) {
+                Tick::Data(got, data) => {
+                    assert_eq!(data, payload(got));
+                    delivered.push(got);
+                }
+                Tick::Gap(id) => panic!("unexpected missing mic block {id}"),
+                Tick::Wait => break,
+            }
+        }
+        let expected: Vec<u64> = (0..total - 1).collect();
+        assert_eq!(delivered, expected);
+        assert_eq!(q.counts().missing, 0);
+        assert_eq!(q.counts().late, 0);
+        assert_eq!(q.counts().duplicate, 0);
     }
 }

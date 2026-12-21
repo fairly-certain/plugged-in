@@ -12,6 +12,7 @@ pub mod encode;
 pub mod gst_ffi;
 pub mod opus;
 mod range;
+pub mod virtual_mic;
 
 pub use avc::{LinuxVaapiAvcDecoder, prewarm_vaapi_avc_decoder_plugins};
 pub use encode::{LinuxEncoderSource, LinuxVaapiHevcEncoder, prewarm_vaapi_encoder_plugins};

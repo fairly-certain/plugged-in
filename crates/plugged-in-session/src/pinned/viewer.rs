@@ -749,6 +749,7 @@ struct PinnedViewerShutdownGuard {
     tx: tokio::sync::mpsc::UnboundedSender<PinnedViewerCommand>,
     allow_input: bool,
     direct_input: Arc<DirectInputState>,
+    mic_revoke: Option<crate::audio::uplink::MicDrainer>,
     active_presentation: Arc<AtomicBool>,
     /// Weak so a host that stores its own viewer handle never forms a cycle with the guard.
     host: std::sync::Weak<dyn ScreenShareHost>,
@@ -762,6 +763,11 @@ const VIEWER_GUARD_KEY_LOCK_BUDGET: Duration = Duration::from_millis(50);
 
 impl Drop for PinnedViewerShutdownGuard {
     fn drop(&mut self) {
+        // Synchronously revoke any uplink mic grant before waiting on input release or
+        // the viewer event loop so `mic_tx_task` stops transmitting immediately.
+        if let Some(m) = &self.mic_revoke {
+            m.revoke();
+        }
         let drop_deadline = Instant::now() + VIEWER_THREAD_JOIN_BUDGET;
         if self.allow_input {
             // F-13 (Bugs 10 & 11): deactivate `active = false` immediately and try to issue
@@ -1549,6 +1555,7 @@ pub struct PinnedViewerHandle {
     tx: tokio::sync::mpsc::UnboundedSender<PinnedViewerCommand>,
     allow_input: bool,
     direct_input: Arc<DirectInputState>,
+    mic_revoke: Option<crate::audio::uplink::MicDrainer>,
     sound: Option<crate::audio::SoundIndicator>,
     audio_telemetry: Option<crate::audio::AudioTelemetryHandle>,
     relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
@@ -1937,6 +1944,9 @@ impl PinnedViewerHandle {
 
     /// Gracefully release held keys (when interactive) and shut down the viewer.
     pub fn shutdown(&self) {
+        if let Some(m) = &self.mic_revoke {
+            m.revoke();
+        }
         if self.allow_input {
             // F-13 (Bugs 10 & 11): deactivate `active = false` and attempt bounded direct release
             // first so a wedged viewer loop cannot delay release and no racing KeyDown can follow.
@@ -1960,7 +1970,7 @@ pub fn spawn_pinned_viewer(
     cfg: PinnedViewerConfig,
     host: Arc<dyn ScreenShareHost>,
 ) -> PinnedViewerHandle {
-    spawn_viewer(cfg, host, None)
+    spawn_viewer(cfg, host, None, None)
 }
 
 /// Request a specific track on the bound media leg. Older hosts stay silent.
@@ -1970,7 +1980,19 @@ pub fn spawn_pinned_viewer_with_audio(
     host: Arc<dyn ScreenShareHost>,
     audio: crate::audio::AudioPlayback,
 ) -> PinnedViewerHandle {
-    spawn_viewer(cfg, host, Some(audio))
+    spawn_viewer(cfg, host, Some(audio), None)
+}
+
+/// Spawn a pinned viewer with optional downlink audio playback and optional
+/// uplink microphone grant.
+#[must_use]
+pub fn spawn_pinned_viewer_with_media(
+    cfg: PinnedViewerConfig,
+    host: Arc<dyn ScreenShareHost>,
+    audio: Option<crate::audio::AudioPlayback>,
+    mic: Option<crate::audio::MicGrant>,
+) -> PinnedViewerHandle {
+    spawn_viewer(cfg, host, audio, mic)
 }
 
 /// Fall back to video-only with an explicit local decoder/device error.
@@ -1979,7 +2001,7 @@ pub fn spawn_pinned_viewer_audio_unavailable(
     cfg: PinnedViewerConfig,
     host: Arc<dyn ScreenShareHost>,
 ) -> PinnedViewerHandle {
-    let mut handle = spawn_viewer(cfg, host, None);
+    let mut handle = spawn_viewer(cfg, host, None, None);
     handle.sound = Some(crate::audio::SoundIndicator::new(
         crate::audio::SoundState::OutputFailed,
     ));
@@ -1990,11 +2012,14 @@ fn spawn_viewer(
     cfg: PinnedViewerConfig,
     host: Arc<dyn ScreenShareHost>,
     audio: Option<crate::audio::AudioPlayback>,
+    mic: Option<crate::audio::MicGrant>,
 ) -> PinnedViewerHandle {
     let sound = audio.as_ref().map(|a| a.status.clone());
     let audio_telemetry = audio
         .as_ref()
         .map(crate::audio::AudioPlayback::telemetry_handle);
+    let mic_revoke = mic.as_ref().map(crate::audio::MicGrant::drainer);
+    let guard_mic_revoke = mic_revoke.clone();
     let allow_input = cfg.allow_input();
     let shared_telemetry = cfg
         .telemetry
@@ -2063,6 +2088,7 @@ fn spawn_viewer(
                 shared_telemetry,
                 direct_input_bg,
                 audio,
+                mic,
                 relay_clamp_bg,
                 active_presentation,
                 pifs_capabilities_bg,
@@ -2083,6 +2109,7 @@ fn spawn_viewer(
         tx: cmd_tx,
         allow_input,
         direct_input,
+        mic_revoke,
         sound,
         audio_telemetry,
         relay_clamp,
@@ -2095,6 +2122,7 @@ fn spawn_viewer(
             tx: guard_tx,
             allow_input,
             direct_input: guard_direct_input,
+            mic_revoke: guard_mic_revoke,
             active_presentation: guard_active_presentation,
             host: guard_host,
             spawned_at,
@@ -3542,6 +3570,7 @@ async fn run_pinned_viewer(
     telemetry: Arc<TelemetryHub>,
     direct_input: Arc<DirectInputState>,
     mut audio: Option<crate::audio::AudioPlayback>,
+    mut mic: Option<crate::audio::MicGrant>,
     relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
     active_presentation: Arc<AtomicBool>,
     pifs_capabilities: Arc<std::sync::Mutex<Option<plugged_in_protocol::PifsCapabilities>>>,
@@ -3708,6 +3737,9 @@ async fn run_pinned_viewer(
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+    if mic.is_some() {
+        let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_UMIC));
+    }
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
 
     let describe = |carrier, path, label_addr: SocketAddr| match (carrier, path) {
@@ -3828,10 +3860,72 @@ async fn run_pinned_viewer(
     {
         unavailable.finish(crate::audio::SoundState::Unavailable);
     }
+    if (media.as_quinn().is_none()
+        || control.as_quinn().is_none()
+        || media.network_path().is_relayed()
+        || control.network_path().is_relayed())
+        && let Some(unavailable_mic) = mic.take()
+    {
+        unavailable_mic.revoke();
+    }
     let mut host_supports_audio_vo = false;
     let mut host_supports_audio_red = false;
+    let mut host_supports_mic_vo = false;
     let mut host_supports_nack = false;
     let mut auvo_audio_on_vo = false;
+    let mut mic_drainer = mic.as_ref().map(crate::audio::MicGrant::drainer);
+    let mic_both_direct: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let vo = control.clone();
+        let vi = media.clone();
+        Arc::new(move || {
+            !vo.is_closed()
+                && !vi.is_closed()
+                && !vo.network_path().is_relayed()
+                && !vi.network_path().is_relayed()
+        })
+    };
+    let mut mic_renew = mic
+        .as_ref()
+        .map(|g| g.reader_paired(Arc::clone(&mic_both_direct)));
+    let mut mic_tx_task = mic.as_ref().map(|grant| {
+        let drainer = grant.drainer();
+        let vo = control.clone();
+        let vi = media.clone();
+        let mut mic_shutdown = bulk_shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = mic_shutdown.changed() => {
+                        if changed.is_err() || *mic_shutdown.borrow() {
+                            drainer.revoke();
+                            drainer.drain_paired(&vo, &vi);
+                            break;
+                        }
+                    }
+                    () = vo.closed() => {
+                        drainer.revoke();
+                        break;
+                    }
+                    () = vi.closed() => {
+                        drainer.revoke();
+                        break;
+                    }
+                    () = drainer.ready() => {
+                        drainer.drain_paired(&vo, &vi);
+                        if vo.is_closed()
+                            || vi.is_closed()
+                            || vo.network_path().is_relayed()
+                            || vi.network_path().is_relayed()
+                        {
+                            drainer.revoke();
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    });
     let mut auvo_retry_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(50),
         Duration::from_millis(50),
@@ -3844,6 +3938,7 @@ async fn run_pinned_viewer(
     nack_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut auvo_retries: u8 = 0;
     let mut ared_retries: u8 = 0;
+    let mut umic_retries: u8 = 0;
     let mut nack_retries: u8 = 0;
     let mut last_rtt_us: u64 = u64::MAX;
     let mut renew = crate::audio::AudioPlayback::timer();
@@ -3923,6 +4018,14 @@ async fn run_pinned_viewer(
             direct_input.pause(&control, allow_input);
             if let Some(a) = &mut audio {
                 a.on_transport_loss();
+            }
+            if let Some(m) = mic.take() {
+                m.revoke();
+            }
+            mic_drainer = None;
+            mic_renew = None;
+            if let Some(task) = mic_tx_task.take() {
+                task.abort();
             }
             before_recovery = decode_stats.frames_rendered.load(Ordering::Acquire);
             close_pair(&control, &media, APP_CLOSE_SUPERSEDED);
@@ -4041,12 +4144,22 @@ async fn run_pinned_viewer(
             {
                 unavailable.finish(crate::audio::SoundState::Unavailable);
             }
+            if let Some(m) = mic.take() {
+                m.revoke();
+            }
+            mic_drainer = None;
+            mic_renew = None;
+            if let Some(task) = mic_tx_task.take() {
+                task.abort();
+            }
             host_supports_audio_vo = false;
             host_supports_audio_red = false;
+            host_supports_mic_vo = false;
             host_supports_nack = false;
             auvo_audio_on_vo = false;
             auvo_retries = 0;
             ared_retries = 0;
+            umic_retries = 0;
             nack_retries = 0;
             last_rtt_us = u64::MAX;
             reassembler.fence_nack_state();
@@ -4376,16 +4489,21 @@ async fn run_pinned_viewer(
                 send_clkp_probe(&control);
                 let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
             }
-            _ = auvo_retry_tick.tick(), if audio.is_some()
-                && ((!host_supports_audio_vo && !auvo_audio_on_vo && auvo_retries < 10)
+            _ = auvo_retry_tick.tick(), if (audio.is_some() || mic.is_some())
+                && ((audio.is_some() && !host_supports_audio_vo && !auvo_audio_on_vo && auvo_retries < 10)
+                    || (mic.is_some() && !host_supports_mic_vo && umic_retries < 10)
                     || (!host_supports_audio_red && ared_retries < 10))
                 && blackout.is_none()
                 && !control.network_path().is_relayed()
                 && !media.network_path().is_relayed() =>
             {
-                if !host_supports_audio_vo && !auvo_audio_on_vo && auvo_retries < 10 {
+                if audio.is_some() && !host_supports_audio_vo && !auvo_audio_on_vo && auvo_retries < 10 {
                     auvo_retries = auvo_retries.saturating_add(1);
                     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+                }
+                if mic.is_some() && !host_supports_mic_vo && umic_retries < 10 {
+                    umic_retries = umic_retries.saturating_add(1);
+                    let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_UMIC));
                 }
                 if !host_supports_audio_red && ared_retries < 10 {
                     ared_retries = ared_retries.saturating_add(1);
@@ -4514,6 +4632,16 @@ async fn run_pinned_viewer(
                 {
                     unavailable.finish(crate::audio::SoundState::Unavailable);
                 }
+                if (media.network_path().is_relayed() || control.network_path().is_relayed())
+                    && let Some(unavailable_mic) = mic.take()
+                {
+                    unavailable_mic.revoke();
+                    mic_drainer = None;
+                    mic_renew = None;
+                    if let Some(task) = mic_tx_task.take() {
+                        task.abort();
+                    }
+                }
                 if let Some(config) = recovery
                     && blackout.is_none()
                     && !lost
@@ -4584,12 +4712,22 @@ async fn run_pinned_viewer(
                         {
                             unavailable.finish(crate::audio::SoundState::Unavailable);
                         }
+                        if let Some(m) = mic.take() {
+                            m.revoke();
+                        }
+                        mic_drainer = None;
+                        mic_renew = None;
+                        if let Some(task) = mic_tx_task.take() {
+                            task.abort();
+                        }
                         host_supports_audio_vo = false;
                         host_supports_audio_red = false;
+                        host_supports_mic_vo = false;
                         host_supports_nack = false;
                         auvo_audio_on_vo = false;
                         auvo_retries = 0;
                         ared_retries = 0;
+                        umic_retries = 0;
                         nack_retries = 0;
                         last_rtt_us = u64::MAX;
                         active_stream_gen = 0;
@@ -4700,6 +4838,49 @@ async fn run_pinned_viewer(
                 }
                 if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_ARED {
                     host_supports_audio_red = true;
+                    if let Some(d) = &mic_drainer {
+                        d.mark_vo_redundancy();
+                    }
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_UMIC {
+                    if control.network_path().is_relayed() || media.network_path().is_relayed() {
+                        if let Some(m) = mic.take() {
+                            m.revoke();
+                        }
+                        mic_drainer = None;
+                        mic_renew = None;
+                        if let Some(task) = mic_tx_task.take() {
+                            task.abort();
+                        }
+                    } else if let Some(d) = &mic_drainer {
+                        host_supports_mic_vo = true;
+                        d.mark_vo_active();
+                        d.wake();
+                    }
+                    continue;
+                }
+                if crate::audio::uplink::is_viewer_mic_control_datagram(&dgram) {
+                    if control.network_path().is_relayed() || media.network_path().is_relayed() {
+                        if let Some(m) = mic.take() {
+                            m.revoke();
+                        }
+                        mic_drainer = None;
+                        mic_renew = None;
+                        if let Some(task) = mic_tx_task.take() {
+                            task.abort();
+                        }
+                    } else if let Some(req) = &mic_renew
+                        && req(&dgram)
+                        && dgram[0..4] == crate::audio::uplink::TAG_UMQ1
+                        && let Some(d) = &mic_drainer
+                    {
+                        host_supports_mic_vo = true;
+                        d.mark_vo_active();
+                        d.wake();
+                        let _ =
+                            control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_UMIC));
+                    }
                     continue;
                 }
                 if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_NACK {
@@ -4975,6 +5156,12 @@ async fn run_pinned_viewer(
     // No rebind may race teardown; also unregisters its power/network listeners.
     shadow_upgrade.cancel_in_flight(now_monotonic_us());
     shadow_upgrade.finish_retired_overlap(direct_input.as_ref(), &cfg.transport, close_code);
+    if let Some(task) = mic_tx_task.take() {
+        task.abort();
+    }
+    drop(mic_drainer);
+    drop(mic_renew);
+    drop(mic);
     drop(audio);
     drop(rebind);
     // Step 1 (either leg closing, Shutdown, or system sleep): linearised `active = false` +
@@ -6060,7 +6247,7 @@ mod tests {
             }
         }
 
-        let handle = spawn_viewer(cfg, Arc::new(NullHost), Some(playback));
+        let handle = spawn_viewer(cfg, Arc::new(NullHost), Some(playback), None);
         let snap1 = handle
             .audio_telemetry()
             .expect("live viewer handle exposes audio telemetry");
@@ -7343,5 +7530,44 @@ mod tests {
         viewer.shutdown();
         let _ = host_task.await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dropping_viewer_shutdown_guard_synchronously_revokes_mic_grant() {
+        struct DummyHost;
+        impl ScreenShareHost for DummyHost {
+            fn on_video_frame(
+                &self,
+                _frame: &plugged_in_media::VideoFrame,
+                _is_keyframe: bool,
+            ) -> crate::FramePresentation {
+                crate::FramePresentation::default()
+            }
+        }
+
+        let track = crate::audio::desktop_mic_track(&[0x42u8; 32]);
+        let (mic_source, mic_grant) = crate::audio::MicSource::grant(track);
+        let mic_revoke = mic_grant.drainer();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let telemetry = Arc::new(TelemetryHub::in_memory());
+        let direct_input = Arc::new(DirectInputState::new(&telemetry));
+        let host: Arc<dyn ScreenShareHost> = Arc::new(DummyHost);
+        let guard = PinnedViewerShutdownGuard {
+            tx: cmd_tx,
+            allow_input: false,
+            direct_input,
+            mic_revoke: Some(mic_revoke),
+            active_presentation: Arc::new(AtomicBool::new(true)),
+            host: Arc::downgrade(&host),
+            spawned_at: Instant::now(),
+            join: std::sync::Mutex::new(None),
+        };
+        assert!(!mic_source.revoked());
+        drop(guard);
+        // Even with _cmd_rx never polled and no viewer loop running, mic_source
+        // MUST be revoked synchronously during Drop.
+        assert!(mic_source.revoked());
+        // mic_grant is still alive here, proving revocation came from the guard itself.
+        drop(mic_grant);
     }
 }

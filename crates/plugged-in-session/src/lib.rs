@@ -21,6 +21,8 @@ pub mod leg_pair;
 pub mod linux_audio;
 #[cfg(target_os = "linux")]
 pub mod linux_audio_playback;
+#[cfg(target_os = "linux")]
+pub mod linux_mic;
 #[cfg(target_os = "macos")]
 pub mod mac_audio;
 #[cfg(target_os = "macos")]
@@ -89,9 +91,10 @@ pub use pinned::{
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, PrestartedMonitorCapture,
     ViewerEndpointAdvertisement, VtDataRateLimitsMode, accept_pinned_leg, dial_pinned_leg,
     dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, fill_bulk_workload_chunk,
-    run_desktop_host, run_pinned_host_streamer, run_pinned_host_streamer_prestarted,
-    run_pinned_host_with_audio, spawn_pinned_viewer, spawn_pinned_viewer_audio_unavailable,
-    spawn_pinned_viewer_with_audio,
+    run_desktop_host, run_desktop_host_with_mic, run_pinned_host_streamer,
+    run_pinned_host_streamer_prestarted, run_pinned_host_with_audio, run_pinned_host_with_media,
+    spawn_pinned_viewer, spawn_pinned_viewer_audio_unavailable, spawn_pinned_viewer_with_audio,
+    spawn_pinned_viewer_with_media,
 };
 pub use plugged_in_media::{
     AvcLevel, ClampedVideoMode, CodecLevel, CodecLevelLimits, CodecStandard, HevcLevel,
@@ -201,6 +204,10 @@ pub const MAGIC_AUVO: [u8; 4] = *b"AUVO";
 /// `MAGIC_AUVO` to opt into `PIA2` `N-1` piggyback audio redundancy (0 ms added latency).
 /// Legacy peers ignore unknown 4-byte datagrams and continue receiving `PIA1`.
 pub const MAGIC_ARED: [u8; 4] = *b"ARED";
+/// 4-byte capability datagram exchanged by modern viewers and hosts on `VO` to opt into
+/// uplink microphone streaming (`UMQ1`/`UMX1`/`UMW1`/`UME1` + `MIC1`/`MIC2`).
+/// Legacy peers ignore unknown 4-byte datagrams and stay uplink-silent.
+pub const MAGIC_UMIC: [u8; 4] = *b"UMIC";
 /// 4-byte capability datagram (`NACK`) and selective slice retransmit request (`SNK1`) for
 /// Direct-LAN selective slice NACK recovery on `VO`.
 pub use plugged_in_media::{MAGIC_NACK, MAGIC_SNK1, SliceNackRequest};

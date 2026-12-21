@@ -3,8 +3,8 @@
 use plugged_in_platform::{SeatAuthPolicy, verify_unix_peer_with_policy};
 use plugged_in_session::{
     HostSourceMode, PinnedHostConfig, PrestartedMonitorCapture,
-    audio::{AudioSource, desktop_track},
-    linux_audio, run_desktop_host,
+    audio::{AudioSource, desktop_mic_sink, desktop_mic_track_for_binding, desktop_track},
+    linux_audio, run_desktop_host, run_desktop_host_with_mic,
 };
 use plugged_in_transport::TransportSession;
 use std::fs::{self, Metadata};
@@ -334,6 +334,31 @@ async fn hold(mut socket: UnixStream, sink: String, source: AudioSource, binding
     }
 }
 
+fn virtual_mic_enabled() -> bool {
+    matches!(
+        std::env::var("PLUGGED_IN_HOST_VIRTUAL_MIC").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+fn open_opt_in_virtual_mic(binding: &str) -> Option<plugged_in_session::audio::MicSink> {
+    if !virtual_mic_enabled() {
+        return None;
+    }
+    let track = desktop_mic_track_for_binding(binding);
+    match desktop_mic_sink(track) {
+        Ok(sink) => {
+            let mut sink = sink;
+            sink.set_mic_enabled(true);
+            Some(sink)
+        }
+        Err(err) => {
+            eprintln!("[plugged-in-seat] virtual microphone unavailable: {err}");
+            None
+        }
+    }
+}
+
 pub(super) async fn run(
     cfg: PinnedHostConfig,
     prestarted: Option<PrestartedMonitorCapture>,
@@ -349,14 +374,15 @@ pub(super) async fn run(
     {
         return run_desktop_host(cfg, prestarted, None).await;
     }
+    let mic = open_opt_in_virtual_mic(binding);
     let (Some(dir), Some(hello)) = (std::env::var_os("XDG_RUNTIME_DIR"), greeting(session)) else {
-        return run_desktop_host(cfg, prestarted, None).await;
+        return run_desktop_host_with_mic(cfg, prestarted, None, mic).await;
     };
     let dir = PathBuf::from(dir);
     let mut shutdown = cfg.shutdown.clone();
     let media = cfg.media_session.clone();
     let (source, grant) = AudioSource::pending(desktop_track(binding));
-    let video = run_desktop_host(cfg, prestarted, Some(grant));
+    let video = run_desktop_host_with_mic(cfg, prestarted, Some(grant), mic);
     tokio::pin!(video);
     let sound = async {
         let live = Live::bind(&dir);

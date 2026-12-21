@@ -651,7 +651,7 @@ impl PinnedHostConfig {
         if self.source != HostSourceMode::Synthetic || !self.use_noop_injector {
             return Err("synthetic frames require a synthetic source and no OS injector".into());
         }
-        run_streamer(self, None, None, None, Some(frames)).await
+        run_streamer(self, None, None, None, None, Some(frames)).await
     }
 
     /// Linux benchmark hook. The caller supplies synthetic NV12 pixels for each frame and
@@ -678,7 +678,7 @@ impl PinnedHostConfig {
         {
             return Err("benchmark requires synthetic source and no OS injection".into());
         }
-        run_streamer(self, None, Some(Box::new(render)), audio, None).await
+        run_streamer(self, None, Some(Box::new(render)), audio, None, None).await
     }
 
     /// Rebind the session endpoints (debounced ~75 ms) on network changes from `network`.
@@ -2192,7 +2192,7 @@ pub async fn run_pinned_host_streamer_prestarted(
     cfg: PinnedHostConfig,
     prestarted_capture: Option<PrestartedMonitorCapture>,
 ) -> Result<(), String> {
-    run_streamer(cfg, prestarted_capture, None, None, None).await
+    run_streamer(cfg, prestarted_capture, None, None, None, None).await
 }
 
 /// Run one pinned host with a separate, single-use grant for an externally
@@ -2201,7 +2201,7 @@ pub async fn run_pinned_host_with_audio(
     cfg: PinnedHostConfig,
     grant: AudioGrant,
 ) -> Result<(), String> {
-    run_streamer(cfg, None, None, Some(grant), None).await
+    run_streamer(cfg, None, None, Some(grant), None, None).await
 }
 
 /// Run a seat session. The seat alone owns the optional local sound grant.
@@ -2210,7 +2210,29 @@ pub async fn run_desktop_host(
     prestarted: Option<PrestartedMonitorCapture>,
     grant: Option<AudioGrant>,
 ) -> Result<(), String> {
-    run_streamer(cfg, prestarted, None, grant, None).await
+    run_streamer(cfg, prestarted, None, grant, None, None).await
+}
+
+/// Run a seat session with optional downlink desktop audio and optional uplink
+/// host virtual microphone sink.
+pub async fn run_desktop_host_with_mic(
+    cfg: PinnedHostConfig,
+    prestarted: Option<PrestartedMonitorCapture>,
+    audio: Option<AudioGrant>,
+    mic: Option<crate::audio::MicSink>,
+) -> Result<(), String> {
+    run_streamer(cfg, prestarted, None, audio, mic, None).await
+}
+
+/// Additive media-enabled host entry point accepting optional prestarted capture,
+/// downlink [`AudioGrant`], and uplink [`crate::audio::MicSink`].
+pub async fn run_pinned_host_with_media(
+    cfg: PinnedHostConfig,
+    prestarted: Option<PrestartedMonitorCapture>,
+    audio: Option<AudioGrant>,
+    mic: Option<crate::audio::MicSink>,
+) -> Result<(), String> {
+    run_streamer(cfg, prestarted, None, audio, mic, None).await
 }
 
 pub(super) type SyntheticRenderer =
@@ -2222,6 +2244,7 @@ async fn run_streamer(
     mut prestarted_capture: Option<PrestartedMonitorCapture>,
     renderer: Option<SyntheticRenderer>,
     mut audio: Option<AudioGrant>,
+    mut mic: Option<crate::audio::MicSink>,
     synthetic_frames: Option<std::sync::mpsc::Receiver<EncodedFrame>>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -2399,12 +2422,28 @@ async fn run_streamer(
         {
             grant.revoke();
         }
+        if pair_generation > 1
+            && let Some(mut m) = mic.take()
+        {
+            m.finish(crate::audio::MicState::Unavailable);
+        }
         audio = audio.filter(|_| {
             media_session.as_quinn().is_some()
                 && control_session.as_quinn().is_some()
                 && !media_session.network_path().is_relayed()
                 && !control_session.network_path().is_relayed()
         });
+        if let Some(mut m) = mic.take() {
+            if media_session.as_quinn().is_some()
+                && control_session.as_quinn().is_some()
+                && !media_session.network_path().is_relayed()
+                && !control_session.network_path().is_relayed()
+            {
+                mic = Some(m);
+            } else {
+                m.finish(crate::audio::MicState::Unavailable);
+            }
+        }
         let both_direct: Arc<dyn Fn() -> bool + Send + Sync> = {
             let vo = control_session.clone();
             let vi = media_session.clone();
@@ -2421,8 +2460,8 @@ async fn run_streamer(
         let peer_supports_audio_vo = Arc::new(AtomicBool::new(false));
         // Advertise `AUVO` on `VO` when direct native legs support optional audio so modern
         // viewers switch `PAQ1` renewals and audio playback onto `VO` (`AC_VO` / DSCP EF).
-        // `ARED` is only echoed in `ctrl_task` in direct reply to a viewer `ARED` request so
-        // a dropped initial viewer `ARED` still triggers viewer retries until acknowledged.
+        // `ARED` and `UMIC` are only echoed in `ctrl_task` in direct reply to a viewer
+        // request so a dropped initial viewer request still triggers retries until echoed.
         if audio.is_some() {
             let _ = control_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
         }
@@ -2570,6 +2609,15 @@ async fn run_streamer(
         let ctrl_retx_cache = Arc::clone(&retx_cache);
         let ctrl_audio_vo = Arc::clone(&peer_supports_audio_vo);
         let ctrl_has_audio = audio.is_some();
+        struct UnavailableMicOnDrop(Option<crate::audio::MicSink>);
+        impl Drop for UnavailableMicOnDrop {
+            fn drop(&mut self) {
+                if let Some(mut m) = self.0.take() {
+                    m.finish(crate::audio::MicState::Unavailable);
+                }
+            }
+        }
+        let mut ctrl_mic_guard = UnavailableMicOnDrop(mic.take());
 
         let reusable = Arc::clone(&returned_guard);
         let can_recover = recovery.is_some();
@@ -2641,6 +2689,7 @@ async fn run_streamer(
             );
             let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
             deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut mic_renew_tick = crate::audio::MicSink::timer();
 
             loop {
                 let dgram = tokio::select! {
@@ -2661,6 +2710,15 @@ async fn run_streamer(
                         injector_init_rx = None;
                         if let Ok(guard) = init_res {
                             input_processor.install_injector_guard(guard);
+                        }
+                        continue;
+                    }
+                    _ = mic_renew_tick.tick(), if ctrl_mic_guard.0.is_some() => {
+                        if let Some(m) = &mut ctrl_mic_guard.0 {
+                            let keep = m.tick_paired(&ctrl_session, &feedback_media, Instant::now());
+                            if !keep && !m.has_pending_notice() {
+                                ctrl_mic_guard.0 = None;
+                            }
                         }
                         continue;
                     }
@@ -2699,12 +2757,39 @@ async fn run_streamer(
                     continue;
                 }
                 if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_ARED {
-                    if ctrl_has_audio {
-                        if let Some(d) = &ctrl_vo_drainer {
-                            d.mark_vo_redundancy();
-                        }
+                    if ctrl_has_audio && let Some(d) = &ctrl_vo_drainer {
+                        d.mark_vo_redundancy();
+                    }
+                    if let Some(m) = &mut ctrl_mic_guard.0 {
+                        m.set_peer_ared(true);
+                    }
+                    if ctrl_has_audio || ctrl_mic_guard.0.is_some() {
                         let _ =
                             ctrl_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+                    }
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_UMIC {
+                    if let Some(m) = &mut ctrl_mic_guard.0
+                        && !m.handle_umic_on_vo(&ctrl_session, &feedback_media)
+                        && !m.has_pending_notice()
+                    {
+                        ctrl_mic_guard.0 = None;
+                    }
+                    continue;
+                }
+                if crate::audio::uplink::is_host_mic_control_datagram(&dgram)
+                    || plugged_in_media::audio::MicTrack::is_mic(&dgram)
+                {
+                    if let Some(m) = &mut ctrl_mic_guard.0 {
+                        if ctrl_session.network_path().is_relayed()
+                            || feedback_media.network_path().is_relayed()
+                        {
+                            m.finish(crate::audio::MicState::Unavailable);
+                            ctrl_mic_guard.0 = None;
+                        } else {
+                            let _ = m.receive_on_lane(&dgram, Instant::now(), true);
+                        }
                     }
                     continue;
                 }
@@ -2814,7 +2899,10 @@ async fn run_streamer(
                     ctrl_release_failed.store(true, Ordering::Release);
                 }
             }
+            // Drop input_processor FIRST so held-key ReleaseAll never waits on mic teardown,
+            // then finish any remaining active mic sink as Unavailable (never Stopped).
             drop(input_processor);
+            drop(ctrl_mic_guard);
         });
         workers_guard.ctrl = Some(TrackedHostWorker {
             name: CTRL_TASK_NAME,
