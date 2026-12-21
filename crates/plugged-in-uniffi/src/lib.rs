@@ -131,11 +131,8 @@ mod tests {
         assert!(bridge.is_online());
         assert_eq!(bridge.current_kind(), MobileNetworkKind::Wifi);
 
-        let t1 = bridge.on_network_change_at(
-            MobileNetworkKind::Cellular,
-            Some("net-42".into()),
-            100,
-        );
+        let t1 =
+            bridge.on_network_change_at(MobileNetworkKind::Cellular, Some("net-42".into()), 100);
         assert_eq!(t1.action, MobileNetworkAction::RefreshAndRebind);
         assert_eq!(t1.generation, 1);
         bridge.mark_rebind_dispatched_at(100);

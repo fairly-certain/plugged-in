@@ -118,7 +118,11 @@ impl RemoteCursorTracker {
         let next_y = self.y + dy as f64;
 
         let (outward, pos, len) = match self.return_edge {
-            Edge::Left => (if next_x < 0.0 { -next_x } else { 0.0 }, self.y, self.height),
+            Edge::Left => (
+                if next_x < 0.0 { -next_x } else { 0.0 },
+                self.y,
+                self.height,
+            ),
             Edge::Right => (
                 if next_x > self.width - 1.0 {
                     next_x - (self.width - 1.0)
@@ -339,7 +343,9 @@ mod tests {
         assert_eq!(tracker.apply_delta(200, 0, 1_000), None);
         assert_eq!(tracker.apply_delta(-190, 0, 2_000), None);
         assert_eq!(tracker.apply_delta(-30, 0, 3_000), None);
-        let ret = tracker.apply_delta(-40, 0, 5_000).expect("should return focus");
+        let ret = tracker
+            .apply_delta(-40, 0, 5_000)
+            .expect("should return focus");
         assert!((ret - 0.5).abs() < 0.05);
         assert!(!tracker.is_active());
 
@@ -347,7 +353,9 @@ mod tests {
             RemoteCursorTracker::new(1920.0, 1080.0, Edge::Left, EdgeBarrierConfig::default());
         seamless.enter(0.5);
         assert_eq!(seamless.apply_delta(20, 0, 1_000), None);
-        let ret2 = seamless.apply_delta(-40, 0, 2_000).expect("seamless return");
+        let ret2 = seamless
+            .apply_delta(-40, 0, 2_000)
+            .expect("seamless return");
         assert!((ret2 - 0.5).abs() < 0.05);
     }
 

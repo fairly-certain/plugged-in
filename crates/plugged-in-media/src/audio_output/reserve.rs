@@ -1,5 +1,5 @@
 //! Worker-side timing only. The render callback never estimates jitter.
-use super::{FRAMES, SAMPLES};
+use crate::audio::{FRAMES, SAMPLES};
 use std::time::Duration;
 
 const LOW: usize = FRAMES + FRAMES / 2;
@@ -16,7 +16,7 @@ const GAP_BURST_US: u64 = 22_000;
 const GAP_BURST_HOLD: u32 = 3000;
 const GAP_DECAY_HOLD: u32 = 1000;
 
-pub(super) struct Reserve {
+pub struct Reserve {
     bridges: usize,
     spent: usize,
     protection: usize,
@@ -39,7 +39,7 @@ impl Default for Reserve {
 }
 
 impl Reserve {
-    pub(super) fn target_frames(&self) -> usize {
+    pub fn target_frames(&self) -> usize {
         let base = self
             .jitter_floor_blocks
             .clamp(BASE_FLOOR_BLOCKS, MAX_FLOOR_BLOCKS)
@@ -48,11 +48,11 @@ impl Reserve {
         (base + extra).min(MAX_BRIDGES * FRAMES)
     }
 
-    pub(super) fn target_blocks(&self) -> usize {
+    pub fn target_blocks(&self) -> usize {
         self.target_frames().div_ceil(FRAMES)
     }
 
-    pub(super) fn observe_arrival_gap_us(&mut self, gap_us: u64) {
+    pub fn observe_arrival_gap_us(&mut self, gap_us: u64) {
         if gap_us >= GAP_BURST_US {
             self.jitter_floor_blocks = self.jitter_floor_blocks.max(MAX_FLOOR_BLOCKS);
             self.jitter_hold_packets = self.jitter_hold_packets.max(GAP_BURST_HOLD);
@@ -64,7 +64,7 @@ impl Reserve {
 
     // At 48 kHz, wake with about 7.5 ms left. A queued packet always
     // wakes recv_timeout first. Never poll an inactive or drained stream.
-    pub(super) fn wake(&self, ready: usize) -> Option<Duration> {
+    pub fn wake(&self, ready: usize) -> Option<Duration> {
         if self.spent >= MAX_BRIDGES {
             return None;
         }
@@ -72,7 +72,7 @@ impl Reserve {
         Some(Duration::from_micros((frames as u64 * 1000 / 48).max(500)))
     }
 
-    pub(super) fn bridge(&mut self, ready: usize) -> bool {
+    pub fn bridge(&mut self, ready: usize) -> bool {
         if ready > LOW || self.spent >= MAX_BRIDGES {
             return false;
         }
@@ -85,7 +85,7 @@ impl Reserve {
 
     // If the successor confirms loss, the decoder has already concealed
     // these blocks. Delayed real packets, however, are still worth playing.
-    pub(super) fn covered_gap(&mut self) -> bool {
+    pub fn covered_gap(&mut self) -> bool {
         if self.bridges == 0 {
             return false;
         }
@@ -93,7 +93,7 @@ impl Reserve {
         true
     }
 
-    pub(super) fn packet(&mut self, ready: usize) -> usize {
+    pub fn packet(&mut self, ready: usize) -> usize {
         self.bridges = 0;
         self.spent = 0;
         if ready <= LOW {
@@ -125,7 +125,7 @@ impl Reserve {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self = Self::default();
     }
 }
@@ -133,7 +133,7 @@ impl Reserve {
 // Correct at most two stereo frames per 5 ms (0.83% during protection climb,
 // 0.42% steady-state). Crossfade adjacent frames across the block so neither
 // endpoint nor stereo alignment jumps.
-pub(super) fn adjust(input: &[i16; SAMPLES], frames: usize, out: &mut [i16; SAMPLES + 4]) {
+pub fn adjust(input: &[i16; SAMPLES], frames: usize, out: &mut [i16; SAMPLES + 4]) {
     let span = (frames - 1) as i32;
     for (i, dst) in out[..frames * 2]
         .as_chunks_mut::<2>()

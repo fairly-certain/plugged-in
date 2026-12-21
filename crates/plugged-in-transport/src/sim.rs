@@ -20,9 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
 use crate::bulk::{BulkTransferStats, PerPathBulkYielder};
 use crate::quic::{ConnectionFailure, TransportError};
-use crate::traits::{
-    TransportPathStats, TransportSession, TransportStats, TransportUdpStats,
-};
+use crate::traits::{TransportPathStats, TransportSession, TransportStats, TransportUdpStats};
 
 const DEFAULT_LAN_DATAGRAM_MTU: usize = 1400;
 const DEFAULT_TAILSCALE_DATAGRAM_MTU: usize = 1180;
@@ -216,7 +214,10 @@ impl InMemoryLink {
                     .unwrap_or(u64::MAX),
                 congestion_events: self.stats.dropped,
                 lost_packets: self.stats.dropped,
-                lost_bytes: self.stats.dropped.saturating_mul(INPUT_EVENT_WIRE_LEN as u64),
+                lost_bytes: self
+                    .stats
+                    .dropped
+                    .saturating_mul(INPUT_EVENT_WIRE_LEN as u64),
                 sent_packets: self.stats.sent,
                 current_mtu: mtu_u16,
             },
@@ -226,15 +227,24 @@ impl InMemoryLink {
             },
             udp_rx: TransportUdpStats {
                 datagrams: self.stats.delivered,
-                bytes: self.stats.delivered.saturating_mul(INPUT_EVENT_WIRE_LEN as u64),
+                bytes: self
+                    .stats
+                    .delivered
+                    .saturating_mul(INPUT_EVENT_WIRE_LEN as u64),
             },
-            carrier_tier: plugged_in_protocol::CarrierTier::from_network_path(&self.network_path.clone()),
+            carrier_tier: plugged_in_protocol::CarrierTier::from_network_path(
+                &self.network_path.clone(),
+            ),
             network_path: self.network_path.clone(),
         }
     }
 
     /// Validate a variable-sized datagram against the live `max_datagram_size()` and closed state.
-    pub fn try_send_sized(&mut self, now_us: u64, payload_len: usize) -> Result<(), TransportError> {
+    pub fn try_send_sized(
+        &mut self,
+        now_us: u64,
+        payload_len: usize,
+    ) -> Result<(), TransportError> {
         if self.closed {
             return Err(TransportError::Connection(ConnectionFailure::new(
                 "simulated in-memory link closed",
@@ -274,7 +284,8 @@ impl InMemoryLink {
             if self.rng.random::<f64>() >= self.profile.burst_stay_prob {
                 self.in_burst_drop = false;
             }
-        } else if self.profile.loss_prob > 0.0 && self.rng.random::<f64>() < self.profile.loss_prob {
+        } else if self.profile.loss_prob > 0.0 && self.rng.random::<f64>() < self.profile.loss_prob
+        {
             self.in_burst_drop = true;
         }
 
@@ -357,7 +368,8 @@ impl SimLossState {
             if self.rng.random::<f64>() >= self.profile.burst_stay_prob {
                 self.in_burst_drop = false;
             }
-        } else if self.profile.loss_prob > 0.0 && self.rng.random::<f64>() < self.profile.loss_prob {
+        } else if self.profile.loss_prob > 0.0 && self.rng.random::<f64>() < self.profile.loss_prob
+        {
             self.in_burst_drop = true;
         }
         self.in_burst_drop
@@ -500,7 +512,9 @@ impl SimSession {
 
     /// Override the reported RTT (`None` restores the profile RTT). Applies to this pair only.
     pub fn set_rtt_override(&self, rtt: Option<Duration>) {
-        let us = rtt.map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX).max(1));
+        let us = rtt.map_or(0, |d| {
+            u64::try_from(d.as_micros()).unwrap_or(u64::MAX).max(1)
+        });
         self.shared.rtt_override_us.store(us, Ordering::Release);
     }
 
@@ -513,7 +527,9 @@ impl SimSession {
 
     /// Add to the cumulative `path.lost_packets` / `path.lost_bytes` counters.
     pub fn inject_packet_loss(&self, packets: u64, bytes: u64) {
-        self.shared.lost_packets.fetch_add(packets, Ordering::AcqRel);
+        self.shared
+            .lost_packets
+            .fetch_add(packets, Ordering::AcqRel);
         self.shared.lost_bytes.fetch_add(bytes, Ordering::AcqRel);
     }
 
@@ -572,7 +588,9 @@ impl TransportSession for SimSession {
                 rtt: self.rtt(),
                 cwnd: self.shared.buffer_space.load(Ordering::Acquire) as u64,
                 congestion_events: lost_pkts.saturating_add(
-                    self.shared.injected_congestion_events.load(Ordering::Acquire),
+                    self.shared
+                        .injected_congestion_events
+                        .load(Ordering::Acquire),
                 ),
                 lost_packets: lost_pkts,
                 lost_bytes,
@@ -930,11 +948,19 @@ mod tests {
         assert_eq!(stats.yield_events, 0);
         assert_eq!(stats.chunks_sent, 16);
         assert_eq!(stats.max_chunk_bytes, 64 * 1024);
-        assert_eq!(b.recv_clipboard_bulk().await.unwrap(), (1, "text/plain".to_owned(), payload.clone()));
+        assert_eq!(
+            b.recv_clipboard_bulk().await.unwrap(),
+            (1, "text/plain".to_owned(), payload.clone())
+        );
 
         // Fault injection: RTT spike, CE, loss, and a starved datagram buffer.
         let mut congested = PerPathBulkYielder::new(BulkYieldPolicy::default());
-        let first = congested.decide_next_chunk(congested.now_us(), &a.stats(), a.datagram_send_buffer_space(), None);
+        let first = congested.decide_next_chunk(
+            congested.now_us(),
+            &a.stats(),
+            a.datagram_send_buffer_space(),
+            None,
+        );
         assert!(!first.yielded);
         a.set_rtt_override(Some(Duration::from_millis(40)));
         a.inject_congestion_events(2);
@@ -961,6 +987,10 @@ mod tests {
 
         a.close();
         let mut y = PerPathBulkYielder::new(BulkYieldPolicy::default());
-        assert!(a.send_clipboard_bulk_paced(3, "x", b"abc", &mut y).await.is_err());
+        assert!(
+            a.send_clipboard_bulk_paced(3, "x", b"abc", &mut y)
+                .await
+                .is_err()
+        );
     }
 }

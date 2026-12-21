@@ -157,7 +157,9 @@ unsafe fn jstring_to_option(env: *mut JNIEnv, jstr: JString) -> Option<String> {
     }
     // SAFETY: `chars` is a NUL-terminated modified-UTF-8 string owned by the JVM until
     // `ReleaseStringUTFChars`.
-    let out = unsafe { CStr::from_ptr(chars) }.to_string_lossy().into_owned();
+    let out = unsafe { CStr::from_ptr(chars) }
+        .to_string_lossy()
+        .into_owned();
     // SAFETY: Releases the buffer obtained from `GetStringUTFChars` above.
     unsafe { rel_fn(env, jstr, chars) };
     if out.is_empty() { None } else { Some(out) }
@@ -271,20 +273,11 @@ impl ScreenShareHost for ProbeHost {
         FramePresentation::default()
     }
 
-    fn on_surface_rendered(
-        &self,
-        frame_id: u32,
-        width: u32,
-        height: u32,
-        _decode_done_us: u64,
-    ) {
+    fn on_surface_rendered(&self, frame_id: u32, width: u32, height: u32, _decode_done_us: u64) {
         let render_us = now_monotonic_us();
-        let _ = self.first_frame_us.compare_exchange(
-            0,
-            render_us,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
+        let _ =
+            self.first_frame_us
+                .compare_exchange(0, render_us, Ordering::AcqRel, Ordering::Relaxed);
         if let Ok(mut pending) = self.pending_vsync_frames.lock() {
             if pending.len() >= MAX_PENDING_VSYNC_FRAMES {
                 let _ = pending.pop_front();
@@ -538,7 +531,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         return;
     }
     // SAFETY: Reclaims `Box<PreparedAndroidPinnedViewer>` exactly once.
-    unsafe { drop(Box::from_raw(prepared_handle as *mut PreparedAndroidPinnedViewer)) };
+    unsafe {
+        drop(Box::from_raw(
+            prepared_handle as *mut PreparedAndroidPinnedViewer,
+        ))
+    };
 }
 
 /// Consume `prepared_handle`, parse `grant_json` (`ViewerSessionGrant`), and spawn a Seat v2
@@ -586,10 +583,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     };
 
     let meta_ctx = MobileSessionMetaContext::from_grant("android", &grant);
-    let dial_hint = grant
-        .control_candidates
-        .first()
-        .map(|c| c.addr.to_string());
+    let dial_hint = grant.control_candidates.first().map(|c| c.addr.to_string());
     let listen_port = prepared
         .transport
         .peers()
@@ -1015,7 +1009,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 { ts_us as u64 } else { now_monotonic_us() };
+    let event_ts_us = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
     session.forward_input(make_pointer_move_event(
         &viewer.input_seq,
         norm_x,
@@ -1045,7 +1043,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 { ts_us as u64 } else { now_monotonic_us() };
+    let event_ts_us = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
     session.forward_input(make_mouse_button_event(
         &viewer.input_seq,
         button.clamp(0, 15) as u16,
@@ -1076,7 +1078,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 { ts_us as u64 } else { now_monotonic_us() };
+    let event_ts_us = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
     session.forward_input(make_scroll_continuous_event(
         &viewer.input_seq,
         dx_px,
@@ -1110,7 +1116,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return 0;
     };
-    let event_ts_us = if ts_us > 0 { ts_us as u64 } else { now_monotonic_us() };
+    let event_ts_us = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
     session.forward_input(make_key_event(
         &viewer.input_seq,
         hid,
@@ -1141,7 +1151,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 { ts_us as u64 } else { now_monotonic_us() };
+    let event_ts_us = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
     session.forward_input(make_key_event(
         &viewer.input_seq,
         hid_usage as u16,
@@ -1308,7 +1322,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     // SAFETY: Caller guarantees `handle` is `0` or a live handle.
     let session = unsafe { viewer_session(handle) };
     let (tier, path) = crate::wan_hud::backend_link(session);
-    c_int::from(crate::wan_hud::global().snapshot(tier, path).carrier_tier_code)
+    c_int::from(
+        crate::wan_hud::global()
+            .snapshot(tier, path)
+            .carrier_tier_code,
+    )
 }
 
 /// Forward a `ConnectivityManager.NetworkCallback` transition (`kind`: `0` Wi-Fi, `1`

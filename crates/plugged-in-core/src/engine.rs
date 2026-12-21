@@ -20,8 +20,7 @@ use plugged_in_platform::power::{
 };
 use plugged_in_platform::{
     BufferProfile, InputInjector, ModifierPolicy, NetworkCoordinator, NoopInjector, PlatformError,
-    TrafficClass,
-    native_clipboard, native_display_topology, native_injector, now_monotonic_us,
+    TrafficClass, native_clipboard, native_display_topology, native_injector, now_monotonic_us,
     try_native_display_topology,
 };
 use plugged_in_protocol::{
@@ -235,9 +234,8 @@ const DIAL_OVERALL_TIMEOUT: Duration = Duration::from_secs(2);
 const SLEEP_WAKE_REBIND_THRESHOLD: Duration = Duration::from_secs(5);
 const RECEIVER_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-type DialFuture<'a> = Pin<
-    Box<dyn Future<Output = (SocketAddr, Result<PeerSession, TransportError>)> + Send + 'a>,
->;
+type DialFuture<'a> =
+    Pin<Box<dyn Future<Output = (SocketAddr, Result<PeerSession, TransportError>)> + Send + 'a>>;
 
 async fn dial_single_candidate(
     peer: &QuicPeer,
@@ -343,20 +341,15 @@ async fn dial_sender_session(
         .iter()
         .any(|(addr, _)| is_link_local_socket_addr(*addr))
     {
-        cfg.network
-            .as_deref()
-            .map_or_else(
-                || NetworkCoordinator::system().active_lan_ipv6_scope_ids(),
-                NetworkCoordinator::active_lan_ipv6_scope_ids,
-            )
+        cfg.network.as_deref().map_or_else(
+            || NetworkCoordinator::system().active_lan_ipv6_scope_ids(),
+            NetworkCoordinator::active_lan_ipv6_scope_ids,
+        )
     } else {
         Vec::new()
     };
-    let candidates = expand_dial_candidates(
-        &raw_candidates,
-        Some(peer.socket_family()),
-        &scope_ids,
-    );
+    let candidates =
+        expand_dial_candidates(&raw_candidates, Some(peer.socket_family()), &scope_ids);
     if candidates.is_empty() {
         return Err(TransportError::Config("no dial candidates provided".into()));
     }
@@ -586,12 +579,8 @@ impl Engine {
             use plugged_in_platform::macos::MacInputCapture;
             let wake_cb = wake.clone();
             let on_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_cb.notify_one());
-            let cap = MacInputCapture::start(
-                prod,
-                cfg.trigger_edge,
-                cfg.barrier_config,
-                Some(on_wake),
-            )?;
+            let cap =
+                MacInputCapture::start(prod, cfg.trigger_edge, cfg.barrier_config, Some(on_wake))?;
             cap.control.set_peer_connected(connected_now);
             cap.control
                 .set_source_owned_trajectory(cfg.source_owned_trajectory);
@@ -617,7 +606,9 @@ impl Engine {
                     let set_remote_dims: Arc<dyn Fn(u32, u32) + Send + Sync> =
                         Arc::new(move |w, h| cap_dims.set_remote_dimensions(w, h));
                     let cbs = CaptureCallbacks {
-                        set_peer_connected: &move |connected| cap_conn.set_peer_connected(connected),
+                        set_peer_connected: &move |connected| {
+                            cap_conn.set_peer_connected(connected)
+                        },
                         set_streaming: &move |active, norm, carry_dx, carry_dy| {
                             if active {
                                 cap_ctrl
@@ -625,8 +616,7 @@ impl Engine {
                                     .store(norm.to_bits(), Ordering::SeqCst);
                                 cap_ctrl.set_streaming_remote(true);
                             } else {
-                                cap_ctrl
-                                    .return_to_local_with_carry(edge, norm, carry_dx, carry_dy);
+                                cap_ctrl.return_to_local_with_carry(edge, norm, carry_dx, carry_dy);
                             }
                         },
                         set_remote_dims,
@@ -635,7 +625,9 @@ impl Engine {
                             streaming: cap_read.streaming_remote.load(Ordering::Relaxed),
                             focus_epoch: cap_read.current_epoch(),
                             edge_bits: cap_read.edge_crossed_norm_bits.load(Ordering::Relaxed),
-                            tap_timeout: cap_read.tap_timeout_triggered.swap(false, Ordering::SeqCst),
+                            tap_timeout: cap_read
+                                .tap_timeout_triggered
+                                .swap(false, Ordering::SeqCst),
                             last_tap_overhead_us: cap_read
                                 .last_tap_overhead_us
                                 .load(Ordering::Relaxed),
@@ -720,11 +712,16 @@ impl Engine {
                                 .build()
                                 .map_err(|e| e.to_string())
                                 .and_then(|rt| {
-                                    rt.block_on(run_wayland_capture(prod, ctrl_thread.clone(), edge))
-                                        .map_err(|e| e.to_string())
+                                    rt.block_on(run_wayland_capture(
+                                        prod,
+                                        ctrl_thread.clone(),
+                                        edge,
+                                    ))
+                                    .map_err(|e| e.to_string())
                                 });
                             if !ctrl_thread.is_shutdown() {
-                                let reason = result.err().unwrap_or_else(|| "input stream closed".into());
+                                let reason =
+                                    result.err().unwrap_or_else(|| "input stream closed".into());
                                 host_cap.on_log(&format!("  [linux-capture] ended: {reason}"));
                                 on_exit();
                             }
@@ -858,10 +855,18 @@ impl Engine {
     /// Query closed-loop receiver telemetry over the split `+10` `ControlChannel`.
     pub async fn request_telemetry(&self, timeout: Duration) -> Option<ReceiverTelemetry> {
         let (tx, rx) = oneshot::channel();
-        if self.cmd_tx.send(EngineCommand::RequestTelemetry(tx)).is_err() {
+        if self
+            .cmd_tx
+            .send(EngineCommand::RequestTelemetry(tx))
+            .is_err()
+        {
             return None;
         }
-        tokio::time::timeout(timeout, rx).await.ok().and_then(Result::ok).flatten()
+        tokio::time::timeout(timeout, rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
     }
 
     /// Measure a live KVM datagram ping/pong round-trip in microseconds through the receiver hot loop.
@@ -870,7 +875,11 @@ impl Engine {
         if self.cmd_tx.send(EngineCommand::MeasurePing(tx)).is_err() {
             return None;
         }
-        tokio::time::timeout(timeout, rx).await.ok().and_then(Result::ok).flatten()
+        tokio::time::timeout(timeout, rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
     }
 
     /// Wait for the engine task to run to completion.
@@ -912,7 +921,10 @@ impl Drop for Engine {
 }
 
 /// Convenience foreground runner for CLI/daemon receiver processes.
-pub async fn run_receiver(cfg: ReceiverConfig, host: Arc<dyn EngineHost>) -> Result<(), EngineError> {
+pub async fn run_receiver(
+    cfg: ReceiverConfig,
+    host: Arc<dyn EngineHost>,
+) -> Result<(), EngineError> {
     Engine::spawn_receiver(cfg, host).await?.wait().await
 }
 
@@ -973,7 +985,9 @@ impl EnginePower {
         match power.acquire_display_sleep_assertion("plugged-in KVM session active") {
             Ok(guard) => Some(guard),
             Err(e) => {
-                host.on_log(&format!("  [power] display-sleep assertion unavailable: {e}"));
+                host.on_log(&format!(
+                    "  [power] display-sleep assertion unavailable: {e}"
+                ));
                 None
             }
         }
@@ -1107,8 +1121,10 @@ async fn run_receiver_loop(
     let hs_permits = Arc::new(Semaphore::new(8));
     // Auto-refresh OS display topology ONLY when the caller asked for auto-resolved native geometry
     // (never overwrite explicit screen_width/screen_height or caller-supplied topology).
-    let auto_topology =
-        cfg.inject_to_os && cfg.topology.is_none() && cfg.screen_width <= 0.0 && cfg.screen_height <= 0.0;
+    let auto_topology = cfg.inject_to_os
+        && cfg.topology.is_none()
+        && cfg.screen_width <= 0.0
+        && cfg.screen_height <= 0.0;
     let mut power = EnginePower::new(cfg.power.as_ref());
     // One debounced (75 ms trailing edge, 150 ms cap) rebind per wake / network-change burst.
     // Lives across sessions so a burst straddling accept -> active is never lost.
@@ -1117,9 +1133,7 @@ async fn run_receiver_loop(
     loop {
         let session = loop {
             let timeout_fut = async {
-                if !ever_connected
-                    && let Some(deadline) = accept_deadline
-                {
+                if !ever_connected && let Some(deadline) = accept_deadline {
                     tokio::time::sleep_until(deadline).await;
                 } else {
                     std::future::pending::<()>().await;
@@ -1195,7 +1209,8 @@ async fn run_receiver_loop(
         // Refresh live OS display topology on connect/reconnect ONLY when auto-resolved, using the
         // fallible OS query so a transient gdbus failure on Linux never flips geometry to 1920x1080.
         if auto_topology
-            && let Ok(Some(mut fresh)) = tokio::task::spawn_blocking(try_native_display_topology).await
+            && let Ok(Some(mut fresh)) =
+                tokio::task::spawn_blocking(try_native_display_topology).await
             && !fresh.displays.is_empty()
         {
             if fresh.displays != current_topo.displays {
@@ -1985,7 +2000,10 @@ async fn run_sender_virtual_supervisor(
         },
         set_remote_dims: Arc::new(|_w, _h| {}),
         next_epoch: &move || {
-            ep_next.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1)
+            ep_next
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1)
+                .max(1)
         },
         read_state: &move || CaptureStateSample {
             streaming: s_read.load(Ordering::Relaxed),
@@ -2105,7 +2123,9 @@ async fn run_sender_supervisor(
                 if let Some(ev) = wake_rebind {
                     consecutive_failures = 0;
                     rebound_this_outage = true;
-                    host.on_log("  [net] backoff cancelled by wake/network change -> redialing now");
+                    host.on_log(
+                        "  [net] backoff cancelled by wake/network change -> redialing now",
+                    );
                     // Port, QoS marking and kernel buffers survive; a failure keeps the old socket.
                     let _ = debounced_rebind_and_flush(peer, host, "sender", ev).await;
                 }
@@ -3272,7 +3292,10 @@ mod tests {
                 }))
                 .await
             );
-            assert!(transport.sent().is_empty(), "copy B must never be sent for offer A");
+            assert!(
+                transport.sent().is_empty(),
+                "copy B must never be sent for offer A"
+            );
             assert_eq!(
                 clip.handle_request(offer_a.change_id, &offer_a.mime_type),
                 RequestDisposition::Denied(crate::clipboard::ClipboardDenyReason::Unmatched)
@@ -3289,13 +3312,17 @@ mod tests {
         fn lock_events(
             events: &Arc<std::sync::Mutex<Vec<ClipboardTransferEvent>>>,
         ) -> std::sync::MutexGuard<'_, Vec<ClipboardTransferEvent>> {
-            events.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
     }
 
     mod power_teardown {
         use super::*;
-        use plugged_in_platform::power::{MockPowerBackend, MockPowerOp, PowerBackend, PowerEventSink};
+        use plugged_in_platform::power::{
+            MockPowerBackend, MockPowerOp, PowerBackend, PowerEventSink,
+        };
         use std::collections::BTreeSet;
         use std::sync::Mutex as StdMutex;
 
@@ -3333,7 +3360,10 @@ mod tests {
 
         impl InputInjector for RecordingInjector {
             fn inject(&mut self, event: &InputEvent) -> Result<(), PlatformError> {
-                let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut held = self
+                    .held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match event.kind {
                     InputKind::KeyDown => {
                         held.insert(event.code);
@@ -3479,7 +3509,11 @@ mod tests {
             let rig = power_rig();
             let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
             assert!(receiver_cfg().power.is_none());
-            assert!(SenderConfig::new(addr, PathKind::DirectLan, Edge::Left).power.is_none());
+            assert!(
+                SenderConfig::new(addr, PathKind::DirectLan, Edge::Left)
+                    .power
+                    .is_none()
+            );
             let rcfg = receiver_cfg().with_power(rig.power.clone());
             let scfg = SenderConfig::new(addr, PathKind::DirectLan, Edge::Left)
                 .with_power(rig.power.clone());
@@ -3509,7 +3543,10 @@ mod tests {
                 .unwrap();
 
             assert!(
-                wait_for(Duration::from_secs(2), || rig.power.is_display_sleep_prevented()).await,
+                wait_for(Duration::from_secs(2), || rig
+                    .power
+                    .is_display_sleep_prevented())
+                .await,
                 "receiver must hold the display-sleep assertion while a peer is connected"
             );
             assert_eq!(rig.power.display_sleep_assertion_count(), 1);
@@ -3532,8 +3569,14 @@ mod tests {
             let display = index_of(&events, "display release", |e| {
                 e.starts_with("power:release_display")
             });
-            assert!(release_input < clipboard, "ReleaseAll must precede clipboard cancel: {events:#?}");
-            assert!(clipboard < display, "clipboard cancel must precede display release: {events:#?}");
+            assert!(
+                release_input < clipboard,
+                "ReleaseAll must precede clipboard cancel: {events:#?}"
+            );
+            assert!(
+                clipboard < display,
+                "clipboard cancel must precede display release: {events:#?}"
+            );
             assert_eq!(
                 events[display], "power:release_display(acks=0)",
                 "display assertion must be released BEFORE the sleep ack"
@@ -3545,11 +3588,17 @@ mod tests {
             assert!(release_op < ack_op, "SleepAck must fire last: {ops:?}");
             assert_eq!(ops.last(), Some(&MockPowerOp::SleepAcknowledged));
             assert_eq!(rig.mock.sleep_acks(), 1);
-            assert!(held.lock().unwrap().is_empty(), "zero stuck keys after sleep");
+            assert!(
+                held.lock().unwrap().is_empty(),
+                "zero stuck keys after sleep"
+            );
             assert_eq!(rig.power.display_sleep_assertion_count(), 0);
             assert!(!rig.power.is_display_sleep_prevented());
             assert!(
-                wait_for(Duration::from_secs(1), || !receiver.snapshot().peer_connected).await
+                wait_for(Duration::from_secs(1), || !receiver
+                    .snapshot()
+                    .peer_connected)
+                .await
             );
 
             sender.shutdown().await.unwrap();
@@ -3579,7 +3628,10 @@ mod tests {
                 .unwrap();
 
             assert!(
-                wait_for(Duration::from_secs(2), || rig.power.is_display_sleep_prevented()).await,
+                wait_for(Duration::from_secs(2), || rig
+                    .power
+                    .is_display_sleep_prevented())
+                .await,
                 "sender must hold the display-sleep assertion while connected"
             );
             hold_shift(&sender).await;
@@ -3601,8 +3653,14 @@ mod tests {
             let display = index_of(&events, "display release", |e| {
                 e.starts_with("power:release_display")
             });
-            assert!(release_input < clipboard, "ReleaseAll must precede clipboard cancel: {events:#?}");
-            assert!(clipboard < display, "clipboard cancel must precede display release: {events:#?}");
+            assert!(
+                release_input < clipboard,
+                "ReleaseAll must precede clipboard cancel: {events:#?}"
+            );
+            assert!(
+                clipboard < display,
+                "clipboard cancel must precede display release: {events:#?}"
+            );
             assert_eq!(events[display], "power:release_display(acks=0)");
             assert!(
                 !events.iter().any(|e| e.contains("ReleaseAll seq=0x0,")),
@@ -3625,7 +3683,11 @@ mod tests {
                 .await
             );
             assert!(
-                wait_for(Duration::from_secs(1), || remote_held.lock().unwrap().is_empty()).await,
+                wait_for(Duration::from_secs(1), || remote_held
+                    .lock()
+                    .unwrap()
+                    .is_empty())
+                .await,
                 "remote must end with zero stuck keys"
             );
 
@@ -3690,7 +3752,11 @@ mod tests {
             sender2.shutdown().await.unwrap();
 
             for rig in [&rx_rig, &tx_rig] {
-                assert_eq!(rig.mock.sleep_acks(), 0, "no sleep ack without SystemWillSleep");
+                assert_eq!(
+                    rig.mock.sleep_acks(),
+                    0,
+                    "no sleep ack without SystemWillSleep"
+                );
                 assert!(!rig.power.is_display_sleep_prevented());
             }
         }
@@ -3812,9 +3878,10 @@ mod tests {
                 .await
                 .unwrap();
                 let addr = receiver.local_addr().unwrap();
-                let sender = Engine::spawn_sender(scfg(addr), Arc::new(RecordingHost(tx_tl.clone())))
-                    .await
-                    .unwrap();
+                let sender =
+                    Engine::spawn_sender(scfg(addr), Arc::new(RecordingHost(tx_tl.clone())))
+                        .await
+                        .unwrap();
                 ping_until_ok(&sender, Duration::from_secs(2)).await;
                 sender.send_command(EngineCommand::FocusToRemote {
                     edge_normalized: 0.5,
@@ -3893,7 +3960,8 @@ mod tests {
                 assert!(
                     wait_fast(Duration::from_secs(1), || {
                         !logs_with(&pair.rx_tl, "receiver debounced rebind_and_flush").is_empty()
-                            && !logs_with(&pair.tx_tl, "sender debounced rebind_and_flush").is_empty()
+                            && !logs_with(&pair.tx_tl, "sender debounced rebind_and_flush")
+                                .is_empty()
                     })
                     .await,
                     "both engines must rebind after the debounce"
@@ -3977,7 +4045,8 @@ mod tests {
                 assert!(
                     wait_fast(Duration::from_secs(1), || {
                         !logs_with(&pair.rx_tl, "receiver debounced rebind_and_flush").is_empty()
-                            && !logs_with(&pair.tx_tl, "sender debounced rebind_and_flush").is_empty()
+                            && !logs_with(&pair.tx_tl, "sender debounced rebind_and_flush")
+                                .is_empty()
                     })
                     .await,
                     "both engines must rebind after the debounce"
@@ -3995,7 +4064,10 @@ mod tests {
                     "[W3-03] wake+net burst: rebind done {rebound_after:?}, ping {rtt_us}us + input delivered {recovered:?}"
                 );
                 assert!(tel.focus_active, "focus epoch must survive the rebind");
-                assert!(tel.held_keys >= 1, "held-key tracking must survive the rebind");
+                assert!(
+                    tel.held_keys >= 1,
+                    "held-key tracking must survive the rebind"
+                );
                 assert!(
                     rebound_after >= Duration::from_millis(70),
                     "rebind must wait for the 75 ms debounce: {rebound_after:?}"
@@ -4010,9 +4082,7 @@ mod tests {
                 assert_eq!((rx_lines.len(), tx_lines.len()), (1, 1));
                 for line in rx_lines.iter().chain(&tx_lines) {
                     assert!(
-                        line.contains(
-                            "(#1 Combined { wakes: 1, net_changes: 1 }, coalesced=2)"
-                        ),
+                        line.contains("(#1 Combined { wakes: 1, net_changes: 1 }, coalesced=2)"),
                         "wake + net change must fold into one event: {line}"
                     );
                 }
@@ -4044,20 +4114,34 @@ mod tests {
                     "sender must acknowledge sleep after teardown"
                 );
                 assert!(
-                    wait_for(Duration::from_secs(1), || !pair.sender.snapshot().peer_connected)
-                        .await
+                    wait_for(Duration::from_secs(1), || !pair
+                        .sender
+                        .snapshot()
+                        .peer_connected)
+                    .await
                 );
                 assert!(
-                    wait_for(Duration::from_secs(1), || pair.held.lock().unwrap().is_empty()).await
+                    wait_for(Duration::from_secs(1), || pair
+                        .held
+                        .lock()
+                        .unwrap()
+                        .is_empty())
+                    .await
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                assert!(!pair.sender.snapshot().peer_connected, "still in backoff before wake");
+                assert!(
+                    !pair.sender.snapshot().peer_connected,
+                    "still in backoff before wake"
+                );
 
                 let woke = Instant::now();
                 assert!(rig.mock.trigger_did_wake() >= 1);
                 assert!(
-                    wait_fast(Duration::from_secs(1), || pair.sender.snapshot().peer_connected)
-                        .await,
+                    wait_fast(Duration::from_secs(1), || pair
+                        .sender
+                        .snapshot()
+                        .peer_connected)
+                    .await,
                     "sender must reconnect after wake"
                 );
                 let reconnected = woke.elapsed();
@@ -4179,7 +4263,11 @@ mod tests {
             .await
             .expect("telemetry RPC should succeed");
         assert!(tel.focus_active);
-        assert_eq!((tel.acc_dx, tel.acc_dy), (0, 0), "closed box must have 0 drift");
+        assert_eq!(
+            (tel.acc_dx, tel.acc_dy),
+            (0, 0),
+            "closed box must have 0 drift"
+        );
         assert_eq!(tel.held_keys, 2);
 
         // Return focus mid-chord -> must auto-release all held keys (0 stuck keys!)
@@ -4227,10 +4315,7 @@ mod tests {
             edge_normalized: 0.5,
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(matches!(
-            sender.snapshot().focus,
-            FocusOwner::Remote { .. }
-        ));
+        assert!(matches!(sender.snapshot().focus, FocusOwner::Remote { .. }));
         assert!(sender.snapshot().peer_connected);
 
         // Kill receiver mid-session -> sender MUST immediately restore Local focus!
@@ -4271,7 +4356,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(reconnected, "sender must auto-reconnect when receiver returns");
+        assert!(
+            reconnected,
+            "sender must auto-reconnect when receiver returns"
+        );
 
         // Verify live focus + telemetry work again after reconnect!
         sender.send_command(EngineCommand::FocusToRemote {
@@ -4367,7 +4455,10 @@ mod tests {
             .await
             .expect("telemetry closed");
         assert!(!tel_closed.focus_active);
-        assert_eq!(tel_closed.held_keys, 0, "stale epoch KeyDown must be dropped");
+        assert_eq!(
+            tel_closed.held_keys, 0,
+            "stale epoch KeyDown must be dropped"
+        );
         assert_eq!((tel_closed.acc_dx, tel_closed.acc_dy), (0, 0));
         assert!(tel_closed.stale_epoch_dropped >= 2);
 
@@ -4393,7 +4484,10 @@ mod tests {
             .expect("telemetry epoch 2");
         assert!(tel2.focus_active);
         assert_eq!(tel2.active_epoch, 2);
-        assert_eq!(tel2.held_keys, 0, "epoch-1 key must be fenced out of epoch 2");
+        assert_eq!(
+            tel2.held_keys, 0,
+            "epoch-1 key must be fenced out of epoch 2"
+        );
 
         // Hold a real key in epoch 2, then deliver a delayed FocusLeave(epoch=1):
         // the stale Leave(1) must NOT wipe the held key or deactivate epoch 2!
@@ -4531,7 +4625,9 @@ mod tests {
         );
         real_cfg.inject_to_os = false;
         real_cfg.expected_client_node_id = Some(sender_peer.node_id());
-        let genuine = Engine::spawn_receiver(real_cfg, host.clone()).await.unwrap();
+        let genuine = Engine::spawn_receiver(real_cfg, host.clone())
+            .await
+            .unwrap();
         let genuine_addr = genuine.local_addr().unwrap();
 
         let mut race_cfg = SenderConfig::new(impostor_addr, PathKind::DirectLan, Edge::Left);

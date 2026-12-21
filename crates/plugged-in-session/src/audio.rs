@@ -5,7 +5,9 @@
 //! The viewer renews a short lease on the media leg. An old host already
 //! discards unknown viewer datagrams. An old viewer never asks, so receives
 //! no audio traffic. Stop is terminal even if a renewal arrives out of order.
+pub mod capture;
 pub mod controls;
+pub mod playback_runner;
 
 use bytes::Bytes;
 use plugged_in_media::audio::{Codec, Track};
@@ -294,7 +296,7 @@ impl AudioSource {
         s.revoked || s.until.is_some_and(|end| Instant::now() >= end)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn capture_failed(&self) {
         let mut s = self.0.state.lock().unwrap();
         if !s.revoked {
@@ -404,17 +406,17 @@ impl AudioSource {
         self.0.state.lock().unwrap().stats
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn record_silence_block(&self) {
         self.0.silence_blocks.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn record_read_gap(&self) {
         self.0.read_gaps.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn record_drift_realign(&self) {
         self.0.drift_realigns.fetch_add(1, Ordering::Relaxed);
     }
@@ -914,10 +916,6 @@ impl Drop for AudioPlayback {
     }
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
-#[path = "mac_audio.rs"]
-mod mac_audio_portable_tests;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1275,7 +1273,6 @@ mod tests {
         assert_eq!(a.status.get(), SoundState::Interrupted);
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn lost_capture_failure_is_retried_without_reopening() {
         let (tx, rx) = SimSession::pair(NetProfile::LAN_CLEAN, 32);

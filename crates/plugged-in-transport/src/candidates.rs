@@ -186,11 +186,7 @@ pub fn build_candidates_from_snapshot(
     for tier in &mut lan_tiers {
         tier.sort_by_key(|(rank, _)| *rank);
     }
-    let lan_ips: Vec<IpAddr> = lan_tiers
-        .into_iter()
-        .flatten()
-        .map(|(_, ip)| ip)
-        .collect();
+    let lan_ips: Vec<IpAddr> = lan_tiers.into_iter().flatten().map(|(_, ip)| ip).collect();
     let tailscale_v4 = tailscale_self_ips
         .iter()
         .filter(|ip| matches!(ip, IpAddr::V4(v4) if is_tailscale_ipv4(*v4)));

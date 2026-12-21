@@ -7,6 +7,7 @@ use std::time::Instant;
 
 pub mod abr;
 pub mod audio;
+pub mod audio_output;
 pub mod avc;
 pub mod bounded_native;
 pub mod codec_limits;

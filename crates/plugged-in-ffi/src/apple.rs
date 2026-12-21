@@ -314,7 +314,9 @@ unsafe fn cstr_to_option(ptr: *const c_char) -> Option<String> {
         return None;
     }
     // SAFETY: Caller guarantees `ptr` is a valid NUL-terminated C string.
-    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
     if s.is_empty() { None } else { Some(s) }
 }
 
@@ -448,10 +450,7 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
         return ptr::null_mut();
     };
     let meta_ctx = MobileSessionMetaContext::from_grant("ios", &grant);
-    let dial_hint = grant
-        .control_candidates
-        .first()
-        .map(|c| c.addr.to_string());
+    let dial_hint = grant.control_candidates.first().map(|c| c.addr.to_string());
     let listen_port = prepared_box
         .transport
         .peers()

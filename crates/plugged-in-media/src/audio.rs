@@ -660,10 +660,6 @@ impl Playout {
     }
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
-#[path = "mac_audio.rs"]
-mod mac_audio_portable_tests;
-
 #[cfg(test)]
 mod tests {
     use super::*;

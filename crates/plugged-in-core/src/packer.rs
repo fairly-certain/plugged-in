@@ -70,8 +70,8 @@ impl TwoLanePacker {
             if self.discrete_epoch == ev.epoch {
                 for offset in [0, 1, 3] {
                     if let Some(d) = self.discrete_history[offset] {
-                        let fresh = d.ts_us == 0
-                            || now_us.saturating_sub(d.ts_us) <= self.piggyback_ttl_us;
+                        let fresh =
+                            d.ts_us == 0 || now_us.saturating_sub(d.ts_us) <= self.piggyback_ttl_us;
                         if fresh && d.epoch == ev.epoch {
                             out[n] = d;
                             n += 1;
@@ -136,7 +136,15 @@ mod tests {
         // 3. 100 rapid mouse moves after TTL expires -> pure 32B (n == 1) AND KeyDown STILL in slot 0!
         for i in 3..103u64 {
             let t = 100_000 + i * 1_000;
-            let m = InputEvent::new_in_epoch(i, t, 1, InputKind::MouseAbs, 0, 30_000 + i as i32, 30_000);
+            let m = InputEvent::new_in_epoch(
+                i,
+                t,
+                1,
+                InputKind::MouseAbs,
+                0,
+                30_000 + i as i32,
+                30_000,
+            );
             let n = packer.pack(m, t, &mut buf);
             assert_eq!(n, 1, "pure mouse motion after TTL must be 1x 32B");
             assert_eq!(buf[0].seq, i);

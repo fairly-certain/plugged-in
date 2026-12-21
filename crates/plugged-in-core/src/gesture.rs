@@ -280,24 +280,13 @@ impl TouchGestureEngine {
 
     /// Cancel all active contacts, end any active scroll, release every held mouse button, and
     /// return the engine cleanly to `Idle`.
-    pub fn cancel_all(
-        &mut self,
-        ts_us: u64,
-        out: &mut [InputEvent; MAX_GESTURE_EVENTS],
-    ) -> usize {
+    pub fn cancel_all(&mut self, ts_us: u64, out: &mut [InputEvent; MAX_GESTURE_EVENTS]) -> usize {
         let mut sink = EventSink::new(out);
         self.cancel_all_into(ts_us, &mut sink);
         sink.len
     }
 
-    fn handle_down(
-        &mut self,
-        id: u32,
-        nx: f32,
-        ny: f32,
-        ts_us: u64,
-        sink: &mut EventSink<'_>,
-    ) {
+    fn handle_down(&mut self, id: u32, nx: f32, ny: f32, ts_us: u64, sink: &mut EventSink<'_>) {
         let prev_active = self.active_finger_count();
         self.upsert_finger(ActiveFinger {
             id,
@@ -348,14 +337,7 @@ impl TouchGestureEngine {
         }
     }
 
-    fn handle_move(
-        &mut self,
-        id: u32,
-        nx: f32,
-        ny: f32,
-        ts_us: u64,
-        sink: &mut EventSink<'_>,
-    ) {
+    fn handle_move(&mut self, id: u32, nx: f32, ny: f32, ts_us: u64, sink: &mut EventSink<'_>) {
         let Some(slot_idx) = self.find_finger(id) else {
             return;
         };
@@ -393,7 +375,10 @@ impl TouchGestureEngine {
                     TouchMode::Direct => {
                         self.cursor_x = nx;
                         self.cursor_y = ny;
-                        if self.state == GestureState::SingleDrag || dx.abs() > 1e-6 || dy.abs() > 1e-6 {
+                        if self.state == GestureState::SingleDrag
+                            || dx.abs() > 1e-6
+                            || dy.abs() > 1e-6
+                        {
                             self.push_mouse_abs(ts_us, sink);
                         }
                     }
@@ -437,17 +422,11 @@ impl TouchGestureEngine {
         }
     }
 
-    fn handle_up(
-        &mut self,
-        id: u32,
-        nx: f32,
-        ny: f32,
-        ts_us: u64,
-        sink: &mut EventSink<'_>,
-    ) {
+    fn handle_up(&mut self, id: u32, nx: f32, ny: f32, ts_us: u64, sink: &mut EventSink<'_>) {
         if let Some(slot_idx) = self.find_finger(id) {
             if let Some(finger) = self.fingers[slot_idx] {
-                let travel = hypot2(nx - finger.start_x, ny - finger.start_y).max(finger.max_travel);
+                let travel =
+                    hypot2(nx - finger.start_x, ny - finger.start_y).max(finger.max_travel);
                 if travel > self.max_travel_in_gesture {
                     self.max_travel_in_gesture = travel;
                 }
@@ -679,16 +658,31 @@ mod tests {
         let mut engine = TouchGestureEngine::default();
         let mut out = empty_gesture_event_buf();
 
-        let n_down = engine.process_touch(TouchPoint::new(1, 0.25, 0.75), TouchPhase::Down, 1_000, &mut out);
+        let n_down = engine.process_touch(
+            TouchPoint::new(1, 0.25, 0.75),
+            TouchPhase::Down,
+            1_000,
+            &mut out,
+        );
         assert_eq!(n_down, 1);
         assert_eq!(out[0].kind, InputKind::MouseAbs);
         assert_eq!(out[0].val_a, (0.25f32 * 65535.0).round() as i32);
         assert_eq!(out[0].val_b, (0.75f32 * 65535.0).round() as i32);
 
         // Small jitter (< 1.5% travel) within 220 ms still qualifies as a tap.
-        let _ = engine.process_touch(TouchPoint::new(1, 0.255, 0.754), TouchPhase::Move, 60_000, &mut out);
+        let _ = engine.process_touch(
+            TouchPoint::new(1, 0.255, 0.754),
+            TouchPhase::Move,
+            60_000,
+            &mut out,
+        );
 
-        let n_up = engine.process_touch(TouchPoint::new(1, 0.255, 0.754), TouchPhase::Up, 120_000, &mut out);
+        let n_up = engine.process_touch(
+            TouchPoint::new(1, 0.255, 0.754),
+            TouchPhase::Up,
+            120_000,
+            &mut out,
+        );
         assert_eq!(n_up, 2);
         assert_eq!(out[0].kind, InputKind::MouseButton);
         assert_eq!(out[0].code, MOUSE_BUTTON_LEFT);
@@ -705,8 +699,18 @@ mod tests {
         let mut engine = TouchGestureEngine::default();
         let mut out = empty_gesture_event_buf();
 
-        let _ = engine.process_touch(TouchPoint::new(1, 0.5, 0.5), TouchPhase::Down, 10_000, &mut out);
-        let n_up = engine.process_touch(TouchPoint::new(1, 0.5, 0.5), TouchPhase::Up, 260_000, &mut out);
+        let _ = engine.process_touch(
+            TouchPoint::new(1, 0.5, 0.5),
+            TouchPhase::Down,
+            10_000,
+            &mut out,
+        );
+        let n_up = engine.process_touch(
+            TouchPoint::new(1, 0.5, 0.5),
+            TouchPhase::Up,
+            260_000,
+            &mut out,
+        );
         assert_eq!(n_up, 0);
         assert_eq!(engine.held_buttons_mask(), 0);
     }
@@ -716,14 +720,34 @@ mod tests {
         let mut engine = TouchGestureEngine::default();
         let mut out = empty_gesture_event_buf();
 
-        let _ = engine.process_touch(TouchPoint::new(1, 0.40, 0.50), TouchPhase::Down, 10_000, &mut out);
-        let _ = engine.process_touch(TouchPoint::new(2, 0.60, 0.50), TouchPhase::Down, 25_000, &mut out);
+        let _ = engine.process_touch(
+            TouchPoint::new(1, 0.40, 0.50),
+            TouchPhase::Down,
+            10_000,
+            &mut out,
+        );
+        let _ = engine.process_touch(
+            TouchPoint::new(2, 0.60, 0.50),
+            TouchPhase::Down,
+            25_000,
+            &mut out,
+        );
         assert_eq!(engine.active_finger_count(), 2);
 
-        let n_up1 = engine.process_touch(TouchPoint::new(1, 0.402, 0.501), TouchPhase::Up, 140_000, &mut out);
+        let n_up1 = engine.process_touch(
+            TouchPoint::new(1, 0.402, 0.501),
+            TouchPhase::Up,
+            140_000,
+            &mut out,
+        );
         assert_eq!(n_up1, 0);
 
-        let n_up2 = engine.process_touch(TouchPoint::new(2, 0.601, 0.502), TouchPhase::Up, 160_000, &mut out);
+        let n_up2 = engine.process_touch(
+            TouchPoint::new(2, 0.601, 0.502),
+            TouchPhase::Up,
+            160_000,
+            &mut out,
+        );
         assert_eq!(n_up2, 2);
         assert_eq!(out[0].kind, InputKind::MouseButton);
         assert_eq!(out[0].code, MOUSE_BUTTON_RIGHT);
@@ -740,15 +764,30 @@ mod tests {
         let mut engine = TouchGestureEngine::default();
         let mut out = empty_gesture_event_buf();
 
-        let _ = engine.process_touch(TouchPoint::new(1, 0.1, 0.1), TouchPhase::Down, 1_000, &mut out);
-        let n_mv = engine.process_touch(TouchPoint::new(1, 1.5, -0.25), TouchPhase::Move, 20_000, &mut out);
+        let _ = engine.process_touch(
+            TouchPoint::new(1, 0.1, 0.1),
+            TouchPhase::Down,
+            1_000,
+            &mut out,
+        );
+        let n_mv = engine.process_touch(
+            TouchPoint::new(1, 1.5, -0.25),
+            TouchPhase::Move,
+            20_000,
+            &mut out,
+        );
         assert_eq!(n_mv, 1);
         assert_eq!(out[0].kind, InputKind::MouseAbs);
         assert_eq!(out[0].val_a, 65535);
         assert_eq!(out[0].val_b, 0);
 
         // Lifting after a drag (> 1.5% travel) must NOT synthesize a click.
-        let n_up = engine.process_touch(TouchPoint::new(1, 1.5, -0.25), TouchPhase::Up, 40_000, &mut out);
+        let n_up = engine.process_touch(
+            TouchPoint::new(1, 1.5, -0.25),
+            TouchPhase::Up,
+            40_000,
+            &mut out,
+        );
         assert_eq!(n_up, 0);
         assert_eq!(engine.held_buttons_mask(), 0);
     }
@@ -764,25 +803,45 @@ mod tests {
         let mut out = empty_gesture_event_buf();
 
         // Down in trackpad mode does not warp cursor from (0.5, 0.5).
-        let n0 = slow_engine.process_touch(TouchPoint::new(1, 0.1, 0.1), TouchPhase::Down, 0, &mut out);
+        let n0 =
+            slow_engine.process_touch(TouchPoint::new(1, 0.1, 0.1), TouchPhase::Down, 0, &mut out);
         assert_eq!(n0, 0);
         assert_eq!(slow_engine.cursor_norm(), (0.5, 0.5));
-        let _ = fast_engine.process_touch(TouchPoint::new(1, 0.1, 0.1), TouchPhase::Down, 0, &mut out);
+        let _ =
+            fast_engine.process_touch(TouchPoint::new(1, 0.1, 0.1), TouchPhase::Down, 0, &mut out);
 
         // Same normalized delta (+0.05), slow (250 ms) vs fast (10 ms) -> fast moves further.
-        let n_slow = slow_engine.process_touch(TouchPoint::new(1, 0.15, 0.1), TouchPhase::Move, 250_000, &mut out);
+        let n_slow = slow_engine.process_touch(
+            TouchPoint::new(1, 0.15, 0.1),
+            TouchPhase::Move,
+            250_000,
+            &mut out,
+        );
         assert_eq!(n_slow, 1);
         let slow_x = out[0].val_a;
 
-        let n_fast = fast_engine.process_touch(TouchPoint::new(1, 0.15, 0.1), TouchPhase::Move, 10_000, &mut out);
+        let n_fast = fast_engine.process_touch(
+            TouchPoint::new(1, 0.15, 0.1),
+            TouchPhase::Move,
+            10_000,
+            &mut out,
+        );
         assert_eq!(n_fast, 1);
         let fast_x = out[0].val_a;
 
-        assert!(fast_x > slow_x, "expected velocity curve fast_x ({fast_x}) > slow_x ({slow_x})");
+        assert!(
+            fast_x > slow_x,
+            "expected velocity curve fast_x ({fast_x}) > slow_x ({slow_x})"
+        );
         assert!((0..=65535).contains(&fast_x));
 
         // Huge swipe clamps cleanly to 65535 without NaN or overflow.
-        let n_clamp = fast_engine.process_touch(TouchPoint::new(1, 1.0, 1.0), TouchPhase::Move, 15_000, &mut out);
+        let n_clamp = fast_engine.process_touch(
+            TouchPoint::new(1, 1.0, 1.0),
+            TouchPhase::Move,
+            15_000,
+            &mut out,
+        );
         assert_eq!(n_clamp, 1);
         assert_eq!(out[0].val_a, 65535);
         assert_eq!(out[0].val_b, 65535);
@@ -793,11 +852,26 @@ mod tests {
         let mut engine = TouchGestureEngine::default();
         let mut out = empty_gesture_event_buf();
 
-        let _ = engine.process_touch(TouchPoint::new(1, 0.40, 0.50), TouchPhase::Down, 1_000, &mut out);
-        let _ = engine.process_touch(TouchPoint::new(2, 0.60, 0.50), TouchPhase::Down, 2_000, &mut out);
+        let _ = engine.process_touch(
+            TouchPoint::new(1, 0.40, 0.50),
+            TouchPhase::Down,
+            1_000,
+            &mut out,
+        );
+        let _ = engine.process_touch(
+            TouchPoint::new(2, 0.60, 0.50),
+            TouchPhase::Down,
+            2_000,
+            &mut out,
+        );
 
         // Move finger 1 past the 1.5% centroid threshold -> ScrollPhase::Began.
-        let n_began = engine.process_touch(TouchPoint::new(1, 0.43, 0.45), TouchPhase::Move, 16_000, &mut out);
+        let n_began = engine.process_touch(
+            TouchPoint::new(1, 0.43, 0.45),
+            TouchPhase::Move,
+            16_000,
+            &mut out,
+        );
         assert_eq!(n_began, 1);
         let began_ev = out[0];
         assert_eq!(began_ev.kind, InputKind::ScrollContinuous);
@@ -806,7 +880,12 @@ mod tests {
         assert!(began_ev.val_b < 0, "expected negative vertical scroll dy");
 
         // Follow-up finger 2 move -> ScrollPhase::Changed.
-        let n_f2 = engine.process_touch(TouchPoint::new(2, 0.63, 0.45), TouchPhase::Move, 16_000, &mut out);
+        let n_f2 = engine.process_touch(
+            TouchPoint::new(2, 0.63, 0.45),
+            TouchPhase::Move,
+            16_000,
+            &mut out,
+        );
         assert_eq!(n_f2, 1);
         assert_eq!(out[0].kind, InputKind::ScrollContinuous);
         assert_eq!(out[0].code, u16::from(ScrollPhase::Changed as u8));
@@ -814,19 +893,34 @@ mod tests {
         assert!(out[0].val_b < 0);
 
         // Continued drag emits Changed.
-        let n_chg = engine.process_touch(TouchPoint::new(1, 0.43, 0.41), TouchPhase::Move, 32_000, &mut out);
+        let n_chg = engine.process_touch(
+            TouchPoint::new(1, 0.43, 0.41),
+            TouchPhase::Move,
+            32_000,
+            &mut out,
+        );
         assert_eq!(n_chg, 1);
         assert_eq!(out[0].kind, InputKind::ScrollContinuous);
         assert_eq!(out[0].code, u16::from(ScrollPhase::Changed as u8));
         assert!(out[0].val_b < 0);
 
         // Lifting first finger emits Ended; lifting second finger must NOT emit right-click.
-        let n_up1 = engine.process_touch(TouchPoint::new(1, 0.43, 0.41), TouchPhase::Up, 48_000, &mut out);
+        let n_up1 = engine.process_touch(
+            TouchPoint::new(1, 0.43, 0.41),
+            TouchPhase::Up,
+            48_000,
+            &mut out,
+        );
         assert_eq!(n_up1, 1);
         assert_eq!(out[0].kind, InputKind::ScrollContinuous);
         assert_eq!(out[0].code, u16::from(ScrollPhase::Ended as u8));
 
-        let n_up2 = engine.process_touch(TouchPoint::new(2, 0.63, 0.45), TouchPhase::Up, 64_000, &mut out);
+        let n_up2 = engine.process_touch(
+            TouchPoint::new(2, 0.63, 0.45),
+            TouchPhase::Up,
+            64_000,
+            &mut out,
+        );
         assert_eq!(n_up2, 0);
         assert_eq!(engine.held_buttons_mask(), 0);
     }
@@ -839,8 +933,18 @@ mod tests {
         });
         let mut out = empty_gesture_event_buf();
 
-        let _ = engine.process_touch(TouchPoint::new(1, 0.2, 0.2), TouchPhase::Down, 1_000, &mut out);
-        let n_drag = engine.process_touch(TouchPoint::new(1, 0.35, 0.35), TouchPhase::Move, 20_000, &mut out);
+        let _ = engine.process_touch(
+            TouchPoint::new(1, 0.2, 0.2),
+            TouchPhase::Down,
+            1_000,
+            &mut out,
+        );
+        let n_drag = engine.process_touch(
+            TouchPoint::new(1, 0.35, 0.35),
+            TouchPhase::Move,
+            20_000,
+            &mut out,
+        );
         assert_eq!(n_drag, 2);
         assert_eq!(out[0].kind, InputKind::MouseButton);
         assert_eq!(out[0].val_a, 1);
@@ -848,7 +952,12 @@ mod tests {
         assert_ne!(engine.held_buttons_mask(), 0);
 
         // Cancel must release the held mouse button and clear active fingers.
-        let n_cancel = engine.process_touch(TouchPoint::new(1, 0.35, 0.35), TouchPhase::Cancel, 30_000, &mut out);
+        let n_cancel = engine.process_touch(
+            TouchPoint::new(1, 0.35, 0.35),
+            TouchPhase::Cancel,
+            30_000,
+            &mut out,
+        );
         assert_eq!(n_cancel, 1);
         assert_eq!(out[0].kind, InputKind::MouseButton);
         assert_eq!(out[0].code, MOUSE_BUTTON_LEFT);
@@ -857,19 +966,49 @@ mod tests {
         assert_eq!(engine.active_finger_count(), 0);
 
         // Also test normal finger-up after drag releases held button cleanly.
-        let _ = engine.process_touch(TouchPoint::new(2, 0.2, 0.2), TouchPhase::Down, 40_000, &mut out);
-        let _ = engine.process_touch(TouchPoint::new(2, 0.4, 0.4), TouchPhase::Move, 50_000, &mut out);
+        let _ = engine.process_touch(
+            TouchPoint::new(2, 0.2, 0.2),
+            TouchPhase::Down,
+            40_000,
+            &mut out,
+        );
+        let _ = engine.process_touch(
+            TouchPoint::new(2, 0.4, 0.4),
+            TouchPhase::Move,
+            50_000,
+            &mut out,
+        );
         assert_ne!(engine.held_buttons_mask(), 0);
-        let n_up = engine.process_touch(TouchPoint::new(2, 0.4, 0.4), TouchPhase::Up, 60_000, &mut out);
+        let n_up = engine.process_touch(
+            TouchPoint::new(2, 0.4, 0.4),
+            TouchPhase::Up,
+            60_000,
+            &mut out,
+        );
         assert_eq!(n_up, 1);
         assert_eq!(out[0].kind, InputKind::MouseButton);
         assert_eq!(out[0].val_a, 0);
         assert_eq!(engine.held_buttons_mask(), 0);
 
         // Cancel during active two-finger scroll emits Cancelled and resets cleanly.
-        let _ = engine.process_touch(TouchPoint::new(1, 0.4, 0.5), TouchPhase::Down, 70_000, &mut out);
-        let _ = engine.process_touch(TouchPoint::new(2, 0.6, 0.5), TouchPhase::Down, 71_000, &mut out);
-        let _ = engine.process_touch(TouchPoint::new(1, 0.4, 0.4), TouchPhase::Move, 80_000, &mut out);
+        let _ = engine.process_touch(
+            TouchPoint::new(1, 0.4, 0.5),
+            TouchPhase::Down,
+            70_000,
+            &mut out,
+        );
+        let _ = engine.process_touch(
+            TouchPoint::new(2, 0.6, 0.5),
+            TouchPhase::Down,
+            71_000,
+            &mut out,
+        );
+        let _ = engine.process_touch(
+            TouchPoint::new(1, 0.4, 0.4),
+            TouchPhase::Move,
+            80_000,
+            &mut out,
+        );
         let n_sc = engine.cancel_all(90_000, &mut out);
         assert_eq!(n_sc, 1);
         assert_eq!(out[0].kind, InputKind::ScrollContinuous);

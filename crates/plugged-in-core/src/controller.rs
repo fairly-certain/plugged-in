@@ -20,12 +20,8 @@ use crate::host::{EngineHost, EngineSnapshot};
 
 #[derive(Debug)]
 enum ControllerCommand {
-    StartSender {
-        cfg: SenderConfig,
-    },
-    StartReceiver {
-        cfg: ReceiverConfig,
-    },
+    StartSender { cfg: SenderConfig },
+    StartReceiver { cfg: ReceiverConfig },
     Stop,
     RequestFocus(FocusOwner),
     Shutdown,
@@ -181,12 +177,7 @@ impl KvmController {
 
     /// Start (or restart) KVM receiver mode: listens on `bind_addr` for incoming remote mouse &
     /// keyboard control, returning focus across `return_edge`.
-    pub fn start_receiver(
-        &self,
-        bind_addr: SocketAddr,
-        return_edge: Edge,
-        policy: ModifierPolicy,
-    ) {
+    pub fn start_receiver(&self, bind_addr: SocketAddr, return_edge: Edge, policy: ModifierPolicy) {
         let (w, h) = native_display_topology().bounding_size();
         let width = if w > 0 { f64::from(w) } else { 1920.0 };
         let height = if h > 0 { f64::from(h) } else { 1080.0 };

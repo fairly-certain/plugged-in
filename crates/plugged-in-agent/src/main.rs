@@ -23,8 +23,12 @@ const EXIT_LEASE_HELD: i32 = if cfg!(target_os = "macos") { 0 } else { 75 };
 
 /// `true` when environment variable `name` is `1` / `true` / `yes` / `on`.
 fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    std::env::var(name).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn acquire_lease_with_optional_takeover(takeover: bool) -> Result<SeatLease, (i32, String)> {
