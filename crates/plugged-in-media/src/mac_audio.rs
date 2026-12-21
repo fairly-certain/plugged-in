@@ -294,7 +294,7 @@ impl Ring {
 
     fn push(&self, pcm: &[i16]) -> bool {
         let frames = pcm.len() / 2;
-        debug_assert!(frames.abs_diff(FRAMES) <= 1 && pcm.len().is_multiple_of(2));
+        debug_assert!(frames.abs_diff(FRAMES) <= 2 && pcm.len().is_multiple_of(2));
         let head = self.head.load(Ordering::Relaxed);
         if head.wrapping_sub(self.tail.load(Ordering::Acquire)) > CAPACITY - frames {
             self.metrics.record_rejected_write();
@@ -649,17 +649,29 @@ impl OutputProgress {
     }
 }
 
-#[cfg(target_os = "macos")]
-const RESERVE_LOW: usize = FRAMES + FRAMES / 2;
+/// Advance playout sequence state for `Output::play`. Sequence gaps reset
+/// the Opus decoder state only, keeping `Reserve` protection and its adaptive
+/// jitter floor intact through delivery stalls.
 #[cfg(any(target_os = "macos", test))]
-const RESERVE_PROTECTION_HOLD: usize = 600;
-#[cfg(any(target_os = "macos", test))]
-const RESERVE_PROTECTION_RAMP: usize = 400;
-
-#[cfg(any(target_os = "macos", test))]
-fn reserve_target_frames(protection: usize) -> usize {
-    let extra = protection.min(RESERVE_PROTECTION_RAMP) * (3 * FRAMES) / RESERVE_PROTECTION_RAMP;
-    3 * FRAMES + extra
+fn play_transition(
+    reserve: &mut reserve::Reserve,
+    previous: &mut Option<u64>,
+    id: u64,
+    has_data: bool,
+    running_frames: Option<usize>,
+) -> (bool, Option<usize>) {
+    let reset_decoder = previous.is_some_and(|last| last.checked_add(1) != Some(id));
+    *previous = Some(id);
+    if !has_data && reserve.covered_gap() {
+        return (reset_decoder, None);
+    }
+    let frames = if has_data {
+        let ready = running_frames.unwrap_or(3 * FRAMES);
+        reserve.packet(ready)
+    } else {
+        FRAMES
+    };
+    (reset_decoder, Some(frames))
 }
 
 /// Decoder and lazy output, confined to one worker thread.
@@ -670,7 +682,6 @@ pub struct Output {
     previous: Option<u64>,
     progress: OutputProgress,
     reserve: reserve::Reserve,
-    reserve_protection: usize,
     silenced: Arc<AtomicBool>,
     metrics: Arc<DeviceClockMetrics>,
 }
@@ -702,7 +713,6 @@ impl Output {
             previous: None,
             progress: OutputProgress::default(),
             reserve: reserve::Reserve::default(),
-            reserve_protection: 0,
             silenced,
             metrics,
         })
@@ -738,13 +748,19 @@ impl Output {
     /// rising to 6 blocks after trouble while `Reserve` holds protection).
     #[must_use]
     pub fn target_frames(&self) -> usize {
-        reserve_target_frames(self.reserve_protection)
+        self.reserve.target_frames()
     }
 
     /// Active jitter-reserve target rounded up to whole 5 ms blocks.
     #[must_use]
     pub fn target_blocks(&self) -> usize {
-        self.target_frames().div_ceil(FRAMES)
+        self.reserve.target_blocks()
+    }
+
+    /// Feed an observed inter-packet arrival gap (microseconds) so `Reserve`
+    /// can raise its adaptive floor during Wi-Fi jitter bursts.
+    pub fn observe_arrival_gap_us(&mut self, gap_us: u64) {
+        self.reserve.observe_arrival_gap_us(gap_us);
     }
 
     /// Discard queued PCM and reset decoder/reserve state without stopping
@@ -755,7 +771,6 @@ impl Output {
             dec.reset();
         }
         self.reserve.reset();
-        self.reserve_protection = 0;
         if let Some(device) = &self.device {
             device.ring.flush_silence();
         }
@@ -770,7 +785,6 @@ impl Output {
         }
         self.progress = OutputProgress::default();
         self.reserve.reset();
-        self.reserve_protection = 0;
         if let Some(mut device) = self.device.take() {
             device.clear()?;
         }
@@ -794,7 +808,6 @@ impl Output {
                 .running_frames()
                 .is_some_and(|n| self.reserve.bridge(n))
         {
-            self.reserve_protection = RESERVE_PROTECTION_HOLD;
             self.metrics.record_concealed_block();
             self.decode(None, FRAMES)?;
         }
@@ -802,20 +815,21 @@ impl Output {
     }
 
     /// Leave compressed packets in the reorder queue when PCM is full.
+    /// Reserve room for the maximum protected `+2` adjusted block (`FRAMES + 2`)
+    /// so `Ring::push` never rejects a dequeued tick.
     /// Keep the stall watchdog active even while no writes are attempted.
     pub fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
         let (physical, logical) = self
             .device
             .as_ref()
             .map_or((0, 0), |device| device.ring.occupancy());
-        if physical >= CAPACITY - FRAMES {
+        if physical > CAPACITY - (FRAMES + 2) {
             if self.progress.restart(false, crate::now_monotonic_us())? {
                 self.metrics.record_device_restart();
                 if let Some(mut device) = self.device.take() {
                     let _ = device.clear();
                 }
                 self.reserve.reset();
-                self.reserve_protection = 0;
             }
             return Ok(None);
         }
@@ -828,29 +842,19 @@ impl Output {
             Tick::Gap(id) => (id, None),
             Tick::Data(id, payload) => (id, Some(payload)),
         };
-        if self
-            .previous
-            .is_some_and(|last| last.checked_add(1) != Some(id))
-        {
-            if let Some(dec) = &mut self.opus {
-                dec.reset();
-            }
-            self.reserve.reset();
-            self.reserve_protection = 0;
+        let running_frames = self.running_frames();
+        let (reset_decoder, frames) = play_transition(
+            &mut self.reserve,
+            &mut self.previous,
+            id,
+            data.is_some(),
+            running_frames,
+        );
+        if reset_decoder && let Some(dec) = &mut self.opus {
+            dec.reset();
         }
-        self.previous = Some(id);
-        if data.is_none() && self.reserve.covered_gap() {
+        let Some(frames) = frames else {
             return Ok(());
-        }
-        let frames = if data.is_some() {
-            let ready = self.running_frames().unwrap_or(3 * FRAMES);
-            if ready <= RESERVE_LOW {
-                self.reserve_protection = RESERVE_PROTECTION_HOLD;
-            }
-            self.reserve_protection = self.reserve_protection.saturating_sub(1);
-            self.reserve.packet(ready)
-        } else {
-            FRAMES
         };
         self.decode(data, frames)
     }
@@ -872,7 +876,7 @@ impl Output {
                 Arc::clone(&self.metrics),
             )?);
         }
-        let mut adjusted = [0; SAMPLES + 2];
+        let mut adjusted = [0; SAMPLES + 4];
         let samples = if frames == FRAMES {
             &pcm[..]
         } else {
@@ -897,7 +901,6 @@ impl Output {
                 let _ = device.clear();
             }
             self.reserve.reset();
-            self.reserve_protection = 0;
         }
         Ok(())
     }
@@ -983,14 +986,36 @@ mod ring_alignment_tests {
 
     #[test]
     fn reserve_target_frames_matches_steady_state_and_protected_blocks() {
-        assert_eq!(reserve_target_frames(0), 3 * FRAMES);
-        assert_eq!(reserve_target_frames(0).div_ceil(FRAMES), 3);
-        assert_eq!(reserve_target_frames(200).div_ceil(FRAMES), 5);
-        assert_eq!(reserve_target_frames(400), 6 * FRAMES);
-        assert_eq!(reserve_target_frames(RESERVE_PROTECTION_HOLD), 6 * FRAMES);
-        assert_eq!(
-            reserve_target_frames(RESERVE_PROTECTION_HOLD).div_ceil(FRAMES),
-            6
-        );
+        let mut r = reserve::Reserve::default();
+        assert_eq!(r.target_frames(), 3 * FRAMES);
+        assert_eq!(r.target_blocks(), 3);
+        r.observe_arrival_gap_us(15_000);
+        assert_eq!(r.target_frames(), 4 * FRAMES);
+        assert_eq!(r.target_blocks(), 4);
+        r.observe_arrival_gap_us(25_000);
+        assert_eq!(r.target_frames(), 5 * FRAMES);
+        assert_eq!(r.target_blocks(), 5);
+        assert!(r.bridge(FRAMES));
+        assert_eq!(r.target_frames(), 6 * FRAMES);
+        assert_eq!(r.target_blocks(), 6);
+    }
+
+    #[test]
+    fn sequence_gap_in_output_play_preserves_reserve_protection_and_floor() {
+        let mut r = reserve::Reserve::default();
+        r.observe_arrival_gap_us(25_000);
+        assert!(r.bridge(FRAMES));
+        assert_eq!(r.target_frames(), 6 * FRAMES);
+        let mut previous = Some(10);
+
+        // Sequence jump (10 -> 15) resets Opus decoder state but must NOT wipe
+        // Reserve's protection or adaptive jitter floor back to 15 ms.
+        let (reset_decoder, frames) =
+            play_transition(&mut r, &mut previous, 15, true, Some(2 * FRAMES));
+        assert!(reset_decoder);
+        assert!(frames.is_some());
+        assert_eq!(previous, Some(15));
+        assert_eq!(r.target_frames(), 6 * FRAMES);
+        assert!(r.target_blocks() >= 5);
     }
 }

@@ -116,10 +116,16 @@ pub struct AudioStats {
     pub rejected: u64,
 }
 
+struct QueuedPacket {
+    captured: Instant,
+    bytes: Bytes,
+    fallback: Option<(Instant, Bytes)>,
+}
+
 #[derive(Default)]
 struct State {
     until: Option<Instant>,
-    queue: VecDeque<(Instant, Bytes)>,
+    queue: VecDeque<QueuedPacket>,
     revoked: bool,
     send_stop: bool,
     awaiting_consent: bool,
@@ -145,6 +151,7 @@ struct Shared {
     ready: Notify,
     pending: AtomicBool,
     vo_active: AtomicBool,
+    vo_redundancy: AtomicBool,
     route_check: Mutex<Option<RouteCheck>>,
     silence_blocks: AtomicU64,
     read_gaps: AtomicU64,
@@ -219,6 +226,10 @@ impl AudioDrainer {
         self.0.vo_active.store(true, Ordering::Release);
     }
 
+    pub(crate) fn mark_vo_redundancy(&self) {
+        self.0.vo_redundancy.store(true, Ordering::Release);
+    }
+
     pub(crate) fn revoke(&self) {
         self.0.revoke();
     }
@@ -249,6 +260,7 @@ impl AudioSource {
             ready: Notify::new(),
             pending: AtomicBool::new(false),
             vo_active: AtomicBool::new(false),
+            vo_redundancy: AtomicBool::new(false),
             route_check: Mutex::new(None),
             silence_blocks: AtomicU64::new(0),
             read_gaps: AtomicU64::new(0),
@@ -301,27 +313,89 @@ impl AudioSource {
             .is_some_and(|end| Instant::now() < end)
     }
 
+    /// True when both `VO` audio (`MAGIC_AUVO`) and `PIA2` piggyback redundancy
+    /// (`MAGIC_ARED`) are negotiated for this session.
+    pub fn redundancy_enabled(&self) -> bool {
+        self.0.vo_active.load(Ordering::Acquire) && self.0.vo_redundancy.load(Ordering::Acquire)
+    }
+
     /// Submit a framed packet, stamped when the first samples were ready
     /// locally. Never wait for the network. A false result means discard.
     pub fn submit(&self, packet: Vec<u8>, captured: Instant) -> bool {
+        self.submit_queued(packet, captured, None)
+    }
+
+    /// Submit a `PIA2` packet carrying a redundant previous block captured at
+    /// `redundant_captured`, alongside a `PIA1` primary-only fallback so drain
+    /// can strip expired redundancy (`>= MAX_AGE`) without dropping a fresh primary.
+    pub fn submit_with_redundancy(
+        &self,
+        packet: Vec<u8>,
+        captured: Instant,
+        fallback_pia1: Vec<u8>,
+        redundant_captured: Instant,
+    ) -> bool {
+        self.submit_queued(packet, captured, Some((redundant_captured, fallback_pia1)))
+    }
+
+    fn submit_queued(
+        &self,
+        packet: Vec<u8>,
+        captured: Instant,
+        fallback: Option<(Instant, Vec<u8>)>,
+    ) -> bool {
         let mut s = self.0.state.lock().unwrap();
         let now = Instant::now();
-        if s.until.is_none_or(|end| now >= end)
-            || captured > now
-            || self.0.track.parse(&packet).is_none()
-        {
+        let Some((primary_idx, primary_payload)) = self.0.track.parse(&packet) else {
             s.stats.rejected += 1;
             return false;
+        };
+        if s.until.is_none_or(|end| now >= end) || captured > now {
+            s.stats.rejected += 1;
+            return false;
+        }
+        let is_pia2 = packet.starts_with(b"PIA2");
+        if is_pia2 && fallback.is_none() {
+            s.stats.rejected += 1;
+            return false;
+        }
+        if let Some((red_at, ref fb)) = fallback {
+            let valid_fb = red_at <= captured
+                && fb.starts_with(b"PIA1")
+                && self.0.track.parse(fb).is_some_and(|(fb_idx, fb_payload)| {
+                    fb_idx == primary_idx && fb_payload == primary_payload
+                });
+            if !valid_fb {
+                s.stats.rejected += 1;
+                return false;
+            }
         }
         if now.duration_since(captured) >= MAX_AGE {
             s.stats.expired += 1;
             return false;
         }
+        let queued = match fallback {
+            Some((red_at, fb)) if now.duration_since(red_at) >= MAX_AGE => QueuedPacket {
+                captured,
+                bytes: fb.into(),
+                fallback: None,
+            },
+            Some((red_at, fb)) => QueuedPacket {
+                captured,
+                bytes: packet.into(),
+                fallback: Some((red_at, fb.into())),
+            },
+            None => QueuedPacket {
+                captured,
+                bytes: packet.into(),
+                fallback: None,
+            },
+        };
         if s.queue.len() == CAPACITY {
             s.queue.pop_front();
             s.stats.overflow += 1;
         }
-        s.queue.push_back((captured, packet.into()));
+        s.queue.push_back(queued);
         self.0.wake();
         true
     }
@@ -460,7 +534,12 @@ fn drain_shared(shared: &Shared, session: &impl TransportSession, other_direct: 
     {
         let _ = session.send_raw_datagram(Bytes::copy_from_slice(&msg));
     }
-    while let Some((at, bytes)) = s.queue.pop_front() {
+    while let Some(QueuedPacket {
+        captured: at,
+        bytes,
+        fallback,
+    }) = s.queue.pop_front()
+    {
         let now = Instant::now();
         if s.revoked
             || s.until.is_none_or(|end| now >= end)
@@ -490,10 +569,14 @@ fn drain_shared(shared: &Shared, session: &impl TransportSession, other_direct: 
             s.stats.expired += 1;
             continue;
         }
-        let len = bytes.len();
+        let send_bytes = match fallback {
+            Some((red_at, fb)) if now.saturating_duration_since(red_at) >= MAX_AGE => fb,
+            _ => bytes,
+        };
+        let len = send_bytes.len();
         if session.max_datagram_size().is_some_and(|mtu| len <= mtu)
             && session.datagram_send_buffer_space() >= len
-            && session.send_raw_datagram(bytes).is_ok()
+            && session.send_raw_datagram(send_bytes).is_ok()
         {
             s.stats.sent += 1;
             s.stats.bytes += len as u64;
@@ -541,7 +624,7 @@ impl AudioTelemetryHandle {
 
 pub struct AudioPlayback {
     track: Track,
-    sink: Arc<dyn AudioSink>,
+    pub(crate) sink: Arc<dyn AudioSink>,
     // Estimate media progress on the viewer clock. Delayed packets must
     // not buy another full lease just by arriving before the timeout.
     last: Option<Instant>,
@@ -747,7 +830,22 @@ impl AudioPlayback {
             || Track::is_audio(bytes)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn receive(&mut self, bytes: &[u8], now: Instant) -> bool {
+        self.receive_on_lane(bytes, now, true)
+    }
+
+    /// Receive an audio datagram on either the dedicated `VO` lane
+    /// (`allow_redundancy = true`) or the legacy `VI` media lane
+    /// (`allow_redundancy = false`). `PIA2` redundancy is accepted only on `VO`;
+    /// a `PIA2` datagram arriving on `VI` is consumed without entering playback
+    /// or advancing lease progress.
+    pub(crate) fn receive_on_lane(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+        allow_redundancy: bool,
+    ) -> bool {
         if bytes == message(self.track, true) {
             self.stop();
             return true;
@@ -767,6 +865,9 @@ impl AudioPlayback {
             return false;
         }
         if !self.request_issued {
+            return true;
+        }
+        if !allow_redundancy && bytes.starts_with(b"PIA2") {
             return true;
         }
         if self
@@ -1052,7 +1153,7 @@ mod tests {
         tx.set_max_datagram_size(21);
         grant.drain(&tx);
         assert!(source.submit(packet(overflow_id + 3), Instant::now()));
-        source.0.state.lock().unwrap().queue[0].0 = Instant::now() - MAX_AGE;
+        source.0.state.lock().unwrap().queue[0].captured = Instant::now() - MAX_AGE;
         grant.drain(&tx);
         let stats = source.stats();
         assert_eq!(
@@ -1631,5 +1732,354 @@ mod tests {
         assert!(source.revoked());
         assert_eq!(source.stats().sent, 0);
         assert!(!renew(&message(TRACK, false)));
+    }
+
+    #[tokio::test]
+    async fn ared_negotiates_pia2_recovers_50_percent_drop_and_fails_closed_on_relay() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 311);
+        let (host_vi, _viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 312);
+        let (source, grant) = AudioSource::grant(TRACK);
+        let drainer = grant.drainer();
+        let both_direct: RouteCheck = {
+            let vo = host_vo.clone();
+            let vi = host_vi.clone();
+            Arc::new(move || {
+                !vo.is_closed()
+                    && !vi.is_closed()
+                    && !vo.network_path().is_relayed()
+                    && !vi.network_path().is_relayed()
+            })
+        };
+        let vo_renew = grant.reader_paired(Arc::clone(&both_direct));
+        let h_vo = host_vo.clone();
+        let h_vi = host_vi.clone();
+        let drain_task = tokio::spawn(async move {
+            loop {
+                drainer.ready().await;
+                drainer.drain_paired(&h_vo, &h_vi);
+            }
+        });
+
+        // Neither flag set -> redundancy off.
+        assert!(!source.redundancy_enabled());
+
+        // Negotiate AUVO + ARED on VO (mirroring host ctrl_task).
+        viewer_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO))
+            .unwrap();
+        viewer_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED))
+            .unwrap();
+        let cap1 = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cap1.as_ref(), crate::MAGIC_AUVO);
+        let host_drainer = grant.drainer();
+        host_drainer.mark_vo_active();
+        host_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO))
+            .unwrap();
+        // AUVO alone does not enable redundancy.
+        assert!(!source.redundancy_enabled());
+
+        let cap2 = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cap2.as_ref(), crate::MAGIC_ARED);
+        host_drainer.mark_vo_redundancy();
+        host_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED))
+            .unwrap();
+        assert!(source.redundancy_enabled());
+
+        // Drain the two echoed capability datagrams on viewer_vo.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            crate::MAGIC_AUVO
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            crate::MAGIC_ARED
+        );
+
+        // Renew on VO and send 40 PIA2 packets over VO with 50% alternating drop.
+        let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        struct CapturingSink(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl AudioSink for CapturingSink {
+            fn packet(&self, bytes: &[u8]) {
+                self.0.lock().unwrap().push(bytes.to_vec());
+            }
+            fn mute(&self, _: bool) {}
+            fn stop(&self) {}
+        }
+        let mut viewer = AudioPlayback::new(TRACK, Arc::new(CapturingSink(Arc::clone(&received))));
+        let t0 = Instant::now();
+        viewer.tick_paired(&viewer_vo, &host_vi, t0);
+        let req = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(vo_renew(&req));
+
+        let payload = |id: u64| vec![id as u8, 0x5A];
+        for id in 0..40u64 {
+            let p = payload(id);
+            let now = Instant::now();
+            if id == 0 {
+                let wire = TRACK.packet(id, &p).unwrap();
+                assert!(source.submit(wire, now));
+            } else {
+                let prev = payload(id - 1);
+                let wire = TRACK
+                    .packet_with_redundancy(id, &p, &[(id - 1, &prev)])
+                    .unwrap();
+                let fb = TRACK.packet(id, &p).unwrap();
+                assert!(source.submit_with_redundancy(
+                    wire,
+                    now,
+                    fb,
+                    now - Duration::from_millis(5)
+                ));
+            }
+            let dgram = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            // Drop every odd packet (50% alternating loss).
+            if id % 2 == 0 {
+                assert!(viewer.receive(&dgram, t0 + Duration::from_millis(id * 5)));
+            }
+        }
+        assert_eq!(viewer.status.get(), SoundState::Receiving);
+        // AudioPlayback::highest_index tracks primary_index strictly (38, last even id).
+        assert_eq!(viewer.highest_index, 38);
+
+        // Feed received datagrams through Playout and verify 100% recovery.
+        let mut playout = plugged_in_media::audio::Playout::new(TRACK, 3).unwrap();
+        let mut recovered = Vec::new();
+        for (k, bytes) in received.lock().unwrap().iter().enumerate() {
+            assert!(playout.push((k as u64) * 10_000, bytes));
+            while let plugged_in_media::audio::Tick::Data(idx, data) =
+                playout.pull_for_device(2 * plugged_in_media::audio::FRAMES)
+            {
+                assert_eq!(data, payload(idx));
+                recovered.push(idx);
+            }
+        }
+        while playout.has_pending() {
+            if let plugged_in_media::audio::Tick::Data(idx, data) = playout.pull_for_device(0) {
+                assert_eq!(data, payload(idx));
+                recovered.push(idx);
+            }
+        }
+        assert_eq!(recovered, (0..=38u64).collect::<Vec<_>>());
+        assert_eq!(playout.counts().missing, 0);
+        assert_eq!(playout.counts().late, 0);
+        assert_eq!(playout.counts().duplicate, 0);
+
+        // Fail-closed relay revocation still holds with ARED active.
+        host_vi.set_network_path(NetworkPath::TailscalePeerRelay);
+        assert!(source.submit(packet(40), Instant::now()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(source.revoked());
+        assert!(!vo_renew(&message(TRACK, false)));
+        viewer.tick_paired(&viewer_vo, &host_vi, t0 + Duration::from_millis(220));
+        assert_eq!(viewer.status.get(), SoundState::Unavailable);
+
+        drain_task.abort();
+    }
+
+    #[test]
+    fn pia2_rejected_on_vi_lane_without_advancing_lease_while_pia1_allowed() {
+        let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        struct CapturingSink(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl AudioSink for CapturingSink {
+            fn packet(&self, bytes: &[u8]) {
+                self.0.lock().unwrap().push(bytes.to_vec());
+            }
+            fn mute(&self, _: bool) {}
+            fn stop(&self) {}
+        }
+        let mut viewer = AudioPlayback::new(TRACK, Arc::new(CapturingSink(Arc::clone(&received))));
+        viewer.mark_request_issued_for_test();
+        let t0 = Instant::now();
+
+        let pia2 = TRACK
+            .packet_with_redundancy(5, &[0xAA, 0xBB], &[(4, &[0x11, 0x22])])
+            .unwrap();
+        assert!(pia2.starts_with(b"PIA2"));
+
+        // On VI (`allow_redundancy = false`), PIA2 is consumed (does not leak to
+        // video reassembly) but must NOT reach playback or advance lease state.
+        assert!(viewer.receive_on_lane(&pia2, t0, false));
+        assert!(received.lock().unwrap().is_empty());
+        assert_eq!(viewer.highest_index, 0);
+        assert!(viewer.last.is_none());
+        assert_eq!(viewer.status.get(), SoundState::Waiting);
+
+        // Legacy PIA1 on VI still works normally.
+        let pia1 = TRACK.packet(1, &[0xCC, 0xDD]).unwrap();
+        assert!(viewer.receive_on_lane(&pia1, t0 + Duration::from_millis(5), false));
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_eq!(viewer.highest_index, 1);
+        assert_eq!(viewer.status.get(), SoundState::Receiving);
+
+        // PIA2 on VO (`allow_redundancy = true`) is accepted and advances to primary_index 5.
+        assert!(viewer.receive_on_lane(&pia2, t0 + Duration::from_millis(10), true));
+        assert_eq!(received.lock().unwrap().len(), 2);
+        assert_eq!(viewer.highest_index, 5);
+    }
+
+    #[tokio::test]
+    async fn expired_redundancy_stripped_to_pia1_on_drain_when_primary_fresh() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 301);
+        let (source, grant) = AudioSource::grant(TRACK);
+        let renew = grant.reader_paired(Arc::new(|| true));
+        assert!(renew(&message(TRACK, false)));
+
+        let now = Instant::now();
+        let primary_captured = now - Duration::from_millis(20); // fresh (< 35 ms)
+        let redundant_captured = now - Duration::from_millis(30); // fresh at submit, expires after 8 ms sleep
+
+        let pia2 = TRACK
+            .packet_with_redundancy(10, &[0xDE, 0xAD], &[(9, &[0xBE, 0xEF])])
+            .unwrap();
+        let pia1 = TRACK.packet(10, &[0xDE, 0xAD]).unwrap();
+        assert!(pia2.starts_with(b"PIA2"));
+        assert!(pia1.starts_with(b"PIA1"));
+
+        assert!(source.submit_with_redundancy(
+            pia2.clone(),
+            primary_captured,
+            pia1.clone(),
+            redundant_captured
+        ));
+
+        // Wait 8 ms so redundant_captured is >= 38 ms (> MAX_AGE 35 ms) while
+        // primary_captured is ~28 ms (< MAX_AGE 35 ms).
+        tokio::time::sleep(Duration::from_millis(8)).await;
+        grant.drain(&host_vo);
+
+        let sent = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sent.as_ref(),
+            pia1.as_slice(),
+            "drain must strip expired redundancy and transmit the fresh PIA1 primary"
+        );
+        assert_eq!(source.stats().sent, 1);
+        assert_eq!(source.stats().expired, 0);
+
+        // Also verify already-expired redundancy is stripped immediately at submit time.
+        let now2 = Instant::now();
+        assert!(source.submit_with_redundancy(
+            pia2,
+            now2 - Duration::from_millis(5),
+            pia1.clone(),
+            now2 - Duration::from_millis(40)
+        ));
+        grant.drain(&host_vo);
+        let sent2 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent2.as_ref(), pia1.as_slice());
+
+        // Public `submit()` must reject PIA2 without validated fallback metadata.
+        let now3 = Instant::now();
+        let pia2_plain = TRACK
+            .packet_with_redundancy(11, &[0x11, 0x22], &[(10, &[0xDE, 0xAD])])
+            .unwrap();
+        let rejected_before = source.stats().rejected;
+        assert!(!source.submit(pia2_plain.clone(), now3));
+        assert_eq!(source.stats().rejected, rejected_before + 1);
+        // Mismatched fallback primary index must also be rejected.
+        let wrong_fb = TRACK.packet(12, &[0x11, 0x22]).unwrap();
+        assert!(!source.submit_with_redundancy(
+            pia2_plain,
+            now3,
+            wrong_fb,
+            now3 - Duration::from_millis(5)
+        ));
+        assert_eq!(source.stats().rejected, rejected_before + 2);
+    }
+
+    #[tokio::test]
+    async fn dropped_initial_ared_keeps_retrying_after_auvo_ack_until_host_echoes_ared() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 302);
+        let (source, grant) = AudioSource::grant(TRACK);
+        let drainer = grant.drainer();
+
+        // Host unsolicited connect advertisement sends ONLY AUVO (never ARED).
+        host_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO))
+            .unwrap();
+        // Viewer sends initial AUVO + ARED; simulate initial ARED lost in transit.
+        viewer_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO))
+            .unwrap();
+        let cap = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cap.as_ref(), crate::MAGIC_AUVO);
+        drainer.mark_vo_active();
+        host_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO))
+            .unwrap();
+
+        // Viewer receives both AUVO messages (unsolicited + echo).
+        let mut host_supports_audio_vo = false;
+        let mut host_supports_audio_red = false;
+        for _ in 0..2 {
+            let msg = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            if msg.as_ref() == crate::MAGIC_AUVO {
+                host_supports_audio_vo = true;
+            } else if msg.as_ref() == crate::MAGIC_ARED {
+                host_supports_audio_red = true;
+            }
+        }
+        assert!(host_supports_audio_vo);
+        assert!(
+            !host_supports_audio_red,
+            "unsolicited host connect advertisement must not falsely acknowledge ARED"
+        );
+        assert!(!source.redundancy_enabled());
+
+        // Viewer's independent retry tick sees !host_supports_audio_red and retransmits ARED.
+        viewer_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED))
+            .unwrap();
+        let retry = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.as_ref(), crate::MAGIC_ARED);
+        drainer.mark_vo_redundancy();
+        host_vo
+            .send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED))
+            .unwrap();
+
+        let ack = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.as_ref(), crate::MAGIC_ARED);
+        assert!(source.redundancy_enabled());
     }
 }

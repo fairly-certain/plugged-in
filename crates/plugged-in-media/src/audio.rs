@@ -11,8 +11,11 @@ pub const FRAMES: usize = 240;
 pub const PERIOD_US: u64 = 5_000;
 pub const SAMPLES: usize = 2 * FRAMES;
 const HEADER: usize = 21;
+const RED_HEADER: usize = 24;
 pub const MAX_DATAGRAM: usize = HEADER + SAMPLES * 2;
 const MAGIC: &[u8; 4] = b"PIA1";
+const MAGIC_RED: &[u8; 4] = b"PIA2";
+const MAX_RED_BLOCKS: usize = 2;
 const LIMIT: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,13 +56,68 @@ impl Track {
         Some(bytes)
     }
 
-    pub fn is_audio(bytes: &[u8]) -> bool {
-        bytes.starts_with(MAGIC)
+    /// Encode an Opus `PIA2` datagram piggybacking up to 2 immediately preceding
+    /// redundant blocks (`primary_index - 1`, `primary_index - 2`). Falls back to
+    /// standard `PIA1` when codec is non-Opus, `redundant` is empty, indices are
+    /// non-contiguous, or the combined wire length would exceed [`MAX_DATAGRAM`].
+    pub fn packet_with_redundancy(
+        self,
+        primary_index: u64,
+        primary_data: &[u8],
+        redundant: &[(u64, &[u8])],
+    ) -> Option<Vec<u8>> {
+        if !self.valid(primary_index, primary_data.len()) {
+            return None;
+        }
+        if self.codec != Codec::Opus || redundant.is_empty() || primary_index == 0 {
+            return self.packet(primary_index, primary_data);
+        }
+        let mut accepted: Vec<(u64, &[u8])> = Vec::with_capacity(MAX_RED_BLOCKS);
+        let mut red_bytes = 0usize;
+        for (k, &(ridx, rdata)) in redundant.iter().take(MAX_RED_BLOCKS).enumerate() {
+            let expected = primary_index.checked_sub((k + 1) as u64);
+            if Some(ridx) != expected || !self.valid(ridx, rdata.len()) {
+                break;
+            }
+            let next_count = accepted.len() + 1;
+            let next_red_bytes = red_bytes.checked_add(rdata.len())?;
+            let total = RED_HEADER + 2 * next_count + primary_data.len() + next_red_bytes;
+            if total > MAX_DATAGRAM {
+                break;
+            }
+            accepted.push((ridx, rdata));
+            red_bytes = next_red_bytes;
+        }
+        if accepted.is_empty() {
+            return self.packet(primary_index, primary_data);
+        }
+        let total = RED_HEADER + 2 * accepted.len() + primary_data.len() + red_bytes;
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(MAGIC_RED);
+        bytes.push(1);
+        bytes.extend_from_slice(&self.generation.get().to_le_bytes());
+        bytes.extend_from_slice(&primary_index.to_le_bytes());
+        bytes.push(accepted.len() as u8);
+        bytes.extend_from_slice(&(primary_data.len() as u16).to_le_bytes());
+        for &(_, rdata) in &accepted {
+            bytes.extend_from_slice(&(rdata.len() as u16).to_le_bytes());
+        }
+        bytes.extend_from_slice(primary_data);
+        for &(_, rdata) in &accepted {
+            bytes.extend_from_slice(rdata);
+        }
+        debug_assert!(bytes.len() <= MAX_DATAGRAM);
+        Some(bytes)
     }
 
-    /// Validate framing before copying. The decoder must separately check
-    /// that an Opus payload actually yields exactly FRAMES stereo frames.
-    pub fn parse(self, bytes: &[u8]) -> Option<(u64, &[u8])> {
+    pub fn is_audio(bytes: &[u8]) -> bool {
+        bytes.starts_with(MAGIC) || bytes.starts_with(MAGIC_RED)
+    }
+
+    fn parse_pia1(self, bytes: &[u8]) -> Option<(u64, &[u8])> {
+        if !bytes.starts_with(MAGIC) {
+            return None;
+        }
         let data = bytes.get(HEADER..)?;
         let codec = match bytes[4] {
             0 => Codec::PcmS16Le,
@@ -68,11 +126,117 @@ impl Track {
         };
         let generation = u64::from_le_bytes(bytes[5..13].try_into().ok()?);
         let index = u64::from_le_bytes(bytes[13..HEADER].try_into().ok()?);
-        (Self::is_audio(bytes)
-            && generation == self.generation.get()
+        (generation == self.generation.get()
             && codec == self.codec
             && self.valid(index, data.len()))
         .then_some((index, data))
+    }
+
+    /// Validate a `PIA1` or `PIA2` datagram and return `(primary_index, primary_data, redundant)`.
+    /// Rejects non-Opus `PIA2`, invalid lengths, out-of-range `red_count`, underflowing indices,
+    /// oversize datagrams (> [`MAX_DATAGRAM`]), and any trailing garbage bytes.
+    #[allow(clippy::type_complexity)]
+    pub fn parse_with_redundancy(self, bytes: &[u8]) -> Option<(u64, &[u8], Vec<(u64, &[u8])>)> {
+        if bytes.starts_with(MAGIC) {
+            let (idx, data) = self.parse_pia1(bytes)?;
+            return Some((idx, data, Vec::new()));
+        }
+        if !bytes.starts_with(MAGIC_RED) || bytes.len() > MAX_DATAGRAM || bytes.len() < RED_HEADER {
+            return None;
+        }
+        if bytes[4] != 1 || self.codec != Codec::Opus {
+            return None;
+        }
+        let generation = u64::from_le_bytes(bytes[5..13].try_into().ok()?);
+        if generation != self.generation.get() {
+            return None;
+        }
+        let primary_index = u64::from_le_bytes(bytes[13..21].try_into().ok()?);
+        let red_count = usize::from(bytes[21]);
+        if !(1..=MAX_RED_BLOCKS).contains(&red_count) {
+            return None;
+        }
+        let primary_len = usize::from(u16::from_le_bytes(bytes[22..24].try_into().ok()?));
+        if !self.valid(primary_index, primary_len) {
+            return None;
+        }
+        let len_table_end = RED_HEADER + 2 * red_count;
+        if bytes.len() < len_table_end {
+            return None;
+        }
+        let mut cursor = len_table_end.checked_add(primary_len)?;
+        let mut red_meta = [(0u64, 0usize); MAX_RED_BLOCKS];
+        for (k, slot) in red_meta.iter_mut().take(red_count).enumerate() {
+            let off = RED_HEADER + 2 * k;
+            let rlen = usize::from(u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?));
+            let ridx = primary_index.checked_sub((k + 1) as u64)?;
+            if !self.valid(ridx, rlen) {
+                return None;
+            }
+            cursor = cursor.checked_add(rlen)?;
+            *slot = (ridx, rlen);
+        }
+        if cursor != bytes.len() {
+            return None;
+        }
+        let primary_end = len_table_end + primary_len;
+        let primary_data = &bytes[len_table_end..primary_end];
+        let mut offset = primary_end;
+        let mut redundant = Vec::with_capacity(red_count);
+        for &(ridx, rlen) in red_meta.iter().take(red_count) {
+            redundant.push((ridx, &bytes[offset..offset + rlen]));
+            offset += rlen;
+        }
+        Some((primary_index, primary_data, redundant))
+    }
+
+    /// Validate framing before copying. The decoder must separately check
+    /// that an Opus payload actually yields exactly FRAMES stereo frames.
+    /// Accepts both `PIA1` and `PIA2`, returning the primary block.
+    pub fn parse(self, bytes: &[u8]) -> Option<(u64, &[u8])> {
+        if bytes.starts_with(MAGIC) {
+            return self.parse_pia1(bytes);
+        }
+        if !bytes.starts_with(MAGIC_RED) || bytes.len() > MAX_DATAGRAM || bytes.len() < RED_HEADER {
+            return None;
+        }
+        if bytes[4] != 1 || self.codec != Codec::Opus {
+            return None;
+        }
+        let generation = u64::from_le_bytes(bytes[5..13].try_into().ok()?);
+        if generation != self.generation.get() {
+            return None;
+        }
+        let primary_index = u64::from_le_bytes(bytes[13..21].try_into().ok()?);
+        let red_count = usize::from(bytes[21]);
+        if !(1..=MAX_RED_BLOCKS).contains(&red_count) {
+            return None;
+        }
+        let primary_len = usize::from(u16::from_le_bytes(bytes[22..24].try_into().ok()?));
+        if !self.valid(primary_index, primary_len) {
+            return None;
+        }
+        let len_table_end = RED_HEADER + 2 * red_count;
+        if bytes.len() < len_table_end {
+            return None;
+        }
+        let mut cursor = len_table_end.checked_add(primary_len)?;
+        for k in 0..red_count {
+            let off = RED_HEADER + 2 * k;
+            let rlen = usize::from(u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?));
+            let ridx = primary_index.checked_sub((k + 1) as u64)?;
+            if !self.valid(ridx, rlen) {
+                return None;
+            }
+            cursor = cursor.checked_add(rlen)?;
+        }
+        if cursor != bytes.len() {
+            return None;
+        }
+        Some((
+            primary_index,
+            &bytes[len_table_end..len_table_end + primary_len],
+        ))
     }
 }
 
@@ -303,10 +467,20 @@ impl Playout {
         if self.closed {
             return false;
         }
-        let Some((index, data)) = self.track.parse(bytes) else {
+        let Some((index, data, redundant)) = self.track.parse_with_redundancy(bytes) else {
             self.counts.invalid += 1;
             return false;
         };
+        let mut inserted = self.push_primary(now, index, data);
+        for (ridx, rdata) in redundant {
+            if self.push_redundant(ridx, rdata) {
+                inserted = true;
+            }
+        }
+        inserted
+    }
+
+    fn push_primary(&mut self, now: u64, index: u64, data: &[u8]) -> bool {
         if index < self.next {
             self.counts.late += 1;
             return false;
@@ -330,6 +504,25 @@ impl Playout {
         if let Some(recovery) = &mut self.recovery {
             recovery.first_us.get_or_insert(now);
         }
+        self.counts.peak = self.counts.peak.max(self.queue.len());
+        true
+    }
+
+    /// Silently insert a piggybacked redundant block if its slot is still
+    /// missing and inside the reorder window. Never increments `counts.late`
+    /// or `counts.duplicate` when the slot is already played or queued.
+    pub fn push_redundant(&mut self, index: u64, data: &[u8]) -> bool {
+        if self.closed || self.due.is_none() || !self.track.valid(index, data.len()) {
+            return false;
+        }
+        if index < self.next || index.saturating_sub(self.next) >= LIMIT as u64 {
+            return false;
+        }
+        let pos = self.queue.partition_point(|(seq, _)| *seq < index);
+        if self.queue.get(pos).is_some_and(|(seq, _)| *seq == index) {
+            return false;
+        }
+        self.queue.insert(pos, (index, data.to_vec()));
         self.counts.peak = self.counts.peak.max(self.queue.len());
         true
     }
@@ -721,5 +914,166 @@ mod tests {
         assert!(pcm.packet(0, &[0; 959]).is_none());
         assert_eq!(pcm.packet(0, &[0; 960]).unwrap().len(), MAX_DATAGRAM);
         assert!(TRACK.packet(u64::MAX, &[1]).is_none());
+    }
+
+    #[test]
+    fn pia2_roundtrip_malformed_rejection_and_oversize_fallback() {
+        let p0 = vec![0xA0u8; 40];
+        let p1 = vec![0xB1u8; 50];
+        let p2 = vec![0xC2u8; 60];
+
+        // 1-block N-1 redundancy round-trip.
+        let wire1 = TRACK.packet_with_redundancy(2, &p2, &[(1, &p1)]).unwrap();
+        assert!(Track::is_audio(&wire1));
+        assert!(wire1.starts_with(MAGIC_RED));
+        assert!(wire1.len() <= MAX_DATAGRAM);
+        assert_eq!(TRACK.parse(&wire1), Some((2, p2.as_slice())));
+        assert_eq!(
+            TRACK.parse_with_redundancy(&wire1),
+            Some((2, p2.as_slice(), vec![(1, p1.as_slice())]))
+        );
+
+        // 2-block N-1 / N-2 redundancy round-trip.
+        let wire2 = TRACK
+            .packet_with_redundancy(2, &p2, &[(1, &p1), (0, &p0)])
+            .unwrap();
+        assert!(wire2.starts_with(MAGIC_RED));
+        assert!(wire2.len() <= MAX_DATAGRAM);
+        assert_eq!(
+            TRACK.parse_with_redundancy(&wire2),
+            Some((
+                2,
+                p2.as_slice(),
+                vec![(1, p1.as_slice()), (0, p0.as_slice())]
+            ))
+        );
+
+        // Reject truncated, trailing garbage, wrong codec, wrong generation,
+        // bad red_count, and index underflow.
+        for n in 0..wire1.len() {
+            assert_eq!(TRACK.parse_with_redundancy(&wire1[..n]), None);
+            assert_eq!(TRACK.parse(&wire1[..n]), None);
+        }
+        let mut garbage = wire1.clone();
+        garbage.push(0);
+        assert_eq!(TRACK.parse_with_redundancy(&garbage), None);
+        assert_eq!(TRACK.parse(&garbage), None);
+
+        let mut bad_codec = wire1.clone();
+        bad_codec[4] = 0;
+        assert_eq!(TRACK.parse_with_redundancy(&bad_codec), None);
+        assert_eq!(TRACK.parse(&bad_codec), None);
+
+        let mut bad_gen = wire1.clone();
+        bad_gen[5] ^= 1;
+        assert_eq!(TRACK.parse_with_redundancy(&bad_gen), None);
+
+        let mut bad_count = wire1.clone();
+        bad_count[21] = 0;
+        assert_eq!(TRACK.parse_with_redundancy(&bad_count), None);
+        bad_count[21] = 3;
+        assert_eq!(TRACK.parse_with_redundancy(&bad_count), None);
+
+        let mut underflow = wire1.clone();
+        underflow[13..21].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(TRACK.parse_with_redundancy(&underflow), None);
+        assert_eq!(TRACK.parse(&underflow), None);
+
+        // Non-Opus falls back to PIA1.
+        let pcm = Track {
+            codec: Codec::PcmS16Le,
+            ..TRACK
+        };
+        let pcm_buf = [0x55u8; SAMPLES * 2];
+        let pcm_wire = pcm
+            .packet_with_redundancy(1, &pcm_buf, &[(0, &pcm_buf)])
+            .unwrap();
+        assert!(pcm_wire.starts_with(MAGIC));
+        assert_eq!(pcm_wire.len(), MAX_DATAGRAM);
+
+        // Oversize 2nd redundant block drops trailing block, keeping 1st.
+        let big = vec![0x11u8; 400];
+        let r1 = vec![0x22u8; 400];
+        let r2 = vec![0x33u8; 400];
+        let trimmed = TRACK
+            .packet_with_redundancy(2, &big, &[(1, &r1), (0, &r2)])
+            .unwrap();
+        assert!(trimmed.starts_with(MAGIC_RED));
+        assert!(trimmed.len() <= MAX_DATAGRAM);
+        assert_eq!(
+            TRACK.parse_with_redundancy(&trimmed),
+            Some((2, big.as_slice(), vec![(1, r1.as_slice())]))
+        );
+
+        // Oversize primary + 1st redundant block falls back cleanly to PIA1.
+        let huge = vec![0x77u8; 600];
+        let fallback = TRACK.packet_with_redundancy(2, &huge, &[(1, &r1)]).unwrap();
+        assert!(fallback.starts_with(MAGIC));
+        assert_eq!(fallback.len(), HEADER + huge.len());
+        assert_eq!(TRACK.parse(&fallback), Some((2, huge.as_slice())));
+    }
+
+    #[test]
+    fn pia2_recovers_100_percent_under_50_percent_alternating_drop() {
+        let mut q = Playout::new(TRACK, 3).unwrap();
+        let total = 200u64;
+        let payload = |id: u64| vec![id as u8, (id >> 8) as u8];
+        let mut delivered = Vec::new();
+
+        // Only even packets arrive (0, 2, 4, ...); every odd packet is dropped.
+        for id in (0..total).step_by(2) {
+            let now = id * PERIOD_US;
+            let primary = payload(id);
+            let wire = if id == 0 {
+                TRACK.packet(id, &primary).unwrap()
+            } else {
+                let prev = payload(id - 1);
+                TRACK
+                    .packet_with_redundancy(id, &primary, &[(id - 1, &prev)])
+                    .unwrap()
+            };
+            assert!(q.push(now, &wire));
+            while let Tick::Data(got, data) = q.pull_for_device(2 * FRAMES) {
+                assert_eq!(data, payload(got));
+                delivered.push(got);
+            }
+        }
+        // Drain remaining queued blocks once sender stops.
+        while q.has_pending() {
+            match q.pull_for_device(0) {
+                Tick::Data(got, data) => {
+                    assert_eq!(data, payload(got));
+                    delivered.push(got);
+                }
+                Tick::Gap(id) => panic!("unexpected missing block {id}"),
+                Tick::Wait => break,
+            }
+        }
+
+        let expected: Vec<u64> = (0..total - 1).collect();
+        assert_eq!(delivered, expected);
+        assert_eq!(q.counts().missing, 0);
+        assert_eq!(q.counts().late, 0);
+        assert_eq!(q.counts().duplicate, 0);
+        assert_eq!(q.counts().invalid, 0);
+
+        // No-loss stream carrying PIA2 must not count redundant copies as late/duplicate.
+        let mut clean = Playout::new(TRACK, 3).unwrap();
+        for id in 0..40u64 {
+            let primary = payload(id);
+            let wire = if id == 0 {
+                TRACK.packet(id, &primary).unwrap()
+            } else {
+                let prev = payload(id - 1);
+                TRACK
+                    .packet_with_redundancy(id, &primary, &[(id - 1, &prev)])
+                    .unwrap()
+            };
+            assert!(clean.push(id * PERIOD_US, &wire));
+            while let Tick::Data(_, _) = clean.pull_for_device(0) {}
+        }
+        assert_eq!(clean.counts().missing, 0);
+        assert_eq!(clean.counts().late, 0);
+        assert_eq!(clean.counts().duplicate, 0);
     }
 }

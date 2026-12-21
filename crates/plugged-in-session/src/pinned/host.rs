@@ -2354,6 +2354,8 @@ async fn run_streamer(
         let peer_supports_audio_vo = Arc::new(AtomicBool::new(false));
         // Advertise `AUVO` on `VO` when direct native legs support optional audio so modern
         // viewers switch `PAQ1` renewals and audio playback onto `VO` (`AC_VO` / DSCP EF).
+        // `ARED` is only echoed in `ctrl_task` in direct reply to a viewer `ARED` request so
+        // a dropped initial viewer `ARED` still triggers viewer retries until acknowledged.
         if audio.is_some() {
             let _ = control_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
         }
@@ -2622,6 +2624,16 @@ async fn run_streamer(
                         }
                         let _ =
                             ctrl_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+                    }
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_ARED {
+                    if ctrl_has_audio {
+                        if let Some(d) = &ctrl_vo_drainer {
+                            d.mark_vo_redundancy();
+                        }
+                        let _ =
+                            ctrl_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
                     }
                     continue;
                 }

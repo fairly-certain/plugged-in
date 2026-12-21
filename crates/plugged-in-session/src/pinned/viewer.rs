@@ -3697,6 +3697,7 @@ async fn run_pinned_viewer(
     // ignore unknown 4-byte datagrams.
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+    let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
 
     let describe = |carrier, path, label_addr: SocketAddr| match (carrier, path) {
         (plugged_in_protocol::CarrierTier::IrohRelay { .. }, _) => (
@@ -3817,6 +3818,7 @@ async fn run_pinned_viewer(
         unavailable.finish(crate::audio::SoundState::Unavailable);
     }
     let mut host_supports_audio_vo = false;
+    let mut host_supports_audio_red = false;
     let mut auvo_audio_on_vo = false;
     let mut auvo_retry_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(50),
@@ -3824,6 +3826,7 @@ async fn run_pinned_viewer(
     );
     auvo_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut auvo_retries: u8 = 0;
+    let mut ared_retries: u8 = 0;
     let mut renew = crate::audio::AudioPlayback::timer();
 
     let recovery = cfg.recovery.as_ref().filter(|c| c.enabled);
@@ -4020,8 +4023,10 @@ async fn run_pinned_viewer(
                 unavailable.finish(crate::audio::SoundState::Unavailable);
             }
             host_supports_audio_vo = false;
+            host_supports_audio_red = false;
             auvo_audio_on_vo = false;
             auvo_retries = 0;
+            ared_retries = 0;
             if replacement_peers.is_none() {
                 cfg.transport.close();
             }
@@ -4057,6 +4062,7 @@ async fn run_pinned_viewer(
             let _ = control.send_raw_datagram(Bytes::copy_from_slice(&crate::MAGIC_RDY0));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+            let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
             send_clkp_probe(&control);
             status.phase = RecoveryPhase::AwaitingFirstFrame;
             status.pair_generation = pair_generation;
@@ -4289,15 +4295,20 @@ async fn run_pinned_viewer(
                 let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
             }
             _ = auvo_retry_tick.tick(), if audio.is_some()
-                && !host_supports_audio_vo
-                && !auvo_audio_on_vo
-                && auvo_retries < 10
+                && ((!host_supports_audio_vo && !auvo_audio_on_vo && auvo_retries < 10)
+                    || (!host_supports_audio_red && ared_retries < 10))
                 && blackout.is_none()
                 && !control.network_path().is_relayed()
                 && !media.network_path().is_relayed() =>
             {
-                auvo_retries = auvo_retries.saturating_add(1);
-                let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+                if !host_supports_audio_vo && !auvo_audio_on_vo && auvo_retries < 10 {
+                    auvo_retries = auvo_retries.saturating_add(1);
+                    let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+                }
+                if !host_supports_audio_red && ared_retries < 10 {
+                    ared_retries = ared_retries.saturating_add(1);
+                    let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+                }
             }
             _ = ack_tick.tick() => {
                 if decode_stats.decode_error_flag.swap(false, Ordering::AcqRel) {
@@ -4482,8 +4493,10 @@ async fn run_pinned_viewer(
                             unavailable.finish(crate::audio::SoundState::Unavailable);
                         }
                         host_supports_audio_vo = false;
+                        host_supports_audio_red = false;
                         auvo_audio_on_vo = false;
                         auvo_retries = 0;
+                        ared_retries = 0;
                         replacement_peers = Some((pair.control_peer, pair.media_peer));
                         relay_clamp.observe_legs(
                             media.carrier_tier(),
@@ -4511,6 +4524,7 @@ async fn run_pinned_viewer(
                         let _ = control.send_raw_datagram(Bytes::copy_from_slice(&crate::MAGIC_RDY0));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
+                        let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
                         send_clkp_probe(&control);
                         status.phase = RecoveryPhase::Recovered;
                         status.pair_generation = pair_generation;
@@ -4583,6 +4597,10 @@ async fn run_pinned_viewer(
                     host_supports_audio_vo = true;
                     continue;
                 }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_ARED {
+                    host_supports_audio_red = true;
+                    continue;
+                }
                 if let Some(a) = &mut audio {
                     if control.network_path().is_relayed() || media.network_path().is_relayed() {
                         let consumed = a.is_audio_datagram(&dgram);
@@ -4591,9 +4609,12 @@ async fn run_pinned_viewer(
                         if consumed {
                             continue;
                         }
-                    } else if a.receive(&dgram, Instant::now()) {
+                    } else if a.receive_on_lane(&dgram, Instant::now(), true) {
                         auvo_audio_on_vo = true;
                         host_supports_audio_vo = true;
+                        if dgram.starts_with(b"PIA2") {
+                            host_supports_audio_red = true;
+                        }
                         continue;
                     }
                 }
@@ -4729,7 +4750,7 @@ async fn run_pinned_viewer(
                             if consumed {
                                 continue;
                             }
-                        } else if a.receive(&dgram, Instant::now()) {
+                        } else if a.receive_on_lane(&dgram, Instant::now(), false) {
                             continue;
                         }
                     }

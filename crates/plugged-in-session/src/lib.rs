@@ -187,6 +187,10 @@ pub const MAGIC_SFEC: [u8; 4] = *b"SFEC";
 /// over the `VO` (`InteractiveVoice` / `AC_VO`) lane instead of `VI`. Legacy peers never send
 /// `AUVO` and continue using `VI` seamlessly.
 pub const MAGIC_AUVO: [u8; 4] = *b"AUVO";
+/// 4-byte capability datagram exchanged by modern viewers and hosts on `VO` alongside
+/// `MAGIC_AUVO` to opt into `PIA2` `N-1` piggyback audio redundancy (0 ms added latency).
+/// Legacy peers ignore unknown 4-byte datagrams and continue receiving `PIA1`.
+pub const MAGIC_ARED: [u8; 4] = *b"ARED";
 /// Authorized stress directive datagram (`VO`, viewer -> host): `STRS` + JSON
 /// [`plugged_in_protocol::StressDirective`]. Applied only with the host-side
 /// `diagnostics_stress` / owner permission.

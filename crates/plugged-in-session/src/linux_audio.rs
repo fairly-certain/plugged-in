@@ -182,6 +182,49 @@ fn resolve(source: &AudioSource, sink: &str) -> Result<Option<u64>, String> {
     Ok(None)
 }
 
+struct PackedAudio {
+    packet: Vec<u8>,
+    fallback: Option<(Instant, Vec<u8>)>,
+}
+
+fn pack_audio_packet(
+    track: Track,
+    index: u64,
+    captured: Instant,
+    payload: &[u8],
+    prev_opus: &mut Option<(u64, Instant, Vec<u8>)>,
+    redundancy_enabled: bool,
+) -> Option<PackedAudio> {
+    let (framed, fallback) = if redundancy_enabled
+        && let Some((prev_idx, prev_at, prev_data)) = prev_opus.as_ref()
+        && prev_idx.checked_add(1) == Some(index)
+        && captured.saturating_duration_since(*prev_at) <= Duration::from_millis(15)
+    {
+        let packet =
+            track.packet_with_redundancy(index, payload, &[(*prev_idx, prev_data.as_slice())])?;
+        let fb = if packet.starts_with(b"PIA2") {
+            let pia1 = track.packet(index, payload)?;
+            Some((*prev_at, pia1))
+        } else {
+            None
+        };
+        (Some(packet), fb)
+    } else {
+        (track.packet(index, payload), None)
+    };
+    let packet = framed?;
+    debug_assert!(packet.len() <= plugged_in_media::audio::MAX_DATAGRAM);
+    *prev_opus = Some((index, captured, payload.to_vec()));
+    Some(PackedAudio { packet, fallback })
+}
+
+fn submit_packed(source: &AudioSource, packed: PackedAudio, captured: Instant) -> bool {
+    match packed.fallback {
+        Some((red_at, fb)) => source.submit_with_redundancy(packed.packet, captured, fb, red_at),
+        None => source.submit(packed.packet, captured),
+    }
+}
+
 fn record(
     source: &AudioSource,
     track: Track,
@@ -223,6 +266,7 @@ fn record(
     let silence_pcm = [0i16; SAMPLES];
     let mut packet = [0; SAMPLES * 2];
     let mut read_buf = [0u8; SAMPLES * 2];
+    let mut prev_opus: Option<(u64, Instant, Vec<u8>)> = None;
     let mut last_exit_check = Instant::now();
     while source.requested() {
         let Some(n) = monitor.read(&mut read_buf)? else {
@@ -244,11 +288,18 @@ fn record(
                 if !source.requested() {
                     break;
                 }
+                let captured = Instant::now();
                 let count = encoder.encode(&silence_pcm, &mut packet)?;
-                let framed = track
-                    .packet(index, &packet[..count])
-                    .ok_or("invalid Opus block")?;
-                if source.submit(framed, Instant::now()) {
+                let framed = pack_audio_packet(
+                    track,
+                    index,
+                    captured,
+                    &packet[..count],
+                    &mut prev_opus,
+                    source.redundancy_enabled(),
+                )
+                .ok_or("invalid Opus block")?;
+                if submit_packed(source, framed, captured) {
                     started.store(true, Ordering::Release);
                     source.record_silence_block();
                 }
@@ -272,10 +323,16 @@ fn record(
                 *sample = i16::from_ne_bytes(*bytes);
             }
             let count = encoder.encode(&pcm, &mut packet)?;
-            let framed = track
-                .packet(index, &packet[..count])
-                .ok_or("invalid Opus block")?;
-            if source.submit(framed, first) {
+            let framed = pack_audio_packet(
+                track,
+                index,
+                first,
+                &packet[..count],
+                &mut prev_opus,
+                source.redundancy_enabled(),
+            )
+            .ok_or("invalid Opus block")?;
+            if submit_packed(source, framed, first) {
                 started.store(true, Ordering::Release);
             }
         }

@@ -51,6 +51,7 @@ trait PlaybackOutput {
     fn target_blocks(&self) -> usize {
         0
     }
+    fn observe_arrival_gap_us(&mut self, _gap_us: u64) {}
     fn play(&mut self, tick: Tick) -> Result<(), String>;
 }
 
@@ -86,6 +87,10 @@ impl PlaybackOutput for Output {
 
     fn target_blocks(&self) -> usize {
         Output::target_blocks(self)
+    }
+
+    fn observe_arrival_gap_us(&mut self, gap_us: u64) {
+        Output::observe_arrival_gap_us(self, gap_us);
     }
 
     fn play(&mut self, tick: Tick) -> Result<(), String> {
@@ -167,16 +172,18 @@ impl ReceiverTelemetry {
         self.stale_flushes.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record_arrival(&self, rx_us: u64, prev_arrival_us: &mut Option<u64>) {
-        if let Some(prev) = *prev_arrival_us {
+    fn record_arrival(&self, rx_us: u64, prev_arrival_us: &mut Option<u64>) -> Option<u64> {
+        let gap = prev_arrival_us.map(|prev| {
             let gap_us = rx_us.saturating_sub(prev);
             self.max_arrival_gap_us.fetch_max(gap_us, Ordering::Relaxed);
             if gap_us > ARRIVAL_GAP_THRESHOLD_US {
                 self.arrival_gaps.fetch_add(1, Ordering::Relaxed);
             }
-        }
+            gap_us
+        });
         *prev_arrival_us = Some(rx_us);
         self.last_packet_us.store(rx_us, Ordering::Relaxed);
+        gap
     }
 
     fn sync_playout(&self, prev: &mut Counts, cur: Counts) {
@@ -815,7 +822,11 @@ fn run<O: PlaybackOutput>(
                         if queue.push(rx_us, &packet) {
                             last_fresh_packet = Some(Instant::now());
                             silenced_since = None;
-                            telemetry.record_arrival(rx_us, &mut prev_arrival_us);
+                            if let Some(gap_us) =
+                                telemetry.record_arrival(rx_us, &mut prev_arrival_us)
+                            {
+                                output.observe_arrival_gap_us(gap_us);
+                            }
                         }
                     }
                     false
@@ -948,7 +959,11 @@ fn run<O: PlaybackOutput>(
                                 }
                                 if queue.push(rx_us, &packet) {
                                     last_fresh_packet = Some(Instant::now());
-                                    telemetry.record_arrival(rx_us, &mut prev_arrival_us);
+                                    if let Some(gap_us) =
+                                        telemetry.record_arrival(rx_us, &mut prev_arrival_us)
+                                    {
+                                        output.observe_arrival_gap_us(gap_us);
+                                    }
                                 }
                             }
                         }
