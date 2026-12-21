@@ -15,6 +15,8 @@ pub mod host_media_log;
 pub mod leg_pair;
 #[cfg(target_os = "linux")]
 pub mod linux_audio;
+#[cfg(target_os = "linux")]
+pub mod linux_audio_playback;
 #[cfg(target_os = "macos")]
 pub mod mac_audio;
 pub mod pifs_service;

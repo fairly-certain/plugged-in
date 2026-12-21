@@ -16,6 +16,26 @@ use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::sync::atomic::AtomicU8;
 
+/// Open platform viewer audio playback for `track`.
+///
+/// Codec availability is checked on a worker thread and the output device is opened
+/// lazily on `warm()` or the first due block so silent sessions never touch hardware.
+pub fn desktop_playback(track: Track) -> Result<AudioPlayback, String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_audio::playback(track)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_audio_playback::playback(track)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = track;
+        Err("desktop audio playback is not supported on this platform".into())
+    }
+}
+
 /// Per-session discriminator only. Authentication still belongs to the two
 /// mutually pinned legs. Never send or log the binding token in audio packets.
 pub fn desktop_track(binding: &str) -> Track {

@@ -6,6 +6,7 @@
 //! eliminating subprocess forks, UDP loopback AU splitting, 1 MB pipe readback, and
 //! 3.11 MB/frame CPU copies.
 
+pub mod audio_output;
 pub mod avc;
 pub mod encode;
 pub mod gst_ffi;
