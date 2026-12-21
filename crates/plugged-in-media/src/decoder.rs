@@ -376,6 +376,105 @@ impl DecoderFactory for NullDecoderFactory {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+struct PrewarmEntry<T> {
+    value: T,
+    pixel_format: PixelFormat,
+    matrix: ColorMatrix,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+pub(crate) struct PrewarmGuard<'a> {
+    in_flight: &'a std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+impl Drop for PrewarmGuard<'_> {
+    fn drop(&mut self) {
+        self.in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Single-use slot handing a prewarmed hardware decoder to the next live session.
+///
+/// Guards against duplicate concurrent prewarm work while allowing re-arming after the slot is
+/// consumed (e.g., on disconnect/reconnect).
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+pub(crate) struct PrewarmSlot<T> {
+    slot: std::sync::Mutex<Option<PrewarmEntry<T>>>,
+    in_flight: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+impl<T> PrewarmSlot<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slot: std::sync::Mutex::new(None),
+            in_flight: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn lock_slot(&self) -> std::sync::MutexGuard<'_, Option<PrewarmEntry<T>>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Claim permission to run a prewarm job. Returns `None` if a decoder is already stashed or
+    /// another prewarm job is already running.
+    pub(crate) fn begin_prewarm(&self) -> Option<PrewarmGuard<'_>> {
+        if self.lock_slot().is_some() {
+            return None;
+        }
+        self.in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()?;
+        let guard = PrewarmGuard {
+            in_flight: &self.in_flight,
+        };
+        if self.lock_slot().is_some() {
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Stash `value` if the slot is currently empty.
+    pub(crate) fn store_if_empty(&self, value: T, pixel_format: PixelFormat, matrix: ColorMatrix) {
+        let mut slot = self.lock_slot();
+        if slot.is_none() {
+            *slot = Some(PrewarmEntry {
+                value,
+                pixel_format,
+                matrix,
+            });
+        }
+    }
+
+    /// Take the stashed value if it matches `(pixel_format, matrix)`. Leaves a mismatched entry
+    /// intact for a matching consumer.
+    pub(crate) fn take_matching(
+        &self,
+        pixel_format: PixelFormat,
+        matrix: ColorMatrix,
+    ) -> Option<T> {
+        let mut slot = self.lock_slot();
+        if slot
+            .as_ref()
+            .is_some_and(|e| e.pixel_format == pixel_format && e.matrix == matrix)
+        {
+            slot.take().map(|e| e.value)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 struct AppleVideoDecoderAdapter {
     inner: crate::apple::MacHevcDecoder,
@@ -392,8 +491,10 @@ impl AppleVideoDecoderAdapter {
         matrix: ColorMatrix,
         notify: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
+        let inner = crate::apple::codec::take_prewarmed_hevc_decoder(pixel_format, matrix)
+            .unwrap_or_else(|| crate::apple::MacHevcDecoder::with_format(pixel_format, matrix));
         Self {
-            inner: crate::apple::MacHevcDecoder::with_format(pixel_format, matrix),
+            inner,
             pixel_format,
             matrix,
             pending: VecDeque::new(),
@@ -575,15 +676,15 @@ impl DecoderFactory for PlatformDecoderFactory {
 pub fn prewarm_platform_decoder_async() {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        static SPAWNED: std::sync::Once = std::sync::Once::new();
-        SPAWNED.call_once(|| {
+        if let Some(guard) = crate::apple::codec::begin_hevc_decoder_prewarm() {
             let _ = std::thread::Builder::new()
                 .name("plugged-in-vt-prewarm".into())
-                .spawn(|| {
+                .spawn(move || {
+                    let _guard = guard;
                     crate::apple::elevate_media_thread_qos();
-                    crate::apple::codec::prewarm_hevc_decoder_service();
+                    crate::apple::codec::populate_prewarmed_hevc_decoder();
                 });
-        });
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -696,5 +797,63 @@ mod tests {
             }
         }
         assert!(dec.poll().is_none());
+    }
+
+    #[test]
+    fn prewarm_slot_single_use_format_matching_and_rearm_guard() {
+        let slot: PrewarmSlot<u32> = PrewarmSlot::new();
+
+        // Empty slot allows exactly one in-flight prewarm at a time.
+        let guard = slot
+            .begin_prewarm()
+            .expect("first prewarm on empty slot succeeds");
+        assert!(
+            slot.begin_prewarm().is_none(),
+            "concurrent prewarm must be suppressed while in flight"
+        );
+        drop(guard);
+
+        // Dropping the guard without populating (e.g., failed decode/panic) allows retry.
+        let guard = slot
+            .begin_prewarm()
+            .expect("re-arm succeeds after aborted prewarm");
+        slot.store_if_empty(42, PixelFormat::Nv12, ColorMatrix::Bt709Full);
+        // Existing value is never overwritten.
+        slot.store_if_empty(99, PixelFormat::Nv12, ColorMatrix::Bt709Full);
+        drop(guard);
+
+        // Populated slot suppresses further prewarms until consumed.
+        assert!(slot.begin_prewarm().is_none());
+
+        // Mismatched format/matrix must return None without discarding the stashed decoder.
+        assert_eq!(
+            slot.take_matching(PixelFormat::P422_10, ColorMatrix::Bt709Full),
+            None
+        );
+        assert_eq!(
+            slot.take_matching(PixelFormat::Nv12, ColorMatrix::Bt709Video),
+            None
+        );
+
+        // Matching take returns the stashed decoder once and empties the slot.
+        assert_eq!(
+            slot.take_matching(PixelFormat::Nv12, ColorMatrix::Bt709Full),
+            Some(42)
+        );
+        assert_eq!(
+            slot.take_matching(PixelFormat::Nv12, ColorMatrix::Bt709Full),
+            None
+        );
+
+        // Consuming the slot re-arms prewarming for the next reconnect.
+        let guard = slot
+            .begin_prewarm()
+            .expect("re-arm succeeds after slot consumption");
+        slot.store_if_empty(77, PixelFormat::Nv12, ColorMatrix::Bt709Full);
+        drop(guard);
+        assert_eq!(
+            slot.take_matching(PixelFormat::Nv12, ColorMatrix::Bt709Full),
+            Some(77)
+        );
     }
 }

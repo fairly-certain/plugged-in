@@ -514,6 +514,7 @@ pub struct MacHevcDecoder {
     session: Option<ffi::VTDecompressionSessionRef>,
     format_desc: Option<ffi::CMFormatDescriptionRef>,
     last_param_sets: Option<HevcParamSets>,
+    awaiting_live_param_sets: bool,
     session_creates: u64,
     ctx: std::sync::Arc<DecodeContext>,
     /// Decoder token registered in [`DECODE_CONTEXTS`] and passed as
@@ -551,6 +552,7 @@ impl MacHevcDecoder {
             session: None,
             format_desc: None,
             last_param_sets: None,
+            awaiting_live_param_sets: false,
             session_creates: 0,
             ctx,
             callback_token,
@@ -722,7 +724,15 @@ impl MacHevcDecoder {
 
     /// Decode an [`EncodedFrame`] synchronously into a GPU-resident `IOSurface`-backed [`VideoFrame`].
     pub fn decode(&mut self, frame: &EncodedFrame) -> Result<VideoFrame, MediaError> {
-        if let Some(ps) = &frame.param_sets
+        if self.awaiting_live_param_sets {
+            if !frame.is_keyframe {
+                return Err(MediaError::AwaitingKeyframe);
+            }
+            let Some(ps) = frame.param_sets.as_ref().filter(|ps| !ps.is_empty()) else {
+                return Err(MediaError::AwaitingKeyframe);
+            };
+            self.init_with_param_sets(ps)?;
+        } else if let Some(ps) = &frame.param_sets
             && !ps.is_empty()
         {
             self.init_with_param_sets(ps)?;
@@ -841,6 +851,7 @@ impl MacHevcDecoder {
             .map_err(|_| {
                 MediaError::InvalidBitstream("VideoToolbox decoder produced no output frame".into())
             })??;
+        self.awaiting_live_param_sets = false;
 
         Ok(VideoFrame {
             frame_id: frame.frame_id,
@@ -1320,20 +1331,52 @@ fn make_prewarm_1080p_idr() -> EncodedFrame {
     }
 }
 
-/// Pre-warm Apple's `VTDecoderXPCService` / hardware HEVC decode service once per process.
+static PREWARMED_HEVC_DECODER: crate::decoder::PrewarmSlot<MacHevcDecoder> =
+    crate::decoder::PrewarmSlot::new();
+
+/// Claim permission to run a background prewarm and populate [`PREWARMED_HEVC_DECODER`].
+pub(crate) fn begin_hevc_decoder_prewarm() -> Option<crate::decoder::PrewarmGuard<'static>> {
+    PREWARMED_HEVC_DECODER.begin_prewarm()
+}
+
+/// Take the single-use prewarmed [`MacHevcDecoder`] if one is stashed and matches the requested
+/// `(pixel_format, matrix)`. Leaves a mismatched decoder intact for a later matching caller.
+pub(crate) fn take_prewarmed_hevc_decoder(
+    pixel_format: PixelFormat,
+    matrix: ColorMatrix,
+) -> Option<MacHevcDecoder> {
+    let mut dec = PREWARMED_HEVC_DECODER.take_matching(pixel_format, matrix)?;
+    dec.awaiting_live_param_sets = true;
+    Some(dec)
+}
+
+/// Run the 1080p IDR warm-up and stash the live [`MacHevcDecoder`] in [`PREWARMED_HEVC_DECODER`].
+/// Caller must hold a [`crate::decoder::PrewarmGuard`] from [`begin_hevc_decoder_prewarm`].
+pub(crate) fn populate_prewarmed_hevc_decoder() {
+    let mut dec = MacHevcDecoder::with_format(PixelFormat::Nv12, ColorMatrix::Bt709Full);
+    let frame = make_prewarm_1080p_idr();
+    if dec.decode(&frame).is_ok() && dec.session.is_some() {
+        // Keep `session`, `format_desc`, and `last_param_sets` intact so `init_with_param_sets()`
+        // can reuse the live session via `VTDecompressionSessionCanAcceptFormatDescription`.
+        // Synchronous `decode()` has already retired its ticket on `ctx.fence`.
+        let (pixel_format, matrix) = (dec.pixel_format, dec.matrix);
+        PREWARMED_HEVC_DECODER.store_if_empty(dec, pixel_format, matrix);
+    }
+}
+
+/// Pre-warm Apple's `VTDecoderXPCService` / hardware HEVC decode service and stash the warm
+/// 1080p [`MacHevcDecoder`] for single-use handoff to the next [`crate::decoder::VideoDecoder`].
 ///
 /// The very first `VTDecompressionSessionCreate` call in a macOS/iOS process pays ~80–195 ms to
 /// launch and connect to `VTDecoderXPCService`, and warming at `1920x1080` pre-warms the 1080p
 /// `IOSurface` decoder pool so Frame #1 avoids ~15–25 ms of cold 1080p pool allocation. Calling
 /// this asynchronously while the QUIC handshake and remote encoder initialize hides that entire
-/// cold-start off the TTFF critical path.
+/// cold-start off the TTFF critical path. Safe to call repeatedly: no-ops when a warm decoder
+/// is already stashed or another prewarm is already in flight.
 pub fn prewarm_hevc_decoder_service() {
-    static PREWARMED: std::sync::Once = std::sync::Once::new();
-    PREWARMED.call_once(|| {
-        let mut dec = MacHevcDecoder::with_format(PixelFormat::Nv12, ColorMatrix::Bt709Full);
-        let frame = make_prewarm_1080p_idr();
-        let _ = dec.decode(&frame);
-    });
+    if let Some(_guard) = begin_hevc_decoder_prewarm() {
+        populate_prewarmed_hevc_decoder();
+    }
 }
 
 #[cfg(test)]
@@ -1395,5 +1438,48 @@ mod tests {
             .expect("1080p prewarm IDR must decode cleanly");
         assert_eq!((decoded.width, decoded.height), (1920, 1080));
         assert!(decoded.is_gpu_backed());
+    }
+
+    #[test]
+    fn prewarm_slot_hands_off_single_use_matching_decoder() {
+        prewarm_hevc_decoder_service();
+        assert!(
+            take_prewarmed_hevc_decoder(PixelFormat::P422_10, ColorMatrix::Bt709Full).is_none(),
+            "mismatched pixel format must not consume prewarmed NV12 decoder"
+        );
+        assert!(
+            take_prewarmed_hevc_decoder(PixelFormat::Nv12, ColorMatrix::Bt709Video).is_none(),
+            "mismatched color matrix must not consume prewarmed Bt709Full decoder"
+        );
+        let mut dec = take_prewarmed_hevc_decoder(PixelFormat::Nv12, ColorMatrix::Bt709Full)
+            .expect("expected prewarmed NV12 Bt709Full decoder");
+        assert!(dec.session.is_some());
+        assert!(dec.awaiting_live_param_sets);
+        let before = dec.session_creates();
+        let mut p_frame = make_prewarm_1080p_idr();
+        p_frame.frame_id = 1;
+        p_frame.is_keyframe = false;
+        p_frame.param_sets = None;
+        assert!(
+            matches!(dec.decode(&p_frame), Err(MediaError::AwaitingKeyframe)),
+            "prewarmed decoder must reject a parameter-less first live frame"
+        );
+        assert!(dec.awaiting_live_param_sets);
+        let frame = make_prewarm_1080p_idr();
+        let decoded = dec
+            .decode(&frame)
+            .expect("warmed decoder must decode 1080p IDR");
+        assert!(!dec.awaiting_live_param_sets);
+        assert_eq!((decoded.width, decoded.height), (1920, 1080));
+        assert_eq!(
+            dec.session_creates(),
+            before,
+            "warmed decoder must reuse its VTDecompressionSession"
+        );
+        assert_eq!(dec.session_creates(), 1);
+        assert!(
+            take_prewarmed_hevc_decoder(PixelFormat::Nv12, ColorMatrix::Bt709Full).is_none(),
+            "prewarm slot must be single-use"
+        );
     }
 }
