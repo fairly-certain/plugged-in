@@ -6471,6 +6471,18 @@ mod tests {
         let _ = stop_tx.send(true);
         viewer.shutdown();
         let _ = host_task.await;
+        // Revoking the 4 handles above may already have popped them into in-flight
+        // blocking unmount tasks before `mgr_td.teardown()` ran; wait briefly for those
+        // unmount guards to drop cleanly.
+        let final_reap_deadline = Instant::now() + Duration::from_secs(5);
+        while stats.active_lazy_mounts() != 0 {
+            assert!(
+                Instant::now() < final_reap_deadline,
+                "expected all remaining lazy mounts to reap to 0, got {}",
+                stats.active_lazy_mounts()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(stats.active_lazy_mounts(), 0);
 
         let _ = fs::remove_dir_all(&root);
