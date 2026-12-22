@@ -576,6 +576,26 @@ const FALSE_ALARM_RTT_MARGIN_MS: f64 = 15.0;
 /// Fraction of pre-cut bitrate restored upon fast false-alarm recovery.
 const FALSE_ALARM_RESTORE_RATIO: f64 = 0.80;
 
+/// Longest silence (1 s) still read as a radio that left its channel. A longer one is an outage.
+const ABSENCE_MAX_US: u64 = 1_000_000;
+/// How long (300 ms) after feedback resumes the round trip may take to return to its baseline. A
+/// link that is still slow by then was congested, not absent.
+const ABSENCE_SETTLE_US: u64 = 300_000;
+/// A queue-driven cut this soon (1 s) after an absence restored the rate means it was too high.
+const ABSENCE_PROBATION_US: u64 = 1_000_000;
+/// How long (10 s) absences are read as congestion after one was restored wrongly.
+const ABSENCE_DISTRUST_US: u64 = 10_000_000;
+
+/// A LAN that went from an empty queue to complete silence. A congested link slows down before it
+/// goes quiet; a radio scanning other channels is simply gone, and comes back as it was. What was
+/// lost meanwhile says nothing about how much the link carries.
+#[derive(Clone, Copy, Debug)]
+struct RadioAbsence {
+    pre_mbps: f64,
+    last_heard_us: u64,
+    resumed_us: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FalseAlarmRecovery {
     pre_cut_mbps: f64,
@@ -622,6 +642,10 @@ pub struct LiveVideoAbr {
     congestion_events: u64,
     lan_window_drops: u32,
     lan_window_start_us: u64,
+    absence: Option<RadioAbsence>,
+    /// When an absence last restored the rate, while that is still on probation.
+    absence_restored_us: Option<u64>,
+    absence_distrusted_until_us: u64,
 }
 
 impl LiveVideoAbr {
@@ -648,6 +672,9 @@ impl LiveVideoAbr {
             rtt_elevated_anchor: None,
             silence_confirm_count: 0,
             silence_confirm_at_us: None,
+            absence: None,
+            absence_restored_us: None,
+            absence_distrusted_until_us: 0,
             prev_decoded_frame: None,
             prev_fec_recovered: 0,
             prev_ack_ce: 0,
@@ -759,6 +786,9 @@ impl LiveVideoAbr {
             self.seed_initial_rtt_ms(rtt_ms, now_us);
             return;
         }
+        self.absence = None;
+        self.absence_restored_us = None;
+        self.absence_distrusted_until_us = 0;
         self.inner.on_path_switch(now_us, new_baseline_rtt_ms);
         self.last_valid_rtt_us = None;
         self.rtt_batch.clear();
@@ -777,6 +807,74 @@ impl LiveVideoAbr {
     /// Record a QUIC congestion event counter snapshot (distinct from reassembly drops).
     pub fn set_quic_congestion_events(&mut self, ce: u64) {
         self.congestion_events = ce;
+    }
+
+    /// True from the silence that began a radio absence until the link is back at its baseline.
+    pub fn is_radio_absent(&self) -> bool {
+        self.absence.is_some()
+    }
+
+    /// Note that confirmed silence is about to cut the rate from `pre_mbps`.
+    fn note_silence_cut(&mut self, now_us: u64, pre_mbps: f64, queue_ms: f64) {
+        let min_rtt = self.inner.min_rtt();
+        if self.absence.is_none()
+            && min_rtt.is_finite()
+            && min_rtt < LAN_RTT_THRESHOLD_MS
+            && queue_ms <= FALSE_ALARM_RTT_MARGIN_MS
+            && now_us >= self.absence_distrusted_until_us
+        {
+            self.absence = Some(RadioAbsence {
+                pre_mbps,
+                last_heard_us: self.last_media_progress_us,
+                resumed_us: None,
+            });
+        }
+    }
+
+    /// End an absence that lasted too long, or whose link came back slow.
+    fn expire_absence(&mut self, now_us: u64) {
+        let over = self.absence.is_some_and(|a| match a.resumed_us {
+            Some(resumed) => now_us.saturating_sub(resumed) > ABSENCE_SETTLE_US,
+            None => now_us.saturating_sub(a.last_heard_us) > ABSENCE_MAX_US,
+        });
+        if over {
+            self.absence = None;
+        }
+    }
+
+    /// Return to the rate from before the absence: the link is back at its baseline.
+    fn restore_after_absence(&mut self, now_us: u64, absence: RadioAbsence) {
+        self.absence = None;
+        self.absence_restored_us = Some(now_us);
+        self.pending_false_alarm = None;
+        self.inner.current_mbps = self
+            .inner
+            .current_mbps
+            .max(absence.pre_mbps)
+            .min(self.inner.max_mbps);
+        self.inner.hold_until_us = now_us;
+        self.inner.stress_until_us = now_us;
+        self.inner.low_fps_floor_until_us = now_us;
+        self.inner.last_queue_cut_us = None;
+        self.inner.ema_queue_ms = 0.0;
+        self.inner.clean_ticks = 0;
+        self.rtt_confirm_count = 0;
+        self.rtt_elevated_anchor = None;
+        self.rtt_batch.clear();
+        self.saw_loss_since_tick = false;
+        self.lan_window_drops = 0;
+        self.lan_window_start_us = 0;
+    }
+
+    /// A queue cut soon after a restored rate shows the link could not carry it after all.
+    fn judge_restored_rate(&mut self, now_us: u64) {
+        if self
+            .absence_restored_us
+            .take()
+            .is_some_and(|at| now_us.saturating_sub(at) <= ABSENCE_PROBATION_US)
+        {
+            self.absence_distrusted_until_us = now_us.saturating_add(ABSENCE_DISTRUST_US);
+        }
     }
 
     fn false_alarm_window_us(&self) -> u64 {
@@ -854,6 +952,38 @@ impl LiveVideoAbr {
             self.prev_decoded_frame = Some(last_decoded_frame);
         }
         let delta_loss_or_fec = delta_drop.saturating_add(delta_fec);
+        self.expire_absence(now_us);
+        if let Some(absence) = &mut self.absence
+            && echo_probe_us > self.max_echo_probe_us
+        {
+            absence.resumed_us.get_or_insert(now_us);
+            let absence = *absence;
+            // Everything up to the first frame that crossed in its usual time was sent into the
+            // absence, so its losses and delays are the absence's.
+            self.max_echo_probe_us = echo_probe_us;
+            self.last_media_progress_us = now_us;
+            self.silence_confirm_count = 0;
+            self.silence_confirm_at_us = None;
+            if needs_keyframe || delta_drop > 0 {
+                self.keyframe_latched = true;
+            }
+            if let Some(rec_id) = self.pending_recovery_frame_id
+                && serial_ge(last_decoded_frame, rec_id)
+                && !needs_keyframe
+            {
+                self.keyframe_latched = false;
+                self.pending_recovery_frame_id = None;
+            }
+            let rtt_ms = now_us
+                .saturating_sub(echo_probe_us)
+                .saturating_sub(u64::from(receiver_hold_us)) as f64
+                / 1_000.0;
+            if rtt_ms <= self.inner.min_rtt() + FALSE_ALARM_RTT_MARGIN_MS {
+                self.last_valid_rtt_us = Some(now_us);
+                self.restore_after_absence(now_us, absence);
+            }
+            return None;
+        }
         if delta_decoded > 0 || delta_loss_or_fec > 0 {
             let frames_total = delta_decoded.saturating_add(delta_drop).max(1);
             self.inner
@@ -1026,6 +1156,9 @@ impl LiveVideoAbr {
                 self.rtt_batch.push(rtt_ms);
                 let pre_cut_mbps = self.inner.current_mbps;
                 let drain = self.inner.check_fast_cliff(now_us, Some(rtt_ms), 0.0);
+                if drain.is_some() {
+                    self.judge_restored_rate(now_us);
+                }
                 if drain.is_some()
                     && (!genuine_loss || lan_brief_drop)
                     && self.inner.current_mbps < pre_ack_mbps
@@ -1105,6 +1238,7 @@ impl LiveVideoAbr {
             self.pending_false_alarm = None;
         }
 
+        self.expire_absence(now_us);
         let in_resume_grace = now_us < self.resume_grace_until_us;
         let silence_ms = if is_desktop_idle || self.last_media_progress_us == 0 {
             0.0
@@ -1147,7 +1281,11 @@ impl LiveVideoAbr {
                             || self.silence_confirm_count >= CLIFF_CONFIRM_SAMPLES
                         {
                             let pre_cut_mbps = self.inner.current_mbps;
+                            let queue_ms = self.inner.excess_queue_ms();
                             let drain = self.inner.check_fast_cliff(now_us, None, silence_ms);
+                            if drain.is_some() {
+                                self.note_silence_cut(now_us, pre_cut_mbps, queue_ms);
+                            }
                             if drain.is_some()
                                 && !self.saw_loss_since_tick
                                 && self.inner.current_mbps < pre_cut_mbps
@@ -1282,6 +1420,15 @@ impl AdaptiveFps {
     /// Require fresh feedback for promotion. Missing capture buffers alone are not loss:
     /// a 30 Hz source regularly times out a 20 ms receive.
     pub fn update(&mut self, abr: &LiveVideoAbr, now_us: u64, relayed: bool, idle: bool) {
+        if abr.is_radio_absent() && !relayed {
+            // Fewer frames do not bring a radio back sooner. Judge the link once it is back.
+            self.loss_counters = (
+                abr.congestion_events,
+                abr.prev_dropped,
+                abr.prev_fec_recovered,
+            );
+            return;
+        }
         let kbps = abr.current_kbps();
         let counters = (
             abr.congestion_events,
@@ -3277,5 +3424,164 @@ mod tests {
             );
             assert_eq!(abr.current_kbps(), before_rebind_silence);
         }
+    }
+
+    /// What a sender does over a link that falls silent for `stall_ms` every `period_ms`, holding
+    /// what it is given and delivering it in one burst, less the first `lost` frames of each stall.
+    struct StallRun {
+        /// Mean target while the link was open, as a share of the target before the stalls.
+        open_share: f64,
+        /// Share of the open time spent at 60 fps.
+        open_at_60: f64,
+        end_kbps: u32,
+    }
+
+    fn run_stalls(stalls: u64, period_ms: u64, stall_ms: u64, lost: u32) -> StallRun {
+        const HALF_RTT_US: u64 = 2_500;
+        let mut abr = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        let mut fps = AdaptiveFps::new(60);
+        // Frames under way: when each is acknowledged, its ID, when it was sent, lost, keyframe.
+        let mut pipe: VecDeque<(u64, u32, u64, bool, bool)> = VecDeque::new();
+        let (mut frame, mut ack_seq, mut dropped, mut decoded) = (0u32, 0u32, 0u32, 0u32);
+        let (mut needs_keyframe, mut send_keyframe) = (false, false);
+        let (mut next_send, mut drain_until) = (0u64, 0u64);
+        let warm_us = 2_000_000;
+        let end_us = warm_us + stalls * period_ms * 1_000;
+        let stall = |t: u64| {
+            let since = t.checked_sub(warm_us)?;
+            let start = warm_us + since / (period_ms * 1_000) * (period_ms * 1_000);
+            (t < end_us && t < start + stall_ms * 1_000)
+                .then_some((start, start + stall_ms * 1_000))
+        };
+        let (mut open, mut sum, mut at_60, mut before) = (0u64, 0.0, 0u64, 0u32);
+        for now in (0..end_us + 1_000_000).step_by(1_000) {
+            while pipe.front().is_some_and(|f| f.0 <= now) {
+                let (at, id, sent, gone, key) = pipe.pop_front().unwrap();
+                if gone {
+                    dropped += 1;
+                    needs_keyframe = true;
+                    continue;
+                }
+                if key {
+                    needs_keyframe = false;
+                }
+                if !needs_keyframe {
+                    decoded = id;
+                }
+                ack_seq += 1;
+                let drain =
+                    abr.on_video_ack(at, 1, ack_seq, decoded, 0, dropped, needs_keyframe, sent, 0);
+                drain_until = drain_until.max(at + drain.unwrap_or(0) * 1_000);
+            }
+            if now % 10_000 == 0 {
+                let act = abr.poll_action(now, false);
+                fps.update(&abr, now, false, false);
+                send_keyframe |= act.force_keyframe;
+                drain_until = drain_until.max(now + act.drain_pause_ms.unwrap_or(0) * 1_000);
+            }
+            if now >= next_send && now >= drain_until {
+                frame += 1;
+                let (arrives, gone) = match stall(now) {
+                    Some((start, end)) => {
+                        let nth = pipe.iter().filter(|f| f.2 >= start).count() as u32;
+                        (end + u64::from(nth) * 500, nth < lost)
+                    }
+                    None => (now + HALF_RTT_US, false),
+                };
+                pipe.push_back((arrives + HALF_RTT_US, frame, now, gone, send_keyframe));
+                if std::mem::take(&mut send_keyframe) {
+                    abr.note_keyframe_sent(now, frame);
+                }
+                next_send = now + 1_000_000 / u64::from(fps.ceiling());
+            }
+            if now == warm_us - 1_000 {
+                before = abr.current_kbps();
+            }
+            if (warm_us..end_us).contains(&now) && stall(now).is_none() {
+                open += 1;
+                sum += f64::from(abr.current_kbps());
+                at_60 += u64::from(fps.ceiling() >= 60);
+            }
+        }
+        StallRun {
+            open_share: sum / open as f64 / f64::from(before),
+            open_at_60: at_60 as f64 / open as f64,
+            end_kbps: abr.current_kbps(),
+        }
+    }
+
+    /// Measured on a home router: every ten minutes it leaves its channel for 350 ms, eighteen
+    /// times, 820 ms apart. Each absence was read as congestion and cut the rate again, so a link
+    /// that was open more than half the time carried 1 of its 35 Mbps for fifteen seconds.
+    #[test]
+    fn a_router_channel_scan_keeps_its_rate_and_frame_rate_between_absences() {
+        for lost in [0, 4, 8] {
+            let run = run_stalls(18, 820, 350, lost);
+            assert!(
+                run.open_share >= 0.80 && run.open_at_60 >= 0.80,
+                "{lost} lost: rate {:.2}, at 60 fps {:.2}, ended at {} kbps",
+                run.open_share,
+                run.open_at_60,
+                run.end_kbps
+            );
+        }
+    }
+
+    /// Drives a clean 5 ms LAN at 35 Mbps into 350 ms of silence, then hears acknowledgements
+    /// again with each of `rtts_ms`, 10 ms apart.
+    fn silence_then(rtts_ms: &[u64]) -> LiveVideoAbr {
+        let mut abr = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        let mut now = 1_000_000;
+        for seq in 1..=60 {
+            now += 16_667;
+            abr.on_video_ack(now, 1, seq, seq, 0, 0, false, now - 5_000, 0);
+            abr.poll_action(now, false);
+        }
+        for _ in 0..35 {
+            now += 10_000;
+            abr.poll_action(now, false);
+        }
+        assert!(abr.is_radio_absent() && abr.current_kbps() < 20_000);
+        for (seq, rtt) in (61..).zip(rtts_ms) {
+            now += 10_000;
+            abr.on_video_ack(now, 1, seq, seq, 0, 0, false, now - rtt * 1_000, 0);
+            abr.poll_action(now, false);
+        }
+        abr
+    }
+
+    #[test]
+    fn a_link_that_comes_back_slow_keeps_its_cut() {
+        let back = silence_then(&[340, 200, 60, 6]);
+        assert_eq!(
+            back.current_kbps(),
+            35_000,
+            "the radio was away, the link is as it was"
+        );
+        let slow = silence_then(&[80; 60]);
+        assert!(!slow.is_radio_absent());
+        assert!(slow.current_kbps() < 15_000, "{}", slow.current_kbps());
+    }
+
+    #[test]
+    fn a_restored_rate_the_link_cannot_carry_is_not_restored_again() {
+        let mut rtts = vec![340, 6];
+        rtts.extend([90; 20]);
+        let mut abr = silence_then(&rtts);
+        let mut now = abr.last_media_progress_us;
+        assert!(
+            now < abr.absence_distrusted_until_us,
+            "the rate was too high"
+        );
+        for seq in 1_000..1_060 {
+            now += 16_667;
+            abr.on_video_ack(now, 1, seq, seq, 0, 0, false, now - 5_000, 0);
+            abr.poll_action(now, false);
+        }
+        for _ in 0..35 {
+            now += 10_000;
+            abr.poll_action(now, false);
+        }
+        assert!(!abr.is_radio_absent(), "this silence counts as congestion");
     }
 }
