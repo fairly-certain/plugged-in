@@ -1,4 +1,7 @@
 import CoreGraphics
+import IOSurface
+import Metal
+import QuartzCore
 import XCTest
 @testable import PluggedInAppleSurface
 
@@ -24,26 +27,68 @@ final class ViewportRendererTests: XCTestCase {
             viewportRect: CGRect(x: -100, y: -50, width: 780, height: 438.75),
             contentsScale: 2.0
         )
-        // leftPx = -200 -> (-200/780)*2 - 1 = -1.5128
         XCTAssertEqual(ndc.x, Float((-200.0 / 780.0) * 2.0 - 1.0), accuracy: 1e-4)
-        // rightPx = 1360 -> (1360/780)*2 - 1 = 2.4872
         XCTAssertEqual(ndc.z, Float((1360.0 / 780.0) * 2.0 - 1.0), accuracy: 1e-4)
-        // topPx = -100 -> 1 - (-100/1688)*2 = 1.1185
         XCTAssertEqual(ndc.w, Float(1.0 - (-100.0 / 1688.0) * 2.0), accuracy: 1e-4)
         XCTAssertTrue(ndc.w > ndc.y, "top NDC must exceed bottom NDC")
     }
 
-    func testStaticRedrawNeverInvokesFramePresentedTelemetry() {
+    func testStaticRedrawWithRetainedIOSurfaceNeverInflatesPresentedTelemetry() {
         guard let renderer = PluggedInMetalRenderer() else {
-            // Metal unavailable in headless environment.
             return
         }
-        var presentedCount = 0
-        renderer.onFramePresented = { _, _ in
-            presentedCount += 1
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 64, height: 64)
+        renderer.attach(layer: layer)
+
+        // Create a real NV12 IOSurface so retainedFrame is genuinely populated.
+        let props: [IOSurfacePropertyKey: Any] = [
+            .width: 64,
+            .height: 64,
+            .pixelFormat: UInt32(0x34323066), // '420f'
+            .planeInfo: [
+                [
+                    IOSurfacePropertyKey.planeWidth: 64,
+                    IOSurfacePropertyKey.planeHeight: 64,
+                    IOSurfacePropertyKey.planeBytesPerElement: 1,
+                    IOSurfacePropertyKey.planeBytesPerRow: 64,
+                    IOSurfacePropertyKey.planeOffset: 0,
+                    IOSurfacePropertyKey.planeSize: 64 * 64,
+                ],
+                [
+                    IOSurfacePropertyKey.planeWidth: 32,
+                    IOSurfacePropertyKey.planeHeight: 32,
+                    IOSurfacePropertyKey.planeBytesPerElement: 2,
+                    IOSurfacePropertyKey.planeBytesPerRow: 64,
+                    IOSurfacePropertyKey.planeOffset: 64 * 64,
+                    IOSurfacePropertyKey.planeSize: 64 * 32,
+                ],
+            ],
+        ]
+        guard let surface = IOSurfaceCreate(props as CFDictionary) else {
+            return
         }
-        renderer.setViewportRect(CGRect(x: 0, y: 100, width: 390, height: 220), contentsScale: 3.0)
+
+        let lock = NSLock()
+        var presentedIds: [UInt32] = []
+        renderer.onFramePresented = { frameId, _ in
+            lock.lock()
+            presentedIds.append(frameId)
+            lock.unlock()
+        }
+
+        renderer.enqueueFrame(frameId: 7, width: 64, height: 64, iosurface: surface)
+        renderer.setViewportRect(CGRect(x: -10, y: 20, width: 128, height: 128), contentsScale: 1.0)
         renderer.requestStaticRedraw()
-        XCTAssertEqual(presentedCount, 0)
+        renderer.requestStaticRedraw()
+
+        // Allow Metal renderQueue to drain.
+        Thread.sleep(forTimeInterval: 0.15)
+        lock.lock()
+        let snapshot = presentedIds
+        lock.unlock()
+        // Static redraws use frameId == 0 and must never report into onFramePresented.
+        XCTAssertTrue(snapshot.allSatisfy { $0 == 7 }, "static redraw leaked into presented telemetry: \(snapshot)")
+        XCTAssertLessThanOrEqual(snapshot.count, 1)
     }
 }

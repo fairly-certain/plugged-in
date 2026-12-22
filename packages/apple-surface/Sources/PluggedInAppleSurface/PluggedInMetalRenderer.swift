@@ -613,7 +613,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         // Keep the use-counted IOSurface alive until the GPU finishes reading it.
         let heldSurface = retained.surface
         commandBuffer.addCompletedHandler { _ in
-            _ = heldSurface
+            withExtendedLifetime(heldSurface) {}
         }
 
         if !isStaticRedraw {

@@ -36,5 +36,10 @@ let package = Package(
                 .linkedLibrary("resolv"),
             ]
         ),
+        .testTarget(
+            name: "PluggedInAppleSurfaceTests",
+            dependencies: ["PluggedInAppleSurface"],
+            path: "Tests/PluggedInAppleSurfaceTests"
+        ),
     ]
 )

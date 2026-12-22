@@ -1100,6 +1100,7 @@ public final class PluggedInViewerSession: ObservableObject {
         }
         stopPolling()
         let (_, _, deactivationNotice) = core.stopViewer()
+        core.renderer?.clearRetainedFrame()
         audioSessionNotice = deactivationNotice
         isRunning = false
         stats.status = "stopped"
@@ -1134,6 +1135,7 @@ public final class PluggedInViewerSession: ObservableObject {
         guard stopped, core.currentGeneration() == postStopGeneration else {
             return
         }
+        core.renderer?.clearRetainedFrame()
         audioSessionNotice = deactivationNotice
         isRunning = false
         stats.status = "stopped"

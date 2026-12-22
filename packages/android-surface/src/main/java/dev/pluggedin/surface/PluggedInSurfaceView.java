@@ -912,17 +912,23 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         }
 
         // Physical mouse drag/press arrives via both ACTION_BUTTON_PRESS (generic motion) and
-        // onTouch (TOOL_TYPE_MOUSE). Forward pointer movement only here so clicks are never doubled!
+        // onTouch (TOOL_TYPE_MOUSE). Forward pointer movement only here so clicks are never doubled,
+        // and release held inputs cleanly on ACTION_CANCEL.
         if (event.getPointerCount() > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
             PluggedInViewerSession s = session;
             long gen = sessionGeneration;
-            if (s != null && gen != 0L && event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-                s.withActiveHandleIfGeneration(gen, h -> {
-                    if (mapContainerPointToNorm(event.getX(), event.getY())) {
-                        PluggedInNativeBridge.sendPointerMove(
-                                h, normScratch[0], normScratch[1], event.getEventTime() * 1000L);
-                    }
-                });
+            int mouseAction = event.getActionMasked();
+            if (s != null && gen != 0L) {
+                if (mouseAction == MotionEvent.ACTION_MOVE) {
+                    s.withActiveHandleIfGeneration(gen, h -> {
+                        if (mapContainerPointToNorm(event.getX(), event.getY())) {
+                            PluggedInNativeBridge.sendPointerMove(
+                                    h, normScratch[0], normScratch[1], event.getEventTime() * 1000L);
+                        }
+                    });
+                } else if (mouseAction == MotionEvent.ACTION_CANCEL) {
+                    s.withActiveHandleIfGeneration(gen, PluggedInNativeBridge::releaseAll);
+                }
             }
             return true;
         }

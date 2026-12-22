@@ -350,7 +350,7 @@ public final class PluggedInMetalVideoView: UIView {
         onScroll?(dx, dy, phase)
     }
 
-    private func handlePencilTouch(_ touch: UITouch, action: Int32, with event: UIEvent?) {
+    private func handleDirectPointerTouch(_ touch: UITouch, action: Int32, with event: UIEvent?) {
         let samples = (action == Int32(PLUGGED_IN_TOUCH_MOVE))
             ? (event?.coalescedTouches(for: touch) ?? [touch])
             : [touch]
@@ -359,28 +359,49 @@ public final class PluggedInMetalVideoView: UIView {
                 onPointerMove?(nx, ny)
             }
         }
+        let button: UInt16
+        if touch.type == .indirectPointer, let mask = event?.buttonMask, mask.contains(.secondary) {
+            button = 1
+        } else {
+            button = 0
+        }
         if action == Int32(PLUGGED_IN_TOUCH_DOWN) {
             if normalizedPoint(touch.location(in: self)) != nil {
-                onMouseButton?(0, true)
+                onMouseButton?(button, true)
             }
         } else if action == Int32(PLUGGED_IN_TOUCH_UP) || action == Int32(PLUGGED_IN_TOUCH_CANCEL) {
-            onMouseButton?(0, false)
+            onMouseButton?(button, false)
         }
     }
 
     /// Dispatch all active finger touches as one atomic frame so two-finger span & centroid never
-    /// jitter across separate finger callbacks.
+    /// jitter across separate finger callbacks. Caps tracked contacts at 5 and orders changed
+    /// contacts first so an `Up` event can never be truncated by the 5-finger FFI cap (B5).
     private func dispatchFingerTouches(_ changedTouches: Set<UITouch>, action: Int32, with event: UIEvent?) {
+        let maxTouchFingers = 5
         var fingerChanged: [UITouch] = []
         for touch in changedTouches {
-            if touch.type == .pencil {
-                handlePencilTouch(touch, action: action, with: event)
+            if touch.type == .pencil || touch.type == .indirectPointer {
+                handleDirectPointerTouch(touch, action: action, with: event)
                 continue
             }
-            fingerChanged.append(touch)
             let key = ObjectIdentifier(touch)
-            if action == Int32(PLUGGED_IN_TOUCH_DOWN) || action == Int32(PLUGGED_IN_TOUCH_MOVE) {
+            if action == Int32(PLUGGED_IN_TOUCH_DOWN) {
+                if activeFingerTouches[key] == nil, activeFingerTouches.count >= maxTouchFingers {
+                    // Cap tracked fingers at 5 so every tracked contact always receives its Up.
+                    continue
+                }
                 activeFingerTouches[key] = touch
+                fingerChanged.append(touch)
+            } else if action == Int32(PLUGGED_IN_TOUCH_MOVE) {
+                guard activeFingerTouches[key] != nil else { continue }
+                activeFingerTouches[key] = touch
+                fingerChanged.append(touch)
+            } else {
+                // Up or Cancel: only dispatch if tracked (or always allow Cancel).
+                if action == Int32(PLUGGED_IN_TOUCH_CANCEL) || activeFingerTouches[key] != nil {
+                    fingerChanged.append(touch)
+                }
             }
         }
         guard !fingerChanged.isEmpty else { return }
@@ -421,34 +442,30 @@ public final class PluggedInMetalVideoView: UIView {
             return
         }
 
-        let changedKeys = Set(fingerChanged.map(ObjectIdentifier.init))
         var frame: [PluggedInTouchFramePoint] = []
-        frame.reserveCapacity(min(activeFingerTouches.count + fingerChanged.count, 5))
+        frame.reserveCapacity(maxTouchFingers)
 
-        // Ensure all active fingers (plus any lifting finger in this frame) are included once.
+        // Put changed touches FIRST so an Up/Down is never dropped past the 5-contact FFI cap.
         var included = Set<ObjectIdentifier>()
-        for (key, touch) in activeFingerTouches {
+        for touch in fingerChanged where frame.count < maxTouchFingers {
+            let key = ObjectIdentifier(touch)
             included.insert(key)
             let pt = touch.location(in: self)
-            let phase: Int32 = changedKeys.contains(key) ? action : Int32(PLUGGED_IN_TOUCH_MOVE)
             frame.append(PluggedInTouchFramePoint(
                 id: pointerId(for: touch),
                 x_pt: Float(pt.x),
                 y_pt: Float(pt.y),
-                phase: phase
+                phase: action
             ))
         }
-        for touch in fingerChanged {
-            let key = ObjectIdentifier(touch)
-            if !included.contains(key) {
-                let pt = touch.location(in: self)
-                frame.append(PluggedInTouchFramePoint(
-                    id: pointerId(for: touch),
-                    x_pt: Float(pt.x),
-                    y_pt: Float(pt.y),
-                    phase: action
-                ))
-            }
+        for (key, touch) in activeFingerTouches where !included.contains(key) && frame.count < maxTouchFingers {
+            let pt = touch.location(in: self)
+            frame.append(PluggedInTouchFramePoint(
+                id: pointerId(for: touch),
+                x_pt: Float(pt.x),
+                y_pt: Float(pt.y),
+                phase: Int32(PLUGGED_IN_TOUCH_MOVE)
+            ))
         }
 
         let tsUs = Self.timestampToUs(event?.timestamp ?? fingerChanged[0].timestamp)
@@ -459,6 +476,9 @@ public final class PluggedInMetalVideoView: UIView {
                 let key = ObjectIdentifier(touch)
                 activeFingerTouches.removeValue(forKey: key)
                 pointerIds.removeValue(forKey: key)
+            }
+            if activeFingerTouches.isEmpty {
+                pointerIds.removeAll()
             }
         }
     }

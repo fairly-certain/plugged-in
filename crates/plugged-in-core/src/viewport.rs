@@ -44,6 +44,7 @@ pub const VIEWPORT_FLAG_PINCH_ACTIVE: u32 = 1 << 5;
 
 const EPS: f32 = 1e-4;
 const SNAP_ANIM_DURATION_US: u64 = 140_000;
+const PREDICTED_CURSOR_SETTLE_US: u64 = 120_000;
 
 /// Safe-area and overlay bar insets in logical view points/dp.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -188,6 +189,10 @@ struct ActiveContact {
     last_x: f32,
     last_y: f32,
     last_ts_us: u64,
+    frame_dx: f32,
+    frame_dy: f32,
+    frame_dt_us: u64,
+    frame_moved: bool,
     max_travel_pt: f32,
     started_in_video: bool,
 }
@@ -309,6 +314,8 @@ pub struct ViewportTouchEngine {
     cursor_x: f32,
     cursor_y: f32,
     cursor_seeded: bool,
+    cursor_predict_until_us: u64,
+    last_event_ts_us: u64,
     held_buttons_mask: u16,
     scroll_open: bool,
     pending_haptic: bool,
@@ -363,6 +370,8 @@ impl ViewportTouchEngine {
             cursor_x: 0.5,
             cursor_y: 0.5,
             cursor_seeded: false,
+            cursor_predict_until_us: 0,
+            last_event_ts_us: 0,
             held_buttons_mask: 0,
             scroll_open: false,
             pending_haptic: false,
@@ -450,14 +459,29 @@ impl ViewportTouchEngine {
 
     /// Seed or update the virtual cursor position from the host's separated `PICR` cursor feed.
     /// Never moves the viewport (only local input drives cursor-follow).
+    /// While local prediction or its brief settle grace window is active, ignores stale host
+    /// updates until the host catches up near the predicted position or the grace window expires.
     pub fn sync_remote_cursor(&mut self, norm_x: f32, norm_y: f32) {
         let nx = sanitize_unit(norm_x);
         let ny = sanitize_unit(norm_y);
-        if !self.is_predicting_cursor() || !self.cursor_seeded {
+        if !self.cursor_seeded {
             self.cursor_x = nx;
             self.cursor_y = ny;
             self.cursor_seeded = true;
+            return;
         }
+        if self.is_actively_predicting_cursor() {
+            return;
+        }
+        if self.cursor_predict_until_us > self.last_event_ts_us {
+            let dist = hypot2(nx - self.cursor_x, ny - self.cursor_y);
+            if dist > 0.006 {
+                return;
+            }
+            self.cursor_predict_until_us = 0;
+        }
+        self.cursor_x = nx;
+        self.cursor_y = ny;
     }
 
     /// Update view bounds and safe/overlay insets (rotation, Stage Manager, toolbar, Code Keys, IME).
@@ -752,6 +776,10 @@ impl ViewportTouchEngine {
         out: &mut [InputEvent; MAX_VIEWPORT_EVENTS],
     ) -> usize {
         let mut sink = EventSink::new(out);
+        self.last_event_ts_us = self.last_event_ts_us.max(ts_us);
+        if self.cursor_predict_until_us > 0 && ts_us >= self.cursor_predict_until_us {
+            self.cursor_predict_until_us = 0;
+        }
 
         if points.iter().any(|p| p.phase == TouchPhase::Cancel) {
             self.cancel_all_into(ts_us, &mut sink);
@@ -761,14 +789,21 @@ impl ViewportTouchEngine {
         // Flush an expired Trackpad tap-release timer before handling a new frame.
         self.flush_expired_tap_release(ts_us, &mut sink);
 
+        // Advance any in-flight snap/toggle animation without aborting it on taps or staggered
+        // pinch lifts; only viewport-taking gestures (Pan, Pinch, cursor-follow) cancel it.
+        if self.animation.is_some() {
+            self.step_animation(ts_us);
+        }
+
         if points.is_empty() {
             return sink.len;
         }
 
-        // Any active touch interrupts an in-flight snap/toggle animation smoothly.
-        if self.animation.is_some() {
-            self.step_animation(ts_us);
-            self.animation = None;
+        for contact in self.contacts.iter_mut().flatten() {
+            contact.frame_dx = 0.0;
+            contact.frame_dy = 0.0;
+            contact.frame_dt_us = 0;
+            contact.frame_moved = false;
         }
 
         let prev_active = self.active_contact_count();
@@ -776,14 +811,7 @@ impl ViewportTouchEngine {
         let mut had_move = false;
         let mut had_up = false;
 
-        // Track the first/last move deltas for 1-finger move states.
-        let mut single_move_dx = 0.0f32;
-        let mut single_move_dy = 0.0f32;
-        let mut single_move_dt_us = 0u64;
-        let mut single_move_pos = (0.0f32, 0.0f32);
-        let mut single_move_id = 0u32;
-
-        // Pass 1: apply downs and moves atomically across the frame.
+        // Pass 1: apply downs, moves, and final Up-frame coordinates atomically across the frame.
         for &pt in points {
             let x = sanitize_coord(pt.x_pt);
             let y = sanitize_coord(pt.y_pt);
@@ -798,11 +826,18 @@ impl ViewportTouchEngine {
                         last_x: x,
                         last_y: y,
                         last_ts_us: ts_us,
+                        frame_dx: 0.0,
+                        frame_dy: 0.0,
+                        frame_dt_us: 0,
+                        frame_moved: false,
                         max_travel_pt: 0.0,
                         started_in_video: in_video,
                     });
                 }
-                TouchPhase::Move => {
+                TouchPhase::Move | TouchPhase::Up => {
+                    if pt.phase == TouchPhase::Up {
+                        had_up = true;
+                    }
                     if let Some(idx) = self.find_contact(pt.id)
                         && let Some(c) = self.contacts[idx].as_mut()
                     {
@@ -820,29 +855,11 @@ impl ViewportTouchEngine {
                             self.max_travel_in_gesture_pt = travel;
                         }
                         if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+                            c.frame_dx = dx;
+                            c.frame_dy = dy;
+                            c.frame_dt_us = dt_us;
+                            c.frame_moved = true;
                             had_move = true;
-                            single_move_dx = dx;
-                            single_move_dy = dy;
-                            single_move_dt_us = dt_us;
-                            single_move_pos = (x, y);
-                            single_move_id = pt.id;
-                        }
-                    }
-                }
-                TouchPhase::Up => {
-                    had_up = true;
-                    if let Some(idx) = self.find_contact(pt.id)
-                        && let Some(c) = self.contacts[idx].as_mut()
-                    {
-                        c.last_x = x;
-                        c.last_y = y;
-                        c.last_ts_us = ts_us;
-                        let travel = hypot2(x - c.start_x, y - c.start_y);
-                        if travel > c.max_travel_pt {
-                            c.max_travel_pt = travel;
-                        }
-                        if travel > self.max_travel_in_gesture_pt {
-                            self.max_travel_in_gesture_pt = travel;
                         }
                     }
                 }
@@ -865,18 +882,10 @@ impl ViewportTouchEngine {
             self.on_down_transition(active_after_down, ts_us, &mut sink);
         }
 
-        // Process movement for the whole frame atomically (before removing Up contacts).
+        // Process movement for the whole frame atomically (including final movement carried on an
+        // Up frame before releasing buttons).
         if had_move {
-            self.on_move_frame(
-                active_after_down,
-                single_move_id,
-                single_move_pos,
-                single_move_dx,
-                single_move_dy,
-                single_move_dt_us,
-                ts_us,
-                &mut sink,
-            );
+            self.on_move_frame(active_after_down, ts_us, &mut sink);
         }
 
         // Pass 2: remove Up contacts and handle lift transitions.
@@ -907,6 +916,10 @@ impl ViewportTouchEngine {
     /// snap/toggle animations.
     pub fn tick(&mut self, ts_us: u64, out: &mut [InputEvent; MAX_VIEWPORT_EVENTS]) -> usize {
         let mut sink = EventSink::new(out);
+        self.last_event_ts_us = self.last_event_ts_us.max(ts_us);
+        if self.cursor_predict_until_us > 0 && ts_us >= self.cursor_predict_until_us {
+            self.cursor_predict_until_us = 0;
+        }
 
         // 1. Trackpad delayed tap-release expiry.
         self.flush_expired_tap_release(ts_us, &mut sink);
@@ -933,14 +946,21 @@ impl ViewportTouchEngine {
         }
 
         // 4. Edge auto-pan while actively dragging an object near the safe-rect boundary.
+        // Direct mode watches the finger position; Trackpad mode watches the cursor position so a
+        // thumb resting near the screen edge never drifts the cursor by itself.
         if self.state == InteractionState::Drag && self.can_pan() {
             let dt_us = ts_us.saturating_sub(self.last_tick_ts_us).min(50_000);
             if dt_us > 0
                 && let Some(drag_contact) = self.drag_contact()
             {
                 let dt_s = (dt_us as f32) * 1e-6;
-                let (vx, vy) = self.edge_autopan_velocity(drag_contact.last_x, drag_contact.last_y);
+                let (probe_x, probe_y) = match self.config.mode {
+                    TouchMode::Direct => (drag_contact.last_x, drag_contact.last_y),
+                    TouchMode::Trackpad => self.forward(self.cursor_x, self.cursor_y),
+                };
+                let (vx, vy) = self.edge_autopan_velocity(probe_x, probe_y);
                 if vx.abs() > 0.1 || vy.abs() > 0.1 {
+                    self.animation = None;
                     let old_ox = self.origin_x;
                     let old_oy = self.origin_y;
                     self.origin_x -= vx * dt_s;
@@ -1022,6 +1042,7 @@ impl ViewportTouchEngine {
                         | InteractionState::Pan
                         | InteractionState::Hover
                         | InteractionState::Cursor
+                        | InteractionState::TwoPending
                 ) && let Some((centroid, span)) = self.two_finger_geometry()
                 {
                     self.two_start_centroid = centroid;
@@ -1044,18 +1065,7 @@ impl ViewportTouchEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn on_move_frame(
-        &mut self,
-        active: usize,
-        moved_id: u32,
-        moved_pos: (f32, f32),
-        dx_pt: f32,
-        dy_pt: f32,
-        dt_us: u64,
-        ts_us: u64,
-        sink: &mut EventSink<'_>,
-    ) {
+    fn on_move_frame(&mut self, active: usize, ts_us: u64, sink: &mut EventSink<'_>) {
         match self.state {
             InteractionState::OnePending if active == 1 => {
                 let Some(c) = self.first_contact() else {
@@ -1066,9 +1076,13 @@ impl ViewportTouchEngine {
                 }
                 let total_dx = c.last_x - c.start_x;
                 let total_dy = c.last_y - c.start_y;
+                // Use elapsed time since finger-down so crossing the 10 pt slop never looks like
+                // a high-velocity flick in Trackpad mode.
+                let gesture_dt_us = ts_us.saturating_sub(self.gesture_start_ts_us).max(16_000);
                 match self.config.mode {
                     TouchMode::Direct => {
                         if self.can_pan() {
+                            self.animation = None;
                             self.state = InteractionState::Pan;
                             self.apply_pan_delta(total_dx, total_dy);
                         } else if c.started_in_video {
@@ -1088,10 +1102,22 @@ impl ViewportTouchEngine {
                             self.tap_drag_holding = false;
                             self.primary_drag_id = Some(c.id);
                             self.state = InteractionState::Drag;
-                            self.apply_trackpad_move(total_dx, total_dy, dt_us, ts_us, sink);
+                            self.apply_trackpad_move(
+                                total_dx,
+                                total_dy,
+                                gesture_dt_us,
+                                ts_us,
+                                sink,
+                            );
                         } else {
                             self.state = InteractionState::Cursor;
-                            self.apply_trackpad_move(total_dx, total_dy, dt_us, ts_us, sink);
+                            self.apply_trackpad_move(
+                                total_dx,
+                                total_dy,
+                                gesture_dt_us,
+                                ts_us,
+                                sink,
+                            );
                         }
                     }
                 }
@@ -1119,33 +1145,53 @@ impl ViewportTouchEngine {
                 }
             }
             InteractionState::Pan if active == 1 => {
-                self.apply_pan_delta(dx_pt, dy_pt);
+                if let Some(c) = self.first_contact()
+                    && c.frame_moved
+                {
+                    self.animation = None;
+                    self.apply_pan_delta(c.frame_dx, c.frame_dy);
+                }
             }
             InteractionState::Hover if active == 1 => {
-                let (nx, ny) = self.inverse_clamped(moved_pos.0, moved_pos.1);
-                self.cursor_x = nx;
-                self.cursor_y = ny;
-                self.cursor_seeded = true;
-                self.push_mouse_abs(ts_us, sink);
+                if let Some(c) = self.first_contact()
+                    && c.frame_moved
+                {
+                    let (nx, ny) = self.inverse_clamped(c.last_x, c.last_y);
+                    self.cursor_x = nx;
+                    self.cursor_y = ny;
+                    self.cursor_seeded = true;
+                    self.push_mouse_abs(ts_us, sink);
+                }
             }
             InteractionState::Cursor if active == 1 => {
-                self.apply_trackpad_move(dx_pt, dy_pt, dt_us, ts_us, sink);
+                if let Some(c) = self.first_contact()
+                    && c.frame_moved
+                {
+                    self.apply_trackpad_move(c.frame_dx, c.frame_dy, c.frame_dt_us, ts_us, sink);
+                }
             }
             InteractionState::Drag => {
-                // Only follow the primary drag contact; ignore extra fingers.
-                if self.primary_drag_id.is_none() || self.primary_drag_id == Some(moved_id) {
+                // Always read movement directly from the primary drag contact; stray palm/finger
+                // jitter on other contacts can never freeze or drop the drag.
+                if let Some(c) = self.drag_contact()
+                    && c.frame_moved
+                {
                     match self.config.mode {
                         TouchMode::Direct => {
-                            if let Some(c) = self.drag_contact() {
-                                let (nx, ny) = self.inverse_clamped(c.last_x, c.last_y);
-                                self.cursor_x = nx;
-                                self.cursor_y = ny;
-                                self.cursor_seeded = true;
-                                self.push_mouse_abs(ts_us, sink);
-                            }
+                            let (nx, ny) = self.inverse_clamped(c.last_x, c.last_y);
+                            self.cursor_x = nx;
+                            self.cursor_y = ny;
+                            self.cursor_seeded = true;
+                            self.push_mouse_abs(ts_us, sink);
                         }
                         TouchMode::Trackpad => {
-                            self.apply_trackpad_move(dx_pt, dy_pt, dt_us, ts_us, sink);
+                            self.apply_trackpad_move(
+                                c.frame_dx,
+                                c.frame_dy,
+                                c.frame_dt_us,
+                                ts_us,
+                                sink,
+                            );
                         }
                     }
                 }
@@ -1164,6 +1210,7 @@ impl ViewportTouchEngine {
                 {
                     if span_delta > self.config.pinch_ratio_bias * centroid_travel {
                         // Lock into local Pinch for the rest of this gesture.
+                        self.animation = None;
                         self.pinch_anchor_norm = self.inverse_unclamped(
                             self.two_start_centroid.0,
                             self.two_start_centroid.1,
@@ -1187,6 +1234,7 @@ impl ViewportTouchEngine {
             }
             InteractionState::Pinch if active == 2 => {
                 if let Some((centroid, span)) = self.two_finger_geometry() {
+                    self.animation = None;
                     self.apply_pinch_update(centroid, span);
                     self.two_last_centroid = centroid;
                 }
@@ -1214,6 +1262,8 @@ impl ViewportTouchEngine {
         sink: &mut EventSink<'_>,
     ) {
         let remaining = self.active_contact_count();
+
+        let was_predicting = self.is_actively_predicting_cursor();
 
         // If Drag's primary finger lifted, end the drag cleanly (even if a stray finger remains).
         if self.state == InteractionState::Drag && (lifted_primary_drag || remaining == 0) {
@@ -1245,12 +1295,15 @@ impl ViewportTouchEngine {
             return;
         }
 
+        if was_predicting {
+            self.cursor_predict_until_us = ts_us.saturating_add(PREDICTED_CURSOR_SETTLE_US);
+        }
+
         // All fingers lifted.
         let elapsed_us = ts_us.saturating_sub(self.gesture_start_ts_us);
         match self.state {
             InteractionState::OnePending
                 if self.max_fingers_in_gesture == 1
-                    && elapsed_us < self.config.tap_max_us
                     && self.max_travel_in_gesture_pt < self.config.tap_slop_pt =>
             {
                 match self.config.mode {
@@ -1258,15 +1311,28 @@ impl ViewportTouchEngine {
                         if let Some(c) = last_lifted
                             && c.started_in_video
                         {
-                            let (nx, ny) = self.resolve_direct_tap_norm(c.last_x, c.last_y, ts_us);
-                            self.cursor_x = nx;
-                            self.cursor_y = ny;
-                            self.cursor_seeded = true;
-                            self.push_mouse_abs_twice(ts_us, sink);
-                            self.push_button_click(MOUSE_BUTTON_LEFT, ts_us, sink);
+                            if elapsed_us >= self.config.hold_arm_us {
+                                // Stationary hold >= 400 ms (even if tick hasn't fired yet): right-click.
+                                let (nx, ny) = self.inverse_clamped(c.start_x, c.start_y);
+                                self.cursor_x = nx;
+                                self.cursor_y = ny;
+                                self.cursor_seeded = true;
+                                self.push_mouse_abs_twice(ts_us, sink);
+                                self.push_button_click(MOUSE_BUTTON_RIGHT, ts_us, sink);
+                            } else {
+                                // Any stationary lift before HoldArmed (< 400 ms) is a left-click;
+                                // eliminates the 220..400 ms silent drop zone (B3).
+                                let (nx, ny) =
+                                    self.resolve_direct_tap_norm(c.last_x, c.last_y, ts_us);
+                                self.cursor_x = nx;
+                                self.cursor_y = ny;
+                                self.cursor_seeded = true;
+                                self.push_mouse_abs_twice(ts_us, sink);
+                                self.push_button_click(MOUSE_BUTTON_LEFT, ts_us, sink);
+                            }
                         }
                     }
-                    TouchMode::Trackpad => {
+                    TouchMode::Trackpad if elapsed_us < self.config.tap_max_us => {
                         if self.tap_drag_holding {
                             // User tapped a second time quickly within 180 ms: finish click 1 and
                             // emit click 2 so Trackpad double-tap performs a true double-click!
@@ -1281,6 +1347,12 @@ impl ViewportTouchEngine {
                             self.press_button(MOUSE_BUTTON_LEFT, ts_us, sink);
                             self.pending_tap_release_deadline_us =
                                 Some(ts_us.saturating_add(self.config.trackpad_tap_drag_window_us));
+                        }
+                    }
+                    TouchMode::Trackpad => {
+                        if self.tap_drag_holding {
+                            self.tap_drag_holding = false;
+                            self.release_all_buttons(ts_us, sink);
                         }
                     }
                 }
@@ -1488,6 +1560,7 @@ impl ViewportTouchEngine {
             shift_y = inner_bottom - py;
         }
         if shift_x.abs() > EPS || shift_y.abs() > EPS {
+            self.animation = None;
             self.apply_pan_delta(shift_x, shift_y);
         }
     }
@@ -1684,6 +1757,7 @@ impl ViewportTouchEngine {
     fn needs_tick(&self) -> bool {
         self.animation.is_some()
             || self.pending_tap_release_deadline_us.is_some()
+            || (self.cursor_predict_until_us > self.last_event_ts_us)
             || (self.config.mode == TouchMode::Direct
                 && self.state == InteractionState::OnePending
                 && self.active_contact_count() == 1)
@@ -1691,11 +1765,16 @@ impl ViewportTouchEngine {
     }
 
     #[inline]
-    fn is_predicting_cursor(&self) -> bool {
+    fn is_actively_predicting_cursor(&self) -> bool {
         matches!(
             self.state,
             InteractionState::Hover | InteractionState::Cursor | InteractionState::Drag
         )
+    }
+
+    #[inline]
+    fn is_predicting_cursor(&self) -> bool {
+        self.is_actively_predicting_cursor() || self.cursor_predict_until_us > self.last_event_ts_us
     }
 
     #[inline]
@@ -2659,6 +2738,422 @@ mod tests {
                 if matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
                     open_scroll_depth -= 1;
                 }
+            }
+        }
+        assert_eq!(vp.held_buttons_mask(), 0);
+        assert_eq!(open_scroll_depth, 0);
+    }
+
+    #[test]
+    fn b1_jittering_second_finger_and_up_frame_move_never_freeze_active_drag() {
+        let mut vp = phone_portrait_4k(TouchMode::Direct);
+        let mut out = empty_viewport_event_buf();
+        let s = vp.take_snapshot();
+        let x0 = s.origin_x + s.content_w * 0.25;
+        let y0 = s.origin_y + s.content_h * 0.5;
+
+        // Hold-arm and begin drag with primary finger 1.
+        vp.process_frame(
+            &[TouchFramePoint::new(1, x0, y0, TouchPhase::Down)],
+            1_000_000,
+            &mut out,
+        );
+        vp.tick(1_420_000, &mut out);
+        vp.process_frame(
+            &[TouchFramePoint::new(1, x0 + 10.0, y0, TouchPhase::Move)],
+            1_440_000,
+            &mut out,
+        );
+        assert_eq!(vp.held_buttons_mask(), 1 << MOUSE_BUTTON_LEFT);
+
+        // Palm/second finger lands.
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, x0 + 10.0, y0, TouchPhase::Move),
+                TouchFramePoint::new(2, x0 - 40.0, y0 + 20.0, TouchPhase::Down),
+            ],
+            1_460_000,
+            &mut out,
+        );
+
+        // Primary moves 100 pt over 20 frames while second finger jitters 0.5 pt LAST in the slice.
+        let mut emitted_moves = 0usize;
+        for step in 1..=20u64 {
+            let px = x0 + 10.0 + (step as f32) * 5.0;
+            let jitter = if (step & 1) == 0 { 0.5 } else { -0.5 };
+            let n = vp.process_frame(
+                &[
+                    TouchFramePoint::new(1, px, y0, TouchPhase::Move),
+                    TouchFramePoint::new(2, x0 - 40.0 + jitter, y0 + 20.0, TouchPhase::Move),
+                ],
+                1_460_000 + step * 16_000,
+                &mut out,
+            );
+            assert_eq!(
+                n, 1,
+                "step {step}: primary drag move must not be masked by jittering 2nd finger"
+            );
+            assert_eq!(out[0].kind, InputKind::MouseAbs);
+            emitted_moves += 1;
+        }
+        assert_eq!(emitted_moves, 20);
+
+        // Final Up frame carries an extra 55 pt move -> must emit MouseAbs BEFORE MouseButton up!
+        let final_x = x0 + 165.0;
+        let n_up = vp.process_frame(
+            &[
+                TouchFramePoint::new(1, final_x, y0, TouchPhase::Up),
+                TouchFramePoint::new(2, x0 - 40.0, y0 + 20.0, TouchPhase::Move),
+            ],
+            1_800_000,
+            &mut out,
+        );
+        assert_eq!(
+            n_up, 2,
+            "Up-frame drag movement must emit MouseAbs then button release"
+        );
+        assert_eq!(out[0].kind, InputKind::MouseAbs);
+        assert_eq!(out[1].kind, InputKind::MouseButton);
+        assert_eq!(out[1].val_a, 0);
+        assert_eq!(vp.held_buttons_mask(), 0);
+    }
+
+    #[test]
+    fn b2_staggered_pinch_lift_and_tap_during_toggle_complete_animation() {
+        // Reduce motion OFF (real animated path!).
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: false,
+            ..ViewportConfig::default()
+        });
+        vp.set_video_size(3840, 2160);
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        let mut out = empty_viewport_event_buf();
+        let s0 = vp.take_snapshot();
+        let cx = s0.origin_x + s0.content_w * 0.5;
+        let cy = s0.origin_y + s0.content_h * 0.5;
+
+        // Pinch to 1.07x (< 1.08x snap threshold).
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, cx - 100.0, cy, TouchPhase::Down),
+                TouchFramePoint::new(2, cx + 100.0, cy, TouchPhase::Down),
+            ],
+            100_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, cx - 107.0, cy, TouchPhase::Move),
+                TouchFramePoint::new(2, cx + 107.0, cy, TouchPhase::Move),
+            ],
+            120_000,
+            &mut out,
+        );
+        // Finger 1 lifts at 140 ms (starts 140 ms snap animation), finger 2 lifts 20 ms later!
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, cx - 107.0, cy, TouchPhase::Up),
+                TouchFramePoint::new(2, cx + 107.0, cy, TouchPhase::Move),
+            ],
+            140_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[TouchFramePoint::new(2, cx + 107.0, cy, TouchPhase::Up)],
+            160_000,
+            &mut out,
+        );
+        // Tick past animation duration -> MUST settle cleanly to 1.0x!
+        vp.tick(400_000, &mut out);
+        assert!(
+            (vp.zoom() - 1.0).abs() < 1e-4,
+            "staggered pinch lift aborted snap-to-fit: zoom={}",
+            vp.zoom()
+        );
+        assert_eq!(vp.peek_snapshot().flags & VIEWPORT_FLAG_ZOOMED, 0);
+
+        // Toggle zoom to 2.0x and tap mid-animation -> animation MUST still finish at 2.0x!
+        vp.toggle_zoom(500_000);
+        vp.process_frame(
+            &[TouchFramePoint::new(3, cx, cy, TouchPhase::Down)],
+            540_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[TouchFramePoint::new(3, cx, cy, TouchPhase::Up)],
+            580_000,
+            &mut out,
+        );
+        vp.tick(700_000, &mut out);
+        assert!(
+            (vp.zoom() - 2.0).abs() < 1e-4,
+            "tap during toggle animation aborted zoom: zoom={}",
+            vp.zoom()
+        );
+    }
+
+    #[test]
+    fn b3_direct_taps_have_no_dead_zone_between_220ms_and_400ms() {
+        let mut vp = phone_portrait_4k(TouchMode::Direct);
+        let mut out = empty_viewport_event_buf();
+        let s = vp.take_snapshot();
+        let cx = s.origin_x + s.content_w * 0.5;
+        let cy = s.origin_y + s.content_h * 0.5;
+
+        let mut base = 1_000_000u64;
+        for &dur_ms in &[100u64, 200, 230, 300, 380] {
+            vp.process_frame(
+                &[TouchFramePoint::new(1, cx, cy, TouchPhase::Down)],
+                base,
+                &mut out,
+            );
+            let n = vp.process_frame(
+                &[TouchFramePoint::new(1, cx, cy, TouchPhase::Up)],
+                base + dur_ms * 1_000,
+                &mut out,
+            );
+            assert_eq!(n, 4, "Direct tap of {dur_ms}ms must click");
+            assert_eq!(out[2].code, MOUSE_BUTTON_LEFT);
+            base += 1_000_000;
+        }
+
+        // 420 ms stationary hold -> right-click!
+        vp.process_frame(
+            &[TouchFramePoint::new(1, cx, cy, TouchPhase::Down)],
+            base,
+            &mut out,
+        );
+        vp.tick(base + 410_000, &mut out);
+        let n_rc = vp.process_frame(
+            &[TouchFramePoint::new(1, cx, cy, TouchPhase::Up)],
+            base + 420_000,
+            &mut out,
+        );
+        assert_eq!(n_rc, 4);
+        assert_eq!(out[2].code, MOUSE_BUTTON_RIGHT);
+    }
+
+    #[test]
+    fn b4_replacing_finger_in_two_pending_reanchors_without_zoom_jump() {
+        let mut vp = phone_portrait_4k(TouchMode::Direct);
+        vp.zoom_by(2.0, 100_000);
+        let mut out = empty_viewport_event_buf();
+
+        // Two fingers down 60 pt apart -> TwoPending.
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, 150.0, 400.0, TouchPhase::Down),
+                TouchFramePoint::new(2, 210.0, 400.0, TouchPhase::Down),
+            ],
+            200_000,
+            &mut out,
+        );
+        // Lift finger 2, then place finger 3 150 pt away from finger 1 -> must re-anchor!
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, 150.0, 400.0, TouchPhase::Move),
+                TouchFramePoint::new(2, 210.0, 400.0, TouchPhase::Up),
+            ],
+            220_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, 150.0, 400.0, TouchPhase::Move),
+                TouchFramePoint::new(3, 300.0, 400.0, TouchPhase::Down),
+            ],
+            240_000,
+            &mut out,
+        );
+        // Tiny 1 pt move -> zoom must NOT jump from 2.0x to 5.0x!
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, 150.0, 400.0, TouchPhase::Move),
+                TouchFramePoint::new(3, 301.0, 400.0, TouchPhase::Move),
+            ],
+            260_000,
+            &mut out,
+        );
+        assert!(
+            (vp.zoom() - 2.0).abs() < 0.05,
+            "unexpected zoom jump: {}",
+            vp.zoom()
+        );
+    }
+
+    #[test]
+    fn trackpad_initial_move_no_lurch_and_still_thumb_drag_no_drift_and_cursor_settle() {
+        let mut vp = phone_portrait_4k(TouchMode::Trackpad);
+        vp.zoom_by(3.0, 100_000);
+        let mut out = empty_viewport_event_buf();
+        let before_x = vp.cursor_norm().0;
+
+        // Slow 10 pt drag over 120 ms -> should move smoothly (not 27 pt flick!).
+        vp.process_frame(
+            &[TouchFramePoint::new(1, 200.0, 400.0, TouchPhase::Down)],
+            200_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[TouchFramePoint::new(1, 210.0, 400.0, TouchPhase::Move)],
+            320_000,
+            &mut out,
+        );
+        let moved_pt = (vp.cursor_norm().0 - before_x) * vp.peek_snapshot().content_w;
+        assert!(
+            moved_pt > 10.0 && moved_pt < 18.0,
+            "unexpected initial Trackpad lurch: {moved_pt} pt"
+        );
+        vp.process_frame(
+            &[TouchFramePoint::new(1, 210.0, 400.0, TouchPhase::Up)],
+            340_000,
+            &mut out,
+        );
+
+        // Stale PICR within 120 ms settle window must NOT rewind cursor!
+        let predicted = vp.cursor_norm();
+        vp.sync_remote_cursor(0.1, 0.1);
+        assert!((vp.cursor_norm().0 - predicted.0).abs() < 1e-4);
+        // After 120 ms tick, PICR settles normally.
+        vp.tick(500_000, &mut out);
+        vp.sync_remote_cursor(0.5, 0.5);
+        assert!((vp.cursor_norm().0 - 0.5).abs() < 1e-4);
+
+        // Trackpad tap-then-drag with thumb near right edge (x = 385) while cursor is centred (0.5):
+        // holding thumb still must NOT drift the cursor!
+        vp.process_frame(
+            &[TouchFramePoint::new(2, 370.0, 400.0, TouchPhase::Down)],
+            600_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[TouchFramePoint::new(2, 370.0, 400.0, TouchPhase::Up)],
+            640_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[TouchFramePoint::new(3, 370.0, 400.0, TouchPhase::Down)],
+            700_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[TouchFramePoint::new(3, 382.0, 400.0, TouchPhase::Move)],
+            740_000,
+            &mut out,
+        );
+        let cursor_after_start = vp.cursor_norm();
+        for i in 1..=20u64 {
+            vp.tick(740_000 + i * 20_000, &mut out);
+        }
+        assert!(
+            (vp.cursor_norm().0 - cursor_after_start.0).abs() < 1e-4,
+            "still thumb near edge drifted Trackpad cursor"
+        );
+    }
+
+    #[test]
+    fn fuzz_animated_streams_preserve_all_safety_invariants() {
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: false,
+            ..ViewportConfig::default()
+        });
+        vp.set_video_size(3840, 2160);
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        let mut out = empty_viewport_event_buf();
+        let mut rng: u64 = 0xA11A_7ED0_F00D_9999;
+        let mut next_u32 = || -> u32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 32) as u32
+        };
+
+        let mut active: [Option<(u32, f32, f32)>; MAX_TOUCH_FINGERS] = [None; MAX_TOUCH_FINGERS];
+        let mut next_id = 1u32;
+        let mut ts_us = 1_000_000u64;
+        let mut open_scroll_depth = 0i32;
+
+        for step in 0..50_000usize {
+            ts_us += 8_000 + (next_u32() % 50_000) as u64;
+            let op = next_u32() % 100;
+            let n = if op < 4 {
+                vp.toggle_zoom(ts_us);
+                0
+            } else if op < 7 {
+                active = [None; MAX_TOUCH_FINGERS];
+                vp.cancel_all(ts_us, &mut out)
+            } else if op < 22 {
+                vp.tick(ts_us, &mut out)
+            } else {
+                let mut frame =
+                    [TouchFramePoint::new(0, 0.0, 0.0, TouchPhase::Move); MAX_TOUCH_FINGERS];
+                let mut frame_len = 0usize;
+                let current_count = active.iter().filter(|a| a.is_some()).count();
+                let mut down_slot = None;
+                let mut up_slot = None;
+                if current_count < 3 && (current_count == 0 || (next_u32() % 3) == 0) {
+                    if let Some(slot) = active.iter().position(|a| a.is_none()) {
+                        active[slot] = Some((
+                            next_id,
+                            (next_u32() % 390) as f32,
+                            (next_u32() % 844) as f32,
+                        ));
+                        next_id = next_id.wrapping_add(1).max(1);
+                        down_slot = Some(slot);
+                    }
+                } else if current_count > 0 && (next_u32() % 4) == 0 {
+                    up_slot = active.iter().position(|a| a.is_some());
+                }
+                for (idx, slot) in active.iter_mut().enumerate() {
+                    if let Some((id, x, y)) = slot.as_mut() {
+                        let phase = if down_slot == Some(idx) {
+                            TouchPhase::Down
+                        } else if up_slot == Some(idx) {
+                            TouchPhase::Up
+                        } else {
+                            *x = (*x + ((next_u32() % 41) as f32 - 20.0)).clamp(0.0, 390.0);
+                            *y = (*y + ((next_u32() % 41) as f32 - 20.0)).clamp(0.0, 844.0);
+                            TouchPhase::Move
+                        };
+                        frame[frame_len] = TouchFramePoint::new(*id, *x, *y, phase);
+                        frame_len += 1;
+                    }
+                }
+                if let Some(u) = up_slot {
+                    active[u] = None;
+                }
+                vp.process_frame(&frame[..frame_len], ts_us, &mut out)
+            };
+
+            for ev in &out[..n] {
+                if ev.kind == InputKind::ScrollContinuous {
+                    match ScrollPhase::unpack(ev.code).0 {
+                        ScrollPhase::Began => open_scroll_depth += 1,
+                        ScrollPhase::Ended | ScrollPhase::Cancelled => open_scroll_depth -= 1,
+                        _ => {}
+                    }
+                    assert!(
+                        open_scroll_depth == 0 || open_scroll_depth == 1,
+                        "step {step}"
+                    );
+                }
+            }
+            if vp.state == InteractionState::Idle && vp.pending_tap_release_deadline_us.is_none() {
+                assert_eq!(vp.held_buttons_mask(), 0, "step {step}");
+                assert_eq!(open_scroll_depth, 0, "step {step}");
+            }
+        }
+        let n_end = vp.cancel_all(ts_us + 10_000, &mut out);
+        for ev in &out[..n_end] {
+            if ev.kind == InputKind::ScrollContinuous
+                && matches!(
+                    ScrollPhase::unpack(ev.code).0,
+                    ScrollPhase::Ended | ScrollPhase::Cancelled
+                )
+            {
+                open_scroll_depth -= 1;
             }
         }
         assert_eq!(vp.held_buttons_mask(), 0);
