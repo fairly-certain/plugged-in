@@ -3492,6 +3492,8 @@ impl SeatService {
             max_fps,
             pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::eager_and_lazy()),
             video_chroma: advertised_chroma,
+            allow_mic: None,
+            allow_camera: None,
             // Advertise Tier 3 WAN capability (and the operator relay) when enabled.
             relay: (self.options.iroh_tier.enabled
                 && direction == ScreenDialDirection::ViewerDialsHost)
@@ -4225,6 +4227,8 @@ impl SeatService {
             offer.session_id.clone(),
             self.auth_policy.clone(),
         );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (offer_allow_mic, offer_allow_camera) = (offer.allow_mic, offer.allow_camera);
         let host_source = if self.options.capture_os {
             HostSourceMode::from_wire_str(source_mode)
         } else {
@@ -4528,10 +4532,19 @@ impl SeatService {
                     &sound_session,
                     &sound_auth,
                     sound_peer.as_deref(),
+                    offer_allow_mic,
+                    offer_allow_camera,
                 )
                 .await;
                 #[cfg(target_os = "macos")]
-                let res = mac_sound::run(config, prestarted_capture, &mac_sound_binding).await;
+                let res = mac_sound::run(
+                    config,
+                    prestarted_capture,
+                    &mac_sound_binding,
+                    offer_allow_mic,
+                    offer_allow_camera,
+                )
+                .await;
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let res = plugged_in_session::run_pinned_host_streamer_prestarted(
                     config,
@@ -5762,20 +5775,56 @@ fn validate_screen_offer(offer: &ScreenShareOffer) -> Result<ValidatedScreenOffe
     })
 }
 
-/// Hardware HEVC chroma capabilities advertised by this host platform.
-///
-/// Apple Silicon (`macOS` + `aarch64`) supports hardware `HEVC_Main444_AutoLevel` (`'444f'`)
-/// and Main 10 `P010` (`'xf20'`/`'x420'`); Linux/AMD VA-API and iOS/iPadOS advertise Main 10
-/// `P010` only; other targets advertise NV12 (4:2:0 8-bit) only.
+fn parse_p010_opt_in(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+/// Whether 10-bit `P010` HEVC Main 10 has been explicitly opted into on this host
+/// (`PLUGGED_IN_ENABLE_P010=1`). Defaults to `false` so 4K desktop sessions stay on
+/// zero-copy 60 fps `NV12` until zero-copy 10-bit display exists.
 #[must_use]
-pub const fn local_chroma_capabilities() -> VideoChromaCapabilities {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        VideoChromaCapabilities::apple_hevc_444_8_and_p010_10()
-    } else if cfg!(any(target_os = "linux", target_os = "ios")) {
+pub fn p010_opt_in_enabled() -> bool {
+    parse_p010_opt_in(std::env::var("PLUGGED_IN_ENABLE_P010").ok().as_deref())
+}
+
+/// Pure helper computing advertised chroma capabilities from explicit opt-in and
+/// runtime probe results (never assuming Main 10 purely from `target_os`).
+#[must_use]
+pub const fn local_chroma_capabilities_for(
+    is_apple_silicon: bool,
+    enable_p010: bool,
+    probed_p010: bool,
+) -> VideoChromaCapabilities {
+    let p010 = enable_p010 && probed_p010;
+    if is_apple_silicon {
+        if p010 {
+            VideoChromaCapabilities::apple_hevc_444_8_and_p010_10()
+        } else {
+            VideoChromaCapabilities::apple_hevc_444_8()
+        }
+    } else if p010 {
         VideoChromaCapabilities::hevc_p010_10()
     } else {
         VideoChromaCapabilities::nv12_only()
     }
+}
+
+/// Hardware HEVC chroma capabilities advertised by this host platform.
+///
+/// Main 10 `P010` is **opt-in** (`PLUGGED_IN_ENABLE_P010=1`) and gated on a runtime
+/// hardware encoder probe (`plugged_in_media::probe_platform_p010_support()`), never
+/// assumed solely from `#[cfg(target_os = ...)]`. By default, Linux advertises `NV12`
+/// only and Apple Silicon advertises `hevc_444_8` (which still negotiates `NV12` unless
+/// the viewer also sets `prefer_hevc_444_8`).
+#[must_use]
+pub fn local_chroma_capabilities() -> VideoChromaCapabilities {
+    let enable_p010 = p010_opt_in_enabled();
+    let probed_p010 = enable_p010 && plugged_in_session::probe_platform_p010_support();
+    local_chroma_capabilities_for(
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        enable_p010,
+        probed_p010,
+    )
 }
 
 /// Map an optional `ScreenShareOffer::max_fps` into an explicit [`ReceiverVideoCapability`].
@@ -7256,6 +7305,8 @@ mod tests {
             max_fps: None,
             pifs_capabilities: None,
             video_chroma: None,
+            allow_mic: None,
+            allow_camera: None,
         }
     }
 
@@ -12357,15 +12408,45 @@ mod tests {
             );
         }
 
-        // Local platform capability advertises hardware HEVC 4:4:4 and/or Main 10 P010 support.
+        // Default capability advertisement keeps P010 off (opt-in required), so Linux
+        // advertises NV12-only and Apple Silicon advertises 4:4:4-only (which still
+        // negotiates NV12 unless viewer opts into 4:4:4).
         let expected_local = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            VideoChromaCapabilities::apple_hevc_444_8_and_p010_10()
-        } else if cfg!(any(target_os = "linux", target_os = "ios")) {
-            VideoChromaCapabilities::hevc_p010_10()
+            VideoChromaCapabilities::apple_hevc_444_8()
         } else {
             VideoChromaCapabilities::nv12_only()
         };
         assert_eq!(local_chroma_capabilities(), expected_local);
+        assert!(!local_chroma_capabilities().hevc_p010_10);
+
+        // Opt-in alone is not enough when runtime probe reports false.
+        assert_eq!(
+            local_chroma_capabilities_for(false, false, true),
+            VideoChromaCapabilities::nv12_only()
+        );
+        assert_eq!(
+            local_chroma_capabilities_for(false, true, false),
+            VideoChromaCapabilities::nv12_only()
+        );
+        assert_eq!(
+            local_chroma_capabilities_for(false, true, true),
+            VideoChromaCapabilities::hevc_p010_10()
+        );
+        assert_eq!(
+            local_chroma_capabilities_for(true, false, true),
+            VideoChromaCapabilities::apple_hevc_444_8()
+        );
+        assert_eq!(
+            local_chroma_capabilities_for(true, true, false),
+            VideoChromaCapabilities::apple_hevc_444_8()
+        );
+        assert_eq!(
+            local_chroma_capabilities_for(true, true, true),
+            VideoChromaCapabilities::apple_hevc_444_8_and_p010_10()
+        );
+        assert!(parse_p010_opt_in(Some("1")));
+        assert!(!parse_p010_opt_in(None));
+        assert!(!parse_p010_opt_in(Some("0")));
     }
 
     #[test]

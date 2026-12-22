@@ -7,6 +7,7 @@
 //! no audio traffic. Stop is terminal even if a renewal arrives out of order.
 pub mod capture;
 pub mod controls;
+pub(crate) mod host_mic_sink;
 pub mod playback_runner;
 pub mod uplink;
 pub mod uplink_capture;

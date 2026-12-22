@@ -1636,6 +1636,15 @@ impl PinnedViewerHandle {
         let _ = self.tx.send(PinnedViewerCommand::ForceKeyframe);
     }
 
+    /// Ask the host to switch uplink camera facing (`CAMF`). Returns `false` when no
+    /// camera grant is attached or it has already been revoked.
+    #[must_use]
+    pub fn flip_camera(&self, facing: plugged_in_media::camera::CameraFacing) -> bool {
+        self.camera_revoke
+            .as_ref()
+            .is_some_and(|c| c.request_facing(facing))
+    }
+
     /// Update the host's live quality preset (`Auto` / `CrispText` / `LowLatencyMotion`) over
     /// the control plane without requesting an IDR or bypassing ABR congestion cuts.
     pub fn set_quality_preset(&self, preset: plugged_in_protocol::QualityPreset) {

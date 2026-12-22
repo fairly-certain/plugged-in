@@ -440,6 +440,11 @@ public final class PluggedInViewerSession implements AutoCloseable {
                 PluggedInNativeBridge.CAMERA_STATE_UNAVAILABLE);
     }
 
+    /** Returns {@code true} ONLY when local camera is enabled and an active host grant exists. */
+    public boolean isCameraCaptureWanted() {
+        return withActiveHandle(PluggedInNativeBridge::isCameraCaptureWanted, false);
+    }
+
     /** Current uplink camera lens facing code ({@code PluggedInNativeBridge.CAMERA_FACING_*}). */
     public int getCameraFacing() {
         return withActiveHandle(

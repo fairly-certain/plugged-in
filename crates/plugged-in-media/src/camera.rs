@@ -851,6 +851,7 @@ pub struct CameraFrameReassembler {
     last_completed_frame_id: Option<u32>,
     max_active_frames: usize,
     active: BTreeMap<u32, PartialCameraFrame>,
+    loss_detected: bool,
 }
 
 impl Default for CameraFrameReassembler {
@@ -869,7 +870,14 @@ impl CameraFrameReassembler {
             last_completed_frame_id: None,
             max_active_frames: max_active_frames.clamp(1, CAMERA_MAX_ACTIVE_FRAMES_LIMIT),
             active: BTreeMap::new(),
+            loss_detected: false,
         }
+    }
+
+    /// Consume the latched loss/gap flag set whenever partial frames are evicted/expired or
+    /// a completed `frame_id` skips ahead by more than 1 (used to emit `CAMK` PLI requests).
+    pub fn take_loss_detected(&mut self) -> bool {
+        std::mem::take(&mut self.loss_detected)
     }
 
     /// Set the active `epoch_gen`. Clears all partial frames and resets the monotonic
@@ -879,6 +887,7 @@ impl CameraFrameReassembler {
             self.expected_epoch = Some(epoch_gen);
             self.last_completed_frame_id = None;
             self.active.clear();
+            self.loss_detected = false;
         }
     }
 
@@ -886,6 +895,7 @@ impl CameraFrameReassembler {
     pub fn clear(&mut self) {
         self.last_completed_frame_id = None;
         self.active.clear();
+        self.loss_detected = false;
     }
 
     /// Clear incomplete partial frames while preserving `last_completed_frame_id` so
@@ -938,12 +948,17 @@ impl CameraFrameReassembler {
             self.active.retain(|_, p| {
                 p.first_rx_us <= rx_us && rx_us.saturating_sub(p.first_rx_us) < CAMERA_MAX_AGE_US
             });
+            self.loss_detected = true;
             return Err(CameraWireError::StaleFrame);
         }
         // Evict any other partial frames past the 250 ms deadman anchored at their first slice.
+        let before_expire = self.active.len();
         self.active.retain(|_, p| {
             p.first_rx_us <= rx_us && rx_us.saturating_sub(p.first_rx_us) < CAMERA_MAX_AGE_US
         });
+        if self.active.len() < before_expire {
+            self.loss_detected = true;
+        }
         // Monotonic frame_id fence: reject any frame <= last completed frame_id.
         if let Some(last) = self.last_completed_frame_id
             && !frame_id_is_newer(header.frame_id, last)
@@ -980,6 +995,7 @@ impl CameraFrameReassembler {
                     return Err(CameraWireError::SlotExhausted);
                 }
                 self.active.remove(&oldest);
+                self.loss_detected = true;
             }
             self.active.insert(
                 header.frame_id,
@@ -1035,10 +1051,19 @@ impl CameraFrameReassembler {
         for slice in done.slices {
             data.extend_from_slice(&slice.expect("all slices received"));
         }
+        if let Some(prev) = self.last_completed_frame_id
+            && header.frame_id.wrapping_sub(prev) > 1
+        {
+            self.loss_detected = true;
+        }
         self.last_completed_frame_id = Some(header.frame_id);
         // Drop any older partial frames strictly behind the newly completed frame.
+        let before_drop = self.active.len();
         self.active
             .retain(|&fid, _| frame_id_is_newer(fid, header.frame_id));
+        if self.active.len() < before_drop {
+            self.loss_detected = true;
+        }
         Ok(Some(ReassembledCameraFrame {
             epoch_gen: expected_epoch,
             frame_id: header.frame_id,

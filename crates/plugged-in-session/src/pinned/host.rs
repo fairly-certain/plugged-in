@@ -2411,6 +2411,15 @@ async fn run_streamer(
     let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
     // Host-authoritative: input is permitted strictly for `Interactive` sessions.
     let allow_input = cfg.permissions == ScreenPermission::Interactive;
+    // Defense in depth: never hold virtual mic/camera sinks on view-only sessions.
+    if !allow_input {
+        if let Some(mut m) = mic.take() {
+            m.finish(crate::audio::MicState::Unavailable);
+        }
+        if let Some(mut c) = camera.take() {
+            c.finish(crate::camera::CameraState::Unavailable);
+        }
+    }
     let stats = cfg.stats;
     let telemetry = cfg.telemetry;
     let relay_clamp = cfg
@@ -2933,6 +2942,10 @@ async fn run_streamer(
                             ctrl_cam_guard.0 = None;
                         } else {
                             let _ = c.receive_control_on_vo(&dgram, Instant::now());
+                            if dgram.len() >= 4 && matches!(&dgram[0..4], b"CAMR" | b"CAMF") {
+                                let _ =
+                                    c.tick_paired(&ctrl_session, &feedback_media, Instant::now());
+                            }
                         }
                     }
                     continue;
@@ -2965,7 +2978,15 @@ async fn run_streamer(
                             m.finish(crate::audio::MicState::Unavailable);
                             ctrl_mic_guard.0 = None;
                         } else {
-                            let _ = m.receive_on_lane(&dgram, Instant::now(), true);
+                            let rearmed = dgram.len() >= 4
+                                && dgram[0..4] == crate::audio::uplink::TAG_MICR
+                                && m.handle_rearm(&dgram);
+                            if !rearmed {
+                                let _ = m.receive_on_lane(&dgram, Instant::now(), true);
+                            } else {
+                                let _ =
+                                    m.tick_paired(&ctrl_session, &feedback_media, Instant::now());
+                            }
                         }
                     }
                     continue;

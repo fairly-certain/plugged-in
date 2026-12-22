@@ -450,6 +450,11 @@ public final class PluggedInNativeBridge {
         return (LOADED && handle != 0L) ? nativeGetCameraState(handle) : CAMERA_STATE_UNAVAILABLE;
     }
 
+    /** Returns {@code true} ONLY when local camera is enabled AND an active host grant exists. */
+    public static boolean isCameraCaptureWanted(long handle) {
+        return LOADED && handle != 0L && nativeIsCameraCaptureWanted(handle);
+    }
+
     /** Current uplink camera lens facing code ({@code CAMERA_FACING_*}). */
     public static int getCameraFacing(long handle) {
         return (LOADED && handle != 0L) ? nativeGetCameraFacing(handle) : CAMERA_FACING_FRONT;
@@ -698,6 +703,8 @@ public final class PluggedInNativeBridge {
     private static native boolean nativeSetMicEnabled(long handle, boolean enabled);
 
     private static native int nativeGetCameraState(long handle);
+
+    private static native boolean nativeIsCameraCaptureWanted(long handle);
 
     private static native int nativeGetCameraFacing(long handle);
 

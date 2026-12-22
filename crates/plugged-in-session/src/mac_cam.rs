@@ -129,6 +129,7 @@ struct CamWorkerQueue {
     stopped: AtomicBool,
     warm_ready: AtomicBool,
     failed: AtomicBool,
+    needs_keyframe: AtomicBool,
 }
 
 impl CamWorkerQueue {
@@ -148,6 +149,7 @@ impl CamWorkerQueue {
             stopped: AtomicBool::new(false),
             warm_ready: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            needs_keyframe: AtomicBool::new(false),
         }
     }
 
@@ -393,6 +395,10 @@ impl CameraReceiver for MacVirtualCamReceiver {
         }
     }
 
+    fn take_keyframe_request(&self) -> bool {
+        self.queue.needs_keyframe.swap(false, Ordering::AcqRel)
+    }
+
     fn mute(&self, muted: bool) {
         self.queue.set_paused(muted);
         self.queue.push_control(CamCommand::Mute(muted));
@@ -569,7 +575,11 @@ pub fn desktop_camera_sink(track: CameraTrack) -> Result<CameraSink, String> {
                         if reasm.expected_epoch() != Some(epoch) {
                             reasm.set_epoch(epoch);
                         }
-                        let Ok(Some(frame)) = reasm.push_slice_at(&bytes, rx_us) else {
+                        let pushed = reasm.push_slice_at(&bytes, rx_us);
+                        if reasm.take_loss_detected() {
+                            worker_q.needs_keyframe.store(true, Ordering::Release);
+                        }
+                        let Ok(Some(frame)) = pushed else {
                             continue;
                         };
                         let first_rx_us = frame.first_rx_us;
@@ -612,6 +622,7 @@ pub fn desktop_camera_sink(track: CameraTrack) -> Result<CameraSink, String> {
                             }
                             Err(ref err) if is_transient_decode_error(err) => {
                                 in_flight.retain(|m| m.frame_id != frame.frame_id);
+                                worker_q.needs_keyframe.store(true, Ordering::Release);
                                 continue;
                             }
                             Err(err) => {

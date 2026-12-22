@@ -2211,6 +2211,32 @@ impl Drop for LinuxVaapiHevcEncoder {
     }
 }
 
+/// Runtime probe for VA-API HEVC Main 10 (`P010_10LE` -> `profile=main-10`) encoder support.
+///
+/// Cached once per process via [`std::sync::OnceLock`]. Fails closed (`false`) when no
+/// VA-API render node exists, GStreamer fails to load, or `vapostproc ! vah265enc` rejects
+/// Main 10 caps.
+#[must_use]
+pub fn probe_vaapi_p010_support() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return false;
+        }
+        let Ok(api) = GstApi::get() else {
+            return false;
+        };
+        let Ok(pipeline) = api.parse_launch(
+            "vapostproc ! video/x-raw,format=P010_10LE ! vah265enc ! video/x-h265,profile=main-10 ! fakesink",
+        ) else {
+            return false;
+        };
+        // SAFETY: `pipeline` is an owned `GstPipeline` in `NULL` state from `parse_launch`.
+        unsafe { (api.gst_object_unref)(pipeline) };
+        true
+    })
+}
+
 /// Pre-warm GStreamer `dlopen` + VA-API plugin (`vapostproc`, `vah265enc`) registry and
 /// `/dev/dri/renderD128` display initialization once per Linux process.
 ///

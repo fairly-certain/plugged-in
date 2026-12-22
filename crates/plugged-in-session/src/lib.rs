@@ -115,7 +115,9 @@ pub use plugged_in_media::{
     PixelFormat, ReceiverVideoCapability, VideoFrame, VideoModeRequest,
     clamp_negotiated_video_mode,
 };
-pub use plugged_in_media::{prewarm_platform_decoder_async, prewarm_platform_encoder_async};
+pub use plugged_in_media::{
+    prewarm_platform_decoder_async, prewarm_platform_encoder_async, probe_platform_p010_support,
+};
 pub use plugged_in_platform::{
     HostCursorSampler, MockCursorSampler, UnsupportedCursorSampler, native_cursor_sampler,
 };

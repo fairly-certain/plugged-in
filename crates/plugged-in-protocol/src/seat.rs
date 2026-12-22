@@ -668,6 +668,38 @@ pub struct ScreenShareOffer {
     /// Optional video chroma/bit-depth capabilities (N-1/N+1 compatible; omitted for NV12-only/legacy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_chroma: Option<VideoChromaCapabilities>,
+    /// Optional explicit permission for uplink microphone capture/virtual mic.
+    /// Defaults to `allow_input` when omitted by older relays/viewers (fail-closed for view-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_mic: Option<bool>,
+    /// Optional explicit permission for uplink camera capture/virtual camera.
+    /// Defaults to `allow_input` when omitted by older relays/viewers (fail-closed for view-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_camera: Option<bool>,
+}
+
+impl ScreenShareOffer {
+    /// Effective uplink microphone permission: view-only sessions (`!allow_input`) always return
+    /// `false`; omitted `allow_mic` defaults to `allow_input`.
+    #[must_use]
+    pub const fn effective_allow_mic(&self) -> bool {
+        self.allow_input
+            && match self.allow_mic {
+                Some(v) => v,
+                None => true,
+            }
+    }
+
+    /// Effective uplink camera permission: view-only sessions (`!allow_input`) always return
+    /// `false`; omitted `allow_camera` defaults to `allow_input`.
+    #[must_use]
+    pub const fn effective_allow_camera(&self) -> bool {
+        self.allow_input
+            && match self.allow_camera {
+                Some(v) => v,
+                None => true,
+            }
+    }
 }
 
 /// Fresh host legs for an existing grant. No binding secret or permission changes.
@@ -1078,6 +1110,8 @@ mod tests {
             max_fps: None,
             pifs_capabilities: None,
             video_chroma: None,
+            allow_mic: None,
+            allow_camera: None,
         };
         let offer_val = serde_json::to_value(&offer).expect("serialize offer");
         assert_eq!(offer_val["protocol_version"], 2);
@@ -1585,6 +1619,59 @@ mod tests {
                 lazy_mount: false,
             })
         );
+    }
+
+    #[test]
+    fn screen_offer_mic_and_camera_permissions_fail_closed_for_view_only() {
+        let mut legacy = ScreenShareOffer::default();
+        assert!(!legacy.allow_input);
+        assert_eq!(legacy.allow_mic, None);
+        assert_eq!(legacy.allow_camera, None);
+        assert!(!legacy.effective_allow_mic());
+        assert!(!legacy.effective_allow_camera());
+
+        let legacy_json = serde_json::to_value(&legacy).expect("serialize legacy offer");
+        assert!(legacy_json.get("allow_mic").is_none());
+        assert!(legacy_json.get("allow_camera").is_none());
+
+        // View-only offer explicitly requesting mic/camera must STILL deny both.
+        legacy.allow_mic = Some(true);
+        legacy.allow_camera = Some(true);
+        assert!(!legacy.effective_allow_mic());
+        assert!(!legacy.effective_allow_camera());
+
+        // Interactive offer defaults omitted mic/camera to allowed, honours explicit Some(false).
+        let interactive = ScreenShareOffer {
+            allow_input: true,
+            allow_mic: None,
+            allow_camera: None,
+            ..ScreenShareOffer::default()
+        };
+        assert!(interactive.effective_allow_mic());
+        assert!(interactive.effective_allow_camera());
+
+        let mic_denied = ScreenShareOffer {
+            allow_input: true,
+            allow_mic: Some(false),
+            allow_camera: Some(true),
+            ..ScreenShareOffer::default()
+        };
+        assert!(!mic_denied.effective_allow_mic());
+        assert!(mic_denied.effective_allow_camera());
+
+        let cam_denied = ScreenShareOffer {
+            allow_input: true,
+            allow_mic: Some(true),
+            allow_camera: Some(false),
+            ..ScreenShareOffer::default()
+        };
+        assert!(cam_denied.effective_allow_mic());
+        assert!(!cam_denied.effective_allow_camera());
+
+        let rt: ScreenShareOffer =
+            serde_json::from_value(serde_json::to_value(&mic_denied).unwrap()).unwrap();
+        assert_eq!(rt.allow_mic, Some(false));
+        assert_eq!(rt.allow_camera, Some(true));
     }
 
     #[test]

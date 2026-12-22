@@ -1064,6 +1064,29 @@ impl MacHevcEncoder {
     }
 }
 
+/// Runtime probe for VideoToolbox hardware HEVC Main 10 (`P010`) encoder support.
+///
+/// Cached once per process via [`std::sync::OnceLock`]. Attempts to construct a small
+/// `256x256` Main 10 `MacHevcEncoder` and immediately drops it, failing closed (`false`)
+/// if the session cannot be created on hardware.
+#[must_use]
+pub fn probe_videotoolbox_p010_support() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let cfg = EncoderConfig {
+            width: 256,
+            height: 256,
+            fps: 30,
+            target_bitrate_bps: 1_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::P010,
+            matrix: crate::ColorMatrix::Bt709Full,
+            data_rate_limit_multiplier: None,
+        };
+        MacHevcEncoder::new(cfg).is_ok_and(|enc| enc.is_hardware_accelerated())
+    })
+}
+
 /// Pre-warm Apple's `VTEncoderXPCService` / hardware HEVC encode service once per process.
 ///
 /// The first `VTCompressionSessionCreate` + Frame #1 IDR encode in a macOS process pays ~220 ms

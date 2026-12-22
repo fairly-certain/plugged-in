@@ -41,6 +41,16 @@ pub const TAG_UCM1: [u8; 4] = *b"UCM1";
 pub const TAG_UCX1: [u8; 4] = *b"UCX1";
 pub const TAG_UCW1: [u8; 4] = *b"UCW1";
 pub const TAG_UCE1: [u8; 4] = *b"UCE1";
+/// Viewer-to-host opt-in re-arm datagram (`CAMR`) sent when the viewer enables camera
+/// while no active host grant exists (for example after the 90 s offer window expired).
+pub const TAG_CAMR: [u8; 4] = *b"CAMR";
+/// Viewer-to-host facing flip request datagram (`CAMF`):
+/// `b"CAMF" | facing_u8 | generation_u64_le | seq_u64_le`.
+pub const TAG_CAMF: [u8; 4] = *b"CAMF";
+/// Host-to-viewer keyframe/PLI request datagram (`CAMK`):
+/// `b"CAMK" | codec_u8 | generation_u64_le | seq_u64_le`.
+pub const TAG_CAMK: [u8; 4] = *b"CAMK";
+const PLI_MIN_INTERVAL: Duration = Duration::from_millis(200);
 pub const CAMERA_CONTROL_LEN: usize = 13;
 pub const CAMERA_CONTROL_SEQ_LEN: usize = 21;
 /// Length of `UCQ1` grant datagram carrying `desired_facing` and `acked_mute_gen`:
@@ -227,19 +237,55 @@ pub(crate) fn parse_camera_grant(
     ))
 }
 
+pub(crate) fn camera_rearm_message(track: CameraTrack) -> [u8; CAMERA_CONTROL_LEN] {
+    camera_hint(track, TAG_CAMR)
+}
+
+/// 21-byte viewer-to-host flip request datagram (`CAMF`):
+/// `b"CAMF" | facing_u8 | generation_u64_le | seq_u64_le`.
+pub(crate) fn camera_flip_request_message(
+    track: CameraTrack,
+    facing: CameraFacing,
+    seq: u64,
+) -> [u8; CAMERA_CONTROL_SEQ_LEN] {
+    let mut out = [0u8; CAMERA_CONTROL_SEQ_LEN];
+    out[..4].copy_from_slice(&TAG_CAMF);
+    out[4] = facing as u8;
+    out[5..13].copy_from_slice(&track.generation.get().to_le_bytes());
+    out[13..21].copy_from_slice(&seq.to_le_bytes());
+    out
+}
+
+pub(crate) fn parse_camera_flip_request(
+    track: CameraTrack,
+    bytes: &[u8],
+) -> Option<(CameraFacing, u64)> {
+    if bytes.len() != CAMERA_CONTROL_SEQ_LEN || bytes[..4] != TAG_CAMF {
+        return None;
+    }
+    let facing = CameraFacing::from_u8(bytes[4])?;
+    let gen_bytes: [u8; 8] = bytes[5..13].try_into().ok()?;
+    if u64::from_le_bytes(gen_bytes) != track.generation.get() {
+        return None;
+    }
+    let seq_bytes: [u8; 8] = bytes[13..21].try_into().ok()?;
+    Some((facing, u64::from_le_bytes(seq_bytes)))
+}
+
 #[must_use]
 pub(crate) fn is_host_camera_control_datagram(dgram: &[u8]) -> bool {
     (dgram.len() == CAMERA_GRANT_LEN && dgram[0..4] == TAG_UCQ1)
         || (dgram.len() == CAMERA_CONTROL_SEQ_LEN
-            && matches!(&dgram[0..4], b"UCP1" | b"UCF1" | b"UCM1"))
+            && matches!(&dgram[0..4], b"UCP1" | b"UCF1" | b"UCM1" | b"CAMF"))
         || (dgram.len() == CAMERA_CONTROL_LEN
-            && matches!(&dgram[0..4], b"UCX1" | b"UCW1" | b"UCE1"))
+            && matches!(&dgram[0..4], b"UCX1" | b"UCW1" | b"UCE1" | b"CAMR"))
 }
 
 #[must_use]
 pub(crate) fn is_viewer_camera_control_datagram(dgram: &[u8]) -> bool {
     (dgram.len() == CAMERA_GRANT_LEN && dgram[0..4] == TAG_UCQ1)
-        || (dgram.len() == CAMERA_CONTROL_SEQ_LEN && matches!(&dgram[0..4], b"UCP1" | b"UCF1"))
+        || (dgram.len() == CAMERA_CONTROL_SEQ_LEN
+            && matches!(&dgram[0..4], b"UCP1" | b"UCF1" | b"CAMK"))
         || (dgram.len() == CAMERA_CONTROL_LEN && dgram[0..4] == TAG_UCX1)
 }
 
@@ -407,6 +453,11 @@ struct SourceState {
     pending_hint: bool,
     locally_muted: bool,
     send_local_mute_hint: bool,
+    send_rearm: bool,
+    flip_request_seq: u64,
+    pending_flip_request: Option<(CameraFacing, u64)>,
+    keyframe_requested: bool,
+    last_pli_seq: u64,
     failed: bool,
     stats: CameraStats,
 }
@@ -433,6 +484,8 @@ impl SourceState {
         self.clear_queue();
         self.pending_hint = false;
         self.send_local_mute_hint = false;
+        self.send_rearm = false;
+        self.pending_flip_request = None;
         self.send_flip_ack = None;
         self.control_seq = self.control_seq.max(seq);
         self.paused_seq = Some(seq);
@@ -445,6 +498,8 @@ impl SourceState {
         self.clear_queue();
         self.pending_hint = false;
         self.send_local_mute_hint = false;
+        self.send_rearm = false;
+        self.pending_flip_request = None;
         self.send_pause_ack_seq = None;
         self.send_flip_ack = None;
         self.send_stop |= self.until.take().is_some();
@@ -488,6 +543,18 @@ impl SourceShared {
     fn handle_control(&self, bytes: &[u8], now: Instant, both_direct: bool) -> bool {
         if bytes == camera_stop_message(self.track) {
             self.revoke();
+            return true;
+        }
+        if let Some(pli_seq) = parse_camera_sequenced(self.track, TAG_CAMK, bytes) {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if both_direct
+                && !s.revoked
+                && s.until.is_some_and(|end| now < end)
+                && pli_seq > s.last_pli_seq
+            {
+                s.last_pli_seq = pli_seq;
+                s.keyframe_requested = true;
+            }
             return true;
         }
         if let Some(seq) = parse_camera_sequenced(self.track, TAG_UCP1, bytes) {
@@ -640,6 +707,17 @@ impl CameraDrainer {
         self.0.revoke();
     }
 
+    pub(crate) fn request_facing(&self, facing: CameraFacing) -> bool {
+        let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.revoked {
+            return false;
+        }
+        s.flip_request_seq = s.flip_request_seq.saturating_add(1);
+        s.pending_flip_request = Some((facing, s.flip_request_seq));
+        self.0.wake_control();
+        true
+    }
+
     pub(crate) fn drain_paired(
         &self,
         vo_session: &impl TransportSession,
@@ -691,7 +769,43 @@ impl CameraSource {
         }
         s.awaiting_consent = false;
         s.pending_hint = false;
+        if s.until.is_none() {
+            s.send_rearm = true;
+            self.0.wake_control();
+        }
         true
+    }
+
+    /// Explicitly request that an authorized host re-arm an expired/idle camera offer (`CAMR`).
+    /// No-op when revoked or while an active host lease is already present.
+    pub fn request_rearm(&self) -> bool {
+        let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.revoked || s.until.is_some_and(|end| Instant::now() < end) {
+            return false;
+        }
+        s.send_rearm = true;
+        self.0.wake_control();
+        true
+    }
+
+    /// Queue a viewer-to-host camera facing request (`CAMF`) without prematurely mutating
+    /// `self.facing()`; frame emission remains gated until the host advances epoch and sends
+    /// `UCQ1`/`UCF1` with the requested lens.
+    pub fn request_facing(&self, facing: CameraFacing) -> bool {
+        let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.revoked {
+            return false;
+        }
+        s.flip_request_seq = s.flip_request_seq.saturating_add(1);
+        s.pending_flip_request = Some((facing, s.flip_request_seq));
+        self.0.wake_control();
+        true
+    }
+
+    /// Consume a pending host `CAMK` PLI keyframe request so the next uplink frame forces IDR.
+    pub fn take_keyframe_request(&self) -> bool {
+        let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut s.keyframe_requested)
     }
 
     #[must_use]
@@ -774,10 +888,15 @@ impl CameraSource {
                 s.send_local_mute_hint = true;
                 self.0.wake_control();
             }
-        } else if s.unacked_mute_gen.is_some() && !s.revoked && s.until.is_some() {
-            // Do NOT clear `unacked_mute_gen` on unmute; keep sending UCM1 until host acks it.
-            s.send_local_mute_hint = true;
-            self.0.wake_control();
+        } else if !muted && !s.revoked {
+            if s.unacked_mute_gen.is_some() && s.until.is_some() {
+                // Do NOT clear `unacked_mute_gen` on unmute; keep sending UCM1 until host acks it.
+                s.send_local_mute_hint = true;
+                self.0.wake_control();
+            } else if s.until.is_none() {
+                s.send_rearm = true;
+                self.0.wake_control();
+            }
         }
         s.local_gen
     }
@@ -1097,6 +1216,14 @@ fn drain_shared(
             TAG_UCM1,
             mute_gen,
         )))
+    } else if let Some((facing, req_seq)) = s.pending_flip_request.take() {
+        Some(Bytes::copy_from_slice(&camera_flip_request_message(
+            shared.track,
+            facing,
+            req_seq,
+        )))
+    } else if std::mem::take(&mut s.send_rearm) && s.until.is_none() {
+        Some(Bytes::copy_from_slice(&camera_rearm_message(shared.track)))
     } else if std::mem::take(&mut s.pending_hint) {
         Some(Bytes::copy_from_slice(&camera_hint(shared.track, TAG_UCW1)))
     } else {
@@ -1193,6 +1320,10 @@ pub trait CameraReceiver: Send + Sync + 'static {
     fn media_at(&self, bytes: &[u8], _rx_us: u64) {
         self.media(bytes);
     }
+    /// Consume a latched slice-loss / frame-ID-gap signal so the host can emit a `CAMK` PLI.
+    fn take_keyframe_request(&self) -> bool {
+        false
+    }
     fn mute(&self, muted: bool);
     fn stop(&self);
 }
@@ -1209,6 +1340,9 @@ struct SinkShared {
     muted: bool,
     viewer_locally_muted: bool,
     last_viewer_mute_gen: u64,
+    last_viewer_flip_seq: u64,
+    pli_seq: u64,
+    last_pli_sent: Option<Instant>,
     opted_in: bool,
     request_issued: bool,
     control_seq: u64,
@@ -1390,6 +1524,9 @@ impl CameraSink {
             control_seq: 0,
             pause_seq: 0,
             flip_seq: 0,
+            last_viewer_flip_seq: 0,
+            pli_seq: 0,
+            last_pli_sent: None,
             requested_facing: CameraFacing::Front,
             send_stop: false,
             send_pause: false,
@@ -1766,6 +1903,23 @@ impl CameraSink {
             if s.send_flip {
                 let _ = Self::try_send_notice(&mut s, tx_session, other_session, now);
             }
+            if s.receiver.take_keyframe_request()
+                && s.last_pli_sent
+                    .is_none_or(|t| now.saturating_duration_since(t) >= PLI_MIN_INTERVAL)
+            {
+                s.pli_seq = s.pli_seq.saturating_add(1);
+                let camk = camera_sequenced(s.track, TAG_CAMK, s.pli_seq);
+                if tx_session.datagram_send_buffer_space() >= camk.len()
+                    && tx_session
+                        .max_datagram_size()
+                        .is_some_and(|mtu| camk.len() <= mtu)
+                    && tx_session
+                        .send_raw_datagram(Bytes::copy_from_slice(&camk))
+                        .is_ok()
+                {
+                    s.last_pli_sent = Some(now);
+                }
+            }
         } else if s.has_pending_notice()
             && Self::try_send_notice(&mut s, tx_session, other_session, now)
         {
@@ -1780,10 +1934,36 @@ impl CameraSink {
         timer
     }
 
-    /// Receive a `UC*1` control datagram on `VO`.
+    /// Receive a `UC*1` / `CAMR` / `CAMF` control datagram on `VO`.
     pub fn receive_control_on_vo(&mut self, bytes: &[u8], now: Instant) -> bool {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         self.apply_pending_control_locked(&mut s);
+        if bytes == camera_rearm_message(s.track) {
+            if !s.stopped
+                && s.peer_ucam
+                && (!s.opted_in || s.muted || s.status.get() == CameraState::TimedOut)
+            {
+                s.control_seq = s.control_seq.saturating_add(1);
+                s.opted_in = true;
+                s.muted = false;
+                s.waiting_since = None;
+                s.last_hint = None;
+                s.last = None;
+                s.send_pause = false;
+                s.pause_until = None;
+                s.receiver.set_epoch(s.active_epoch());
+                s.receiver.mute(false);
+                s.status.set(CameraState::Waiting);
+            }
+            return true;
+        }
+        if let Some((facing, req_seq)) = parse_camera_flip_request(s.track, bytes) {
+            if !s.stopped && s.peer_ucam && req_seq > s.last_viewer_flip_seq {
+                s.last_viewer_flip_seq = req_seq;
+                Self::request_facing_locked(&mut s, facing);
+            }
+            return true;
+        }
         if bytes == camera_stop_message(s.track) {
             s.finish(CameraState::Stopped);
             return true;
@@ -2774,5 +2954,185 @@ mod tests {
             assert!(source.submit_slice(single[0].clone(), now));
         }
         assert_eq!(source.stats().overflow, 1);
+    }
+
+    #[tokio::test]
+    async fn camr_rearms_expired_host_after_90s_and_delivers_frames() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 911);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 912);
+        let track = CameraTrack {
+            codec: CameraCodec::H264,
+            generation: NonZeroU64::new(7).unwrap(),
+        };
+        let rec = Arc::new(RecordingCameraReceiver::default());
+        let mut host_sink = CameraSink::new(track, rec.clone());
+        host_sink.set_peer_ucam(true);
+        let (source, grant) = CameraSource::pending(track);
+        let drainer = grant.drainer();
+        drainer.mark_vo_active();
+
+        let t0 = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0));
+        // Advance past 90 s APPROVAL_TIMEOUT so host cancels to TimedOut.
+        let t_expired = t0 + Duration::from_secs(95);
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t_expired));
+        assert_eq!(host_sink.state(), CameraState::TimedOut);
+
+        while tokio::time::timeout(Duration::from_millis(20), viewer_vo.recv_raw_datagram())
+            .await
+            .is_ok()
+        {}
+
+        // Viewer enables camera -> authorises & emits CAMR.
+        assert!(source.authorise());
+        drainer.drain_paired(&viewer_vo, &viewer_vi);
+        let camr = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(camr.as_ref(), camera_rearm_message(track));
+
+        // Host handles CAMR -> re-arms to Waiting and emits fresh UCQ1 immediately.
+        assert!(host_sink.receive_control_on_vo(&camr, t_expired + RENEW));
+        assert_eq!(host_sink.state(), CameraState::Waiting);
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t_expired + RENEW));
+        let ucq1 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let (seq, facing, _) = parse_camera_grant(track, &ucq1).expect("valid UCQ1");
+        assert_eq!(facing, CameraFacing::Front);
+        assert!(grant.handle_control(&ucq1, Instant::now(), true));
+
+        // Submit frame under new epoch and verify host accepts it as Receiving.
+        let epoch = epoch_generation(track.generation, seq).get();
+        let slice = slice_camera_frame(
+            epoch,
+            1,
+            1000,
+            true,
+            CameraFacing::Front,
+            CameraRotation::Deg0,
+            b"idr-frame",
+            1162,
+        )
+        .unwrap();
+        assert!(host_sink.receive_media(&slice[0], t_expired + RENEW * 2));
+        assert_eq!(host_sink.state(), CameraState::Receiving);
+        assert_eq!(rec.media.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn camf_flips_host_facing_and_accepts_new_lens_without_stalling() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 921);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 922);
+        let track = CameraTrack {
+            codec: CameraCodec::H264,
+            generation: NonZeroU64::new(9).unwrap(),
+        };
+        let rec = Arc::new(RecordingCameraReceiver::default());
+        let mut host_sink = CameraSink::new(track, rec.clone());
+        host_sink.set_peer_ucam(true);
+        let (source, grant) = CameraSource::grant(track);
+        let drainer = grant.drainer();
+        drainer.mark_vo_active();
+
+        let now = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, now));
+        let ucq1 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(grant.handle_control(&ucq1, now, true));
+        assert_eq!(source.facing(), CameraFacing::Front);
+
+        // Viewer calls request_facing(Rear) -> sends CAMF on VO.
+        assert!(source.request_facing(CameraFacing::Rear));
+        // Source must NOT prematurely flip its facing before host acknowledges.
+        assert_eq!(source.facing(), CameraFacing::Front);
+        drainer.drain_paired(&viewer_vo, &viewer_vi);
+        let camf = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parse_camera_flip_request(track, &camf),
+            Some((CameraFacing::Rear, 1))
+        );
+
+        // Host handles CAMF -> updates requested_facing, bumps epoch, emits UCQ1(Rear).
+        assert!(host_sink.receive_control_on_vo(&camf, now + RENEW));
+        assert_eq!(host_sink.facing(), CameraFacing::Rear);
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, now + RENEW));
+        let mut saw_rear_ucq1 = None;
+        while let Ok(Ok(msg)) =
+            tokio::time::timeout(Duration::from_millis(50), viewer_vo.recv_raw_datagram()).await
+        {
+            if let Some(parsed) = parse_camera_grant(track, &msg) {
+                saw_rear_ucq1 = Some((msg, parsed));
+            }
+        }
+        let (ucq_rear, (seq_rear, facing_rear, _)) =
+            saw_rear_ucq1.expect("host sends UCQ1 with Rear facing");
+        assert_eq!(facing_rear, CameraFacing::Rear);
+        assert!(grant.handle_control(&ucq_rear, now + RENEW, true));
+        assert_eq!(source.facing(), CameraFacing::Rear);
+
+        // Rear-lens frame under new epoch is accepted cleanly.
+        let epoch_rear = epoch_generation(track.generation, seq_rear).get();
+        let rear_slice = slice_camera_frame(
+            epoch_rear,
+            1,
+            2000,
+            true,
+            CameraFacing::Rear,
+            CameraRotation::Deg0,
+            b"rear-idr",
+            1162,
+        )
+        .unwrap();
+        assert!(host_sink.receive_media(&rear_slice[0], now + RENEW * 2));
+        assert_eq!(host_sink.state(), CameraState::Receiving);
+        assert_eq!(rec.media.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn camk_pli_request_propagates_from_host_receiver_to_viewer_source() {
+        struct PliReceiver(AtomicBool);
+        impl CameraReceiver for PliReceiver {
+            fn media(&self, _: &[u8]) {}
+            fn mute(&self, _: bool) {}
+            fn stop(&self) {}
+            fn take_keyframe_request(&self) -> bool {
+                self.0.swap(false, Ordering::AcqRel)
+            }
+        }
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 931);
+        let (host_vi, _viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 932);
+        let track = CameraTrack {
+            codec: CameraCodec::H264,
+            generation: NonZeroU64::new(11).unwrap(),
+        };
+        let pli_flag = Arc::new(PliReceiver(AtomicBool::new(true)));
+        let mut host_sink = CameraSink::new(track, pli_flag);
+        host_sink.set_peer_ucam(true);
+        let (source, grant) = CameraSource::grant(track);
+        let now = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, now));
+        let mut camk = None;
+        while let Ok(Ok(msg)) =
+            tokio::time::timeout(Duration::from_millis(50), viewer_vo.recv_raw_datagram()).await
+        {
+            if let Some(parsed) = parse_camera_grant(track, &msg) {
+                assert_eq!(parsed.1, CameraFacing::Front);
+                assert!(grant.handle_control(&msg, now, true));
+            } else if msg.len() == CAMERA_CONTROL_SEQ_LEN && msg[0..4] == TAG_CAMK {
+                camk = Some(msg);
+            }
+        }
+        let camk = camk.expect("host must emit CAMK when receiver reports loss");
+        assert!(grant.handle_control(&camk, now, true));
+        assert!(source.take_keyframe_request());
+        assert!(!source.take_keyframe_request());
     }
 }

@@ -335,15 +335,43 @@ async fn hold(mut socket: UnixStream, sink: String, source: AudioSource, binding
     }
 }
 
-fn virtual_mic_enabled() -> bool {
-    matches!(
-        std::env::var("PLUGGED_IN_HOST_VIRTUAL_MIC").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes" | "YES")
-    )
+/// Session permission gate for uplink microphone capture/virtual mic.
+/// View-only sessions (`!allow_input`) and explicit `Some(false)` ALWAYS deny.
+pub(super) const fn mic_permitted(allow_input: bool, allow_mic: Option<bool>) -> bool {
+    allow_input
+        && match allow_mic {
+            Some(v) => v,
+            None => true,
+        }
 }
 
-fn open_opt_in_virtual_mic(binding: &str) -> Option<plugged_in_session::audio::MicSink> {
-    if !virtual_mic_enabled() {
+/// Session permission gate for uplink camera capture/virtual camera.
+/// View-only sessions (`!allow_input`) and explicit `Some(false)` ALWAYS deny.
+pub(super) const fn camera_permitted(allow_input: bool, allow_camera: Option<bool>) -> bool {
+    allow_input
+        && match allow_camera {
+            Some(v) => v,
+            None => true,
+        }
+}
+
+fn parse_linux_default_enabled(value: Option<&str>) -> bool {
+    !matches!(value, Some("0" | "false" | "FALSE" | "no" | "NO"))
+}
+
+/// Linux PipeWire virtual microphone defaults to **enabled** when available and the
+/// session permits `allow_mic`. Set `PLUGGED_IN_HOST_VIRTUAL_MIC=0` to disable.
+/// (macOS HAL remains opt-in until Developer ID notarisation is wired; see `mac_sound.rs`.)
+fn virtual_mic_enabled() -> bool {
+    parse_linux_default_enabled(std::env::var("PLUGGED_IN_HOST_VIRTUAL_MIC").ok().as_deref())
+}
+
+fn open_virtual_mic(
+    binding: &str,
+    allow_input: bool,
+    allow_mic: Option<bool>,
+) -> Option<plugged_in_session::audio::MicSink> {
+    if !mic_permitted(allow_input, allow_mic) || !virtual_mic_enabled() {
         return None;
     }
     let track = desktop_mic_track_for_binding(binding);
@@ -360,15 +388,23 @@ fn open_opt_in_virtual_mic(binding: &str) -> Option<plugged_in_session::audio::M
     }
 }
 
+/// Linux PipeWire virtual camera defaults to **enabled** when available and the
+/// session permits `allow_camera`. Set `PLUGGED_IN_HOST_VIRTUAL_CAMERA=0` (or legacy
+/// `PLUGGED_IN_HOST_VIRTUAL_CAM=0`) to disable.
+/// (macOS CMIOExtension remains opt-in until Developer ID notarisation is wired; see `mac_sound.rs`.)
 fn virtual_cam_enabled() -> bool {
-    matches!(
-        std::env::var("PLUGGED_IN_HOST_VIRTUAL_CAM").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes" | "YES")
-    )
+    let val = std::env::var("PLUGGED_IN_HOST_VIRTUAL_CAMERA")
+        .ok()
+        .or_else(|| std::env::var("PLUGGED_IN_HOST_VIRTUAL_CAM").ok());
+    parse_linux_default_enabled(val.as_deref())
 }
 
-fn open_opt_in_virtual_cam(binding: &str) -> Option<plugged_in_session::camera::CameraSink> {
-    if !virtual_cam_enabled() {
+fn open_virtual_cam(
+    binding: &str,
+    allow_input: bool,
+    allow_camera: Option<bool>,
+) -> Option<plugged_in_session::camera::CameraSink> {
+    if !camera_permitted(allow_input, allow_camera) || !virtual_cam_enabled() {
         return None;
     }
     let track = desktop_camera_track_for_binding(binding);
@@ -384,6 +420,7 @@ fn open_opt_in_virtual_cam(binding: &str) -> Option<plugged_in_session::camera::
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     cfg: PinnedHostConfig,
     prestarted: Option<PrestartedMonitorCapture>,
@@ -391,6 +428,8 @@ pub(super) async fn run(
     session: &str,
     policy: &SeatAuthPolicy,
     authenticated_peer: Option<&str>,
+    allow_mic: Option<bool>,
+    allow_camera: Option<bool>,
 ) -> Result<(), String> {
     if cfg.source != HostSourceMode::Display
         || cfg.media_session.as_quinn().is_none()
@@ -399,8 +438,9 @@ pub(super) async fn run(
     {
         return run_desktop_host(cfg, prestarted, None).await;
     }
-    let mic = open_opt_in_virtual_mic(binding);
-    let cam = open_opt_in_virtual_cam(binding);
+    let allow_input = cfg.permissions == plugged_in_protocol::ScreenPermission::Interactive;
+    let mic = open_virtual_mic(binding, allow_input, allow_mic);
+    let cam = open_virtual_cam(binding, allow_input, allow_camera);
     let (Some(dir), Some(hello)) = (std::env::var_os("XDG_RUNTIME_DIR"), greeting(session)) else {
         return run_desktop_host_with_camera(cfg, prestarted, None, mic, cam).await;
     };
@@ -449,6 +489,50 @@ pub(super) async fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn view_only_or_denied_sessions_refuse_virtual_mic_and_camera_even_direct() {
+        // View-only sessions NEVER start uplink mic or camera even with explicit Some(true).
+        assert!(!mic_permitted(false, None));
+        assert!(!mic_permitted(false, Some(false)));
+        assert!(!mic_permitted(false, Some(true)));
+        assert!(open_virtual_mic("direct-binding", false, None).is_none());
+        assert!(open_virtual_mic("direct-binding", false, Some(true)).is_none());
+
+        assert!(!camera_permitted(false, None));
+        assert!(!camera_permitted(false, Some(false)));
+        assert!(!camera_permitted(false, Some(true)));
+        assert!(open_virtual_cam("direct-binding", false, None).is_none());
+        assert!(open_virtual_cam("direct-binding", false, Some(true)).is_none());
+
+        // Interactive sessions deny when explicitly set to Some(false).
+        assert!(!mic_permitted(true, Some(false)));
+        assert!(open_virtual_mic("direct-binding", true, Some(false)).is_none());
+        assert!(!camera_permitted(true, Some(false)));
+        assert!(open_virtual_cam("direct-binding", true, Some(false)).is_none());
+
+        // Interactive sessions permit when omitted (None) or Some(true).
+        assert!(mic_permitted(true, None));
+        assert!(mic_permitted(true, Some(true)));
+        assert!(camera_permitted(true, None));
+        assert!(camera_permitted(true, Some(true)));
+    }
+
+    #[test]
+    fn linux_virtual_mic_and_camera_default_enabled_with_zero_opt_out() {
+        for value in [None, Some(""), Some("1"), Some("true"), Some("yes")] {
+            assert!(parse_linux_default_enabled(value));
+        }
+        for value in [
+            Some("0"),
+            Some("false"),
+            Some("FALSE"),
+            Some("no"),
+            Some("NO"),
+        ] {
+            assert!(!parse_linux_default_enabled(value));
+        }
+    }
+
     #[test]
     fn auto_must_resolve_to_the_authorised_physical_display() {
         for requested in ["display", "auto"] {

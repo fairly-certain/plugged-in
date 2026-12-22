@@ -1325,6 +1325,27 @@ pub unsafe extern "C" fn plugged_in_ios_get_camera_state(handle: *mut c_void) ->
     i32::from(ios_camera_state_and_facing(viewer).0)
 }
 
+/// Return `1` ONLY when local camera is enabled AND an active host camera grant exists
+/// (`CAMERA_STATE_LIVE`), so mobile clients gate hardware camera capture on host grant.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_camera_capture_wanted(handle: *mut c_void) -> u8 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return 0;
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return 0;
+    };
+    u8::from(cam.capture_wanted())
+}
+
 /// Return the viewer's current uplink camera facing (`PLUGGED_IN_CAMERA_FACING_*`).
 ///
 /// # Safety

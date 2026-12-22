@@ -791,6 +791,29 @@ fn note_encoded(
     }
 }
 
+/// Attempt to initialize a hardware encoder with `requested` pixel format; if `P010`
+/// initialization fails, automatically fall back to `NV12` cleanly instead of failing the session.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn init_encoder_with_p010_fallback<E, Err, F>(
+    requested: PixelFormat,
+    mut build: F,
+) -> Result<(E, PixelFormat), Err>
+where
+    Err: std::fmt::Display,
+    F: FnMut(PixelFormat) -> Result<E, Err>,
+{
+    match build(requested) {
+        Ok(enc) => Ok((enc, requested)),
+        Err(err) if requested == PixelFormat::P010 => {
+            eprintln!(
+                "[plugged-in] P010 encoder init failed ({err}); falling back automatically to NV12"
+            );
+            build(PixelFormat::Nv12).map(|enc| (enc, PixelFormat::Nv12))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Dedicated-thread capture + encode loop. Sends `(frame, fec_group, enc_start_us)` so the
 /// async sender can attribute every host stage.
 ///
@@ -950,10 +973,18 @@ pub(super) fn run_pinned_blocking_encoder(
             .map_or(0, MacScreenCapturer::frames_overwritten);
         drop(prestarted_capture);
 
+        let orig_pixel_format = pixel_format;
+        let mut pixel_format = pixel_format;
         let (mut encoder, mut capturer) = match (prestarted_cap, cap_cfg) {
             (Some(cap), _) => {
-                let enc = MacHevcEncoder::take_prewarmed_or_new(enc_cfg)
-                    .map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
+                let (enc, actual_fmt) = init_encoder_with_p010_fallback(pixel_format, |fmt| {
+                    MacHevcEncoder::take_prewarmed_or_new(EncoderConfig {
+                        pixel_format: fmt,
+                        ..enc_cfg
+                    })
+                })
+                .map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
+                pixel_format = actual_fmt;
                 (enc, Some(cap))
             }
             (None, Some(cfg)) => {
@@ -963,7 +994,12 @@ pub(super) fn run_pinned_blocking_encoder(
                         plugged_in_media::apple::elevate_media_thread_qos();
                         MacScreenCapturer::start(cfg, None)
                     });
-                    let enc_res = MacHevcEncoder::take_prewarmed_or_new(enc_cfg);
+                    let enc_res = init_encoder_with_p010_fallback(pixel_format, |fmt| {
+                        MacHevcEncoder::take_prewarmed_or_new(EncoderConfig {
+                            pixel_format: fmt,
+                            ..enc_cfg
+                        })
+                    });
                     let cap_res = cap_handle.join().unwrap_or_else(|_| {
                         Err(MediaError::Unavailable(
                             "macOS ScreenCaptureKit start thread panicked".into(),
@@ -971,19 +1007,63 @@ pub(super) fn run_pinned_blocking_encoder(
                     });
                     (enc_res, cap_res)
                 });
-                let enc = enc_res.map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
-                let cap = cap_res.map_err(|e| format!("macOS ScreenCaptureKit failed: {e}"))?;
+                let (enc, actual_fmt) =
+                    enc_res.map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
+                pixel_format = actual_fmt;
+                let mut cap = cap_res.map_err(|e| format!("macOS ScreenCaptureKit failed: {e}"))?;
+                if pixel_format != orig_pixel_format {
+                    drop(cap);
+                    cap = MacScreenCapturer::start(
+                        MacCaptureConfig {
+                            pixel_format,
+                            ..cfg
+                        },
+                        None,
+                    )
+                    .map_err(|e| format!("macOS ScreenCaptureKit NV12 fallback failed: {e}"))?;
+                }
                 if let Some(ref vd) = _virtual_display {
                     cap.attach_virtual_display(vd);
                 }
                 (enc, Some(cap))
             }
             (None, None) => {
-                let enc = MacHevcEncoder::take_prewarmed_or_new(enc_cfg)
-                    .map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
+                let (enc, actual_fmt) = init_encoder_with_p010_fallback(pixel_format, |fmt| {
+                    MacHevcEncoder::take_prewarmed_or_new(EncoderConfig {
+                        pixel_format: fmt,
+                        ..enc_cfg
+                    })
+                })
+                .map_err(|e| format!("macOS VT encoder init failed: {e}"))?;
+                pixel_format = actual_fmt;
                 (enc, None)
             }
         };
+        let enc_cfg = EncoderConfig {
+            pixel_format,
+            ..enc_cfg
+        };
+        if source == HostSourceMode::Synthetic && pixel_format != orig_pixel_format {
+            if !high_entropy_synthetic && pixel_format == PixelFormat::Nv12 {
+                fast_test_card = Some(FastTestCardNv12Generator::new(width, height));
+            }
+            synth_pb_ring = Some([
+                MacPixelBuffer::new_with_format(
+                    width,
+                    height,
+                    pixel_format,
+                    ColorMatrix::Bt709Full,
+                )
+                .map_err(|e| format!("macOS synthetic pixel buffer[0] alloc failed: {e}"))?,
+                MacPixelBuffer::new_with_format(
+                    width,
+                    height,
+                    pixel_format,
+                    ColorMatrix::Bt709Full,
+                )
+                .map_err(|e| format!("macOS synthetic pixel buffer[1] alloc failed: {e}"))?,
+            ]);
+        }
 
         stats
             .vt_hw_accel
@@ -1417,6 +1497,7 @@ pub(super) fn run_pinned_blocking_encoder(
         let is_pipewire = source != HostSourceMode::Synthetic;
         let mut pressure = RawPressure::default();
 
+        let mut pixel_format = pixel_format;
         let (width, height, fps, mut encoder) = if is_pipewire {
             let mode = if source == HostSourceMode::Virtual {
                 ScreenCastMode::Virtual
@@ -1523,26 +1604,63 @@ pub(super) fn run_pinned_blocking_encoder(
                     ..LINUX_STARTUP
                 };
                 let is_virtual = mode == ScreenCastMode::Virtual;
-                let enc = if wan_hooks.media_queue.is_some() {
-                    if is_virtual {
-                        LinuxVaapiHevcEncoder::new_pipewire_virtual_latest(
-                            enc_cfg, fd, node_id, false,
+                let requested_fmt = pixel_format;
+                let fd_backup = (requested_fmt == PixelFormat::P010)
+                    .then(|| fd.try_clone().ok())
+                    .flatten();
+                let mut primary_fd = Some(fd);
+                let mut fallback_fd = fd_backup;
+                let (enc, actual_fmt) = init_encoder_with_p010_fallback(requested_fmt, |fmt| {
+                    let use_fd = if fmt == requested_fmt {
+                        primary_fd.take()
+                    } else {
+                        fallback_fd.take()
+                    }
+                    .ok_or_else(|| {
+                        MediaError::Unavailable(
+                            "PipeWire FD unavailable for NV12 encoder fallback".into(),
+                        )
+                    })?;
+                    let cfg_for_fmt = EncoderConfig {
+                        pixel_format: fmt,
+                        ..enc_cfg
+                    };
+                    if wan_hooks.media_queue.is_some() {
+                        if is_virtual {
+                            LinuxVaapiHevcEncoder::new_pipewire_virtual_latest(
+                                cfg_for_fmt,
+                                use_fd,
+                                node_id,
+                                false,
+                            )
+                        } else {
+                            LinuxVaapiHevcEncoder::new_pipewire_latest(
+                                cfg_for_fmt,
+                                use_fd,
+                                node_id,
+                                false,
+                            )
+                        }
+                    } else if is_virtual {
+                        LinuxVaapiHevcEncoder::new(
+                            cfg_for_fmt,
+                            LinuxEncoderSource::PipeWireVirtual {
+                                fd: use_fd,
+                                node_id,
+                            },
                         )
                     } else {
-                        LinuxVaapiHevcEncoder::new_pipewire_latest(enc_cfg, fd, node_id, false)
+                        LinuxVaapiHevcEncoder::new(
+                            cfg_for_fmt,
+                            LinuxEncoderSource::PipeWire {
+                                fd: use_fd,
+                                node_id,
+                            },
+                        )
                     }
-                } else if is_virtual {
-                    LinuxVaapiHevcEncoder::new(
-                        enc_cfg,
-                        LinuxEncoderSource::PipeWireVirtual { fd, node_id },
-                    )
-                } else {
-                    LinuxVaapiHevcEncoder::new(
-                        enc_cfg,
-                        LinuxEncoderSource::PipeWire { fd, node_id },
-                    )
-                }
+                })
                 .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
+                pixel_format = actual_fmt;
                 (clamped.width, clamped.height, clamped.fps, enc)
             }
         } else {
@@ -1568,16 +1686,23 @@ pub(super) fn run_pinned_blocking_encoder(
             };
             // An idle AppSrc cannot have output. A queued error or a closed reader
             // means PLAYING failed asynchronously during the handshake.
-            let enc = prewarmed
-                .filter(|warm| warm.encoder.recv_timeout(Duration::ZERO).is_none())
-                .and_then(|warm| {
-                    warm.into_matching(enc_cfg, LinuxVaapiHevcEncoder::set_bitrate_kbps)
-                })
-                .map_or_else(
-                    || LinuxVaapiHevcEncoder::new(enc_cfg, LinuxEncoderSource::AppSrcNv12),
-                    Ok,
-                )
-                .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
+            let mut warm_opt =
+                prewarmed.filter(|warm| warm.encoder.recv_timeout(Duration::ZERO).is_none());
+            let (enc, actual_fmt) = init_encoder_with_p010_fallback(pixel_format, |fmt| {
+                let cfg_for_fmt = EncoderConfig {
+                    pixel_format: fmt,
+                    ..enc_cfg
+                };
+                if let Some(warm) = warm_opt.take()
+                    && let Some(matched) =
+                        warm.into_matching(cfg_for_fmt, LinuxVaapiHevcEncoder::set_bitrate_kbps)
+                {
+                    return Ok(matched);
+                }
+                LinuxVaapiHevcEncoder::new(cfg_for_fmt, LinuxEncoderSource::AppSrcNv12)
+            })
+            .map_err(|e| format!("Linux VA-API encoder init failed: {e}"))?;
+            pixel_format = actual_fmt;
             (clamped.width, clamped.height, clamped.fps, enc)
         };
 
@@ -2167,7 +2292,38 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
-    use super::{should_reconfigure_vaapi_vbr_bitrate, wait_frame_period_or_input_wake};
+    use super::{
+        init_encoder_with_p010_fallback, should_reconfigure_vaapi_vbr_bitrate,
+        wait_frame_period_or_input_wake,
+    };
+
+    #[test]
+    fn p010_encoder_init_failure_falls_back_gracefully_to_nv12() {
+        use plugged_in_media::PixelFormat;
+        let mut attempts = Vec::new();
+        let (label, actual_fmt) = init_encoder_with_p010_fallback(PixelFormat::P010, |fmt| {
+            attempts.push(fmt);
+            match fmt {
+                PixelFormat::P010 => Err("main-10 unsupported"),
+                PixelFormat::Nv12 => Ok("nv12-encoder"),
+                _ => Err("unexpected format"),
+            }
+        })
+        .expect("fallback to NV12 must succeed");
+        assert_eq!(attempts, vec![PixelFormat::P010, PixelFormat::Nv12]);
+        assert_eq!(label, "nv12-encoder");
+        assert_eq!(actual_fmt, PixelFormat::Nv12);
+
+        // NV12 failures are returned directly without retrying.
+        let mut nv12_attempts = 0;
+        let err = init_encoder_with_p010_fallback(PixelFormat::Nv12, |_fmt| -> Result<(), _> {
+            nv12_attempts += 1;
+            Err("hardware missing")
+        })
+        .unwrap_err();
+        assert_eq!(nv12_attempts, 1);
+        assert_eq!(err, "hardware missing");
+    }
 
     #[cfg(target_os = "linux")]
     mod prewarm {

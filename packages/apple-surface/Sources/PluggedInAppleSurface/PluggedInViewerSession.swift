@@ -867,6 +867,12 @@ final class PluggedInSessionCore: @unchecked Sendable {
         }, fallback: { PluggedInCameraState.unavailable.rawValue })
     }
 
+    func cameraCaptureWanted() -> Bool {
+        withActiveHandle({ handle in
+            plugged_in_ios_camera_capture_wanted(handle) != 0
+        }, fallback: { false })
+    }
+
     func cameraFacingCode() -> Int32 {
         withActiveHandle({ handle in
             plugged_in_ios_get_camera_facing(handle)
@@ -1713,6 +1719,12 @@ public final class PluggedInViewerSession: ObservableObject {
         cameraState = PluggedInCameraState(code: core.cameraStateCode())
         cameraFacing = PluggedInCameraFacing(code: core.cameraFacingCode())
         return ok
+    }
+
+    /// Returns `true` ONLY when local camera is enabled and an active host grant exists (`live`).
+    /// Gate `AVCaptureSession` start/stop on this rather than local toggle state alone.
+    public func cameraCaptureWanted() -> Bool {
+        core.cameraCaptureWanted()
     }
 
     /// Flip local uplink camera lens facing (`front <-> back`) and drop any active encoder.

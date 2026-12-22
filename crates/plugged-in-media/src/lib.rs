@@ -33,6 +33,26 @@ pub mod linux;
 #[cfg(target_os = "android")]
 pub mod android;
 
+/// Runtime probe for hardware HEVC Main 10 (`P010`) encoder support on the current platform.
+///
+/// Never assumes Main 10 purely from `#[cfg(target_os = ...)]`; checks VA-API on Linux and
+/// VideoToolbox on macOS, returning `false` elsewhere (or when hardware probing fails).
+#[must_use]
+pub fn probe_platform_p010_support() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::encode::probe_vaapi_p010_support()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::codec::probe_videotoolbox_p010_support()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
 /// Process-global monotonic microsecond clock for zero-alloc pipeline stage timing.
 #[inline]
 pub fn now_monotonic_us() -> u64 {

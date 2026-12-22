@@ -383,7 +383,8 @@ impl<E: CameraFrameEncoder> ViewerCameraController<E> {
         }
 
         let pre_key: EpochKey = (pre.local_gen, pre.control_seq, pre.wire_epoch, pre.facing);
-        let force_keyframe = self.last_committed_epoch_facing != Some(pre_key);
+        let pli_requested = self.source.take_keyframe_request();
+        let force_keyframe = pli_requested || self.last_committed_epoch_facing != Some(pre_key);
 
         let Some(encode_pts_us) = self.alloc_encode_pts_us(capture_ts_us) else {
             return CameraSubmitOutcome::Dropped;

@@ -264,6 +264,9 @@ uint8_t plugged_in_ios_set_mic_enabled(void *handle, uint8_t enabled);
 /* Current uplink camera state (`PLUGGED_IN_CAMERA_STATE_*`; null/legacy -> UNAVAILABLE). */
 int32_t plugged_in_ios_get_camera_state(void *handle);
 
+/* Returns 1 ONLY when local camera is enabled AND an active host grant exists (`LIVE`). */
+uint8_t plugged_in_ios_camera_capture_wanted(void *handle);
+
 /* Current uplink camera facing (`PLUGGED_IN_CAMERA_FACING_*`; null/legacy -> FRONT). */
 int32_t plugged_in_ios_get_camera_facing(void *handle);
 

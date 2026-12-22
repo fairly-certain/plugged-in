@@ -1792,6 +1792,31 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     JInt::from(android_camera_state_and_facing(viewer).0)
 }
 
+/// Return `true` ONLY when local camera is enabled AND an active host camera grant exists
+/// (`CAMERA_STATE_LIVE`), so mobile clients gate hardware camera capture on host grant.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeIsCameraCaptureWanted(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JBoolean {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(cam_mu) = viewer.camera.as_ref() else {
+        return 0;
+    };
+    let Ok(mut cam) = cam_mu.lock() else {
+        return 0;
+    };
+    JBoolean::from(cam.runtime.capture_wanted())
+}
+
 /// Return the viewer's current uplink camera lens facing (`CAMERA_FACING_*`).
 ///
 /// # Safety

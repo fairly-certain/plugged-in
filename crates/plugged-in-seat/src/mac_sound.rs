@@ -4,6 +4,13 @@
 //! legs when explicitly opted in. Even when opted in, `mac_audio_capture::start`
 //! does not open `ScreenCaptureKit` audio capture until a viewer requests the
 //! matching track.
+//!
+//! macOS virtual microphone (`PluggedInAudio.driver` HAL) and virtual camera
+//! (`PluggedInCameraExtension` CMIOExtension) remain **opt-in** via
+//! `PLUGGED_IN_HOST_VIRTUAL_MIC=1` / `PLUGGED_IN_HOST_VIRTUAL_CAM=1` (or
+//! `PLUGGED_IN_HOST_VIRTUAL_CAMERA=1`) until Developer ID notarisation is wired,
+//! and are strictly refused on view-only sessions (`!allow_input`) or when
+//! `allow_mic == Some(false)` / `allow_camera == Some(false)`.
 use plugged_in_session::{
     HostSourceMode, PinnedHostConfig, PrestartedMonitorCapture,
     audio::{AudioSource, desktop_mic_sink, desktop_mic_track_for_binding, desktop_track},
@@ -22,6 +29,26 @@ fn opted_in() -> bool {
     parse_opt_in(std::env::var("PLUGGED_IN_MAC_HOST_SOUND").ok().as_deref())
 }
 
+/// Session permission gate for uplink microphone capture/virtual mic.
+/// View-only sessions (`!allow_input`) and explicit `Some(false)` ALWAYS deny.
+pub(super) const fn mic_permitted(allow_input: bool, allow_mic: Option<bool>) -> bool {
+    allow_input
+        && match allow_mic {
+            Some(v) => v,
+            None => true,
+        }
+}
+
+/// Session permission gate for uplink camera capture/virtual camera.
+/// View-only sessions (`!allow_input`) and explicit `Some(false)` ALWAYS deny.
+pub(super) const fn camera_permitted(allow_input: bool, allow_camera: Option<bool>) -> bool {
+    allow_input
+        && match allow_camera {
+            Some(v) => v,
+            None => true,
+        }
+}
+
 fn parse_virtual_mic_opt_in(value: Option<&str>) -> bool {
     matches!(value, Some("1" | "true" | "TRUE" | "yes" | "YES"))
 }
@@ -30,8 +57,12 @@ fn virtual_mic_enabled() -> bool {
     parse_virtual_mic_opt_in(std::env::var("PLUGGED_IN_HOST_VIRTUAL_MIC").ok().as_deref())
 }
 
-fn open_opt_in_virtual_mic(binding: &str) -> Option<plugged_in_session::audio::MicSink> {
-    if !virtual_mic_enabled() {
+fn open_opt_in_virtual_mic(
+    binding: &str,
+    allow_input: bool,
+    allow_mic: Option<bool>,
+) -> Option<plugged_in_session::audio::MicSink> {
+    if !mic_permitted(allow_input, allow_mic) || !virtual_mic_enabled() {
         return None;
     }
     let track = desktop_mic_track_for_binding(binding);
@@ -52,11 +83,18 @@ fn parse_virtual_cam_opt_in(value: Option<&str>) -> bool {
 }
 
 fn virtual_cam_enabled() -> bool {
-    parse_virtual_cam_opt_in(std::env::var("PLUGGED_IN_HOST_VIRTUAL_CAM").ok().as_deref())
+    let val = std::env::var("PLUGGED_IN_HOST_VIRTUAL_CAMERA")
+        .ok()
+        .or_else(|| std::env::var("PLUGGED_IN_HOST_VIRTUAL_CAM").ok());
+    parse_virtual_cam_opt_in(val.as_deref())
 }
 
-fn open_opt_in_virtual_cam(binding: &str) -> Option<plugged_in_session::camera::CameraSink> {
-    if !virtual_cam_enabled() {
+fn open_opt_in_virtual_cam(
+    binding: &str,
+    allow_input: bool,
+    allow_camera: Option<bool>,
+) -> Option<plugged_in_session::camera::CameraSink> {
+    if !camera_permitted(allow_input, allow_camera) || !virtual_cam_enabled() {
         return None;
     }
     let track = desktop_camera_track_for_binding(binding);
@@ -103,6 +141,8 @@ pub(super) async fn run(
     cfg: PinnedHostConfig,
     prestarted: Option<PrestartedMonitorCapture>,
     binding: &str,
+    allow_mic: Option<bool>,
+    allow_camera: Option<bool>,
 ) -> Result<(), String> {
     let eligible = direct_display_eligible(
         cfg.source,
@@ -113,8 +153,9 @@ pub(super) async fn run(
     if !eligible {
         return run_desktop_host(cfg, prestarted, None).await;
     }
-    let mic = open_opt_in_virtual_mic(binding);
-    let cam = open_opt_in_virtual_cam(binding);
+    let allow_input = cfg.permissions == plugged_in_protocol::ScreenPermission::Interactive;
+    let mic = open_opt_in_virtual_mic(binding, allow_input, allow_mic);
+    let cam = open_opt_in_virtual_cam(binding, allow_input, allow_camera);
     if !opted_in() {
         return run_desktop_host_with_camera(cfg, prestarted, None, mic, cam).await;
     }
@@ -142,6 +183,31 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_only_or_denied_sessions_refuse_virtual_mic_and_camera_even_direct() {
+        assert!(!mic_permitted(false, None));
+        assert!(!mic_permitted(false, Some(false)));
+        assert!(!mic_permitted(false, Some(true)));
+        assert!(open_opt_in_virtual_mic("direct-binding", false, None).is_none());
+        assert!(open_opt_in_virtual_mic("direct-binding", false, Some(true)).is_none());
+
+        assert!(!camera_permitted(false, None));
+        assert!(!camera_permitted(false, Some(false)));
+        assert!(!camera_permitted(false, Some(true)));
+        assert!(open_opt_in_virtual_cam("direct-binding", false, None).is_none());
+        assert!(open_opt_in_virtual_cam("direct-binding", false, Some(true)).is_none());
+
+        assert!(!mic_permitted(true, Some(false)));
+        assert!(open_opt_in_virtual_mic("direct-binding", true, Some(false)).is_none());
+        assert!(!camera_permitted(true, Some(false)));
+        assert!(open_opt_in_virtual_cam("direct-binding", true, Some(false)).is_none());
+
+        assert!(mic_permitted(true, None));
+        assert!(mic_permitted(true, Some(true)));
+        assert!(camera_permitted(true, None));
+        assert!(camera_permitted(true, Some(true)));
+    }
 
     #[test]
     fn virtual_cam_requires_explicit_opt_in() {

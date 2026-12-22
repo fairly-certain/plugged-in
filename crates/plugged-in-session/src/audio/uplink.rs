@@ -34,6 +34,9 @@ pub const TAG_UMX1: [u8; 4] = *b"UMX1";
 pub const TAG_UMW1: [u8; 4] = *b"UMW1";
 pub const TAG_UME1: [u8; 4] = *b"UME1";
 pub const TAG_UMM1: [u8; 4] = *b"UMM1";
+/// Viewer-to-host opt-in re-arm datagram (`MICR`) sent when the viewer enables its mic
+/// while no active host grant exists (for example after the 90 s offer window expired).
+pub const TAG_MICR: [u8; 4] = *b"MICR";
 pub const MIC_CONTROL_LEN: usize = 13;
 pub const MIC_CONTROL_SEQ_LEN: usize = 21;
 
@@ -160,10 +163,15 @@ fn stamp_mic_generation(packet: &mut [u8], generation: NonZeroU64) {
     }
 }
 
+pub(crate) fn mic_rearm_message(track: MicTrack) -> [u8; MIC_CONTROL_LEN] {
+    mic_hint(track, TAG_MICR)
+}
+
 #[must_use]
 pub(crate) fn is_host_mic_control_datagram(dgram: &[u8]) -> bool {
     (dgram.len() == MIC_CONTROL_SEQ_LEN && matches!(&dgram[0..4], b"UMQ1" | b"UMP1" | b"UMM1"))
-        || (dgram.len() == MIC_CONTROL_LEN && matches!(&dgram[0..4], b"UMX1" | b"UMW1" | b"UME1"))
+        || (dgram.len() == MIC_CONTROL_LEN
+            && matches!(&dgram[0..4], b"UMX1" | b"UMW1" | b"UME1" | b"MICR"))
 }
 
 #[must_use]
@@ -309,6 +317,7 @@ struct SourceState {
     pending_hint: bool,
     locally_muted: bool,
     send_local_mute_hint: bool,
+    send_rearm: bool,
     failed: bool,
     stats: MicStats,
 }
@@ -320,6 +329,7 @@ impl SourceState {
         self.queue.clear();
         self.pending_hint = false;
         self.send_local_mute_hint = false;
+        self.send_rearm = false;
         self.control_seq = self.control_seq.max(seq);
         self.paused_seq = Some(seq);
         self.send_pause_ack_seq = Some(seq);
@@ -331,6 +341,7 @@ impl SourceState {
         self.queue.clear();
         self.pending_hint = false;
         self.send_local_mute_hint = false;
+        self.send_rearm = false;
         self.send_pause_ack_seq = None;
         self.send_stop |= self.until.take().is_some();
     }
@@ -501,6 +512,22 @@ impl MicSource {
         }
         s.awaiting_consent = false;
         s.pending_hint = false;
+        if s.until.is_none() {
+            s.send_rearm = true;
+            self.0.wake();
+        }
+        true
+    }
+
+    /// Explicitly request that an authorized host re-arm an expired/idle mic offer (`MICR`).
+    /// No-op when revoked or while an active host lease is already present.
+    pub fn request_rearm(&self) -> bool {
+        let mut s = self.0.state.lock().unwrap();
+        if s.revoked || s.until.is_some_and(|end| Instant::now() < end) {
+            return false;
+        }
+        s.send_rearm = true;
+        self.0.wake();
         true
     }
 
@@ -542,9 +569,14 @@ impl MicSource {
         s.locally_muted = muted;
         if muted && !s.revoked && s.until.is_some() {
             s.send_local_mute_hint = true;
+            s.send_rearm = false;
             self.0.wake();
         } else if !muted {
             s.send_local_mute_hint = false;
+            if !s.revoked && s.until.is_none() {
+                s.send_rearm = true;
+                self.0.wake();
+            }
         }
         s.local_gen
     }
@@ -817,6 +849,8 @@ fn drain_shared(
             TAG_UMM1,
             s.local_gen,
         )))
+    } else if std::mem::take(&mut s.send_rearm) && s.until.is_none() {
+        Some(Bytes::copy_from_slice(&mic_rearm_message(shared.track)))
     } else if std::mem::take(&mut s.pending_hint) {
         Some(Bytes::copy_from_slice(&mic_hint(shared.track, TAG_UMW1)))
     } else {
@@ -1345,6 +1379,7 @@ impl MicSink {
     #[must_use]
     pub fn is_mic_datagram(&self, bytes: &[u8]) -> bool {
         bytes == mic_stop_message(self.track)
+            || bytes == mic_rearm_message(self.track)
             || parse_mic_sequenced(self.track, TAG_UMP1, bytes).is_some()
             || parse_mic_sequenced(self.track, TAG_UMM1, bytes).is_some()
             || bytes == mic_hint(self.track, TAG_UME1)
@@ -1352,10 +1387,42 @@ impl MicSink {
             || MicTrack::is_mic(bytes)
     }
 
+    /// Re-arm an expired/idle (non-stopped) host mic offer in response to viewer `MICR`.
+    /// Returns `true` when the offer was re-armed and the caller should immediately tick
+    /// to emit a fresh `UMQ1`.
+    pub fn handle_rearm(&mut self, bytes: &[u8]) -> bool {
+        if bytes != mic_rearm_message(self.track) {
+            return false;
+        }
+        self.apply_pending_control();
+        if self.stopped || !self.peer_umic {
+            return false;
+        }
+        if !self.opted_in || self.muted || self.status.get() == MicState::TimedOut {
+            self.control_seq = self.control_seq.saturating_add(1);
+            self.opted_in = true;
+            self.muted = false;
+            self.waiting_since = None;
+            self.last_hint = None;
+            self.last = None;
+            self.highest_index = 0;
+            self.send_pause = false;
+            self.pause_until = None;
+            self.status.set(MicState::Waiting);
+            self.receiver.mute(false);
+            return true;
+        }
+        false
+    }
+
     /// Receive an uplink mic datagram. `MIC2` redundancy is accepted strictly on `VO`
     /// (`allow_redundancy = true`) when the peer negotiated both `UMIC` and `ARED`.
     pub fn receive_on_lane(&mut self, bytes: &[u8], now: Instant, allow_redundancy: bool) -> bool {
         self.apply_pending_control();
+        if bytes == mic_rearm_message(self.track) {
+            let _ = self.handle_rearm(bytes);
+            return true;
+        }
         if bytes == mic_stop_message(self.track) {
             self.revoke();
             return true;
@@ -2880,6 +2947,61 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(host_sink.receive_on_lane(&fresh, now + RENEW, true));
+        assert_eq!(host_sink.state(), MicState::Receiving);
+        assert_eq!(rec.packets.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn micr_rearms_expired_host_after_90s_and_delivers_live_audio() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 901);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 902);
+        let rec = Arc::new(RecordingReceiver::default());
+        let mut host_sink = MicSink::new(TRACK, rec.clone());
+        host_sink.set_peer_umic(true);
+        let (mic_source, mic_grant) = MicSource::pending(TRACK);
+        let viewer_drainer = mic_grant.drainer();
+        viewer_drainer.mark_vo_active();
+
+        let t0 = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0));
+        let _ = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        // Advance past 90 s APPROVAL_TIMEOUT so host cancels to TimedOut.
+        let t_expired = t0 + Duration::from_secs(95);
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t_expired));
+        assert_eq!(host_sink.state(), MicState::TimedOut);
+
+        while tokio::time::timeout(Duration::from_millis(20), viewer_vo.recv_raw_datagram())
+            .await
+            .is_ok()
+        {}
+
+        // Viewer enables mic -> authorises & emits MICR.
+        assert!(mic_source.authorise());
+        viewer_drainer.drain_paired(&viewer_vo, &viewer_vi);
+        let micr = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(micr.as_ref(), mic_rearm_message(TRACK));
+
+        // Host re-arms and immediately emits a fresh UMQ1.
+        assert!(host_sink.handle_rearm(&micr));
+        assert_eq!(host_sink.state(), MicState::Waiting);
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t_expired + RENEW));
+        let umq1 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let seq = parse_mic_sequenced(TRACK, TAG_UMQ1, &umq1).expect("valid UMQ1");
+        assert!(mic_grant.0.renew(&umq1, Instant::now(), true));
+
+        // Audio stamped with the new epoch is accepted and delivered!
+        let mut pkt = mic1(1);
+        stamp_mic_generation(&mut pkt, epoch_generation(TRACK.generation, seq));
+        assert!(host_sink.receive_on_lane(&pkt, t_expired + RENEW * 2, true));
         assert_eq!(host_sink.state(), MicState::Receiving);
         assert_eq!(rec.packets.lock().unwrap().len(), 1);
     }

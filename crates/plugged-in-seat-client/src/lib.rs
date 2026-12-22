@@ -792,6 +792,8 @@ impl SeatClient for FakeSeatClient {
                     max_fps: *max_fps,
                     pifs_capabilities: None,
                     video_chroma: None,
+                    allow_mic: None,
+                    allow_camera: None,
                 };
                 self.screen_sessions().insert(session_id.clone(), session);
                 Ok(SeatResponse::ScreenOffer { offer })
@@ -954,6 +956,8 @@ mod tests {
             max_fps: None,
             pifs_capabilities: None,
             video_chroma: None,
+            allow_mic: None,
+            allow_camera: None,
         }
     }
 

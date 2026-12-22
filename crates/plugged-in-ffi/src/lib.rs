@@ -572,6 +572,16 @@ impl<E: CameraFrameEncoder> MobileCameraRuntime<E> {
         )
     }
 
+    /// Whether mobile camera hardware capture should be actively running.
+    ///
+    /// Returns `true` ONLY when local camera is enabled AND an active host camera grant
+    /// exists (`CAMERA_STATE_LIVE`). Always `false` for `Off`, `AwaitingHost`, `Muted`,
+    /// `Unavailable`, and `CaptureFailed`.
+    #[must_use]
+    pub fn capture_wanted(&mut self) -> bool {
+        self.state_code() == CAMERA_STATE_LIVE
+    }
+
     /// Current local facing preference (`CAMERA_FACING_*`), reconciled against host flips.
     #[must_use]
     pub fn facing_code(&mut self) -> u8 {
@@ -609,7 +619,8 @@ impl<E: CameraFrameEncoder> MobileCameraRuntime<E> {
     }
 
     /// Toggle local lens facing (`Front <-> Rear`), clear queued frames, advance the capture
-    /// fence, and drop any active encoder so no stale pixels from the previous lens can escape.
+    /// fence, drop any active encoder so no stale pixels from the previous lens can escape,
+    /// and send `CAMF` so the host advances its epoch and replies with a fresh `UCQ1`.
     ///
     /// Frame emission remains gated until both `local_facing` and host-authoritative facing
     /// agree via `UCQ1`/`UCF1`.
@@ -620,6 +631,7 @@ impl<E: CameraFrameEncoder> MobileCameraRuntime<E> {
         self.flip_since_us = Some(now_us);
         self.local_fence_us = self.local_fence_us.max(now_us);
         self.ctrl.source().clear_queued_frames();
+        let _ = self.ctrl.source().request_facing(self.local_facing);
         self.ctrl.reset();
         let _ = self.reconcile_lifecycle();
         self.local_facing
@@ -1972,12 +1984,18 @@ mod tests {
         #[test]
         fn local_flip_clears_queue_drops_encoder_fences_old_lens_and_syncs_host_flip() {
             let mut rig = TestRig::new(22);
+            assert!(!rig.runtime.capture_wanted());
             assert!(rig.runtime.set_enabled(true));
+            // Local enable without host grant reports AwaitingHost and MUST NOT start capture.
+            assert_eq!(rig.runtime.state_code(), CAMERA_STATE_AWAITING_HOST);
+            assert!(!rig.runtime.capture_wanted());
             assert!(rig.grant.handle_control(
                 &build_ucq1(rig.track, 1, CameraFacing::Front, 0),
                 Instant::now(),
                 true,
             ));
+            assert_eq!(rig.runtime.state_code(), CAMERA_STATE_LIVE);
+            assert!(rig.runtime.capture_wanted());
 
             // Encode one Front frame so encoder is allocated and CameraSource has a queued frame.
             std::thread::sleep(Duration::from_millis(2));
