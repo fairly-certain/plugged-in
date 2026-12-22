@@ -32,6 +32,7 @@ pub mod android;
 #[cfg(target_os = "ios")]
 pub mod apple;
 
+pub mod viewport;
 pub mod wan_hud;
 
 /// Android `MotionEvent.ACTION_DOWN`.
@@ -1189,6 +1190,16 @@ pub fn touch_to_input_events(
         }
         _ => [None, None],
     }
+}
+
+/// Assign the next shared monotonic sequence number from `seq` to an `InputEvent` produced by
+/// a gesture or viewport state machine so touch, Pencil, mouse, scroll, and keyboard inputs never
+/// collide in per-button stale-sequence checks.
+#[inline]
+#[must_use]
+pub fn stamp_event_seq(seq: &AtomicU64, mut ev: InputEvent) -> InputEvent {
+    ev.seq = seq.fetch_add(1, Ordering::Relaxed) + 1;
+    ev
 }
 
 /// Construct a normalized absolute pointer move (`MouseAbs`, `0..=65535`).

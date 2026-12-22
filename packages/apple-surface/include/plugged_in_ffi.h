@@ -294,6 +294,119 @@ uint8_t plugged_in_ios_push_camera_nv12(
     uint64_t capture_ts_us
 );
 
+/* ---- Mobile Viewport Zoom & Unified Multi-Touch Arbitration ---- */
+
+#define PLUGGED_IN_VIEWPORT_FLAG_ZOOMED (1u << 0)
+#define PLUGGED_IN_VIEWPORT_FLAG_NEEDS_TICK (1u << 1)
+#define PLUGGED_IN_VIEWPORT_FLAG_HAPTIC (1u << 2)
+#define PLUGGED_IN_VIEWPORT_FLAG_PREDICTED_CURSOR (1u << 3)
+#define PLUGGED_IN_VIEWPORT_FLAG_TRANSFORM_CHANGED (1u << 4)
+#define PLUGGED_IN_VIEWPORT_FLAG_PINCH_ACTIVE (1u << 5)
+
+typedef struct {
+    float origin_x;
+    float origin_y;
+    float content_w;
+    float content_h;
+    float fit_w;
+    float fit_h;
+    float zoom;
+    float max_zoom;
+    float cursor_norm_x;
+    float cursor_norm_y;
+    uint32_t flags;
+} PluggedInViewportState;
+
+typedef struct {
+    uint32_t id;
+    float x_pt;
+    float y_pt;
+    int32_t phase;
+} PluggedInTouchFramePoint;
+
+void *plugged_in_ios_viewport_create(int32_t mode);
+void plugged_in_ios_viewport_destroy(void *vp);
+void plugged_in_ios_viewport_set_layout(
+    void *vp,
+    float view_w,
+    float view_h,
+    float inset_top,
+    float inset_bottom,
+    float inset_left,
+    float inset_right,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_set_video_size(
+    void *vp,
+    uint32_t video_w,
+    uint32_t video_h,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_set_reduce_motion(
+    void *vp,
+    uint8_t reduce_motion,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_set_mode(
+    void *vp,
+    void *session_handle,
+    int32_t mode,
+    uint64_t ts_us,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_sync_cursor(
+    void *vp,
+    float norm_x,
+    float norm_y,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_touch_frame(
+    void *vp,
+    void *session_handle,
+    const PluggedInTouchFramePoint *points,
+    uint32_t count,
+    uint64_t ts_us,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_tick(
+    void *vp,
+    void *session_handle,
+    uint64_t ts_us,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_toggle_zoom(
+    void *vp,
+    uint64_t ts_us,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_reset_fit(
+    void *vp,
+    uint64_t ts_us,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_zoom_by(
+    void *vp,
+    float factor,
+    uint64_t ts_us,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_pan_by(
+    void *vp,
+    float dx_pt,
+    float dy_pt,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_cancel(
+    void *vp,
+    void *session_handle,
+    uint64_t ts_us,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_get(
+    void *vp,
+    PluggedInViewportState *out
+);
+
 void plugged_in_ios_stop_viewer(void *handle);
 
 #ifdef __cplusplus

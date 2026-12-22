@@ -79,6 +79,17 @@ public final class PluggedInNativeBridge {
     public static final int CAMERA_FACING_FRONT = 0;
     public static final int CAMERA_FACING_BACK = 1;
 
+    /** Viewport state flags matching {@code plugged_in_core::viewport::VIEWPORT_FLAG_*}. */
+    public static final int VIEWPORT_FLAG_ZOOMED = 1 << 0;
+    public static final int VIEWPORT_FLAG_NEEDS_TICK = 1 << 1;
+    public static final int VIEWPORT_FLAG_HAPTIC = 1 << 2;
+    public static final int VIEWPORT_FLAG_PREDICTED_CURSOR = 1 << 3;
+    public static final int VIEWPORT_FLAG_TRANSFORM_CHANGED = 1 << 4;
+    public static final int VIEWPORT_FLAG_PINCH_ACTIVE = 1 << 5;
+
+    /** Number of floats packed into the JNI viewport snapshot output array. */
+    public static final int VIEWPORT_STATE_FLOAT_LEN = 11;
+
     /** Stress presets accepted by {@link #stressStart(long, String)}. */
     public static final String STRESS_PATH_ROAM = "path_roam";
     public static final String STRESS_NETEM_LOSS_2PCT = "netem_loss_2pct";
@@ -224,6 +235,116 @@ public final class PluggedInNativeBridge {
 
     public static long getCursorPacked(long handle) {
         return (LOADED && handle != 0L) ? nativeGetPackedCursor(handle) : 0L;
+    }
+
+    public static long getVideoSizePacked(long handle) {
+        return (LOADED && handle != 0L) ? nativeGetVideoSizePacked(handle) : 0L;
+    }
+
+    public static long viewportCreate(int mode) {
+        return LOADED ? nativeViewportCreate(mode) : 0L;
+    }
+
+    public static void viewportDestroy(long vp) {
+        if (LOADED && vp != 0L) {
+            nativeViewportDestroy(vp);
+        }
+    }
+
+    public static void viewportSetLayout(
+            long vp,
+            float viewW,
+            float viewH,
+            float insetTop,
+            float insetBottom,
+            float insetLeft,
+            float insetRight,
+            float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportSetLayout(vp, viewW, viewH, insetTop, insetBottom, insetLeft, insetRight, outState);
+        }
+    }
+
+    public static void viewportSetVideoSize(long vp, int videoW, int videoH, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportSetVideoSize(vp, videoW, videoH, outState);
+        }
+    }
+
+    public static void viewportSetReduceMotion(long vp, boolean reduceMotion, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportSetReduceMotion(vp, reduceMotion, outState);
+        }
+    }
+
+    public static void viewportSetMode(
+            long vp, long sessionHandle, int mode, long tsUs, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportSetMode(vp, sessionHandle, mode, tsUs, outState);
+        }
+    }
+
+    public static void viewportSyncCursor(long vp, float normX, float normY, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportSyncCursor(vp, normX, normY, outState);
+        }
+    }
+
+    public static void viewportTouchFrame(
+            long vp,
+            long sessionHandle,
+            int[] ids,
+            float[] xs,
+            float[] ys,
+            int[] phases,
+            int count,
+            long tsUs,
+            float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportTouchFrame(vp, sessionHandle, ids, xs, ys, phases, count, tsUs, outState);
+        }
+    }
+
+    public static void viewportTick(long vp, long sessionHandle, long tsUs, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportTick(vp, sessionHandle, tsUs, outState);
+        }
+    }
+
+    public static void viewportToggleZoom(long vp, long tsUs, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportToggleZoom(vp, tsUs, outState);
+        }
+    }
+
+    public static void viewportResetFit(long vp, long tsUs, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportResetFit(vp, tsUs, outState);
+        }
+    }
+
+    public static void viewportZoomBy(long vp, float factor, long tsUs, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportZoomBy(vp, factor, tsUs, outState);
+        }
+    }
+
+    public static void viewportPanBy(long vp, float dxPt, float dyPt, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportPanBy(vp, dxPt, dyPt, outState);
+        }
+    }
+
+    public static void viewportCancel(long vp, long sessionHandle, long tsUs, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportCancel(vp, sessionHandle, tsUs, outState);
+        }
+    }
+
+    public static void viewportGet(long vp, float[] outState) {
+        if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
+            nativeViewportGet(vp, outState);
+        }
     }
 
     public static void dumpFlightRecorder(long handle, String path, String reason) {
@@ -482,6 +603,63 @@ public final class PluggedInNativeBridge {
     private static native void nativeForceKeyframe(long handle);
 
     private static native long nativeGetPackedCursor(long handle);
+
+    private static native long nativeGetVideoSizePacked(long handle);
+
+    private static native long nativeViewportCreate(int mode);
+
+    private static native void nativeViewportDestroy(long vp);
+
+    private static native void nativeViewportSetLayout(
+            long vp,
+            float viewW,
+            float viewH,
+            float insetTop,
+            float insetBottom,
+            float insetLeft,
+            float insetRight,
+            float[] outState);
+
+    private static native void nativeViewportSetVideoSize(
+            long vp, int videoW, int videoH, float[] outState);
+
+    private static native void nativeViewportSetReduceMotion(
+            long vp, boolean reduceMotion, float[] outState);
+
+    private static native void nativeViewportSetMode(
+            long vp, long sessionHandle, int mode, long tsUs, float[] outState);
+
+    private static native void nativeViewportSyncCursor(
+            long vp, float normX, float normY, float[] outState);
+
+    private static native void nativeViewportTouchFrame(
+            long vp,
+            long sessionHandle,
+            int[] ids,
+            float[] xs,
+            float[] ys,
+            int[] phases,
+            int count,
+            long tsUs,
+            float[] outState);
+
+    private static native void nativeViewportTick(
+            long vp, long sessionHandle, long tsUs, float[] outState);
+
+    private static native void nativeViewportToggleZoom(long vp, long tsUs, float[] outState);
+
+    private static native void nativeViewportResetFit(long vp, long tsUs, float[] outState);
+
+    private static native void nativeViewportZoomBy(
+            long vp, float factor, long tsUs, float[] outState);
+
+    private static native void nativeViewportPanBy(
+            long vp, float dxPt, float dyPt, float[] outState);
+
+    private static native void nativeViewportCancel(
+            long vp, long sessionHandle, long tsUs, float[] outState);
+
+    private static native void nativeViewportGet(long vp, float[] outState);
 
     private static native void nativeDumpFlightRecorder(long handle, String path, String reason);
 

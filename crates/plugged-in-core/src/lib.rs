@@ -17,6 +17,7 @@ pub mod gesture;
 pub mod host;
 pub mod packer;
 pub mod telemetry;
+pub mod viewport;
 
 #[cfg(feature = "engine")]
 pub use clipboard::{
@@ -46,3 +47,10 @@ pub use plugged_in_transport::{
     BulkPressureFeed, BulkTransferStats, BulkYieldMode, BulkYieldPolicy,
 };
 pub use telemetry::LatencyRing;
+pub use viewport::{
+    DEFAULT_SNAP_TO_FIT_THRESHOLD, DEFAULT_TOGGLE_ZOOM, MAX_MAX_ZOOM, MAX_VIEWPORT_EVENTS,
+    MIN_MAX_ZOOM, MIN_ZOOM, TouchFramePoint, VIEWPORT_FLAG_HAPTIC, VIEWPORT_FLAG_NEEDS_TICK,
+    VIEWPORT_FLAG_PINCH_ACTIVE, VIEWPORT_FLAG_PREDICTED_CURSOR, VIEWPORT_FLAG_TRANSFORM_CHANGED,
+    VIEWPORT_FLAG_ZOOMED, ViewportConfig, ViewportInsets, ViewportSnapshot, ViewportTouchEngine,
+    empty_viewport_event_buf,
+};

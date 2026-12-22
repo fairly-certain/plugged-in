@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use plugged_in_core::{
-    TouchGestureEngine, TouchMode, TouchPhase, TouchPoint, empty_gesture_event_buf,
+    MAX_TOUCH_FINGERS, TouchFramePoint, TouchGestureEngine, TouchMode, TouchPhase, TouchPoint,
+    ViewportInsets, empty_gesture_event_buf, empty_viewport_event_buf,
 };
 use plugged_in_media::apple::{AppleAvcEncoder, ca_media_time_to_monotonic_us};
 use plugged_in_media::camera::CameraEncodeConfig;
@@ -28,6 +29,10 @@ use plugged_in_session::{
     spawn_pinned_viewer_with_camera,
 };
 
+use crate::viewport::{
+    PluggedInTouchFramePoint, PluggedInViewportState, ViewportHandle, decode_touch_mode,
+    decode_touch_phase,
+};
 use crate::{
     CAMERA_FACING_FRONT, CAMERA_STATE_UNAVAILABLE, CursorSnapshot, MIC_STATE_UNAVAILABLE,
     MobileCameraRuntime, MobileSessionMetaContext, PinnedReadyPayload, ProbeStatsSnapshot,
@@ -36,7 +41,7 @@ use crate::{
     camera_state_str, derive_mic_state, link_status_str, make_key_event, make_mouse_button_event,
     make_pointer_move_event, make_scroll_continuous_event, mic_state_str, quality_preset_code,
     quality_preset_from_code, quality_preset_str, sound_state_code, sound_state_str,
-    validate_camera_nv12_ffi,
+    stamp_event_seq, validate_camera_nv12_ffi,
 };
 
 /// C callback invoked from the session decode thread whenever a new hardware-decoded video frame
@@ -757,8 +762,23 @@ pub unsafe extern "C" fn plugged_in_ios_set_touch_mode(handle: *mut c_void, mode
     } else {
         TouchMode::Direct
     };
-    if let Ok(mut st) = viewer.state.lock() {
-        st.gesture.set_mode(target);
+    let mut cancel_events = empty_gesture_event_buf();
+    let cancel_count = viewer
+        .state
+        .lock()
+        .ok()
+        .map(|mut st| {
+            let n = st
+                .gesture
+                .cancel_all(now_monotonic_us(), &mut cancel_events);
+            st.gesture.set_mode(target);
+            n
+        })
+        .unwrap_or(0);
+    if let Some(ref session) = viewer.session {
+        for ev in &cancel_events[..cancel_count] {
+            session.forward_input(stamp_event_seq(&viewer.input_seq, *ev));
+        }
     }
 }
 
@@ -810,7 +830,7 @@ pub unsafe extern "C" fn plugged_in_ios_send_touch(
         })
         .unwrap_or(0);
     for ev in &events[..count] {
-        session.forward_input(*ev);
+        session.forward_input(stamp_event_seq(&viewer.input_seq, *ev));
     }
 }
 
@@ -1445,6 +1465,374 @@ unsafe fn viewer_session<'a>(handle: *mut c_void) -> Option<&'a ViewerSessionBac
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
     viewer.session.as_ref()
+}
+
+/// Forward a slice of viewport-emitted `InputEvent`s to an optional live `IosViewerHandle`,
+/// stamping every event with the handle's single monotonic `input_seq`.
+///
+/// # Safety
+/// `session_handle` must be null or a live `IosViewerHandle` pointer.
+unsafe fn forward_viewport_events(
+    session_handle: *mut c_void,
+    events: &[plugged_in_protocol::InputEvent],
+) {
+    if session_handle.is_null() || events.is_empty() {
+        return;
+    }
+    // SAFETY: Caller guarantees `session_handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*session_handle.cast::<IosViewerHandle>() };
+    if let Some(ref session) = viewer.session {
+        for ev in events {
+            session.forward_input(stamp_event_seq(&viewer.input_seq, *ev));
+        }
+    }
+}
+
+#[inline]
+unsafe fn write_viewport_state(
+    out: *mut PluggedInViewportState,
+    snap: plugged_in_core::ViewportSnapshot,
+) {
+    if !out.is_null() {
+        // SAFETY: Caller provides a valid writable `PluggedInViewportState` pointer.
+        unsafe { *out = PluggedInViewportState::from(snap) };
+    }
+}
+
+/// Create a UI-thread viewport & multi-touch gesture handle that survives viewer reconnects.
+#[unsafe(no_mangle)]
+pub extern "C" fn plugged_in_ios_viewport_create(mode: i32) -> *mut c_void {
+    let handle = Box::new(ViewportHandle::new(decode_touch_mode(mode)));
+    Box::into_raw(handle).cast()
+}
+
+/// Destroy a viewport handle created by [`plugged_in_ios_viewport_create`].
+///
+/// # Safety
+/// `vp` must be null or a live pointer not used again after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_destroy(vp: *mut c_void) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Reclaims the `Box<ViewportHandle>` created by `plugged_in_ios_viewport_create`.
+    unsafe { drop(Box::from_raw(vp.cast::<ViewportHandle>())) };
+}
+
+/// Update logical view bounds and safe/overlay insets (`top`, `bottom`, `left`, `right`).
+///
+/// # Safety
+/// `vp` must be null or a live `ViewportHandle`; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_set_layout(
+    vp: *mut c_void,
+    view_w: f32,
+    view_h: f32,
+    inset_top: f32,
+    inset_bottom: f32,
+    inset_left: f32,
+    inset_right: f32,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let snap = handle.set_layout(
+        view_w,
+        view_h,
+        ViewportInsets::new(inset_top, inset_bottom, inset_left, inset_right),
+    );
+    // SAFETY: `out` checked for null inside `write_viewport_state`.
+    unsafe { write_viewport_state(out, snap) };
+}
+
+/// Update decoded remote video dimensions in pixels.
+///
+/// # Safety
+/// `vp` must be null or a live `ViewportHandle`; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_set_video_size(
+    vp: *mut c_void,
+    video_w: u32,
+    video_h: u32,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let snap = handle.set_video_size(video_w, video_h);
+    // SAFETY: `out` checked for null inside `write_viewport_state`.
+    unsafe { write_viewport_state(out, snap) };
+}
+
+/// Update Reduce Motion preference (`reduce_motion != 0` disables snap/toggle animations).
+///
+/// # Safety
+/// `vp` must be null or a live `ViewportHandle`; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_set_reduce_motion(
+    vp: *mut c_void,
+    reduce_motion: u8,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let snap = handle.set_reduce_motion(reduce_motion != 0);
+    // SAFETY: `out` checked for null inside `write_viewport_state`.
+    unsafe { write_viewport_state(out, snap) };
+}
+
+/// Switch touch mode (`0 = Direct`, `1 = Trackpad`), cancelling any active gesture cleanly.
+///
+/// # Safety
+/// `vp` and `session_handle` must be null or live handles; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_set_mode(
+    vp: *mut c_void,
+    session_handle: *mut c_void,
+    mode: i32,
+    ts_us: u64,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let event_ts = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let mut events = empty_viewport_event_buf();
+    let (n, snap) = handle.set_mode(decode_touch_mode(mode), event_ts, &mut events);
+    // SAFETY: Caller guarantees `session_handle` is null or live.
+    unsafe {
+        forward_viewport_events(session_handle, &events[..n]);
+        write_viewport_state(out, snap);
+    }
+}
+
+/// Seed the viewport's virtual cursor from a host `PICR` snapshot without moving the viewport.
+///
+/// # Safety
+/// `vp` must be null or a live `ViewportHandle`; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_sync_cursor(
+    vp: *mut c_void,
+    norm_x: f32,
+    norm_y: f32,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let snap = handle.sync_remote_cursor(norm_x, norm_y);
+    // SAFETY: `out` checked for null inside `write_viewport_state`.
+    unsafe { write_viewport_state(out, snap) };
+}
+
+/// Process an atomic multi-touch frame in view logical points and forward emitted input events
+/// to `session_handle` (when non-null).
+///
+/// # Safety
+/// `vp` and `session_handle` must be null or live; `points` must be valid for `count` items.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_touch_frame(
+    vp: *mut c_void,
+    session_handle: *mut c_void,
+    points: *const PluggedInTouchFramePoint,
+    count: u32,
+    ts_us: u64,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let mut buf = [TouchFramePoint::new(0, 0.0, 0.0, TouchPhase::Move); MAX_TOUCH_FINGERS];
+    let mut len = 0usize;
+    if !points.is_null() && count > 0 {
+        let cap = (count as usize).min(MAX_TOUCH_FINGERS);
+        // SAFETY: Caller guarantees `points` is readable for at least `count` elements.
+        let slice = unsafe { std::slice::from_raw_parts(points, cap) };
+        for p in slice {
+            if let Some(phase) = decode_touch_phase(p.phase) {
+                buf[len] = TouchFramePoint::new(p.id, p.x_pt, p.y_pt, phase);
+                len += 1;
+            }
+        }
+    }
+    let event_ts = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let mut events = empty_viewport_event_buf();
+    let (n, snap) = handle.process_frame(&buf[..len], event_ts, &mut events);
+    // SAFETY: Caller guarantees `session_handle` is null or live.
+    unsafe {
+        forward_viewport_events(session_handle, &events[..n]);
+        write_viewport_state(out, snap);
+    }
+}
+
+/// Advance viewport timers (hold-drag arm, delayed tap release, edge auto-pan, snap animation).
+///
+/// # Safety
+/// `vp` and `session_handle` must be null or live; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_tick(
+    vp: *mut c_void,
+    session_handle: *mut c_void,
+    ts_us: u64,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let event_ts = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let mut events = empty_viewport_event_buf();
+    let (n, snap) = handle.tick(event_ts, &mut events);
+    // SAFETY: Caller guarantees `session_handle` is null or live.
+    unsafe {
+        forward_viewport_events(session_handle, &events[..n]);
+        write_viewport_state(out, snap);
+    }
+}
+
+/// Toggle between aspect-fit (`1.0x`) and last zoom level (default `2.0x`).
+///
+/// # Safety
+/// `vp` must be null or live; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_toggle_zoom(
+    vp: *mut c_void,
+    ts_us: u64,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let event_ts = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let snap = handle.toggle_zoom(event_ts);
+    // SAFETY: `out` checked for null inside `write_viewport_state`.
+    unsafe { write_viewport_state(out, snap) };
+}
+
+/// Reset zoom cleanly to aspect-fit (`1.0x`).
+///
+/// # Safety
+/// `vp` must be null or live; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_reset_fit(
+    vp: *mut c_void,
+    ts_us: u64,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let event_ts = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let snap = handle.reset_fit(event_ts);
+    // SAFETY: `out` checked for null inside `write_viewport_state`.
+    unsafe { write_viewport_state(out, snap) };
+}
+
+/// Programmatic multiplicative zoom (for example VoiceOver actions).
+///
+/// # Safety
+/// `vp` must be null or live; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_zoom_by(
+    vp: *mut c_void,
+    factor: f32,
+    ts_us: u64,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let event_ts = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let snap = handle.zoom_by(factor, event_ts);
+    // SAFETY: `out` checked for null inside `write_viewport_state`.
+    unsafe { write_viewport_state(out, snap) };
+}
+
+/// Programmatic pan in logical view points (for accessibility actions).
+///
+/// # Safety
+/// `vp` must be null or live; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_pan_by(
+    vp: *mut c_void,
+    dx_pt: f32,
+    dy_pt: f32,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let snap = handle.pan_by(dx_pt, dy_pt);
+    // SAFETY: `out` checked for null inside `write_viewport_state`.
+    unsafe { write_viewport_state(out, snap) };
+}
+
+/// Cancel all active contacts, end any open scroll, and release any held mouse button.
+///
+/// # Safety
+/// `vp` and `session_handle` must be null or live; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_cancel(
+    vp: *mut c_void,
+    session_handle: *mut c_void,
+    ts_us: u64,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let event_ts = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let mut events = empty_viewport_event_buf();
+    let (n, snap) = handle.cancel(event_ts, &mut events);
+    // SAFETY: Caller guarantees `session_handle` is null or live.
+    unsafe {
+        forward_viewport_events(session_handle, &events[..n]);
+        write_viewport_state(out, snap);
+    }
+}
+
+/// Read the latest render-ready viewport snapshot.
+///
+/// # Safety
+/// `vp` must be null or live; `out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_get(
+    vp: *mut c_void,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let snap = handle.take_snapshot();
+    // SAFETY: `out` checked for null inside `write_viewport_state`.
+    unsafe { write_viewport_state(out, snap) };
 }
 
 /// Free a C string previously returned by `plugged_in_ios_*` functions.

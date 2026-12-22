@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use plugged_in_core::{
-    TouchGestureEngine, TouchMode, TouchPhase, TouchPoint, empty_gesture_event_buf,
+    MAX_TOUCH_FINGERS, TouchFramePoint, TouchGestureEngine, TouchMode, TouchPhase, TouchPoint,
+    ViewportInsets, empty_gesture_event_buf, empty_viewport_event_buf,
 };
 use plugged_in_media::android::{
     ANativeWindow, AndroidAvcEncoder, AndroidSurfaceDecoderFactory, SendNativeWindow,
@@ -27,6 +28,10 @@ use plugged_in_session::{
     spawn_pinned_viewer_with_camera,
 };
 
+use crate::viewport::{
+    VIEWPORT_STATE_FLOAT_LEN, ViewportHandle, decode_touch_mode, decode_touch_phase,
+    pack_video_size, pack_viewport_snapshot_floats,
+};
 use crate::{
     CAMERA_FACING_FRONT, CAMERA_STATE_UNAVAILABLE, CursorSnapshot, MIC_STATE_UNAVAILABLE,
     MobileCameraRuntime, MobileSessionMetaContext, PinnedReadyPayload, ProbeStatsSnapshot,
@@ -45,6 +50,8 @@ pub type JObject = *mut c_void;
 pub type JClass = JObject;
 pub type JString = JObject;
 pub type JByteArray = JObject;
+pub type JIntArray = JObject;
+pub type JFloatArray = JObject;
 pub type JInt = i32;
 pub type JLong = i64;
 pub type JFloat = f32;
@@ -106,6 +113,9 @@ const JNI_IDX_GET_STRING_UTF_CHARS: usize = 169;
 const JNI_IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
 const JNI_IDX_GET_ARRAY_LENGTH: usize = 171;
 const JNI_IDX_GET_BYTE_ARRAY_REGION: usize = 200;
+const JNI_IDX_GET_INT_ARRAY_REGION: usize = 203;
+const JNI_IDX_GET_FLOAT_ARRAY_REGION: usize = 205;
+const JNI_IDX_SET_FLOAT_ARRAY_REGION: usize = 213;
 const JNI_IDX_EXCEPTION_CHECK: usize = 228;
 const JNI_IDX_GET_DIRECT_BUFFER_ADDRESS: usize = 230;
 const JNI_IDX_GET_DIRECT_BUFFER_CAPACITY: usize = 231;
@@ -115,6 +125,11 @@ type GetStringUtfCharsFn = unsafe extern "C" fn(*mut JNIEnv, JString, *mut u8) -
 type ReleaseStringUtfCharsFn = unsafe extern "C" fn(*mut JNIEnv, JString, *const c_char);
 type GetArrayLengthFn = unsafe extern "C" fn(*mut JNIEnv, JObject) -> JInt;
 type GetByteArrayRegionFn = unsafe extern "C" fn(*mut JNIEnv, JByteArray, JInt, JInt, *mut i8);
+type GetIntArrayRegionFn = unsafe extern "C" fn(*mut JNIEnv, JIntArray, JInt, JInt, *mut JInt);
+type GetFloatArrayRegionFn =
+    unsafe extern "C" fn(*mut JNIEnv, JFloatArray, JInt, JInt, *mut JFloat);
+type SetFloatArrayRegionFn =
+    unsafe extern "C" fn(*mut JNIEnv, JFloatArray, JInt, JInt, *const JFloat);
 type ExceptionCheckFn = unsafe extern "C" fn(*mut JNIEnv) -> JBoolean;
 type GetDirectBufferAddressFn = unsafe extern "C" fn(*mut JNIEnv, JObject) -> *mut c_void;
 type GetDirectBufferCapacityFn = unsafe extern "C" fn(*mut JNIEnv, JObject) -> JLong;
@@ -402,6 +417,7 @@ struct ProbeHost {
     pending_vsync_frames: Arc<Mutex<VecDeque<(u32, u64)>>>,
     vsync_notify: Arc<VsyncNotify>,
     cursor_packed: Arc<AtomicU64>,
+    video_size_packed: Arc<AtomicU64>,
     connected_us: Arc<AtomicU64>,
     first_frame_us: Arc<AtomicU64>,
 }
@@ -418,6 +434,10 @@ impl ScreenShareHost for ProbeHost {
         let _ =
             self.first_frame_us
                 .compare_exchange(0, render_us, Ordering::AcqRel, Ordering::Relaxed);
+        if width > 0 && height > 0 {
+            self.video_size_packed
+                .store(pack_video_size(width, height), Ordering::Release);
+        }
         if let Ok(mut pending) = self.pending_vsync_frames.lock() {
             if pending.len() >= MAX_PENDING_VSYNC_FRAMES {
                 let _ = pending.pop_front();
@@ -563,6 +583,7 @@ struct AndroidViewerHandle {
     state: Arc<Mutex<ProbeState>>,
     pending_vsync_frames: Arc<Mutex<VecDeque<(u32, u64)>>>,
     cursor_packed: Arc<AtomicU64>,
+    video_size_packed: Arc<AtomicU64>,
     input_seq: AtomicU64,
     connected_us: Arc<AtomicU64>,
     first_frame_us: Arc<AtomicU64>,
@@ -789,6 +810,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let pending_vsync_frames = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
     let vsync_notify = Arc::new(VsyncNotify::new());
     let cursor_packed = Arc::new(AtomicU64::new(0));
+    let video_size_packed = Arc::new(AtomicU64::new(0));
     let connected_us = Arc::new(AtomicU64::new(0));
     let first_frame_us = Arc::new(AtomicU64::new(0));
     let probe_host = Arc::new(ProbeHost {
@@ -797,6 +819,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         pending_vsync_frames: Arc::clone(&pending_vsync_frames),
         vsync_notify: Arc::clone(&vsync_notify),
         cursor_packed: Arc::clone(&cursor_packed),
+        video_size_packed: Arc::clone(&video_size_packed),
         connected_us: Arc::clone(&connected_us),
         first_frame_us: Arc::clone(&first_frame_us),
     });
@@ -884,6 +907,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         state,
         pending_vsync_frames,
         cursor_packed,
+        video_size_packed,
         input_seq: AtomicU64::new(0),
         connected_us,
         first_frame_us,
@@ -973,6 +997,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let pending_vsync_frames = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
     let vsync_notify = Arc::new(VsyncNotify::new());
     let cursor_packed = Arc::new(AtomicU64::new(0));
+    let video_size_packed = Arc::new(AtomicU64::new(0));
     let connected_us = Arc::new(AtomicU64::new(0));
     let first_frame_us = Arc::new(AtomicU64::new(0));
     let probe_host = Arc::new(ProbeHost {
@@ -981,6 +1006,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         pending_vsync_frames: Arc::clone(&pending_vsync_frames),
         vsync_notify: Arc::clone(&vsync_notify),
         cursor_packed: Arc::clone(&cursor_packed),
+        video_size_packed: Arc::clone(&video_size_packed),
         connected_us: Arc::clone(&connected_us),
         first_frame_us: Arc::clone(&first_frame_us),
     });
@@ -1006,6 +1032,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         state,
         pending_vsync_frames,
         cursor_packed,
+        video_size_packed,
         input_seq: AtomicU64::new(0),
         connected_us,
         first_frame_us,
@@ -1172,7 +1199,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         .unwrap_or(0);
 
     for ev in &events[..count] {
-        session.forward_input(*ev);
+        session.forward_input(crate::stamp_event_seq(&viewer.input_seq, *ev));
     }
 }
 
@@ -1197,8 +1224,23 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     } else {
         TouchMode::Direct
     };
-    if let Ok(mut st) = viewer.state.lock() {
-        st.gesture.set_mode(target);
+    let mut cancel_events = empty_gesture_event_buf();
+    let cancel_count = viewer
+        .state
+        .lock()
+        .ok()
+        .map(|mut st| {
+            let n = st
+                .gesture
+                .cancel_all(now_monotonic_us(), &mut cancel_events);
+            st.gesture.set_mode(target);
+            n
+        })
+        .unwrap_or(0);
+    if let Some(ref session) = viewer.session {
+        for ev in &cancel_events[..cancel_count] {
+            session.forward_input(crate::stamp_event_seq(&viewer.input_seq, *ev));
+        }
     }
 }
 
@@ -2134,6 +2176,445 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         Some(n) => u8::from(n.wait_pending()),
         None => 0,
     }
+}
+
+/// Helper: write packed [`ViewportSnapshot`] into a Java `float[11]` array without heap allocs.
+unsafe fn jni_write_viewport_state(
+    env: *mut JNIEnv,
+    out_state: JFloatArray,
+    snap: plugged_in_core::ViewportSnapshot,
+) {
+    if env.is_null() || out_state.is_null() {
+        return;
+    }
+    // SAFETY: Valid JNI env and array pointer; verified vtable slots from NDK `<jni.h>`.
+    unsafe {
+        let vtable = *env;
+        let get_len: GetArrayLengthFn = std::mem::transmute(*vtable.add(JNI_IDX_GET_ARRAY_LENGTH));
+        let len = get_len(env, out_state);
+        if len < VIEWPORT_STATE_FLOAT_LEN as JInt {
+            return;
+        }
+        let packed = pack_viewport_snapshot_floats(snap);
+        let set_region: SetFloatArrayRegionFn =
+            std::mem::transmute(*vtable.add(JNI_IDX_SET_FLOAT_ARRAY_REGION));
+        set_region(
+            env,
+            out_state,
+            0,
+            VIEWPORT_STATE_FLOAT_LEN as JInt,
+            packed.as_ptr(),
+        );
+    }
+}
+
+unsafe fn jni_forward_viewport_events(
+    session_handle: JLong,
+    events: &[plugged_in_protocol::InputEvent],
+) {
+    if session_handle == 0 || events.is_empty() {
+        return;
+    }
+    // SAFETY: Caller guarantees `session_handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(session_handle as *const AndroidViewerHandle) };
+    if let Some(ref session) = viewer.session {
+        for ev in events {
+            session.forward_input(crate::stamp_event_seq(&viewer.input_seq, *ev));
+        }
+    }
+}
+
+/// Return the latest decoded video frame dimensions packed as `(width << 32) | height` (`0` if
+/// no frame has rendered yet).
+///
+/// # Safety
+/// `handle` must be `0` or a live `AndroidViewerHandle` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeGetVideoSizePacked(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    handle: JLong,
+) -> JLong {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    viewer.video_size_packed.load(Ordering::Acquire) as JLong
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportCreate(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    mode: JInt,
+) -> JLong {
+    let handle = Box::new(ViewportHandle::new(decode_touch_mode(mode)));
+    Box::into_raw(handle) as JLong
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportDestroy(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Reclaims the `Box<ViewportHandle>` created by `nativeViewportCreate`.
+    unsafe { drop(Box::from_raw(vp as *mut ViewportHandle)) };
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportSetLayout(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    view_w: JFloat,
+    view_h: JFloat,
+    inset_top: JFloat,
+    inset_bottom: JFloat,
+    inset_left: JFloat,
+    inset_right: JFloat,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let snap = handle.set_layout(
+        view_w,
+        view_h,
+        ViewportInsets::new(inset_top, inset_bottom, inset_left, inset_right),
+    );
+    // SAFETY: Valid JNI env and array checked inside helper.
+    unsafe { jni_write_viewport_state(env, out_state, snap) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportSetVideoSize(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    video_w: JInt,
+    video_h: JInt,
+    out_state: JFloatArray,
+) {
+    if vp == 0 || video_w <= 0 || video_h <= 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let snap = handle.set_video_size(video_w as u32, video_h as u32);
+    // SAFETY: Valid JNI env and array checked inside helper.
+    unsafe { jni_write_viewport_state(env, out_state, snap) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportSetReduceMotion(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    reduce_motion: JBoolean,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let snap = handle.set_reduce_motion(reduce_motion != 0);
+    // SAFETY: Valid JNI env and array checked inside helper.
+    unsafe { jni_write_viewport_state(env, out_state, snap) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportSetMode(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    session_handle: JLong,
+    mode: JInt,
+    ts_us: JLong,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let event_ts = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
+    let mut events = empty_viewport_event_buf();
+    let (n, snap) = handle.set_mode(decode_touch_mode(mode), event_ts, &mut events);
+    // SAFETY: Caller guarantees `session_handle` is 0 or live.
+    unsafe {
+        jni_forward_viewport_events(session_handle, &events[..n]);
+        jni_write_viewport_state(env, out_state, snap);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportSyncCursor(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    norm_x: JFloat,
+    norm_y: JFloat,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let snap = handle.sync_remote_cursor(norm_x, norm_y);
+    // SAFETY: Valid JNI env and array checked inside helper.
+    unsafe { jni_write_viewport_state(env, out_state, snap) };
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportTouchFrame(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    session_handle: JLong,
+    ids: JIntArray,
+    xs: JFloatArray,
+    ys: JFloatArray,
+    phases: JIntArray,
+    count: JInt,
+    ts_us: JLong,
+    out_state: JFloatArray,
+) {
+    if vp == 0 || env.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let mut buf = [TouchFramePoint::new(0, 0.0, 0.0, TouchPhase::Move); MAX_TOUCH_FINGERS];
+    let mut len = 0usize;
+
+    if count > 0 && !ids.is_null() && !xs.is_null() && !ys.is_null() && !phases.is_null() {
+        let cap = (count as usize).min(MAX_TOUCH_FINGERS);
+        let mut id_arr = [0i32; MAX_TOUCH_FINGERS];
+        let mut x_arr = [0.0f32; MAX_TOUCH_FINGERS];
+        let mut y_arr = [0.0f32; MAX_TOUCH_FINGERS];
+        let mut ph_arr = [0i32; MAX_TOUCH_FINGERS];
+        // SAFETY: Valid JNI env & arrays; cap <= array lengths checked via `GetArrayLength`.
+        let valid = unsafe {
+            let vtable = *env;
+            let get_len: GetArrayLengthFn =
+                std::mem::transmute(*vtable.add(JNI_IDX_GET_ARRAY_LENGTH));
+            let min_len = get_len(env, ids)
+                .min(get_len(env, xs))
+                .min(get_len(env, ys))
+                .min(get_len(env, phases));
+            if min_len >= cap as JInt {
+                let get_ints: GetIntArrayRegionFn =
+                    std::mem::transmute(*vtable.add(JNI_IDX_GET_INT_ARRAY_REGION));
+                let get_floats: GetFloatArrayRegionFn =
+                    std::mem::transmute(*vtable.add(JNI_IDX_GET_FLOAT_ARRAY_REGION));
+                get_ints(env, ids, 0, cap as JInt, id_arr.as_mut_ptr());
+                get_floats(env, xs, 0, cap as JInt, x_arr.as_mut_ptr());
+                get_floats(env, ys, 0, cap as JInt, y_arr.as_mut_ptr());
+                get_ints(env, phases, 0, cap as JInt, ph_arr.as_mut_ptr());
+                true
+            } else {
+                false
+            }
+        };
+        if valid {
+            for i in 0..cap {
+                if let Some(phase) = decode_touch_phase(ph_arr[i]) {
+                    buf[len] = TouchFramePoint::new(id_arr[i] as u32, x_arr[i], y_arr[i], phase);
+                    len += 1;
+                }
+            }
+        }
+    }
+
+    let event_ts = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
+    let mut events = empty_viewport_event_buf();
+    let (n, snap) = handle.process_frame(&buf[..len], event_ts, &mut events);
+    // SAFETY: Caller guarantees `session_handle` is 0 or live.
+    unsafe {
+        jni_forward_viewport_events(session_handle, &events[..n]);
+        jni_write_viewport_state(env, out_state, snap);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportTick(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    session_handle: JLong,
+    ts_us: JLong,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let event_ts = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
+    let mut events = empty_viewport_event_buf();
+    let (n, snap) = handle.tick(event_ts, &mut events);
+    // SAFETY: Caller guarantees `session_handle` is 0 or live.
+    unsafe {
+        jni_forward_viewport_events(session_handle, &events[..n]);
+        jni_write_viewport_state(env, out_state, snap);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportToggleZoom(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    ts_us: JLong,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let event_ts = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
+    let snap = handle.toggle_zoom(event_ts);
+    // SAFETY: Valid JNI env and array checked inside helper.
+    unsafe { jni_write_viewport_state(env, out_state, snap) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportResetFit(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    ts_us: JLong,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let event_ts = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
+    let snap = handle.reset_fit(event_ts);
+    // SAFETY: Valid JNI env and array checked inside helper.
+    unsafe { jni_write_viewport_state(env, out_state, snap) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportZoomBy(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    factor: JFloat,
+    ts_us: JLong,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let event_ts = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
+    let snap = handle.zoom_by(factor, event_ts);
+    // SAFETY: Valid JNI env and array checked inside helper.
+    unsafe { jni_write_viewport_state(env, out_state, snap) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportPanBy(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    dx_pt: JFloat,
+    dy_pt: JFloat,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let snap = handle.pan_by(dx_pt, dy_pt);
+    // SAFETY: Valid JNI env and array checked inside helper.
+    unsafe { jni_write_viewport_state(env, out_state, snap) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportCancel(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    session_handle: JLong,
+    ts_us: JLong,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let event_ts = if ts_us > 0 {
+        ts_us as u64
+    } else {
+        now_monotonic_us()
+    };
+    let mut events = empty_viewport_event_buf();
+    let (n, snap) = handle.cancel(event_ts, &mut events);
+    // SAFETY: Caller guarantees `session_handle` is 0 or live.
+    unsafe {
+        jni_forward_viewport_events(session_handle, &events[..n]);
+        jni_write_viewport_state(env, out_state, snap);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportGet(
+    env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+    out_state: JFloatArray,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    let snap = handle.take_snapshot();
+    // SAFETY: Valid JNI env and array checked inside helper.
+    unsafe { jni_write_viewport_state(env, out_state, snap) };
 }
 
 /// Shut down the live Android viewer session, emit final `SessionMeta` + flush traces (when
