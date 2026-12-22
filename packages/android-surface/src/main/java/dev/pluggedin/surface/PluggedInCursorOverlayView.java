@@ -84,12 +84,48 @@ public final class PluggedInCursorOverlayView extends View {
 
         float normX = xQ16 / 65535.0f;
         float normY = yQ16 / 65535.0f;
+        updatePosition(normX, normY, nextShape, surfaceLeft, surfaceTop, surfaceW, surfaceH, -1f, -1f);
+    }
+
+    /**
+     * Position the constant-screen-size cursor overlay using explicit normalized desktop
+     * coordinates (either host {@code PICR} or local predicted cursor) and the active zoomed/panned
+     * video rectangle in container pixels. Hides cleanly when outside the visible container bounds.
+     */
+    public void updatePosition(
+            float normX,
+            float normY,
+            int nextShape,
+            float contentLeftPx,
+            float contentTopPx,
+            float contentWPx,
+            float contentHPx,
+            float containerWPx,
+            float containerHPx) {
+        if (contentWPx <= 0f || contentHPx <= 0f) {
+            hide();
+            return;
+        }
+        float clampedX = Math.max(0f, Math.min(1f, normX));
+        float clampedY = Math.max(0f, Math.min(1f, normY));
+        float screenX = contentLeftPx + clampedX * contentWPx;
+        float screenY = contentTopPx + clampedY * contentHPx;
+
+        if (containerWPx > 0f && containerHPx > 0f) {
+            float margin = getCursorSizePx();
+            if (screenX < -margin || screenX > containerWPx + margin
+                    || screenY < -margin || screenY > containerHPx + margin) {
+                hide();
+                return;
+            }
+        }
+
         float offset = (nextShape == SHAPE_IBEAM || nextShape == SHAPE_CROSSHAIR)
                 ? (getCursorSizePx() * 0.5f)
                 : getHotspotOffsetPx();
 
-        setTranslationX(surfaceLeft + normX * surfaceW - offset);
-        setTranslationY(surfaceTop + normY * surfaceH - offset);
+        setTranslationX(screenX - offset);
+        setTranslationY(screenY - offset);
         if (nextShape != shapeKind) {
             shapeKind = nextShape;
             invalidate();

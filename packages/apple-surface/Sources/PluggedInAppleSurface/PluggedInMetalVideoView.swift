@@ -7,6 +7,7 @@ import UIKit
 /// `PICR` datagrams (`CursorOwner::PicrOverlay`), with implicit CoreAnimation animations disabled.
 public final class PluggedInCursorOverlayLayer: CAShapeLayer {
     private var currentShape: UInt16 = 0
+    private let innerLayer = CAShapeLayer()
 
     public override init() {
         super.init()
@@ -35,6 +36,15 @@ public final class PluggedInCursorOverlayLayer: CAShapeLayer {
         shadowOffset = CGSize(width: 0, height: 1)
         isHidden = true
         zPosition = 50
+
+        innerLayer.fillColor = UIColor.clear.cgColor
+        innerLayer.strokeColor = UIColor.white.cgColor
+        innerLayer.lineWidth = 1.4
+        innerLayer.lineJoin = .round
+        innerLayer.lineCap = .round
+        innerLayer.isHidden = true
+        addSublayer(innerLayer)
+
         applyShape(1)
     }
 
@@ -43,7 +53,7 @@ public final class PluggedInCursorOverlayLayer: CAShapeLayer {
         currentShape = shapeKind
         let p = UIBezierPath()
         switch shapeKind {
-        case 2: // IBeam
+        case 2: // IBeam — dark outer halo + crisp white inner stroke so it reads on light & dark UI
             p.move(to: CGPoint(x: -4, y: -9))
             p.addLine(to: CGPoint(x: 4, y: -9))
             p.move(to: CGPoint(x: 0, y: -9))
@@ -51,14 +61,20 @@ public final class PluggedInCursorOverlayLayer: CAShapeLayer {
             p.move(to: CGPoint(x: -4, y: 9))
             p.addLine(to: CGPoint(x: 4, y: 9))
             fillColor = UIColor.clear.cgColor
-            strokeColor = UIColor.white.cgColor
-        case 6: // Crosshair
+            strokeColor = UIColor.black.cgColor
+            lineWidth = 3.2
+            innerLayer.path = p.cgPath
+            innerLayer.isHidden = false
+        case 6: // Crosshair — dark outer halo + crisp white inner stroke
             p.move(to: CGPoint(x: -8, y: 0))
             p.addLine(to: CGPoint(x: 8, y: 0))
             p.move(to: CGPoint(x: 0, y: -8))
             p.addLine(to: CGPoint(x: 0, y: 8))
             fillColor = UIColor.clear.cgColor
-            strokeColor = UIColor.white.cgColor
+            strokeColor = UIColor.black.cgColor
+            lineWidth = 3.0
+            innerLayer.path = p.cgPath
+            innerLayer.isHidden = false
         default: // Crisp desktop arrow pointer (tip at 0,0)
             p.move(to: CGPoint(x: 0, y: 0))
             p.addLine(to: CGPoint(x: 0, y: 18))
@@ -70,15 +86,17 @@ public final class PluggedInCursorOverlayLayer: CAShapeLayer {
             p.close()
             fillColor = UIColor.white.cgColor
             strokeColor = UIColor.black.cgColor
+            lineWidth = 1.6
+            innerLayer.isHidden = true
         }
         path = p.cgPath
     }
 }
 
 /// Embeddable UIKit view backed directly by `CAMetalLayer` for zero-copy Metal rendering,
-/// separated 120 Hz `PICR` cursor overlay, coalesced multi-touch (`TouchGestureEngine`), Apple
-/// Pencil direct hover/draw, Magic Keyboard trackpad hover + continuous two-finger scroll, and
-/// hardware keyboard USB HID forwarding.
+/// separated 120 Hz `PICR` cursor overlay, unified Rust viewport zoom/pan & atomic multi-touch
+/// arbitration, Apple Pencil direct hover/draw, Magic Keyboard trackpad hover + continuous
+/// two-finger scroll, and hardware keyboard USB HID forwarding.
 public final class PluggedInMetalVideoView: UIView {
     public override class var layerClass: AnyClass {
         CAMetalLayer.self
@@ -94,21 +112,33 @@ public final class PluggedInMetalVideoView: UIView {
     }
 
     weak var renderer: PluggedInMetalRenderer?
-    var onTouch: ((Int32, Float, Float) -> Void)?
+    var onTouchFrame: (([PluggedInTouchFramePoint], UInt64) -> Void)?
+    var onViewportTick: ((UInt64) -> Void)?
+    var onLayoutChanged: ((CGSize, CGFloat) -> Void)?
     var onPointerMove: ((Float, Float) -> Void)?
     var onMouseButton: ((UInt16, Bool) -> Void)?
     var onScroll: ((Float, Float, Int32) -> Void)?
     var onKey: ((UInt16, Bool) -> Void)?
 
     private let cursorLayer = PluggedInCursorOverlayLayer()
-    private var pointerIds: [ObjectIdentifier: Int32] = [:]
-    private var nextPointerId: Int32 = 1
+    private let hapticGenerator = UIImpactFeedbackGenerator(style: .medium)
+    private var pointerIds: [ObjectIdentifier: UInt32] = [:]
+    private var activeFingerTouches: [ObjectIdentifier: UITouch] = [:]
+    private var nextPointerId: UInt32 = 1
     private var lastScrollTranslation: CGPoint = .zero
+
+    private var viewportRect: CGRect = .zero
+    private var lastViewportState = PluggedInViewportState()
+    private var lastRemoteCursor = PluggedInCursorSnapshot.hidden
+    private var displayLink: CADisplayLink?
+    private var lastReportedBoundsSize: CGSize = .zero
+    private var lastReportedScale: CGFloat = 0
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
         isMultipleTouchEnabled = true
+        clipsToBounds = true
         contentScaleFactor = UIScreen.main.scale
         layer.addSublayer(cursorLayer)
 
@@ -128,10 +158,18 @@ public final class PluggedInMetalVideoView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        stopDisplayLink()
+    }
+
     public override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
             _ = becomeFirstResponder()
+            hapticGenerator.prepare()
+            reportLayoutIfNeeded(force: true)
+        } else {
+            stopDisplayLink()
         }
     }
 
@@ -141,37 +179,130 @@ public final class PluggedInMetalVideoView: UIView {
         metalLayer.contentsScale = scale
         let width = max(1.0, bounds.width * scale)
         let height = max(1.0, bounds.height * scale)
-        if metalLayer.drawableSize.width != width || metalLayer.drawableSize.height != height {
+        let drawableChanged =
+            metalLayer.drawableSize.width != width || metalLayer.drawableSize.height != height
+        if drawableChanged {
             metalLayer.drawableSize = CGSize(width: width, height: height)
         }
+        reportLayoutIfNeeded(force: drawableChanged)
+        if drawableChanged {
+            renderer?.requestStaticRedraw()
+        }
+    }
+
+    /// Apply a viewport snapshot returned by Rust `ViewportTouchEngine`: updates Metal quad,
+    /// cursor overlay position, on-demand `CADisplayLink`, and one-shot haptics.
+    func applyViewportState(_ state: PluggedInViewportState) {
+        lastViewportState = state
+        let scale = window?.screen.scale ?? UIScreen.main.scale
+        if state.content_w > 0, state.content_h > 0 {
+            let rect = CGRect(
+                x: CGFloat(state.origin_x),
+                y: CGFloat(state.origin_y),
+                width: CGFloat(state.content_w),
+                height: CGFloat(state.content_h)
+            )
+            let changed = (state.flags & UInt32(PLUGGED_IN_VIEWPORT_FLAG_TRANSFORM_CHANGED)) != 0
+                || rect != viewportRect
+            viewportRect = rect
+            if changed {
+                renderer?.setViewportRect(rect, contentsScale: scale)
+            }
+        }
+
+        if (state.flags & UInt32(PLUGGED_IN_VIEWPORT_FLAG_HAPTIC)) != 0 {
+            hapticGenerator.impactOccurred()
+            hapticGenerator.prepare()
+        }
+
+        let needsTick = (state.flags & UInt32(PLUGGED_IN_VIEWPORT_FLAG_NEEDS_TICK)) != 0
+        if needsTick {
+            startDisplayLinkIfNeeded()
+        } else {
+            stopDisplayLink()
+        }
+
+        refreshCursorLayer()
     }
 
     /// Update the separated `PICR` cursor overlay layer with zero implicit animation.
     public func updateCursor(_ snapshot: PluggedInCursorSnapshot) {
+        lastRemoteCursor = snapshot
+        refreshCursorLayer()
+    }
+
+    private func refreshCursorLayer() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if !snapshot.visible {
+        if !lastRemoteCursor.visible {
             cursorLayer.isHidden = true
         } else {
-            let rect = renderer?.videoRect(in: bounds) ?? bounds
-            let px = rect.minX + CGFloat(max(0, min(1, snapshot.normX))) * rect.width
-            let py = rect.minY + CGFloat(max(0, min(1, snapshot.normY))) * rect.height
-            cursorLayer.applyShape(snapshot.shapeKind)
+            let rect = activeContentRect()
+            let usePredicted = (lastViewportState.flags & UInt32(PLUGGED_IN_VIEWPORT_FLAG_PREDICTED_CURSOR)) != 0
+            let normX = usePredicted ? lastViewportState.cursor_norm_x : lastRemoteCursor.normX
+            let normY = usePredicted ? lastViewportState.cursor_norm_y : lastRemoteCursor.normY
+            let px = rect.minX + CGFloat(max(0, min(1, normX))) * rect.width
+            let py = rect.minY + CGFloat(max(0, min(1, normY))) * rect.height
+            let visibleInBounds = bounds.insetBy(dx: -24, dy: -24).contains(CGPoint(x: px, y: py))
+            cursorLayer.applyShape(lastRemoteCursor.shapeKind)
             cursorLayer.position = CGPoint(x: px, y: py)
-            cursorLayer.isHidden = false
+            cursorLayer.isHidden = !visibleInBounds
         }
         CATransaction.commit()
     }
 
+    private func activeContentRect() -> CGRect {
+        if viewportRect.width > 0, viewportRect.height > 0 {
+            return viewportRect
+        }
+        return renderer?.videoRect(in: bounds) ?? bounds
+    }
+
+    private func reportLayoutIfNeeded(force: Bool) {
+        let scale = window?.screen.scale ?? UIScreen.main.scale
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if force || bounds.size != lastReportedBoundsSize || scale != lastReportedScale {
+            lastReportedBoundsSize = bounds.size
+            lastReportedScale = scale
+            onLayoutChanged?(bounds.size, scale)
+        }
+    }
+
+    private func startDisplayLinkIfNeeded() {
+        guard displayLink == nil, window != nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+        if #available(iOS 15.0, *) {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        }
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        let tsUs = Self.timestampToUs(link.timestamp)
+        onViewportTick?(tsUs)
+    }
+
+    private static func timestampToUs(_ secs: TimeInterval) -> UInt64 {
+        guard secs.isFinite, secs > 0 else { return 0 }
+        return UInt64(secs * 1_000_000.0)
+    }
+
     private func normalizedPoint(_ pt: CGPoint) -> (Float, Float)? {
-        let rect = renderer?.videoRect(in: bounds) ?? bounds
+        let rect = activeContentRect()
         guard rect.width > 0, rect.height > 0 else { return nil }
+        guard rect.contains(pt) else { return nil }
         let nx = Float(max(0.0, min(1.0, (pt.x - rect.minX) / rect.width)))
         let ny = Float(max(0.0, min(1.0, (pt.y - rect.minY) / rect.height)))
         return (nx, ny)
     }
 
-    private func pointerId(for touch: UITouch) -> Int32 {
+    private func pointerId(for touch: UITouch) -> UInt32 {
         let key = ObjectIdentifier(touch)
         if let existing = pointerIds[key] {
             return existing
@@ -219,56 +350,134 @@ public final class PluggedInMetalVideoView: UIView {
         onScroll?(dx, dy, phase)
     }
 
-    private func dispatchTouchSamples(_ touches: Set<UITouch>, action: Int32, with event: UIEvent?) {
-        for touch in touches {
+    private func handlePencilTouch(_ touch: UITouch, action: Int32, with event: UIEvent?) {
+        let samples = (action == Int32(PLUGGED_IN_TOUCH_MOVE))
+            ? (event?.coalescedTouches(for: touch) ?? [touch])
+            : [touch]
+        for sample in samples {
+            if let (nx, ny) = normalizedPoint(sample.location(in: self)) {
+                onPointerMove?(nx, ny)
+            }
+        }
+        if action == Int32(PLUGGED_IN_TOUCH_DOWN) {
+            if normalizedPoint(touch.location(in: self)) != nil {
+                onMouseButton?(0, true)
+            }
+        } else if action == Int32(PLUGGED_IN_TOUCH_UP) || action == Int32(PLUGGED_IN_TOUCH_CANCEL) {
+            onMouseButton?(0, false)
+        }
+    }
+
+    /// Dispatch all active finger touches as one atomic frame so two-finger span & centroid never
+    /// jitter across separate finger callbacks.
+    private func dispatchFingerTouches(_ changedTouches: Set<UITouch>, action: Int32, with event: UIEvent?) {
+        var fingerChanged: [UITouch] = []
+        for touch in changedTouches {
             if touch.type == .pencil {
-                let samples = (action == Int32(PLUGGED_IN_TOUCH_MOVE))
-                    ? (event?.coalescedTouches(for: touch) ?? [touch])
-                    : [touch]
-                for sample in samples {
-                    if let (nx, ny) = normalizedPoint(sample.location(in: self)) {
-                        onPointerMove?(nx, ny)
-                    }
-                }
-                if action == Int32(PLUGGED_IN_TOUCH_DOWN) {
-                    onMouseButton?(0, true)
-                } else if action == Int32(PLUGGED_IN_TOUCH_UP) || action == Int32(PLUGGED_IN_TOUCH_CANCEL) {
-                    onMouseButton?(0, false)
-                }
+                handlePencilTouch(touch, action: action, with: event)
                 continue
             }
-
-            let pid = pointerId(for: touch)
-            let packedAction = (action & 0xFF) | ((pid & 0xFFFF) << 8)
-            let samples = (action == Int32(PLUGGED_IN_TOUCH_MOVE))
-                ? (event?.coalescedTouches(for: touch) ?? [touch])
-                : [touch]
-            for sample in samples {
-                if let (nx, ny) = normalizedPoint(sample.location(in: self)) {
-                    onTouch?(packedAction, nx, ny)
-                }
+            fingerChanged.append(touch)
+            let key = ObjectIdentifier(touch)
+            if action == Int32(PLUGGED_IN_TOUCH_DOWN) || action == Int32(PLUGGED_IN_TOUCH_MOVE) {
+                activeFingerTouches[key] = touch
             }
-            if action == Int32(PLUGGED_IN_TOUCH_UP) || action == Int32(PLUGGED_IN_TOUCH_CANCEL) {
-                pointerIds.removeValue(forKey: ObjectIdentifier(touch))
+        }
+        guard !fingerChanged.isEmpty else { return }
+
+        if action == Int32(PLUGGED_IN_TOUCH_CANCEL) {
+            let tsUs = Self.timestampToUs(event?.timestamp ?? fingerChanged[0].timestamp)
+            let cancelPt = PluggedInTouchFramePoint(
+                id: 0,
+                x_pt: 0,
+                y_pt: 0,
+                phase: Int32(PLUGGED_IN_TOUCH_CANCEL)
+            )
+            activeFingerTouches.removeAll()
+            pointerIds.removeAll()
+            onTouchFrame?([cancelPt], tsUs)
+            return
+        }
+
+        // For 1-finger move, replay coalesced high-rate samples chronologically so Trackpad
+        // velocity curves see true inter-sample timing. For multi-finger moves, emit one atomic
+        // frame at the synchronized event timestamp so two-finger span never jitters.
+        if action == Int32(PLUGGED_IN_TOUCH_MOVE),
+           activeFingerTouches.count == 1,
+           let sole = fingerChanged.first,
+           let coalesced = event?.coalescedTouches(for: sole),
+           coalesced.count > 1 {
+            let pid = pointerId(for: sole)
+            for sample in coalesced {
+                let pt = sample.location(in: self)
+                let framePt = PluggedInTouchFramePoint(
+                    id: pid,
+                    x_pt: Float(pt.x),
+                    y_pt: Float(pt.y),
+                    phase: Int32(PLUGGED_IN_TOUCH_MOVE)
+                )
+                onTouchFrame?([framePt], Self.timestampToUs(sample.timestamp))
+            }
+            return
+        }
+
+        let changedKeys = Set(fingerChanged.map(ObjectIdentifier.init))
+        var frame: [PluggedInTouchFramePoint] = []
+        frame.reserveCapacity(min(activeFingerTouches.count + fingerChanged.count, 5))
+
+        // Ensure all active fingers (plus any lifting finger in this frame) are included once.
+        var included = Set<ObjectIdentifier>()
+        for (key, touch) in activeFingerTouches {
+            included.insert(key)
+            let pt = touch.location(in: self)
+            let phase: Int32 = changedKeys.contains(key) ? action : Int32(PLUGGED_IN_TOUCH_MOVE)
+            frame.append(PluggedInTouchFramePoint(
+                id: pointerId(for: touch),
+                x_pt: Float(pt.x),
+                y_pt: Float(pt.y),
+                phase: phase
+            ))
+        }
+        for touch in fingerChanged {
+            let key = ObjectIdentifier(touch)
+            if !included.contains(key) {
+                let pt = touch.location(in: self)
+                frame.append(PluggedInTouchFramePoint(
+                    id: pointerId(for: touch),
+                    x_pt: Float(pt.x),
+                    y_pt: Float(pt.y),
+                    phase: action
+                ))
+            }
+        }
+
+        let tsUs = Self.timestampToUs(event?.timestamp ?? fingerChanged[0].timestamp)
+        onTouchFrame?(frame, tsUs)
+
+        if action == Int32(PLUGGED_IN_TOUCH_UP) {
+            for touch in fingerChanged {
+                let key = ObjectIdentifier(touch)
+                activeFingerTouches.removeValue(forKey: key)
+                pointerIds.removeValue(forKey: key)
             }
         }
     }
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         _ = becomeFirstResponder()
-        dispatchTouchSamples(touches, action: Int32(PLUGGED_IN_TOUCH_DOWN), with: event)
+        dispatchFingerTouches(touches, action: Int32(PLUGGED_IN_TOUCH_DOWN), with: event)
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        dispatchTouchSamples(touches, action: Int32(PLUGGED_IN_TOUCH_MOVE), with: event)
+        dispatchFingerTouches(touches, action: Int32(PLUGGED_IN_TOUCH_MOVE), with: event)
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        dispatchTouchSamples(touches, action: Int32(PLUGGED_IN_TOUCH_UP), with: event)
+        dispatchFingerTouches(touches, action: Int32(PLUGGED_IN_TOUCH_UP), with: event)
     }
 
     public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        dispatchTouchSamples(touches, action: Int32(PLUGGED_IN_TOUCH_CANCEL), with: event)
+        dispatchFingerTouches(touches, action: Int32(PLUGGED_IN_TOUCH_CANCEL), with: event)
     }
 
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {

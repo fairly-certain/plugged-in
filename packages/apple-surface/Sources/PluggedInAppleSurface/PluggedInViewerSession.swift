@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import IOSurface
 import PluggedInFFI
+import QuartzCore
 import SwiftUI
 import UIKit
 
@@ -101,6 +102,32 @@ final class PluggedInSessionCore: @unchecked Sendable {
 
     private func withActiveHandle(_ body: (UnsafeMutableRawPointer) -> Void) {
         withActiveHandle(body, fallback: {})
+    }
+
+    /// Invoke `body` with the live viewer handle (or `nil` when stopped/disconnected) while holding
+    /// the active-handle teardown gate so the handle cannot be freed mid-call.
+    func withOptionalActiveHandle<T>(_ body: (UnsafeMutableRawPointer?) -> T) -> T {
+        condition.lock()
+        let activeHandle: UnsafeMutableRawPointer?
+        if !isStopping, let handle = viewerHandle {
+            inFlightCount += 1
+            activeHandle = handle
+        } else {
+            activeHandle = nil
+        }
+        condition.unlock()
+
+        defer {
+            if activeHandle != nil {
+                condition.lock()
+                inFlightCount -= 1
+                if inFlightCount == 0 {
+                    condition.broadcast()
+                }
+                condition.unlock()
+            }
+        }
+        return body(activeHandle)
     }
 
     func hasActiveHandle() -> Bool {
@@ -731,9 +758,16 @@ public final class PluggedInViewerSession: ObservableObject {
     @Published public private(set) var wanHud = PluggedInWanHud()
     /// Rolling 10 Hz waterfall history (last ~10 s) for HUD overlays.
     @Published public private(set) var waterfallHistory: [PluggedInWaterfallSample] = []
+    /// Current local viewport zoom factor (`1.0` = aspect-fit).
+    @Published public private(set) var viewportZoom: Float = 1.0
+    /// Whether the viewport is zoomed past aspect-fit (`viewportZoom > 1.001`).
+    @Published public private(set) var isZoomed = false
+    /// Whether the user is actively pinching (drives transient zoom badge).
+    @Published public private(set) var isPinching = false
     @Published public var touchMode: PluggedInTouchMode = .direct {
         didSet {
             core.setTouchMode(touchMode)
+            applyViewportMode(touchMode)
         }
     }
 
@@ -741,6 +775,9 @@ public final class PluggedInViewerSession: ObservableObject {
     private let decoder = JSONDecoder()
     private weak var metalView: PluggedInMetalVideoView?
     private var pollTimer: Timer?
+    private var viewportHandle: UnsafeMutableRawPointer?
+    private var lastViewSize: CGSize = .zero
+    private var viewportInsets = UIEdgeInsets.zero
 
     private struct UnpinnedConfig {
         let dialHost: String?
@@ -754,22 +791,36 @@ public final class PluggedInViewerSession: ObservableObject {
     private var audioSessionNotice: String?
 
     public init() {
+        self.viewportHandle = plugged_in_ios_viewport_create(PluggedInTouchMode.direct.rawValue)
+        core.renderer?.onVideoSizeChanged = { [weak self] width, height in
+            DispatchQueue.main.async { [weak self] in
+                self?.handleVideoSizeChanged(width: width, height: height)
+            }
+        }
         core.onCursorUpdate = { [weak self] snapshot in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.cursorSnapshot = snapshot
+                if snapshot.visible, let vp = self.viewportHandle {
+                    var state = PluggedInViewportState()
+                    plugged_in_ios_viewport_sync_cursor(vp, snapshot.normX, snapshot.normY, &state)
+                    self.publishViewportState(state)
+                }
                 self.metalView?.updateCursor(snapshot)
             }
         }
     }
 
     deinit {
+        if let vp = viewportHandle {
+            plugged_in_ios_viewport_destroy(vp)
+        }
         _ = core.stopViewer()
         core.cancelPreparedPinnedViewer()
     }
 
     /// Attach a `PluggedInMetalVideoView` to receive zero-copy `IOSurface` frames, separated `PICR`
-    /// cursor updates, and forward touch/Pencil/trackpad/keyboard input.
+    /// cursor updates, and forward unified viewport zoom/pan + touch/Pencil/trackpad/keyboard input.
     public func attach(view: PluggedInMetalVideoView) {
         if self.metalView === view {
             return
@@ -781,8 +832,14 @@ public final class PluggedInViewerSession: ObservableObject {
         }
         view.updateCursor(cursorSnapshot)
         let sessionCore = self.core
-        view.onTouch = { action, nx, ny in
-            sessionCore.sendTouch(action: action, normX: nx, normY: ny)
+        view.onLayoutChanged = { [weak self] size, _ in
+            self?.handleViewLayoutChanged(size: size)
+        }
+        view.onTouchFrame = { [weak self] points, tsUs in
+            self?.handleTouchFrame(points: points, tsUs: tsUs)
+        }
+        view.onViewportTick = { [weak self] tsUs in
+            self?.handleViewportTick(tsUs: tsUs)
         }
         view.onPointerMove = { nx, ny in
             sessionCore.sendPointerMove(normX: nx, normY: ny)
@@ -795,6 +852,160 @@ public final class PluggedInViewerSession: ObservableObject {
         }
         view.onKey = { hidUsage, pressed in
             sessionCore.sendKey(hidUsage: hidUsage, pressed: pressed)
+        }
+        if view.bounds.width > 0, view.bounds.height > 0 {
+            handleViewLayoutChanged(size: view.bounds.size)
+        }
+    }
+
+    /// Report safe-area, toolbar, Code Keys, and keyboard insets in logical points so the viewport
+    /// clamp always lets the user reach every edge of the remote desktop above overlay bars.
+    public func setViewportInsets(top: CGFloat, bottom: CGFloat, left: CGFloat, right: CGFloat) {
+        let next = UIEdgeInsets(top: max(0, top), left: max(0, left), bottom: max(0, bottom), right: max(0, right))
+        guard next != viewportInsets else { return }
+        viewportInsets = next
+        pushLayoutToViewport()
+    }
+
+    /// Update Reduce Motion preference (disables snap and zoom-toggle animations).
+    public func setReduceMotion(_ enabled: Bool) {
+        guard let vp = viewportHandle else { return }
+        var state = PluggedInViewportState()
+        plugged_in_ios_viewport_set_reduce_motion(vp, enabled ? 1 : 0, &state)
+        publishViewportState(state)
+    }
+
+    /// Toggle cleanly between aspect-fit (`1.0x`) and the user's last zoom level (default `2.0x`).
+    public func toggleZoom() {
+        guard let vp = viewportHandle else { return }
+        var state = PluggedInViewportState()
+        plugged_in_ios_viewport_toggle_zoom(vp, Self.viewportNowUs(), &state)
+        publishViewportState(state)
+    }
+
+    /// Reset zoom cleanly to aspect-fit (`1.0x`).
+    public func resetZoom() {
+        guard let vp = viewportHandle else { return }
+        var state = PluggedInViewportState()
+        plugged_in_ios_viewport_reset_fit(vp, Self.viewportNowUs(), &state)
+        publishViewportState(state)
+    }
+
+    /// Programmatic multiplicative zoom (for example VoiceOver accessibility actions).
+    public func zoomBy(_ factor: Float) {
+        guard let vp = viewportHandle else { return }
+        var state = PluggedInViewportState()
+        plugged_in_ios_viewport_zoom_by(vp, factor, Self.viewportNowUs(), &state)
+        publishViewportState(state)
+    }
+
+    /// Programmatic pan in logical points (for accessibility actions).
+    public func panBy(dx: CGFloat, dy: CGFloat) {
+        guard let vp = viewportHandle else { return }
+        var state = PluggedInViewportState()
+        plugged_in_ios_viewport_pan_by(vp, Float(dx), Float(dy), &state)
+        publishViewportState(state)
+    }
+
+    /// Cancel any active multi-touch gesture and release held buttons/scroll cleanly.
+    public func cancelViewportGesture() {
+        guard let vp = viewportHandle else { return }
+        let tsUs = Self.viewportNowUs()
+        var state = PluggedInViewportState()
+        core.withOptionalActiveHandle { sessionHandle in
+            plugged_in_ios_viewport_cancel(vp, sessionHandle, tsUs, &state)
+        }
+        publishViewportState(state)
+    }
+
+    /// Monotonic viewport timestamp in `CACurrentMediaTime()` microseconds (matching
+    /// `UITouch.timestamp` and `CADisplayLink.timestamp`).
+    private static func viewportNowUs() -> UInt64 {
+        let now = CACurrentMediaTime()
+        guard now.isFinite, now > 0 else { return 0 }
+        return UInt64(now * 1_000_000.0)
+    }
+
+    private func applyViewportMode(_ mode: PluggedInTouchMode) {
+        guard let vp = viewportHandle else { return }
+        let tsUs = Self.viewportNowUs()
+        var state = PluggedInViewportState()
+        core.withOptionalActiveHandle { sessionHandle in
+            plugged_in_ios_viewport_set_mode(vp, sessionHandle, mode.rawValue, tsUs, &state)
+        }
+        publishViewportState(state)
+    }
+
+    private func handleViewLayoutChanged(size: CGSize) {
+        lastViewSize = size
+        pushLayoutToViewport()
+    }
+
+    private func pushLayoutToViewport() {
+        guard let vp = viewportHandle, lastViewSize.width > 0, lastViewSize.height > 0 else { return }
+        var state = PluggedInViewportState()
+        plugged_in_ios_viewport_set_layout(
+            vp,
+            Float(lastViewSize.width),
+            Float(lastViewSize.height),
+            Float(viewportInsets.top),
+            Float(viewportInsets.bottom),
+            Float(viewportInsets.left),
+            Float(viewportInsets.right),
+            &state
+        )
+        publishViewportState(state)
+    }
+
+    private func handleVideoSizeChanged(width: Int, height: Int) {
+        guard let vp = viewportHandle, width > 0, height > 0 else { return }
+        var state = PluggedInViewportState()
+        plugged_in_ios_viewport_set_video_size(vp, UInt32(width), UInt32(height), &state)
+        publishViewportState(state)
+    }
+
+    private func handleTouchFrame(points: [PluggedInTouchFramePoint], tsUs: UInt64) {
+        guard let vp = viewportHandle else { return }
+        var state = PluggedInViewportState()
+        let effectiveTs = tsUs > 0 ? tsUs : Self.viewportNowUs()
+        points.withUnsafeBufferPointer { buf in
+            core.withOptionalActiveHandle { sessionHandle in
+                plugged_in_ios_viewport_touch_frame(
+                    vp,
+                    sessionHandle,
+                    buf.baseAddress,
+                    UInt32(buf.count),
+                    effectiveTs,
+                    &state
+                )
+            }
+        }
+        publishViewportState(state)
+    }
+
+    private func handleViewportTick(tsUs: UInt64) {
+        guard let vp = viewportHandle else { return }
+        var state = PluggedInViewportState()
+        let effectiveTs = tsUs > 0 ? tsUs : Self.viewportNowUs()
+        core.withOptionalActiveHandle { sessionHandle in
+            plugged_in_ios_viewport_tick(vp, sessionHandle, effectiveTs, &state)
+        }
+        publishViewportState(state)
+    }
+
+    private func publishViewportState(_ state: PluggedInViewportState) {
+        metalView?.applyViewportState(state)
+        let nextZoom = max(1.0, state.zoom)
+        if abs(viewportZoom - nextZoom) > 0.005 {
+            viewportZoom = nextZoom
+        }
+        let nextZoomed = (state.flags & UInt32(PLUGGED_IN_VIEWPORT_FLAG_ZOOMED)) != 0
+        if isZoomed != nextZoomed {
+            isZoomed = nextZoomed
+        }
+        let nextPinching = (state.flags & UInt32(PLUGGED_IN_VIEWPORT_FLAG_PINCH_ACTIVE)) != 0
+        if isPinching != nextPinching {
+            isPinching = nextPinching
         }
     }
 
@@ -882,6 +1093,8 @@ public final class PluggedInViewerSession: ObservableObject {
 
     /// Synchronously stop the active viewer session and flush traces/telemetry to disk.
     public func stop(preserveAutoResume: Bool = false) {
+        cancelViewportGesture()
+        core.renderer?.clearRetainedFrame()
         if !preserveAutoResume {
             shouldAutoResumeUnpinned = false
         }
@@ -905,6 +1118,8 @@ public final class PluggedInViewerSession: ObservableObject {
     /// Asynchronously stop the active viewer session on a background queue so joining the Rust
     /// session thread and flushing traces never blocks the UI thread.
     public func stopAsync(preserveAutoResume: Bool = false) async {
+        cancelViewportGesture()
+        core.renderer?.clearRetainedFrame()
         if !preserveAutoResume {
             shouldAutoResumeUnpinned = false
         }
@@ -965,8 +1180,10 @@ public final class PluggedInViewerSession: ObservableObject {
                 forceKeyframe()
             }
         case .inactive:
+            cancelViewportGesture()
             releaseAllInputs()
         case .background:
+            cancelViewportGesture()
             releaseAllInputs()
             if autoManageConnection, isRunning, lastUnpinnedConfig != nil {
                 stop(preserveAutoResume: true)

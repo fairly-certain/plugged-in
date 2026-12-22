@@ -120,6 +120,38 @@ public final class PluggedInViewerSession implements AutoCloseable {
     }
 
     /**
+     * Invoke {@code body} with the active native handle (held under {@code inFlightCount}) when
+     * {@code expectedGen} matches the live session, or with {@code 0L} when stopped/disconnected
+     * so local viewport zoom/pan continues seamlessly across reconnects.
+     */
+    void withOptionalActiveHandleIfGeneration(long expectedGen, HandleConsumer body) {
+        final long h;
+        synchronized (lifecycleLock) {
+            if (expectedGen != 0L
+                    && !isStopping
+                    && nativeHandle != 0L
+                    && sessionGeneration == expectedGen) {
+                h = nativeHandle;
+                inFlightCount++;
+            } else {
+                h = 0L;
+            }
+        }
+        try {
+            body.accept(h);
+        } finally {
+            if (h != 0L) {
+                synchronized (lifecycleLock) {
+                    inFlightCount--;
+                    if (inFlightCount == 0) {
+                        lifecycleLock.notifyAll();
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Wait for a pending vsync wakeup on the session matching {@code expectedGen}.
      * Does not hold {@code inFlightCount} because {@code nativeWaitPendingVsync} blocks on a
      * registry-owned {@code Arc<VsyncNotify>} without dereferencing the raw handle pointer and
