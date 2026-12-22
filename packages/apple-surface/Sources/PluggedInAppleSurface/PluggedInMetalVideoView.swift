@@ -124,6 +124,7 @@ public final class PluggedInMetalVideoView: UIView {
     private let hapticGenerator = UIImpactFeedbackGenerator(style: .medium)
     private var pointerIds: [ObjectIdentifier: UInt32] = [:]
     private var activeFingerTouches: [ObjectIdentifier: UITouch] = [:]
+    private var activePointerButtons: [ObjectIdentifier: UInt16] = [:]
     private var nextPointerId: UInt32 = 1
     private var lastScrollTranslation: CGPoint = .zero
 
@@ -359,18 +360,22 @@ public final class PluggedInMetalVideoView: UIView {
                 onPointerMove?(nx, ny)
             }
         }
-        let button: UInt16
-        if touch.type == .indirectPointer, let mask = event?.buttonMask, mask.contains(.secondary) {
-            button = 1
-        } else {
-            button = 0
-        }
+        let key = ObjectIdentifier(touch)
         if action == Int32(PLUGGED_IN_TOUCH_DOWN) {
             if normalizedPoint(touch.location(in: self)) != nil {
+                let button: UInt16
+                if touch.type == .indirectPointer, let mask = event?.buttonMask, mask.contains(.secondary) {
+                    button = 1
+                } else {
+                    button = 0
+                }
+                activePointerButtons[key] = button
                 onMouseButton?(button, true)
             }
         } else if action == Int32(PLUGGED_IN_TOUCH_UP) || action == Int32(PLUGGED_IN_TOUCH_CANCEL) {
-            onMouseButton?(button, false)
+            if let heldButton = activePointerButtons.removeValue(forKey: key) {
+                onMouseButton?(heldButton, false)
+            }
         }
     }
 

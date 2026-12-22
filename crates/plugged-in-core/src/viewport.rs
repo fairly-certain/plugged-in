@@ -1082,7 +1082,7 @@ impl ViewportTouchEngine {
                 match self.config.mode {
                     TouchMode::Direct => {
                         if self.can_pan() {
-                            self.animation = None;
+                            self.cancel_animation_cleanly();
                             self.state = InteractionState::Pan;
                             self.apply_pan_delta(total_dx, total_dy);
                         } else if c.started_in_video {
@@ -1148,7 +1148,7 @@ impl ViewportTouchEngine {
                 if let Some(c) = self.first_contact()
                     && c.frame_moved
                 {
-                    self.animation = None;
+                    self.cancel_animation_cleanly();
                     self.apply_pan_delta(c.frame_dx, c.frame_dy);
                 }
             }
@@ -1269,6 +1269,7 @@ impl ViewportTouchEngine {
         if self.state == InteractionState::Drag && (lifted_primary_drag || remaining == 0) {
             self.release_all_buttons(ts_us, sink);
             self.primary_drag_id = None;
+            self.cursor_predict_until_us = ts_us.saturating_add(PREDICTED_CURSOR_SETTLE_US);
             self.state = if remaining > 0 {
                 InteractionState::Consumed
             } else {
@@ -1531,9 +1532,10 @@ impl ViewportTouchEngine {
     }
 
     /// Pan viewport by exact overflow whenever the locally-driven cursor exits the deadzone box
-    /// inside the safe rect (`min(20%, 96 pt)` margin).
+    /// inside the safe rect (`min(20%, 96 pt)` margin). Leaves an active zoom-toggle animation
+    /// untouched so moving the cursor during a toolbar zoom tap never stops it partway.
     fn follow_cursor_deadzone(&mut self) {
-        if !self.can_pan() {
+        if !self.can_pan() || self.animation.is_some() {
             return;
         }
         let safe_w = self.safe_w();
@@ -1560,34 +1562,58 @@ impl ViewportTouchEngine {
             shift_y = inner_bottom - py;
         }
         if shift_x.abs() > EPS || shift_y.abs() > EPS {
-            self.animation = None;
             self.apply_pan_delta(shift_x, shift_y);
         }
     }
 
+    /// Cancel an in-flight animation when the user starts panning; if the animation was snapping
+    /// back below `snap_to_fit_threshold`, settle zoom cleanly to `MIN_ZOOM` so panning never
+    /// leaves zoom stranded at e.g. `1.03x`.
+    fn cancel_animation_cleanly(&mut self) {
+        if let Some(anim) = self.animation.take()
+            && anim.to_zoom <= MIN_ZOOM + EPS
+            && self.zoom < self.config.snap_to_fit_threshold
+        {
+            self.zoom = MIN_ZOOM;
+            self.clamp_origin();
+            self.transform_dirty = true;
+        }
+    }
+
     fn edge_autopan_velocity(&self, x_pt: f32, y_pt: f32) -> (f32, f32) {
-        let margin = self.config.edge_autopan_margin_pt.max(1.0);
+        // Clamp auto-pan margin strictly inside the 20% deadzone follow margin (`<= 15%`) so
+        // short landscape viewports with a keyboard never creep during a stationary Trackpad drag.
+        let margin_x = self
+            .config
+            .edge_autopan_margin_pt
+            .min(self.safe_w() * 0.15)
+            .max(1.0);
+        let margin_y = self
+            .config
+            .edge_autopan_margin_pt
+            .min(self.safe_h() * 0.15)
+            .max(1.0);
         let max_v = self.config.edge_autopan_max_speed_pt_per_s.max(0.0);
         let left = self.insets.left;
         let right = (self.view_w - self.insets.right).max(left);
         let top = self.insets.top;
         let bottom = (self.view_h - self.insets.bottom).max(top);
 
-        let vx = if x_pt < left + margin {
-            let t = ((left + margin - x_pt) / margin).clamp(0.0, 1.0);
+        let vx = if x_pt < left + margin_x {
+            let t = ((left + margin_x - x_pt) / margin_x).clamp(0.0, 1.0);
             -max_v * t * t
-        } else if x_pt > right - margin {
-            let t = ((x_pt - (right - margin)) / margin).clamp(0.0, 1.0);
+        } else if x_pt > right - margin_x {
+            let t = ((x_pt - (right - margin_x)) / margin_x).clamp(0.0, 1.0);
             max_v * t * t
         } else {
             0.0
         };
 
-        let vy = if y_pt < top + margin {
-            let t = ((top + margin - y_pt) / margin).clamp(0.0, 1.0);
+        let vy = if y_pt < top + margin_y {
+            let t = ((top + margin_y - y_pt) / margin_y).clamp(0.0, 1.0);
             -max_v * t * t
-        } else if y_pt > bottom - margin {
-            let t = ((y_pt - (bottom - margin)) / margin).clamp(0.0, 1.0);
+        } else if y_pt > bottom - margin_y {
+            let t = ((y_pt - (bottom - margin_y)) / margin_y).clamp(0.0, 1.0);
             max_v * t * t
         } else {
             0.0

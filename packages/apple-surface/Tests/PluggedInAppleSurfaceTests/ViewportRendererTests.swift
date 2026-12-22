@@ -33,9 +33,9 @@ final class ViewportRendererTests: XCTestCase {
         XCTAssertTrue(ndc.w > ndc.y, "top NDC must exceed bottom NDC")
     }
 
-    func testStaticRedrawWithRetainedIOSurfaceNeverInflatesPresentedTelemetry() {
+    func testStaticRedrawWithRetainedIOSurfaceNeverInflatesPresentedTelemetry() throws {
         guard let renderer = PluggedInMetalRenderer() else {
-            return
+            throw XCTSkip("Metal device unavailable in test environment")
         }
         let layer = CAMetalLayer()
         layer.drawableSize = CGSize(width: 64, height: 64)
@@ -66,29 +66,35 @@ final class ViewportRendererTests: XCTestCase {
             ],
         ]
         guard let surface = IOSurfaceCreate(props as CFDictionary) else {
-            return
+            throw XCTSkip("IOSurfaceCreate unavailable in test environment")
         }
 
         let lock = NSLock()
         var presentedIds: [UInt32] = []
+        let firstFramePresented = expectation(description: "frame 7 presented once")
+        firstFramePresented.assertForOverFulfill = false
         renderer.onFramePresented = { frameId, _ in
             lock.lock()
             presentedIds.append(frameId)
             lock.unlock()
+            if frameId == 7 {
+                firstFramePresented.fulfill()
+            }
         }
 
         renderer.enqueueFrame(frameId: 7, width: 64, height: 64, iosurface: surface)
+        wait(for: [firstFramePresented], timeout: 2.0)
+
         renderer.setViewportRect(CGRect(x: -10, y: 20, width: 128, height: 128), contentsScale: 1.0)
         renderer.requestStaticRedraw()
         renderer.requestStaticRedraw()
 
-        // Allow Metal renderQueue to drain.
+        // Allow Metal renderQueue to drain static redraws.
         Thread.sleep(forTimeInterval: 0.15)
         lock.lock()
         let snapshot = presentedIds
         lock.unlock()
-        // Static redraws use frameId == 0 and must never report into onFramePresented.
-        XCTAssertTrue(snapshot.allSatisfy { $0 == 7 }, "static redraw leaked into presented telemetry: \(snapshot)")
-        XCTAssertLessThanOrEqual(snapshot.count, 1)
+        // Frame 7 must have presented exactly once; static redraws must never inflate telemetry.
+        XCTAssertEqual(snapshot, [7], "static redraw leaked into presented telemetry: \(snapshot)")
     }
 }
