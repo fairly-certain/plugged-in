@@ -1,10 +1,12 @@
 //! macOS Quartz (`CGEventPost`) input injector with self-injection tagging.
 
 use std::ptr;
+use std::time::Instant;
 
 use plugged_in_protocol::key_state::MacModifierFlagsState;
 use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator, ScrollPhase};
 
+use crate::click_state::MouseClickStateTracker;
 use crate::keymap::{ModifierPolicy, plan_macos_key_event};
 use crate::macos::ffi::*;
 use crate::traits::{DisplayBounds, InputInjector, PLUGGED_IN_SELF_TAG, PlatformError};
@@ -102,6 +104,8 @@ pub struct MacInputInjector {
     modifier_state: MacModifierFlagsState,
     buttons_down: u16,
     mouse_acc: MouseAccumulator,
+    click_state: MouseClickStateTracker,
+    epoch: Instant,
 }
 
 // SAFETY: `CGEventSourceRef` is an immutable CoreFoundation reference owned exclusively
@@ -162,6 +166,8 @@ impl MacInputInjector {
             modifier_state: MacModifierFlagsState::new(),
             buttons_down: 0,
             mouse_acc: MouseAccumulator::new(),
+            click_state: MouseClickStateTracker::default(),
+            epoch: Instant::now(),
         })
     }
 
@@ -215,6 +221,20 @@ impl InputInjector for MacInputInjector {
                     }
                     CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, dx);
                     CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, dy);
+                    if self.buttons_down != 0 {
+                        let drag_btn = if (self.buttons_down & 1) != 0 {
+                            0
+                        } else if (self.buttons_down & 2) != 0 {
+                            1
+                        } else {
+                            2
+                        };
+                        CGEventSetIntegerValueField(
+                            ev,
+                            kCGMouseEventClickState,
+                            self.click_state.current_click_state(drag_btn),
+                        );
+                    }
                     self.post_tagged(ev);
                 }
                 self.cursor = next_cursor;
@@ -258,6 +278,20 @@ impl InputInjector for MacInputInjector {
                     }
                     CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, dx as i64);
                     CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, dy as i64);
+                    if self.buttons_down != 0 {
+                        let drag_btn = if (self.buttons_down & 1) != 0 {
+                            0
+                        } else if (self.buttons_down & 2) != 0 {
+                            1
+                        } else {
+                            2
+                        };
+                        CGEventSetIntegerValueField(
+                            ev,
+                            kCGMouseEventClickState,
+                            self.click_state.current_click_state(drag_btn),
+                        );
+                    }
                     self.post_tagged(ev);
                 }
                 self.cursor = next_cursor;
@@ -273,6 +307,13 @@ impl InputInjector for MacInputInjector {
                     (_, true) => (kCGEventOtherMouseDown, kCGMouseButtonCenter),
                     (_, false) => (kCGEventOtherMouseUp, kCGMouseButtonCenter),
                 };
+                let now_us = self.epoch.elapsed().as_micros() as u64;
+                let click_count = if down {
+                    self.click_state
+                        .on_down(event.code, self.cursor.x, self.cursor.y, now_us)
+                } else {
+                    self.click_state.current_click_state(event.code)
+                };
                 // SAFETY: `self.source` is valid; creates and posts a tagged button event
                 // before committing local `buttons_down` state (OS-before-logical).
                 unsafe {
@@ -282,6 +323,7 @@ impl InputInjector for MacInputInjector {
                             "CGEventCreateMouseEvent returned null".into(),
                         ));
                     }
+                    CGEventSetIntegerValueField(ev, kCGMouseEventClickState, click_count);
                     CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, event.code as i64);
                     CGEventSetFlags(ev, self.modifier_state.cg_event_flags());
                     self.post_tagged(ev);
@@ -377,6 +419,7 @@ impl InputInjector for MacInputInjector {
             InputKind::ReleaseAll => {
                 self.modifier_state.clear();
                 self.buttons_down = 0;
+                self.click_state.reset();
             }
             InputKind::GesturePinch | InputKind::GestureSwipe => {
                 return Err(PlatformError::Unavailable(format!(

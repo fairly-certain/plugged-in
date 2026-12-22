@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+pub mod click_state;
 pub mod cursor;
 #[cfg(unix)]
 pub mod display_mode;

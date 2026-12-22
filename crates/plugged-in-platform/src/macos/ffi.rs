@@ -87,6 +87,7 @@ pub const kCGScrollEventUnitLine: u32 = 1;
 
 // CGEventField
 pub const kCGMouseEventNumber: u32 = 0;
+pub const kCGMouseEventClickState: u32 = 1;
 pub const kCGMouseEventButtonNumber: u32 = 3;
 pub const kCGMouseEventDeltaX: u32 = 4;
 pub const kCGMouseEventDeltaY: u32 = 5;
