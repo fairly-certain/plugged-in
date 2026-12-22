@@ -4007,6 +4007,14 @@ async fn run_pinned_viewer(
         let mut cam_shutdown = bulk_shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
+                let retry_sleep = async {
+                    match drainer.next_retry_deadline() {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     biased;
                     changed = cam_shutdown.changed() => {
@@ -4037,6 +4045,20 @@ async fn run_pinned_viewer(
                             break;
                         }
                     }
+                    () = retry_sleep => {
+                        drainer.wake();
+                        drainer.drain_paired(&vo, &vi);
+                        if vo.is_closed()
+                            || vi.is_closed()
+                            || !crate::camera::camera_direct_eligible(
+                                &vi.network_path(),
+                                &vo.network_path(),
+                            )
+                        {
+                            drainer.revoke();
+                            break;
+                        }
+                    }
                 }
             }
         })
@@ -4048,6 +4070,14 @@ async fn run_pinned_viewer(
         let mut mic_shutdown = bulk_shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
+                let retry_sleep = async {
+                    match drainer.next_retry_deadline() {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     biased;
                     changed = mic_shutdown.changed() => {
@@ -4066,6 +4096,18 @@ async fn run_pinned_viewer(
                         break;
                     }
                     () = drainer.ready() => {
+                        drainer.drain_paired(&vo, &vi);
+                        if vo.is_closed()
+                            || vi.is_closed()
+                            || vo.network_path().is_relayed()
+                            || vi.network_path().is_relayed()
+                        {
+                            drainer.revoke();
+                            break;
+                        }
+                    }
+                    () = retry_sleep => {
+                        drainer.wake();
                         drainer.drain_paired(&vo, &vi);
                         if vo.is_closed()
                             || vi.is_closed()

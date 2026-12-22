@@ -837,6 +837,7 @@ impl SeatClient for FakeSeatClient {
                         relay: offer.relay.clone(),
                         pifs_capabilities: offer.pifs_capabilities,
                         video_chroma: offer.video_chroma,
+                        negotiated_chroma: None,
                     },
                 })
             }
@@ -1044,6 +1045,7 @@ mod tests {
             relay: None,
             pifs_capabilities: None,
             video_chroma: None,
+            negotiated_chroma: None,
         };
         let resp = SeatResponse::ScreenAnswer { answer };
         let resp_json = serde_json::to_string(&resp).expect("serialize resp");
@@ -1361,6 +1363,7 @@ mod tests {
             relay: None,
             pifs_capabilities: None,
             video_chroma: None,
+            negotiated_chroma: None,
         };
         let committed = |grant: Option<ViewerSessionGrant>| {
             CannedSeatClient(SeatResponse::ScreenCommitted {

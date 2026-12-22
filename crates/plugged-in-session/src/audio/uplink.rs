@@ -23,6 +23,8 @@ use tokio::sync::Notify;
 pub(crate) const RENEW: Duration = Duration::from_millis(100);
 pub(crate) const LEASE: Duration = Duration::from_millis(1000);
 pub(crate) const MAX_AGE: Duration = Duration::from_millis(35);
+pub(crate) const REARM_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const REARM_MAX_RETRIES: u8 = 12;
 const CAPACITY: usize = 8;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
 const WARM_TIMEOUT: Duration = Duration::from_secs(10);
@@ -317,19 +319,30 @@ struct SourceState {
     pending_hint: bool,
     locally_muted: bool,
     send_local_mute_hint: bool,
-    send_rearm: bool,
+    rearm_retries_left: u8,
+    rearm_next_at: Option<Instant>,
     failed: bool,
     stats: MicStats,
 }
 
 impl SourceState {
+    fn arm_rearm(&mut self) {
+        self.rearm_retries_left = REARM_MAX_RETRIES;
+        self.rearm_next_at = None;
+    }
+
+    fn clear_rearm(&mut self) {
+        self.rearm_retries_left = 0;
+        self.rearm_next_at = None;
+    }
+
     fn pause_at(&mut self, seq: u64) {
         self.until = None;
         self.active_since = None;
         self.queue.clear();
         self.pending_hint = false;
         self.send_local_mute_hint = false;
-        self.send_rearm = false;
+        self.clear_rearm();
         self.control_seq = self.control_seq.max(seq);
         self.paused_seq = Some(seq);
         self.send_pause_ack_seq = Some(seq);
@@ -341,7 +354,7 @@ impl SourceState {
         self.queue.clear();
         self.pending_hint = false;
         self.send_local_mute_hint = false;
-        self.send_rearm = false;
+        self.clear_rearm();
         self.send_pause_ack_seq = None;
         self.send_stop |= self.until.take().is_some();
     }
@@ -407,6 +420,7 @@ impl SourceShared {
             s.control_seq = seq;
             s.paused_seq = None;
             s.send_pause_ack_seq = None;
+            s.clear_rearm();
             s.pending_hint = true;
             self.wake();
             true
@@ -415,6 +429,7 @@ impl SourceShared {
             s.control_seq = seq;
             s.paused_seq = None;
             s.send_pause_ack_seq = None;
+            s.clear_rearm();
             s.until = Some(now + LEASE);
             if starting_epoch {
                 s.active_since = Some(now);
@@ -466,14 +481,37 @@ impl MicDrainer {
         self.0.revoke();
     }
 
+    pub(crate) fn next_retry_deadline(&self) -> Option<Instant> {
+        let s = self.0.state.lock().unwrap();
+        (!s.revoked
+            && !s.locally_muted
+            && !s.awaiting_consent
+            && s.until.is_none()
+            && s.rearm_retries_left > 0)
+            .then_some(s.rearm_next_at)
+            .flatten()
+    }
+
     pub(crate) fn drain_paired(
         &self,
         tx_session: &impl TransportSession,
         other_session: &impl TransportSession,
     ) {
-        drain_shared(&self.0, tx_session, || {
-            !other_session.is_closed() && !other_session.network_path().is_relayed()
-        });
+        self.drain_paired_at(tx_session, other_session, Instant::now());
+    }
+
+    pub(crate) fn drain_paired_at(
+        &self,
+        tx_session: &impl TransportSession,
+        other_session: &impl TransportSession,
+        now: Instant,
+    ) {
+        drain_shared_at(
+            &self.0,
+            tx_session,
+            || !other_session.is_closed() && !other_session.network_path().is_relayed(),
+            now,
+        );
     }
 }
 
@@ -513,7 +551,7 @@ impl MicSource {
         s.awaiting_consent = false;
         s.pending_hint = false;
         if s.until.is_none() {
-            s.send_rearm = true;
+            s.arm_rearm();
             self.0.wake();
         }
         true
@@ -526,7 +564,7 @@ impl MicSource {
         if s.revoked || s.until.is_some_and(|end| Instant::now() < end) {
             return false;
         }
-        s.send_rearm = true;
+        s.arm_rearm();
         self.0.wake();
         true
     }
@@ -567,14 +605,16 @@ impl MicSource {
         s.local_gen = s.local_gen.wrapping_add(1);
         s.queue.clear();
         s.locally_muted = muted;
-        if muted && !s.revoked && s.until.is_some() {
-            s.send_local_mute_hint = true;
-            s.send_rearm = false;
-            self.0.wake();
-        } else if !muted {
+        if muted {
+            s.clear_rearm();
+            if !s.revoked && s.until.is_some() {
+                s.send_local_mute_hint = true;
+                self.0.wake();
+            }
+        } else {
             s.send_local_mute_hint = false;
             if !s.revoked && s.until.is_none() {
-                s.send_rearm = true;
+                s.arm_rearm();
                 self.0.wake();
             }
         }
@@ -814,22 +854,32 @@ impl MicGrant {
     }
 }
 
-fn drain_shared(
+fn drain_shared_at(
     shared: &SourceShared,
     session: &impl TransportSession,
     other_direct: impl Fn() -> bool,
+    now: Instant,
 ) {
-    if !shared.pending.swap(false, Ordering::AcqRel) {
+    let pending = shared.pending.swap(false, Ordering::AcqRel);
+    let mut s = shared.state.lock().unwrap();
+    let retry_due = s.rearm_retries_left > 0
+        && !s.locally_muted
+        && !s.awaiting_consent
+        && s.until.is_none()
+        && !s.revoked
+        && s.rearm_next_at.is_none_or(|t| now >= t);
+    if !pending && !retry_due {
         return;
     }
-    let mut s = shared.state.lock().unwrap();
-    let now = Instant::now();
     if session.is_closed()
         || session.network_path().is_relayed()
         || !other_direct()
         || s.until.is_some_and(|end| now >= end)
     {
         s.revoke();
+    }
+    if s.revoked || s.locally_muted || s.until.is_some() {
+        s.clear_rearm();
     }
     let notice: Option<Bytes> = if std::mem::take(&mut s.send_stop) {
         Some(Bytes::copy_from_slice(&if s.failed {
@@ -849,7 +899,14 @@ fn drain_shared(
             TAG_UMM1,
             s.local_gen,
         )))
-    } else if std::mem::take(&mut s.send_rearm) && s.until.is_none() {
+    } else if s.rearm_retries_left > 0
+        && !s.locally_muted
+        && !s.awaiting_consent
+        && s.until.is_none()
+        && s.rearm_next_at.is_none_or(|t| now >= t)
+    {
+        s.rearm_retries_left -= 1;
+        s.rearm_next_at = (s.rearm_retries_left > 0).then_some(now + REARM_RETRY_INTERVAL);
         Some(Bytes::copy_from_slice(&mic_rearm_message(shared.track)))
     } else if std::mem::take(&mut s.pending_hint) {
         Some(Bytes::copy_from_slice(&mic_hint(shared.track, TAG_UMW1)))
@@ -952,6 +1009,7 @@ pub struct MicSink {
     peer_umic: bool,
     peer_ared: bool,
     stopped: bool,
+    host_disabled: bool,
     muted: bool,
     viewer_locally_muted: bool,
     last_viewer_mute_gen: u64,
@@ -982,6 +1040,7 @@ impl MicSink {
             peer_umic: false,
             peer_ared: false,
             stopped: false,
+            host_disabled: false,
             muted: false,
             viewer_locally_muted: false,
             last_viewer_mute_gen: 0,
@@ -1002,6 +1061,7 @@ impl MicSink {
     pub fn wait_for_user(mut self) -> Self {
         self.opted_in = false;
         self.muted = true;
+        self.host_disabled = true;
         self.status.set(MicState::Off);
         self
     }
@@ -1116,7 +1176,8 @@ impl MicSink {
             return;
         }
         if enabled {
-            if !self.opted_in || self.muted {
+            if !self.opted_in || self.muted || self.host_disabled {
+                self.host_disabled = false;
                 self.control_seq = self.control_seq.saturating_add(1);
                 self.muted = false;
                 self.opted_in = true;
@@ -1139,34 +1200,38 @@ impl MicSink {
                     self.receiver.mute(false);
                 }
             }
-        } else if self.opted_in || !self.muted {
-            // Advance control_seq so any delayed pre-mute UMQ1, delayed pre-mute
-            // audio, or earlier-mute UMP1 ack cannot cross the mute boundary.
-            let was_receiving = self.last.is_some();
-            if self.request_issued || self.send_pause {
-                self.control_seq = self.control_seq.saturating_add(1);
-                self.pause_seq = self.control_seq;
-                self.send_pause = true;
-                self.pause_until = None;
+        } else {
+            self.host_disabled = true;
+            if self.opted_in || !self.muted {
+                // Advance control_seq so any delayed pre-mute UMQ1, delayed pre-mute
+                // audio, or earlier-mute UMP1 ack cannot cross the mute boundary.
+                let was_receiving = self.last.is_some();
+                if self.request_issued || self.send_pause {
+                    self.control_seq = self.control_seq.saturating_add(1);
+                    self.pause_seq = self.control_seq;
+                    self.send_pause = true;
+                    self.pause_until = None;
+                }
+                self.opted_in = false;
+                self.muted = true;
+                self.request_issued = false;
+                self.warming_since = None;
+                self.waiting_since = None;
+                self.last_hint = None;
+                self.last = None;
+                self.highest_index = 0;
+                self.status.set(if was_receiving {
+                    MicState::Muted
+                } else {
+                    MicState::Off
+                });
+                self.receiver.mute(true);
             }
-            self.opted_in = false;
-            self.muted = true;
-            self.request_issued = false;
-            self.warming_since = None;
-            self.waiting_since = None;
-            self.last_hint = None;
-            self.last = None;
-            self.highest_index = 0;
-            self.status.set(if was_receiving {
-                MicState::Muted
-            } else {
-                MicState::Off
-            });
-            self.receiver.mute(true);
         }
     }
 
     pub fn cancel_mic_request(&mut self) {
+        self.host_disabled = true;
         if self.last.is_some() {
             self.revoke();
         } else if self.opted_in && !self.stopped {
@@ -1395,7 +1460,7 @@ impl MicSink {
             return false;
         }
         self.apply_pending_control();
-        if self.stopped || !self.peer_umic {
+        if self.stopped || self.host_disabled || !self.peer_umic {
             return false;
         }
         if !self.opted_in || self.muted || self.status.get() == MicState::TimedOut {
@@ -3002,6 +3067,124 @@ mod tests {
         let mut pkt = mic1(1);
         stamp_mic_generation(&mut pkt, epoch_generation(TRACK.generation, seq));
         assert!(host_sink.receive_on_lane(&pkt, t_expired + RENEW * 2, true));
+        assert_eq!(host_sink.state(), MicState::Receiving);
+        assert_eq!(rec.packets.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn micr_refused_after_host_disable_or_cancel_never_emits_umq1() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 903);
+        let (host_vi, _viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 904);
+        let rec = Arc::new(RecordingReceiver::default());
+
+        // Case A: host explicitly disables mic via set_mic_enabled(false).
+        let mut disabled_sink = MicSink::new(TRACK, rec.clone());
+        disabled_sink.set_peer_umic(true);
+        let t0 = Instant::now();
+        disabled_sink.set_mic_enabled(false);
+        assert_eq!(disabled_sink.state(), MicState::Off);
+        assert!(!disabled_sink.handle_rearm(&mic_rearm_message(TRACK)));
+        assert_eq!(disabled_sink.state(), MicState::Off);
+        assert!(disabled_sink.tick_paired(&host_vo, &host_vi, t0 + RENEW));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), viewer_vo.recv_raw_datagram())
+                .await
+                .is_err(),
+            "host must not emit UMQ1 after set_mic_enabled(false) + MICR"
+        );
+
+        // Case B: host explicitly cancels pending mic offer via cancel_mic_request().
+        let mut cancelled_sink = MicSink::new(TRACK, rec);
+        cancelled_sink.set_peer_umic(true);
+        cancelled_sink.cancel_mic_request();
+        assert_eq!(cancelled_sink.state(), MicState::Off);
+        assert!(!cancelled_sink.handle_rearm(&mic_rearm_message(TRACK)));
+        assert_eq!(cancelled_sink.state(), MicState::Off);
+        assert!(cancelled_sink.tick_paired(&host_vo, &host_vi, t0 + RENEW * 2));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), viewer_vo.recv_raw_datagram())
+                .await
+                .is_err(),
+            "host must not emit UMQ1 after cancel_mic_request() + MICR"
+        );
+
+        // Host re-enabling clears host_disabled so a later natural expiry can re-arm again.
+        cancelled_sink.set_mic_enabled(true);
+        assert!(cancelled_sink.tick_paired(&host_vo, &host_vi, t0 + RENEW * 3));
+        let _ = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cancelled_sink.tick_paired(&host_vo, &host_vi, t0 + Duration::from_secs(95)));
+        assert_eq!(cancelled_sink.state(), MicState::TimedOut);
+        assert!(cancelled_sink.handle_rearm(&mic_rearm_message(TRACK)));
+        assert_eq!(cancelled_sink.state(), MicState::Waiting);
+    }
+
+    #[tokio::test]
+    async fn micr_retries_after_first_datagram_drop_and_stops_on_umq1() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 905);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 906);
+        let rec = Arc::new(RecordingReceiver::default());
+        let mut host_sink = MicSink::new(TRACK, rec.clone());
+        host_sink.set_peer_umic(true);
+        let (mic_source, mic_grant) = MicSource::pending(TRACK);
+        let viewer_drainer = mic_grant.drainer();
+        viewer_drainer.mark_vo_active();
+
+        let t0 = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0));
+        let _ = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let t_exp = t0 + Duration::from_secs(95);
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t_exp));
+        assert_eq!(host_sink.state(), MicState::TimedOut);
+        while tokio::time::timeout(Duration::from_millis(20), viewer_vo.recv_raw_datagram())
+            .await
+            .is_ok()
+        {}
+
+        // Viewer enables mic -> first MICR is emitted and intentionally DROPPED.
+        assert!(mic_source.authorise());
+        viewer_drainer.drain_paired_at(&viewer_vo, &viewer_vi, t_exp);
+        let dropped_micr =
+            tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(dropped_micr.as_ref(), mic_rearm_message(TRACK));
+
+        // Before 250 ms elapses, no retry is emitted.
+        viewer_drainer.drain_paired_at(&viewer_vo, &viewer_vi, t_exp + Duration::from_millis(100));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), host_vo.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+
+        // At 250 ms, second MICR retries automatically and re-arms the host.
+        viewer_drainer.drain_paired_at(&viewer_vo, &viewer_vi, t_exp + REARM_RETRY_INTERVAL);
+        let retry_micr = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry_micr.as_ref(), mic_rearm_message(TRACK));
+        assert!(host_sink.handle_rearm(&retry_micr));
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t_exp + REARM_RETRY_INTERVAL));
+        let umq1 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let seq = parse_mic_sequenced(TRACK, TAG_UMQ1, &umq1).expect("valid UMQ1");
+        assert!(mic_grant.0.renew(&umq1, Instant::now(), true));
+        assert_eq!(viewer_drainer.next_retry_deadline(), None);
+
+        // Audio now flows cleanly under the new epoch.
+        let mut pkt = mic1(1);
+        stamp_mic_generation(&mut pkt, epoch_generation(TRACK.generation, seq));
+        assert!(host_sink.receive_on_lane(&pkt, t_exp + REARM_RETRY_INTERVAL + RENEW, true));
         assert_eq!(host_sink.state(), MicState::Receiving);
         assert_eq!(rec.packets.lock().unwrap().len(), 1);
     }

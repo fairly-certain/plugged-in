@@ -517,6 +517,22 @@ impl<E: CameraFrameEncoder> MobileCameraRuntime<E> {
             self.ctrl.reset();
             return None;
         };
+        if self.ctrl.source().take_flip_timeout() {
+            // Older host did not honour CAMF within the retry window: revert local_facing
+            // to the host's active facing so capture resumes instead of stalling permanently.
+            let host_facing = active.facing;
+            if self.local_facing != host_facing {
+                let now_us = now_monotonic_us();
+                self.local_facing = host_facing;
+                self.flip_since_us = Some(now_us);
+                self.local_fence_us = self.local_fence_us.max(now_us);
+                self.ctrl.source().clear_queued_frames();
+                self.ctrl.reset();
+            }
+            self.local_facing_override = false;
+            self.last_host_facing = Some(host_facing);
+            return Some(active);
+        }
         match self.last_host_facing {
             Some(prev) if prev != active.facing => {
                 self.last_host_facing = Some(active.facing);
@@ -2224,6 +2240,72 @@ mod tests {
             assert!(!revoke_rig.runtime.is_encoder_allocated());
             assert_eq!(revoke_rig.reset_calls.load(Ordering::Acquire), 0);
             revoke_rig.runtime.revoke_and_drop();
+        }
+
+        #[test]
+        fn older_host_ignoring_all_camf_retries_reverts_facing_and_resumes_streaming() {
+            let mut rig = TestRig::new(77);
+            let t0 = Instant::now();
+            assert!(rig.runtime.set_enabled(true));
+            assert!(rig.grant.handle_control(
+                &build_ucq1(rig.track, 1, CameraFacing::Front, 0),
+                t0,
+                true,
+            ));
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(rig.runtime.push_nv12(
+                &rig.y,
+                &rig.uv,
+                TestRig::layout(CameraFacing::Front),
+                now_monotonic_us(),
+            ));
+            assert_eq!(rig.encoded_frames.load(Ordering::Acquire), 1);
+
+            // Request flip to Rear.
+            assert_eq!(rig.runtime.flip(), CameraFacing::Rear);
+            assert_eq!(rig.runtime.facing_code(), CAMERA_FACING_BACK);
+
+            // Simulate 8 CAMF retries every 250 ms while an older host keeps renewing UCQ1(Front).
+            let mut sent = Vec::new();
+            for i in 0..8 {
+                let now = t0 + Duration::from_millis(250 * i);
+                assert!(rig.grant.handle_control(
+                    &build_ucq1(rig.track, 1, CameraFacing::Front, 0),
+                    now,
+                    true,
+                ));
+                if let Some(req) = rig.grant.step_flip_retry_at(now) {
+                    sent.push(req);
+                }
+            }
+            assert_eq!(sent.len(), 8);
+            assert!(
+                sent.iter()
+                    .all(|(f, seq)| *f == CameraFacing::Rear && *seq == 1)
+            );
+            // Before the final 250 ms window elapses, the pending flip is still honoured.
+            assert_eq!(rig.runtime.facing_code(), CAMERA_FACING_BACK);
+
+            // Final 250 ms window elapses with host still on Front -> latches flip timeout.
+            let t_done = t0 + Duration::from_millis(250 * 8);
+            assert!(rig.grant.handle_control(
+                &build_ucq1(rig.track, 1, CameraFacing::Front, 0),
+                t_done,
+                true,
+            ));
+            assert_eq!(rig.grant.step_flip_retry_at(t_done), None);
+
+            // MobileCameraRuntime reverts to Front and resumes streaming immediately.
+            assert_eq!(rig.runtime.facing_code(), CAMERA_FACING_FRONT);
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(rig.runtime.push_nv12(
+                &rig.y,
+                &rig.uv,
+                TestRig::layout(CameraFacing::Front),
+                now_monotonic_us(),
+            ));
+            assert_eq!(rig.encoded_frames.load(Ordering::Acquire), 2);
+            rig.runtime.revoke_and_drop();
         }
     }
 }

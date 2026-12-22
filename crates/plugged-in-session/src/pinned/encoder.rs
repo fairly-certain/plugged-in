@@ -806,7 +806,7 @@ where
         Ok(enc) => Ok((enc, requested)),
         Err(err) if requested == PixelFormat::P010 => {
             eprintln!(
-                "[plugged-in] P010 encoder init failed ({err}); falling back automatically to NV12"
+                "[plugged-in] late P010 encoder fallback after answer negotiation ({err}); falling back to NV12"
             );
             build(PixelFormat::Nv12).map(|enc| (enc, PixelFormat::Nv12))
         }

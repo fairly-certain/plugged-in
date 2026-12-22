@@ -28,6 +28,10 @@ use tokio::sync::Notify;
 pub(crate) const RENEW: Duration = Duration::from_millis(100);
 pub(crate) const LEASE: Duration = Duration::from_millis(1000);
 pub(crate) const MAX_AGE: Duration = Duration::from_micros(CAMERA_MAX_AGE_US);
+pub(crate) const REARM_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const REARM_MAX_RETRIES: u8 = 12;
+pub(crate) const FLIP_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const FLIP_MAX_RETRIES: u8 = 8;
 const MAX_QUEUED_FRAMES: usize = 4;
 const MAX_QUEUED_DATAGRAMS: usize = 256;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -453,9 +457,13 @@ struct SourceState {
     pending_hint: bool,
     locally_muted: bool,
     send_local_mute_hint: bool,
-    send_rearm: bool,
+    rearm_retries_left: u8,
+    rearm_next_at: Option<Instant>,
     flip_request_seq: u64,
-    pending_flip_request: Option<(CameraFacing, u64)>,
+    /// Active viewer-initiated `CAMF` request: `(facing, req_seq, retries_left, next_send_at)`.
+    pending_flip_request: Option<(CameraFacing, u64, u8, Option<Instant>)>,
+    /// Latched when all `CAMF` retries expired without host confirmation (e.g. older host).
+    flip_timed_out: bool,
     keyframe_requested: bool,
     last_pli_seq: u64,
     failed: bool,
@@ -463,6 +471,16 @@ struct SourceState {
 }
 
 impl SourceState {
+    fn arm_rearm(&mut self) {
+        self.rearm_retries_left = REARM_MAX_RETRIES;
+        self.rearm_next_at = None;
+    }
+
+    fn clear_rearm(&mut self) {
+        self.rearm_retries_left = 0;
+        self.rearm_next_at = None;
+    }
+
     fn clear_queue(&mut self) {
         self.queue.clear();
         self.queued_datagrams = 0;
@@ -484,8 +502,9 @@ impl SourceState {
         self.clear_queue();
         self.pending_hint = false;
         self.send_local_mute_hint = false;
-        self.send_rearm = false;
+        self.clear_rearm();
         self.pending_flip_request = None;
+        self.flip_timed_out = false;
         self.send_flip_ack = None;
         self.control_seq = self.control_seq.max(seq);
         self.paused_seq = Some(seq);
@@ -498,8 +517,9 @@ impl SourceState {
         self.clear_queue();
         self.pending_hint = false;
         self.send_local_mute_hint = false;
-        self.send_rearm = false;
+        self.clear_rearm();
         self.pending_flip_request = None;
+        self.flip_timed_out = false;
         self.send_pause_ack_seq = None;
         self.send_flip_ack = None;
         self.send_stop |= self.until.take().is_some();
@@ -596,7 +616,14 @@ impl SourceShared {
             s.last_flip_seq = Some(seq);
             s.paused_seq = None;
             s.send_pause_ack_seq = None;
+            s.clear_rearm();
             s.facing = facing;
+            if s.pending_flip_request
+                .is_some_and(|(req_facing, _, _, _)| req_facing == facing)
+            {
+                s.pending_flip_request = None;
+                s.flip_timed_out = false;
+            }
             s.clear_queue();
             if s.awaiting_consent {
                 s.pending_hint = true;
@@ -631,6 +658,7 @@ impl SourceShared {
             s.facing = desired_facing;
             s.paused_seq = None;
             s.send_pause_ack_seq = None;
+            s.clear_rearm();
             s.pending_hint = true;
             self.wake_control();
             true
@@ -641,6 +669,13 @@ impl SourceShared {
             s.facing = desired_facing;
             s.paused_seq = None;
             s.send_pause_ack_seq = None;
+            s.clear_rearm();
+            if s.pending_flip_request
+                .is_some_and(|(req_facing, _, _, _)| req_facing == desired_facing)
+            {
+                s.pending_flip_request = None;
+                s.flip_timed_out = false;
+            }
             s.until = Some(now + LEASE);
             if starting_epoch {
                 s.active_since = Some(now);
@@ -713,9 +748,30 @@ impl CameraDrainer {
             return false;
         }
         s.flip_request_seq = s.flip_request_seq.saturating_add(1);
-        s.pending_flip_request = Some((facing, s.flip_request_seq));
+        s.pending_flip_request = Some((facing, s.flip_request_seq, FLIP_MAX_RETRIES, None));
+        s.flip_timed_out = false;
         self.0.wake_control();
         true
+    }
+
+    pub(crate) fn next_retry_deadline(&self) -> Option<Instant> {
+        let s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.revoked {
+            return None;
+        }
+        let rearm = (!s.locally_muted
+            && !s.awaiting_consent
+            && s.until.is_none()
+            && s.rearm_retries_left > 0)
+            .then_some(s.rearm_next_at)
+            .flatten();
+        let flip = s
+            .pending_flip_request
+            .and_then(|(_, _, _, next_at)| next_at);
+        match (rearm, flip) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub(crate) fn drain_paired(
@@ -723,7 +779,16 @@ impl CameraDrainer {
         vo_session: &impl TransportSession,
         vi_session: &impl TransportSession,
     ) {
-        drain_shared(&self.0, vo_session, vi_session);
+        self.drain_paired_at(vo_session, vi_session, Instant::now());
+    }
+
+    pub(crate) fn drain_paired_at(
+        &self,
+        vo_session: &impl TransportSession,
+        vi_session: &impl TransportSession,
+        now: Instant,
+    ) {
+        drain_shared_at(&self.0, vo_session, vi_session, now);
     }
 }
 
@@ -770,7 +835,7 @@ impl CameraSource {
         s.awaiting_consent = false;
         s.pending_hint = false;
         if s.until.is_none() {
-            s.send_rearm = true;
+            s.arm_rearm();
             self.0.wake_control();
         }
         true
@@ -783,23 +848,42 @@ impl CameraSource {
         if s.revoked || s.until.is_some_and(|end| Instant::now() < end) {
             return false;
         }
-        s.send_rearm = true;
+        s.arm_rearm();
         self.0.wake_control();
         true
     }
 
     /// Queue a viewer-to-host camera facing request (`CAMF`) without prematurely mutating
     /// `self.facing()`; frame emission remains gated until the host advances epoch and sends
-    /// `UCQ1`/`UCF1` with the requested lens.
+    /// `UCQ1`/`UCF1` with the requested lens. Retries every 250 ms (bounded to 8 attempts / 2 s).
     pub fn request_facing(&self, facing: CameraFacing) -> bool {
         let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.revoked {
             return false;
         }
         s.flip_request_seq = s.flip_request_seq.saturating_add(1);
-        s.pending_flip_request = Some((facing, s.flip_request_seq));
+        s.pending_flip_request = Some((facing, s.flip_request_seq, FLIP_MAX_RETRIES, None));
+        s.flip_timed_out = false;
         self.0.wake_control();
         true
+    }
+
+    /// Consume a latched `CAMF` flip-timeout signal emitted when all retries expire without
+    /// the host adopting the requested lens (for example an older host pre-`CAMF`).
+    pub fn take_flip_timeout(&self) -> bool {
+        let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut s.flip_timed_out)
+    }
+
+    /// Whether a viewer-initiated `CAMF` facing flip request is still awaiting host confirmation.
+    #[must_use]
+    pub fn has_pending_flip_request(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_flip_request
+            .is_some()
     }
 
     /// Consume a pending host `CAMK` PLI keyframe request so the next uplink frame forces IDR.
@@ -882,6 +966,7 @@ impl CameraSource {
         s.active_since = Some(now);
         s.locally_muted = muted;
         if muted {
+            s.clear_rearm();
             s.local_mute_gen = s.local_mute_gen.wrapping_add(1);
             s.unacked_mute_gen = Some(s.local_mute_gen);
             if !s.revoked && s.until.is_some() {
@@ -894,7 +979,7 @@ impl CameraSource {
                 s.send_local_mute_hint = true;
                 self.0.wake_control();
             } else if s.until.is_none() {
-                s.send_rearm = true;
+                s.arm_rearm();
                 self.0.wake_control();
             }
         }
@@ -1146,6 +1231,36 @@ impl CameraGrant {
         self.0.handle_control(bytes, now, both_direct)
     }
 
+    /// Evaluate the pending `CAMF` retry timer at `now`, returning `Some((facing, req_seq))`
+    /// when a retry is due and latching `flip_timed_out` once all 8 retries expire without
+    /// host confirmation.
+    pub fn step_flip_retry_at(&self, now: Instant) -> Option<(CameraFacing, u64)> {
+        let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (req_facing, req_seq, retries_left, next_at) = s.pending_flip_request?;
+        if s.until.is_some() && s.facing == req_facing {
+            s.pending_flip_request = None;
+            s.flip_timed_out = false;
+            return None;
+        }
+        if retries_left == 0 {
+            if next_at.is_none_or(|t| now >= t) {
+                s.pending_flip_request = None;
+                s.flip_timed_out = true;
+            }
+            return None;
+        }
+        if next_at.is_none_or(|t| now >= t) {
+            s.pending_flip_request = Some((
+                req_facing,
+                req_seq,
+                retries_left - 1,
+                Some(now + FLIP_RETRY_INTERVAL),
+            ));
+            return Some((req_facing, req_seq));
+        }
+        None
+    }
+
     pub(crate) fn reader_paired(
         &self,
         both_direct: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -1163,18 +1278,26 @@ impl CameraGrant {
     }
 }
 
-fn drain_shared(
+fn drain_shared_at(
     shared: &SourceShared,
     vo_session: &impl TransportSession,
     vi_session: &impl TransportSession,
+    now: Instant,
 ) {
     let do_ctrl = shared.control_pending.swap(false, Ordering::AcqRel);
     let do_media = shared.media_pending.swap(false, Ordering::AcqRel);
-    if !do_ctrl && !do_media {
+    let mut s = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let retry_due = !s.revoked
+        && ((s.rearm_retries_left > 0
+            && !s.locally_muted
+            && !s.awaiting_consent
+            && s.until.is_none()
+            && s.rearm_next_at.is_none_or(|t| now >= t))
+            || s.pending_flip_request
+                .is_some_and(|(_, _, _, next_at)| next_at.is_none_or(|t| now >= t)));
+    if !do_ctrl && !do_media && !retry_due {
         return;
     }
-    let mut s = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-    let now = Instant::now();
     let legs_ok = !vo_session.is_closed()
         && !vi_session.is_closed()
         && camera_direct_eligible(&vi_session.network_path(), &vo_session.network_path());
@@ -1190,6 +1313,18 @@ fn drain_shared(
     }
     if s.until.is_some_and(|end| now >= end) {
         s.revoke();
+    }
+    if s.revoked || s.locally_muted || s.until.is_some() {
+        s.clear_rearm();
+    }
+    if let Some((req_facing, _, retries_left, next_at)) = s.pending_flip_request {
+        if s.until.is_some() && s.facing == req_facing {
+            s.pending_flip_request = None;
+            s.flip_timed_out = false;
+        } else if retries_left == 0 && next_at.is_none_or(|t| now >= t) {
+            s.pending_flip_request = None;
+            s.flip_timed_out = true;
+        }
     }
     let notice: Option<Bytes> = if std::mem::take(&mut s.send_stop) {
         Some(Bytes::copy_from_slice(&if s.failed {
@@ -1216,13 +1351,29 @@ fn drain_shared(
             TAG_UCM1,
             mute_gen,
         )))
-    } else if let Some((facing, req_seq)) = s.pending_flip_request.take() {
+    } else if let Some((facing, req_seq, retries_left, next_at)) = s.pending_flip_request
+        && retries_left > 0
+        && next_at.is_none_or(|t| now >= t)
+    {
+        s.pending_flip_request = Some((
+            facing,
+            req_seq,
+            retries_left - 1,
+            Some(now + FLIP_RETRY_INTERVAL),
+        ));
         Some(Bytes::copy_from_slice(&camera_flip_request_message(
             shared.track,
             facing,
             req_seq,
         )))
-    } else if std::mem::take(&mut s.send_rearm) && s.until.is_none() {
+    } else if s.rearm_retries_left > 0
+        && !s.locally_muted
+        && !s.awaiting_consent
+        && s.until.is_none()
+        && s.rearm_next_at.is_none_or(|t| now >= t)
+    {
+        s.rearm_retries_left -= 1;
+        s.rearm_next_at = (s.rearm_retries_left > 0).then_some(now + REARM_RETRY_INTERVAL);
         Some(Bytes::copy_from_slice(&camera_rearm_message(shared.track)))
     } else if std::mem::take(&mut s.pending_hint) {
         Some(Bytes::copy_from_slice(&camera_hint(shared.track, TAG_UCW1)))
@@ -1337,12 +1488,14 @@ struct SinkShared {
     last_hint: Option<Instant>,
     peer_ucam: bool,
     stopped: bool,
+    host_disabled: bool,
     muted: bool,
     viewer_locally_muted: bool,
     last_viewer_mute_gen: u64,
     last_viewer_flip_seq: u64,
     pli_seq: u64,
     last_pli_sent: Option<Instant>,
+    pending_pli: bool,
     opted_in: bool,
     request_issued: bool,
     control_seq: u64,
@@ -1375,6 +1528,7 @@ impl SinkShared {
             self.send_flip = false;
             self.pause_until = None;
             self.flip_until = None;
+            self.pending_pli = false;
             self.request_issued = false;
             self.opted_in = false;
             self.warming_since = None;
@@ -1396,6 +1550,7 @@ impl SinkShared {
         self.opted_in = false;
         self.muted = true;
         self.request_issued = false;
+        self.pending_pli = false;
         self.warming_since = None;
         self.waiting_since = None;
         self.last_hint = None;
@@ -1516,6 +1671,7 @@ impl CameraSink {
             last_hint: None,
             peer_ucam: false,
             stopped: false,
+            host_disabled: false,
             muted: false,
             viewer_locally_muted: false,
             last_viewer_mute_gen: 0,
@@ -1527,6 +1683,7 @@ impl CameraSink {
             last_viewer_flip_seq: 0,
             pli_seq: 0,
             last_pli_sent: None,
+            pending_pli: false,
             requested_facing: CameraFacing::Front,
             send_stop: false,
             send_pause: false,
@@ -1546,6 +1703,7 @@ impl CameraSink {
             let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             s.opted_in = false;
             s.muted = true;
+            s.host_disabled = true;
             s.status.set(CameraState::Off);
         }
         self
@@ -1641,7 +1799,8 @@ impl CameraSink {
             return;
         }
         if enabled {
-            if !s.opted_in || s.muted {
+            if !s.opted_in || s.muted || s.host_disabled {
+                s.host_disabled = false;
                 s.control_seq = s.control_seq.saturating_add(1);
                 s.muted = false;
                 s.opted_in = true;
@@ -1659,30 +1818,34 @@ impl CameraSink {
                     s.receiver.mute(false);
                 }
             }
-        } else if s.opted_in || !s.muted {
-            let was_receiving = s.last.is_some();
-            if s.request_issued || s.send_pause || s.send_flip {
-                s.control_seq = s.control_seq.saturating_add(1);
-                s.pause_seq = s.control_seq;
-                s.send_pause = true;
-                s.pause_until = None;
-                s.send_flip = false;
-                s.flip_until = None;
-                s.receiver.set_epoch(s.active_epoch());
+        } else {
+            s.host_disabled = true;
+            if s.opted_in || !s.muted {
+                let was_receiving = s.last.is_some();
+                if s.request_issued || s.send_pause || s.send_flip {
+                    s.control_seq = s.control_seq.saturating_add(1);
+                    s.pause_seq = s.control_seq;
+                    s.send_pause = true;
+                    s.pause_until = None;
+                    s.send_flip = false;
+                    s.flip_until = None;
+                    s.receiver.set_epoch(s.active_epoch());
+                }
+                s.opted_in = false;
+                s.muted = true;
+                s.request_issued = false;
+                s.pending_pli = false;
+                s.warming_since = None;
+                s.waiting_since = None;
+                s.last_hint = None;
+                s.last = None;
+                s.status.set(if was_receiving {
+                    CameraState::Paused
+                } else {
+                    CameraState::Off
+                });
+                s.receiver.mute(true);
             }
-            s.opted_in = false;
-            s.muted = true;
-            s.request_issued = false;
-            s.warming_since = None;
-            s.waiting_since = None;
-            s.last_hint = None;
-            s.last = None;
-            s.status.set(if was_receiving {
-                CameraState::Paused
-            } else {
-                CameraState::Off
-            });
-            s.receiver.mute(true);
         }
     }
 
@@ -1701,6 +1864,7 @@ impl CameraSink {
         s.flip_seq = s.control_seq;
         s.send_flip = s.opted_in && s.request_issued;
         s.flip_until = None;
+        s.pending_pli = false;
         s.last = None;
         s.receiver.set_epoch(s.active_epoch());
     }
@@ -1718,6 +1882,7 @@ impl CameraSink {
 
     pub fn cancel_camera_request(&mut self) {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        s.host_disabled = true;
         if s.last.is_some() {
             s.finish(CameraState::Stopped);
         } else if s.opted_in && !s.stopped {
@@ -1740,6 +1905,7 @@ impl CameraSink {
                 CMD_ENABLE => Self::set_camera_enabled_locked(s, true),
                 CMD_DISABLE => Self::set_camera_enabled_locked(s, false),
                 CMD_CANCEL => {
+                    s.host_disabled = true;
                     if s.last.is_some() {
                         s.finish(CameraState::Stopped);
                     } else if s.opted_in && !s.stopped {
@@ -1903,7 +2069,10 @@ impl CameraSink {
             if s.send_flip {
                 let _ = Self::try_send_notice(&mut s, tx_session, other_session, now);
             }
-            if s.receiver.take_keyframe_request()
+            if s.receiver.take_keyframe_request() {
+                s.pending_pli = true;
+            }
+            if s.pending_pli
                 && s.last_pli_sent
                     .is_none_or(|t| now.saturating_duration_since(t) >= PLI_MIN_INTERVAL)
             {
@@ -1918,6 +2087,7 @@ impl CameraSink {
                         .is_ok()
                 {
                     s.last_pli_sent = Some(now);
+                    s.pending_pli = false;
                 }
             }
         } else if s.has_pending_notice()
@@ -1940,6 +2110,7 @@ impl CameraSink {
         self.apply_pending_control_locked(&mut s);
         if bytes == camera_rearm_message(s.track) {
             if !s.stopped
+                && !s.host_disabled
                 && s.peer_ucam
                 && (!s.opted_in || s.muted || s.status.get() == CameraState::TimedOut)
             {
@@ -3134,5 +3305,277 @@ mod tests {
         assert!(grant.handle_control(&camk, now, true));
         assert!(source.take_keyframe_request());
         assert!(!source.take_keyframe_request());
+    }
+
+    #[tokio::test]
+    async fn camr_refused_after_host_disable_or_cancel_never_emits_ucq1() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 941);
+        let (host_vi, _viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 942);
+        let track = CameraTrack {
+            codec: CameraCodec::H264,
+            generation: NonZeroU64::new(13).unwrap(),
+        };
+        let rec = Arc::new(RecordingCameraReceiver::default());
+        let t0 = Instant::now();
+
+        // Case A: host explicitly disables camera via set_camera_enabled(false).
+        let mut disabled_sink = CameraSink::new(track, rec.clone());
+        disabled_sink.set_peer_ucam(true);
+        disabled_sink.set_camera_enabled(false);
+        assert_eq!(disabled_sink.state(), CameraState::Off);
+        assert!(disabled_sink.receive_control_on_vo(&camera_rearm_message(track), t0 + RENEW));
+        assert_eq!(disabled_sink.state(), CameraState::Off);
+        assert!(disabled_sink.tick_paired(&host_vo, &host_vi, t0 + RENEW));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), viewer_vo.recv_raw_datagram())
+                .await
+                .is_err(),
+            "host must not emit UCQ1 after set_camera_enabled(false) + CAMR"
+        );
+
+        // Case B: host explicitly cancels pending camera offer via cancel_camera_request().
+        let mut cancelled_sink = CameraSink::new(track, rec);
+        cancelled_sink.set_peer_ucam(true);
+        cancelled_sink.cancel_camera_request();
+        assert_eq!(cancelled_sink.state(), CameraState::Off);
+        assert!(cancelled_sink.receive_control_on_vo(&camera_rearm_message(track), t0 + RENEW * 2));
+        assert_eq!(cancelled_sink.state(), CameraState::Off);
+        assert!(cancelled_sink.tick_paired(&host_vo, &host_vi, t0 + RENEW * 2));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), viewer_vo.recv_raw_datagram())
+                .await
+                .is_err(),
+            "host must not emit UCQ1 after cancel_camera_request() + CAMR"
+        );
+
+        // Host re-enabling clears host_disabled so a later natural expiry can re-arm again.
+        cancelled_sink.set_camera_enabled(true);
+        assert!(cancelled_sink.tick_paired(&host_vo, &host_vi, t0 + RENEW * 3));
+        let _ = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cancelled_sink.tick_paired(&host_vo, &host_vi, t0 + Duration::from_secs(95)));
+        assert_eq!(cancelled_sink.state(), CameraState::TimedOut);
+        assert!(cancelled_sink.receive_control_on_vo(
+            &camera_rearm_message(track),
+            t0 + Duration::from_secs(95) + RENEW,
+        ));
+        assert_eq!(cancelled_sink.state(), CameraState::Waiting);
+    }
+
+    #[tokio::test]
+    async fn camr_retries_after_first_datagram_drop_and_stops_on_ucq1() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 943);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 944);
+        let track = CameraTrack {
+            codec: CameraCodec::H264,
+            generation: NonZeroU64::new(15).unwrap(),
+        };
+        let rec = Arc::new(RecordingCameraReceiver::default());
+        let mut host_sink = CameraSink::new(track, rec.clone());
+        host_sink.set_peer_ucam(true);
+        let (source, grant) = CameraSource::pending(track);
+        let drainer = grant.drainer();
+        drainer.mark_vo_active();
+
+        let t0 = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0));
+        let t_exp = t0 + Duration::from_secs(95);
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t_exp));
+        assert_eq!(host_sink.state(), CameraState::TimedOut);
+        while tokio::time::timeout(Duration::from_millis(20), viewer_vo.recv_raw_datagram())
+            .await
+            .is_ok()
+        {}
+
+        // First CAMR is sent and intentionally dropped.
+        assert!(source.authorise());
+        drainer.drain_paired_at(&viewer_vo, &viewer_vi, t_exp);
+        let dropped = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dropped.as_ref(), camera_rearm_message(track));
+
+        // No retry before 250 ms.
+        drainer.drain_paired_at(&viewer_vo, &viewer_vi, t_exp + Duration::from_millis(100));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), host_vo.recv_raw_datagram())
+                .await
+                .is_err()
+        );
+
+        // Retry fires at 250 ms, re-arms host, and stops retrying once UCQ1 arrives.
+        drainer.drain_paired_at(&viewer_vo, &viewer_vi, t_exp + REARM_RETRY_INTERVAL);
+        let retry = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.as_ref(), camera_rearm_message(track));
+        assert!(host_sink.receive_control_on_vo(&retry, t_exp + REARM_RETRY_INTERVAL));
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t_exp + REARM_RETRY_INTERVAL));
+        let ucq1 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let (seq, _, _) = parse_camera_grant(track, &ucq1).expect("valid UCQ1");
+        assert!(grant.handle_control(&ucq1, Instant::now(), true));
+        assert_eq!(drainer.next_retry_deadline(), None);
+
+        let epoch = epoch_generation(track.generation, seq).get();
+        let slice = slice_camera_frame(
+            epoch,
+            1,
+            1000,
+            true,
+            CameraFacing::Front,
+            CameraRotation::Deg0,
+            b"idr-frame",
+            1162,
+        )
+        .unwrap();
+        assert!(host_sink.receive_media(&slice[0], t_exp + REARM_RETRY_INTERVAL + RENEW));
+        assert_eq!(host_sink.state(), CameraState::Receiving);
+        assert_eq!(rec.media.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn camf_retries_after_first_datagram_drop_and_flips_on_retry() {
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 945);
+        let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 946);
+        let track = CameraTrack {
+            codec: CameraCodec::H264,
+            generation: NonZeroU64::new(17).unwrap(),
+        };
+        let rec = Arc::new(RecordingCameraReceiver::default());
+        let mut host_sink = CameraSink::new(track, rec.clone());
+        host_sink.set_peer_ucam(true);
+        let (source, grant) = CameraSource::grant(track);
+        let drainer = grant.drainer();
+        drainer.mark_vo_active();
+
+        let t0 = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0));
+        let ucq1 = tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(grant.handle_control(&ucq1, t0, true));
+
+        // Viewer requests Rear -> first CAMF is dropped.
+        assert!(source.request_facing(CameraFacing::Rear));
+        drainer.drain_paired_at(&viewer_vo, &viewer_vi, t0);
+        let dropped_camf =
+            tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            parse_camera_flip_request(track, &dropped_camf),
+            Some((CameraFacing::Rear, 1))
+        );
+        assert!(source.has_pending_flip_request());
+
+        // Host sends unchanged UCQ1(Front) -> retries stay armed.
+        let ucq_front = camera_grant_message(track, 0, CameraFacing::Front, 0);
+        assert!(grant.handle_control(&ucq_front, t0 + Duration::from_millis(100), true));
+        assert!(source.has_pending_flip_request());
+
+        // At 250 ms, second CAMF retries automatically and flips the host.
+        drainer.drain_paired_at(&viewer_vo, &viewer_vi, t0 + FLIP_RETRY_INTERVAL);
+        let retry_camf = tokio::time::timeout(Duration::from_secs(1), host_vo.recv_raw_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parse_camera_flip_request(track, &retry_camf),
+            Some((CameraFacing::Rear, 1))
+        );
+        assert!(host_sink.receive_control_on_vo(&retry_camf, t0 + FLIP_RETRY_INTERVAL));
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0 + FLIP_RETRY_INTERVAL));
+        let mut saw_rear = None;
+        while let Ok(Ok(msg)) =
+            tokio::time::timeout(Duration::from_millis(50), viewer_vo.recv_raw_datagram()).await
+        {
+            if let Some(parsed) = parse_camera_grant(track, &msg)
+                && parsed.1 == CameraFacing::Rear
+            {
+                saw_rear = Some((msg, parsed));
+            }
+        }
+        let (ucq_rear, (seq_rear, _, _)) = saw_rear.expect("host sends UCQ1(Rear)");
+        assert!(grant.handle_control(&ucq_rear, t0 + FLIP_RETRY_INTERVAL, true));
+        assert_eq!(source.facing(), CameraFacing::Rear);
+        assert!(!source.has_pending_flip_request());
+        assert!(!source.take_flip_timeout());
+
+        let epoch_rear = epoch_generation(track.generation, seq_rear).get();
+        let rear_slice = slice_camera_frame(
+            epoch_rear,
+            1,
+            2000,
+            true,
+            CameraFacing::Rear,
+            CameraRotation::Deg0,
+            b"rear-idr",
+            1162,
+        )
+        .unwrap();
+        assert!(host_sink.receive_media(&rear_slice[0], t0 + FLIP_RETRY_INTERVAL + RENEW));
+        assert_eq!(host_sink.state(), CameraState::Receiving);
+        assert_eq!(rec.media.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn camk_pli_within_cooldown_is_latched_and_fires_at_200ms() {
+        struct PliFlagReceiver(AtomicBool);
+        impl CameraReceiver for PliFlagReceiver {
+            fn media(&self, _: &[u8]) {}
+            fn mute(&self, _: bool) {}
+            fn stop(&self) {}
+            fn take_keyframe_request(&self) -> bool {
+                self.0.swap(false, Ordering::AcqRel)
+            }
+        }
+        let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 947);
+        let (host_vi, _viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 948);
+        let track = CameraTrack {
+            codec: CameraCodec::H264,
+            generation: NonZeroU64::new(19).unwrap(),
+        };
+        let pli_flag = Arc::new(PliFlagReceiver(AtomicBool::new(true)));
+        let mut host_sink = CameraSink::new(track, pli_flag.clone());
+        host_sink.set_peer_ucam(true);
+
+        let drain_camk = || async {
+            let mut found = Vec::new();
+            while let Ok(Ok(msg)) =
+                tokio::time::timeout(Duration::from_millis(30), viewer_vo.recv_raw_datagram()).await
+            {
+                if let Some(seq) = parse_camera_sequenced(track, TAG_CAMK, &msg) {
+                    found.push(seq);
+                }
+            }
+            found
+        };
+
+        // Initial PLI fires immediately as seq=1.
+        let t0 = Instant::now();
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0));
+        assert_eq!(drain_camk().await, vec![1]);
+
+        // Second PLI raised at +50 ms is latched (NOT emitted yet, NOT dropped).
+        pli_flag.0.store(true, Ordering::Release);
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0 + Duration::from_millis(50)));
+        assert!(drain_camk().await.is_empty());
+
+        // Still inside 200 ms cooldown at +150 ms -> still latched.
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0 + Duration::from_millis(150)));
+        assert!(drain_camk().await.is_empty());
+
+        // Once 200 ms elapses, the latched PLI fires automatically as seq=2.
+        assert!(host_sink.tick_paired(&host_vo, &host_vi, t0 + PLI_MIN_INTERVAL));
+        assert_eq!(drain_camk().await, vec![2]);
     }
 }

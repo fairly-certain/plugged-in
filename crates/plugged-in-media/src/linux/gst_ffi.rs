@@ -18,6 +18,9 @@ pub const GST_STATE_READY: c_int = 2;
 pub const GST_STATE_PAUSED: c_int = 3;
 pub const GST_STATE_PLAYING: c_int = 4;
 pub const GST_STATE_CHANGE_FAILURE: c_int = 0;
+pub const GST_STATE_CHANGE_SUCCESS: c_int = 1;
+pub const GST_STATE_CHANGE_ASYNC: c_int = 2;
+pub const GST_STATE_CHANGE_NO_PREROLL: c_int = 3;
 
 pub const GST_FLOW_OK: c_int = 0;
 pub const GST_CLOCK_TIME_NONE: u64 = u64::MAX;
@@ -136,6 +139,8 @@ pub struct GstApi {
     pub gst_parse_launch: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut c_void,
     pub gst_bin_get_by_name: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     pub gst_element_set_state: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    pub gst_element_get_state:
+        unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int, u64) -> c_int,
     pub gst_element_get_bus: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub gst_bus_pop_filtered: unsafe extern "C" fn(*mut c_void, c_uint) -> *mut c_void,
     pub gst_message_get_structure: unsafe extern "C" fn(*mut c_void) -> *const c_void,
@@ -269,6 +274,11 @@ impl GstApi {
                 lib_gst,
                 b"gst_element_set_state\0",
                 unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+            ),
+            gst_element_get_state: load_sym!(
+                lib_gst,
+                b"gst_element_get_state\0",
+                unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int, u64) -> c_int
             ),
             gst_element_get_bus: load_sym!(
                 lib_gst,

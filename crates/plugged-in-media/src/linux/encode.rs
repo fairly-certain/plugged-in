@@ -15,8 +15,9 @@ use std::time::Duration;
 use crate::linux::gst_ffi::{
     GST_CLOCK_TIME_NONE, GST_FLOW_OK, GST_MAP_READ, GST_MAP_WRITE, GST_PAD_PROBE_OK,
     GST_PAD_PROBE_REMOVE, GST_PAD_PROBE_TYPE_BUFFER, GST_PAD_PROBE_TYPE_IDLE,
-    GST_STATE_CHANGE_FAILURE, GST_STATE_NULL, GST_STATE_PLAYING, GstApi, GstBufferHeader,
-    GstMapInfo, GstPadProbeInfo,
+    GST_STATE_CHANGE_FAILURE, GST_STATE_CHANGE_NO_PREROLL, GST_STATE_CHANGE_SUCCESS,
+    GST_STATE_NULL, GST_STATE_PLAYING, GST_STATE_READY, GstApi, GstBufferHeader, GstMapInfo,
+    GstPadProbeInfo,
 };
 use crate::linux::{OwnedPipeline, PipelineTeardown, activate_and_spawn_pipeline};
 use crate::now_monotonic_us;
@@ -2231,9 +2232,40 @@ pub fn probe_vaapi_p010_support() -> bool {
         ) else {
             return false;
         };
-        // SAFETY: `pipeline` is an owned `GstPipeline` in `NULL` state from `parse_launch`.
-        unsafe { (api.gst_object_unref)(pipeline) };
-        true
+        // SAFETY: `pipeline` is an owned `GstPipeline` from `parse_launch`. Transition to
+        // `GST_STATE_READY` (bounded to 500 ms) so GStreamer opens the VA-API device and checks
+        // real driver/caps readiness rather than plugin syntax alone, then return to `NULL`
+        // before unreffing to release all handles.
+        let ready_ok = unsafe {
+            let set_rc = (api.gst_element_set_state)(pipeline, GST_STATE_READY);
+            if set_rc == GST_STATE_CHANGE_FAILURE {
+                false
+            } else {
+                let mut cur_state: c_int = 0;
+                let mut pending_state: c_int = 0;
+                let timeout_ns: u64 = 500 * 1_000_000;
+                let get_rc = (api.gst_element_get_state)(
+                    pipeline,
+                    &mut cur_state,
+                    &mut pending_state,
+                    timeout_ns,
+                );
+                let bus_err = api.pop_bus_error(pipeline);
+                matches!(
+                    get_rc,
+                    GST_STATE_CHANGE_SUCCESS | GST_STATE_CHANGE_NO_PREROLL
+                ) && cur_state >= GST_STATE_READY
+                    && pending_state == 0
+                    && bus_err.is_none()
+            }
+        };
+        // SAFETY: `pipeline` is still owned and live; transition back to `NULL` before
+        // unreffing so any opened VA-API device handles are released cleanly.
+        unsafe {
+            let _ = (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
+            (api.gst_object_unref)(pipeline);
+        }
+        ready_ok
     })
 }
 

@@ -770,6 +770,11 @@ pub struct ScreenShareAnswer {
     /// Optional video chroma/bit-depth capabilities (N-1/N+1 compatible; omitted for NV12-only/legacy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_chroma: Option<VideoChromaCapabilities>,
+    /// Host-negotiated HEVC chroma/bit-depth layout for this session (`"nv12"`, `"p010"`, or
+    /// `"p444_8"`). Omitted by legacy N-1 hosts; viewers fall back to re-negotiating from
+    /// `video_chroma`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_chroma: Option<NegotiatedChroma>,
 }
 
 /// Newline-delimited JSON request envelope spoken over the local `seat.sock` Unix socket.
@@ -1145,6 +1150,7 @@ mod tests {
             relay: None,
             pifs_capabilities: None,
             video_chroma: None,
+            negotiated_chroma: None,
         };
         let answer_val = serde_json::to_value(&answer).expect("serialize answer");
         assert_eq!(answer_val["permissions"], "view_only");
@@ -1708,12 +1714,21 @@ mod tests {
 
         let answer_p010 = ScreenShareAnswer {
             video_chroma: Some(p010),
+            negotiated_chroma: Some(NegotiatedChroma::P010),
             ..ScreenShareAnswer::default()
         };
         let answer_p010_val = serde_json::to_value(&answer_p010).expect("serialize p010 answer");
+        assert_eq!(
+            answer_p010_val["negotiated_chroma"],
+            serde_json::json!("p010")
+        );
         let answer_p010_back: ScreenShareAnswer =
             serde_json::from_value(answer_p010_val).expect("deserialize p010 answer");
         assert_eq!(answer_p010_back.video_chroma, Some(p010));
+        assert_eq!(
+            answer_p010_back.negotiated_chroma,
+            Some(NegotiatedChroma::P010)
+        );
         assert_eq!(
             negotiate_video_chroma(
                 answer_p010_back.video_chroma,
@@ -1722,6 +1737,30 @@ mod tests {
             ),
             NegotiatedChroma::P010
         );
+
+        let answer_nv12 = ScreenShareAnswer {
+            negotiated_chroma: Some(NegotiatedChroma::Nv12),
+            ..ScreenShareAnswer::default()
+        };
+        let answer_nv12_val = serde_json::to_value(&answer_nv12).expect("serialize nv12 answer");
+        assert_eq!(
+            answer_nv12_val["negotiated_chroma"],
+            serde_json::json!("nv12")
+        );
+        let answer_nv12_back: ScreenShareAnswer =
+            serde_json::from_value(answer_nv12_val).expect("deserialize nv12 answer");
+        assert_eq!(
+            answer_nv12_back.negotiated_chroma,
+            Some(NegotiatedChroma::Nv12)
+        );
+
+        let answer_legacy = ScreenShareAnswer::default();
+        let answer_legacy_val =
+            serde_json::to_value(&answer_legacy).expect("serialize legacy answer");
+        assert!(answer_legacy_val.get("negotiated_chroma").is_none());
+        let answer_legacy_back: ScreenShareAnswer =
+            serde_json::from_value(answer_legacy_val).expect("deserialize legacy answer");
+        assert_eq!(answer_legacy_back.negotiated_chroma, None);
 
         let grant_none = ViewerSessionGrant::default();
         let grant_val = serde_json::to_value(&grant_none).expect("serialize grant");

@@ -3707,6 +3707,7 @@ impl SeatService {
                     relay: None,
                     pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::none()),
                     video_chroma: None,
+                    negotiated_chroma: None,
                 },
             };
         }
@@ -3759,6 +3760,7 @@ impl SeatService {
                         relay: started.relay,
                         pifs_capabilities: Some(started.pifs_capabilities),
                         video_chroma: (!local_chroma.is_nv12_only()).then_some(local_chroma),
+                        negotiated_chroma: Some(started.negotiated_chroma),
                     },
                 }
             }
@@ -4611,6 +4613,7 @@ impl SeatService {
             iroh: iroh_block,
             relay: relay_block,
             pifs_capabilities: effective_pifs,
+            negotiated_chroma,
         })
     }
 
@@ -4700,12 +4703,15 @@ impl SeatService {
                 pending.viewer_media_candidates.clone(),
             ),
         };
-        let (_, negotiated_chroma) = resolve_offer_video_capability_with_chroma(
-            None,
-            answer.video_chroma,
-            pending.viewer_video_chroma,
-            false,
-        );
+        let negotiated_chroma = answer.negotiated_chroma.unwrap_or_else(|| {
+            resolve_offer_video_capability_with_chroma(
+                None,
+                answer.video_chroma,
+                pending.viewer_video_chroma,
+                false,
+            )
+            .1
+        });
         let grant = ViewerSessionGrant {
             session_id: pending.session_id.clone(),
             host_label: answer.host_label.clone(),
@@ -5149,6 +5155,7 @@ struct HostCustodyStarted {
     iroh: Option<IrohSessionEndpoints>,
     relay: Option<RelayDescriptor>,
     pifs_capabilities: plugged_in_protocol::PifsCapabilities,
+    negotiated_chroma: NegotiatedChroma,
 }
 
 fn host_pifs_capabilities() -> plugged_in_protocol::PifsCapabilities {
@@ -7339,6 +7346,7 @@ mod tests {
             relay: None,
             pifs_capabilities: None,
             video_chroma: None,
+            negotiated_chroma: None,
         }
     }
 
