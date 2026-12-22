@@ -506,8 +506,11 @@ const CLOSING_BYPASS_WINDOW: u64 = 1 << 40;
 /// has transitioned to `State::Closed` and stopped loss detection. Returning
 /// [`CLOSING_BYPASS_WINDOW`] once `conn_closing` or `endpoint_closing` is set lets the close
 /// frame bypass both checks before `Timer::Close` drains the connection.
+///
+/// It also keeps the window from falling below `min_window` ([`media_min_window`]).
 struct CloseBypassBbr {
     inner: Box<dyn Controller>,
+    min_window: u64,
     conn_closing: Arc<AtomicBool>,
     endpoint_closing: Arc<AtomicBool>,
 }
@@ -560,7 +563,7 @@ impl Controller for CloseBypassBbr {
         {
             CLOSING_BYPASS_WINDOW
         } else {
-            self.inner.window()
+            self.inner.window().max(self.min_window)
         }
     }
 
@@ -571,6 +574,7 @@ impl Controller for CloseBypassBbr {
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Self {
             inner: self.inner.clone_box(),
+            min_window: self.min_window,
             conn_closing: Arc::clone(&self.conn_closing),
             endpoint_closing: Arc::clone(&self.endpoint_closing),
         })
@@ -585,8 +589,26 @@ impl Controller for CloseBypassBbr {
     }
 }
 
+/// The least that live video on a LAN may have in flight, whatever BBR makes of the link.
+///
+/// BBR drains the connection for 200 ms whenever ten seconds pass without a new lowest round trip,
+/// and reads a sender that mostly waits for its next frame as a slow link. Measured on Wi-Fi with
+/// no delay over 55 ms, that cut the window to 5 KB every ten seconds or so and held it near 45 KB
+/// for seventeen seconds. A P-frame is given up on after 75 ms, so each time cost several frames
+/// and a full picture. `LiveVideoAbr` already keeps the bitrate within what the link carries.
+///
+/// 1 MiB is a full picture at 35 Mbps. Slower paths keep BBR's own window: there it is what stops
+/// video from filling a queue it shares.
+const fn media_min_window(path: PathKind, role: SessionRole) -> u64 {
+    match (path, role) {
+        (PathKind::DirectLan, SessionRole::Media) => 1024 * 1024,
+        (PathKind::DirectLan, SessionRole::Input) | (PathKind::Tailscale, _) => 0,
+    }
+}
+
 struct CloseBypassBbrFactory {
     bbr: Arc<BbrConfig>,
+    min_window: u64,
     conn_closing: Arc<AtomicBool>,
     endpoint_closing: Arc<AtomicBool>,
 }
@@ -595,6 +617,7 @@ impl ControllerFactory for CloseBypassBbrFactory {
     fn build(self: Arc<Self>, now: std::time::Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(CloseBypassBbr {
             inner: Arc::clone(&self.bbr).build(now, current_mtu),
+            min_window: self.min_window,
             conn_closing: Arc::clone(&self.conn_closing),
             endpoint_closing: Arc::clone(&self.endpoint_closing),
         })
@@ -613,6 +636,7 @@ fn build_transport_config(
     // ~200 KB startup IDRs are never throttled by an artificially shrunk cwnd.
     cfg.congestion_controller_factory(Arc::new(CloseBypassBbrFactory {
         bbr: Arc::new(BbrConfig::default()),
+        min_window: media_min_window(path, role),
         conn_closing,
         endpoint_closing,
     }));
@@ -4992,5 +5016,43 @@ mod tests {
             client_session.close();
             client.close();
         }
+    }
+
+    /// Sends 35 Mbps in 45 frames a second for twelve seconds, long enough for BBR to drain the
+    /// connection once, and watches the window. Real time, since BBR reads the clock itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_video_on_a_lan_is_never_throttled_to_measure_the_link() {
+        let server = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let addr = server.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let session = server.accept().await.unwrap().unwrap();
+            while session.recv_raw_datagram().await.is_ok() {}
+            server
+        });
+        let client = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PathKind::DirectLan).unwrap();
+        let session = client
+            .connect_with_role(addr, PathKind::DirectLan, SessionRole::Media)
+            .await
+            .unwrap();
+        let slice = Bytes::from(vec![0xAB_u8; 1100]);
+        let mut frames = tokio::time::interval(Duration::from_micros(22_222));
+        let mut smallest = u64::MAX;
+        for _ in 0..540 {
+            frames.tick().await;
+            for _ in 0..88 {
+                session.send_raw_datagram(slice.clone()).unwrap();
+            }
+            smallest = smallest.min(session.stats().path.cwnd);
+        }
+        assert!(
+            smallest >= media_min_window(PathKind::DirectLan, SessionRole::Media),
+            "the window fell to {smallest} bytes"
+        );
+        session.close();
+        client.close();
+        accept.await.unwrap().close();
+        // Elsewhere BBR keeps the last word.
+        assert_eq!(media_min_window(PathKind::Tailscale, SessionRole::Media), 0);
+        assert_eq!(media_min_window(PathKind::DirectLan, SessionRole::Input), 0);
     }
 }
