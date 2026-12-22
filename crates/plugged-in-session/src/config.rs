@@ -540,6 +540,9 @@ pub trait ScreenShareHost: Send + Sync + 'static {
     ) {
     }
 
+    /// Called when the host advertises explicit display/monitor geometry (`VGEO`).
+    fn on_display_geometry(&self, _geom: plugged_in_protocol::DisplayGeometryData) {}
+
     /// Surfaced whenever a frame is dropped at any pipeline stage — including pre-`frame_id`
     /// capture overwrites, VideoToolbox dropped-frame flags, encode errors, queue shedding,
     /// backpressure timeouts, reassembly evictions, and decode errors (never silent).

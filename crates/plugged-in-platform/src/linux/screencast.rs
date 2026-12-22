@@ -72,6 +72,8 @@ pub struct PipeWireStreamInfo {
     pub node_id: u32,
     pub width: u32,
     pub height: u32,
+    /// Stream dimensions explicitly reported by the portal, or `None` when omitted.
+    pub reported_size: Option<(u32, u32)>,
     pub mode: ScreenCastMode,
     /// `true` when the compositor accepted `CursorMode::METADATA` (separate cursor metadata).
     pub cursor_metadata: bool,
@@ -90,6 +92,7 @@ pub struct LinuxScreenCastSession {
     node_id: u32,
     width: u32,
     height: u32,
+    reported_size: Option<(u32, u32)>,
     mode: ScreenCastMode,
     cursor_metadata: bool,
     pub cursor_owner: CursorOwner,
@@ -257,6 +260,7 @@ impl LinuxScreenCastSession {
             node_id: info.node_id,
             width: info.width,
             height: info.height,
+            reported_size: info.reported_size,
             mode: info.mode,
             cursor_metadata: info.cursor_metadata,
             cursor_owner: info.cursor_owner,
@@ -315,6 +319,11 @@ impl LinuxScreenCastSession {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Stream dimensions explicitly reported by the portal, or `None` when omitted.
+    pub fn reported_size(&self) -> Option<(u32, u32)> {
+        self.reported_size
     }
 
     pub fn mode(&self) -> ScreenCastMode {
@@ -727,15 +736,13 @@ async fn run_screencast_session(
             PlatformError::Unavailable("Screencast portal returned 0 PipeWire streams".into())
         })?;
         let node_id = stream.pipe_wire_node_id();
-        let (width, height) = stream
-            .size()
-            .map(|(w, h)| {
-                (
-                    ((w.max(2) as u32) & !1).max(2),
-                    ((h.max(2) as u32) & !1).max(2),
-                )
-            })
-            .unwrap_or((1920, 1080));
+        let reported_size = stream.size().map(|(w, h)| {
+            (
+                ((w.max(2) as u32) & !1).max(2),
+                ((h.max(2) as u32) & !1).max(2),
+            )
+        });
+        let (width, height) = reported_size.unwrap_or((1920, 1080));
 
         let pipewire_fd = portal
             .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -763,6 +770,7 @@ async fn run_screencast_session(
                 node_id,
                 width,
                 height,
+                reported_size,
                 mode,
                 cursor_metadata,
                 cursor_owner,

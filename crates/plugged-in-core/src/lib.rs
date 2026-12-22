@@ -52,6 +52,6 @@ pub use viewport::{
     MIN_MAX_ZOOM, MIN_ZOOM, TouchFramePoint, VIEWPORT_FLAG_CONTINUOUS_TICK, VIEWPORT_FLAG_HAPTIC,
     VIEWPORT_FLAG_NEEDS_TICK, VIEWPORT_FLAG_PINCH_ACTIVE, VIEWPORT_FLAG_PREDICTED_CURSOR,
     VIEWPORT_FLAG_REMOTE_POINTER_CLICK, VIEWPORT_FLAG_TRANSFORM_CHANGED, VIEWPORT_FLAG_ZOOMED,
-    ViewportConfig, ViewportInsets, ViewportSnapshot, ViewportTouchEngine,
+    ViewportConfig, ViewportDisplayGeometry, ViewportInsets, ViewportSnapshot, ViewportTouchEngine,
     empty_viewport_event_buf,
 };

@@ -676,10 +676,14 @@ enum PinnedViewerCommand {
     Mute(bool),
     CancelSound,
     ForwardInput(InputEvent),
+    /// Atomic `PIFN` fenced disruptive HID input (`fence_seq`, `ev`) queued before `VO` publishes.
+    ForwardFencedInput(u64, InputEvent),
     /// Mobile `NWPathMonitor` / `ConnectivityManager` transition: rebind `quinn` endpoints
     /// and the active Tier 3 `iroh` rig at once.
     NetworkChange(plugged_in_protocol::MobileNetworkKind, Option<String>),
     ReleaseAllNow,
+    /// Send a `PTXF` text-commit fence datagram before queued disruptive HID input.
+    SendTextFence(u64),
     ForceKeyframe,
     /// Update the host's live quality preset (`Auto` / `CrispText` / `LowLatencyMotion`).
     SetQualityPreset(plugged_in_protocol::QualityPreset),
@@ -1204,7 +1208,12 @@ impl DirectInputState {
     }
 
     #[inline]
-    fn mirror_input_if_enabled(&self, ev: &InputEvent, snapshot: Option<&KeyStateSnapshot>) {
+    fn mirror_input_if_enabled(
+        &self,
+        ev: &InputEvent,
+        fence_seq: Option<u64>,
+        snapshot: Option<&KeyStateSnapshot>,
+    ) {
         let Some(slot) = &self.mirror_control else {
             return;
         };
@@ -1217,7 +1226,14 @@ impl DirectInputState {
         if !mirror.should_mirror(now_monotonic_us()) {
             return;
         }
-        send_pinned_input_datagram(&mirror.control, ev);
+        if let Some(seq) = fence_seq {
+            let pkt = crate::pinned::encode_pifn_datagram(seq, ev);
+            let _ = mirror
+                .control
+                .send_raw_datagram(Bytes::copy_from_slice(&pkt));
+        } else {
+            send_pinned_input_datagram(&mirror.control, ev);
+        }
         if let Some(snapshot) = snapshot {
             send_pinned_key_state_snapshot(&mirror.control, snapshot, 2);
         }
@@ -1235,6 +1251,42 @@ impl DirectInputState {
         {
             send_pinned_release_all(&mirror.control);
         }
+    }
+
+    #[inline]
+    fn mirror_raw_control_if_enabled(&self, pkt: &[u8]) {
+        let Some(slot) = &self.mirror_control else {
+            return;
+        };
+        let guard = slot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mirror) = guard.as_ref() else {
+            return;
+        };
+        if !mirror.should_mirror(now_monotonic_us()) {
+            return;
+        }
+        let _ = mirror
+            .control
+            .send_raw_datagram(Bytes::copy_from_slice(pkt));
+    }
+
+    /// Transmit a raw `VO` control datagram on the published primary leg (and active mirror leg
+    /// during overlap) without touching `key_tracker`.
+    fn try_send_raw_control(&self, pkt: &[u8]) -> bool {
+        if self.deactivated.load(Ordering::Acquire) || !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(control) = self.leg(false) else {
+            return false;
+        };
+        if control.is_closed() {
+            return false;
+        }
+        let _ = control.send_raw_datagram(Bytes::copy_from_slice(pkt));
+        self.mirror_raw_control_if_enabled(pkt);
+        true
     }
 
     fn leg(&self, media: bool) -> Option<std::borrow::Cow<'_, LegSession>> {
@@ -1277,19 +1329,27 @@ impl DirectInputState {
         *tracker = ViewerKeyTracker::default();
     }
 
-    /// Transmit one input event on `control`.
-    ///
-    /// High-rate pointer motion and scroll bypass the tracker. Discrete key/button/release events
-    /// hold `key_tracker` across the `active` recheck, sequence validation, state update, and
-    /// wire transmission so concurrent callers can never interleave `Down(1)` after `Up(2)` or
-    /// emit a racing `KeyDown` after final release (`active = false`) (F-13 Bug 10).
-    fn send_input_on<S: TransportSession>(&self, control: &S, ev: &InputEvent) -> bool {
+    /// Transmit one input event on `control` (either `PIIN` or atomic `PIFN` when `fence_seq` is
+    /// `Some`), holding `key_tracker` across the `active` recheck, sequence validation, state
+    /// update, and wire transmission so concurrent callers can never interleave `Down(1)` after
+    /// `Up(2)` or emit a racing `KeyDown` after final release (`active = false`) (F-13 Bug 10).
+    fn send_input_on_maybe_fenced<S: TransportSession>(
+        &self,
+        control: &S,
+        ev: &InputEvent,
+        fence_seq: Option<u64>,
+    ) -> bool {
         if !is_discrete_input_kind(ev.kind) {
             if !self.active.load(Ordering::Acquire) {
                 return false;
             }
-            send_pinned_input_datagram(control, ev);
-            self.mirror_input_if_enabled(ev, None);
+            if let Some(seq) = fence_seq {
+                let pkt = crate::pinned::encode_pifn_datagram(seq, ev);
+                let _ = control.send_raw_datagram(Bytes::copy_from_slice(&pkt));
+            } else {
+                send_pinned_input_datagram(control, ev);
+            }
+            self.mirror_input_if_enabled(ev, fence_seq, None);
             return true;
         }
         let mut tracker = self
@@ -1308,14 +1368,32 @@ impl DirectInputState {
         match tracker.record_event(ev) {
             DiscreteRecordOutcome::RejectedStale => false,
             DiscreteRecordOutcome::Accepted(snapshot) => {
-                send_pinned_input_datagram(control, ev);
+                if let Some(seq) = fence_seq {
+                    let pkt = crate::pinned::encode_pifn_datagram(seq, ev);
+                    let _ = control.send_raw_datagram(Bytes::copy_from_slice(&pkt));
+                } else {
+                    send_pinned_input_datagram(control, ev);
+                }
                 if let Some(ref snapshot) = snapshot {
                     send_pinned_key_state_snapshot(control, snapshot, 2);
                 }
-                self.mirror_input_if_enabled(ev, snapshot.as_ref());
+                self.mirror_input_if_enabled(ev, fence_seq, snapshot.as_ref());
                 true
             }
         }
+    }
+
+    fn send_input_on<S: TransportSession>(&self, control: &S, ev: &InputEvent) -> bool {
+        self.send_input_on_maybe_fenced(control, ev, None)
+    }
+
+    fn send_fenced_input_on<S: TransportSession>(
+        &self,
+        control: &S,
+        ev: &InputEvent,
+        fence_seq: u64,
+    ) -> bool {
+        self.send_input_on_maybe_fenced(control, ev, Some(fence_seq))
     }
 
     /// Atomically advance tracker state and transmit 3x `ReleaseAll` + 2x empty `PIKS` under the
@@ -1430,6 +1508,18 @@ impl DirectInputState {
     }
 
     fn try_send_input(&self, ev: &InputEvent) -> TrySendOutcome {
+        self.try_send_input_maybe_fenced(ev, None)
+    }
+
+    fn try_send_fenced_input(&self, fence_seq: u64, ev: &InputEvent) -> TrySendOutcome {
+        self.try_send_input_maybe_fenced(ev, Some(fence_seq))
+    }
+
+    fn try_send_input_maybe_fenced(
+        &self,
+        ev: &InputEvent,
+        fence_seq: Option<u64>,
+    ) -> TrySendOutcome {
         if self.deactivated.load(Ordering::Acquire) {
             return TrySendOutcome::Deactivated;
         }
@@ -1448,7 +1538,7 @@ impl DirectInputState {
         }
         let should_trace = self.telemetry_has_writer || ev.kind != InputKind::MouseAbs;
         let tx_us = (should_trace && self.telemetry.strong_count() > 0).then(now_monotonic_us);
-        if !self.send_input_on(control.as_ref(), ev) {
+        if !self.send_input_on_maybe_fenced(control.as_ref(), ev, fence_seq) {
             return TrySendOutcome::Handled;
         }
         if let Some(tx_us) = tx_us
@@ -1562,6 +1652,95 @@ impl DirectInputState {
     }
 }
 
+struct TextCommitChannelState {
+    supports_utf8_text: bool,
+    ready: bool,
+    shutdown: bool,
+    text_epoch: u64,
+    last_fenced_seq: u64,
+    next_seq: u64,
+    queue: plugged_in_protocol::TextCommitReliabilityQueue,
+}
+
+impl TextCommitChannelState {
+    fn new() -> Self {
+        Self {
+            supports_utf8_text: false,
+            ready: false,
+            shutdown: false,
+            text_epoch: 0,
+            last_fenced_seq: 0,
+            next_seq: 1,
+            queue: plugged_in_protocol::TextCommitReliabilityQueue::new(),
+        }
+    }
+
+    fn can_admit(&self) -> bool {
+        !self.shutdown && self.supports_utf8_text && self.ready
+    }
+
+    fn set_ready(&mut self, conn_epoch: u64, ready: bool) {
+        if ready {
+            if !self.shutdown && conn_epoch == self.text_epoch {
+                self.ready = true;
+            }
+        } else {
+            self.ready = false;
+            self.queue.cancel_all();
+        }
+    }
+
+    fn mark_shutdown(&mut self) {
+        self.shutdown = true;
+        self.ready = false;
+        self.queue.cancel_all();
+    }
+
+    fn enqueue(&mut self, text: &str) -> bool {
+        if !self.can_admit() {
+            return false;
+        }
+        let before = self.queue.len_including_in_flight();
+        if self.queue.enqueue(text) {
+            let added = self.queue.len_including_in_flight().saturating_sub(before);
+            self.next_seq = self.next_seq.saturating_add(added as u64);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn begin_recovery(&mut self) -> u64 {
+        self.text_epoch = self.text_epoch.wrapping_add(1);
+        self.ready = false;
+        self.supports_utf8_text = false;
+        self.queue.cancel_all();
+        self.last_fenced_seq = 0;
+        self.text_epoch
+    }
+
+    fn on_ptxc(&mut self, conn_epoch: u64, supported: bool) {
+        if conn_epoch != self.text_epoch {
+            return;
+        }
+        self.supports_utf8_text = supported;
+        if !supported {
+            self.queue.cancel_all();
+        }
+    }
+
+    fn cancel_and_fence(&mut self) -> Option<u64> {
+        self.queue.cancel_all();
+        let fence_seq = self.next_seq.saturating_sub(1);
+        if fence_seq > self.last_fenced_seq {
+            self.last_fenced_seq = fence_seq;
+            Some(fence_seq)
+        } else {
+            None
+        }
+    }
+}
+
 /// Cloneable handle to a running dual-channel mutually-pinned zero-copy screen viewer.
 ///
 /// Dropping the last clone automatically sends `ReleaseAllNow` (when interactive) followed by
@@ -1576,6 +1755,8 @@ pub struct PinnedViewerHandle {
     sound: Option<crate::audio::SoundIndicator>,
     audio_telemetry: Option<crate::audio::AudioTelemetryHandle>,
     quality_preset: Arc<AtomicU8>,
+    text_state: Arc<Mutex<TextCommitChannelState>>,
+    text_wake: Arc<tokio::sync::Notify>,
     relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
     pifs_capabilities: Arc<std::sync::Mutex<Option<plugged_in_protocol::PifsCapabilities>>>,
     incoming_pifs_config: Arc<std::sync::Mutex<Option<IncomingPifsSlot>>>,
@@ -1614,6 +1795,31 @@ impl PinnedViewerHandle {
     /// `send_datagram` path to avoid channel + Tokio scheduler wakeup latency.
     pub fn forward_input(&self, ev: InputEvent) {
         if !self.allow_input {
+            return;
+        }
+        let disruptive = matches!(ev.kind, InputKind::KeyDown)
+            || (matches!(ev.kind, InputKind::MouseButton) && ev.val_a != 0);
+        if disruptive {
+            let mut state = self
+                .text_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.queue.cancel_all();
+            state.last_fenced_seq = state.last_fenced_seq.max(state.next_seq.saturating_sub(1));
+            let (supports_utf8, fence_seq) = (state.supports_utf8_text, state.last_fenced_seq);
+            // Keep `text_state` locked across transmission so the text transmitter cannot dequeue
+            // or send a stale `PITX` between cancellation and disruptive HID.
+            if supports_utf8 && fence_seq > 0 {
+                if self.direct_input.try_send_fenced_input(fence_seq, &ev)
+                    == TrySendOutcome::NotPublished
+                {
+                    let _ = self
+                        .tx
+                        .send(PinnedViewerCommand::ForwardFencedInput(fence_seq, ev));
+                }
+            } else if self.direct_input.try_send_input(&ev) == TrySendOutcome::NotPublished {
+                let _ = self.tx.send(PinnedViewerCommand::ForwardInput(ev));
+            }
             return;
         }
         if self.direct_input.try_send_input(&ev) == TrySendOutcome::NotPublished {
@@ -1657,6 +1863,56 @@ impl PinnedViewerHandle {
     #[must_use]
     pub fn quality_preset(&self) -> plugged_in_protocol::QualityPreset {
         plugged_in_protocol::QualityPreset::from_u8(self.quality_preset.load(Ordering::Acquire))
+    }
+
+    /// Whether the host currently advertises reliable UTF-8 text-commit support (`PTXC`) and
+    /// the session is ready for input admission.
+    #[must_use]
+    pub fn supports_text_commit(&self) -> bool {
+        self.allow_input
+            && self
+                .text_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .can_admit()
+    }
+
+    /// Enqueue UTF-8 text for reliable sequenced delivery over `VO` (`PITX` / `PTXA`).
+    /// Returns `false` immediately when the host does not support text commits or nothing was queued.
+    #[must_use]
+    pub fn send_text_commit(&self, text: &str) -> bool {
+        if !self.allow_input {
+            return false;
+        }
+        let enqueued = self
+            .text_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enqueue(text);
+        if enqueued {
+            self.text_wake.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel all queued and in-flight UTF-8 text commits while keeping sequence numbers monotonic.
+    pub fn cancel_pending_text_commits(&self) {
+        let mut state = self
+            .text_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fence_seq) = state.cancel_and_fence()
+            && state.supports_utf8_text
+        {
+            let pkt = crate::pinned::encode_ptxf_datagram(fence_seq);
+            if !self.direct_input.try_send_raw_control(&pkt)
+                && !self.direct_input.deactivated.load(Ordering::Acquire)
+            {
+                let _ = self.tx.send(PinnedViewerCommand::SendTextFence(fence_seq));
+            }
+        }
     }
 
     /// Send an authorized `STRS` stress directive to the host on `VO` (applied host-side only
@@ -1985,6 +2241,12 @@ impl PinnedViewerHandle {
 
     /// Gracefully release held keys (when interactive) and shut down the viewer.
     pub fn shutdown(&self) {
+        // Close text-commit admission synchronously before async teardown starts so no caller
+        // can observe a false success while the viewer loop is shutting down or joining decoders.
+        self.text_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_shutdown();
         if let Some(m) = &self.mic_revoke {
             m.revoke();
         }
@@ -2079,6 +2341,10 @@ fn spawn_viewer(
     let quality_preset = Arc::new(AtomicU8::new(
         plugged_in_protocol::QualityPreset::Auto as u8,
     ));
+    let text_state = Arc::new(Mutex::new(TextCommitChannelState::new()));
+    let text_wake = Arc::new(tokio::sync::Notify::new());
+    let text_state_bg = Arc::clone(&text_state);
+    let text_wake_bg = Arc::clone(&text_wake);
     let mic_revoke = mic.as_ref().map(crate::audio::MicGrant::drainer);
     let guard_mic_revoke = mic_revoke.clone();
     let camera_revoke = camera.as_ref().map(crate::camera::CameraGrant::drainer);
@@ -2160,6 +2426,8 @@ fn spawn_viewer(
                 incoming_pifs_manager_bg,
                 active_lazy_mounts_bg,
                 inflight_transfers_bg,
+                text_state_bg,
+                text_wake_bg,
             )));
         }) {
         Ok(handle) => Some(handle),
@@ -2178,6 +2446,8 @@ fn spawn_viewer(
         sound,
         audio_telemetry,
         quality_preset,
+        text_state,
+        text_wake,
         relay_clamp,
         pifs_capabilities,
         incoming_pifs_config,
@@ -3651,7 +3921,27 @@ async fn run_pinned_viewer(
     inflight_transfers: Arc<
         std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>>,
     >,
+    text_state: Arc<Mutex<TextCommitChannelState>>,
+    text_wake: Arc<tokio::sync::Notify>,
 ) {
+    struct TextReadyDropGuard {
+        text_state: Arc<Mutex<TextCommitChannelState>>,
+    }
+    impl Drop for TextReadyDropGuard {
+        fn drop(&mut self) {
+            self.text_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_ready(0, false);
+        }
+    }
+    let _text_ready_guard = TextReadyDropGuard {
+        text_state: Arc::clone(&text_state),
+    };
+    let mut text_conn_epoch = text_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .text_epoch;
     let local_addr = cfg
         .transport
         .peers()
@@ -3867,6 +4157,10 @@ async fn run_pinned_viewer(
     // Publish the live `VO` control session before `on_peer_connected` so `forward_input`
     // immediately uses the direct datagram fast-path.
     direct_input.publish_legs(control.clone(), media.clone());
+    text_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_ready(text_conn_epoch, true);
     host.on_transport_discovered(transport_kind, transport_label);
     host.on_peer_connected(label_addr);
 
@@ -4207,12 +4501,20 @@ async fn run_pinned_viewer(
                 break;
             };
             if config.session_id != cfg.session_id {
+                text_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mark_shutdown();
                 status.phase = RecoveryPhase::FailedTerminal;
                 status.reason = Some("grant session mismatch".into());
                 report(&status, last_dims);
                 break;
             }
             direct_input.pause(&control, allow_input);
+            let _ = text_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .begin_recovery();
             if let Some(a) = &mut audio {
                 a.on_transport_loss();
             }
@@ -4373,6 +4675,10 @@ async fn run_pinned_viewer(
             host_supports_mic_vo = false;
             host_supports_cam_vo = false;
             host_supports_nack = false;
+            text_conn_epoch = text_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .begin_recovery();
             auvo_audio_on_vo = false;
             auvo_retries = 0;
             ared_retries = 0;
@@ -4457,6 +4763,10 @@ async fn run_pinned_viewer(
                     () = std::future::ready(()) => {}
                 }
                 direct_input.publish_legs(control.clone(), media.clone());
+                text_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_ready(text_conn_epoch, true);
                 status.phase = RecoveryPhase::Recovered;
                 report(&status, last_dims);
                 blackout = None;
@@ -4526,6 +4836,21 @@ async fn run_pinned_viewer(
         let nack_wait = reassembler
             .next_nack_check_us(now_loop_us, last_rtt_us, active_stream_gen, nack_enabled)
             .map(|deadline_us| Duration::from_micros(deadline_us.saturating_sub(now_loop_us)));
+        let text_wait = {
+            let state = text_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.supports_utf8_text && state.ready && state.text_epoch == text_conn_epoch)
+                .then(|| state.queue.next_deadline_us())
+                .flatten()
+                .map(|deadline_us| {
+                    if deadline_us == 0 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_micros(deadline_us.saturating_sub(now_loop_us))
+                    }
+                })
+        };
         tokio::select! {
             () = &mut revocation => { close_code = APP_CLOSE_REVOKED; break; }
             cmd = cmd_rx.recv() => match cmd {
@@ -4543,9 +4868,29 @@ async fn run_pinned_viewer(
                         }
                     }
                 }
+                Some(PinnedViewerCommand::ForwardFencedInput(fence_seq, ev)) => {
+                    if allow_input && pair_generation == 1 {
+                        let tx_us = now_monotonic_us();
+                        if direct_input.send_fenced_input_on(&control, &ev, fence_seq) {
+                            record_viewer_input_trace(
+                                &telemetry,
+                                &mut flight_prod,
+                                &ev,
+                                ev.code,
+                                tx_us,
+                            );
+                        }
+                    }
+                }
                 Some(PinnedViewerCommand::ReleaseAllNow) => {
                     if allow_input && blackout.is_none() {
                         release_all_traced(&control, &direct_input, &telemetry, &mut flight_prod);
+                    }
+                }
+                Some(PinnedViewerCommand::SendTextFence(fence_seq)) => {
+                    if allow_input && blackout.is_none() {
+                        let pkt = crate::pinned::encode_ptxf_datagram(fence_seq);
+                        let _ = control.send_raw_datagram(Bytes::copy_from_slice(&pkt));
                     }
                 }
                 Some(PinnedViewerCommand::NetworkChange(kind, network_id)) => {
@@ -4679,6 +5024,10 @@ async fn run_pinned_viewer(
                     }
                 }
                 Some(PinnedViewerCommand::Shutdown) | None => {
+                    text_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .mark_shutdown();
                     close_code = APP_CLOSE_USER_STOP;
                     if allow_input {
                         deactivate_and_release_all_traced(
@@ -4694,8 +5043,12 @@ async fn run_pinned_viewer(
                     break;
                 }
             },
-            // System sleep, step 1: ungated `ReleaseAll` before anything else is torn down.
+            // System sleep, step 1: close text admission then ungated `ReleaseAll` before anything else is torn down.
             ack = sleep_listener.next_will_sleep() => {
+                text_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mark_shutdown();
                 if allow_input {
                     deactivate_and_release_all_traced(
                         &control,
@@ -4763,6 +5116,37 @@ async fn run_pinned_viewer(
             {
                 nack_retries = nack_retries.saturating_add(1);
                 let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
+            }
+            _ = text_wake.notified(), if blackout.is_none() => {
+                let mut state = text_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.supports_utf8_text
+                    && state.ready
+                    && state.text_epoch == text_conn_epoch
+                    && let Some(chunk) = state.queue.poll_transmit(now_monotonic_us())
+                    && let Some(pkt) = crate::encode_pitx_datagram(&chunk)
+                {
+                    let _ = control.send_raw_datagram(pkt);
+                }
+            }
+            () = async {
+                match text_wait {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if text_wait.is_some() && blackout.is_none() => {
+                let mut state = text_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.supports_utf8_text
+                    && state.ready
+                    && state.text_epoch == text_conn_epoch
+                    && let Some(chunk) = state.queue.poll_transmit(now_monotonic_us())
+                    && let Some(pkt) = crate::encode_pitx_datagram(&chunk)
+                {
+                    let _ = control.send_raw_datagram(pkt);
+                }
             }
             _ = preset_retry_tick.tick(), if preset_tracker.pending_send().is_some() && blackout.is_none() => {
                 if let Some((seq, preset)) = preset_tracker.pending_send() {
@@ -4994,6 +5378,10 @@ async fn run_pinned_viewer(
                         host_supports_mic_vo = false;
                         host_supports_cam_vo = false;
                         host_supports_nack = false;
+                        text_conn_epoch = text_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .begin_recovery();
                         auvo_audio_on_vo = false;
                         auvo_retries = 0;
                         ared_retries = 0;
@@ -5030,6 +5418,10 @@ async fn run_pinned_viewer(
                         .await;
                         decode_queue.replace(pair_generation, control.clone());
                         direct_input.publish_legs(control.clone(), media.clone());
+                        text_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .set_ready(text_conn_epoch, true);
                         let _ = control.send_raw_datagram(Bytes::copy_from_slice(&crate::MAGIC_RDY0));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
@@ -5220,6 +5612,46 @@ async fn run_pinned_viewer(
                 {
                     if let Some((seq, preset)) = crate::decode_quality_preset_ack_datagram(&dgram) {
                         preset_tracker.on_ack(seq, preset);
+                    }
+                    continue;
+                }
+                if dgram.len() > 4
+                    && dgram[0..4] == crate::MAGIC_PTXC
+                    && let Ok(ControlMessage::InputCapabilities(caps)) =
+                        ControlMessage::from_bytes(&dgram[4..])
+                {
+                    text_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .on_ptxc(text_conn_epoch, caps.supports_utf8_text);
+                    continue;
+                }
+                if dgram.len() > 4
+                    && dgram[0..4] == crate::MAGIC_VGEO
+                    && let Ok(ControlMessage::DisplayGeometry(geom)) =
+                        ControlMessage::from_bytes(&dgram[4..])
+                {
+                    if geom.is_valid() || geom.is_clear() {
+                        host.on_display_geometry(geom);
+                    }
+                    continue;
+                }
+                if dgram.len() > 4
+                    && dgram[0..4] == crate::MAGIC_PTXA
+                    && let Ok(ControlMessage::TextCommitAck(ack)) =
+                        ControlMessage::from_bytes(&dgram[4..])
+                {
+                    let mut state = text_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.text_epoch == text_conn_epoch
+                        && state.queue.on_ack(ack)
+                        && state.supports_utf8_text
+                        && state.ready
+                        && let Some(chunk) = state.queue.poll_transmit(now_monotonic_us())
+                        && let Some(pkt) = crate::encode_pitx_datagram(&chunk)
+                    {
+                        let _ = control.send_raw_datagram(pkt);
                     }
                     continue;
                 }
@@ -5477,6 +5909,12 @@ async fn run_pinned_viewer(
         }
     }
 
+    // Close text admission immediately upon exiting the session loop, before any external
+    // callbacks (`report`, `AudioSink::stop`) or resource drops run.
+    text_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .mark_shutdown();
     if blackout.is_some() && status.phase != RecoveryPhase::FailedTerminal {
         status.phase = if decode_stats.decoder_terminal.load(Ordering::Acquire) {
             RecoveryPhase::FailedTerminal
@@ -8036,6 +8474,8 @@ mod tests {
             sound: None,
             audio_telemetry: None,
             quality_preset: Arc::new(AtomicU8::new(QualityPreset::Auto as u8)),
+            text_state: Arc::new(Mutex::new(TextCommitChannelState::new())),
+            text_wake: Arc::new(tokio::sync::Notify::new()),
             relay_clamp: Arc::new(crate::relay_clamp::RelayClampGovernor::default()),
             pifs_capabilities: Arc::new(std::sync::Mutex::new(None)),
             incoming_pifs_config: Arc::new(std::sync::Mutex::new(None)),
@@ -8073,5 +8513,245 @@ mod tests {
                 QualityPreset::LowLatencyMotion
             ))
         ));
+    }
+
+    #[test]
+    fn text_commit_channel_begin_recovery_gates_admission_and_ignores_stale_epoch() {
+        let mut state = TextCommitChannelState::new();
+        assert!(!state.can_admit());
+        assert!(!state.enqueue("hello"));
+
+        let epoch0 = state.text_epoch;
+        state.set_ready(epoch0, true);
+        state.on_ptxc(epoch0, true);
+        assert!(state.can_admit());
+        assert!(state.enqueue("hello"));
+
+        let epoch1 = state.begin_recovery();
+        assert_ne!(epoch1, epoch0);
+        assert!(!state.ready);
+        assert!(!state.supports_utf8_text);
+        assert!(!state.can_admit());
+        assert!(state.queue.is_empty());
+        assert_eq!(state.last_fenced_seq, 0);
+        assert!(!state.enqueue("during recovery"));
+
+        // Stale-epoch PTXC(true) and set_ready must be ignored.
+        state.set_ready(epoch0, true);
+        state.on_ptxc(epoch0, true);
+        assert!(!state.can_admit());
+        assert!(!state.enqueue("still gated"));
+
+        // New-epoch PTXC(true) alone does not open admission before set_ready(epoch1, true).
+        state.on_ptxc(epoch1, true);
+        assert!(state.supports_utf8_text);
+        assert!(!state.ready);
+        assert!(!state.can_admit());
+        assert!(!state.enqueue("waiting for ready"));
+
+        state.set_ready(epoch1, true);
+        assert!(state.can_admit());
+        assert!(state.enqueue("after recovery"));
+        assert!(!state.queue.is_empty());
+
+        // New-epoch PTXC(false) disables admission and cancels queued chunks.
+        state.on_ptxc(epoch1, false);
+        assert!(!state.can_admit());
+        assert!(state.queue.is_empty());
+    }
+
+    #[test]
+    fn text_commit_channel_recovery_requires_ready_after_ptxc_and_closes_on_exit() {
+        let mut state = TextCommitChannelState::new();
+        state.set_ready(0, true);
+        state.on_ptxc(0, true);
+        assert!(state.can_admit());
+
+        let new_epoch = state.begin_recovery();
+        state.on_ptxc(new_epoch, true);
+        assert!(!state.can_admit());
+        assert!(!state.enqueue("blocked while blackout active"));
+
+        state.set_ready(new_epoch, true);
+        assert!(state.can_admit());
+        assert!(state.enqueue("admitted after ready"));
+        assert!(!state.queue.is_empty());
+
+        // Shutdown/exit closes admission and clears queued chunks regardless of epoch.
+        state.set_ready(0, false);
+        assert!(!state.can_admit());
+        assert!(state.queue.is_empty());
+        assert!(!state.enqueue("blocked after exit"));
+    }
+
+    #[test]
+    fn text_commit_channel_cancel_and_fence_is_monotonic_and_clears_queue() {
+        let mut state = TextCommitChannelState::new();
+        state.set_ready(0, true);
+        state.on_ptxc(0, true);
+        assert_eq!(state.cancel_and_fence(), None);
+
+        assert!(state.enqueue("first"));
+        // Poll first chunk into in-flight state.
+        let sent = state.queue.poll_transmit(100).expect("chunk 1");
+        assert_eq!(sent.seq, 1);
+        assert!(state.enqueue("second"));
+
+        assert_eq!(state.cancel_and_fence(), Some(2));
+        assert!(state.queue.is_empty());
+        assert_eq!(state.cancel_and_fence(), None);
+
+        assert!(state.enqueue("third"));
+        assert_eq!(state.cancel_and_fence(), Some(3));
+        assert!(state.queue.is_empty());
+        assert_eq!(state.cancel_and_fence(), None);
+    }
+
+    #[tokio::test]
+    async fn fenced_input_tracks_held_modifiers_mouse_drag_and_rejects_after_final_release() {
+        use plugged_in_protocol::{KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KeyStateSnapshot, hid};
+        let (viewer_sim, host_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 77);
+        let telemetry = Arc::new(TelemetryHub::in_memory());
+        let direct = DirectInputState::new(&telemetry);
+        direct.active.store(true, Ordering::Release);
+
+        // 1. Hold Ctrl via fenced PIFN (simulating Ctrl press right after a text commit).
+        let ctrl_down = InputEvent::new(
+            1,
+            100,
+            InputKind::KeyDown,
+            u16::from(hid::KEY_LEFT_CTRL),
+            1,
+            0,
+        );
+        assert!(direct.send_fenced_input_on(&viewer_sim, &ctrl_down, 5));
+
+        // 2. Tap 'c' while Ctrl is held: fenced KeyDown('c') then KeyUp('c') must emit a PIKS
+        //    snapshot that STILL contains LeftCtrl (never an empty snapshot!).
+        let c_down = InputEvent::new(2, 110, InputKind::KeyDown, u16::from(hid::KEY_C), 1, 0);
+        let c_up = InputEvent::new(3, 120, InputKind::KeyUp, u16::from(hid::KEY_C), 0, 0);
+        assert!(direct.send_fenced_input_on(&viewer_sim, &c_down, 5));
+        assert!(direct.send_input_on(&viewer_sim, &c_up));
+
+        // 3. Start a mouse drag via fenced MouseButton press.
+        let drag_down = InputEvent::new(4, 130, InputKind::MouseButton, 1, 1, 0);
+        assert!(direct.send_fenced_input_on(&viewer_sim, &drag_down, 5));
+
+        // Inspect transmitted datagrams on host_sim: PIFN must be sent for fenced presses and
+        // every periodic/release snapshot must still include LeftCtrl and mouse button 1.
+        let mut pifn_count = 0usize;
+        let mut last_snapshot: Option<KeyStateSnapshot> = None;
+        while let Ok(Ok(dgram)) =
+            tokio::time::timeout(Duration::from_millis(50), host_sim.recv_raw_datagram()).await
+        {
+            if dgram.len() == crate::pinned::PINNED_FENCED_INPUT_WIRE_LEN
+                && dgram[0..4] == crate::pinned::MAGIC_PIFN
+            {
+                let (fence, _ev) =
+                    crate::pinned::decode_pifn_datagram(&dgram).expect("decode PIFN");
+                assert_eq!(fence, 5);
+                pifn_count += 1;
+            } else if dgram.len() == KEY_STATE_SNAPSHOT_DATAGRAM_LEN
+                && dgram[0..4] == crate::MAGIC_PIKS
+            {
+                last_snapshot = KeyStateSnapshot::decode_datagram(&dgram);
+            }
+        }
+        assert_eq!(pifn_count, 3);
+        let snap = last_snapshot.expect("expected PIKS snapshot after key release");
+        assert!(snap.held_keys.contains(hid::KEY_LEFT_CTRL));
+
+        // Verify periodic snapshot tracks both held LeftCtrl and held mouse button 1.
+        let periodic = direct
+            .send_periodic_snapshot_on(&viewer_sim)
+            .expect("held Ctrl + drag must emit periodic snapshot");
+        assert!(periodic.held_keys.contains(hid::KEY_LEFT_CTRL));
+        assert_eq!(periodic.held_buttons & (1 << 1), 1 << 1);
+
+        // 4. Final deactivation/release must block any subsequent fenced KeyDown.
+        direct.deactivate_and_release_all_on(&viewer_sim);
+        let late_down = InputEvent::new(5, 140, InputKind::KeyDown, u16::from(hid::KEY_A), 1, 0);
+        assert!(!direct.send_fenced_input_on(&viewer_sim, &late_down, 6));
+    }
+
+    #[test]
+    fn viewer_handle_shutdown_synchronously_closes_text_admission_and_blocks_late_ready() {
+        use plugged_in_protocol::QualityPreset;
+
+        struct StubHost;
+        impl ScreenShareHost for StubHost {
+            fn on_video_frame(
+                &self,
+                _frame: &plugged_in_media::VideoFrame,
+                _is_warmup: bool,
+            ) -> crate::config::FramePresentation {
+                crate::config::FramePresentation::default()
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let guard_tx = tx.clone();
+        let telemetry = Arc::new(TelemetryHub::in_memory());
+        let direct_input = Arc::new(DirectInputState::new(&telemetry));
+        let text_state = Arc::new(Mutex::new(TextCommitChannelState::new()));
+        {
+            let mut st = text_state.lock().unwrap();
+            st.set_ready(0, true);
+            st.on_ptxc(0, true);
+        }
+        let handle = PinnedViewerHandle {
+            tx,
+            allow_input: true,
+            direct_input: Arc::clone(&direct_input),
+            mic_revoke: None,
+            camera_revoke: None,
+            sound: None,
+            audio_telemetry: None,
+            quality_preset: Arc::new(AtomicU8::new(QualityPreset::Auto as u8)),
+            text_state: Arc::clone(&text_state),
+            text_wake: Arc::new(tokio::sync::Notify::new()),
+            relay_clamp: Arc::new(crate::relay_clamp::RelayClampGovernor::default()),
+            pifs_capabilities: Arc::new(std::sync::Mutex::new(None)),
+            incoming_pifs_config: Arc::new(std::sync::Mutex::new(None)),
+            incoming_pifs_manager: Arc::new(std::sync::Mutex::new(None)),
+            active_lazy_mounts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            inflight_transfers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            _shutdown_guard: Arc::new(PinnedViewerShutdownGuard {
+                tx: guard_tx,
+                allow_input: true,
+                direct_input,
+                mic_revoke: None,
+                camera_revoke: None,
+                active_presentation: Arc::new(AtomicBool::new(true)),
+                host: std::sync::Weak::<StubHost>::new(),
+                spawned_at: Instant::now(),
+                join: std::sync::Mutex::new(None),
+            }),
+        };
+
+        assert!(handle.supports_text_commit());
+        assert!(handle.send_text_commit("queued before shutdown"));
+
+        // Explicit shutdown must synchronously close admission and clear queued text
+        // BEFORE the viewer loop even receives PinnedViewerCommand::Shutdown.
+        handle.shutdown();
+        assert!(!handle.supports_text_commit());
+        assert!(!handle.send_text_commit("rejected during teardown"));
+        assert!(text_state.lock().unwrap().queue.is_empty());
+
+        // A late `set_ready(0, true)` racing with shutdown must NOT reopen admission.
+        text_state.lock().unwrap().set_ready(0, true);
+        assert!(!handle.supports_text_commit());
+        assert!(!handle.send_text_commit("still rejected after late ready"));
+
+        // Confirm Shutdown command was queued (receiver has not yet processed it).
+        let mut saw_shutdown = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, PinnedViewerCommand::Shutdown) {
+                saw_shutdown = true;
+            }
+        }
+        assert!(saw_shutdown);
     }
 }

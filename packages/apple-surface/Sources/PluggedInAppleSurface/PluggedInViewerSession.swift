@@ -72,11 +72,49 @@ private func pluggedInSurfaceCursorTrampoline(
     )
 }
 
+struct PluggedInDisplayGeometryEvent: Sendable {
+    let displayId: UInt32
+    let displayGeneration: UInt32
+    let logicalW: UInt32
+    let logicalH: UInt32
+    let scaleMilli: UInt32
+    let encodedW: UInt32
+    let encodedH: UInt32
+}
+
+/// C-compatible trampoline invoked from Rust's `VO` control leg on explicit display geometry updates.
+private func pluggedInSurfaceDisplayGeometryTrampoline(
+    ctx: UnsafeMutableRawPointer?,
+    displayId: UInt32,
+    generation: UInt32,
+    logicalW: UInt32,
+    logicalH: UInt32,
+    scaleMilli: UInt32,
+    encodedW: UInt32,
+    encodedH: UInt32
+) {
+    guard let ctx else { return }
+    let cbCtx = Unmanaged<PluggedInSessionCallbackContext>.fromOpaque(ctx).takeUnretainedValue()
+    cbCtx.core?.handleDisplayGeometryUpdate(
+        PluggedInDisplayGeometryEvent(
+            displayId: displayId,
+            displayGeneration: generation,
+            logicalW: logicalW,
+            logicalH: logicalH,
+            scaleMilli: scaleMilli,
+            encodedW: encodedW,
+            encodedH: encodedH
+        ),
+        generation: cbCtx.generation
+    )
+}
+
 /// Thread-safe FFI & Metal bridge owned by `PluggedInViewerSession` so Rust decode / `VO` threads
 /// and GPU `addPresentedHandler` closures never hop onto `@MainActor` on the video hot path.
 final class PluggedInSessionCore: @unchecked Sendable {
     let renderer: PluggedInMetalRenderer?
     var onCursorUpdate: ((PluggedInCursorSnapshot, UInt64) -> Void)?
+    var onDisplayGeometryUpdate: ((PluggedInDisplayGeometryEvent, UInt64) -> Void)?
 
     private enum AudioSessionMode {
         case inactive
@@ -375,6 +413,7 @@ final class PluggedInSessionCore: @unchecked Sendable {
 
         if let rawHandle {
             plugged_in_ios_set_cursor_callback(rawHandle, pluggedInSurfaceCursorTrampoline, cbPtr)
+            plugged_in_ios_set_display_geometry_callback(rawHandle, pluggedInSurfaceDisplayGeometryTrampoline, cbPtr)
             plugged_in_ios_set_touch_mode(rawHandle, mode.rawValue)
         }
 
@@ -441,6 +480,7 @@ final class PluggedInSessionCore: @unchecked Sendable {
 
         if let rawHandle {
             plugged_in_ios_set_cursor_callback(rawHandle, pluggedInSurfaceCursorTrampoline, cbPtr)
+            plugged_in_ios_set_display_geometry_callback(rawHandle, pluggedInSurfaceDisplayGeometryTrampoline, cbPtr)
             plugged_in_ios_set_touch_mode(rawHandle, mode.rawValue)
         }
 
@@ -696,6 +736,11 @@ final class PluggedInSessionCore: @unchecked Sendable {
         onCursorUpdate?(snapshot, generation)
     }
 
+    func handleDisplayGeometryUpdate(_ event: PluggedInDisplayGeometryEvent, generation: UInt64) {
+        guard acceptsCallback(forGeneration: generation) else { return }
+        onDisplayGeometryUpdate?(event, generation)
+    }
+
     func notifyFramePresented(
         frameId: UInt32,
         presentedTime: Double,
@@ -748,6 +793,27 @@ final class PluggedInSessionCore: @unchecked Sendable {
     func sendKey(hidUsage: UInt16, pressed: Bool) {
         withActiveHandle { handle in
             plugged_in_ios_send_key(handle, hidUsage, pressed ? 1 : 0, 0)
+        }
+    }
+
+    func supportsTextCommit() -> Bool {
+        withActiveHandle({ handle in
+            plugged_in_ios_supports_text_commit(handle) != 0
+        }, fallback: { false })
+    }
+
+    func sendTextCommit(_ text: String) -> Bool {
+        withActiveHandle({ handle in
+            let bytes = Array(text.utf8)
+            return bytes.withUnsafeBufferPointer { buf in
+                plugged_in_ios_send_text_commit(handle, buf.baseAddress, UInt(buf.count)) != 0
+            }
+        }, fallback: { false })
+    }
+
+    func cancelPendingTextCommits() {
+        withActiveHandle { handle in
+            plugged_in_ios_cancel_text_commits(handle)
         }
     }
 
@@ -1018,6 +1084,36 @@ public final class PluggedInViewerSession: ObservableObject {
                 self.applyCursorUpdate(snapshot)
             }
         }
+        core.onDisplayGeometryUpdate = { [weak self] event, generation in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.core.activeSessionGeneration() == generation else { return }
+                self.applyDisplayGeometry(event)
+            }
+        }
+    }
+
+    private func resetDisplaySession() {
+        if let vp = viewportHandle {
+            plugged_in_ios_viewport_reset_display_session(vp)
+        }
+    }
+
+    private func applyDisplayGeometry(_ event: PluggedInDisplayGeometryEvent) {
+        guard let vp = viewportHandle else { return }
+        var state = PluggedInViewportState()
+        plugged_in_ios_viewport_set_display_geometry(
+            vp,
+            event.displayId,
+            event.displayGeneration,
+            event.logicalW,
+            event.logicalH,
+            event.scaleMilli,
+            event.encodedW,
+            event.encodedH,
+            &state
+        )
+        publishViewportState(state)
     }
 
     private func applyCursorUpdate(_ snapshot: PluggedInCursorSnapshot) {
@@ -1033,6 +1129,7 @@ public final class PluggedInViewerSession: ObservableObject {
 
     deinit {
         if let vp = viewportHandle {
+            plugged_in_ios_viewport_reset_display_session(vp)
             plugged_in_ios_viewport_destroy(vp)
         }
         _ = core.stopViewer()
@@ -1330,6 +1427,7 @@ public final class PluggedInViewerSession: ObservableObject {
         if !started && preparationId != nil && isRunning {
             return false
         }
+        resetDisplaySession()
         shouldAutoResumeUnpinned = false
         lastUnpinnedConfig = nil
         defaultFlightPath = flightPath
@@ -1368,6 +1466,7 @@ public final class PluggedInViewerSession: ObservableObject {
             listenPort: listenPort,
             tracePath: tracePath
         )
+        resetDisplaySession()
         audioSessionNotice = deactivationNotice
         shouldAutoResumeUnpinned = started
         isRunning = started
@@ -1395,6 +1494,7 @@ public final class PluggedInViewerSession: ObservableObject {
         }
         stopPolling()
         let (_, _, deactivationNotice) = core.stopViewer()
+        resetDisplaySession()
         core.renderer?.clearRetainedFrame()
         audioSessionNotice = deactivationNotice
         isRunning = false
@@ -1430,6 +1530,7 @@ public final class PluggedInViewerSession: ObservableObject {
         guard stopped, core.currentGeneration() == postStopGeneration else {
             return
         }
+        resetDisplaySession()
         core.renderer?.clearRetainedFrame()
         audioSessionNotice = deactivationNotice
         isRunning = false
@@ -1454,6 +1555,22 @@ public final class PluggedInViewerSession: ObservableObject {
     /// Forward a USB HID Usage Page `0x07` key press or release directly to the active session.
     public func sendKey(hidUsage: UInt16, pressed: Bool) {
         core.sendKey(hidUsage: hidUsage, pressed: pressed)
+    }
+
+    /// Whether the active pinned session supports reliable UTF-8 text commits (`TextCommit`).
+    public var supportsTextCommit: Bool {
+        core.supportsTextCommit()
+    }
+
+    /// Queue a reliable UTF-8 text commit over the active pinned session's control channel.
+    @discardableResult
+    public func sendTextCommit(_ text: String) -> Bool {
+        core.sendTextCommit(text)
+    }
+
+    /// Cancel any queued, not-yet-sent UTF-8 text commits on the active pinned session.
+    public func cancelPendingTextCommits() {
+        core.cancelPendingTextCommits()
     }
 
     /// Request an immediate recovery IDR keyframe from the remote host.

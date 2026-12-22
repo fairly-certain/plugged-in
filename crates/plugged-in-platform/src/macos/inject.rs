@@ -9,7 +9,10 @@ use plugged_in_protocol::{InputEvent, InputKind, MouseAccumulator, ScrollPhase};
 use crate::click_state::MouseClickStateTracker;
 use crate::keymap::{ModifierPolicy, plan_macos_key_event};
 use crate::macos::ffi::*;
-use crate::traits::{DisplayBounds, InputInjector, PLUGGED_IN_SELF_TAG, PlatformError};
+use crate::text_commit::{MacTextStep, plan_macos_text_steps};
+use crate::traits::{
+    CapturedDisplayGeometry, DisplayBounds, InputInjector, PLUGGED_IN_SELF_TAG, PlatformError,
+};
 
 /// Convert protocol [`ScrollPhase`] to Apple `kCGScrollWheelEventScrollPhase` bitmask.
 pub(crate) const fn protocol_scroll_phase_to_cg(phase: ScrollPhase) -> i64 {
@@ -57,6 +60,50 @@ pub fn current_cursor_pos() -> Option<(f64, f64)> {
         p
     };
     Some((pt.x, pt.y))
+}
+
+/// Query a display's logical dimensions and HiDPI scale factor via `CGDisplayCopyDisplayMode`.
+/// Uses `CGMainDisplayID()` when `display_id` is `None` or `Some(0)`.
+pub fn query_display_geometry(display_id: Option<u32>) -> Option<CapturedDisplayGeometry> {
+    let id = match display_id {
+        Some(id) if id != 0 => id,
+        _ => {
+            // SAFETY: `CGMainDisplayID` is a pure read-only CoreGraphics query.
+            unsafe { CGMainDisplayID() }
+        }
+    };
+    if id == 0 {
+        return None;
+    }
+    // SAFETY: Returns a +1 `CGDisplayModeRef` (or null), always released via `CGDisplayModeRelease`.
+    let mode = unsafe { CGDisplayCopyDisplayMode(id) };
+    if mode.is_null() {
+        return None;
+    }
+    // SAFETY: `mode` is non-null; read its dimensions and release immediately.
+    let (logical_w, logical_h, pixel_w) = unsafe {
+        let lw = CGDisplayModeGetWidth(mode);
+        let lh = CGDisplayModeGetHeight(mode);
+        let pw = CGDisplayModeGetPixelWidth(mode);
+        let _ph = CGDisplayModeGetPixelHeight(mode);
+        CGDisplayModeRelease(mode);
+        (lw, lh, pw)
+    };
+    if logical_w == 0 || logical_h == 0 {
+        return None;
+    }
+    let scale_milli = if pixel_w > 0 {
+        (((pixel_w as u64) * 1000 + (logical_w as u64) / 2) / (logical_w as u64)).clamp(500, 4000)
+            as u32
+    } else {
+        1000
+    };
+    Some(CapturedDisplayGeometry {
+        display_id: id,
+        logical_w: u32::try_from(logical_w).unwrap_or(u32::MAX),
+        logical_h: u32::try_from(logical_h).unwrap_or(u32::MAX),
+        scale_milli,
+    })
 }
 
 /// Returns the union logical desktop bounds across all online macOS displays
@@ -454,6 +501,67 @@ impl InputInjector for MacInputInjector {
 
     fn reset_mouse_accumulator(&mut self) {
         self.mouse_acc.reset();
+    }
+
+    fn supports_text_commit(&self) -> bool {
+        true
+    }
+
+    fn inject_text(&mut self, text: &str) -> Result<bool, PlatformError> {
+        const KVK_RETURN: CGKeyCode = 0x24;
+        const KVK_TAB: CGKeyCode = 0x30;
+        const KVK_DELETE: CGKeyCode = 0x33;
+        const KVK_FORWARD_DELETE: CGKeyCode = 0x75;
+
+        let steps = plan_macos_text_steps(text);
+        if steps.is_empty() {
+            return Ok(true);
+        }
+
+        let post_virtual_key = |vk: CGKeyCode| -> Result<(), PlatformError> {
+            for down in [true, false] {
+                // SAFETY: `self.source` is valid; creates and posts a tagged keyboard event.
+                unsafe {
+                    let ev = CGEventCreateKeyboardEvent(self.source, vk, down);
+                    if ev.is_null() {
+                        return Err(PlatformError::Unavailable(
+                            "CGEventCreateKeyboardEvent returned null during inject_text".into(),
+                        ));
+                    }
+                    CGEventSetFlags(ev, 0);
+                    self.post_tagged(ev);
+                }
+            }
+            Ok(())
+        };
+
+        for step in steps {
+            match step {
+                MacTextStep::Return => post_virtual_key(KVK_RETURN)?,
+                MacTextStep::Tab => post_virtual_key(KVK_TAB)?,
+                MacTextStep::Backspace => post_virtual_key(KVK_DELETE)?,
+                MacTextStep::ForwardDelete => post_virtual_key(KVK_FORWARD_DELETE)?,
+                MacTextStep::UnicodeChunk(units) => {
+                    for down in [true, false] {
+                        // SAFETY: `self.source` is valid and `units` remains alive across
+                        // `CGEventKeyboardSetUnicodeString`.
+                        unsafe {
+                            let ev = CGEventCreateKeyboardEvent(self.source, 0, down);
+                            if ev.is_null() {
+                                return Err(PlatformError::Unavailable(
+                                    "CGEventCreateKeyboardEvent returned null during inject_text"
+                                        .into(),
+                                ));
+                            }
+                            CGEventSetFlags(ev, 0);
+                            CGEventKeyboardSetUnicodeString(ev, units.len(), units.as_ptr());
+                            self.post_tagged(ev);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 }
 

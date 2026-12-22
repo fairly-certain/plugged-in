@@ -204,6 +204,11 @@ unsafe extern "C" {
     pub fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
     pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    pub fn CGEventKeyboardSetUnicodeString(
+        event: CGEventRef,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
 
     pub fn CGEventTapCreate(
         tap: u32,

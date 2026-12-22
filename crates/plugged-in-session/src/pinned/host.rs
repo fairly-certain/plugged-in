@@ -50,7 +50,7 @@ use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints};
 use crate::telemetry_hub::TelemetryHub;
 use crate::{
     InputInjectorGuard, PinnedControlDatagramOutcome, PinnedHostInputProcessor,
-    encode_vcfg_datagram, telemetry,
+    encode_ptxc_datagram, encode_vcfg_datagram, encode_vgeo_datagram, telemetry,
 };
 
 /// Lock-free live telemetry updated by [`run_pinned_host_streamer`].
@@ -2343,8 +2343,11 @@ async fn run_streamer(
     if let Some(prestarted) = prestarted_capture.as_mut() {
         prestarted.attach_stats(Arc::clone(&cfg.stats));
     }
-    // `0` = primary/default display; the encoder thread stores the virtual display id.
+    // `0` = primary/default display; the encoder thread stores the virtual/physical display id.
     let active_display_id = Arc::new(AtomicU32::new(0));
+    let active_display_geometry: Arc<
+        std::sync::Mutex<Option<plugged_in_platform::CapturedDisplayGeometry>>,
+    > = Arc::new(std::sync::Mutex::new(None));
     let recovery = cfg.recovery.take().filter(|c| c.enabled);
     let mut control_session = cfg.control_session;
     let mut media_session = cfg.media_session;
@@ -2737,6 +2740,9 @@ async fn run_streamer(
         let ctrl_strided_fec = Arc::clone(&peer_supports_strided_fec);
         let peer_supports_nack = Arc::new(AtomicBool::new(false));
         let ctrl_peer_supports_nack = Arc::clone(&peer_supports_nack);
+        let supports_utf8_text = Arc::new(AtomicBool::new(false));
+        let ctrl_supports_utf8_text = Arc::clone(&supports_utf8_text);
+        let ctrl_display_geometry = Arc::clone(&active_display_geometry);
         let retx_cache = Arc::new(std::sync::Mutex::new(SliceRetxCache::new()));
         let ctrl_retx_cache = Arc::clone(&retx_cache);
         let ctrl_audio_vo = Arc::clone(&peer_supports_audio_vo);
@@ -2831,6 +2837,11 @@ async fn run_streamer(
                 ctrl_tele,
                 ctrl_flight_prod,
             );
+            let initial_text_cap = input_processor.supports_text_commit();
+            ctrl_supports_utf8_text.store(initial_text_cap, Ordering::Release);
+            if let Some(pkt) = encode_ptxc_datagram(initial_text_cap) {
+                let _ = ctrl_session.send_raw_datagram(pkt);
+            }
             let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
             deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut mic_renew_tick = crate::audio::MicSink::timer();
@@ -2855,6 +2866,11 @@ async fn run_streamer(
                         injector_init_rx = None;
                         if let Ok(guard) = init_res {
                             input_processor.install_injector_guard(guard);
+                            let text_cap = input_processor.supports_text_commit();
+                            ctrl_supports_utf8_text.store(text_cap, Ordering::Release);
+                            if let Some(pkt) = encode_ptxc_datagram(text_cap) {
+                                let _ = ctrl_session.send_raw_datagram(pkt);
+                            }
                         }
                         continue;
                     }
@@ -3027,8 +3043,42 @@ async fn run_streamer(
                 let rx_us = now_monotonic_us();
                 match input_processor.handle_control_datagram(&ctrl_session, &dgram, rx_us) {
                     PinnedControlDatagramOutcome::Ready0 => {
-                        if let Ok(mut g) = ctrl_abr.lock() {
+                        let current_wire_gen = if let Ok(mut g) = ctrl_abr.lock() {
                             g.request_manual_keyframe();
+                            g.wire_stream_gen()
+                        } else {
+                            wire_gen
+                        };
+                        let text_cap = input_processor.supports_text_commit();
+                        ctrl_supports_utf8_text.store(text_cap, Ordering::Release);
+                        if let Some(pkt) = encode_ptxc_datagram(text_cap) {
+                            let _ = ctrl_session.send_raw_datagram(pkt);
+                        }
+                        let w = ctrl_stats.width.load(Ordering::Acquire);
+                        let h = ctrl_stats.height.load(Ordering::Acquire);
+                        let cap_geom = ctrl_display_geometry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref()
+                            .copied();
+                        if w > 0
+                            && h > 0
+                            && let Some(cap_geom) = cap_geom
+                        {
+                            let geom = plugged_in_protocol::DisplayGeometryData {
+                                display_id: cap_geom.display_id,
+                                generation: current_wire_gen,
+                                logical_w: cap_geom.logical_w.min(u32::from(u16::MAX)) as u16,
+                                logical_h: cap_geom.logical_h.min(u32::from(u16::MAX)) as u16,
+                                scale_milli: cap_geom.scale_milli.min(u32::from(u16::MAX)) as u16,
+                                encoded_w: w.min(u32::from(u16::MAX)) as u16,
+                                encoded_h: h.min(u32::from(u16::MAX)) as u16,
+                            };
+                            if geom.is_valid()
+                                && let Some(pkt) = encode_vgeo_datagram(&geom)
+                            {
+                                let _ = ctrl_session.send_raw_datagram(pkt);
+                            }
                         }
                     }
                     PinnedControlDatagramOutcome::VideoAck(ack) => {
@@ -3077,10 +3127,19 @@ async fn run_streamer(
                     PinnedControlDatagramOutcome::QualityPreset(preset) => {
                         ctrl_stats.set_quality_preset(preset);
                     }
+                    PinnedControlDatagramOutcome::TextCommit { .. }
+                    | PinnedControlDatagramOutcome::InputEvent { .. } => {
+                        let live = input_processor.supports_text_commit();
+                        if ctrl_supports_utf8_text.swap(live, Ordering::AcqRel) != live
+                            && let Some(pkt) = encode_ptxc_datagram(live)
+                        {
+                            let _ = ctrl_session.send_raw_datagram(pkt);
+                        }
+                    }
                     PinnedControlDatagramOutcome::ClockProbe
                     | PinnedControlDatagramOutcome::Sync
                     | PinnedControlDatagramOutcome::KeyStateSnapshot { .. }
-                    | PinnedControlDatagramOutcome::InputEvent { .. }
+                    | PinnedControlDatagramOutcome::TextFence(_)
                     | PinnedControlDatagramOutcome::Ignored => {}
                 }
             }
@@ -3162,6 +3221,7 @@ async fn run_streamer(
                 let enc_stats = Arc::clone(&stats);
                 let enc_cursor = cursor.clone();
                 let enc_display_id = Arc::clone(&active_display_id);
+                let enc_display_geometry = Arc::clone(&active_display_geometry);
                 let enc_bulk_feed = bulk_feed.clone();
                 let enc_wan_hooks = super::encoder::EncoderWanHooks::new(
                     Arc::clone(&relay_clamp),
@@ -3209,6 +3269,7 @@ async fn run_streamer(
                         enc_stop,
                         enc_stats,
                         enc_display_id,
+                        enc_display_geometry,
                         enc_cursor,
                         enc_bulk_feed,
                         initial_kbps,
@@ -3368,6 +3429,7 @@ async fn run_streamer(
             let mut last_media_stats_publish: Option<Instant> = None;
 
             let mut last_media_network_path: NetworkPath = media_session.network_path();
+            let mut last_vgeo: Option<plugged_in_protocol::DisplayGeometryData> = None;
             let mut recovery_suppressor = HostRecoverySuppressor::default();
             host_media_log = crate::host_media_log::HostMediaLogger::default_for_session();
             host_media_log.log_lifecycle("session_start", "active", audio.is_some());
@@ -3618,6 +3680,48 @@ async fn run_streamer(
                                         cursor.decision().is_some_and(|d| d.cursor_separated),
                                     ) {
                                         let _ = control_session.send_raw_datagram(pkt);
+                                    }
+                                    if let Some(pkt) = encode_ptxc_datagram(
+                                        supports_utf8_text.load(Ordering::Acquire),
+                                    ) {
+                                        let _ = control_session.send_raw_datagram(pkt);
+                                    }
+                                }
+                                let cap_geom = active_display_geometry
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .as_ref()
+                                    .copied();
+                                if let Some(cap_geom) = cap_geom {
+                                    let geom = plugged_in_protocol::DisplayGeometryData {
+                                        display_id: cap_geom.display_id,
+                                        generation: current_wire_gen,
+                                        logical_w: cap_geom.logical_w.min(u32::from(u16::MAX))
+                                            as u16,
+                                        logical_h: cap_geom.logical_h.min(u32::from(u16::MAX))
+                                            as u16,
+                                        scale_milli: cap_geom.scale_milli.min(u32::from(u16::MAX))
+                                            as u16,
+                                        encoded_w: ef.width.min(u32::from(u16::MAX)) as u16,
+                                        encoded_h: ef.height.min(u32::from(u16::MAX)) as u16,
+                                    };
+                                    if (need_vcfg_reannounce || last_vgeo != Some(geom))
+                                        && geom.is_valid()
+                                    {
+                                        if let Some(pkt) = encode_vgeo_datagram(&geom) {
+                                            let _ = control_session.send_raw_datagram(pkt);
+                                        }
+                                        last_vgeo = Some(geom);
+                                    }
+                                } else if last_vgeo.is_some() {
+                                    let clear_geom = plugged_in_protocol::DisplayGeometryData::clear(
+                                        current_wire_gen,
+                                    );
+                                    if need_vcfg_reannounce || last_vgeo != Some(clear_geom) {
+                                        if let Some(pkt) = encode_vgeo_datagram(&clear_geom) {
+                                            let _ = control_session.send_raw_datagram(pkt);
+                                        }
+                                        last_vgeo = Some(clear_geom);
                                     }
                                 }
                                 // Query the live `VI` datagram ceiling per frame (never cached).

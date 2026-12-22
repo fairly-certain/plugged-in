@@ -347,6 +347,39 @@ public final class PluggedInViewerSession implements AutoCloseable {
         withActiveHandle(h -> PluggedInNativeBridge.sendKeyHid(h, hidUsage, pressed, 0L));
     }
 
+    /**
+     * Returns {@code true} when the active session has negotiated reliable UTF-8 text commit
+     * support with the host.
+     */
+    public boolean supportsTextCommit() {
+        if (!PluggedInNativeBridge.isLoaded()) {
+            return false;
+        }
+        return withActiveHandle(PluggedInNativeBridge::supportsTextCommit, false);
+    }
+
+    /**
+     * Submit a reliable UTF-8 text commit to the active host session. Returns {@code false} if
+     * {@code utf8Text} is {@code null}/empty, the native library is not loaded, or no session
+     * handle is active.
+     */
+    public boolean sendTextCommit(String utf8Text) {
+        if (!PluggedInNativeBridge.isLoaded() || utf8Text == null || utf8Text.isEmpty()) {
+            return false;
+        }
+        return withActiveHandle(
+                h -> PluggedInNativeBridge.sendTextCommit(h, utf8Text),
+                false);
+    }
+
+    /** Cancel any pending reliable UTF-8 text commits on the active session. */
+    public void cancelPendingTextCommits() {
+        if (!PluggedInNativeBridge.isLoaded()) {
+            return;
+        }
+        withActiveHandle(PluggedInNativeBridge::cancelTextCommits);
+    }
+
     public String getStatsJson() {
         return withActiveHandle(PluggedInNativeBridge::getStatsJson, "{\"status\":\"stopped\"}");
     }

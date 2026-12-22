@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use plugged_in_core::{
     MAX_TOUCH_FINGERS, TouchFramePoint, TouchGestureEngine, TouchMode, TouchPhase, TouchPoint,
-    ViewportInsets, empty_gesture_event_buf, empty_viewport_event_buf,
+    ViewportDisplayGeometry, ViewportInsets, empty_gesture_event_buf, empty_viewport_event_buf,
 };
 use plugged_in_media::apple::{AppleAvcEncoder, ca_media_time_to_monotonic_us};
 use plugged_in_media::camera::CameraEncodeConfig;
@@ -19,7 +19,7 @@ use plugged_in_media::{
     DecoderFactory, FrameBacking, NativeDecoderFactory, ReceiverVideoCapability, VideoFrame,
     now_monotonic_us,
 };
-use plugged_in_protocol::{ScreenDialDirection, ViewerSessionGrant};
+use plugged_in_protocol::{DisplayGeometryData, ScreenDialDirection, ViewerSessionGrant};
 use plugged_in_session::camera::AppleAvcCameraEncoder;
 use plugged_in_session::telemetry::TraceRole;
 use plugged_in_session::{
@@ -72,6 +72,18 @@ pub type IosCursorCallback = extern "C" fn(
     scale: f32,
 );
 
+/// C callback invoked from the `VO` control leg whenever explicit display geometry arrives.
+pub type IosDisplayGeometryCallback = extern "C" fn(
+    ctx: *mut c_void,
+    display_id: u32,
+    generation: u32,
+    logical_w: u32,
+    logical_h: u32,
+    scale_milli: u32,
+    encoded_w: u32,
+    encoded_h: u32,
+);
+
 /// Opaque callback context pointer passed by Swift/C caller.
 #[derive(Clone, Copy)]
 struct SendCtx(*mut c_void);
@@ -117,6 +129,13 @@ struct RegisteredCursorCallback {
     gate: Arc<CallbackGate>,
 }
 
+#[derive(Clone)]
+struct RegisteredDisplayGeometryCallback {
+    cb: IosDisplayGeometryCallback,
+    ctx: SendCtx,
+    gate: Arc<CallbackGate>,
+}
+
 struct AppleProbeState {
     snapshot: ProbeStatsSnapshot,
     gesture: TouchGestureEngine,
@@ -154,6 +173,7 @@ struct AppleProbeHost {
     frame_gate: Arc<CallbackGate>,
     cb_ctx: SendCtx,
     cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>>,
+    display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>>,
 }
 
 impl ScreenShareHost for AppleProbeHost {
@@ -360,6 +380,34 @@ impl ScreenShareHost for AppleProbeHost {
             });
         }
     }
+
+    fn on_display_geometry(&self, geom: DisplayGeometryData) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let registered = self
+            .display_geometry_cb
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(reg) = registered {
+            reg.gate.with_active(|| {
+                if !self.active.load(Ordering::Acquire) {
+                    return;
+                }
+                (reg.cb)(
+                    reg.ctx.0,
+                    geom.display_id,
+                    geom.generation,
+                    u32::from(geom.logical_w),
+                    u32::from(geom.logical_h),
+                    u32::from(geom.scale_milli),
+                    u32::from(geom.encoded_w),
+                    u32::from(geom.encoded_h),
+                );
+            });
+        }
+    }
 }
 
 struct PreparedIosPinnedViewer {
@@ -378,6 +426,7 @@ struct IosViewerHandle {
     first_frame_us: Arc<AtomicU64>,
     frame_gate: Arc<CallbackGate>,
     cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>>,
+    display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>>,
     input_seq: AtomicU64,
     meta_ctx: Option<MobileSessionMetaContext>,
     default_flight_path: Option<PathBuf>,
@@ -562,6 +611,8 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
     let first_frame_us = Arc::new(AtomicU64::new(0));
     let frame_gate = Arc::new(CallbackGate::new(true));
     let cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>> = Arc::new(Mutex::new(None));
+    let display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>> =
+        Arc::new(Mutex::new(None));
 
     let host = Arc::new(AppleProbeHost {
         state: Arc::clone(&state),
@@ -573,6 +624,7 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
         frame_gate: Arc::clone(&frame_gate),
         cb_ctx: SendCtx(cb_ctx),
         cursor_cb: Arc::clone(&cursor_cb),
+        display_geometry_cb: Arc::clone(&display_geometry_cb),
     });
 
     // Leave `cfg.decoder_factory` as `None` so `spawn_pinned_viewer_*` uses
@@ -638,6 +690,7 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
         first_frame_us,
         frame_gate,
         cursor_cb,
+        display_geometry_cb,
         input_seq: AtomicU64::new(0),
         meta_ctx: Some(meta_ctx),
         default_flight_path: flight_str.map(PathBuf::from),
@@ -684,6 +737,8 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
     let first_frame_us = Arc::new(AtomicU64::new(0));
     let frame_gate = Arc::new(CallbackGate::new(true));
     let cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>> = Arc::new(Mutex::new(None));
+    let display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>> =
+        Arc::new(Mutex::new(None));
 
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
     let mut cfg = SessionConfig::new(listen_addr)
@@ -719,6 +774,7 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
         frame_gate: Arc::clone(&frame_gate),
         cb_ctx: SendCtx(cb_ctx),
         cursor_cb: Arc::clone(&cursor_cb),
+        display_geometry_cb: Arc::clone(&display_geometry_cb),
     });
 
     let session = ScreenShareHandle::spawn(cfg, host);
@@ -735,6 +791,7 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
         first_frame_us,
         frame_gate,
         cursor_cb,
+        display_geometry_cb,
         input_seq: AtomicU64::new(0),
         meta_ctx: None,
         default_flight_path: None,
@@ -794,6 +851,41 @@ pub unsafe extern "C" fn plugged_in_ios_set_cursor_callback(
     };
     let old = viewer
         .cursor_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
+    if let Some(old) = old {
+        old.gate.disable_and_drain();
+    }
+}
+
+/// Register or clear the explicit display geometry callback.
+///
+/// # Safety
+/// - `handle` must be null or a live handle.
+/// - `cb_ctx` must remain valid and thread-safe until cleared or [`plugged_in_ios_stop_viewer`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_display_geometry_callback(
+    handle: *mut c_void,
+    cb: Option<IosDisplayGeometryCallback>,
+    cb_ctx: *mut c_void,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let next = if viewer.active.load(Ordering::Acquire) {
+        cb.map(|cb| RegisteredDisplayGeometryCallback {
+            cb,
+            ctx: SendCtx(cb_ctx),
+            gate: Arc::new(CallbackGate::new(true)),
+        })
+    } else {
+        None
+    };
+    let old = viewer
+        .display_geometry_cb
         .lock()
         .ok()
         .and_then(|mut slot| std::mem::replace(&mut *slot, next));
@@ -1022,6 +1114,63 @@ pub unsafe extern "C" fn plugged_in_ios_send_key(
         now_monotonic_us(),
     );
     session.forward_input(ev);
+}
+
+/// Return `1` when the active pinned session supports reliable UTF-8 text commits (`TextCommit`).
+/// Legacy sessions and null handles return `0`.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_supports_text_commit(handle: *mut c_void) -> u8 {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let Some(ViewerSessionBackend::Pinned { handle, .. }) = (unsafe { viewer_session(handle) })
+    else {
+        return 0;
+    };
+    u8::from(handle.supports_text_commit())
+}
+
+/// Queue a reliable UTF-8 text commit over the active pinned session's control channel.
+/// Length-delimited so embedded NUL bytes never truncate the remaining text.
+/// Returns `1` if accepted, `0` for null/legacy handles, invalid UTF-8, empty text, or >65536 bytes.
+///
+/// # Safety
+/// - `handle` must be null or a live handle.
+/// - `utf8_ptr` must be null or point to at least `utf8_len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_send_text_commit(
+    handle: *mut c_void,
+    utf8_ptr: *const u8,
+    utf8_len: usize,
+) -> u8 {
+    if utf8_ptr.is_null() || utf8_len == 0 || utf8_len > 65536 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    let Some(ViewerSessionBackend::Pinned { handle, .. }) = (unsafe { viewer_session(handle) })
+    else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `utf8_ptr` points to at least `utf8_len` readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(utf8_ptr, utf8_len) };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return 0;
+    };
+    u8::from(handle.send_text_commit(text))
+}
+
+/// Cancel any queued, not-yet-sent UTF-8 text commits on the active pinned session.
+/// No-op for legacy sessions and null handles.
+///
+/// # Safety
+/// `handle` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_cancel_text_commits(handle: *mut c_void) {
+    // SAFETY: Caller guarantees `handle` is null or a live `IosViewerHandle` pointer.
+    if let Some(ViewerSessionBackend::Pinned { handle, .. }) = unsafe { viewer_session(handle) } {
+        handle.cancel_pending_text_commits();
+    }
 }
 
 /// Request an immediate recovery IDR keyframe (useful after foreground resume on iPadOS).
@@ -1688,6 +1837,56 @@ pub unsafe extern "C" fn plugged_in_ios_viewport_set_video_size(
     unsafe { write_viewport_state(out, snap) };
 }
 
+/// Update explicit multi-monitor / HiDPI display geometry and encoded video dimensions.
+///
+/// # Safety
+/// `vp` must be null or a live `ViewportHandle`; `out` may be null or writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_set_display_geometry(
+    vp: *mut c_void,
+    display_id: u32,
+    generation: u32,
+    logical_w: u32,
+    logical_h: u32,
+    scale_milli: u32,
+    encoded_w: u32,
+    encoded_h: u32,
+    out: *mut PluggedInViewportState,
+) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    let snap = handle.set_display_geometry(ViewportDisplayGeometry {
+        display_id,
+        generation,
+        logical_w,
+        logical_h,
+        scale_milli,
+        encoded_w,
+        encoded_h,
+    });
+    // SAFETY: `out` checked for null inside `write_viewport_state`.
+    unsafe { write_viewport_state(out, snap) };
+}
+
+/// Reset per-session display geometry state (active geometry, generation fence, and saved
+/// per-display viewport slots) so a new or restarted host never inherits stale state.
+///
+/// # Safety
+/// `vp` must be null or a live `ViewportHandle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_viewport_reset_display_session(vp: *mut c_void) {
+    if vp.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*vp.cast::<ViewportHandle>() };
+    handle.reset_display_session();
+}
+
 /// Update Reduce Motion preference (`reduce_motion != 0` disables snap/toggle animations).
 ///
 /// # Safety
@@ -1989,6 +2188,14 @@ pub unsafe extern "C" fn plugged_in_ios_stop_viewer(handle: *mut c_void) {
         .ok()
         .and_then(|mut slot| slot.take());
     if let Some(old) = old_cursor {
+        old.gate.disable_and_drain();
+    }
+    let old_display_geometry = viewer
+        .display_geometry_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(old) = old_display_geometry {
         old.gate.disable_and_drain();
     }
 

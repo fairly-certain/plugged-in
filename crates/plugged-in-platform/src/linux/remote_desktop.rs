@@ -27,12 +27,16 @@ use reis::event::{DeviceCapability, EiEvent};
 
 use crate::keymap::{ModifierPolicy, hid_to_evdev};
 use crate::now_monotonic_us;
-use crate::traits::{InputInjector, PlatformError};
+use crate::text_commit::{LinuxKeyStep, plan_linux_text_steps};
+use crate::traits::{CapturedDisplayGeometry, InputInjector, PlatformError};
 
 const REMOTE_DESKTOP_TOKEN_FILE: &str = "remote_desktop_token.txt";
 /// Bounded wait for synchronous EIS submission + flush acknowledgement on discrete key/button/release
 /// events so OS-before-logical state never commits a release that failed to reach the compositor.
 const EIS_DISCRETE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(80);
+/// Bounded wait for synchronous EIS text-commit flush acknowledgement so backpressure cannot stall
+/// the control loop.
+const EIS_TEXT_COMMIT_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 /// Maximum total time spent waiting for seat + initial EIS devices + `DeviceResumed` during setup.
 const EIS_SETUP_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Short settle window after the last `DeviceAdded` / `DeviceResumed` once every advertised
@@ -300,10 +304,26 @@ pub fn has_persisted_remote_desktop_token() -> bool {
     crate::portal_token::has_token(REMOTE_DESKTOP_TOKEN_FILE)
 }
 
-/// Query GNOME Mutter's active logical display layout via `org.gnome.Mutter.DisplayConfig`.
-/// Returns `None` if `gdbus` fails or returns no active monitors (never fabricates a fallback).
-pub fn try_query_mutter_displays() -> Option<DisplayTopology> {
-    let mut cmd = Command::new("gdbus");
+/// Query the primary Mutter display's identity, logical dimensions, and scale factor.
+pub fn query_primary_display_geometry() -> Option<CapturedDisplayGeometry> {
+    query_captured_display_geometry(None)
+}
+
+/// Query the captured Mutter display's identity, logical dimensions, and scale factor.
+///
+/// - When exactly one logical monitor is active, returns it unconditionally.
+/// - When multiple logical monitors are active, matches `captured_size` against each monitor's
+///   (rotation-adjusted) physical OR logical dimensions and returns `Some(...)` only when there
+///   is a unique match; otherwise returns `None` so callers suppress `VGEO` rather than emitting
+///   the wrong monitor's identity.
+pub fn query_captured_display_geometry(
+    captured_size: Option<(u32, u32)>,
+) -> Option<CapturedDisplayGeometry> {
+    let monitors = query_mutter_state_monitors()?;
+    select_captured_mutter_monitor(&monitors, captured_size)
+}
+
+fn configure_dbus_session_bus(cmd: &mut Command) {
     if std::env::var("DBUS_SESSION_BUS_ADDRESS").is_err()
         && let Ok(uid) = std::env::var("UID").or_else(|_| {
             Command::new("id")
@@ -317,7 +337,106 @@ pub fn try_query_mutter_displays() -> Option<DisplayTopology> {
             cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={sock}"));
         }
     }
-    if let Ok(out) = cmd
+}
+
+/// Spawn a background watcher listening for GNOME Mutter `MonitorsChanged` D-Bus signals.
+///
+/// Calls `on_change` whenever `gdbus monitor` reports a `MonitorsChanged` signal. When `stop`
+/// becomes `true`, terminates and reaps the `gdbus` child process promptly without leaking zombies.
+pub fn spawn_mutter_display_change_watcher(
+    stop: Arc<AtomicBool>,
+    on_change: impl Fn() + Send + 'static,
+) -> Option<JoinHandle<()>> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::Mutex;
+
+    if stop.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let mut cmd = Command::new("gdbus");
+    configure_dbus_session_bus(&mut cmd);
+    let mut child = cmd
+        .args([
+            "monitor",
+            "--session",
+            "--dest",
+            "org.gnome.Mutter.DisplayConfig",
+            "--object-path",
+            "/org/gnome/Mutter/DisplayConfig",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let child = Arc::new(Mutex::new(Some(child)));
+    let child_for_stop = Arc::clone(&child);
+    let child_on_err = Arc::clone(&child);
+    let stop_for_watchdog = Arc::clone(&stop);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_for_watchdog = Arc::clone(&done);
+
+    let spawned = thread::Builder::new()
+        .name("plugged-in-mutter-watch".into())
+        .spawn(move || {
+            let watchdog = thread::Builder::new()
+                .name("plugged-in-mutter-stop".into())
+                .spawn(move || {
+                    while !stop_for_watchdog.load(Ordering::Acquire)
+                        && !done_for_watchdog.load(Ordering::Acquire)
+                    {
+                        thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    if let Ok(mut guard) = child_for_stop.lock()
+                        && let Some(ref mut proc) = *guard
+                    {
+                        let _ = proc.kill();
+                    }
+                })
+                .ok();
+
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            while !stop.load(Ordering::Acquire) {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if line.contains("MonitorsChanged") {
+                            on_change();
+                        }
+                    }
+                }
+            }
+
+            done.store(true, Ordering::Release);
+            if let Ok(mut guard) = child.lock()
+                && let Some(mut proc) = guard.take()
+            {
+                let _ = proc.kill();
+                let _ = proc.wait();
+            }
+            if let Some(wd) = watchdog {
+                let _ = wd.join();
+            }
+        });
+
+    if spawned.is_err()
+        && let Ok(mut guard) = child_on_err.lock()
+        && let Some(mut proc) = guard.take()
+    {
+        let _ = proc.kill();
+        let _ = proc.wait();
+    }
+    spawned.ok()
+}
+
+fn query_mutter_state_monitors() -> Option<Vec<ParsedMutterMonitor>> {
+    let mut cmd = Command::new("gdbus");
+    configure_dbus_session_bus(&mut cmd);
+    let out = cmd
         .args([
             "call",
             "--session",
@@ -329,20 +448,27 @@ pub fn try_query_mutter_displays() -> Option<DisplayTopology> {
             "org.gnome.Mutter.DisplayConfig.GetCurrentState",
         ])
         .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        // Extract active `(width, height)` from `'is-current': <true>` mode tuples if present.
-        if let Some(displays) = parse_mutter_logical_monitors(&text)
-            && !displays.is_empty()
-        {
-            return Some(DisplayTopology {
-                generation: 1,
-                displays,
-            });
-        }
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    None
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_mutter_state_monitors(&text)
+}
+
+/// Query GNOME Mutter's active logical display layout via `org.gnome.Mutter.DisplayConfig`.
+/// Returns `None` if `gdbus` fails or returns no active monitors (never fabricates a fallback).
+pub fn try_query_mutter_displays() -> Option<DisplayTopology> {
+    let monitors = query_mutter_state_monitors()?;
+    let displays = mutter_monitors_to_display_rects(&monitors);
+    if displays.is_empty() {
+        None
+    } else {
+        Some(DisplayTopology {
+            generation: 1,
+            displays,
+        })
+    }
 }
 
 /// Query GNOME Mutter's active logical display layout via `org.gnome.Mutter.DisplayConfig`.
@@ -372,33 +498,343 @@ pub fn query_mutter_displays() -> DisplayTopology {
     }
 }
 
-fn parse_mutter_logical_monitors(gdbus_out: &str) -> Option<Vec<DisplayRect>> {
-    // Look for `'is-current': <true>` mode entries: `('1920x1080@60.000', 1920, 1080, ...`
-    let mut rects = Vec::new();
-    for chunk in gdbus_out.split("'is-current': <true>") {
-        let Some(open) = chunk.rfind("('") else {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedMutterMonitor {
+    display_id: u32,
+    connector: String,
+    x: i32,
+    y: i32,
+    phys_w: u32,
+    phys_h: u32,
+    logical_w: u32,
+    logical_h: u32,
+    scale_milli: u32,
+    is_primary: bool,
+}
+
+fn fnv1a_32_nonzero(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+fn strip_gvariant_type_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    if !trimmed.starts_with('@') {
+        return trimmed;
+    }
+    // Skip `@<type>` token up to the first ASCII whitespace outside quotes/brackets.
+    if let Some(idx) = trimmed.find(char::is_whitespace) {
+        trimmed[idx..].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn strip_outer_delim(s: &str, open: u8, close: u8) -> Option<&str> {
+    let s = strip_gvariant_type_prefix(s);
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != open || bytes[bytes.len() - 1] != close {
+        return None;
+    }
+    Some(&s[1..s.len() - 1])
+}
+
+fn split_gvariant_elements(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: u8 = 0;
+    let mut escape = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if quote != 0 {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == quote {
+                quote = 0;
+            }
             continue;
-        };
-        let mode_part = &chunk[open + 2..];
-        let Some(at_or_q) = mode_part.find(['@', '\'']) else {
-            continue;
-        };
-        let dims = &mode_part[..at_or_q];
-        if let Some((ws, hs)) = dims.split_once('x')
-            && let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
-            && w >= 640
-            && h >= 480
-        {
-            rects.push(DisplayRect {
-                x: 0,
-                y: 0,
-                width: w,
-                height: h,
-                scale_milli: 1000,
-            });
+        }
+        match b {
+            b'\'' | b'"' => quote = b,
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
         }
     }
-    if rects.is_empty() { None } else { Some(rects) }
+
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn unquote_gvariant_str(s: &str) -> Option<String> {
+    let s = strip_gvariant_type_prefix(s);
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let q = bytes[0];
+    if (q != b'\'' && q != b'"') || bytes[bytes.len() - 1] != q {
+        return None;
+    }
+    let mut out = String::with_capacity(bytes.len() - 2);
+    let mut chars = s[1..s.len() - 1].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(esc) = chars.next() {
+                out.push(esc);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn parse_gvariant_scalar<T: std::str::FromStr>(s: &str) -> Option<T> {
+    let s = strip_gvariant_type_prefix(s);
+    s.split_whitespace().last()?.parse::<T>().ok()
+}
+
+fn split_gvariant_dict_entry(entry: &str) -> Option<(&str, &str)> {
+    let bytes = entry.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: u8 = 0;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if quote != 0 {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == quote {
+                quote = 0;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = b,
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => {
+                return Some((entry[..i].trim(), entry[i + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn gvariant_mode_is_current(props: &str) -> bool {
+    let Some(inner) = strip_outer_delim(props, b'{', b'}') else {
+        return false;
+    };
+    for entry in split_gvariant_elements(inner) {
+        let Some((k, v)) = split_gvariant_dict_entry(entry) else {
+            continue;
+        };
+        if unquote_gvariant_str(k).as_deref() == Some("is-current") {
+            let val = strip_outer_delim(v, b'<', b'>').unwrap_or(v);
+            if parse_gvariant_scalar::<bool>(val) == Some(true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_mutter_state_monitors(gdbus_out: &str) -> Option<Vec<ParsedMutterMonitor>> {
+    use std::collections::HashMap;
+
+    let top_inner = strip_outer_delim(gdbus_out, b'(', b')')?;
+    let top_elems = split_gvariant_elements(top_inner);
+    if top_elems.len() < 3 {
+        return None;
+    }
+
+    // Element 1: physical monitors -> connector -> (phys_w, phys_h) from `'is-current': <true>`.
+    let mut current_modes: HashMap<String, (u32, u32)> = HashMap::new();
+    let phys_inner = strip_outer_delim(top_elems[1], b'[', b']')?;
+    for phys_mon in split_gvariant_elements(phys_inner) {
+        let Some(mon_inner) = strip_outer_delim(phys_mon, b'(', b')') else {
+            continue;
+        };
+        let mon_elems = split_gvariant_elements(mon_inner);
+        if mon_elems.len() < 2 {
+            continue;
+        }
+        let Some(id_inner) = strip_outer_delim(mon_elems[0], b'(', b')') else {
+            continue;
+        };
+        let id_elems = split_gvariant_elements(id_inner);
+        let Some(connector) = id_elems.first().and_then(|s| unquote_gvariant_str(s)) else {
+            continue;
+        };
+        let Some(modes_inner) = strip_outer_delim(mon_elems[1], b'[', b']') else {
+            continue;
+        };
+        for mode in split_gvariant_elements(modes_inner) {
+            let Some(mode_inner) = strip_outer_delim(mode, b'(', b')') else {
+                continue;
+            };
+            let mode_elems = split_gvariant_elements(mode_inner);
+            if mode_elems.len() < 4 {
+                continue;
+            }
+            let Some(props) = mode_elems.last() else {
+                continue;
+            };
+            if !gvariant_mode_is_current(props) {
+                continue;
+            }
+            if let (Some(w), Some(h)) = (
+                parse_gvariant_scalar::<u32>(mode_elems[1]),
+                parse_gvariant_scalar::<u32>(mode_elems[2]),
+            ) && w > 0
+                && h > 0
+            {
+                current_modes.insert(connector, (w, h));
+                break;
+            }
+        }
+    }
+
+    // Element 2: logical monitors `(x, y, scale, transform, is_primary, [(conn, ...)], props)`.
+    let logical_inner = strip_outer_delim(top_elems[2], b'[', b']')?;
+    let mut monitors = Vec::new();
+    for log_mon in split_gvariant_elements(logical_inner) {
+        let Some(log_inner) = strip_outer_delim(log_mon, b'(', b')') else {
+            continue;
+        };
+        let log_elems = split_gvariant_elements(log_inner);
+        if log_elems.len() < 6 {
+            continue;
+        }
+        let Some(x) = parse_gvariant_scalar::<i32>(log_elems[0]) else {
+            continue;
+        };
+        let Some(y) = parse_gvariant_scalar::<i32>(log_elems[1]) else {
+            continue;
+        };
+        let Some(scale) = parse_gvariant_scalar::<f64>(log_elems[2]) else {
+            continue;
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            continue;
+        }
+        let Some(transform) = parse_gvariant_scalar::<u32>(log_elems[3]) else {
+            continue;
+        };
+        let is_primary = parse_gvariant_scalar::<bool>(log_elems[4]).unwrap_or(false);
+        let Some(conns_inner) = strip_outer_delim(log_elems[5], b'[', b']') else {
+            continue;
+        };
+        let conns = split_gvariant_elements(conns_inner);
+        let Some(first_conn_tuple) = conns.first().and_then(|s| strip_outer_delim(s, b'(', b')'))
+        else {
+            continue;
+        };
+        let Some(connector) = split_gvariant_elements(first_conn_tuple)
+            .first()
+            .and_then(|s| unquote_gvariant_str(s))
+        else {
+            continue;
+        };
+        let Some(&(raw_w, raw_h)) = current_modes.get(&connector) else {
+            continue;
+        };
+        let (phys_w, phys_h) = if transform % 2 == 1 {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
+        };
+        let scale_milli = (scale * 1000.0).round().clamp(500.0, 4000.0) as u32;
+        let logical_w = ((phys_w as f64) / scale).round().max(1.0) as u32;
+        let logical_h = ((phys_h as f64) / scale).round().max(1.0) as u32;
+        let display_id = fnv1a_32_nonzero(connector.as_bytes());
+        monitors.push(ParsedMutterMonitor {
+            display_id,
+            connector,
+            x,
+            y,
+            phys_w,
+            phys_h,
+            logical_w,
+            logical_h,
+            scale_milli,
+            is_primary,
+        });
+    }
+
+    if monitors.is_empty() {
+        None
+    } else {
+        Some(monitors)
+    }
+}
+
+fn mutter_monitors_to_display_rects(monitors: &[ParsedMutterMonitor]) -> Vec<DisplayRect> {
+    monitors
+        .iter()
+        .map(|m| DisplayRect {
+            x: m.x,
+            y: m.y,
+            width: m.logical_w,
+            height: m.logical_h,
+            scale_milli: m.scale_milli,
+        })
+        .collect()
+}
+
+fn select_captured_mutter_monitor(
+    monitors: &[ParsedMutterMonitor],
+    captured_size: Option<(u32, u32)>,
+) -> Option<CapturedDisplayGeometry> {
+    if monitors.len() == 1 {
+        let m = &monitors[0];
+        return Some(CapturedDisplayGeometry {
+            display_id: m.display_id,
+            logical_w: m.logical_w,
+            logical_h: m.logical_h,
+            scale_milli: m.scale_milli,
+        });
+    }
+    let (cw, ch) = captured_size?;
+    let mut matched: Option<&ParsedMutterMonitor> = None;
+    for m in monitors {
+        if (m.phys_w, m.phys_h) == (cw, ch) || (m.logical_w, m.logical_h) == (cw, ch) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(m);
+        }
+    }
+    matched.map(|m| CapturedDisplayGeometry {
+        display_id: m.display_id,
+        logical_w: m.logical_w,
+        logical_h: m.logical_h,
+        scale_milli: m.scale_milli,
+    })
+}
+
+#[cfg(test)]
+fn parse_mutter_logical_monitors(gdbus_out: &str) -> Option<Vec<DisplayRect>> {
+    let monitors = parse_mutter_state_monitors(gdbus_out)?;
+    Some(mutter_monitors_to_display_rects(&monitors))
 }
 
 /// Maximum number of queued commands drained in a single batch before flushing once and
@@ -512,6 +948,11 @@ enum EisCmd {
         event: InputEvent,
         ack: Option<SyncSender<Result<(), PlatformError>>>,
         cancel_state: Option<Arc<AtomicU8>>,
+    },
+    InjectTextSteps {
+        steps: Vec<LinuxKeyStep>,
+        ack: SyncSender<Result<(), PlatformError>>,
+        state: Arc<AtomicU8>,
     },
     WarpNorm(f64, f64),
     ResetAcc,
@@ -633,6 +1074,7 @@ pub struct LinuxRemoteDesktopInjector {
     tx: Option<EisCmdSender>,
     topology: DisplayTopology,
     handle: Option<JoinHandle<()>>,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl LinuxRemoteDesktopInjector {
@@ -668,6 +1110,7 @@ impl LinuxRemoteDesktopInjector {
             tx: Some(cmd_tx),
             topology,
             handle: Some(handle),
+            abandoned: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -789,6 +1232,71 @@ impl InputInjector for LinuxRemoteDesktopInjector {
     fn reset_mouse_accumulator(&mut self) {
         if let Some(ref mut tx) = self.tx {
             let _ = tx.try_send(EisCmd::ResetAcc);
+        }
+    }
+
+    fn supports_text_commit(&self) -> bool {
+        if self.abandoned.load(Ordering::Acquire) {
+            return false;
+        }
+        let tx_alive = self.tx.as_ref().is_some_and(|tx| {
+            !tx.producer.is_abandoned() && !tx.state.closed.load(Ordering::Acquire)
+        });
+        let worker_alive = self.handle.as_ref().is_some_and(|h| !h.is_finished());
+        tx_alive && worker_alive
+    }
+
+    fn inject_text(&mut self, text: &str) -> Result<bool, PlatformError> {
+        if self.abandoned.load(Ordering::Acquire) {
+            return Err(PlatformError::Unavailable(
+                "EIS injector abandoned after wedged text commit".into(),
+            ));
+        }
+        let steps = plan_linux_text_steps(text);
+        if steps.is_empty() {
+            return Ok(true);
+        }
+        let Some(ref mut tx) = self.tx else {
+            return Err(PlatformError::Unavailable(
+                "EIS injector already shut down".into(),
+            ));
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(), PlatformError>>(1);
+        let cancel_state = Arc::new(AtomicU8::new(EIS_CMD_QUEUED));
+        tx.try_send(EisCmd::InjectTextSteps {
+            steps,
+            ack: ack_tx,
+            state: Arc::clone(&cancel_state),
+        })?;
+        match ack_rx.recv_timeout(EIS_TEXT_COMMIT_ACK_TIMEOUT) {
+            Ok(res) => res.map(|()| true),
+            Err(mpsc::RecvTimeoutError::Timeout) => match try_cancel_discrete(&cancel_state) {
+                DiscreteCancelOutcome::CancelledBeforeClaim
+                | DiscreteCancelOutcome::AlreadyCancelled => Err(PlatformError::Unavailable(
+                    "EIS text commit ack timed out (cancelled before execution)".into(),
+                )),
+                DiscreteCancelOutcome::AlreadyClaimed => {
+                    match ack_rx.recv_timeout(EIS_TEXT_COMMIT_ACK_TIMEOUT) {
+                        Ok(res) => res.map(|()| true),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            Err(PlatformError::Unavailable(
+                                "EIS injector worker disconnected while draining claimed text commit"
+                                    .into(),
+                            ))
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            self.abandoned.store(true, Ordering::Release);
+                            Err(PlatformError::Unavailable(
+                                "EIS text commit ack timed out while worker was executing (injector marked abandoned)"
+                                    .into(),
+                            ))
+                        }
+                    }
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(PlatformError::Unavailable(
+                "EIS injector worker disconnected before text commit ack".into(),
+            )),
         }
     }
 
@@ -1143,6 +1651,73 @@ impl EisLoopHandler<EiEvent> for LiveEisHandler {
                 return EisLoopAction::Exit;
             }
             EisCmd::ResetAcc => self.mouse_acc.reset(),
+            EisCmd::InjectTextSteps { steps, ack, state } => {
+                if !try_claim_discrete(&state) {
+                    let _ = ack.send(Err(PlatformError::Unavailable(
+                        "EIS text commit cancelled before execution".into(),
+                    )));
+                    return EisLoopAction::Continue;
+                }
+                const FLUSH_EVERY_STEPS: usize = 32;
+                let mut fatal_err: Option<PlatformError> = None;
+                let res = match self.devices.slot_for(DeviceCapability::Keyboard) {
+                    Some(slot) if !slot.is_emulating() => Err(PlatformError::Unavailable(
+                        "EIS keyboard device is paused or not yet emulating".into(),
+                    )),
+                    Some(slot) => {
+                        if let Some(kbd) = slot.device.interface::<ei::Keyboard>() {
+                            let mut flush_res = Ok(());
+                            let mut emitted_since_flush = 0usize;
+                            for step in steps {
+                                let state = if step.pressed {
+                                    ei::keyboard::KeyState::Press
+                                } else {
+                                    ei::keyboard::KeyState::Released
+                                };
+                                kbd.key(step.evdev_code, state);
+                                slot.device
+                                    .device()
+                                    .frame(self.conn.serial(), now_monotonic_us());
+                                *needs_flush = true;
+                                emitted_since_flush += 1;
+                                if emitted_since_flush >= FLUSH_EVERY_STEPS {
+                                    flush_res = self.flush_conn("text commit");
+                                    if flush_res.is_ok() {
+                                        *needs_flush = false;
+                                        emitted_since_flush = 0;
+                                    } else {
+                                        if let Err(ref e) = flush_res {
+                                            fatal_err =
+                                                Some(PlatformError::Unavailable(e.to_string()));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            if flush_res.is_ok() && emitted_since_flush > 0 {
+                                flush_res = self.flush_conn("text commit");
+                                if flush_res.is_ok() {
+                                    *needs_flush = false;
+                                } else if let Err(ref e) = flush_res {
+                                    fatal_err = Some(PlatformError::Unavailable(e.to_string()));
+                                }
+                            }
+                            flush_res
+                        } else {
+                            Err(PlatformError::Unavailable(
+                                "EIS seat has no keyboard interface".into(),
+                            ))
+                        }
+                    }
+                    None => Err(PlatformError::Unavailable(
+                        "EIS seat has no keyboard interface".into(),
+                    )),
+                };
+                let _ = ack.send(res);
+                if let Some(err) = fatal_err {
+                    return EisLoopAction::Fatal(err);
+                }
+            }
             EisCmd::WarpNorm(nx, ny) => {
                 if let Some(slot) = self
                     .devices
@@ -1690,6 +2265,9 @@ mod tests {
                             }
                         }
                     },
+                    EisCmd::InjectTextSteps { ack, .. } => {
+                        let _ = ack.send(Ok(()));
+                    }
                     EisCmd::WarpNorm(_, _) | EisCmd::ResetAcc => {}
                 }
             }
@@ -1702,6 +2280,7 @@ mod tests {
                 displays: Vec::new(),
             },
             handle: Some(worker),
+            abandoned: Arc::new(AtomicBool::new(false)),
         };
         let mut key_state = ReceiverKeyState::new();
 
@@ -1766,6 +2345,7 @@ mod tests {
                 displays: Vec::new(),
             },
             handle: Some(worker),
+            abandoned: Arc::new(AtomicBool::new(false)),
         };
         let up = InputEvent::new(1, 100, InputKind::KeyUp, u16::from(KEY_A), 0, 0);
         assert!(
@@ -1804,6 +2384,7 @@ mod tests {
                 displays: Vec::new(),
             },
             handle: Some(worker),
+            abandoned: Arc::new(AtomicBool::new(false)),
         };
         let down = InputEvent::new(1, 100, InputKind::KeyDown, u16::from(KEY_A), 1, 0);
         // Queue holds `down` while worker is paused -> times out after 80 ms and sets cancelled.
@@ -2038,6 +2619,12 @@ mod tests {
                     } else {
                         *needs_flush = true;
                     }
+                    EisLoopAction::Continue
+                }
+                EisCmd::InjectTextSteps { ack, .. } => {
+                    *needs_flush = false;
+                    self.flush_count.fetch_add(1, Ordering::Relaxed);
+                    let _ = ack.send(Ok(()));
                     EisLoopAction::Continue
                 }
                 EisCmd::WarpNorm(_, _) | EisCmd::ResetAcc => {
@@ -2392,6 +2979,9 @@ mod tests {
                             let _ = reply.send(res);
                         }
                     }
+                    EisCmd::InjectTextSteps { ack, .. } => {
+                        let _ = ack.send(Ok(()));
+                    }
                     EisCmd::WarpNorm(_, _) | EisCmd::ResetAcc => {}
                 }
             }
@@ -2404,6 +2994,7 @@ mod tests {
                 displays: Vec::new(),
             },
             handle: Some(worker),
+            abandoned: Arc::new(AtomicBool::new(false)),
         };
         let mut key_state = ReceiverKeyState::new();
 
@@ -2543,6 +3134,9 @@ mod tests {
                         _ => "Other",
                     };
                     (label, event.seq, event.val_a, event.val_b)
+                }
+                EisCmd::InjectTextSteps { steps, .. } => {
+                    ("InjectTextSteps", 0, steps.len() as i32, 0)
                 }
                 EisCmd::WarpNorm(x, y) => {
                     ("WarpNorm", 0, (*x * 1000.0) as i32, (*y * 1000.0) as i32)
@@ -2882,6 +3476,243 @@ mod tests {
                 ("MouseButton", 9, 0, 0),
                 ("MouseAbs", 11, 60, 60),
             ]
+        );
+    }
+
+    #[test]
+    fn eis_inject_text_uses_single_command_slot_and_propagates_ack_and_failure() {
+        let (cmd_tx, mut cmd_rx) = eis_cmd_channel(1);
+        let received_batches = Arc::new(std::sync::Mutex::new(Vec::<Vec<LinuxKeyStep>>::new()));
+        let received_clone = Arc::clone(&received_batches);
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let fail_clone = Arc::clone(&fail_next);
+
+        let worker = thread::spawn(move || {
+            while let Some(cmd) = cmd_rx.blocking_recv() {
+                match cmd {
+                    EisCmd::Shutdown => break,
+                    EisCmd::InjectTextSteps { steps, ack, state } => {
+                        if !try_claim_discrete(&state) {
+                            let _ = ack.send(Err(PlatformError::Unavailable(
+                                "EIS text commit cancelled before execution".into(),
+                            )));
+                            continue;
+                        }
+                        received_clone.lock().unwrap().push(steps);
+                        let res = if fail_clone.swap(false, Ordering::AcqRel) {
+                            Err(PlatformError::Unavailable(
+                                "simulated EIS text commit failure".into(),
+                            ))
+                        } else {
+                            Ok(())
+                        };
+                        let _ = ack.send(res);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut injector = LinuxRemoteDesktopInjector {
+            tx: Some(cmd_tx),
+            topology: DisplayTopology {
+                generation: 1,
+                displays: Vec::new(),
+            },
+            handle: Some(worker),
+            abandoned: Arc::new(AtomicBool::new(false)),
+        };
+
+        assert!(injector.supports_text_commit());
+        // Empty / control-only text commits cleanly without queuing anything.
+        assert!(injector.inject_text("\0").unwrap());
+        assert!(received_batches.lock().unwrap().is_empty());
+
+        // Multi-codepoint Unicode text travels in a single queue slot (capacity = 1).
+        assert!(injector.inject_text("Micheál").unwrap());
+        assert_eq!(received_batches.lock().unwrap().len(), 1);
+        assert_eq!(
+            received_batches.lock().unwrap()[0],
+            plan_linux_text_steps("Micheál")
+        );
+
+        // Flush failure propagates as Err.
+        fail_next.store(true, Ordering::Release);
+        let err = injector
+            .inject_text("ok")
+            .expect_err("EIS text commit failure must propagate");
+        assert!(
+            err.to_string()
+                .contains("simulated EIS text commit failure")
+        );
+
+        // Closing the worker reports supports_text_commit() == false.
+        if let Some(mut tx) = injector.tx.take() {
+            tx.close_with_shutdown();
+        }
+        if let Some(h) = injector.handle.take() {
+            h.join().unwrap();
+        }
+        assert!(!injector.supports_text_commit());
+    }
+
+    #[test]
+    fn eis_inject_text_timeout_cancels_before_execution_with_zero_steps() {
+        let (cmd_tx, mut cmd_rx) = eis_cmd_channel(2);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let executed_keys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executed_clone = Arc::clone(&executed_keys);
+        let saw_cancelled = Arc::new(AtomicBool::new(false));
+        let saw_cancelled_clone = Arc::clone(&saw_cancelled);
+
+        let worker = thread::spawn(move || {
+            // Stall longer than EIS_TEXT_COMMIT_ACK_TIMEOUT while command remains queued.
+            let _ = release_rx.recv();
+            while let Some(cmd) = cmd_rx.blocking_recv() {
+                match cmd {
+                    EisCmd::Shutdown => break,
+                    EisCmd::InjectTextSteps { steps, ack, state } => {
+                        if !try_claim_discrete(&state) {
+                            saw_cancelled_clone.store(true, Ordering::Release);
+                            let _ = ack.send(Err(PlatformError::Unavailable(
+                                "cancelled before execution".into(),
+                            )));
+                            continue;
+                        }
+                        executed_clone.fetch_add(steps.len(), Ordering::AcqRel);
+                        let _ = ack.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut injector = LinuxRemoteDesktopInjector {
+            tx: Some(cmd_tx),
+            topology: DisplayTopology {
+                generation: 1,
+                displays: Vec::new(),
+            },
+            handle: Some(worker),
+            abandoned: Arc::new(AtomicBool::new(false)),
+        };
+
+        let err = injector
+            .inject_text("never type this")
+            .expect_err("stalled EIS text commit must time out");
+        assert!(err.to_string().contains("cancelled before execution"));
+        assert!(injector.supports_text_commit());
+
+        let _ = release_tx.send(());
+        drop(injector);
+        assert!(saw_cancelled.load(Ordering::Acquire));
+        assert_eq!(executed_keys.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn mutter_parser_single_monitor_1080p() {
+        let sample = "(uint32 1, [(('HDMI-1', 'DEL', 'DELL U2415', '123'), [('1920x1080@60.000', 1920, 1080, 60.0, 1.0, [1.0, 2.0], {'is-current': <true>, 'is-preferred': <true>}), ('1280x720@60.000', 1280, 720, 60.0, 1.0, [1.0], @a{sv} {})], {'is-builtin': <false>})], [(0, 0, 1.0, uint32 0, true, [('HDMI-1', 'DEL', 'DELL U2415', '123')], @a{sv} {})], {'layout-mode': <uint32 1>})";
+        let monitors = parse_mutter_state_monitors(sample).expect("single monitor parses");
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].connector, "HDMI-1");
+        assert_eq!(monitors[0].logical_w, 1920);
+        assert_eq!(monitors[0].logical_h, 1080);
+        assert_eq!(monitors[0].scale_milli, 1000);
+        assert!(monitors[0].is_primary);
+        assert_ne!(monitors[0].display_id, 0);
+
+        let rects = parse_mutter_logical_monitors(sample).expect("rects");
+        assert_eq!(
+            rects,
+            vec![DisplayRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+            }]
+        );
+
+        let geom = select_captured_mutter_monitor(&monitors, None).expect("single geometry");
+        assert_eq!(
+            geom,
+            CapturedDisplayGeometry {
+                display_id: fnv1a_32_nonzero(b"HDMI-1"),
+                logical_w: 1920,
+                logical_h: 1080,
+                scale_milli: 1000,
+            }
+        );
+    }
+
+    #[test]
+    fn mutter_parser_dual_hidpi_and_rotated_matches_by_captured_size() {
+        let sample = "(uint32 3, [(('DP-1', 'LG', 'LG HDR 4K', 'A1'), [('3840x2160@60.000', 3840, 2160, 60.0, 2.0, [1.0, 2.0], {'is-current': <true>})], {}), (('HDMI-1', 'DEL', 'DELL P2419H', 'B2'), [('1920x1080@60.000', 1920, 1080, 60.0, 1.0, [1.0], {'is-current': <true>})], {})], [(0, 0, 2.0, uint32 0, true, [('DP-1', 'LG', 'LG HDR 4K', 'A1')], @a{sv} {}), (1920, 0, 1.0, uint32 1, false, [('HDMI-1', 'DEL', 'DELL P2419H', 'B2')], @a{sv} {})], @a{sv} {})";
+        let monitors = parse_mutter_state_monitors(sample).expect("dual monitors parse");
+        assert_eq!(monitors.len(), 2);
+
+        let rects = mutter_monitors_to_display_rects(&monitors);
+        assert_eq!(
+            rects,
+            vec![
+                DisplayRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 2000,
+                },
+                DisplayRect {
+                    x: 1920,
+                    y: 0,
+                    width: 1080,
+                    height: 1920,
+                    scale_milli: 1000,
+                },
+            ]
+        );
+
+        // Match DP-1 by physical size (3840x2160).
+        let dp1 = select_captured_mutter_monitor(&monitors, Some((3840, 2160))).expect("dp1 match");
+        assert_eq!(
+            dp1,
+            CapturedDisplayGeometry {
+                display_id: fnv1a_32_nonzero(b"DP-1"),
+                logical_w: 1920,
+                logical_h: 1080,
+                scale_milli: 2000,
+            }
+        );
+
+        // Match rotated HDMI-1 by rotated logical/physical size (1080x1920).
+        let hdmi1 =
+            select_captured_mutter_monitor(&monitors, Some((1080, 1920))).expect("hdmi1 match");
+        assert_eq!(
+            hdmi1,
+            CapturedDisplayGeometry {
+                display_id: fnv1a_32_nonzero(b"HDMI-1"),
+                logical_w: 1080,
+                logical_h: 1920,
+                scale_milli: 1000,
+            }
+        );
+
+        // Missing or unmatched captured size suppresses VGEO.
+        assert_eq!(select_captured_mutter_monitor(&monitors, None), None);
+        assert_eq!(
+            select_captured_mutter_monitor(&monitors, Some((2560, 1440))),
+            None
+        );
+    }
+
+    #[test]
+    fn mutter_parser_identical_dual_monitors_returns_none_when_ambiguous() {
+        let sample = "(uint32 2, [(('DP-1', 'DEL', 'U2415', '1'), [('1920x1080@60.000', 1920, 1080, 60.0, 1.0, [1.0], {'is-current': <true>})], {}), (('DP-2', 'DEL', 'U2415', '2'), [('1920x1080@60.000', 1920, 1080, 60.0, 1.0, [1.0], {'is-current': <true>})], {})], [(0, 0, 1.0, uint32 0, true, [('DP-1', 'DEL', 'U2415', '1')], @a{sv} {}), (1920, 0, 1.0, uint32 0, false, [('DP-2', 'DEL', 'U2415', '2')], @a{sv} {})], @a{sv} {})";
+        let monitors = parse_mutter_state_monitors(sample).expect("identical dual monitors parse");
+        assert_eq!(monitors.len(), 2);
+        assert_eq!(
+            select_captured_mutter_monitor(&monitors, Some((1920, 1080))),
+            None
         );
     }
 }

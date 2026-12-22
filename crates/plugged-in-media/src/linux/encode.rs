@@ -467,6 +467,7 @@ struct PipeWireIngressState {
     api: Option<&'static GstApi>,
     raw: Option<RawQueue>,
     capture_seq: AtomicU64,
+    negotiated_source_size: AtomicU64,
     last_mem0: AtomicUsize,
     pre_encode_gate: PreEncodeAdmissionGate,
     hold_after_first: AtomicBool,
@@ -490,6 +491,7 @@ impl PipeWireIngressState {
             api: None,
             raw: None,
             capture_seq: AtomicU64::new(0),
+            negotiated_source_size: AtomicU64::new(0),
             last_mem0: AtomicUsize::new(0),
             pre_encode_gate: PreEncodeAdmissionGate::new(),
             hold_after_first: AtomicBool::new(hold_after_first),
@@ -726,7 +728,7 @@ impl PipeWireIngressState {
 }
 
 unsafe extern "C" fn pipewire_ingress_probe(
-    _pad: *mut c_void,
+    pad: *mut c_void,
     info: *mut GstPadProbeInfo,
     user_data: *mut c_void,
 ) -> c_int {
@@ -737,6 +739,18 @@ unsafe extern "C" fn pipewire_ingress_probe(
     // SAFETY: `user_data` is an `Arc::into_raw` pointer to `PipeWireIngressState` kept alive
     // until GStreamer invokes `pipewire_ingress_destroy`.
     let state = unsafe { &*(user_data as *const PipeWireIngressState) };
+
+    if let Some(api) = state.api {
+        // SAFETY: `pad` is the live `GstPad` invoking this probe callback.
+        if let Some((w, h)) = unsafe { api.pad_current_video_size(pad) } {
+            let packed = (u64::from(w) << 32) | u64::from(h);
+            if state.negotiated_source_size.load(Ordering::Relaxed) != packed {
+                state
+                    .negotiated_source_size
+                    .store(packed, Ordering::Release);
+            }
+        }
+    }
 
     if info.is_null() {
         return GST_PAD_PROBE_DROP;
@@ -1702,6 +1716,18 @@ impl LinuxVaapiHevcEncoder {
     /// `vapostproc` + `vah265enc`.
     pub fn capture_seq_count(&self) -> u64 {
         self.pw_ingress.capture_seq.load(Ordering::Relaxed)
+    }
+
+    /// Live negotiated PipeWire capture dimensions `(width, height)` reported by the source pad
+    /// caps, or `None` when no live PipeWire caps have been observed yet (including `AppSrcNv12`).
+    pub fn negotiated_source_size(&self) -> Option<(u32, u32)> {
+        let packed = self
+            .pw_ingress
+            .negotiated_source_size
+            .load(Ordering::Acquire);
+        let w = (packed >> 32) as u32;
+        let h = (packed & u32::MAX as u64) as u32;
+        if w > 0 && h > 0 { Some((w, h)) } else { None }
     }
 
     /// Dynamically set the live PipeWire pre-encode minimum frame interval in nanoseconds

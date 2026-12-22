@@ -204,6 +204,14 @@ pub(crate) const MAGIC_VACK: [u8; 4] = *b"VACK";
 /// clamped `(width, height, fps)` from host to viewer so viewer `VACK` feedback stays fenced to
 /// the exact current stream generation.
 pub(crate) const MAGIC_VCFG: [u8; 4] = *b"VCFG";
+/// Explicit display/monitor geometry datagram (`VO`, host -> viewer).
+pub(crate) const MAGIC_VGEO: [u8; 4] = *b"VGEO";
+/// Reliable UTF-8 text-commit chunk datagram (`VO`, viewer -> host).
+pub(crate) const MAGIC_PITX: [u8; 4] = *b"PITX";
+/// Acknowledgement for a `PITX` text-commit chunk (`VO`, host -> viewer).
+pub(crate) const MAGIC_PTXA: [u8; 4] = *b"PTXA";
+/// Host input capability advertisement datagram (`VO`, host -> viewer).
+pub(crate) const MAGIC_PTXC: [u8; 4] = *b"PTXC";
 /// 4-byte capability datagram sent by modern viewers on `ctrl_session` right after connect to
 /// opt into `FLAG_HAS_EXT_META` (32-byte extended frame metadata). Legacy viewers never send
 /// `EXTM` and continue receiving legacy frames without breakage.
@@ -378,6 +386,46 @@ pub(crate) fn encode_vcfg_datagram(
     Some(Bytes::from(out))
 }
 
+pub(crate) fn encode_vgeo_datagram(
+    geom: &plugged_in_protocol::DisplayGeometryData,
+) -> Option<Bytes> {
+    if !geom.is_valid() && !geom.is_clear() {
+        return None;
+    }
+    let payload = ControlMessage::DisplayGeometry(*geom).to_bytes().ok()?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&MAGIC_VGEO);
+    out.extend_from_slice(&payload);
+    Some(Bytes::from(out))
+}
+
+pub(crate) fn encode_pitx_datagram(data: &plugged_in_protocol::TextCommitData) -> Option<Bytes> {
+    let payload = ControlMessage::TextCommit(data.clone()).to_bytes().ok()?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&MAGIC_PITX);
+    out.extend_from_slice(&payload);
+    Some(Bytes::from(out))
+}
+
+pub(crate) fn encode_ptxa_datagram(ack: &plugged_in_protocol::TextCommitAckData) -> Option<Bytes> {
+    let payload = ControlMessage::TextCommitAck(*ack).to_bytes().ok()?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&MAGIC_PTXA);
+    out.extend_from_slice(&payload);
+    Some(Bytes::from(out))
+}
+
+pub(crate) fn encode_ptxc_datagram(supports_utf8_text: bool) -> Option<Bytes> {
+    let msg = ControlMessage::InputCapabilities(plugged_in_protocol::InputCapabilitiesData {
+        supports_utf8_text,
+    });
+    let payload = msg.to_bytes().ok()?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&MAGIC_PTXC);
+    out.extend_from_slice(&payload);
+    Some(Bytes::from(out))
+}
+
 pub(crate) fn ephemeral_bind_for(remote: SocketAddr) -> SocketAddr {
     if remote.is_ipv6() {
         SocketAddr::from(([0u16; 8], 0))
@@ -523,6 +571,10 @@ pub enum PinnedControlDatagramOutcome {
     KeyStateSnapshot { accepted: bool, released: u32 },
     /// `PIIN` input event handled (`injected` is `true` iff OS injection committed).
     InputEvent { accepted: bool, injected: bool },
+    /// `PITX` reliable UTF-8 text-commit chunk handled (`PTXA` echoed on the control session).
+    TextCommit { seq: u64, accepted: bool },
+    /// `PTXF` text-commit fence advanced the host deduper through `fence_seq`.
+    TextFence(u64),
 }
 
 /// Production `VO` control/input datagram processor shared directly between
@@ -537,6 +589,7 @@ pub struct PinnedHostInputProcessor {
     allow_input: bool,
     input_guard: Option<InputInjectorGuard>,
     input_deduper: DualLegInputDeduper,
+    text_deduper: plugged_in_protocol::TextCommitDeduper,
     order: plugged_in_protocol::TransitionOrder,
     last_pointer_kind: Option<plugged_in_protocol::InputKind>,
     saw_piks: bool,
@@ -574,6 +627,7 @@ impl PinnedHostInputProcessor {
             allow_input,
             input_guard,
             input_deduper: DualLegInputDeduper::new(),
+            text_deduper: plugged_in_protocol::TextCommitDeduper::new(),
             order: plugged_in_protocol::TransitionOrder::default(),
             last_pointer_kind: None,
             saw_piks: false,
@@ -604,6 +658,7 @@ impl PinnedHostInputProcessor {
             allow_input,
             input_guard: if allow_input { input_guard } else { None },
             input_deduper: DualLegInputDeduper::new(),
+            text_deduper: plugged_in_protocol::TextCommitDeduper::new(),
             order: plugged_in_protocol::TransitionOrder::default(),
             last_pointer_kind: None,
             saw_piks: false,
@@ -636,6 +691,16 @@ impl PinnedHostInputProcessor {
     #[must_use]
     pub const fn saw_piks(&self) -> bool {
         self.saw_piks
+    }
+
+    /// Whether this host session accepts and can inject reliable UTF-8 text commits (`PITX`).
+    #[must_use]
+    pub fn supports_text_commit(&self) -> bool {
+        self.allow_input
+            && self
+                .input_guard
+                .as_ref()
+                .is_some_and(|g| g.injector.supports_text_commit())
     }
 
     /// Shared host statistics updated by this processor.
@@ -761,6 +826,79 @@ impl PinnedHostInputProcessor {
             let _ = ctrl_session.send_raw_datagram(encode_quality_preset_ack_datagram(seq, preset));
             return PinnedControlDatagramOutcome::QualityPreset(preset);
         }
+        if dgram.len() > 4
+            && dgram[0..4] == MAGIC_PITX
+            && let Ok(ControlMessage::TextCommit(data)) = ControlMessage::from_bytes(&dgram[4..])
+        {
+            let send_ack = |accepted: bool| {
+                if let Some(pkt) = encode_ptxa_datagram(&plugged_in_protocol::TextCommitAckData {
+                    seq: data.seq,
+                    accepted,
+                }) {
+                    let _ = ctrl_session.send_raw_datagram(pkt);
+                }
+            };
+            if !self.allow_input {
+                send_ack(false);
+                return PinnedControlDatagramOutcome::TextCommit {
+                    seq: data.seq,
+                    accepted: false,
+                };
+            }
+            self.note_control_rx();
+            if !data.is_valid() || self.input_guard.is_none() {
+                send_ack(false);
+                return PinnedControlDatagramOutcome::TextCommit {
+                    seq: data.seq,
+                    accepted: false,
+                };
+            }
+            let accepted = match self.text_deduper.check(data.seq) {
+                plugged_in_protocol::TextCommitDecision::Rejected => false,
+                plugged_in_protocol::TextCommitDecision::Duplicate { accepted } => accepted,
+                plugged_in_protocol::TextCommitDecision::Accept => {
+                    let Some(ref mut guard) = self.input_guard else {
+                        send_ack(false);
+                        return PinnedControlDatagramOutcome::TextCommit {
+                            seq: data.seq,
+                            accepted: false,
+                        };
+                    };
+                    if guard.key_state.pressed_keys().count() > 0 {
+                        let _ = guard.injector.release_all(&mut guard.key_state);
+                    }
+                    let accepted = if guard.key_state.pressed_keys().count() > 0 {
+                        false
+                    } else {
+                        matches!(guard.injector.inject_text(&data.text), Ok(true))
+                    };
+                    self.text_deduper.record_outcome(data.seq, accepted);
+                    if accepted {
+                        self.stats.injected_events.fetch_add(1, Ordering::Release);
+                    }
+                    accepted
+                }
+            };
+            send_ack(accepted);
+            return PinnedControlDatagramOutcome::TextCommit {
+                seq: data.seq,
+                accepted,
+            };
+        }
+        if dgram.len() == crate::pinned::PTXF_DATAGRAM_LEN
+            && dgram[0..4] == crate::pinned::MAGIC_PTXF
+        {
+            // Hard refusal: `PTXF` fences on a `ViewOnly` session are never counted or applied.
+            if !self.allow_input {
+                return PinnedControlDatagramOutcome::Ignored;
+            }
+            let Some(fence_seq) = crate::pinned::decode_ptxf_datagram(dgram) else {
+                return PinnedControlDatagramOutcome::Ignored;
+            };
+            self.note_control_rx();
+            self.text_deduper.advance_fence(fence_seq);
+            return PinnedControlDatagramOutcome::TextFence(fence_seq);
+        }
         if dgram.len() == KEY_STATE_SNAPSHOT_DATAGRAM_LEN && dgram[0..4] == MAGIC_PIKS {
             // Hard refusal: `PIKS` snapshots on a `ViewOnly` session are never decoded,
             // counted as viewer activity, or applied.
@@ -828,6 +966,21 @@ impl PinnedHostInputProcessor {
                 released: res.released,
             };
         }
+        if dgram.len() == crate::pinned::PINNED_FENCED_INPUT_WIRE_LEN
+            && dgram[0..4] == crate::pinned::MAGIC_PIFN
+        {
+            // Hard refusal: `PIFN` frames on a `ViewOnly` session are never decoded,
+            // counted as viewer activity, fenced, or injected.
+            if !self.allow_input {
+                return PinnedControlDatagramOutcome::Ignored;
+            }
+            let Some((fence_seq, ev)) = crate::pinned::decode_pifn_datagram(dgram) else {
+                return PinnedControlDatagramOutcome::Ignored;
+            };
+            // Atomically advance the text-commit fence BEFORE injecting the disruptive event.
+            self.text_deduper.advance_fence(fence_seq);
+            return self.handle_input_event(ev, rx_us);
+        }
         if dgram.len() == crate::pinned::PINNED_INPUT_WIRE_LEN
             && dgram[0..4] == crate::pinned::MAGIC_PIIN
         {
@@ -839,177 +992,188 @@ impl PinnedHostInputProcessor {
             let Some(ev) = InputEvent::decode(&dgram[4..]) else {
                 return PinnedControlDatagramOutcome::Ignored;
             };
-            self.note_control_rx();
-            let Some(ref mut guard) = self.input_guard else {
-                return PinnedControlDatagramOutcome::InputEvent {
-                    accepted: false,
-                    injected: false,
-                };
+            return self.handle_input_event(ev, rx_us);
+        }
+        PinnedControlDatagramOutcome::Ignored
+    }
+
+    fn handle_input_event(
+        &mut self,
+        ev: plugged_in_protocol::InputEvent,
+        rx_us: u64,
+    ) -> PinnedControlDatagramOutcome {
+        use plugged_in_protocol::InputKind;
+        use std::sync::atomic::Ordering;
+
+        self.note_control_rx();
+        let Some(ref mut guard) = self.input_guard else {
+            return PinnedControlDatagramOutcome::InputEvent {
+                accepted: false,
+                injected: false,
             };
-            // Wrapping-safe snapshot fence supplementing `TransitionOrder`: drop any delayed press
-            // with `seq <= last_accepted_snapshot.seq` for a key/button absent from that snapshot.
-            if ev.seq != 0
-                && let Some(snap) = self.last_accepted_snapshot
-                && !pinned_seq_is_strictly_newer(ev.seq, snap.seq)
-            {
-                let fenced = match ev.kind {
-                    InputKind::KeyDown => {
-                        u8::try_from(ev.code).is_ok_and(|k| !snap.held_keys.contains(k))
-                    }
-                    InputKind::MouseButton if ev.val_a != 0 => {
-                        ev.code < 16 && (snap.held_buttons & (1u16 << ev.code)) == 0
-                    }
-                    _ => false,
-                };
-                if fenced {
-                    return PinnedControlDatagramOutcome::InputEvent {
-                        accepted: false,
-                        injected: false,
-                    };
-                }
-            }
-            // `ReleaseAll` bypasses `DualLegInputDeduper` so emergency/cutover release bursts are
-            // never suppressed by a previously seen sequence number, while advancing
-            // `TransitionOrder::released_through` to fence older delayed presses.
-            if ev.kind == InputKind::ReleaseAll {
-                let _ = self.order.accept(&ev);
-                if ev.seq > 0 {
-                    guard.key_state.note_input_seq(ev.seq);
-                }
-                let ok = guard.injector.release_all(&mut guard.key_state).is_ok();
-                if ok {
-                    guard.key_state.on_keepalive(rx_us);
-                }
-                if let Some(ref tele) = self.telemetry {
-                    let inject_us = plugged_in_media::now_monotonic_us();
-                    // Never clobber `last_injected_input_seq` with `ReleaseAll`.
-                    record_pinned_host_input_trace(
-                        tele,
-                        self.flight_prod.as_mut(),
-                        &ev,
-                        0,
-                        rx_us,
-                        inject_us,
-                    );
-                }
-                return PinnedControlDatagramOutcome::InputEvent {
-                    accepted: true,
-                    injected: ok,
-                };
-            }
-            if ev.seq != 0 && !self.input_deduper.accept(ev.seq) {
-                self.stats
-                    .input_duplicates_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-                return PinnedControlDatagramOutcome::InputEvent {
-                    accepted: false,
-                    injected: false,
-                };
-            }
-            if !self.order.accept(&ev) {
-                return PinnedControlDatagramOutcome::InputEvent {
-                    accepted: false,
-                    injected: false,
-                };
-            }
-            let injector = guard.injector.as_mut();
-            let injected = match ev.kind {
+        };
+        // Wrapping-safe snapshot fence supplementing `TransitionOrder`: drop any delayed press
+        // with `seq <= last_accepted_snapshot.seq` for a key/button absent from that snapshot.
+        if ev.seq != 0
+            && let Some(snap) = self.last_accepted_snapshot
+            && !pinned_seq_is_strictly_newer(ev.seq, snap.seq)
+        {
+            let fenced = match ev.kind {
                 InputKind::KeyDown => {
-                    if let Ok(hid) = u8::try_from(ev.code) {
-                        guard.key_state.note_input_seq(ev.seq);
-                        matches!(
-                            guard
-                                .key_state
-                                .try_key_down(hid, rx_us, |_| injector.inject(&ev)),
-                            Ok(Some(_))
-                        )
-                    } else {
-                        false
-                    }
+                    u8::try_from(ev.code).is_ok_and(|k| !snap.held_keys.contains(k))
                 }
-                InputKind::KeyUp => {
-                    if let Ok(hid) = u8::try_from(ev.code) {
-                        guard.key_state.note_input_seq(ev.seq);
-                        matches!(
-                            guard
-                                .key_state
-                                .try_key_up(hid, rx_us, |_| injector.inject(&ev)),
-                            Ok(Some(_))
-                        )
-                    } else {
-                        false
-                    }
+                InputKind::MouseButton if ev.val_a != 0 => {
+                    ev.code < 16 && (snap.held_buttons & (1u16 << ev.code)) == 0
                 }
-                InputKind::MouseButton => {
-                    if ev.code < 16 {
-                        guard.key_state.note_input_seq(ev.seq);
-                        matches!(
-                            guard
-                                .key_state
-                                .try_button(ev.code as u8, ev.val_a != 0, rx_us, |_| injector
-                                    .inject(&ev),),
-                            Ok(Some(_))
-                        )
-                    } else {
-                        false
-                    }
-                }
-                InputKind::MouseAccum
-                | InputKind::MouseAbs
-                | InputKind::ScrollContinuous
-                | InputKind::ScrollDiscrete => {
-                    if matches!(ev.kind, InputKind::MouseAbs | InputKind::MouseAccum) {
-                        if self.last_pointer_kind.is_some_and(|prev| prev != ev.kind) {
-                            injector.reset_mouse_accumulator();
-                        }
-                        self.last_pointer_kind = Some(ev.kind);
-                    }
-                    if injector.inject(&ev).is_ok() {
-                        // Once `PIKS` has been observed on this session, only discrete events and
-                        // accepted `PIKS` heartbeats refresh the held-input deadman. Legacy
-                        // viewers without `PIKS` still refresh on successful drag motion.
-                        if !self.saw_piks {
-                            guard.key_state.on_keepalive(rx_us);
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => injector.inject(&ev).is_ok(),
+                _ => false,
             };
-            if injected {
+            if fenced {
+                return PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                };
+            }
+        }
+        // `ReleaseAll` bypasses `DualLegInputDeduper` so emergency/cutover release bursts are
+        // never suppressed by a previously seen sequence number, while advancing
+        // `TransitionOrder::released_through` to fence older delayed presses.
+        if ev.kind == InputKind::ReleaseAll {
+            let _ = self.order.accept(&ev);
+            if ev.seq > 0 {
+                guard.key_state.note_input_seq(ev.seq);
+            }
+            let ok = guard.injector.release_all(&mut guard.key_state).is_ok();
+            if ok {
+                guard.key_state.on_keepalive(rx_us);
+            }
+            if let Some(ref tele) = self.telemetry {
                 let inject_us = plugged_in_media::now_monotonic_us();
-                self.stats.injected_events.fetch_add(1, Ordering::Release);
-                if ev.seq > 0 {
-                    if let Some(ref last_seq) = self.last_injected_input_seq {
-                        last_seq.fetch_max(ev.seq, Ordering::Release);
-                    }
-                    if let Some(ref wake) = self.input_wake
-                        && let Ok(mut woken_seq) = wake.0.lock()
-                        && ev.seq > *woken_seq
-                    {
-                        *woken_seq = ev.seq;
-                        wake.1.notify_one();
-                    }
-                }
-                if let Some(ref tele) = self.telemetry {
-                    record_pinned_host_input_trace(
-                        tele,
-                        self.flight_prod.as_mut(),
-                        &ev,
-                        ev.code,
-                        rx_us,
-                        inject_us,
-                    );
-                }
+                // Never clobber `last_injected_input_seq` with `ReleaseAll`.
+                record_pinned_host_input_trace(
+                    tele,
+                    self.flight_prod.as_mut(),
+                    &ev,
+                    0,
+                    rx_us,
+                    inject_us,
+                );
             }
             return PinnedControlDatagramOutcome::InputEvent {
                 accepted: true,
-                injected,
+                injected: ok,
             };
         }
-        PinnedControlDatagramOutcome::Ignored
+        if ev.seq != 0 && !self.input_deduper.accept(ev.seq) {
+            self.stats
+                .input_duplicates_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return PinnedControlDatagramOutcome::InputEvent {
+                accepted: false,
+                injected: false,
+            };
+        }
+        if !self.order.accept(&ev) {
+            return PinnedControlDatagramOutcome::InputEvent {
+                accepted: false,
+                injected: false,
+            };
+        }
+        let injector = guard.injector.as_mut();
+        let injected = match ev.kind {
+            InputKind::KeyDown => {
+                if let Ok(hid) = u8::try_from(ev.code) {
+                    guard.key_state.note_input_seq(ev.seq);
+                    matches!(
+                        guard
+                            .key_state
+                            .try_key_down(hid, rx_us, |_| injector.inject(&ev)),
+                        Ok(Some(_))
+                    )
+                } else {
+                    false
+                }
+            }
+            InputKind::KeyUp => {
+                if let Ok(hid) = u8::try_from(ev.code) {
+                    guard.key_state.note_input_seq(ev.seq);
+                    matches!(
+                        guard
+                            .key_state
+                            .try_key_up(hid, rx_us, |_| injector.inject(&ev)),
+                        Ok(Some(_))
+                    )
+                } else {
+                    false
+                }
+            }
+            InputKind::MouseButton => {
+                if ev.code < 16 {
+                    guard.key_state.note_input_seq(ev.seq);
+                    matches!(
+                        guard
+                            .key_state
+                            .try_button(ev.code as u8, ev.val_a != 0, rx_us, |_| injector
+                                .inject(&ev),),
+                        Ok(Some(_))
+                    )
+                } else {
+                    false
+                }
+            }
+            InputKind::MouseAccum
+            | InputKind::MouseAbs
+            | InputKind::ScrollContinuous
+            | InputKind::ScrollDiscrete => {
+                if matches!(ev.kind, InputKind::MouseAbs | InputKind::MouseAccum) {
+                    if self.last_pointer_kind.is_some_and(|prev| prev != ev.kind) {
+                        injector.reset_mouse_accumulator();
+                    }
+                    self.last_pointer_kind = Some(ev.kind);
+                }
+                if injector.inject(&ev).is_ok() {
+                    // Once `PIKS` has been observed on this session, only discrete events and
+                    // accepted `PIKS` heartbeats refresh the held-input deadman. Legacy
+                    // viewers without `PIKS` still refresh on successful drag motion.
+                    if !self.saw_piks {
+                        guard.key_state.on_keepalive(rx_us);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => injector.inject(&ev).is_ok(),
+        };
+        if injected {
+            let inject_us = plugged_in_media::now_monotonic_us();
+            self.stats.injected_events.fetch_add(1, Ordering::Release);
+            if ev.seq > 0 {
+                if let Some(ref last_seq) = self.last_injected_input_seq {
+                    last_seq.fetch_max(ev.seq, Ordering::Release);
+                }
+                if let Some(ref wake) = self.input_wake
+                    && let Ok(mut woken_seq) = wake.0.lock()
+                    && ev.seq > *woken_seq
+                {
+                    *woken_seq = ev.seq;
+                    wake.1.notify_one();
+                }
+            }
+            if let Some(ref tele) = self.telemetry {
+                record_pinned_host_input_trace(
+                    tele,
+                    self.flight_prod.as_mut(),
+                    &ev,
+                    ev.code,
+                    rx_us,
+                    inject_us,
+                );
+            }
+        }
+        PinnedControlDatagramOutcome::InputEvent {
+            accepted: true,
+            injected,
+        }
     }
 }
 
@@ -1870,10 +2034,10 @@ mod tests {
         assert_eq!(stats.quality_preset(), QualityPreset::Auto);
 
         // Non-collision check against all existing VO/VI datagram magics.
-        let known_magics: [[u8; 4]; 15] = [
-            MAGIC_CLKP, MAGIC_CLKR, MAGIC_SYNC, MAGIC_RDY0, MAGIC_VACK, MAGIC_VCFG, MAGIC_EXTM,
-            MAGIC_SFEC, MAGIC_AUVO, MAGIC_ARED, MAGIC_UMIC, MAGIC_UCAM, MAGIC_UMPC, MAGIC_STRS,
-            MAGIC_PIKS,
+        let known_magics: [[u8; 4]; 19] = [
+            MAGIC_CLKP, MAGIC_CLKR, MAGIC_SYNC, MAGIC_RDY0, MAGIC_VACK, MAGIC_VCFG, MAGIC_VGEO,
+            MAGIC_PITX, MAGIC_PTXA, MAGIC_PTXC, MAGIC_EXTM, MAGIC_SFEC, MAGIC_AUVO, MAGIC_ARED,
+            MAGIC_UMIC, MAGIC_UCAM, MAGIC_UMPC, MAGIC_STRS, MAGIC_PIKS,
         ];
         assert_ne!(MAGIC_QPRT, MAGIC_QPRA);
         for m in known_magics {
@@ -1968,5 +2132,915 @@ mod tests {
             proc.handle_control_datagram(&host_sim, &wrong, 200),
             PinnedControlDatagramOutcome::Ignored
         );
+    }
+
+    #[test]
+    fn pitx_text_commit_injects_acks_deduplicates_and_refuses_view_only() {
+        use plugged_in_protocol::{
+            ControlMessage, DisplayGeometryData, InputCapabilitiesData, TextCommitAckData,
+            TextCommitData,
+        };
+
+        struct TextInjector {
+            texts: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl plugged_in_platform::InputInjector for TextInjector {
+            fn inject(
+                &mut self,
+                _event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn warp_normalized(
+                &mut self,
+                _norm_x: f64,
+                _norm_y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn supports_text_commit(&self) -> bool {
+                true
+            }
+
+            fn inject_text(
+                &mut self,
+                text: &str,
+            ) -> Result<bool, plugged_in_platform::PlatformError> {
+                self.texts.lock().unwrap().push(text.to_string());
+                Ok(true)
+            }
+        }
+
+        // Round-trip VGEO / PTXC / PITX / PTXA helpers.
+        let geom = DisplayGeometryData {
+            display_id: 2,
+            generation: 7,
+            logical_w: 1512,
+            logical_h: 982,
+            scale_milli: 2000,
+            encoded_w: 3024,
+            encoded_h: 1964,
+        };
+        let vgeo = encode_vgeo_datagram(&geom).expect("encode VGEO");
+        assert_eq!(&vgeo[0..4], &MAGIC_VGEO);
+        assert_eq!(
+            ControlMessage::from_bytes(&vgeo[4..]).unwrap(),
+            ControlMessage::DisplayGeometry(geom)
+        );
+
+        let ptxc = encode_ptxc_datagram(true).expect("encode PTXC");
+        assert_eq!(&ptxc[0..4], &MAGIC_PTXC);
+        assert_eq!(
+            ControlMessage::from_bytes(&ptxc[4..]).unwrap(),
+            ControlMessage::InputCapabilities(InputCapabilitiesData {
+                supports_utf8_text: true
+            })
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let recv_ack = |sim: &plugged_in_transport::SimSession| {
+            rt.block_on(async {
+                use plugged_in_transport::TransportSession;
+                let d = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    sim.recv_raw_datagram(),
+                )
+                .await
+                .expect("timeout waiting for PTXA")
+                .expect("recv PTXA");
+                assert_eq!(&d[0..4], &MAGIC_PTXA);
+                match ControlMessage::from_bytes(&d[4..]).unwrap() {
+                    ControlMessage::TextCommitAck(ack) => ack,
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            })
+        };
+
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(PinnedHostStats::new());
+        let (viewer_sim, host_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 19);
+        let mut proc = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(TextInjector {
+                texts: Arc::clone(&texts),
+            })),
+            Arc::clone(&stats),
+        );
+        assert!(proc.supports_text_commit());
+
+        let msg = TextCommitData {
+            seq: 1,
+            text: "Micheál 🚀 Zażółć".into(),
+        };
+        let pkt = encode_pitx_datagram(&msg).expect("encode PITX");
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &pkt, 100),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 1,
+                accepted: true
+            }
+        );
+        assert_eq!(
+            recv_ack(&viewer_sim),
+            TextCommitAckData {
+                seq: 1,
+                accepted: true
+            }
+        );
+        assert_eq!(stats.injected_events.load(Ordering::Acquire), 1);
+
+        // Duplicate seq re-ACKs accepted=true without injecting a second time.
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &pkt, 120),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 1,
+                accepted: true
+            }
+        );
+        assert_eq!(
+            recv_ack(&viewer_sim),
+            TextCommitAckData {
+                seq: 1,
+                accepted: true
+            }
+        );
+        assert_eq!(*texts.lock().unwrap(), vec!["Micheál 🚀 Zażółć"]);
+        assert_eq!(stats.injected_events.load(Ordering::Acquire), 1);
+
+        // seq=0 is rejected with accepted=false.
+        let bad_seq = encode_pitx_datagram(&TextCommitData {
+            seq: 0,
+            text: "nope".into(),
+        })
+        .expect("encode bad PITX");
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &bad_seq, 130),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 0,
+                accepted: false
+            }
+        );
+        assert_eq!(
+            recv_ack(&viewer_sim),
+            TextCommitAckData {
+                seq: 0,
+                accepted: false
+            }
+        );
+
+        // View-only host refuses PITX without injecting and sends PTXA { accepted: false }.
+        let ro_texts = Arc::new(Mutex::new(Vec::new()));
+        let ro_stats = Arc::new(PinnedHostStats::new());
+        let (ro_viewer, ro_host) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 23);
+        let mut ro_proc = PinnedHostInputProcessor::new(
+            false,
+            Some(Box::new(TextInjector {
+                texts: Arc::clone(&ro_texts),
+            })),
+            Arc::clone(&ro_stats),
+        );
+        assert!(!ro_proc.supports_text_commit());
+        assert_eq!(
+            ro_proc.handle_control_datagram(&ro_host, &pkt, 150),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 1,
+                accepted: false
+            }
+        );
+        assert_eq!(
+            recv_ack(&ro_viewer),
+            TextCommitAckData {
+                seq: 1,
+                accepted: false
+            }
+        );
+        assert!(ro_texts.lock().unwrap().is_empty());
+        assert_eq!(ro_stats.injected_events.load(Ordering::Acquire), 0);
+        assert_eq!(ro_stats.control_packets_rx(), 0);
+    }
+
+    #[test]
+    fn ptxf_text_fence_rejects_delayed_pitx_and_view_only_skips_control_rx() {
+        use plugged_in_protocol::{ControlMessage, TextCommitAckData, TextCommitData};
+
+        struct RecordingTextInjector {
+            texts: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl plugged_in_platform::InputInjector for RecordingTextInjector {
+            fn inject(
+                &mut self,
+                _event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn warp_normalized(
+                &mut self,
+                _norm_x: f64,
+                _norm_y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn supports_text_commit(&self) -> bool {
+                true
+            }
+
+            fn inject_text(
+                &mut self,
+                text: &str,
+            ) -> Result<bool, plugged_in_platform::PlatformError> {
+                self.texts.lock().unwrap().push(text.to_string());
+                Ok(true)
+            }
+        }
+
+        // Round-trip encode/decode checks.
+        let fence_pkt = crate::pinned::encode_ptxf_datagram(5);
+        assert_eq!(fence_pkt.len(), crate::pinned::PTXF_DATAGRAM_LEN);
+        assert_eq!(&fence_pkt[0..4], &crate::pinned::MAGIC_PTXF);
+        assert_eq!(crate::pinned::decode_ptxf_datagram(&fence_pkt), Some(5));
+        assert_eq!(crate::pinned::decode_ptxf_datagram(b"PTXF"), None);
+        let mut bad_magic = fence_pkt;
+        bad_magic[0] = b'X';
+        assert_eq!(crate::pinned::decode_ptxf_datagram(&bad_magic), None);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let recv_ack = |sim: &plugged_in_transport::SimSession| {
+            rt.block_on(async {
+                use plugged_in_transport::TransportSession;
+                let d = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    sim.recv_raw_datagram(),
+                )
+                .await
+                .expect("timeout waiting for PTXA")
+                .expect("recv PTXA");
+                assert_eq!(&d[0..4], &MAGIC_PTXA);
+                match ControlMessage::from_bytes(&d[4..]).unwrap() {
+                    ControlMessage::TextCommitAck(ack) => ack,
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            })
+        };
+
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(PinnedHostStats::new());
+        let (viewer_sim, host_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 41);
+        let mut proc = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(RecordingTextInjector {
+                texts: Arc::clone(&texts),
+            })),
+            Arc::clone(&stats),
+        );
+
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &fence_pkt, 100),
+            PinnedControlDatagramOutcome::TextFence(5)
+        );
+        assert_eq!(stats.control_packets_rx(), 1);
+
+        let delayed = encode_pitx_datagram(&TextCommitData {
+            seq: 5,
+            text: "stale".into(),
+        })
+        .expect("encode PITX(5)");
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &delayed, 110),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 5,
+                accepted: false
+            }
+        );
+        assert_eq!(
+            recv_ack(&viewer_sim),
+            TextCommitAckData {
+                seq: 5,
+                accepted: false
+            }
+        );
+        assert!(texts.lock().unwrap().is_empty());
+
+        let fresh = encode_pitx_datagram(&TextCommitData {
+            seq: 6,
+            text: "fresh".into(),
+        })
+        .expect("encode PITX(6)");
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &fresh, 120),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 6,
+                accepted: true
+            }
+        );
+        assert_eq!(
+            recv_ack(&viewer_sim),
+            TextCommitAckData {
+                seq: 6,
+                accepted: true
+            }
+        );
+        assert_eq!(*texts.lock().unwrap(), vec!["fresh"]);
+
+        // ViewOnly PTXF and PITX must not advance control_packets_rx.
+        let ro_stats = Arc::new(PinnedHostStats::new());
+        let (ro_viewer, ro_host) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 43);
+        let mut ro_proc = PinnedHostInputProcessor::new(false, None, Arc::clone(&ro_stats));
+        assert_eq!(
+            ro_proc.handle_control_datagram(&ro_host, &fence_pkt, 130),
+            PinnedControlDatagramOutcome::Ignored
+        );
+        assert_eq!(ro_stats.control_packets_rx(), 0);
+        assert_eq!(
+            ro_proc.handle_control_datagram(&ro_host, &fresh, 140),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 6,
+                accepted: false
+            }
+        );
+        assert_eq!(
+            recv_ack(&ro_viewer),
+            TextCommitAckData {
+                seq: 6,
+                accepted: false
+            }
+        );
+        assert_eq!(ro_stats.control_packets_rx(), 0);
+    }
+
+    #[test]
+    fn pitx_caches_failed_outcome_and_releases_held_keys_before_inject_text() {
+        use plugged_in_protocol::{
+            ControlMessage, InputKind, TextCommitAckData, TextCommitData, hid,
+        };
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            KeyUp(u16),
+            Text(String),
+        }
+
+        struct ScriptedTextInjector {
+            events: Arc<Mutex<Vec<Event>>>,
+            text_result: Option<Result<bool, &'static str>>,
+            fail_key_up: bool,
+        }
+
+        impl plugged_in_platform::InputInjector for ScriptedTextInjector {
+            fn inject(
+                &mut self,
+                event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                if event.kind == InputKind::KeyUp {
+                    if self.fail_key_up {
+                        return Err(plugged_in_platform::PlatformError::Unavailable(
+                            "release failed".into(),
+                        ));
+                    }
+                    self.events.lock().unwrap().push(Event::KeyUp(event.code));
+                }
+                Ok(())
+            }
+
+            fn warp_normalized(
+                &mut self,
+                _norm_x: f64,
+                _norm_y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn supports_text_commit(&self) -> bool {
+                true
+            }
+
+            fn inject_text(
+                &mut self,
+                text: &str,
+            ) -> Result<bool, plugged_in_platform::PlatformError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(Event::Text(text.to_string()));
+                match self.text_result {
+                    Some(Ok(ok)) => Ok(ok),
+                    Some(Err(msg)) => {
+                        Err(plugged_in_platform::PlatformError::Unavailable(msg.into()))
+                    }
+                    None => Ok(true),
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let recv_ack = |sim: &plugged_in_transport::SimSession| {
+            rt.block_on(async {
+                use plugged_in_transport::TransportSession;
+                let d = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    sim.recv_raw_datagram(),
+                )
+                .await
+                .expect("timeout waiting for PTXA")
+                .expect("recv PTXA");
+                assert_eq!(&d[0..4], &MAGIC_PTXA);
+                match ControlMessage::from_bytes(&d[4..]).unwrap() {
+                    ControlMessage::TextCommitAck(ack) => ack,
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            })
+        };
+
+        // 1. Ok(false) and Err(_) cache accepted=false and duplicate retry never flips to true.
+        for (seed, result) in [(31, Ok(false)), (37, Err("boom"))] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let stats = Arc::new(PinnedHostStats::new());
+            let (viewer_sim, host_sim) = plugged_in_transport::SimSession::pair(
+                plugged_in_transport::NetProfile::LAN_CLEAN,
+                seed,
+            );
+            let mut proc = PinnedHostInputProcessor::new(
+                true,
+                Some(Box::new(ScriptedTextInjector {
+                    events: Arc::clone(&events),
+                    text_result: Some(result),
+                    fail_key_up: false,
+                })),
+                Arc::clone(&stats),
+            );
+            let pkt = encode_pitx_datagram(&TextCommitData {
+                seq: 1,
+                text: "fail".into(),
+            })
+            .expect("encode PITX");
+            assert_eq!(
+                proc.handle_control_datagram(&host_sim, &pkt, 100),
+                PinnedControlDatagramOutcome::TextCommit {
+                    seq: 1,
+                    accepted: false
+                }
+            );
+            assert_eq!(
+                recv_ack(&viewer_sim),
+                TextCommitAckData {
+                    seq: 1,
+                    accepted: false
+                }
+            );
+            // Retry of same seq must re-ACK false without re-injecting.
+            assert_eq!(
+                proc.handle_control_datagram(&host_sim, &pkt, 120),
+                PinnedControlDatagramOutcome::TextCommit {
+                    seq: 1,
+                    accepted: false
+                }
+            );
+            assert_eq!(
+                recv_ack(&viewer_sim),
+                TextCommitAckData {
+                    seq: 1,
+                    accepted: false
+                }
+            );
+            assert_eq!(*events.lock().unwrap(), vec![Event::Text("fail".into())]);
+            assert_eq!(stats.injected_events.load(Ordering::Acquire), 0);
+        }
+
+        // 2. Held Ctrl in key_state is released via release_all BEFORE inject_text runs.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(PinnedHostStats::new());
+        let (viewer_sim, host_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 41);
+        let mut proc = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(ScriptedTextInjector {
+                events: Arc::clone(&events),
+                text_result: Some(Ok(true)),
+                fail_key_up: false,
+            })),
+            Arc::clone(&stats),
+        );
+        let ctrl_down = InputEvent::new(
+            1,
+            90,
+            InputKind::KeyDown,
+            u16::from(hid::KEY_LEFT_CTRL),
+            1,
+            0,
+        );
+        let mut piin = [0u8; crate::pinned::PINNED_INPUT_WIRE_LEN];
+        piin[0..4].copy_from_slice(&crate::pinned::MAGIC_PIIN);
+        let mut payload = [0u8; plugged_in_protocol::INPUT_EVENT_WIRE_LEN];
+        ctrl_down.encode(&mut payload);
+        piin[4..].copy_from_slice(&payload);
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &piin, 90),
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected: true,
+            }
+        );
+        assert_eq!(
+            proc.input_guard
+                .as_ref()
+                .unwrap()
+                .key_state
+                .pressed_keys()
+                .count(),
+            1
+        );
+
+        let pkt = encode_pitx_datagram(&TextCommitData {
+            seq: 1,
+            text: "w".into(),
+        })
+        .expect("encode PITX");
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &pkt, 100),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 1,
+                accepted: true
+            }
+        );
+        assert_eq!(
+            recv_ack(&viewer_sim),
+            TextCommitAckData {
+                seq: 1,
+                accepted: true
+            }
+        );
+        assert_eq!(
+            proc.input_guard
+                .as_ref()
+                .unwrap()
+                .key_state
+                .pressed_keys()
+                .count(),
+            0
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                Event::KeyUp(u16::from(hid::KEY_LEFT_CTRL)),
+                Event::Text("w".into()),
+            ]
+        );
+
+        // 3. If release_all fails and keys remain held, PITX refuses injection and caches false.
+        let fail_events = Arc::new(Mutex::new(Vec::new()));
+        let fail_stats = Arc::new(PinnedHostStats::new());
+        let (fail_viewer, fail_host) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 43);
+        let mut fail_proc = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(ScriptedTextInjector {
+                events: Arc::clone(&fail_events),
+                text_result: Some(Ok(true)),
+                fail_key_up: true,
+            })),
+            Arc::clone(&fail_stats),
+        );
+        assert_eq!(
+            fail_proc.handle_control_datagram(&fail_host, &piin, 90),
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected: true,
+            }
+        );
+        assert_eq!(
+            fail_proc.handle_control_datagram(&fail_host, &pkt, 100),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 1,
+                accepted: false
+            }
+        );
+        assert_eq!(
+            recv_ack(&fail_viewer),
+            TextCommitAckData {
+                seq: 1,
+                accepted: false
+            }
+        );
+        assert!(fail_events.lock().unwrap().is_empty());
+        assert_eq!(
+            fail_proc.handle_control_datagram(&fail_host, &pkt, 120),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 1,
+                accepted: false
+            }
+        );
+        assert_eq!(
+            recv_ack(&fail_viewer),
+            TextCommitAckData {
+                seq: 1,
+                accepted: false
+            }
+        );
+        assert!(fail_events.lock().unwrap().is_empty());
+        // Only the initial `ctrl_down` PIIN event was injected; both refused PITX attempts added 0.
+        assert_eq!(fail_stats.injected_events.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn pifn_reordered_ahead_of_delayed_pitx_rejects_stale_text() {
+        use plugged_in_protocol::{
+            ControlMessage, InputEvent, InputKind, TextCommitAckData, TextCommitData,
+        };
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Input(InputKind, u16),
+            Text(String),
+        }
+
+        struct RecordingInjector {
+            events: Arc<Mutex<Vec<Ev>>>,
+        }
+
+        impl plugged_in_platform::InputInjector for RecordingInjector {
+            fn inject(
+                &mut self,
+                event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(Ev::Input(event.kind, event.code));
+                Ok(())
+            }
+
+            fn warp_normalized(
+                &mut self,
+                _norm_x: f64,
+                _norm_y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn supports_text_commit(&self) -> bool {
+                true
+            }
+
+            fn inject_text(
+                &mut self,
+                text: &str,
+            ) -> Result<bool, plugged_in_platform::PlatformError> {
+                self.events.lock().unwrap().push(Ev::Text(text.to_string()));
+                Ok(true)
+            }
+        }
+
+        let click = InputEvent::new(1, 95, InputKind::MouseButton, 0, 1, 0);
+        let pifn = crate::pinned::encode_pifn_datagram(5, &click);
+        assert_eq!(pifn.len(), crate::pinned::PINNED_FENCED_INPUT_WIRE_LEN);
+        assert_eq!(&pifn[0..4], &crate::pinned::MAGIC_PIFN);
+        assert_eq!(crate::pinned::decode_pifn_datagram(&pifn), Some((5, click)));
+        assert_eq!(crate::pinned::decode_pifn_datagram(b"PIFN"), None);
+        let mut bad_magic = pifn;
+        bad_magic[0] = b'X';
+        assert_eq!(crate::pinned::decode_pifn_datagram(&bad_magic), None);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let recv_ack = |sim: &plugged_in_transport::SimSession| {
+            rt.block_on(async {
+                use plugged_in_transport::TransportSession;
+                let d = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    sim.recv_raw_datagram(),
+                )
+                .await
+                .expect("timeout waiting for PTXA")
+                .expect("recv PTXA");
+                assert_eq!(&d[0..4], &MAGIC_PTXA);
+                match ControlMessage::from_bytes(&d[4..]).unwrap() {
+                    ControlMessage::TextCommitAck(ack) => ack,
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            })
+        };
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(PinnedHostStats::new());
+        let (viewer_sim, host_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 51);
+        let mut proc = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(RecordingInjector {
+                events: Arc::clone(&events),
+            })),
+            Arc::clone(&stats),
+        );
+
+        // `PIFN(5, mouse_click)` arrives ahead of delayed `PITX(5, "wrong window")`.
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &pifn, 100),
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected: true,
+            }
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Ev::Input(InputKind::MouseButton, 0)]
+        );
+        assert_eq!(stats.injected_events.load(Ordering::Acquire), 1);
+
+        let delayed = encode_pitx_datagram(&TextCommitData {
+            seq: 5,
+            text: "wrong window".into(),
+        })
+        .expect("encode PITX(5)");
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &delayed, 110),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 5,
+                accepted: false,
+            }
+        );
+        assert_eq!(
+            recv_ack(&viewer_sim),
+            TextCommitAckData {
+                seq: 5,
+                accepted: false,
+            }
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Ev::Input(InputKind::MouseButton, 0)]
+        );
+        assert_eq!(stats.injected_events.load(Ordering::Acquire), 1);
+
+        let fresh = encode_pitx_datagram(&TextCommitData {
+            seq: 6,
+            text: "new window".into(),
+        })
+        .expect("encode PITX(6)");
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &fresh, 120),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 6,
+                accepted: true,
+            }
+        );
+        assert_eq!(
+            recv_ack(&viewer_sim),
+            TextCommitAckData {
+                seq: 6,
+                accepted: true,
+            }
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                Ev::Input(InputKind::MouseButton, 0),
+                Ev::Text("new window".into()),
+            ]
+        );
+        assert_eq!(stats.injected_events.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn pifn_after_lost_first_fenced_input_still_fences_stale_text() {
+        use plugged_in_protocol::{
+            ControlMessage, InputEvent, InputKind, TextCommitAckData, TextCommitData, hid,
+        };
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Input(InputKind, u16),
+            Text(String),
+        }
+
+        struct RecordingInjector {
+            events: Arc<Mutex<Vec<Ev>>>,
+        }
+
+        impl plugged_in_platform::InputInjector for RecordingInjector {
+            fn inject(
+                &mut self,
+                event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(Ev::Input(event.kind, event.code));
+                Ok(())
+            }
+
+            fn warp_normalized(
+                &mut self,
+                _norm_x: f64,
+                _norm_y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+
+            fn supports_text_commit(&self) -> bool {
+                true
+            }
+
+            fn inject_text(
+                &mut self,
+                text: &str,
+            ) -> Result<bool, plugged_in_platform::PlatformError> {
+                self.events.lock().unwrap().push(Ev::Text(text.to_string()));
+                Ok(true)
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let recv_ack = |sim: &plugged_in_transport::SimSession| {
+            rt.block_on(async {
+                use plugged_in_transport::TransportSession;
+                let d = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    sim.recv_raw_datagram(),
+                )
+                .await
+                .expect("timeout waiting for PTXA")
+                .expect("recv PTXA");
+                assert_eq!(&d[0..4], &MAGIC_PTXA);
+                match ControlMessage::from_bytes(&d[4..]).unwrap() {
+                    ControlMessage::TextCommitAck(ack) => ack,
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            })
+        };
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(PinnedHostStats::new());
+        let (viewer_sim, host_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 53);
+        let mut proc = PinnedHostInputProcessor::new(
+            true,
+            Some(Box::new(RecordingInjector {
+                events: Arc::clone(&events),
+            })),
+            Arc::clone(&stats),
+        );
+
+        // Simulate first `PIFN(5, click)` lost on the network.
+        let lost_click = InputEvent::new(1, 90, InputKind::MouseButton, 0, 1, 0);
+        let _lost_pifn = crate::pinned::encode_pifn_datagram(5, &lost_click);
+
+        // Second `PIFN(5, key_down)` arrives and still carries `fence_seq = 5`.
+        let key_down = InputEvent::new(2, 95, InputKind::KeyDown, u16::from(hid::KEY_A), 1, 0);
+        let arriving_pifn = crate::pinned::encode_pifn_datagram(5, &key_down);
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &arriving_pifn, 100),
+            PinnedControlDatagramOutcome::InputEvent {
+                accepted: true,
+                injected: true,
+            }
+        );
+
+        let delayed = encode_pitx_datagram(&TextCommitData {
+            seq: 5,
+            text: "stale".into(),
+        })
+        .expect("encode PITX(5)");
+        assert_eq!(
+            proc.handle_control_datagram(&host_sim, &delayed, 110),
+            PinnedControlDatagramOutcome::TextCommit {
+                seq: 5,
+                accepted: false,
+            }
+        );
+        assert_eq!(
+            recv_ack(&viewer_sim),
+            TextCommitAckData {
+                seq: 5,
+                accepted: false,
+            }
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Ev::Input(InputKind::KeyDown, u16::from(hid::KEY_A))]
+        );
+        assert_eq!(stats.injected_events.load(Ordering::Acquire), 1);
     }
 }

@@ -20,6 +20,7 @@ pub(crate) mod portal_token;
 pub mod power;
 pub mod seat_lease;
 pub mod source_probe;
+pub mod text_commit;
 pub mod traits;
 
 #[cfg(target_os = "macos")]
@@ -118,12 +119,16 @@ pub use source_probe::{
     ArmSourceResult, ArmUnattendedReport, PHYSICAL_WAKE_ENV, SourceProbeFacts,
     arm_unattended_sources, probe_source_statuses, statuses_from_facts,
 };
+pub use text_commit::{
+    LinuxKeyStep, MACOS_MAX_UNICODE_EVENT_UTF16_UNITS, MacTextStep, plan_linux_text_steps,
+    plan_macos_text_steps,
+};
 pub use traits::{
     CLIPBOARD_MIME_FILE, CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_TEXT_UTF8, CLIPBOARD_MIME_URI_LIST,
-    ClipboardGeneration, ClipboardMeta, ClipboardProvider, ClipboardReadError, DisplayBounds,
-    InputInjector, MAX_CLIPBOARD_PAYLOAD_BYTES, NoopInjector, PLUGGED_IN_PROBE_TAG,
-    PLUGGED_IN_SELF_TAG, PlatformError, SyntheticMouseDriver, create_staged_file,
-    materialize_staged_file, remove_staged_file,
+    CapturedDisplayGeometry, ClipboardGeneration, ClipboardMeta, ClipboardProvider,
+    ClipboardReadError, DisplayBounds, InputInjector, MAX_CLIPBOARD_PAYLOAD_BYTES, NoopInjector,
+    PLUGGED_IN_PROBE_TAG, PLUGGED_IN_SELF_TAG, PlatformError, SyntheticMouseDriver,
+    create_staged_file, materialize_staged_file, remove_staged_file,
 };
 
 /// Process-global monotonic microsecond clock for zero-alloc stage-latency profiling
@@ -257,6 +262,28 @@ fn macos_display_rects() -> Vec<plugged_in_protocol::DisplayRect> {
             scale_milli: main_scale,
         })
         .collect()
+}
+
+/// Query the real captured display's identity, logical dimensions, and HiDPI scale factor.
+pub fn query_captured_display_geometry(
+    display_id: Option<u32>,
+    captured_size: Option<(u32, u32)>,
+) -> Option<CapturedDisplayGeometry> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = captured_size;
+        macos::inject::query_display_geometry(display_id)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = display_id;
+        linux::remote_desktop::query_captured_display_geometry(captured_size)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (display_id, captured_size);
+        None
+    }
 }
 
 /// Query the current host's actual logical display topology (macOS Quartz / Linux Mutter),

@@ -814,6 +814,30 @@ where
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn refresh_captured_display_geometry(
+    display_id: Option<u32>,
+    captured_size: Option<(u32, u32)>,
+    active_display_id: &AtomicU32,
+    active_display_geometry: &std::sync::Mutex<
+        Option<plugged_in_platform::CapturedDisplayGeometry>,
+    >,
+) {
+    match plugged_in_platform::query_captured_display_geometry(display_id, captured_size) {
+        Some(geom) => {
+            active_display_id.store(geom.display_id, Ordering::Release);
+            *active_display_geometry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(geom);
+        }
+        None => {
+            *active_display_geometry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+}
+
 /// Dedicated-thread capture + encode loop. Sends `(frame, fec_group, enc_start_us)` so the
 /// async sender can attribute every host stage.
 ///
@@ -830,6 +854,9 @@ pub(super) fn run_pinned_blocking_encoder(
     stop_flag: Arc<AtomicBool>,
     stats: Arc<PinnedHostStats>,
     active_display_id: Arc<AtomicU32>,
+    active_display_geometry: Arc<
+        std::sync::Mutex<Option<plugged_in_platform::CapturedDisplayGeometry>>,
+    >,
     cursor: HostCursor,
     bulk_pressure: Option<BulkPressureFeed>,
     initial_bitrate_kbps: u32,
@@ -934,10 +961,27 @@ pub(super) fn run_pinned_blocking_encoder(
                 serial_num: 1,
             })
             .map_err(|e| format!("macOS virtual display failed: {e}"))?;
-            // Cursor sampling follows the captured virtual display.
+            // Cursor sampling and VGEO follow the captured virtual display (`hi_dpi: false` => 1.0x).
             active_display_id.store(vd.display_id(), Ordering::Release);
+            *active_display_geometry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(plugged_in_platform::CapturedDisplayGeometry {
+                    display_id: vd.display_id(),
+                    logical_w: width,
+                    logical_h: height,
+                    scale_milli: 1000,
+                });
             Some(vd)
         } else {
+            if source == HostSourceMode::Display {
+                refresh_captured_display_geometry(
+                    None,
+                    Some((width, height)),
+                    &active_display_id,
+                    &active_display_geometry,
+                );
+            }
             None
         };
 
@@ -1118,6 +1162,8 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut next_capture_us = 0u64;
         let mut active_fps: u32 = adaptive.ceiling().min(fps);
         let mut last_active_frame_us: Option<u64> = None;
+        let mut last_capture_size: Option<(u32, u32)> =
+            (source == HostSourceMode::Display).then_some((width, height));
 
         let mut failed_encoder = None;
         while !stop_flag.load(Ordering::Relaxed) {
@@ -1150,6 +1196,15 @@ pub(super) fn run_pinned_blocking_encoder(
                 prev_overwritten = capturer
                     .as_ref()
                     .map_or(0, MacScreenCapturer::frames_overwritten);
+                if source == HostSourceMode::Display {
+                    last_capture_size = None;
+                    refresh_captured_display_geometry(
+                        capturer.as_ref().and_then(|c| c.config().display_id),
+                        Some((width, height)),
+                        &active_display_id,
+                        &active_display_geometry,
+                    );
+                }
             }
             let loop_start = Instant::now();
             let captured_frame = if let Some(ref cap) = capturer {
@@ -1291,6 +1346,18 @@ pub(super) fn run_pinned_blocking_encoder(
             let mut enc_start_us = now_monotonic_us();
             let encode_attempt: Option<(u64, Result<EncodedFrame, MediaError>)> =
                 if let Some(captured) = captured_frame {
+                    if source == HostSourceMode::Display {
+                        let cap_size = (captured.width, captured.height);
+                        if cap_size.0 > 0 && cap_size.1 > 0 && last_capture_size != Some(cap_size) {
+                            last_capture_size = Some(cap_size);
+                            refresh_captured_display_geometry(
+                                capturer.as_ref().and_then(|c| c.config().display_id),
+                                Some(cap_size),
+                                &active_display_id,
+                                &active_display_geometry,
+                            );
+                        }
+                    }
                     let cap_seq = captured.capture_seq;
                     Some((
                         cap_seq,
@@ -1486,8 +1553,7 @@ pub(super) fn run_pinned_blocking_encoder(
             return Ok(());
         }
 
-        // Linux cursor sampling always targets the default display.
-        let _ = &active_display_id;
+        // Linux cursor sampling targets the captured physical display when geometry is known.
         let _ = vt_data_rate_limits_mode;
         let mut prestarted_capture = prestarted_capture;
         // Declared BEFORE `encoder` so Rust's reverse local drop order ALWAYS tears down
@@ -1710,6 +1776,64 @@ pub(super) fn run_pinned_blocking_encoder(
         stats.width.store(width, Ordering::Release);
         stats.height.store(height, Ordering::Release);
         stats.bitrate_kbps.store(startup_kbps, Ordering::Release);
+        let pack_capture_size = |size: Option<(u32, u32)>| match size {
+            Some((w, h)) if w > 0 && h > 0 => (u64::from(w) << 32) | u64::from(h),
+            _ => 0,
+        };
+        let unpack_capture_size = |packed: u64| {
+            if packed == 0 {
+                return None;
+            }
+            let w = (packed >> 32) as u32;
+            let h = packed as u32;
+            (w > 0 && h > 0).then_some((w, h))
+        };
+        let read_live_cap_size =
+            |enc: &LinuxVaapiHevcEncoder, cap: &Option<LinuxScreenCastSession>| {
+                enc.negotiated_source_size()
+                    .or_else(|| cap.as_ref().and_then(|sc| sc.reported_size()))
+            };
+        let live_cap_size = Arc::new(AtomicU64::new(0));
+        let mut last_capture_size: Option<(u32, u32)> = None;
+        struct MutterWatcherGuard(Arc<AtomicBool>);
+        impl Drop for MutterWatcherGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _mutter_watcher_guard = if source == HostSourceMode::Display {
+            let initial_cap_size = read_live_cap_size(&encoder, &capture);
+            last_capture_size = initial_cap_size;
+            live_cap_size.store(pack_capture_size(initial_cap_size), Ordering::Release);
+            refresh_captured_display_geometry(
+                None,
+                initial_cap_size,
+                &active_display_id,
+                &active_display_geometry,
+            );
+            let mutter_stop = Arc::new(AtomicBool::new(false));
+            let watcher_stop = Arc::clone(&mutter_stop);
+            let watcher_cap_size = Arc::clone(&live_cap_size);
+            let watcher_display_id = Arc::clone(&active_display_id);
+            let watcher_display_geometry = Arc::clone(&active_display_geometry);
+            let _watcher_handle =
+                plugged_in_platform::linux::remote_desktop::spawn_mutter_display_change_watcher(
+                    watcher_stop,
+                    move || {
+                        let cap_size =
+                            unpack_capture_size(watcher_cap_size.load(Ordering::Acquire));
+                        refresh_captured_display_geometry(
+                            None,
+                            cap_size,
+                            &watcher_display_id,
+                            &watcher_display_geometry,
+                        );
+                    },
+                );
+            Some(MutterWatcherGuard(mutter_stop))
+        } else {
+            None
+        };
 
         let mut active_fps = fps.min(60);
         if is_pipewire {
@@ -2149,6 +2273,19 @@ pub(super) fn run_pinned_blocking_encoder(
                 match res {
                     Ok(out) => {
                         let ef = out.frame;
+                        if source == HostSourceMode::Display {
+                            let cap_size = read_live_cap_size(&encoder, &capture);
+                            if cap_size != last_capture_size {
+                                last_capture_size = cap_size;
+                                live_cap_size.store(pack_capture_size(cap_size), Ordering::Release);
+                                refresh_captured_display_geometry(
+                                    None,
+                                    cap_size,
+                                    &active_display_id,
+                                    &active_display_geometry,
+                                );
+                            }
+                        }
                         if is_pipewire {
                             if prev_pw_capture_seq > 0
                                 && ef.capture_seq > prev_pw_capture_seq.saturating_add(1)
@@ -2243,6 +2380,17 @@ pub(super) fn run_pinned_blocking_encoder(
                             last_tick_idle = false;
                             last_active_frame_us = None;
                             prev_pw_capture_seq = 0;
+                            if source == HostSourceMode::Display {
+                                let cap_size = read_live_cap_size(&encoder, &capture);
+                                last_capture_size = cap_size;
+                                live_cap_size.store(pack_capture_size(cap_size), Ordering::Release);
+                                refresh_captured_display_geometry(
+                                    None,
+                                    cap_size,
+                                    &active_display_id,
+                                    &active_display_geometry,
+                                );
+                            }
                         }
                     }
                 }
@@ -2274,6 +2422,7 @@ pub(super) fn run_pinned_blocking_encoder(
             stop_flag,
             stats,
             active_display_id,
+            active_display_geometry,
             cursor,
             bulk_pressure,
             initial_bitrate_kbps,

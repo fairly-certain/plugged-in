@@ -159,6 +159,7 @@ pub struct GstApi {
     ) -> c_ulong,
     pub gst_pad_remove_probe: unsafe extern "C" fn(*mut c_void, c_ulong),
     pub gst_pad_get_peer: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    pub gst_pad_get_current_caps: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub gst_pad_chain: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
     pub gst_object_unref: unsafe extern "C" fn(*mut c_void),
     pub gst_mini_object_ref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
@@ -178,6 +179,10 @@ pub struct GstApi {
     pub gst_sample_get_caps: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub gst_sample_unref: unsafe extern "C" fn(*mut c_void),
     pub gst_caps_to_string: unsafe extern "C" fn(*mut c_void) -> *mut c_char,
+    pub gst_caps_get_size: unsafe extern "C" fn(*const c_void) -> c_uint,
+    pub gst_caps_get_structure: unsafe extern "C" fn(*const c_void, c_uint) -> *const c_void,
+    pub gst_structure_get_int:
+        unsafe extern "C" fn(*const c_void, *const c_char, *mut c_int) -> c_int,
     pub gst_query_add_allocation_meta: unsafe extern "C" fn(*mut c_void, usize, *mut c_void),
 
     pub gst_app_src_push_buffer: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
@@ -341,6 +346,11 @@ impl GstApi {
                 b"gst_pad_get_peer\0",
                 unsafe extern "C" fn(*mut c_void) -> *mut c_void
             ),
+            gst_pad_get_current_caps: load_sym!(
+                lib_gst,
+                b"gst_pad_get_current_caps\0",
+                unsafe extern "C" fn(*mut c_void) -> *mut c_void
+            ),
             gst_pad_chain: load_sym!(
                 lib_gst,
                 b"gst_pad_chain\0",
@@ -420,6 +430,21 @@ impl GstApi {
                 lib_gst,
                 b"gst_caps_to_string\0",
                 unsafe extern "C" fn(*mut c_void) -> *mut c_char
+            ),
+            gst_caps_get_size: load_sym!(
+                lib_gst,
+                b"gst_caps_get_size\0",
+                unsafe extern "C" fn(*const c_void) -> c_uint
+            ),
+            gst_caps_get_structure: load_sym!(
+                lib_gst,
+                b"gst_caps_get_structure\0",
+                unsafe extern "C" fn(*const c_void, c_uint) -> *const c_void
+            ),
+            gst_structure_get_int: load_sym!(
+                lib_gst,
+                b"gst_structure_get_int\0",
+                unsafe extern "C" fn(*const c_void, *const c_char, *mut c_int) -> c_int
             ),
             gst_query_add_allocation_meta: load_sym!(
                 lib_gst,
@@ -662,6 +687,44 @@ impl GstApi {
             };
             (self.gst_object_unref)(bus);
             err
+        }
+    }
+
+    /// Read `(width, height)` from a `GstPad`'s currently negotiated caps, if both are positive.
+    ///
+    /// # Safety
+    /// `pad` must be null or a live `GstPad*` pointer.
+    pub unsafe fn pad_current_video_size(&self, pad: *mut c_void) -> Option<(u32, u32)> {
+        if pad.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `pad` is a live `GstPad`. `gst_pad_get_current_caps` returns
+        // an owned `GstCaps*` (or null) released via `gst_mini_object_unref`.
+        unsafe {
+            let caps = (self.gst_pad_get_current_caps)(pad);
+            if caps.is_null() {
+                return None;
+            }
+            let size = if (self.gst_caps_get_size)(caps) > 0 {
+                let st = (self.gst_caps_get_structure)(caps, 0);
+                if st.is_null() {
+                    None
+                } else {
+                    let mut w: c_int = 0;
+                    let mut h: c_int = 0;
+                    let got_w = (self.gst_structure_get_int)(st, c"width".as_ptr(), &mut w) != 0;
+                    let got_h = (self.gst_structure_get_int)(st, c"height".as_ptr(), &mut h) != 0;
+                    if got_w && got_h && w > 0 && h > 0 {
+                        Some((w as u32, h as u32))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            (self.gst_mini_object_unref)(caps);
+            size
         }
     }
 

@@ -47,8 +47,61 @@ pub(crate) const PINNED_LINK_LOCAL_HEADSTART: Duration = Duration::from_millis(1
 pub const PINNED_VIEWER_DIAL_DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) const MAGIC_PIIN: [u8; 4] = *b"PIIN";
 pub(crate) const PINNED_INPUT_WIRE_LEN: usize = 4 + INPUT_EVENT_WIRE_LEN;
+/// Text-commit fence datagram (`VO`, viewer -> host) ordering disruptive HID input after `PITX`.
+pub const MAGIC_PTXF: [u8; 4] = *b"PTXF";
+/// Fixed byte length of a `PTXF` text-commit fence datagram (`MAGIC_PTXF` + little-endian `u64`).
+pub const PTXF_DATAGRAM_LEN: usize = 12;
+/// Atomic fenced input datagram (`VO`, viewer -> host) pairing a `PTXF` fence sequence with an
+/// [`InputEvent`] so QUIC reordering or loss cannot split fencing from disruptive HID input.
+pub const MAGIC_PIFN: [u8; 4] = *b"PIFN";
+/// Fixed byte length of a `PIFN` fenced input datagram (`MAGIC_PIFN` + LE `u64` + `InputEvent`).
+pub const PINNED_FENCED_INPUT_WIRE_LEN: usize = 4 + 8 + plugged_in_protocol::INPUT_EVENT_WIRE_LEN;
 pub(crate) const PINNED_DEADMAN_TIMEOUT_US: u64 = 750_000;
 pub(crate) const PINNED_INJECTOR_INIT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Encode a `PTXF` text-commit fence datagram.
+#[must_use]
+pub fn encode_ptxf_datagram(fence_seq: u64) -> [u8; PTXF_DATAGRAM_LEN] {
+    let mut out = [0u8; PTXF_DATAGRAM_LEN];
+    out[0..4].copy_from_slice(&MAGIC_PTXF);
+    out[4..12].copy_from_slice(&fence_seq.to_le_bytes());
+    out
+}
+
+/// Decode a `PTXF` text-commit fence datagram, returning `fence_seq` if well-formed.
+#[must_use]
+pub fn decode_ptxf_datagram(dgram: &[u8]) -> Option<u64> {
+    if dgram.len() != PTXF_DATAGRAM_LEN || dgram[0..4] != MAGIC_PTXF {
+        return None;
+    }
+    Some(u64::from_le_bytes(dgram[4..12].try_into().ok()?))
+}
+
+/// Encode a `PIFN` atomic fenced input datagram.
+#[must_use]
+pub fn encode_pifn_datagram(
+    fence_seq: u64,
+    ev: &plugged_in_protocol::InputEvent,
+) -> [u8; PINNED_FENCED_INPUT_WIRE_LEN] {
+    let mut out = [0u8; PINNED_FENCED_INPUT_WIRE_LEN];
+    out[0..4].copy_from_slice(&MAGIC_PIFN);
+    out[4..12].copy_from_slice(&fence_seq.to_le_bytes());
+    let mut body = [0u8; INPUT_EVENT_WIRE_LEN];
+    ev.encode(&mut body);
+    out[12..].copy_from_slice(&body);
+    out
+}
+
+/// Decode a `PIFN` atomic fenced input datagram, returning `(fence_seq, ev)` if well-formed.
+#[must_use]
+pub fn decode_pifn_datagram(dgram: &[u8]) -> Option<(u64, plugged_in_protocol::InputEvent)> {
+    if dgram.len() != PINNED_FENCED_INPUT_WIRE_LEN || dgram[0..4] != MAGIC_PIFN {
+        return None;
+    }
+    let fence_seq = u64::from_le_bytes(dgram[4..12].try_into().ok()?);
+    let ev = InputEvent::decode(&dgram[12..])?;
+    Some((fence_seq, ev))
+}
 
 /// Offer id of the synthetic bulk workload streamed on the `VO` leg's `-10` uni-stream.
 pub const PINNED_BULK_WORKLOAD_OFFER_ID: u64 = 0xB01C_0001;

@@ -117,6 +117,92 @@ impl CursorShapeData {
     }
 }
 
+/// Maximum UTF-8 byte length of a single `TextCommit` chunk on the control plane.
+pub const MAX_TEXT_COMMIT_UTF8_BYTES: usize = 512;
+
+/// Explicit display identity, generation, logical dimensions, HiDPI scale, and encoded stream
+/// dimensions announced over `+10` ControlChannel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayGeometryData {
+    pub display_id: u32,
+    pub generation: u32,
+    pub logical_w: u16,
+    pub logical_h: u16,
+    /// Scale factor in thousandths (`1000` = 1.0x, `2000` = 2.0x Retina/HiDPI).
+    pub scale_milli: u16,
+    pub encoded_w: u16,
+    pub encoded_h: u16,
+}
+
+impl DisplayGeometryData {
+    /// Construct an explicit geometry-invalidation sentinel for `generation`, telling the viewer
+    /// to drop any previously advertised display geometry and revert to aspect-ratio fallback.
+    #[must_use]
+    pub const fn clear(generation: u32) -> Self {
+        Self {
+            display_id: 0,
+            generation,
+            logical_w: 0,
+            logical_h: 0,
+            scale_milli: 0,
+            encoded_w: 0,
+            encoded_h: 0,
+        }
+    }
+
+    /// Returns `true` when this descriptor is an explicit geometry-clear sentinel.
+    #[must_use]
+    pub const fn is_clear(&self) -> bool {
+        self.display_id == 0
+            && self.logical_w == 0
+            && self.logical_h == 0
+            && self.scale_milli == 0
+            && self.encoded_w == 0
+            && self.encoded_h == 0
+    }
+
+    /// Returns `true` when logical dimensions, scale factor, and encoded dimensions are non-zero.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.logical_w > 0
+            && self.logical_h > 0
+            && self.scale_milli > 0
+            && self.encoded_w > 0
+            && self.encoded_h > 0
+    }
+}
+
+/// Reliable UTF-8 text-commit chunk sent over `+10` ControlChannel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextCommitData {
+    pub seq: u64,
+    pub text: String,
+}
+
+impl TextCommitData {
+    /// Returns `true` when `text` is non-empty, within [`MAX_TEXT_COMMIT_UTF8_BYTES`], and
+    /// contains no NUL bytes.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        !self.text.is_empty()
+            && self.text.len() <= MAX_TEXT_COMMIT_UTF8_BYTES
+            && !self.text.as_bytes().contains(&0)
+    }
+}
+
+/// Acknowledgement for a received [`TextCommitData`] chunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextCommitAckData {
+    pub seq: u64,
+    pub accepted: bool,
+}
+
+/// Host input injection capabilities advertised to the viewer over `+10` ControlChannel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputCapabilitiesData {
+    pub supports_utf8_text: bool,
+}
+
 /// Live quality preset requested by the viewer over the control plane.
 ///
 /// Tuning changes static-frame refinement and encoder speed/quality bias only. ABR congestion
@@ -234,6 +320,15 @@ pub enum ControlMessage {
     SetQualityPreset {
         preset: QualityPreset,
     },
+    // --- Appended for multi-monitor display geometry & reliable UTF-8 text commits ---
+    /// Explicit active display identity, generation, logical size, HiDPI scale, and encoded size.
+    DisplayGeometry(DisplayGeometryData),
+    /// Reliable UTF-8 text-commit chunk (re-transmitted until acknowledged).
+    TextCommit(TextCommitData),
+    /// Acknowledgement for a [`ControlMessage::TextCommit`] chunk.
+    TextCommitAck(TextCommitAckData),
+    /// Host input-injection capabilities (e.g. reliable UTF-8 text commit support).
+    InputCapabilities(InputCapabilitiesData),
 }
 
 impl ControlMessage {
@@ -336,5 +431,104 @@ mod tests {
             assert_eq!(ControlMessage::from_bytes(&encoded).unwrap(), msg);
         }
         assert_eq!(QualityPreset::from_u8(99), QualityPreset::Auto);
+    }
+
+    #[test]
+    fn display_geometry_and_text_commit_round_trip_and_discriminants() {
+        let geom = DisplayGeometryData {
+            display_id: 2,
+            generation: 5,
+            logical_w: 1512,
+            logical_h: 982,
+            scale_milli: 2000,
+            encoded_w: 3024,
+            encoded_h: 1964,
+        };
+        assert!(geom.is_valid());
+        let mut invalid_geom = geom;
+        invalid_geom.scale_milli = 0;
+        assert!(!invalid_geom.is_valid());
+        invalid_geom = geom;
+        invalid_geom.encoded_w = 0;
+        assert!(!invalid_geom.is_valid());
+
+        let commit = TextCommitData {
+            seq: 17,
+            text: "Micheál 🚀 Zażółć".to_string(),
+        };
+        assert!(commit.is_valid());
+        assert!(
+            TextCommitData {
+                seq: 18,
+                text: "\x08\x7f\n\t".to_string(),
+            }
+            .is_valid()
+        );
+        assert!(
+            !(TextCommitData {
+                seq: 1,
+                text: String::new(),
+            })
+            .is_valid()
+        );
+        assert!(
+            !(TextCommitData {
+                seq: 1,
+                text: "a\0b".to_string(),
+            })
+            .is_valid()
+        );
+        assert!(
+            !(TextCommitData {
+                seq: 1,
+                text: "x".repeat(MAX_TEXT_COMMIT_UTF8_BYTES + 1),
+            })
+            .is_valid()
+        );
+
+        let ack = TextCommitAckData {
+            seq: 17,
+            accepted: true,
+        };
+        let caps = InputCapabilitiesData {
+            supports_utf8_text: true,
+        };
+
+        // Frozen discriminant order appended strictly after SetQualityPreset (15).
+        let cases = [
+            (16u8, ControlMessage::DisplayGeometry(geom)),
+            (17u8, ControlMessage::TextCommit(commit)),
+            (18u8, ControlMessage::TextCommitAck(ack)),
+            (19u8, ControlMessage::InputCapabilities(caps)),
+        ];
+        for (expected_tag, msg) in cases {
+            let encoded = msg.to_bytes().unwrap();
+            assert_eq!(encoded[0], expected_tag);
+            assert_eq!(ControlMessage::from_bytes(&encoded).unwrap(), msg);
+        }
+
+        // Verify earlier discriminants remain frozen.
+        assert_eq!(ControlMessage::TelemetryRequest.to_bytes().unwrap()[0], 9u8);
+        assert_eq!(
+            ControlMessage::SetQualityPreset {
+                preset: QualityPreset::Auto
+            }
+            .to_bytes()
+            .unwrap()[0],
+            15u8
+        );
+    }
+
+    #[test]
+    fn display_geometry_clear_sentinel_round_trips() {
+        let clear = DisplayGeometryData::clear(7);
+        assert!(clear.is_clear());
+        assert!(!clear.is_valid());
+        assert_eq!(clear.generation, 7);
+
+        let msg = ControlMessage::DisplayGeometry(clear);
+        let encoded = msg.to_bytes().unwrap();
+        assert_eq!(encoded[0], 16u8);
+        assert_eq!(ControlMessage::from_bytes(&encoded).unwrap(), msg);
     }
 }

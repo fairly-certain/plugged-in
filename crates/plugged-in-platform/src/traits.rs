@@ -36,6 +36,15 @@ pub struct DisplayBounds {
     pub height: f64,
 }
 
+/// Active captured display identity, logical size, and HiDPI scale factor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturedDisplayGeometry {
+    pub display_id: u32,
+    pub logical_w: u32,
+    pub logical_h: u32,
+    pub scale_milli: u32,
+}
+
 /// Synchronous OS input injector (runs on the dedicated RT inject thread).
 pub trait InputInjector: Send {
     /// Inject a single canonical [`InputEvent`] into the local OS.
@@ -50,6 +59,17 @@ pub trait InputInjector: Send {
 
     /// Poll and release any stale virtual touchpad contacts if input has gone idle.
     fn poll_inactivity(&mut self) {}
+
+    /// Returns `true` when this injector supports direct UTF-8 text injection via [`Self::inject_text`].
+    fn supports_text_commit(&self) -> bool {
+        false
+    }
+
+    /// Inject a UTF-8 text string directly into the focused host application.
+    /// Returns `Ok(true)` if injected, or `Ok(false)` if unsupported on this backend.
+    fn inject_text(&mut self, _text: &str) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
 
     /// Zero-Stuck-Keys safety invariant: release every currently held (or dirty-release) key and
     /// mouse button in `key_state` with zero heap allocations.

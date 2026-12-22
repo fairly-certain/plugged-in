@@ -72,6 +72,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
     private final float[] touchYs = new float[MAX_TOUCH_FINGERS];
     private final int[] touchPhases = new int[MAX_TOUCH_FINGERS];
     private final float[] normScratch = new float[2];
+    private final int[] vsyncGeomScratch = new int[7];
 
     private HandlerThread vsyncThread;
     private Handler vsyncHandler;
@@ -87,6 +88,14 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
     private int videoWidth = 0;
     private int videoHeight = 0;
     private volatile long lastPackedVideoSize = 0L;
+    private volatile boolean lastGeomValid = false;
+    private volatile int lastGeomDisplayId = 0;
+    private volatile int lastGeomGen = 0;
+    private volatile int lastGeomLogicalW = 0;
+    private volatile int lastGeomLogicalH = 0;
+    private volatile int lastGeomScaleMilli = 0;
+    private volatile int lastGeomEncodedW = 0;
+    private volatile int lastGeomEncodedH = 0;
     private volatile long lastPackedCursor = 0L;
     private volatile boolean hasReceivedCursor = false;
     private boolean cursorVisible = false;
@@ -139,6 +148,46 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
                             mainHandler.post(() -> {
                                 if (session == expectedSession && sessionGeneration == expectedGen) {
                                     setVideoSize(vw, vh);
+                                }
+                            });
+                        }
+                    }
+                    if (PluggedInNativeBridge.getDisplayGeometry(h, vsyncGeomScratch)
+                            && session == expectedSession
+                            && sessionGeneration == expectedGen) {
+                        final int displayId = vsyncGeomScratch[0];
+                        final int geomGen = vsyncGeomScratch[1];
+                        final int logicalW = vsyncGeomScratch[2];
+                        final int logicalH = vsyncGeomScratch[3];
+                        final int scaleMilli = vsyncGeomScratch[4];
+                        final int encodedW = vsyncGeomScratch[5];
+                        final int encodedH = vsyncGeomScratch[6];
+                        if (!lastGeomValid
+                                || displayId != lastGeomDisplayId
+                                || geomGen != lastGeomGen
+                                || logicalW != lastGeomLogicalW
+                                || logicalH != lastGeomLogicalH
+                                || scaleMilli != lastGeomScaleMilli
+                                || encodedW != lastGeomEncodedW
+                                || encodedH != lastGeomEncodedH) {
+                            lastGeomValid = true;
+                            lastGeomDisplayId = displayId;
+                            lastGeomGen = geomGen;
+                            lastGeomLogicalW = logicalW;
+                            lastGeomLogicalH = logicalH;
+                            lastGeomScaleMilli = scaleMilli;
+                            lastGeomEncodedW = encodedW;
+                            lastGeomEncodedH = encodedH;
+                            mainHandler.post(() -> {
+                                if (session == expectedSession && sessionGeneration == expectedGen) {
+                                    applyDisplayGeometry(
+                                            displayId,
+                                            geomGen,
+                                            logicalW,
+                                            logicalH,
+                                            scaleMilli,
+                                            encodedW,
+                                            encodedH);
                                 }
                             });
                         }
@@ -514,6 +563,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         lastPackedCursor = 0L;
         hasReceivedCursor = false;
         lastPackedVideoSize = 0L;
+        resetLastDisplayGeometry();
         final int mode = touchMode;
         newSession.withActiveHandleIfGeneration(
                 generation,
@@ -541,6 +591,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         releaseHeldPointerInputs(session, sessionGeneration);
         session = null;
         sessionGeneration = 0L;
+        resetLastDisplayGeometry();
         vsyncScheduled.set(false);
         synchronized (surfaceWaitLock) {
             lastNotifiedSurface = null;
@@ -556,6 +607,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
                 lastPackedCursor = 0L;
                 hasReceivedCursor = false;
                 lastPackedVideoSize = 0L;
+                resetLastDisplayGeometry();
                 cursorVisible = false;
                 cursorView.hide();
             }
@@ -804,6 +856,48 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         if (viewportTickScheduled) {
             viewportTickScheduled = false;
             Choreographer.getInstance().removeFrameCallback(viewportTickCallback);
+        }
+    }
+
+    private void resetLastDisplayGeometry() {
+        lastGeomValid = false;
+        lastGeomDisplayId = 0;
+        lastGeomGen = 0;
+        lastGeomLogicalW = 0;
+        lastGeomLogicalH = 0;
+        lastGeomScaleMilli = 0;
+        lastGeomEncodedW = 0;
+        lastGeomEncodedH = 0;
+        final long vp = viewportHandle;
+        if (vp != 0L) {
+            PluggedInNativeBridge.viewportResetDisplaySession(vp);
+        }
+    }
+
+    private void applyDisplayGeometry(
+            int displayId,
+            int generation,
+            int logicalW,
+            int logicalH,
+            int scaleMilli,
+            int encodedW,
+            int encodedH) {
+        if (encodedW > 0 && encodedH > 0) {
+            videoWidth = encodedW;
+            videoHeight = encodedH;
+        }
+        if (viewportHandle != 0L) {
+            PluggedInNativeBridge.viewportSetDisplayGeometry(
+                    viewportHandle,
+                    displayId,
+                    generation,
+                    logicalW,
+                    logicalH,
+                    scaleMilli,
+                    encodedW,
+                    encodedH,
+                    vpState);
+            applyViewportSnapshot(PluggedInViewportMath.unpackFlags(vpState));
         }
     }
 

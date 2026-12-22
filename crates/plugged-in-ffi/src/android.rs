@@ -12,14 +12,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use plugged_in_core::{
     MAX_TOUCH_FINGERS, TouchFramePoint, TouchGestureEngine, TouchMode, TouchPhase, TouchPoint,
-    ViewportInsets, empty_gesture_event_buf, empty_viewport_event_buf,
+    ViewportDisplayGeometry, ViewportInsets, empty_gesture_event_buf, empty_viewport_event_buf,
 };
 use plugged_in_media::android::{
     ANativeWindow, AndroidAvcEncoder, AndroidSurfaceDecoderFactory, SendNativeWindow,
 };
 use plugged_in_media::camera::CameraEncodeConfig;
 use plugged_in_media::{DecoderFactory, ReceiverVideoCapability, VideoFrame, now_monotonic_us};
-use plugged_in_protocol::{ScreenDialDirection, ViewerSessionGrant};
+use plugged_in_protocol::{DisplayGeometryData, ScreenDialDirection, ViewerSessionGrant};
 use plugged_in_session::camera::AndroidAvcCameraEncoder;
 use plugged_in_session::{
     CursorUpdate, FramePresentation, PeerDirectory, PinnedViewerConfig, PinnedViewerTransport,
@@ -108,6 +108,9 @@ fn vsync_registry() -> &'static Mutex<HashMap<JLong, Arc<VsyncNotify>>> {
 }
 
 /// Verified 0-based vtable slot indices in `struct JNINativeInterface` (`<jni.h>`).
+const JNI_IDX_GET_STRING_LENGTH: usize = 164;
+const JNI_IDX_GET_STRING_CHARS: usize = 165;
+const JNI_IDX_RELEASE_STRING_CHARS: usize = 166;
 const JNI_IDX_NEW_STRING_UTF: usize = 167;
 const JNI_IDX_GET_STRING_UTF_CHARS: usize = 169;
 const JNI_IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
@@ -115,11 +118,15 @@ const JNI_IDX_GET_ARRAY_LENGTH: usize = 171;
 const JNI_IDX_GET_BYTE_ARRAY_REGION: usize = 200;
 const JNI_IDX_GET_INT_ARRAY_REGION: usize = 203;
 const JNI_IDX_GET_FLOAT_ARRAY_REGION: usize = 205;
+const JNI_IDX_SET_INT_ARRAY_REGION: usize = 211;
 const JNI_IDX_SET_FLOAT_ARRAY_REGION: usize = 213;
 const JNI_IDX_EXCEPTION_CHECK: usize = 228;
 const JNI_IDX_GET_DIRECT_BUFFER_ADDRESS: usize = 230;
 const JNI_IDX_GET_DIRECT_BUFFER_CAPACITY: usize = 231;
 
+type GetStringLengthFn = unsafe extern "C" fn(*mut JNIEnv, JString) -> JInt;
+type GetStringCharsFn = unsafe extern "C" fn(*mut JNIEnv, JString, *mut u8) -> *const u16;
+type ReleaseStringCharsFn = unsafe extern "C" fn(*mut JNIEnv, JString, *const u16);
 type NewStringUtfFn = unsafe extern "C" fn(*mut JNIEnv, *const c_char) -> JString;
 type GetStringUtfCharsFn = unsafe extern "C" fn(*mut JNIEnv, JString, *mut u8) -> *const c_char;
 type ReleaseStringUtfCharsFn = unsafe extern "C" fn(*mut JNIEnv, JString, *const c_char);
@@ -128,6 +135,7 @@ type GetByteArrayRegionFn = unsafe extern "C" fn(*mut JNIEnv, JByteArray, JInt, 
 type GetIntArrayRegionFn = unsafe extern "C" fn(*mut JNIEnv, JIntArray, JInt, JInt, *mut JInt);
 type GetFloatArrayRegionFn =
     unsafe extern "C" fn(*mut JNIEnv, JFloatArray, JInt, JInt, *mut JFloat);
+type SetIntArrayRegionFn = unsafe extern "C" fn(*mut JNIEnv, JIntArray, JInt, JInt, *const JInt);
 type SetFloatArrayRegionFn =
     unsafe extern "C" fn(*mut JNIEnv, JFloatArray, JInt, JInt, *const JFloat);
 type ExceptionCheckFn = unsafe extern "C" fn(*mut JNIEnv) -> JBoolean;
@@ -198,6 +206,56 @@ unsafe fn jstring_to_option(env: *mut JNIEnv, jstr: JString) -> Option<String> {
     // SAFETY: Releases the buffer obtained from `GetStringUTFChars` above.
     unsafe { rel_fn(env, jstr, chars) };
     if out.is_empty() { None } else { Some(out) }
+}
+
+/// Convert a Java `String` (`jstring`) to a strict UTF-8 Rust `String` via UTF-16
+/// (`GetStringChars`) so astral-plane characters (emoji / surrogate pairs) round-trip losslessly
+/// and unpaired surrogates are rejected rather than replaced.
+///
+/// # Safety
+/// `env` must be a valid JNI thread environment pointer and `jstr` must be null or a valid
+/// `jstring` reference in `env`.
+unsafe fn jstring_to_utf8_strict(env: *mut JNIEnv, jstr: JString) -> Option<String> {
+    if env.is_null() || jstr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `env` is a valid non-null `JNIEnv*`.
+    let vtable = unsafe { *env };
+    if vtable.is_null() {
+        return None;
+    }
+    // SAFETY: Indices 164, 165, and 166 are `GetStringLength`, `GetStringChars`, and
+    // `ReleaseStringChars` verified against NDK 27.0 `<jni.h>`.
+    let (len_fn, get_fn, rel_fn): (GetStringLengthFn, GetStringCharsFn, ReleaseStringCharsFn) = unsafe {
+        (
+            std::mem::transmute::<*const c_void, GetStringLengthFn>(
+                *vtable.add(JNI_IDX_GET_STRING_LENGTH),
+            ),
+            std::mem::transmute::<*const c_void, GetStringCharsFn>(
+                *vtable.add(JNI_IDX_GET_STRING_CHARS),
+            ),
+            std::mem::transmute::<*const c_void, ReleaseStringCharsFn>(
+                *vtable.add(JNI_IDX_RELEASE_STRING_CHARS),
+            ),
+        )
+    };
+    // SAFETY: `jstr` is a valid non-null `jstring` in `env`.
+    let len = unsafe { len_fn(env, jstr) };
+    if len <= 0 {
+        return None;
+    }
+    let len_usize = usize::try_from(len).ok()?;
+    // SAFETY: `jstr` is a valid non-null `jstring` in `env`.
+    let chars = unsafe { get_fn(env, jstr, ptr::null_mut()) };
+    if chars.is_null() {
+        return None;
+    }
+    // SAFETY: `chars` points to `len_usize` UTF-16 code units owned by the JVM until release.
+    let utf16 = unsafe { std::slice::from_raw_parts(chars, len_usize) };
+    let decoded = String::from_utf16(utf16).ok();
+    // SAFETY: Releases the UTF-16 buffer obtained from `GetStringChars` above.
+    unsafe { rel_fn(env, jstr, chars) };
+    decoded
 }
 
 /// Allocate a new Java `String` from a Rust `&str`.
@@ -418,6 +476,7 @@ struct ProbeHost {
     vsync_notify: Arc<VsyncNotify>,
     cursor_packed: Arc<AtomicU64>,
     video_size_packed: Arc<AtomicU64>,
+    display_geometry: Arc<Mutex<Option<DisplayGeometryData>>>,
     connected_us: Arc<AtomicU64>,
     first_frame_us: Arc<AtomicU64>,
 }
@@ -544,6 +603,13 @@ impl ScreenShareHost for ProbeHost {
         }
     }
 
+    fn on_display_geometry(&self, geom: DisplayGeometryData) {
+        if let Ok(mut slot) = self.display_geometry.lock() {
+            *slot = Some(geom);
+        }
+        self.vsync_notify.signal_frame();
+    }
+
     fn on_drop_event(
         &self,
         stage: &'static str,
@@ -585,6 +651,7 @@ struct AndroidViewerHandle {
     vsync_drain_buf: Mutex<VecDeque<(u32, u64)>>,
     cursor_packed: Arc<AtomicU64>,
     video_size_packed: Arc<AtomicU64>,
+    display_geometry: Arc<Mutex<Option<DisplayGeometryData>>>,
     input_seq: AtomicU64,
     connected_us: Arc<AtomicU64>,
     first_frame_us: Arc<AtomicU64>,
@@ -812,6 +879,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let vsync_notify = Arc::new(VsyncNotify::new());
     let cursor_packed = Arc::new(AtomicU64::new(0));
     let video_size_packed = Arc::new(AtomicU64::new(0));
+    let display_geometry = Arc::new(Mutex::new(None));
     let connected_us = Arc::new(AtomicU64::new(0));
     let first_frame_us = Arc::new(AtomicU64::new(0));
     let probe_host = Arc::new(ProbeHost {
@@ -821,6 +889,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         vsync_notify: Arc::clone(&vsync_notify),
         cursor_packed: Arc::clone(&cursor_packed),
         video_size_packed: Arc::clone(&video_size_packed),
+        display_geometry: Arc::clone(&display_geometry),
         connected_us: Arc::clone(&connected_us),
         first_frame_us: Arc::clone(&first_frame_us),
     });
@@ -910,6 +979,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         vsync_drain_buf: Mutex::new(VecDeque::with_capacity(32)),
         cursor_packed,
         video_size_packed,
+        display_geometry,
         input_seq: AtomicU64::new(0),
         connected_us,
         first_frame_us,
@@ -1000,6 +1070,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let vsync_notify = Arc::new(VsyncNotify::new());
     let cursor_packed = Arc::new(AtomicU64::new(0));
     let video_size_packed = Arc::new(AtomicU64::new(0));
+    let display_geometry = Arc::new(Mutex::new(None));
     let connected_us = Arc::new(AtomicU64::new(0));
     let first_frame_us = Arc::new(AtomicU64::new(0));
     let probe_host = Arc::new(ProbeHost {
@@ -1009,6 +1080,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         vsync_notify: Arc::clone(&vsync_notify),
         cursor_packed: Arc::clone(&cursor_packed),
         video_size_packed: Arc::clone(&video_size_packed),
+        display_geometry: Arc::clone(&display_geometry),
         connected_us: Arc::clone(&connected_us),
         first_frame_us: Arc::clone(&first_frame_us),
     });
@@ -1036,6 +1108,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         vsync_drain_buf: Mutex::new(VecDeque::with_capacity(32)),
         cursor_packed,
         video_size_packed,
+        display_geometry,
         input_seq: AtomicU64::new(0),
         connected_us,
         first_frame_us,
@@ -1405,6 +1478,112 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         pressed != 0,
         now_monotonic_us(),
     ));
+}
+
+/// Return `true` when the active pinned session supports reliable UTF-8 text commits.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_supportsTextCommit(
+    _env: *mut JNIEnv,
+    _cls: JClass,
+    handle: JLong,
+) -> JBoolean {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let Some(ViewerSessionBackend::Pinned { handle, .. }) = (unsafe { viewer_session(handle) })
+    else {
+        return 0;
+    };
+    JBoolean::from(handle.supports_text_commit())
+}
+
+/// Queue a reliable UTF-8 text commit over the active pinned session's control channel.
+/// Uses UTF-16 (`GetStringChars`) to preserve astral-plane Unicode losslessly.
+///
+/// # Safety
+/// `env` must be valid, `handle` must be `0` or a live handle, and `text` must be null or a
+/// valid `jstring`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_sendTextCommit(
+    env: *mut JNIEnv,
+    _cls: JClass,
+    handle: JLong,
+    text: JString,
+) -> JBoolean {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    let Some(ViewerSessionBackend::Pinned { handle, .. }) = (unsafe { viewer_session(handle) })
+    else {
+        return 0;
+    };
+    // SAFETY: `env` and `text` are valid JNI arguments on this thread.
+    let Some(utf8) = (unsafe { jstring_to_utf8_strict(env, text) }) else {
+        return 0;
+    };
+    JBoolean::from(handle.send_text_commit(&utf8))
+}
+
+/// Cancel any queued, not-yet-sent UTF-8 text commits on the active pinned session.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_cancelTextCommits(
+    _env: *mut JNIEnv,
+    _cls: JClass,
+    handle: JLong,
+) {
+    // SAFETY: Caller guarantees `handle` is `0` or a live handle.
+    if let Some(ViewerSessionBackend::Pinned { handle, .. }) = unsafe { viewer_session(handle) } {
+        handle.cancel_pending_text_commits();
+    }
+}
+
+/// Read the latest explicit display geometry into `out_geom` (`int[7]`):
+/// `[display_id, generation, logical_w, logical_h, scale_milli, encoded_w, encoded_h]`.
+///
+/// # Safety
+/// `env` must be valid, `handle` must be `0` or a live handle, and `out_geom` must be null or a
+/// valid `jintArray`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_getDisplayGeometry(
+    env: *mut JNIEnv,
+    _cls: JClass,
+    handle: JLong,
+    out_geom: JIntArray,
+) -> JBoolean {
+    if handle == 0 || env.is_null() || out_geom.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `AndroidViewerHandle` pointer.
+    let viewer = unsafe { &*(handle as *const AndroidViewerHandle) };
+    let Some(g) = viewer.display_geometry.lock().ok().and_then(|slot| *slot) else {
+        return 0;
+    };
+    // SAFETY: Valid JNI env and array checked for null; vtable indices verified against NDK 27.0.
+    unsafe {
+        let vtable = *env;
+        if vtable.is_null() {
+            return 0;
+        }
+        let get_len: GetArrayLengthFn = std::mem::transmute(*vtable.add(JNI_IDX_GET_ARRAY_LENGTH));
+        if get_len(env, out_geom) < 7 {
+            return 0;
+        }
+        let packed: [JInt; 7] = [
+            g.display_id as i32,
+            g.generation as i32,
+            i32::from(g.logical_w),
+            i32::from(g.logical_h),
+            i32::from(g.scale_milli),
+            i32::from(g.encoded_w),
+            i32::from(g.encoded_h),
+        ];
+        let set_region: SetIntArrayRegionFn =
+            std::mem::transmute(*vtable.add(JNI_IDX_SET_INT_ARRAY_REGION));
+        set_region(env, out_geom, 0, 7, packed.as_ptr());
+        JBoolean::from(!jni_exception_check(env))
+    }
 }
 
 /// Send an ungated 3x redundant `ReleaseAll` burst to clear any held remote keys/buttons.
@@ -2328,6 +2507,61 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let snap = handle.set_video_size(video_w as u32, video_h as u32);
     // SAFETY: Valid JNI env and array checked inside helper.
     unsafe { jni_write_viewport_state(env, out_state, snap) };
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_viewportSetDisplayGeometry(
+    env: *mut JNIEnv,
+    _cls: JClass,
+    vp_handle: JLong,
+    display_id: JInt,
+    generation: JInt,
+    logical_w: JInt,
+    logical_h: JInt,
+    scale_milli: JInt,
+    encoded_w: JInt,
+    encoded_h: JInt,
+    out_state: JFloatArray,
+) {
+    let is_clear = display_id == 0
+        && logical_w == 0
+        && logical_h == 0
+        && scale_milli == 0
+        && encoded_w == 0
+        && encoded_h == 0;
+    if vp_handle == 0
+        || (!is_clear && (logical_w <= 0 || logical_h <= 0 || encoded_w <= 0 || encoded_h <= 0))
+    {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp_handle` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp_handle as *const ViewportHandle) };
+    let snap = handle.set_display_geometry(ViewportDisplayGeometry {
+        display_id: display_id as u32,
+        generation: generation as u32,
+        logical_w: logical_w as u32,
+        logical_h: logical_h as u32,
+        scale_milli: scale_milli.max(0) as u32,
+        encoded_w: encoded_w as u32,
+        encoded_h: encoded_h as u32,
+    });
+    // SAFETY: Valid JNI env and array checked inside helper.
+    unsafe { jni_write_viewport_state(env, out_state, snap) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_nativeViewportResetDisplaySession(
+    _env: *mut JNIEnv,
+    _clazz: JClass,
+    vp: JLong,
+) {
+    if vp == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `vp` is a live `ViewportHandle`.
+    let handle = unsafe { &*(vp as *const ViewportHandle) };
+    handle.reset_display_session();
 }
 
 #[unsafe(no_mangle)]

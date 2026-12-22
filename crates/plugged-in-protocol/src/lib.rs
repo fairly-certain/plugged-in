@@ -16,12 +16,14 @@ pub mod key_translator;
 pub mod mobile;
 pub mod permissions;
 pub mod seat;
+pub mod text_commit;
 pub mod wan;
 
 pub use barrier::{Edge, EdgeBarrier, EdgeBarrierConfig};
 pub use control::{
-    ControlMessage, CursorShapeData, DisplayRect, DisplayTopology, MAX_CURSOR_DIM,
-    PeerCapabilities, QualityPreset, ReceiverTelemetry, VideoAckData,
+    ControlMessage, CursorShapeData, DisplayGeometryData, DisplayRect, DisplayTopology,
+    InputCapabilitiesData, MAX_CURSOR_DIM, MAX_TEXT_COMMIT_UTF8_BYTES, PeerCapabilities,
+    QualityPreset, ReceiverTelemetry, TextCommitAckData, TextCommitData, VideoAckData,
 };
 pub use cursor::{
     CURSOR_HOTSPOT_Q4_SCALE, CURSOR_SCALE_1X_Q8, CURSOR_SCALE_2X_Q8, CapturedDisplayGeometry,
@@ -70,6 +72,10 @@ pub use seat::{
     SeatOffer, SeatReadiness, SeatRequest, SeatResponse, SeatRole, SeatSummary,
     VideoChromaCapabilities, ViewerSessionGrant, is_valid_session_binding_token,
     negotiate_pifs_capabilities, negotiate_video_chroma,
+};
+pub use text_commit::{
+    MAX_QUEUED_TEXT_CHUNKS, TEXT_COMMIT_MAX_RETRIES, TEXT_COMMIT_RETRY_INTERVAL_US,
+    TextCommitDecision, TextCommitDeduper, TextCommitReliabilityQueue, normalize_and_chunk_utf8,
 };
 pub use wan::{
     CarrierTier, FORBIDDEN_PUBLIC_RELAY_DOMAINS, IrohEndpointsError, IrohSessionEndpoints,

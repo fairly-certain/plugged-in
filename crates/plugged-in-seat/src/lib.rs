@@ -739,6 +739,43 @@ impl InputInjector for TrackedInjector {
         }
     }
 
+    fn supports_text_commit(&self) -> bool {
+        if self.0.revoked.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.revoked.load(Ordering::Acquire) {
+            return false;
+        }
+        guard
+            .as_ref()
+            .is_some_and(|st| st.inner.supports_text_commit())
+    }
+
+    fn inject_text(&mut self, text: &str) -> Result<bool, PlatformError> {
+        if self.0.revoked.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.revoked.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let Some(st) = guard.as_mut() else {
+            return Ok(false);
+        };
+        let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
+        let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
+        st.inner.inject_text(text)
+    }
+
     fn release_all(&mut self, key_state: &mut ReceiverKeyState) -> Result<(), PlatformError> {
         // F-13 Blocker 3: once teardown has closed, a detached session A's late
         // `InputInjectorGuard::drop` must NEVER release successor session B's keys.
@@ -12677,5 +12714,50 @@ mod tests {
         viewer1.svc.shutdown_active().await;
         viewer2.svc.shutdown_active().await;
         viewer3.svc.shutdown_active().await;
+    }
+
+    #[test]
+    fn tracked_injector_forwards_text_commit_and_stops_after_revocation() {
+        struct RecordingTextInjector {
+            calls: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        impl InputInjector for RecordingTextInjector {
+            fn inject(
+                &mut self,
+                _event: &plugged_in_protocol::InputEvent,
+            ) -> Result<(), PlatformError> {
+                Ok(())
+            }
+
+            fn warp_normalized(&mut self, _norm_x: f64, _norm_y: f64) -> Result<(), PlatformError> {
+                Ok(())
+            }
+
+            fn supports_text_commit(&self) -> bool {
+                true
+            }
+
+            fn inject_text(&mut self, text: &str) -> Result<bool, PlatformError> {
+                self.calls.lock().unwrap().push(text.to_string());
+                Ok(true)
+            }
+        }
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fence = Arc::new(SeatResourceFence::default());
+        let fallback = InputReleaseFallback::new(fence);
+        let mut injector = fallback.install(Box::new(RecordingTextInjector {
+            calls: Arc::clone(&calls),
+        }));
+
+        assert!(injector.supports_text_commit());
+        assert_eq!(injector.inject_text("Fáilte 🌍").unwrap(), true);
+        assert_eq!(*calls.lock().unwrap(), vec!["Fáilte 🌍".to_string()]);
+
+        fallback.revoke();
+        assert!(!injector.supports_text_commit());
+        assert_eq!(injector.inject_text("after revoke").unwrap(), false);
+        assert_eq!(*calls.lock().unwrap(), vec!["Fáilte 🌍".to_string()]);
     }
 }

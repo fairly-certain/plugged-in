@@ -6,8 +6,8 @@
 use std::sync::Mutex;
 
 use plugged_in_core::{
-    MAX_VIEWPORT_EVENTS, TouchFramePoint, TouchMode, TouchPhase, ViewportConfig, ViewportInsets,
-    ViewportSnapshot, ViewportTouchEngine,
+    MAX_VIEWPORT_EVENTS, TouchFramePoint, TouchMode, TouchPhase, ViewportConfig,
+    ViewportDisplayGeometry, ViewportInsets, ViewportSnapshot, ViewportTouchEngine,
 };
 use plugged_in_protocol::InputEvent;
 
@@ -152,6 +152,22 @@ impl ViewportHandle {
                 e.take_snapshot()
             })
             .unwrap_or_default()
+    }
+
+    pub fn set_display_geometry(&self, geom: ViewportDisplayGeometry) -> ViewportSnapshot {
+        self.engine
+            .lock()
+            .map(|mut e| {
+                e.set_display_geometry(geom);
+                e.take_snapshot()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn reset_display_session(&self) {
+        if let Ok(mut e) = self.engine.lock() {
+            e.reset_display_session();
+        }
     }
 
     pub fn set_reduce_motion(&self, reduce_motion: bool) -> ViewportSnapshot {

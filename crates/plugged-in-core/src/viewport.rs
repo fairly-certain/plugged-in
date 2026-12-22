@@ -51,6 +51,32 @@ pub const VIEWPORT_FLAG_CONTINUOUS_TICK: u32 = 1 << 7;
 const EPS: f32 = 1e-4;
 const SNAP_ANIM_DURATION_US: u64 = 140_000;
 const PREDICTED_CURSOR_SETTLE_US: u64 = 120_000;
+const MAX_SAVED_DISPLAY_VIEWPORTS: usize = 4;
+
+/// Explicit display identity, generation, logical dimensions, HiDPI scale, and encoded stream
+/// dimensions for multi-monitor and ABR-aware viewport preservation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewportDisplayGeometry {
+    pub display_id: u32,
+    pub generation: u32,
+    pub logical_w: u32,
+    pub logical_h: u32,
+    /// Scale factor in thousandths (`1000` = 1.0x, `2000` = 2.0x Retina/HiDPI).
+    pub scale_milli: u32,
+    pub encoded_w: u32,
+    pub encoded_h: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SavedDisplayViewport {
+    display_id: u32,
+    logical_aspect: f32,
+    zoom: f32,
+    anchor_norm_x: f32,
+    anchor_norm_y: f32,
+    last_nonzero_zoom: f32,
+    lru_tick: u64,
+}
 
 /// Safe-area and overlay bar insets in logical view points/dp.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -279,6 +305,10 @@ pub struct ViewportTouchEngine {
     insets: ViewportInsets,
     video_w: u32,
     video_h: u32,
+    display_geom: Option<ViewportDisplayGeometry>,
+    last_geom_generation: u32,
+    saved_displays: [Option<SavedDisplayViewport>; MAX_SAVED_DISPLAY_VIEWPORTS],
+    saved_display_tick: u64,
     fit_w: f32,
     fit_h: f32,
     max_zoom: f32,
@@ -346,6 +376,10 @@ impl ViewportTouchEngine {
             insets: ViewportInsets::new(0.0, 0.0, 0.0, 0.0),
             video_w: 0,
             video_h: 0,
+            display_geom: None,
+            last_geom_generation: 0,
+            saved_displays: [None; MAX_SAVED_DISPLAY_VIEWPORTS],
+            saved_display_tick: 0,
             fit_w: 0.0,
             fit_h: 0.0,
             max_zoom: MIN_MAX_ZOOM,
@@ -554,14 +588,263 @@ impl ViewportTouchEngine {
         self.transform_dirty = true;
     }
 
+    /// Drop any previously advertised explicit display geometry and revert cleanly to `1.0x` fit
+    /// while preserving `video_w`/`video_h` for aspect-ratio fallback.
+    pub fn clear_display_geometry(&mut self, generation: u32) {
+        if self.last_geom_generation > 0 && generation < self.last_geom_generation {
+            return;
+        }
+        if generation > 0 {
+            self.last_geom_generation = generation;
+        }
+        self.display_geom = None;
+        self.animation = None;
+        self.zoom = MIN_ZOOM;
+        self.origin_x = 0.0;
+        self.origin_y = 0.0;
+        self.last_nonzero_zoom = self.config.default_toggle_zoom;
+        self.recompute_fit_metrics();
+        self.clamp_origin();
+        self.invalidate_direct_tap();
+        self.transform_dirty = true;
+    }
+
+    /// Update explicit multi-monitor / HiDPI display geometry.
+    ///
+    /// - An all-zero geometry payload (except `generation`) is treated as an explicit clear
+    ///   sentinel and delegates to [`Self::clear_display_geometry`].
+    /// - Same `display_id` and logical aspect (within 1%): preserves zoom and focal pan (ABR
+    ///   downscale or HiDPI scale change), re-clamping zoom and active animation bounds.
+    /// - Different `display_id`: saves the previous display's viewport into a 4-slot LRU table and
+    ///   restores the target display if saved with matching logical aspect, otherwise resets to fit.
+    /// - Same `display_id` with changed logical aspect (e.g. rotated monitor): clears saved state
+    ///   and resets to fit.
+    pub fn set_display_geometry(&mut self, geom: ViewportDisplayGeometry) {
+        if geom.display_id == 0
+            && geom.logical_w == 0
+            && geom.logical_h == 0
+            && geom.scale_milli == 0
+            && geom.encoded_w == 0
+            && geom.encoded_h == 0
+        {
+            self.clear_display_geometry(geom.generation);
+            return;
+        }
+        if geom.logical_w == 0 || geom.logical_h == 0 || geom.encoded_w == 0 || geom.encoded_h == 0
+        {
+            return;
+        }
+        if self.last_geom_generation > 0 && geom.generation < self.last_geom_generation {
+            return;
+        }
+        if self.display_geom == Some(geom)
+            && self.video_w == geom.encoded_w
+            && self.video_h == geom.encoded_h
+        {
+            return;
+        }
+
+        let prev_geom = self.display_geom;
+        let prev_video_w = self.video_w;
+        let prev_video_h = self.video_h;
+        let new_logical_aspect = (geom.logical_w as f32) / (geom.logical_h as f32);
+
+        self.display_geom = Some(geom);
+        if geom.generation > 0 {
+            self.last_geom_generation = geom.generation;
+        }
+        self.video_w = geom.encoded_w;
+        self.video_h = geom.encoded_h;
+
+        match prev_geom {
+            Some(prev) if prev.display_id == geom.display_id => {
+                let old_logical_aspect = (prev.logical_w as f32) / (prev.logical_h as f32);
+                if aspects_match(old_logical_aspect, new_logical_aspect) {
+                    // Case A: same display, ABR resolution or HiDPI scale change.
+                    let safe_c = self.safe_center();
+                    let had_fit = self.fit_w > EPS && self.fit_h > EPS;
+                    let (anchor_nx, anchor_ny) = if had_fit {
+                        self.inverse_unclamped(safe_c.0, safe_c.1)
+                    } else {
+                        (0.5, 0.5)
+                    };
+                    let old_zoom = self.zoom;
+                    self.recompute_fit_metrics();
+                    self.zoom = old_zoom.clamp(MIN_ZOOM, self.max_zoom);
+                    if had_fit
+                        && self.zoom > MIN_ZOOM + 0.001
+                        && self.fit_w > EPS
+                        && self.fit_h > EPS
+                    {
+                        self.origin_x = safe_c.0 - anchor_nx * self.content_w();
+                        self.origin_y = safe_c.1 - anchor_ny * self.content_h();
+                    }
+                    self.reclamp_animation_bounds();
+                } else {
+                    // Case C: same display, logical aspect changed (e.g. rotated monitor).
+                    self.clear_saved_display_viewport(geom.display_id);
+                    self.recompute_fit_metrics();
+                    self.animation = None;
+                    self.zoom = MIN_ZOOM;
+                    self.origin_x = 0.0;
+                    self.origin_y = 0.0;
+                }
+            }
+            Some(prev) => {
+                // Case B: different display_id (monitor switch, even if both are 16:9).
+                let prev_aspect = (prev.logical_w as f32) / (prev.logical_h as f32);
+                self.save_display_viewport(prev.display_id, prev_aspect);
+                self.recompute_fit_metrics();
+                self.animation = None;
+
+                if let Some(saved) = self.find_saved_display_viewport(geom.display_id) {
+                    if aspects_match(saved.logical_aspect, new_logical_aspect) {
+                        self.zoom = saved.zoom.clamp(MIN_ZOOM, self.max_zoom);
+                        self.last_nonzero_zoom = saved.last_nonzero_zoom;
+                        if self.zoom > MIN_ZOOM + 0.001 && self.fit_w > EPS && self.fit_h > EPS {
+                            let safe_c = self.safe_center();
+                            self.origin_x = safe_c.0 - saved.anchor_norm_x * self.content_w();
+                            self.origin_y = safe_c.1 - saved.anchor_norm_y * self.content_h();
+                        } else {
+                            self.origin_x = 0.0;
+                            self.origin_y = 0.0;
+                        }
+                    } else {
+                        self.clear_saved_display_viewport(geom.display_id);
+                        self.zoom = MIN_ZOOM;
+                        self.origin_x = 0.0;
+                        self.origin_y = 0.0;
+                        self.last_nonzero_zoom = 0.0;
+                    }
+                } else {
+                    self.zoom = MIN_ZOOM;
+                    self.origin_x = 0.0;
+                    self.origin_y = 0.0;
+                    self.last_nonzero_zoom = 0.0;
+                }
+            }
+            None => {
+                let had_video = prev_video_w > 0 && prev_video_h > 0;
+                let keep_legacy = had_video
+                    && aspects_match(
+                        (prev_video_w as f32) / (prev_video_h as f32),
+                        new_logical_aspect,
+                    );
+                self.recompute_fit_metrics();
+                if keep_legacy {
+                    self.zoom = self.zoom.clamp(MIN_ZOOM, self.max_zoom);
+                    self.reclamp_animation_bounds();
+                } else {
+                    self.animation = None;
+                    self.zoom = MIN_ZOOM;
+                    self.origin_x = 0.0;
+                    self.origin_y = 0.0;
+                }
+            }
+        }
+
+        self.clamp_origin();
+        self.invalidate_direct_tap();
+        self.transform_dirty = true;
+    }
+
+    fn save_display_viewport(&mut self, display_id: u32, logical_aspect: f32) {
+        let (anchor_norm_x, anchor_norm_y) = if self.fit_w > EPS && self.fit_h > EPS {
+            let safe_c = self.safe_center();
+            let (nx, ny) = self.inverse_unclamped(safe_c.0, safe_c.1);
+            (sanitize_unit(nx), sanitize_unit(ny))
+        } else {
+            (0.5, 0.5)
+        };
+        self.saved_display_tick = self.saved_display_tick.wrapping_add(1);
+        let entry = SavedDisplayViewport {
+            display_id,
+            logical_aspect,
+            zoom: self.zoom,
+            anchor_norm_x,
+            anchor_norm_y,
+            last_nonzero_zoom: self.last_nonzero_zoom,
+            lru_tick: self.saved_display_tick,
+        };
+        if let Some(slot) = self
+            .saved_displays
+            .iter_mut()
+            .find(|s| s.is_some_and(|e| e.display_id == display_id))
+        {
+            *slot = Some(entry);
+            return;
+        }
+        if let Some(empty) = self.saved_displays.iter_mut().find(|s| s.is_none()) {
+            *empty = Some(entry);
+            return;
+        }
+        // All 4 slots occupied: evict least-recently-used.
+        let mut oldest_idx = 0usize;
+        let mut oldest_tick = u64::MAX;
+        for (idx, slot) in self.saved_displays.iter().enumerate() {
+            if let Some(e) = slot
+                && e.lru_tick <= oldest_tick
+            {
+                oldest_tick = e.lru_tick;
+                oldest_idx = idx;
+            }
+        }
+        self.saved_displays[oldest_idx] = Some(entry);
+    }
+
+    fn find_saved_display_viewport(&mut self, display_id: u32) -> Option<SavedDisplayViewport> {
+        self.saved_display_tick = self.saved_display_tick.wrapping_add(1);
+        let tick = self.saved_display_tick;
+        for slot in &mut self.saved_displays {
+            if let Some(entry) = slot
+                && entry.display_id == display_id
+            {
+                entry.lru_tick = tick;
+                return Some(*entry);
+            }
+        }
+        None
+    }
+
+    fn clear_saved_display_viewport(&mut self, display_id: u32) {
+        for slot in &mut self.saved_displays {
+            if slot.is_some_and(|e| e.display_id == display_id) {
+                *slot = None;
+            }
+        }
+    }
+
     /// Update decoded remote video dimensions in pixels.
     ///
-    /// - First video size sets fit geometry cleanly.
-    /// - Same aspect ratio (within 1%, e.g. ABR downscale/upscale) preserves zoom and pan,
-    ///   re-clamping any active zoom animation to the new `max_zoom`.
-    /// - Aspect change over 1% resets cleanly to fit.
+    /// - When [`Self::set_display_geometry`] is active, updates `encoded_w`/`encoded_h` without
+    ///   resetting same-display zoom.
+    /// - For legacy hosts (`display_geom` is `None`): first video size sets fit geometry cleanly;
+    ///   same aspect ratio (within 1%, e.g. ABR downscale/upscale) preserves zoom and pan,
+    ///   re-clamping any active zoom animation to the new `max_zoom`; aspect change over 1% resets
+    ///   cleanly to fit.
     pub fn set_video_size(&mut self, video_w: u32, video_h: u32) {
         if video_w == 0 || video_h == 0 {
+            return;
+        }
+        if let Some(mut geom) = self.display_geom {
+            if geom.encoded_w == video_w
+                && geom.encoded_h == video_h
+                && self.video_w == video_w
+                && self.video_h == video_h
+            {
+                return;
+            }
+            geom.encoded_w = video_w;
+            geom.encoded_h = video_h;
+            self.display_geom = Some(geom);
+            self.video_w = video_w;
+            self.video_h = video_h;
+            self.recompute_fit_metrics();
+            self.zoom = self.zoom.clamp(MIN_ZOOM, self.max_zoom);
+            self.reclamp_animation_bounds();
+            self.clamp_origin();
+            self.invalidate_direct_tap();
+            self.transform_dirty = true;
             return;
         }
         if self.video_w == video_w && self.video_h == video_h {
@@ -571,7 +854,7 @@ impl ViewportTouchEngine {
         let aspect_changed = if had_video {
             let old_aspect = (self.video_w as f32) / (self.video_h as f32);
             let new_aspect = (video_w as f32) / (video_h as f32);
-            ((new_aspect - old_aspect).abs() / old_aspect) > 0.01
+            !aspects_match(old_aspect, new_aspect)
         } else {
             false
         };
@@ -683,6 +966,26 @@ impl ViewportTouchEngine {
             self.last_nonzero_zoom = self.zoom;
         }
         self.animate_or_set_zoom(MIN_ZOOM, self.safe_center(), (0.5, 0.5), ts_us);
+    }
+
+    /// Clear all per-session display geometry, generation fencing, and saved per-display
+    /// viewports, resetting the viewport transform cleanly back to `1.0x` fit.
+    pub fn reset_display_session(&mut self) {
+        self.display_geom = None;
+        self.last_geom_generation = 0;
+        self.saved_displays = [None; MAX_SAVED_DISPLAY_VIEWPORTS];
+        self.saved_display_tick = 0;
+        self.video_w = 0;
+        self.video_h = 0;
+        self.zoom = MIN_ZOOM;
+        self.origin_x = 0.0;
+        self.origin_y = 0.0;
+        self.last_nonzero_zoom = self.config.default_toggle_zoom;
+        self.animation = None;
+        self.recompute_fit_metrics();
+        self.clamp_origin();
+        self.invalidate_direct_tap();
+        self.transform_dirty = true;
     }
 
     /// Programmatic multiplicative zoom (for example VoiceOver/TalkBack actions).
@@ -2074,6 +2377,15 @@ fn clamp_axis(
         let max_o = inset_start;
         origin.clamp(min_o, max_o)
     }
+}
+
+#[inline]
+fn aspects_match(old_aspect: f32, new_aspect: f32) -> bool {
+    old_aspect.is_finite()
+        && new_aspect.is_finite()
+        && old_aspect > EPS
+        && new_aspect > EPS
+        && ((new_aspect - old_aspect).abs() / old_aspect) <= 0.01
 }
 
 #[inline]
@@ -3670,5 +3982,394 @@ mod tests {
         let anim_snap = vp.take_snapshot();
         assert_ne!(anim_snap.flags & VIEWPORT_FLAG_NEEDS_TICK, 0);
         assert_ne!(anim_snap.flags & VIEWPORT_FLAG_CONTINUOUS_TICK, 0);
+    }
+
+    #[test]
+    fn display_geometry_abr_downscale_preserves_zoom_and_clamps_max_zoom() {
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: true,
+            ..ViewportConfig::default()
+        });
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 1,
+            generation: 1,
+            logical_w: 1920,
+            logical_h: 1080,
+            scale_milli: 2000,
+            encoded_w: 3840,
+            encoded_h: 2160,
+        });
+        vp.zoom_by(3.0, 100_000);
+        vp.pan_by(-120.0, 0.0);
+        let safe_c = vp.safe_center();
+        let focal_before = vp.inverse_unclamped(safe_c.0, safe_c.1);
+        let max_before = vp.max_zoom();
+        assert!(max_before > 9.5);
+
+        // ABR downscale on same display_id & logical size preserves zoom and focal point.
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 1,
+            generation: 2,
+            logical_w: 1920,
+            logical_h: 1080,
+            scale_milli: 2000,
+            encoded_w: 1920,
+            encoded_h: 1080,
+        });
+        assert!((vp.zoom() - 3.0).abs() < 1e-4);
+        let focal_after = vp.inverse_unclamped(safe_c.0, safe_c.1);
+        assert!((focal_after.0 - focal_before.0).abs() < 1e-4);
+        assert!((focal_after.1 - focal_before.1).abs() < 1e-4);
+        // 1920 / 390 = 4.923 -> max_zoom clamped lower than 4K.
+        assert!(vp.max_zoom() < max_before);
+        assert!((vp.max_zoom() - (1920.0 / 390.0)).abs() < 1e-3);
+
+        // Further zoom to 4.8x then ABR drop to 1280x720 clamps zoom to MIN_MAX_ZOOM (4.0x).
+        vp.zoom_by(4.8 / vp.zoom(), 200_000);
+        assert!((vp.zoom() - 4.8).abs() < 1e-3);
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 1,
+            generation: 3,
+            logical_w: 1920,
+            logical_h: 1080,
+            scale_milli: 2000,
+            encoded_w: 1280,
+            encoded_h: 720,
+        });
+        assert!((vp.zoom() - MIN_MAX_ZOOM).abs() < 1e-4);
+        assert!((vp.max_zoom() - MIN_MAX_ZOOM).abs() < 1e-4);
+    }
+
+    #[test]
+    fn display_geometry_switch_same_aspect_resets_and_restores_per_display() {
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: true,
+            ..ViewportConfig::default()
+        });
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        let mon1 = ViewportDisplayGeometry {
+            display_id: 1,
+            generation: 1,
+            logical_w: 1920,
+            logical_h: 1080,
+            scale_milli: 1000,
+            encoded_w: 1920,
+            encoded_h: 1080,
+        };
+        let mon2 = ViewportDisplayGeometry {
+            display_id: 2,
+            generation: 1,
+            logical_w: 2560,
+            logical_h: 1440,
+            scale_milli: 1000,
+            encoded_w: 2560,
+            encoded_h: 1440,
+        };
+        vp.set_display_geometry(mon1);
+        vp.zoom_by(2.75, 100_000);
+        vp.pan_by(-140.0, 0.0);
+        let safe_c = vp.safe_center();
+        let mon1_focal = vp.inverse_unclamped(safe_c.0, safe_c.1);
+
+        // Switch to Monitor 2 (also 16:9) -> must reset cleanly to 1.0x fit!
+        vp.set_display_geometry(mon2);
+        assert!((vp.zoom() - MIN_ZOOM).abs() < 1e-4);
+
+        // Switch back to Monitor 1 -> restores zoom & focal point!
+        vp.set_display_geometry(mon1);
+        assert!((vp.zoom() - 2.75).abs() < 1e-4);
+        let restored_focal = vp.inverse_unclamped(safe_c.0, safe_c.1);
+        assert!((restored_focal.0 - mon1_focal.0).abs() < 1e-3);
+        assert!((restored_focal.1 - mon1_focal.1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn display_geometry_rotation_resets_and_stale_generation_ignored() {
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: true,
+            ..ViewportConfig::default()
+        });
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 7,
+            generation: 5,
+            logical_w: 1920,
+            logical_h: 1080,
+            scale_milli: 2000,
+            encoded_w: 3840,
+            encoded_h: 2160,
+        });
+        vp.zoom_by(2.5, 100_000);
+        assert!((vp.zoom() - 2.5).abs() < 1e-4);
+
+        // Stale generation (4 < 5) for same display_id must be ignored completely.
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 7,
+            generation: 4,
+            logical_w: 1080,
+            logical_h: 1920,
+            scale_milli: 2000,
+            encoded_w: 1080,
+            encoded_h: 1920,
+        });
+        assert!((vp.zoom() - 2.5).abs() < 1e-4);
+        assert_eq!(vp.video_w, 3840);
+        assert_eq!(vp.video_h, 2160);
+
+        // Newer generation (6) rotating 16:9 -> 9:16 resets cleanly to fit.
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 7,
+            generation: 6,
+            logical_w: 1080,
+            logical_h: 1920,
+            scale_milli: 2000,
+            encoded_w: 2160,
+            encoded_h: 3840,
+        });
+        assert!((vp.zoom() - MIN_ZOOM).abs() < 1e-4);
+        assert_eq!(vp.video_w, 2160);
+        assert_eq!(vp.video_h, 3840);
+    }
+
+    #[test]
+    fn display_geometry_rejects_stale_generation_across_different_displays() {
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: true,
+            ..ViewportConfig::default()
+        });
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        let mon_a = ViewportDisplayGeometry {
+            display_id: 7,
+            generation: 5,
+            logical_w: 1920,
+            logical_h: 1080,
+            scale_milli: 2000,
+            encoded_w: 3840,
+            encoded_h: 2160,
+        };
+        vp.set_display_geometry(mon_a);
+        vp.zoom_by(2.5, 100_000);
+        assert!((vp.zoom() - 2.5).abs() < 1e-4);
+
+        // Stale generation (4 < 5) for a DIFFERENT display_id must still be rejected.
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 9,
+            generation: 4,
+            logical_w: 2560,
+            logical_h: 1440,
+            scale_milli: 1000,
+            encoded_w: 2560,
+            encoded_h: 1440,
+        });
+        assert_eq!(vp.display_geom, Some(mon_a));
+        assert!((vp.zoom() - 2.5).abs() < 1e-4);
+        assert_eq!(vp.video_w, 3840);
+        assert_eq!(vp.video_h, 2160);
+
+        // Newer generation (6 > 5) for display_id 9 is accepted.
+        let mon_b = ViewportDisplayGeometry {
+            display_id: 9,
+            generation: 6,
+            logical_w: 2560,
+            logical_h: 1440,
+            scale_milli: 1000,
+            encoded_w: 2560,
+            encoded_h: 1440,
+        };
+        vp.set_display_geometry(mon_b);
+        assert_eq!(vp.display_geom, Some(mon_b));
+        assert!((vp.zoom() - MIN_ZOOM).abs() < 1e-4);
+        assert_eq!(vp.video_w, 2560);
+        assert_eq!(vp.video_h, 1440);
+    }
+
+    #[test]
+    fn display_geometry_rejects_zero_generation_after_nonzero() {
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: true,
+            ..ViewportConfig::default()
+        });
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        let mon_a = ViewportDisplayGeometry {
+            display_id: 7,
+            generation: 5,
+            logical_w: 1920,
+            logical_h: 1080,
+            scale_milli: 2000,
+            encoded_w: 3840,
+            encoded_h: 2160,
+        };
+        vp.set_display_geometry(mon_a);
+        vp.zoom_by(2.25, 100_000);
+
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 8,
+            generation: 0,
+            logical_w: 1080,
+            logical_h: 1920,
+            scale_milli: 1000,
+            encoded_w: 1080,
+            encoded_h: 1920,
+        });
+        assert_eq!(vp.display_geom, Some(mon_a));
+        assert_eq!(vp.last_geom_generation, 5);
+        assert!((vp.zoom() - 2.25).abs() < 1e-4);
+        assert_eq!(vp.video_w, 3840);
+        assert_eq!(vp.video_h, 2160);
+    }
+
+    #[test]
+    fn display_geometry_reset_display_session_accepts_restarted_host_and_legacy_fallback() {
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: true,
+            ..ViewportConfig::default()
+        });
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 1,
+            generation: 10,
+            logical_w: 1920,
+            logical_h: 1080,
+            scale_milli: 2000,
+            encoded_w: 3840,
+            encoded_h: 2160,
+        });
+        vp.zoom_by(3.0, 100_000);
+
+        // Reset session: restarted host B starting at generation 1 must be accepted cleanly.
+        vp.reset_display_session();
+        assert_eq!(vp.display_geom, None);
+        assert_eq!(vp.last_geom_generation, 0);
+        assert!(vp.saved_displays.iter().all(Option::is_none));
+        assert!((vp.zoom() - MIN_ZOOM).abs() < 1e-4);
+
+        let host_b = ViewportDisplayGeometry {
+            display_id: 2,
+            generation: 1,
+            logical_w: 2560,
+            logical_h: 1440,
+            scale_milli: 1000,
+            encoded_w: 2560,
+            encoded_h: 1440,
+        };
+        vp.set_display_geometry(host_b);
+        assert_eq!(vp.display_geom, Some(host_b));
+        assert_eq!(vp.last_geom_generation, 1);
+        assert_eq!(vp.video_w, 2560);
+        assert_eq!(vp.video_h, 1440);
+
+        // Reset again: legacy host without VGEO uses aspect-ratio fallback with no stale geometry.
+        vp.zoom_by(2.5, 200_000);
+        vp.reset_display_session();
+        vp.set_video_size(1920, 1080);
+        assert_eq!(vp.display_geom, None);
+        assert_eq!(vp.video_w, 1920);
+        assert_eq!(vp.video_h, 1080);
+        vp.zoom_by(2.0, 300_000);
+        assert!((vp.zoom() - 2.0).abs() < 1e-4);
+        // Same aspect ABR downscale preserves zoom.
+        vp.set_video_size(1280, 720);
+        assert!((vp.zoom() - 2.0).abs() < 1e-4);
+        // Aspect change resets cleanly to fit.
+        vp.set_video_size(1080, 1920);
+        assert!((vp.zoom() - MIN_ZOOM).abs() < 1e-4);
+    }
+
+    #[test]
+    fn display_geometry_clear_sentinel_drops_active_geometry_and_updates_generation() {
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: true,
+            ..ViewportConfig::default()
+        });
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        let active = ViewportDisplayGeometry {
+            display_id: 42,
+            generation: 5,
+            logical_w: 1920,
+            logical_h: 1080,
+            scale_milli: 2000,
+            encoded_w: 3840,
+            encoded_h: 2160,
+        };
+        vp.set_display_geometry(active);
+        vp.zoom_by(2.5, 100_000);
+        assert!((vp.zoom() - 2.5).abs() < 1e-4);
+
+        // Stale clear sentinel (lower generation) must be ignored.
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 0,
+            generation: 4,
+            logical_w: 0,
+            logical_h: 0,
+            scale_milli: 0,
+            encoded_w: 0,
+            encoded_h: 0,
+        });
+        assert_eq!(vp.display_geom, Some(active));
+        assert_eq!(vp.last_geom_generation, 5);
+        assert!((vp.zoom() - 2.5).abs() < 1e-4);
+
+        // Valid clear sentinel bumps generation, clears active geometry, resets zoom, and keeps
+        // video_w/video_h intact for aspect-ratio fallback.
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 0,
+            generation: 7,
+            logical_w: 0,
+            logical_h: 0,
+            scale_milli: 0,
+            encoded_w: 0,
+            encoded_h: 0,
+        });
+        assert_eq!(vp.display_geom, None);
+        assert_eq!(vp.last_geom_generation, 7);
+        assert!((vp.zoom() - MIN_ZOOM).abs() < 1e-4);
+        assert_eq!(vp.video_w, 3840);
+        assert_eq!(vp.video_h, 2160);
+
+        // Subsequent stale display geometry (including gen 6 and gen 0) is rejected.
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 99,
+            generation: 6,
+            logical_w: 2560,
+            logical_h: 1440,
+            scale_milli: 1000,
+            encoded_w: 2560,
+            encoded_h: 1440,
+        });
+        assert_eq!(vp.display_geom, None);
+        assert_eq!(vp.last_geom_generation, 7);
+        vp.set_display_geometry(ViewportDisplayGeometry {
+            display_id: 99,
+            generation: 0,
+            logical_w: 2560,
+            logical_h: 1440,
+            scale_milli: 1000,
+            encoded_w: 2560,
+            encoded_h: 1440,
+        });
+        assert_eq!(vp.display_geom, None);
+        assert_eq!(vp.last_geom_generation, 7);
+
+        // Newer generation is accepted again.
+        let newer = ViewportDisplayGeometry {
+            display_id: 99,
+            generation: 8,
+            logical_w: 2560,
+            logical_h: 1440,
+            scale_milli: 1000,
+            encoded_w: 2560,
+            encoded_h: 1440,
+        };
+        vp.set_display_geometry(newer);
+        assert_eq!(vp.display_geom, Some(newer));
+        assert_eq!(vp.last_geom_generation, 8);
     }
 }

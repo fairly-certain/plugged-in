@@ -55,6 +55,18 @@ typedef void (*plugged_in_ios_cursor_cb)(
     float scale
 );
 
+/// Explicit multi-monitor / HiDPI display geometry callback delivered from `VO` control leg.
+typedef void (*plugged_in_ios_display_geometry_cb)(
+    void *ctx,
+    uint32_t display_id,
+    uint32_t generation,
+    uint32_t logical_w,
+    uint32_t logical_h,
+    uint32_t scale_milli,
+    uint32_t encoded_w,
+    uint32_t encoded_h
+);
+
 void *plugged_in_ios_prepare_pinned_viewer_for_direction(
     int32_t direction_code,
     char **ready_json_out
@@ -84,6 +96,12 @@ void *plugged_in_ios_start_viewer(
 void plugged_in_ios_set_cursor_callback(
     void *handle,
     plugged_in_ios_cursor_cb cursor_cb,
+    void *cb_ctx
+);
+
+void plugged_in_ios_set_display_geometry_callback(
+    void *handle,
+    plugged_in_ios_display_geometry_cb cb,
     void *cb_ctx
 );
 
@@ -139,6 +157,16 @@ void plugged_in_ios_send_key(
     uint8_t pressed,
     uint64_t ts_us
 );
+
+uint8_t plugged_in_ios_supports_text_commit(void *handle);
+
+uint8_t plugged_in_ios_send_text_commit(
+    void *handle,
+    const uint8_t *utf8_ptr,
+    uintptr_t utf8_len
+);
+
+void plugged_in_ios_cancel_text_commits(void *handle);
 
 void plugged_in_ios_force_keyframe(void *handle);
 
@@ -347,6 +375,18 @@ void plugged_in_ios_viewport_set_video_size(
     uint32_t video_h,
     PluggedInViewportState *out
 );
+void plugged_in_ios_viewport_set_display_geometry(
+    void *vp,
+    uint32_t display_id,
+    uint32_t generation,
+    uint32_t logical_w,
+    uint32_t logical_h,
+    uint32_t scale_milli,
+    uint32_t encoded_w,
+    uint32_t encoded_h,
+    PluggedInViewportState *out
+);
+void plugged_in_ios_viewport_reset_display_session(void *vp);
 void plugged_in_ios_viewport_set_reduce_motion(
     void *vp,
     uint8_t reduce_motion,

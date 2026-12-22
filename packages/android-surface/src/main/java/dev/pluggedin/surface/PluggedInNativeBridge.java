@@ -273,6 +273,12 @@ public final class PluggedInNativeBridge {
         }
     }
 
+    public static void viewportResetDisplaySession(long vp) {
+        if (LOADED && vp != 0L) {
+            nativeViewportResetDisplaySession(vp);
+        }
+    }
+
     public static void viewportSetReduceMotion(long vp, boolean reduceMotion, float[] outState) {
         if (LOADED && vp != 0L && outState != null && outState.length >= VIEWPORT_STATE_FLOAT_LEN) {
             nativeViewportSetReduceMotion(vp, reduceMotion, outState);
@@ -537,6 +543,43 @@ public final class PluggedInNativeBridge {
                 captureTsUs);
     }
 
+    /**
+     * Returns {@code true} when the connected host has negotiated reliable UTF-8 text commit
+     * support for this session.
+     */
+    public static native boolean supportsTextCommit(long handle);
+
+    /**
+     * Submit a reliable UTF-8 text commit to the connected host. Returns {@code true} if queued.
+     */
+    public static native boolean sendTextCommit(long handle, String utf8Text);
+
+    /** Cancel any pending reliable UTF-8 text commits for the given session handle. */
+    public static native void cancelTextCommits(long handle);
+
+    /**
+     * Query the latest host-advertised display geometry into a 7-element {@code int[]} buffer:
+     * {@code [displayId, generation, logicalW, logicalH, scaleMilli, encodedW, encodedH]}.
+     *
+     * @return {@code true} if the host has advertised a {@code DisplayGeometryData}.
+     */
+    public static native boolean getDisplayGeometry(long handle, int[] outGeom7);
+
+    /**
+     * Update the native viewport engine with explicit multi-monitor / HiDPI display geometry and
+     * write the resulting snapshot into {@code outState}.
+     */
+    public static native void viewportSetDisplayGeometry(
+            long vpHandle,
+            int displayId,
+            int generation,
+            int logicalW,
+            int logicalH,
+            int scaleMilli,
+            int encodedW,
+            int encodedH,
+            float[] outState);
+
     private static native long nativePreparePinnedViewer();
 
     private static native long nativePreparePinnedViewerForDirection(int directionCode);
@@ -629,6 +672,8 @@ public final class PluggedInNativeBridge {
 
     private static native void nativeViewportSetVideoSize(
             long vp, int videoW, int videoH, float[] outState);
+
+    private static native void nativeViewportResetDisplaySession(long vp);
 
     private static native void nativeViewportSetReduceMotion(
             long vp, boolean reduceMotion, float[] outState);
