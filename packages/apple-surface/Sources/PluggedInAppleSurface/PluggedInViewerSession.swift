@@ -89,6 +89,16 @@ final class PluggedInSessionCore: @unchecked Sendable {
     private var audioSessionGeneration: UInt64?
     private var audioSessionMode: AudioSessionMode = .inactive
     private var audioSessionNeedsReconcile: Bool = false
+
+    #if os(iOS)
+    private static var bluetoothHfpOption: AVAudioSession.CategoryOptions {
+        #if compiler(>=6.2)
+        return .allowBluetoothHFP
+        #else
+        return .allowBluetooth
+        #endif
+    }
+    #endif
     private var micSessionEnabled: Bool = false
     private var preparedHandle: UnsafeMutableRawPointer?
     private var preparedId: UInt64 = 0
@@ -524,7 +534,7 @@ final class PluggedInSessionCore: @unchecked Sendable {
                 try session.setCategory(
                     .playAndRecord,
                     mode: .voiceChat,
-                    options: [.defaultToSpeaker, .allowBluetoothHFP]
+                    options: [.defaultToSpeaker, Self.bluetoothHfpOption]
                 )
             } else {
                 try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -565,7 +575,7 @@ final class PluggedInSessionCore: @unchecked Sendable {
                 try session.setCategory(
                     .playAndRecord,
                     mode: .voiceChat,
-                    options: [.defaultToSpeaker, .allowBluetoothHFP]
+                    options: [.defaultToSpeaker, Self.bluetoothHfpOption]
                 )
                 try session.setActive(true)
                 audioSessionGeneration = generation
