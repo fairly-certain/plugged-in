@@ -224,6 +224,65 @@ pub fn normalize_kame_ipv6(mut octets: [u8; 16]) -> Ipv6Addr {
     Ipv6Addr::from(octets)
 }
 
+/// Interfaces that only ever connect this computer to itself: containers, virtual machines and
+/// Apple's peer-to-peer radio. No session to another computer runs over one.
+const HOST_ONLY_PREFIXES: &[&str] = &[
+    "docker", "br-", "swbr", "veth", "virbr", "cni", "flannel", "kube", "cali", "cilium", "podman",
+    "vmenet", "vmnet", "feth", "dummy", "awdl", "llw", "anpi",
+];
+
+/// What a session to another computer depends on: the addresses it can be reached at, and the one
+/// the OS sends from by default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Reachability {
+    addresses: BTreeSet<(String, IpAddr)>,
+    egress: [Option<IpAddr>; 2],
+}
+
+impl Reachability {
+    fn new(interfaces: &[InterfaceAddr], egress: [Option<IpAddr>; 2]) -> Self {
+        let addresses = interfaces
+            .iter()
+            .filter(|i| i.is_up && i.is_running && !i.is_loopback)
+            .filter(|i| !HOST_ONLY_PREFIXES.iter().any(|p| i.if_name.starts_with(p)))
+            .map(|i| (i.if_name.clone(), i.ip))
+            .collect();
+        Self { addresses, egress }
+    }
+
+    /// The current state, or `None` when the OS does not say.
+    fn read() -> Option<Self> {
+        let interfaces = ifaddrs::enumerate_interfaces().ok()?;
+        // Connecting a datagram socket sends nothing: it asks the routing table for a source.
+        // Both destinations are reserved for documentation, so they take the default route.
+        let source = |bind: &str, to: &str| {
+            let socket = std::net::UdpSocket::bind(bind).ok()?;
+            socket.connect(to).ok()?;
+            Some(socket.local_addr().ok()?.ip())
+        };
+        let egress = [
+            source("0.0.0.0:0", "192.0.2.1:9"),
+            source("[::]:0", "[2001:db8::1]:9"),
+        ];
+        Some(Self::new(&interfaces, egress))
+    }
+}
+
+/// Lets a change through only when it alters [`Reachability`]. A container starting, or a VPN
+/// adding a route, otherwise made every live session replace its sockets.
+struct ReachabilityFilter {
+    last: Option<Reachability>,
+}
+
+impl ReachabilityFilter {
+    /// Whether `now` differs from the last state seen. An unknown state counts as different.
+    fn changed(&mut self, now: Option<Reachability>) -> bool {
+        let changed = now.is_none() || now != self.last;
+        self.last = now;
+        changed
+    }
+}
+
 // --------------------------------------------------------------------------------------------- //
 // Events, sinks, backends
 // --------------------------------------------------------------------------------------------- //
@@ -1227,7 +1286,10 @@ mod native {
     use std::sync::Mutex;
     use std::thread::JoinHandle;
 
-    use super::{ChangeBatch, InterfaceAddr, NetworkEventSink, NetworkMonitorBackend, lock};
+    use super::{
+        ChangeBatch, InterfaceAddr, NetworkEventSink, NetworkMonitorBackend, Reachability,
+        ReachabilityFilter, lock,
+    };
     use crate::traits::PlatformError;
 
     const READ_BUFFER_BYTES: usize = 32 * 1024;
@@ -1377,7 +1439,12 @@ mod native {
         }
     }
 
-    fn monitor_loop(change_fd: OwnedFd, wake_read: OwnedFd, sink: NetworkEventSink) {
+    fn monitor_loop(
+        change_fd: OwnedFd,
+        wake_read: OwnedFd,
+        sink: NetworkEventSink,
+        mut filter: ReachabilityFilter,
+    ) {
         let mut buf = vec![0u8; READ_BUFFER_BYTES];
         loop {
             let mut fds = [
@@ -1411,8 +1478,10 @@ mod native {
                 continue;
             }
             let (batch, fatal) = drain(&change_fd, &mut buf);
-            for kind in batch.kinds() {
-                sink.emit_change(kind);
+            if filter.changed(Reachability::read()) {
+                for kind in batch.kinds() {
+                    sink.emit_change(kind);
+                }
             }
             if fatal || !sink.is_attached() {
                 return;
@@ -1432,9 +1501,13 @@ mod native {
             }
             let change_fd = open_change_socket()?;
             let (wake_read, wake_write) = wake_pipe()?;
+            // Read once the socket listens, so no change falls between the two.
+            let filter = ReachabilityFilter {
+                last: Reachability::read(),
+            };
             let handle = std::thread::Builder::new()
                 .name("plugged-in-netmon".into())
-                .spawn(move || monitor_loop(change_fd, wake_read, sink))
+                .spawn(move || monitor_loop(change_fd, wake_read, sink, filter))
                 .map_err(PlatformError::Io)?;
             *worker = Some(MonitorWorker { wake_write, handle });
             Ok(())
@@ -1504,6 +1577,36 @@ mod tests {
 
     fn v6(s: &str) -> IpAddr {
         IpAddr::V6(s.parse().unwrap())
+    }
+
+    #[test]
+    fn only_a_change_a_session_depends_on_gets_through() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let wifi = addr("wlp2s0", 3, ip("192.168.0.20"));
+        let overlay = addr("tailscale0", 4, ip("100.77.124.101"));
+        let at = |more: &[InterfaceAddr], egress: &str| {
+            let mut all = vec![wifi.clone(), overlay.clone()];
+            all.extend_from_slice(more);
+            Some(Reachability::new(&all, [Some(ip(egress)), None]))
+        };
+        let mut filter = ReachabilityFilter {
+            last: at(&[], "192.168.0.20"),
+        };
+        let container = [
+            addr("vetha6ac0dd", 190, v6("fe80::1")),
+            addr("docker0", 9, ip("172.17.0.1")),
+        ];
+        assert!(!filter.changed(at(&container, "192.168.0.20")), "container");
+        assert!(!filter.changed(at(&[], "192.168.0.20")), "a VPN route");
+        let cable = [addr("enp1s0", 2, ip("192.168.0.30"))];
+        assert!(filter.changed(at(&cable, "192.168.0.20")), "a cable");
+        assert!(filter.changed(at(&cable, "192.168.0.30")), "default route");
+        assert!(!filter.changed(at(&cable, "192.168.0.30")));
+        assert!(filter.changed(None), "unknown");
+        let mut down = wifi.clone();
+        down.is_running = false;
+        let gone = Reachability::new(&[down], [None, None]);
+        assert!(gone.addresses.is_empty() && filter.changed(Some(gone)));
     }
 
     // ---- Pure helpers ----------------------------------------------------------------------
